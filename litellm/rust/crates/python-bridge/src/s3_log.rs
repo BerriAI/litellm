@@ -65,8 +65,8 @@ fn failure(failure: Option<BatchUploadFailure>) -> Failure {
     failure.map(|failure| (failure.queued, failure.failed, failure.total))
 }
 
-#[pyclass(frozen, name = "NativeS3Log")]
-pub struct NativeS3Log {
+#[pyclass(frozen, name = "S3Log")]
+pub struct PyS3Log {
     sink: Arc<S3Log>,
 }
 
@@ -108,7 +108,7 @@ fn settings_params(params: &Bound<'_, PyDict>) -> Map<String, Value> {
 }
 
 #[pymethods]
-impl NativeS3Log {
+impl PyS3Log {
     #[new]
     #[pyo3(signature = (params, constants, host, cold_storage_is_s3_v2, region_from_environment))]
     fn new(
@@ -147,7 +147,7 @@ impl NativeS3Log {
         )?)
     }
 
-    fn stashed(&self) -> usize {
+    fn held_count(&self) -> usize {
         self.sink.held_payloads()
     }
 

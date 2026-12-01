@@ -23,12 +23,12 @@ fn map_error(error: Error) -> PyErr {
 }
 
 #[pyclass(frozen)]
-pub struct NativeClickHouseSpendConfig {
+pub struct ClickHouseSpendConfig {
     inner: Config,
 }
 
 #[pymethods]
-impl NativeClickHouseSpendConfig {
+impl ClickHouseSpendConfig {
     #[new]
     fn new(database: String, url: &str, retention_days: u32) -> PyResult<Self> {
         Ok(Self {
@@ -38,14 +38,14 @@ impl NativeClickHouseSpendConfig {
 }
 
 #[pyclass]
-pub struct NativeClickHouseSpendStorage {
+pub struct RustClickHouseSpendStorage {
     config: Config,
 }
 
 #[pymethods]
-impl NativeClickHouseSpendStorage {
+impl RustClickHouseSpendStorage {
     #[new]
-    fn new(config: PyRef<'_, NativeClickHouseSpendConfig>) -> Self {
+    fn new(config: PyRef<'_, ClickHouseSpendConfig>) -> Self {
         Self {
             config: config.inner.clone(),
         }
@@ -116,7 +116,7 @@ impl NativeClickHouseSpendStorage {
     }
 }
 
-impl NativeClickHouseSpendStorage {
+impl RustClickHouseSpendStorage {
     fn read<'py, Q>(&self, py: Python<'py>, params: Q::Params) -> PyResult<Bound<'py, PyAny>>
     where
         Q: Query,

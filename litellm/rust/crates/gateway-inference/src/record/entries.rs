@@ -40,7 +40,7 @@ impl Request {
         }
     }
 
-    fn named(&self) -> Self {
+    fn to_named(&self) -> Self {
         Self::Named {
             model: self.model().map(str::to_owned),
             stream: self.stream(),
@@ -136,9 +136,9 @@ pub struct CallState {
     broke: Option<Charge>,
     ended: Option<Ended>,
     routing: Option<Routing>,
-    /// The deployment that served the call, which `CallState::routed` writes.
+    /// The deployment that served the call, which `CallState::record_routing` writes.
     pub served_deployment: Option<ServedDeployment>,
-    /// What the attempt that served the call recorded, which `CallState::routed` writes.
+    /// What the attempt that served the call recorded, which `CallState::record_routing` writes.
     pub attempt: Option<AttemptRecord>,
     /// What each attempt that failed recorded, in the order they failed. A call that ended on an
     /// error has every attempt here.
@@ -229,7 +229,7 @@ impl CallState {
     /// What the router did for the call once it served it, the deployment that served it and
     /// what the served attempt recorded. An attempt that failed is in [`Self::failed_attempts`]
     /// instead, a held stream that failed before it sent content among them.
-    pub fn routed(
+    pub fn record_routing(
         &mut self,
         routing: Routing,
         deployment: Option<ServedDeployment>,
@@ -253,7 +253,7 @@ impl CallState {
     }
 
     /// When the record was made, as the request came in on its route.
-    pub fn started(&self) -> Instant {
+    pub fn start_instant(&self) -> Instant {
         self.started
     }
 
@@ -279,7 +279,7 @@ impl CallState {
     /// The body as the pre-call hook left it, back to the route, which calls the provider with it
     /// next.
     pub fn release(&mut self) -> Map<String, Value> {
-        let named = self.request.named();
+        let named = self.request.to_named();
         match std::mem::replace(&mut self.request, named) {
             Request::Held(body) => body,
             Request::Named { .. } => Map::new(),
@@ -373,7 +373,7 @@ impl CallState {
         self.broke.as_ref()
     }
 
-    pub fn served(&self) -> Option<&ServedCall> {
+    pub fn served_call(&self) -> Option<&ServedCall> {
         self.served.as_ref()
     }
 

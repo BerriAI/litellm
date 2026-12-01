@@ -41,12 +41,12 @@ pub(crate) trait Stage<E>: Send + 'static {
     }
 
     /// The stream ran to its end.
-    fn ended(&mut self) -> Option<Report> {
+    fn on_end(&mut self) -> Option<Report> {
         None
     }
 
     /// The stream was dropped, after what it read from was. A report is spawned in the call.
-    fn dropped(&mut self) -> Option<Report> {
+    fn on_drop(&mut self) -> Option<Report> {
         None
     }
 }
@@ -144,7 +144,7 @@ impl<E: Send + 'static> ObservedStream<E> {
                         .filter_map(|stage| stage.broke(error)),
                 );
             }
-            None => reporting.extend(self.stages.iter_mut().filter_map(|stage| stage.ended())),
+            None => reporting.extend(self.stages.iter_mut().filter_map(|stage| stage.on_end())),
         }
     }
 }
@@ -187,7 +187,7 @@ impl<E: Send + 'static> Drop for ObservedStream<E> {
         let reports: Vec<Report> = self
             .stages
             .iter_mut()
-            .filter_map(|stage| stage.dropped())
+            .filter_map(|stage| stage.on_drop())
             .collect();
         if reporting.is_empty() && reports.is_empty() {
             return;
@@ -237,7 +237,7 @@ mod tests {
             Some(Box::pin(async move { log.lock().push(entry) }))
         }
 
-        fn ended(&mut self) -> Option<Report> {
+        fn on_end(&mut self) -> Option<Report> {
             let entry = format!("{} ended", self.name);
             let log = self.log.clone();
             Some(Box::pin(async move { log.lock().push(entry) }))
@@ -292,7 +292,7 @@ mod tests {
             None
         }
 
-        fn ended(&mut self) -> Option<Report> {
+        fn on_end(&mut self) -> Option<Report> {
             let release = self.release.take()?;
             let log = self.log.clone();
             Some(Box::pin(async move {

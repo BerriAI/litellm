@@ -1,6 +1,6 @@
 //! The end user a request names, read through the store and turned into the core's record. The
-//! native app charges and limits no end user. A column a plain value holds is copied onto the
-//! record, and [`unserved`] names the first one nothing native reads yet, which `admit` sends the
+//! Rust app charges and limits no end user. A column a plain value holds is copied onto the
+//! record, and [`unserved`] names the first one nothing Rust reads yet, which `admit` sends the
 //! request to Python over. A column that holds a structure, or a value whose type the record has no
 //! counterpart for, is declined here, naming the field.
 
@@ -16,10 +16,10 @@ use super::{
     store::EndUserRead,
 };
 
-/// The end user `end_user_id` as the native app serves it: one with no row, or a row that only
+/// The end user `end_user_id` as the Rust app serves it: one with no row, or a row that only
 /// describes it. With no database no end user has a row, so the request is served under the id
 /// alone. A row the database could not give sends the request to Python.
-pub(crate) async fn end_user(
+pub(crate) async fn find_end_user(
     store: Option<&AuthStore>,
     end_user_id: &str,
 ) -> Result<EndUserRecord, Error> {
@@ -30,14 +30,14 @@ pub(crate) async fn end_user(
     let Some(store) = store else {
         return Ok(unrestricted());
     };
-    match store.end_user(end_user_id).await {
+    match store.find_end_user(end_user_id).await {
         EndUserRead::NoRow => Ok(unrestricted()),
         EndUserRead::Row(end_user) => record(&end_user).map_err(|field| {
             tracing::debug!(
                 field,
                 "the end user's row holds what only the proxy applies"
             );
-            Error::HostDeclined
+            Error::NeedsPython
         }),
         EndUserRead::Unread => Err(Error::HostFailed),
     }
@@ -85,11 +85,11 @@ fn record(end_user: &EndUserEntry) -> Result<EndUserRecord, &'static str> {
     }
 }
 
-/// The first column of `end_user` that holds something nothing in the native app reads yet, which
+/// The first column of `end_user` that holds something nothing in the Rust app reads yet, which
 /// sends its request to Python. The record is taken apart by name, so a column added to it does
-/// not compile here until it is named as read or listed. Whoever makes the native app honor a
+/// not compile here until it is named as read or listed. Whoever makes the Rust app honor a
 /// column takes it off the list in the same change.
-pub(crate) fn unserved(end_user: &EndUserRecord) -> Option<&'static str> {
+pub(crate) fn unserved_end_user(end_user: &EndUserRecord) -> Option<&'static str> {
     let EndUserRecord {
         end_user_id: _,
         found: _,
@@ -129,7 +129,10 @@ mod tests {
     async fn an_end_user_the_database_cannot_give_is_left_to_python() {
         let store = AuthStore::new(keys::memory_cache(), keys::unreachable());
 
-        assert_eq!(end_user(Some(&store), "eu-1").await, Err(Error::HostFailed));
+        assert_eq!(
+            find_end_user(Some(&store), "eu-1").await,
+            Err(Error::HostFailed)
+        );
     }
 
     fn stored(columns: Value) -> EndUserEntry {
@@ -150,7 +153,7 @@ mod tests {
             (
                 record.end_user_id.as_deref(),
                 record.found,
-                unserved(&record)
+                unserved_end_user(&record)
             ),
             (Some("eu-1"), true, None)
         );
@@ -164,7 +167,10 @@ mod tests {
         #[case] columns: Value,
         #[case] column: &str,
     ) {
-        assert_eq!(unserved(&record(&stored(columns)).unwrap()), Some(column));
+        assert_eq!(
+            unserved_end_user(&record(&stored(columns)).unwrap()),
+            Some(column)
+        );
     }
 
     #[rstest]
@@ -183,7 +189,7 @@ mod tests {
         "object_permission"
     )]
     #[case::a_field_this_build_does_not_name(json!({"future_limit": 1}), "unread")]
-    fn a_row_that_holds_what_the_native_app_does_not_apply_is_declined_by_its_field(
+    fn a_row_that_holds_what_the_rust_app_does_not_apply_is_declined_by_its_field(
         #[case] columns: Value,
         #[case] field: &str,
     ) {

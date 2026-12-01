@@ -1,5 +1,5 @@
 """
-``RustCore``: the router core served by litellm/rust/crates/router-core through ``_native``.
+``RustCore``: the router core served by litellm/rust/crates/router-core through ``_rust``.
 
 The Rust core owns the registry, selection, retries, fallbacks and cooldowns. It reaches outside
 itself only through its host, and the host never calls back into a Python router:
@@ -317,7 +317,7 @@ if TYPE_CHECKING:
     from litellm.router_api import UntypedDict
     from litellm.router_utils.cooldown_cache import CooldownCache
     from litellm.router_utils.health_state_cache import DeploymentHealthCache
-    from litellm.rust_bridge._native import (
+    from litellm.rust_bridge._rust import (
         AttemptShape,
         RouterCall,
         RouterCoreHandle,
@@ -1708,7 +1708,7 @@ class RustCore(
 
     @classmethod
     def build(cls, config: RouterConfig, host: PythonHost) -> "RustCore":
-        from litellm.rust_bridge._native import RustBridgeDeclined
+        from litellm.rust_bridge._rust import RustBridgeDeclined
 
         extra: Final = unsupported_arguments(config)
         if extra:
@@ -1800,7 +1800,7 @@ class RustCore(
     # -- building --------------------------------------------------------------------------------
 
     def _new_handle(self, model_list: Sequence[object]) -> "RouterCoreHandle":
-        from litellm.rust_bridge._native import RouterCoreHandle
+        from litellm.rust_bridge._rust import RouterCoreHandle
 
         names: Final = [
             str(name)
@@ -2062,7 +2062,7 @@ class RustCore(
 
     def _live_handle(self) -> "RouterCoreHandle | None":
         """The handle the live model_list reads, once the constructor made one."""
-        from litellm.rust_bridge._native import RouterCoreHandle
+        from litellm.rust_bridge._rust import RouterCoreHandle
 
         handle: Final[object] = self.__dict__.get("_handle")
         return handle if isinstance(handle, RouterCoreHandle) else None
@@ -2075,7 +2075,7 @@ class RustCore(
     def _sync_registry(self) -> None:
         """After a host registry write: router-core already holds it (the build installed what it
         added, a removal came as a changeset), so only the settings it feeds move."""
-        from litellm.rust_bridge._native import RouterCoreHandle
+        from litellm.rust_bridge._rust import RouterCoreHandle
 
         self._tag_filtering_models = None
         handle: Final[object] = self.__dict__.get("_handle")
@@ -5252,7 +5252,7 @@ class _Driver:
         deployment = _with_live_params(self._core, deployment)
         self._attempts += 1
         self._attempt_started = datetime.now()  # noqa: DTZ005  # naive to match the logging pipeline's api_call_start_time
-        from litellm.rust_bridge._native import AttemptShape
+        from litellm.rust_bridge._rust import AttemptShape
 
         shape: Final = step.get("shape")
         if not isinstance(shape, AttemptShape):

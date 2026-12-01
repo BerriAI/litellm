@@ -10,7 +10,7 @@ from litellm.caching.redis_cache import RedisCache
 from litellm.redis.stores.connection import RedisStores, connect
 from litellm.redis.stores.router_session_pins import DeploymentSessionPin, RouterSessionPinStore
 from litellm.router_utils.pre_call_checks.deployment_affinity_check import DeploymentAffinityCheck
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from tests.unit.redis.stores.router_session_pins_memory import memory_pins
 
 _KEY: Final = DeploymentSessionPin(model_group="group", caller=None, session_id="session")
@@ -62,7 +62,7 @@ async def test_lookups_and_writes_serve_memory_while_redis_is_down(down_pins: Ro
 async def test_redis_only_ops_raise_while_redis_is_down(
     down_pins: RouterSessionPinStore, op: Callable[[RouterSessionPinStore], Awaitable[object]]
 ) -> None:
-    with pytest.raises(NativeRedisStoreError, match="Redis did not answer"):
+    with pytest.raises(RedisStoreError, match="Redis did not answer"):
         await op(down_pins)
 
 

@@ -107,7 +107,7 @@ impl<R: Rows> Auth<R> {
 }
 
 /// Hands a credential to `gateway-auth-core` over the host `H`, letting `auth_core::plan` pick
-/// the key path or the JWT path and declining plans this server does not serve natively. Every
+/// the key path or the JWT path and declining plans this server does not serve in Rust. Every
 /// route this crate guards is an inference route, which is what the request it hands the core
 /// says.
 pub struct CoreAuthenticator<H> {
@@ -201,7 +201,7 @@ impl<H: AuthHost> Authenticator<H::Rows> for CoreAuthenticator<H> {
                 | Plan::OAuth2Introspection
                 | Plan::OAuth2Proxy
                 | Plan::JwtWithOperatorCode
-                | Plan::PassThroughOpen => return Err(Error::NotNative),
+                | Plan::PassThroughOpen => return Err(Error::NeedsPython),
             };
             match outcome {
                 Ok(Outcome::Authenticated(identity)) => Ok(Caller::try_from(identity)?),
@@ -265,7 +265,7 @@ mod tests {
 
     impl OperatorHooks for NoHooks {
         async fn custom_validate(&self, _: &Value) -> Result<bool, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
     }
 
@@ -283,13 +283,13 @@ mod tests {
             _: &KeyHash,
             _: &(),
         ) -> Result<Option<Keyed<KeyRecord>>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn key_by_hash(
             &self,
             _: &KeyHash,
         ) -> Result<Option<MappedKey<KeyRecord>>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn key_mapping_hash(
             &self,
@@ -297,17 +297,17 @@ mod tests {
             _: &str,
             _: Option<&str>,
         ) -> Result<Option<KeyHash>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn reusable_key_hash(
             &self,
             _: &str,
             _: Option<&str>,
         ) -> Result<Option<KeyHash>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn ui_key(&self, _: &Token) -> Result<Option<Keyed<KeyRecord>>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn evict_key(&self, _: &KeyHash) -> Result<(), auth_core::Error> {
             Ok(())
@@ -316,14 +316,14 @@ mod tests {
             self.jwks
                 .clone()
                 .map(Some)
-                .ok_or(auth_core::Error::HostDeclined)
+                .ok_or(auth_core::Error::NeedsPython)
         }
         async fn fetch_userinfo(
             &self,
             _: &str,
             _: &Token,
         ) -> Result<Option<Value>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn cached_document(&self, _: &str) -> Result<Option<Value>, auth_core::Error> {
             Ok(None)
@@ -340,7 +340,7 @@ mod tests {
             &self,
             _: MappedClaim<'_>,
         ) -> Result<Option<Value>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn cache_key_mapping(
             &self,
@@ -348,66 +348,66 @@ mod tests {
             _: &Value,
             _: Duration,
         ) -> Result<(), auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn forget_key_mapping(&self, _: MappedClaim<'_>) -> Result<(), auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         fn operator_hooks(&self) -> Option<&impl OperatorHooks> {
             None::<&NoHooks>
         }
-        async fn managed_agent(
+        async fn resolve_managed_agent(
             &self,
             _: &Value,
         ) -> Result<Option<ManagedAgent<Infallible>>, auth_core::Error> {
             Ok(None)
         }
-        async fn registered_agent(
+        async fn find_registered_agent(
             &self,
             _: &str,
         ) -> Result<Option<RegisteredAgent>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn delegated_agent_team(
+        async fn find_delegated_agent_team(
             &self,
             _: &DelegatedTeam<'_>,
         ) -> Result<Option<String>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn key_owner(&self, _: &str) -> Result<Option<Owner<()>>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+        async fn find_key_owner(&self, _: &str) -> Result<Option<Owner<()>>, auth_core::Error> {
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn user(&self, _: &UserLookup<'_>) -> Result<UserRead<()>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+        async fn find_user(&self, _: &UserLookup<'_>) -> Result<UserRead<()>, auth_core::Error> {
+            Err(auth_core::Error::NeedsPython)
         }
         async fn resolve_user_identity(
             &self,
             _: &UserLookup<'_>,
             _: Option<&str>,
         ) -> Result<IdentityRead<StubRows>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn cached_team(
             &self,
             _: &str,
         ) -> Result<Option<auth_core::Refreshed<()>>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn key_team(
+        async fn find_key_team(
             &self,
             _: &str,
         ) -> Result<Option<auth_core::identity::key::KeyTeam<()>>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn team(&self, team_id: &str, _: bool) -> Result<TeamRead<()>, auth_core::Error> {
             let _ = self.team_requested.set(team_id.to_owned());
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn granting_team(&self, _: &str) -> Result<TeamRead<()>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+        async fn find_granting_team(&self, _: &str) -> Result<TeamRead<()>, auth_core::Error> {
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn team_by_alias(&self, _: &str) -> Result<AliasRead<()>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+        async fn find_team_by_alias(&self, _: &str) -> Result<AliasRead<()>, auth_core::Error> {
+            Err(auth_core::Error::NeedsPython)
         }
         async fn load_team_membership(
             &self,
@@ -415,32 +415,35 @@ mod tests {
             _: &str,
             _: auth_core::AffiliationRead,
         ) -> Result<Option<()>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn org(
+        async fn find_org(
             &self,
             _: &str,
             _: auth_core::AffiliationRead,
         ) -> Result<Option<Org<()>>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn org_by_alias(&self, _: &str) -> Result<Option<Org<()>>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+        async fn find_org_by_alias(&self, _: &str) -> Result<Option<Org<()>>, auth_core::Error> {
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn jwt_end_user(&self, _: &str) -> Result<(), auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+        async fn find_jwt_end_user(&self, _: &str) -> Result<(), auth_core::Error> {
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn end_user(&self, _: Option<&str>) -> Result<(), auth_core::Error> {
+        async fn find_end_user(&self, _: Option<&str>) -> Result<(), auth_core::Error> {
             Ok(())
         }
         async fn validated_end_user_id(&self, _: &str) -> Result<Option<String>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn object_permission(&self, _: &str) -> Result<Option<Infallible>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+        async fn find_object_permission(
+            &self,
+            _: &str,
+        ) -> Result<Option<Infallible>, auth_core::Error> {
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn project(&self, _: &str) -> Result<Option<()>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+        async fn find_project(&self, _: &str) -> Result<Option<()>, auth_core::Error> {
+            Err(auth_core::Error::NeedsPython)
         }
         async fn prefetch_identity(
             &self,
@@ -457,7 +460,7 @@ mod tests {
             Ok(())
         }
         async fn set_user_role(&self, _: &(), _: LitellmRole) -> Result<(), auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn patch_team_membership(
             &self,
@@ -465,7 +468,7 @@ mod tests {
             _: &[String],
             _: &[String],
         ) -> Result<(), auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn normalize_model(&self, _: &KeyRecord) -> Result<(), auth_core::Error> {
             Ok(())
@@ -479,21 +482,21 @@ mod tests {
         async fn key_skips_budget_checks(&self, _: &KeyRecord) -> Result<bool, auth_core::Error> {
             Ok(false)
         }
-        async fn team_model_access(
+        async fn check_team_model_access(
             &self,
             _: &(),
             _: &str,
         ) -> Result<ModelAccess, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn team_member_budget(
+        async fn check_team_member_budget(
             &self,
             _: &KeyRecord,
             _: Option<&()>,
         ) -> Result<(), auth_core::Error> {
             Ok(())
         }
-        async fn key_budgets(
+        async fn check_key_budgets(
             &self,
             _: &KeyRecord,
             _: Option<&()>,
@@ -501,15 +504,15 @@ mod tests {
         ) -> Result<(), auth_core::Error> {
             Ok(())
         }
-        async fn jwt_user_model_budget(
+        async fn check_jwt_user_model_budget(
             &self,
             _: &(),
             _: &str,
             _: Option<&str>,
         ) -> Result<(), auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn proxy_budget_alert(&self, _: &KeyRecord) -> Result<(), auth_core::Error> {
+        async fn send_proxy_budget_alert(&self, _: &KeyRecord) -> Result<(), auth_core::Error> {
             Ok(())
         }
         async fn record_agent_authentication(
@@ -519,19 +522,19 @@ mod tests {
             match *agent {}
         }
         async fn add_team_member(&self, _: &str, _: &str) -> Result<(), auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn create_key_mapping(
             &self,
             _: &KeyMappingRow<'_>,
         ) -> Result<KeyMappingWrite, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
         async fn with_team(&self, _: &KeyRecord, _: &()) -> Result<KeyRecord, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+            Err(auth_core::Error::NeedsPython)
         }
-        async fn credential(&self, _: &str) -> Result<Option<Params>, auth_core::Error> {
-            Err(auth_core::Error::HostDeclined)
+        async fn find_credential(&self, _: &str) -> Result<Option<Params>, auth_core::Error> {
+            Err(auth_core::Error::NeedsPython)
         }
     }
 
@@ -608,10 +611,10 @@ MC4CAQAwBQYDK2VwBCIEIEjkuYWkj6THWjxVRFL36QT1XS2a1KjdV89JMvLev7r2
     #[case::a_jwt_takes_the_jwt_path_to_the_jwks_this_host_declines(
         jwt_auth(true),
         true,
-        "not_native"
+        "needs_python"
     )]
     #[case::a_jwt_with_jwt_auth_off_takes_the_key_path(jwt_auth(false), true, "invalid_token")]
-    #[case::a_public_route_is_not_served_natively(public_messages_route(), true, "not_native")]
+    #[case::a_public_route_is_not_served_in_rust(public_messages_route(), true, "needs_python")]
     #[tokio::test]
     async fn a_request_is_answered_by_the_path_the_plan_picks(
         #[case] general: GeneralSettings,
@@ -686,7 +689,7 @@ MC4CAQAwBQYDK2VwBCIEIEjkuYWkj6THWjxVRFL36QT1XS2a1KjdV89JMvLev7r2
     #[rstest]
     #[case::the_model_its_scope_reaches(Model::Named(Some("claude")), None)]
     #[case::a_model_its_scope_does_not_reach(Model::Named(Some("gpt")), Some("forbidden"))]
-    #[case::a_body_the_server_did_not_read(Model::Unread, Some("not_native"))]
+    #[case::a_body_the_server_did_not_read(Model::Unread, Some("needs_python"))]
     #[tokio::test]
     async fn a_jwt_is_judged_on_the_model_the_server_read(
         #[case] model: Model<'static>,

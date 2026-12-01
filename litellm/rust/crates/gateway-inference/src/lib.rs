@@ -46,8 +46,9 @@ pub use checked::{BodyCheck, Checked};
 pub use error::{BodyError, Ended, Error};
 pub use group_usage::{GroupLimits, group_limits};
 pub use headers::ExposedHeader;
-pub use hooks::{CallHooks, CallType, Charge, Ending, HookError, Refusal, ServedCall};
+pub use hooks::{CallHooks, Charge, Ending, HookError, Refusal, ServedCall};
 pub use litellm_redis_store::RouterTiers;
+pub use litellm_standard_logging::CallType;
 pub use rate_limited::{RateLimited, refused_before_body};
 pub use request::{JsonObject, MAX_BODY_BYTES, RequestId};
 pub use route_call_type::call_type;
@@ -172,7 +173,7 @@ impl<H: Host> Gateway<H> {
     ) -> Result<Self, litellm_http::Error> {
         let provider = resources.pool.client(&http, ClientVariant::Provider)?;
         let auth = resources.auth.clone();
-        let cost_map = Arc::new(ArcSwap::from_pointee(CostMap::bundled()));
+        let cost_map = Arc::new(ArcSwap::from_pointee(CostMap::from_bundled()));
         let pricing = Arc::new(pricing::CostMapPricing::new(
             cost_map.clone(),
             CostConfig::default(),
@@ -215,12 +216,12 @@ pub fn router<H: Host>(gateway: Arc<Gateway<H>>) -> Router {
         ))
         .layer(axum::middleware::from_fn_with_state(
             gateway.clone(),
-            group_usage::told::<H>,
+            group_usage::apply_remaining_usage_headers::<H>,
         ))
         .layer(axum::middleware::from_fn(headers::render_response_headers))
         .layer(axum::middleware::from_fn_with_state(
             gateway.use_x_forwarded_for,
-            record::scoped,
+            record::scope_call_record,
         ))
         .with_state(gateway)
 }

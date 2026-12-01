@@ -163,13 +163,13 @@ fn committed_twins(
     match response_cost {
         Some(cost) if cost > 0.0 => tracked
             .iter()
-            .filter_map(|base| Some((base.clone(), base.clone().committed()?)))
+            .filter_map(|base| Some((base.clone(), base.clone().committed_twin()?)))
             .collect(),
         _ => Vec::new(),
     }
 }
 
-fn named(values: Option<&[Option<String>]>) -> Vec<String> {
+fn distinct_names(values: Option<&[Option<String>]>) -> Vec<String> {
     let mut seen = HashSet::new();
     values
         .unwrap_or_default()
@@ -181,7 +181,7 @@ fn named(values: Option<&[Option<String>]>) -> Vec<String> {
 }
 
 /// The cost the fan-out charges, `None` when there is no cost or it is zero.
-pub(crate) fn charged(response_cost: Option<f64>) -> Option<f64> {
+pub(crate) fn nonzero_cost(response_cost: Option<f64>) -> Option<f64> {
     response_cost.filter(|cost| *cost != 0.0)
 }
 
@@ -285,7 +285,7 @@ pub(crate) fn plan(step: &CounterStep) -> Vec<Scope> {
             vec![AuthObject::EndUser(end_user.clone())],
         )
     });
-    let tags = named(step.tags.as_deref()).into_iter().map(|tag| {
+    let tags = distinct_names(step.tags.as_deref()).into_iter().map(|tag| {
         counter(
             SpendCounter::Tag(tag.clone()),
             vec![AuthObject::Tag(tag.clone())],
@@ -293,7 +293,7 @@ pub(crate) fn plan(step: &CounterStep) -> Vec<Scope> {
     });
     scopes.push(Scope::concurrent(end_user.chain(tags)));
     scopes.push(Scope::concurrent(
-        named(step.model_access_groups.as_deref())
+        distinct_names(step.model_access_groups.as_deref())
             .into_iter()
             .map(|group| {
                 counter(
@@ -514,7 +514,7 @@ mod tests {
     #[case::refund(Some(-2.0), Some(-2.0))]
     #[case::cost(Some(1e-9), Some(1e-9))]
     fn only_a_nonzero_cost_is_charged(#[case] cost: Option<f64>, #[case] expected: Option<f64>) {
-        assert_eq!(charged(cost), expected);
+        assert_eq!(nonzero_cost(cost), expected);
     }
 
     #[rstest]

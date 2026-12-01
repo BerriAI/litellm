@@ -41,7 +41,7 @@ pub fn nested_value<'a>(data: &'a Map<String, Value>, path: &ClaimPath) -> Optio
     })
 }
 
-fn configured<'a>(claims: &'a Claims, field: Option<&ClaimPath>) -> Option<&'a Value> {
+fn configured_claim<'a>(claims: &'a Claims, field: Option<&ClaimPath>) -> Option<&'a Value> {
     nested_value(&claims.0, field?)
 }
 
@@ -52,7 +52,7 @@ fn trusted_or_configured<'a>(
     claim: InternalClaim,
     field: Option<&ClaimPath>,
 ) -> Option<&'a Value> {
-    trusted_claim(claims, settings, claim).or_else(|| configured(claims, field))
+    trusted_claim(claims, settings, claim).or_else(|| configured_claim(claims, field))
 }
 
 /// The string items of a role claim. A claim that is not an array names no roles.
@@ -112,7 +112,7 @@ pub fn team_ids(claims: &Claims, settings: &JwtSettings) -> Vec<String> {
             other => items(other),
         };
     }
-    match configured(claims, settings.config.team_ids_jwt_field.as_ref()) {
+    match configured_claim(claims, settings.config.team_ids_jwt_field.as_ref()) {
         Some(Value::String(team_id)) if !team_id.is_empty() => vec![team_id.clone()],
         Some(other) => items(other),
         None => Vec::new(),
@@ -177,7 +177,7 @@ pub fn team_id(claims: &Claims, settings: &JwtSettings) -> Option<String> {
 
 /// `get_team_alias`
 pub fn team_alias(claims: &Claims, settings: &JwtSettings) -> Option<String> {
-    configured(claims, settings.config.team_alias_jwt_field.as_ref()).and_then(id_text)
+    configured_claim(claims, settings.config.team_alias_jwt_field.as_ref()).and_then(id_text)
 }
 
 /// `is_upsert_user_id`
@@ -190,7 +190,7 @@ pub fn user_id(claims: &Claims, settings: &JwtSettings, default: Option<&str>) -
     if let Some(value) = trusted_claim(claims, settings, InternalClaim::UserId) {
         return id_text(value);
     }
-    let value = configured(claims, settings.config.user_id_jwt_field.as_ref());
+    let value = configured_claim(claims, settings.config.user_id_jwt_field.as_ref());
     match default {
         None => value.and_then(id_text),
         Some(default) => Some(value.and_then(Value::as_str).unwrap_or(default).to_owned()),
@@ -199,14 +199,14 @@ pub fn user_id(claims: &Claims, settings: &JwtSettings, default: Option<&str>) -
 
 /// `get_user_roles(token, None)`
 pub fn user_roles(claims: &Claims, settings: &JwtSettings) -> Option<Vec<String>> {
-    configured(claims, settings.config.user_roles_jwt_field.as_ref())
+    configured_claim(claims, settings.config.user_roles_jwt_field.as_ref())
         .filter(|value| !value.is_null())
         .map(role_strings)
 }
 
 /// `get_jwt_role(token, None)`
 pub fn jwt_roles(claims: &Claims, settings: &JwtSettings) -> Option<Vec<String>> {
-    configured(claims, settings.config.roles_jwt_field.as_ref())
+    configured_claim(claims, settings.config.roles_jwt_field.as_ref())
         .filter(|value| !value.is_null())
         .map(role_strings)
 }
@@ -218,7 +218,7 @@ pub fn litellm_role(claims: &Claims, settings: &JwtSettings) -> Option<LitellmRo
         .jwt_litellm_role_map
         .as_deref()
         .filter(|mappings| !mappings.is_empty())?;
-    let roles = role_strings(configured(
+    let roles = role_strings(configured_claim(
         claims,
         settings.config.roles_jwt_field.as_ref(),
     )?);
@@ -255,12 +255,12 @@ pub fn email_verified(claims: &Claims) -> Option<&Value> {
 
 /// `get_object_id`
 pub fn object_id(claims: &Claims, settings: &JwtSettings) -> Option<String> {
-    configured(claims, settings.config.object_id_jwt_field.as_ref()).and_then(id_text)
+    configured_claim(claims, settings.config.object_id_jwt_field.as_ref()).and_then(id_text)
 }
 
 /// `get_agent_claim`: only a non-empty string.
 pub fn agent_claim(claims: &Claims, settings: &JwtSettings) -> Option<String> {
-    configured(claims, settings.config.agent_id_jwt_field.as_ref())?
+    configured_claim(claims, settings.config.agent_id_jwt_field.as_ref())?
         .as_str()
         .filter(|claim| !claim.is_empty())
         .map(str::to_owned)
@@ -274,7 +274,7 @@ pub fn org_id(claims: &Claims, settings: &JwtSettings) -> Option<String> {
 
 /// `get_org_alias`
 pub fn org_alias(claims: &Claims, settings: &JwtSettings) -> Option<String> {
-    configured(claims, settings.config.org_alias_jwt_field.as_ref()).and_then(id_text)
+    configured_claim(claims, settings.config.org_alias_jwt_field.as_ref()).and_then(id_text)
 }
 
 /// `get_scopes`: a space-separated string or a list in the `scope` claim.
@@ -303,7 +303,7 @@ pub fn is_admin(scopes: &[String], settings: &JwtSettings) -> bool {
 /// `_rbac_role_from_role_mapping`
 fn role_from_mapping(claims: &Claims, settings: &JwtSettings) -> Option<RbacRole> {
     let mappings = settings.config.role_mappings.as_deref()?;
-    let claim = configured(claims, settings.config.roles_jwt_field.as_ref())
+    let claim = configured_claim(claims, settings.config.roles_jwt_field.as_ref())
         .filter(|value| is_set(value))?;
     let roles = role_strings(claim);
     mappings

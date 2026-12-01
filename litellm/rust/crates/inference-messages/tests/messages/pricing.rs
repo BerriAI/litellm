@@ -139,13 +139,13 @@ async fn a_stream_meter_settles_once_the_caller_read_the_stream(call: MessagesCa
     let Cost::Metered(meter) = ready.cost else {
         panic!("a stream is metered, got {:?}", ready.cost);
     };
-    assert_eq!(meter.settled(), None);
+    assert_eq!(meter.settled_cost(), None);
     let MessagesCallResponse::Stream { chunks, .. } = response else {
         panic!("a streamed call returns a stream");
     };
     let delivered: Vec<bytes::Bytes> = chunks.try_collect().await.unwrap();
     assert_eq!(delivered.concat(), STREAM.as_bytes());
-    assert_eq!(meter.settled().unwrap().receipt.total, 42.0);
+    assert_eq!(meter.settled_cost().unwrap().receipt.total, 42.0);
     let [call]: [PricedCall; 1] = pricing.0.lock().unwrap().clone().try_into().unwrap();
     assert_eq!(call.usage.output.text, 9);
     assert_eq!(call.response_model.as_deref(), Some(MODEL));

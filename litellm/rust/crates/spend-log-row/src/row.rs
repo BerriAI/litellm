@@ -307,8 +307,9 @@ impl Attribution<'_> {
             .map_or(&NONE, |payload| payload.metadata(field))
     }
 
-    fn hidden(&self, field: &str) -> &Value {
-        self.payload.map_or(&NONE, |payload| payload.hidden(field))
+    fn hidden_param(&self, field: &str) -> &Value {
+        self.payload
+            .map_or(&NONE, |payload| payload.hidden_param(field))
     }
 }
 
@@ -387,8 +388,8 @@ pub(crate) fn build(
     })
     .unwrap_or_default();
 
-    let litellm_overhead_time_ms = attribution.hidden("litellm_overhead_time_ms").clone();
-    let upstream_provider = match attribution.hidden("upstream_provider") {
+    let litellm_overhead_time_ms = attribution.hidden_param("litellm_overhead_time_ms").clone();
+    let upstream_provider = match attribution.hidden_param("upstream_provider") {
         provider @ Value::Str(_) => provider.clone(),
         _ => Value::None,
     };
@@ -539,7 +540,7 @@ pub(crate) fn build(
         "batch_successful_requests",
         "batch_failed_requests",
     ] {
-        clean.set(field, attribution.hidden(field).clone());
+        clean.set(field, attribution.hidden_param(field).clone());
     }
     clean.set(
         "mcp_tool_call_metadata",

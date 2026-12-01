@@ -51,7 +51,7 @@ pub(crate) async fn build<H: AuthHost>(
         Some(pending) => register(host, authorized, &pending, settings).await,
         None => {
             commit::apply(host, authorized.grants).await?;
-            finished(host, authorized.identity).await
+            check_budget_and_finish(host, authorized.identity).await
         }
     }
 }
@@ -133,7 +133,7 @@ async fn authorize<H: AuthHost>(
     provisioning: Option<Provisioning>,
 ) -> Result<Authorized<H::Rows>, Error> {
     let target = Target::from(request);
-    let caller = caller::caller(host, claims, settings).await?;
+    let caller = caller::resolve_caller(host, claims, settings).await?;
     policy.credential(&caller, &target)?;
     let info = match &caller.agent {
         Some(agent) => UserInfo {
@@ -167,7 +167,7 @@ async fn authorize<H: AuthHost>(
         .await?;
         return Ok(Authorized { identity, grants });
     }
-    let principal = principal(
+    let principal = resolve_jwt_principal(
         host,
         claims,
         caller,
@@ -258,7 +258,7 @@ async fn admin<H: AuthHost>(
     clippy::too_many_arguments,
     reason = "each stage input is read once, where `authorize_jwt` reads it"
 )]
-async fn principal<H: AuthHost>(
+async fn resolve_jwt_principal<H: AuthHost>(
     host: &H,
     claims: &Claims,
     caller: Caller<H::Rows>,
@@ -288,7 +288,8 @@ async fn principal<H: AuthHost>(
     .await?;
     let granting = agent::delegated_team(host, caller.agent.as_ref(), &claimed, settings).await?;
     policy.granting_team(granting.as_deref(), claimed.team_id.as_deref(), &target)?;
-    let (selected_team_id, selected_team) = team::selected(host, granting, &claimed).await?;
+    let (selected_team_id, selected_team) =
+        team::select_acting_team(host, granting, &claimed).await?;
     policy.team(selected_team_id.as_deref(), selected_team.as_ref(), &target)?;
 
     let org = org::read(host, claims, settings).await?;
@@ -311,7 +312,7 @@ async fn principal<H: AuthHost>(
     }
     let end_user_id = claims::end_user_id(claims, settings);
     let end_user = match end_user_id.as_deref().filter(|text| !text.is_empty()) {
-        Some(end_user_id) => Some(host.jwt_end_user(end_user_id).await?),
+        Some(end_user_id) => Some(host.find_jwt_end_user(end_user_id).await?),
         None => None,
     };
     let (org_id, org) = match org {
@@ -348,9 +349,9 @@ async fn principal<H: AuthHost>(
             if let Some(found) = &found {
                 policy.team(Some(&found.team.team_id), Some(&found.team), &target)?;
             }
-            joined(found)
+            to_joined_team(found)
         }
-        None => joined(
+        None => to_joined_team(
             team::single_team_fallback(host, user_teams, user_id.as_deref(), team_id_upsert)
                 .await?,
         ),
@@ -457,7 +458,7 @@ type JoinedTeam<R> = (
 );
 
 /// The team a fallback joined and the membership it loaded with it.
-fn joined<R: Rows>(found: Option<Joined<R>>) -> JoinedTeam<R> {
+fn to_joined_team<R: Rows>(found: Option<Joined<R>>) -> JoinedTeam<R> {
     match found {
         Some(joined) => (
             Some(joined.team.team_id.clone()),
@@ -469,12 +470,16 @@ fn joined<R: Rows>(found: Option<Joined<R>>) -> JoinedTeam<R> {
 }
 
 /// The identity, once the user's per-model budget allows the request. A proxy admin has none.
-async fn finished<H: AuthHost>(
+async fn check_budget_and_finish<H: AuthHost>(
     host: &H,
     identity: JwtIdentity<H::Rows>,
 ) -> Result<JwtOutcome<H::Rows>, Error> {
     if !identity.is_proxy_admin {
-        let user = identity.affiliation.holder.user().and_then(Named::stored);
+        let user = identity
+            .affiliation
+            .holder
+            .user()
+            .and_then(Named::as_stored);
         let user_id = identity.user_id.as_deref();
         user_model_budget(host, user, user_id, identity.team_id.as_deref()).await?;
     }
@@ -489,7 +494,10 @@ async fn user_model_budget<H: AuthHost>(
     team_id: Option<&str>,
 ) -> Result<(), Error> {
     match (user, user_id) {
-        (Some(user), Some(user_id)) => host.jwt_user_model_budget(user, user_id, team_id).await,
+        (Some(user), Some(user_id)) => {
+            host.check_jwt_user_model_budget(user, user_id, team_id)
+                .await
+        }
         _ => Ok(()),
     }
 }
@@ -508,14 +516,14 @@ async fn register<H: AuthHost>(
         mapping::remember_proxy_admin(host, pending, settings).await?;
         return Ok(JwtOutcome::Jwt(identity));
     }
-    let registration = mapping::registration(host, pending, &identity, settings).await?;
+    let registration = mapping::plan_registration(host, pending, &identity, settings).await?;
     let grants = grants.with(Grant::CreateKeyMapping(registration.clone()));
     let registered = match commit::apply(host, grants).await?.key_mapping {
-        Some(write) => mapping::registered(host, &registration, write, settings).await?,
+        Some(write) => mapping::load_registered_key(host, &registration, write, settings).await?,
         None => None,
     };
     let Some((mapped, minted)) = registered else {
-        return finished(host, identity).await;
+        return check_budget_and_finish(host, identity).await;
     };
     let jwt = MappedJwt {
         claims: identity.claims,
@@ -751,7 +759,7 @@ mod tests {
     #[tokio::test]
     async fn an_admin_header_team_the_host_declines_ends_the_call() {
         let host = ScriptedHost {
-            teams: HashMap::from([("t1", Err(Error::HostDeclined))]),
+            teams: HashMap::from([("t1", Err(Error::NeedsPython))]),
             users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
             ..host(json!({"sub": "u1", "scope": "litellm_proxy_admin"}))
         };
@@ -767,7 +775,7 @@ mod tests {
         let denial = authorize_with(&host, request, &settings, PROVISIONED)
             .await
             .unwrap_err();
-        assert_eq!(denial, Error::HostDeclined);
+        assert_eq!(denial, Error::NeedsPython);
     }
 
     #[tokio::test]

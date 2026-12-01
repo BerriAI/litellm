@@ -140,8 +140,8 @@ impl SpendLog {
     }
 
     /// The callback as one config's callback stage runs it.
-    pub(crate) fn registered(&self) -> Registered {
-        Registered::hosted(self.callback.clone(), self.host.clone())
+    pub(crate) fn to_registered(&self) -> Registered {
+        Registered::with_host(self.callback.clone(), self.host.clone())
     }
 
     /// Writes what is still queued, for up to [`DRAIN_DEADLINE`], once the gateway stops serving.

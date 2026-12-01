@@ -120,7 +120,7 @@ impl AuthStore {
     }
 
     /// The key the cache holds for `hash`.
-    pub async fn cached(&self, hash: &KeyHash) -> Option<KeyEntry> {
+    pub async fn find_cached_key(&self, hash: &KeyHash) -> Option<KeyEntry> {
         self.read(&object(hash)).await
     }
 
@@ -185,12 +185,16 @@ impl AuthStore {
 
     /// `get_team_object`: the cached team, else the database's, cached with `last_refreshed_at`
     /// set to the read time, like `cache_team_object`.
-    pub async fn team(&self, team_id: &str) -> Result<Option<TeamEntry>, Error> {
+    pub async fn find_team(&self, team_id: &str) -> Result<Option<TeamEntry>, Error> {
         let object = AuthObject::Team(team_id.to_owned());
         if let Some(team) = self.read(&object).await {
             return Ok(Some(team));
         }
-        let Some(team) = self.teams.team(team_id, Side::Read).await? else {
+        let Some(team) = self
+            .teams
+            .find_with_object_permission(team_id, Side::Read)
+            .await?
+        else {
             return Ok(None);
         };
         let team = TeamEntry {
@@ -203,12 +207,12 @@ impl AuthStore {
 
     /// `get_project_object`: the cached project, else the database's, cached with
     /// `last_refreshed_at` set to the read time, like `get_project_object`.
-    pub async fn project(&self, project_id: &str) -> Result<Option<ProjectEntry>, Error> {
+    pub async fn find_project(&self, project_id: &str) -> Result<Option<ProjectEntry>, Error> {
         let object = AuthObject::Project(project_id.to_owned());
         if let Some(project) = self.read(&object).await {
             return Ok(Some(project));
         }
-        let Some(project) = self.projects.project(project_id).await? else {
+        let Some(project) = self.projects.find_project(project_id).await? else {
             return Ok(None);
         };
         let project = ProjectEntry {
@@ -221,12 +225,12 @@ impl AuthStore {
 
     /// `get_team_object_by_alias`: the team cached under the alias, else the one row the database
     /// holds with it, cached under the alias and the team's id.
-    pub async fn team_by_alias(&self, alias: &str) -> Result<AliasMatch<TeamEntry>, Error> {
+    pub async fn find_team_by_alias(&self, alias: &str) -> Result<AliasMatch<TeamEntry>, Error> {
         let object = AuthObject::TeamAlias(alias.to_owned());
         if let Some(team) = self.read(&object).await {
             return Ok(AliasMatch::Found(team));
         }
-        let found = self.teams.team_by_alias(alias).await?;
+        let found = self.teams.find_team_by_alias(alias).await?;
         let AliasMatch::Found(team) = &found else {
             return Ok(found);
         };
@@ -237,12 +241,15 @@ impl AuthStore {
     }
 
     /// The budget-inclusive organization from the cache or the database, cached only when found.
-    pub async fn org(&self, organization_id: &str) -> Result<Option<OrganizationEntry>, Error> {
+    pub async fn find_org(
+        &self,
+        organization_id: &str,
+    ) -> Result<Option<OrganizationEntry>, Error> {
         let object = AuthObject::OrgWithBudget(organization_id.to_owned());
         if let Some(org) = self.read(&object).await {
             return Ok(Some(org));
         }
-        let read = self.organizations.organization(organization_id, true);
+        let read = self.organizations.find_organization(organization_id, true);
         let org =
             litellm_db::within(Some(self.lookup_deadline), async { Ok(read.await) }).await??;
         if let Some(org) = &org {
@@ -253,7 +260,7 @@ impl AuthStore {
 
     /// `get_team_membership`: the cached membership, or the cached word that there is none, else
     /// the database's answer, cached either way.
-    pub async fn team_membership(
+    pub async fn find_team_membership(
         &self,
         user_id: &str,
         team_id: &str,
@@ -269,7 +276,7 @@ impl AuthStore {
         }
         let membership = self
             .memberships
-            .team_membership(user_id, team_id, Side::Read)
+            .find_team_membership(user_id, team_id, Side::Read)
             .await?;
         let cached = membership
             .clone()
@@ -284,7 +291,7 @@ impl AuthStore {
     /// one cached under the id the sign-in names, else the one the database resolves the sign-in
     /// to. A user the sign-in would write to is not cached, so the write is still made by the
     /// pod that makes the sign-in, Python or [`Self::signed_in`].
-    pub async fn found(&self, sign_in: &SignIn) -> Result<Found, Error> {
+    pub async fn find_sign_in_user(&self, sign_in: &SignIn) -> Result<Found, Error> {
         let object = AuthObject::User(sign_in.user_id.clone());
         if let Some(user) = self.read::<UserEntry>(&object).await {
             return Ok(match self.owes_email(&user, sign_in) {
@@ -292,7 +299,7 @@ impl AuthStore {
                 false => Found::Settled(user),
             });
         }
-        let Some(user) = self.users.found(sign_in, Side::Read).await? else {
+        let Some(user) = self.users.find_by_sign_in(sign_in, Side::Read).await? else {
             return Ok(Found::Absent);
         };
         if owes_link(&user, sign_in) || self.owes_email(&user, sign_in) {
@@ -326,10 +333,10 @@ impl AuthStore {
         sign_in: &SignIn,
         upsert: bool,
     ) -> Result<Option<UserEntry>, Error> {
-        Box::pin(self.resolved(&self.users, sign_in, upsert)).await
+        Box::pin(self.find_or_create_user(&self.users, sign_in, upsert)).await
     }
 
-    async fn resolved(
+    async fn find_or_create_user(
         &self,
         users: &UserDatabase,
         sign_in: &SignIn,
@@ -387,7 +394,7 @@ impl AuthStore {
     /// An id the restricted ids leave out has no row or a row that restricts nothing, so a request
     /// that names such an end user costs no database read. A missing row is not cached, so a row
     /// created later is read on that end user's next request.
-    pub async fn end_user(&self, end_user_id: &str) -> EndUserRead {
+    pub async fn find_end_user(&self, end_user_id: &str) -> EndUserRead {
         let object = AuthObject::EndUser(end_user_id.to_owned());
         if let Some(end_user) = self.read::<EndUserEntry>(&object).await {
             return EndUserRead::Row(Box::new(end_user));
@@ -396,8 +403,8 @@ impl AuthStore {
         if restricted.is_some_and(|ids| !ids.iter().any(|id| id == end_user_id)) {
             return EndUserRead::NoRow;
         }
-        let row = self.end_users.end_user(end_user_id);
-        match self.bounded("end_user", row).await {
+        let row = self.end_users.find_end_user(end_user_id);
+        match self.bounded_db_lookup("end_user", row).await {
             Some(Some(end_user)) => {
                 self.write(&object, end_user.clone(), None).await;
                 EndUserRead::Row(Box::new(end_user))
@@ -428,8 +435,8 @@ impl AuthStore {
             }
         };
         let limit = i64::try_from(RESTRICTED_IDS_MAX + 1).unwrap_or(i64::MAX);
-        let listing = self.end_users.restricted_ids(limit);
-        match self.bounded("end_user_registry", listing).await {
+        let listing = self.end_users.find_restricted_ids(limit);
+        match self.bounded_db_lookup("end_user_registry", listing).await {
             Some(ids) if ids.len() > RESTRICTED_IDS_MAX => {
                 self.write(&object, RestrictedEndUsers::Overflow, None)
                     .await;
@@ -450,7 +457,7 @@ impl AuthStore {
 
     /// `bounded_db_lookup`: `read`, or `None` when it fails or does not answer within the
     /// deadline, so a database that stalls holds no request, and no lock, longer than that.
-    async fn bounded<T>(
+    async fn bounded_db_lookup<T>(
         &self,
         lookup: &'static str,
         read: impl Future<Output = Result<T, Error>>,
@@ -496,7 +503,7 @@ impl AuthStore {
         issuer: Option<&str>,
     ) -> Result<Option<KeyHash>, litellm_db::Error> {
         self.mappings
-            .mapped_token(claim_field, claim_value, issuer)
+            .find_mapped_token(claim_field, claim_value, issuer)
             .await
             .map(|token| token.map(KeyHash::new))
     }
@@ -587,10 +594,10 @@ mod tests {
             _ => None,
         };
 
-        let from_database = id_of(store.team_by_alias("alpha").await);
+        let from_database = id_of(store.find_team_by_alias("alpha").await);
         held.execute(r#"DELETE FROM "LiteLLM_TeamTable""#).await;
-        let by_alias = id_of(store.team_by_alias("alpha").await);
-        let by_id = store.team("team-1").await.unwrap();
+        let by_alias = id_of(store.find_team_by_alias("alpha").await);
+        let by_id = store.find_team("team-1").await.unwrap();
 
         assert_eq!(
             (from_database, by_alias, by_id.map(|team| team.team_alias)),
@@ -619,7 +626,7 @@ mod tests {
         held.execute(before).await;
         let store = store(&held);
         let read = async || {
-            let membership = store.team_membership("user-1", "team-1").await;
+            let membership = store.find_team_membership("user-1", "team-1").await;
             membership.unwrap().is_some()
         };
 
@@ -637,7 +644,11 @@ mod tests {
         held.insert_named("LiteLLM_UserTable", &json!({"user_id": "user-1"}))
             .await;
         let store = store(&held);
-        let read = async || match store.found(&SignIn::by_id("user-1")).await.unwrap() {
+        let read = async || match store
+            .find_sign_in_user(&SignIn::by_id("user-1"))
+            .await
+            .unwrap()
+        {
             Found::Settled(user) => Some(user.user_id),
             Found::Owing(_) | Found::Absent => None,
         };
@@ -674,7 +685,7 @@ mod tests {
     /// The spend of the row `store` reads for `end_user_id`, `None` when it reads no row, and
     /// an error when the database did not give it.
     async fn spend(store: &AuthStore, end_user_id: &str) -> Result<Option<f64>, ()> {
-        match store.end_user(end_user_id).await {
+        match store.find_end_user(end_user_id).await {
             EndUserRead::Row(end_user) => Ok(Some(end_user.spend)),
             EndUserRead::NoRow => Ok(None),
             EndUserRead::Unread => Err(()),

@@ -49,7 +49,7 @@ pub use limiter::{
 };
 pub use logged::{
     LoggedCall, LoggedObject, RESPONSES_WEBSOCKET_CALL_TYPE, Resolved, SettledModel, UsageObject,
-    aggregate_only, charged_tokens, reconciled,
+    aggregate_only, charged_tokens, resolve_reconciled_usage,
 };
 pub use ptu::{Ceiling, Usage, settlement_tokens};
 pub use refusal::{

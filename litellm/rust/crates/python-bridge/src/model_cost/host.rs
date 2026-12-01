@@ -29,7 +29,7 @@ fn call<'py>(
 }
 
 /// The row object every name in `names` shares, the owner first
-pub(crate) fn entry<'py>(
+pub(crate) fn build_entry<'py>(
     fields: Bound<'py, PyAny>,
     names: &[String],
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -54,7 +54,7 @@ pub(crate) fn resolve<'py>(
 }
 
 /// The row `registration` writes over `current`
-pub(crate) fn merged<'py>(
+pub(crate) fn merge_registration<'py>(
     current: Option<&Bound<'py, PyAny>>,
     landing: &Landing<'py>,
     registration: &Bound<'py, PyAny>,
@@ -67,7 +67,7 @@ pub(crate) fn merged<'py>(
 }
 
 /// The registration kept for a key: `registration` merged into the one kept before it
-pub(crate) fn kept<'py>(
+pub(crate) fn merge_kept_registration<'py>(
     previous: Option<&Bound<'py, PyDict>>,
     registration: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -107,7 +107,7 @@ pub(crate) struct GenerationRead<'py> {
 }
 
 /// The cost map behind `litellm.model_cost`
-pub(crate) fn inputs(py: Python<'_>) -> PyResult<Bound<'_, super::NativeModelCostMap>> {
+pub(crate) fn inputs(py: Python<'_>) -> PyResult<Bound<'_, super::ModelCostMap>> {
     Ok(call(py, "inputs", ())?.cast_into()?)
 }
 
@@ -119,7 +119,7 @@ pub(crate) fn known_names(py: Python<'_>) -> PyResult<KnownNames> {
     })
 }
 
-pub(crate) fn published(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+pub(crate) fn find_published_table(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     Ok(call(py, "published", ())?.cast_into::<PyDict>()?)
 }
 

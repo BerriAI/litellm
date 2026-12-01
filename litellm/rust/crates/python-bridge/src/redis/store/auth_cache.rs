@@ -5,23 +5,23 @@ use litellm_redis_store::auth_cache::{AuthCache, AuthObject, Settings, TeamRoste
 use pyo3::prelude::*;
 
 use super::{
-    NativePending, PyNumber, kind_error, pending, redis_async, redis_sync, remote,
-    request::{NativeRequestRedis, NativeSend},
+    PyNumber, RustPending, kind_error, pending, redis_async, redis_sync, remote,
+    request::{PyRequestRedis, RustSend},
     ttl,
     value::PyValue,
 };
-use crate::redis::client::NativeRedisClient;
+use crate::redis::client::PyRedisClient;
 
 fn values(values: Vec<Option<Value>>) -> Vec<Option<PyValue>> {
     values.into_iter().map(|value| value.map(PyValue)).collect()
 }
 
 /// A request's reference to the indexed roster of the cached team it read.
-#[pyclass(frozen, name = "NativeTeamRoster")]
-pub(crate) struct NativeTeamRoster(TeamRoster);
+#[pyclass(frozen, name = "RustTeamRoster")]
+pub(crate) struct RustTeamRoster(TeamRoster);
 
 #[pymethods]
-impl NativeTeamRoster {
+impl RustTeamRoster {
     fn member(&self, py: Python<'_>, user_id: &str) -> Option<PyValue> {
         py.detach(|| self.0.member(user_id)).map(PyValue)
     }
@@ -245,17 +245,17 @@ impl PyAuthObject {
     }
 }
 
-/// `UserApiKeyCache`, always native: memory only until `attach` adds Redis. The sync methods back `DualCache`'s sync
+/// `UserApiKeyCache`, always Rust: memory only until `attach` adds Redis. The sync methods back `DualCache`'s sync
 /// API and block with the GIL released, like redis-py's sync client.
-#[pyclass(frozen, name = "NativeAuthCache")]
-pub(crate) struct NativeAuthCache(pub(super) Arc<AuthCache>);
+#[pyclass(frozen, name = "AuthCache")]
+pub(crate) struct PyAuthCache(pub(super) Arc<AuthCache>);
 
 #[pymethods]
-impl NativeAuthCache {
+impl PyAuthCache {
     #[new]
     #[pyo3(signature = (client, *, memory_entries, memory_ttl_seconds = None))]
     fn new(
-        client: Option<PyRef<'_, NativeRedisClient>>,
+        client: Option<PyRef<'_, PyRedisClient>>,
         memory_entries: usize,
         memory_ttl_seconds: Option<f64>,
     ) -> PyResult<Self> {
@@ -269,7 +269,7 @@ impl NativeAuthCache {
     }
 
     /// Adds the Redis tier and keeps memory; `false` when one was already attached.
-    fn attach(&self, client: PyRef<'_, NativeRedisClient>) -> bool {
+    fn attach(&self, client: PyRef<'_, PyRedisClient>) -> bool {
         self.0.attach(remote(&client))
     }
 
@@ -284,7 +284,7 @@ impl NativeAuthCache {
         &self,
         py: Python<'py>,
         key: PyAuthObject,
-        request: Option<&NativeRequestRedis>,
+        request: Option<&PyRequestRedis>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
         let request = request.map(|request| request.0.clone());
@@ -324,7 +324,7 @@ impl NativeAuthCache {
         key: PyAuthObject,
         value: PyValue,
         ttl_seconds: Option<f64>,
-        request: Option<&NativeRequestRedis>,
+        request: Option<&PyRequestRedis>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
         let ttl = ttl(ttl_seconds)?;
@@ -341,7 +341,7 @@ impl NativeAuthCache {
         key: PyAuthObject,
         value: PyValue,
         ttl_seconds: Option<f64>,
-        request: Option<&NativeRequestRedis>,
+        request: Option<&PyRequestRedis>,
     ) -> PyResult<()> {
         let store = self.0.clone();
         let ttl = ttl(ttl_seconds)?;
@@ -367,7 +367,7 @@ impl NativeAuthCache {
         lease: Option<String>,
         value: PyValue,
         ttl_seconds: Option<f64>,
-        request: Option<&NativeRequestRedis>,
+        request: Option<&PyRequestRedis>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
         let ttl = ttl(ttl_seconds)?;
@@ -388,8 +388,8 @@ impl NativeAuthCache {
         key: PyAuthObject,
         value: PyValue,
         ttl_seconds: Option<f64>,
-        send: &NativeSend,
-    ) -> PyResult<NativePending> {
+        send: &RustSend,
+    ) -> PyResult<RustPending> {
         let written = self
             .0
             .declare_set(send.send(), &key.0, value.0, ttl(ttl_seconds)?)
@@ -402,7 +402,7 @@ impl NativeAuthCache {
         ))
     }
 
-    fn declare_delete(&self, key: String, send: &NativeSend) -> PyResult<NativePending> {
+    fn declare_delete(&self, key: String, send: &RustSend) -> PyResult<RustPending> {
         let deleted = self
             .0
             .declare_delete(send.send(), &key)
@@ -421,7 +421,7 @@ impl NativeAuthCache {
         py: Python<'py>,
         entries: Vec<(PyAuthObject, PyValue)>,
         ttl_seconds: Option<f64>,
-        request: Option<&NativeRequestRedis>,
+        request: Option<&PyRequestRedis>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
         let entries = entries
@@ -440,7 +440,7 @@ impl NativeAuthCache {
         &self,
         py: Python<'py>,
         entries: Vec<(PyAuthObject, PyValue, Option<f64>)>,
-        send: &NativeSend,
+        send: &RustSend,
     ) -> PyResult<Bound<'py, PyAny>> {
         let entries = entries
             .into_iter()
@@ -474,7 +474,7 @@ impl NativeAuthCache {
 
     /// One `MGET` of keys the caller found missing in memory, on the batch `send` picks; `None`
     /// without Redis.
-    fn get_many(&self, keys: Vec<PyAuthObject>, send: &NativeSend) -> Option<NativePending> {
+    fn get_many(&self, keys: Vec<PyAuthObject>, send: &RustSend) -> Option<RustPending> {
         let keys: Vec<AuthObject> = keys.into_iter().map(|key| key.0).collect();
         let read = self.0.get_many(send.send(), &keys)?;
         Some(pending("async_batch_get_cache", kind_error, read, values))
@@ -500,15 +500,15 @@ impl NativeAuthCache {
         &self,
         py: Python<'py>,
         key: PyAuthObject,
-        request: Option<&NativeRequestRedis>,
+        request: Option<&PyRequestRedis>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
         let request = request.map(|request| request.0.clone());
         redis_async(py, "async_get_cache", kind_error, async move {
             Ok(store
-                .team_snapshot(request.as_ref(), &key.0)
+                .get_team_snapshot(request.as_ref(), &key.0)
                 .await?
-                .map(|(value, roster)| (PyValue(value), roster.map(NativeTeamRoster))))
+                .map(|(value, roster)| (PyValue(value), roster.map(RustTeamRoster))))
         })
     }
 
@@ -519,13 +519,13 @@ impl NativeAuthCache {
         key: PyAuthObject,
         fields: Option<Vec<String>>,
         user_id: Option<String>,
-        request: Option<&NativeRequestRedis>,
+        request: Option<&PyRequestRedis>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.0.clone();
         let request = request.map(|request| request.0.clone());
         redis_async(py, "async_get_cache", kind_error, async move {
             Ok(store
-                .team_fields(
+                .get_team_fields(
                     request.as_ref(),
                     &key.0,
                     fields.as_deref(),

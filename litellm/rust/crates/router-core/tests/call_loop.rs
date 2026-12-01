@@ -138,12 +138,12 @@ impl std::ops::Deref for RecordingCache {
 }
 
 impl RouterCache for RecordingCache {
-    async fn cooldowns(
+    async fn get_cooldowns(
         &self,
         ids: &[String],
     ) -> Result<Vec<Option<CooldownValue>>, litellm_cache::Error> {
         self.cooldown_reads.lock().push(ids.to_vec());
-        let stored = self.inner.cooldowns(ids).await?;
+        let stored = self.inner.get_cooldowns(ids).await?;
         let held = self.held.lock();
         Ok(ids
             .iter()
@@ -183,8 +183,8 @@ impl RouterCache for RecordingCache {
         self.inner.add_request(window).await
     }
 
-    async fn usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
-        self.inner.usage(window).await
+    async fn get_usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
+        self.inner.get_usage(window).await
     }
 
     async fn health_states(&self) -> Result<HashMap<String, HealthState>, litellm_cache::Error> {
@@ -192,8 +192,8 @@ impl RouterCache for RecordingCache {
         self.inner.health_states().await
     }
 
-    async fn outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
-        self.inner.outcomes(id).await
+    async fn get_outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
+        self.inner.get_outcomes(id).await
     }
 
     async fn count_success(&self, id: &str) -> Result<(), litellm_cache::Error> {
@@ -300,7 +300,7 @@ impl RouterHost for ScriptedHost {
         }
     }
 
-    async fn pre_call_facts(
+    async fn find_pre_call_facts(
         &self,
         _ctx: &RoutingContext<'_>,
         _candidates: &[Arc<Deployment>],
@@ -308,7 +308,7 @@ impl RouterHost for ScriptedHost {
         Ok(self.pre_call_facts.clone())
     }
 
-    async fn callback_filters(
+    async fn filter_deployments_by_callbacks(
         &self,
         ctx: &RoutingContext<'_>,
         candidates: Vec<Arc<Deployment>>,
@@ -979,7 +979,7 @@ impl RouterHost for SteppedHost {
         Ok(candidates)
     }
 
-    async fn pre_call_facts(
+    async fn find_pre_call_facts(
         &self,
         _ctx: &RoutingContext<'_>,
         _candidates: &[Arc<Deployment>],
@@ -1358,8 +1358,12 @@ async fn a_deferred_attempt_counts_its_request_and_tokens_but_no_success(
         .await
         .unwrap();
     let deployment = router.registry().deployment("a1").unwrap();
-    let successes = host.cache.outcomes("a1").await.unwrap().successes;
-    let usage = router.health().usage(&deployment).await.unwrap();
+    let successes = host.cache.get_outcomes("a1").await.unwrap().successes;
+    let usage = router
+        .health()
+        .read_minute_usage(&deployment)
+        .await
+        .unwrap();
     assert_eq!((successes, usage), expected);
 }
 
@@ -1407,7 +1411,14 @@ async fn usage_counts_for_a_deployment_that_tracks_it(
         .await
         .unwrap();
     let deployment = router.registry().deployment("a1").unwrap();
-    assert_eq!(router.health().usage(&deployment).await.unwrap(), expected);
+    assert_eq!(
+        router
+            .health()
+            .read_minute_usage(&deployment)
+            .await
+            .unwrap(),
+        expected
+    );
 }
 
 /// A stream end's report of a wildcard deployment counts under the model the route filled, the
@@ -1431,7 +1442,7 @@ async fn a_reported_success_keeps_the_filled_wildcard_model() {
     let minute = current_minute(std::time::SystemTime::now());
     let tokens = |model: &str| {
         host.cache
-            .counted(&UsageWindow {
+            .usage_counts(&UsageWindow {
                 deployment_id: "w1".to_owned(),
                 model: model.to_owned(),
                 minute: minute.clone(),
@@ -1470,8 +1481,12 @@ async fn a_failed_attempt_counts_its_request_only_when_its_callback_ran(
     let router = router(config, json!({"num_retries": 0}), host.clone());
     let _ = router.call(Op::from("acompletion"), request()).await;
     let deployment = router.registry().deployment("a1").unwrap();
-    let usage = router.health().usage(&deployment).await.unwrap();
-    let counted = host.cache.outcomes("a1").await.unwrap().fails;
+    let usage = router
+        .health()
+        .read_minute_usage(&deployment)
+        .await
+        .unwrap();
+    let counted = host.cache.get_outcomes("a1").await.unwrap().fails;
     assert_eq!((usage.1, counted), (requests, fails));
 }
 
@@ -1495,7 +1510,14 @@ async fn a_failed_attempt_on_a_billed_answer_counts_its_tokens_with_its_request(
     let router = router(config, json!({"num_retries": 0}), host.clone());
     let _ = router.call(Op::from("aimage_generation"), request()).await;
     let deployment = router.registry().deployment("a1").unwrap();
-    assert_eq!(router.health().usage(&deployment).await.unwrap(), (1110, 1));
+    assert_eq!(
+        router
+            .health()
+            .read_minute_usage(&deployment)
+            .await
+            .unwrap(),
+        (1110, 1)
+    );
 }
 
 #[rstest]
@@ -1534,8 +1556,12 @@ async fn a_reported_failure_counts_its_request_when_asked(
         .await
         .unwrap();
     let deployment = router.registry().deployment("a1").unwrap();
-    let fails = host.cache.outcomes("a1").await.unwrap().fails;
-    let usage = router.health().usage(&deployment).await.unwrap();
+    let fails = host.cache.get_outcomes("a1").await.unwrap().fails;
+    let usage = router
+        .health()
+        .read_minute_usage(&deployment)
+        .await
+        .unwrap();
     assert_eq!((fails, usage.1), (1, requests));
 }
 
@@ -5681,7 +5707,7 @@ async fn a_deployment_past_a_declared_limit_is_refused_without_an_attempt_or_a_r
             format!("Model rate limit exceeded. {over}"),
         )
     );
-    assert_eq!(host.cache.outcomes("p1").await.unwrap().successes, 1);
+    assert_eq!(host.cache.get_outcomes("p1").await.unwrap().successes, 1);
     assert_eq!(host.retries(), 0);
 }
 
@@ -5731,7 +5757,14 @@ async fn a_refused_request_counts_against_no_usage_window() {
         .unwrap_err();
 
     let deployment = router.registry().deployment("p1").unwrap();
-    assert_eq!(router.health().usage(&deployment).await.unwrap(), (10, 1));
+    assert_eq!(
+        router
+            .health()
+            .read_minute_usage(&deployment)
+            .await
+            .unwrap(),
+        (10, 1)
+    );
 }
 
 /// `async_routing_strategy_pre_call_checks` cools a refused deployment down with
@@ -5763,8 +5796,8 @@ async fn a_refused_deployment_cools_down_for_the_routers_cooldown_time_and_count
         .active_cooldowns(&ids.map(str::to_owned))
         .await
         .unwrap();
-    let fails = host.cache.outcomes("p1").await.unwrap().fails
-        + host.cache.outcomes("p2").await.unwrap().fails;
+    let fails = host.cache.get_outcomes("p1").await.unwrap().fails
+        + host.cache.get_outcomes("p2").await.unwrap().fails;
     assert_eq!(
         (
             cooled
@@ -5815,7 +5848,7 @@ async fn a_refused_deployment_with_a_sibling_is_retried_on_the_sibling() {
     assert_eq!(
         (
             served.is_ok(),
-            host.cache.outcomes("p2").await.unwrap().successes,
+            host.cache.get_outcomes("p2").await.unwrap().successes,
             cooled.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
             host.retries(),
         ),
@@ -5846,7 +5879,7 @@ async fn a_group_past_every_limit_is_refused_once_per_deployment() {
         .await
         .unwrap();
     let refused_with = match ended {
-        Err(error) if error.refused().is_some() => {
+        Err(error) if error.as_refused().is_some() => {
             error.attempt().and_then(|failure| failure.status)
         }
         _ => None,
