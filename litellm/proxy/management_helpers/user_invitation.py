@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final
 
@@ -5,25 +6,31 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.proxy._types import CommonProxyErrors, InvitationNew, UserAPIKeyAuth
+from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
+from litellm.proxy.management_helpers.audit_logs import is_audit_logging_enabled, track_audit_task
 
 _FOREIGN_KEY_FAILURE: Final = "Foreign key constraint failed on the field"
 _INVITER_FOREIGN_KEYS: Final = ("LiteLLM_InvitationLink_created_by_fkey", "LiteLLM_InvitationLink_updated_by_fkey")
 
 if TYPE_CHECKING:
-    from prisma.models import LiteLLM_InvitationLink
+    from prisma.models import LiteLLM_InvitationLink, LiteLLM_UserTable
 
+    from litellm.proxy.db.prisma_client import PrismaTransaction
     from litellm.proxy.utils import PrismaClient
+
+
+async def _create_user_if_missing(transaction: "PrismaTransaction", user_id: str) -> "LiteLLM_UserTable | None":
+    if await transaction.litellm_usertable.find_unique(where={"user_id": user_id}) is not None:
+        return None
+    return await transaction.litellm_usertable.create(data={"user_id": user_id})
 
 
 async def _insert_invitation(
     prisma_client: "PrismaClient", invitee: str, inviter: str, creates_inviter: bool, current_time: datetime
-) -> "LiteLLM_InvitationLink":
+) -> "tuple[LiteLLM_InvitationLink, LiteLLM_UserTable | None]":
     async with prisma_client.db.tx() as transaction:
-        if creates_inviter:
-            await transaction.litellm_usertable.upsert(
-                where={"user_id": inviter}, data={"create": {"user_id": inviter}, "update": {}}
-            )
-        return await transaction.litellm_invitationlink.create(
+        created_inviter: Final = await _create_user_if_missing(transaction, inviter) if creates_inviter else None
+        invitation: Final = await transaction.litellm_invitationlink.create(
             data={
                 "user_id": invitee,
                 "created_at": current_time,
@@ -33,11 +40,12 @@ async def _insert_invitation(
                 "updated_by": inviter,
             }
         )
+        return invitation, created_inviter
 
 
 async def _insert_invitation_after_any_concurrent_inviter_insert(
     prisma_client: "PrismaClient", invitee: str, inviter: str, creates_inviter: bool, current_time: datetime
-) -> "LiteLLM_InvitationLink":
+) -> "tuple[LiteLLM_InvitationLink, LiteLLM_UserTable | None]":
     from prisma.errors import UniqueViolationError
 
     try:
@@ -63,7 +71,7 @@ async def create_invitation_for_user(
 
     inviter: Final = user_api_key_dict.user_id or litellm_proxy_admin_name
     try:
-        return await _insert_invitation_after_any_concurrent_inviter_insert(
+        invitation, created_inviter = await _insert_invitation_after_any_concurrent_inviter_insert(
             prisma_client,
             data.user_id,
             inviter,
@@ -88,3 +96,18 @@ async def create_invitation_for_user(
                 },
             )
         raise HTTPException(status_code=500, detail={"error": message})
+
+    if created_inviter is not None and is_audit_logging_enabled():
+        track_audit_task(
+            asyncio.create_task(
+                UserManagementEventHooks.create_internal_user_audit_log(
+                    user_id=inviter,
+                    action="created",
+                    litellm_changed_by=user_api_key_dict.user_id,
+                    user_api_key_dict=user_api_key_dict,
+                    litellm_proxy_admin_name=litellm_proxy_admin_name,
+                    after_value=created_inviter.model_dump_json(exclude_none=True),
+                )
+            )
+        )
+    return invitation
