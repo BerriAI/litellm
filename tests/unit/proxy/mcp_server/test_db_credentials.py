@@ -67,7 +67,7 @@ def _set_salt_key(monkeypatch):
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"encryption_algorithm": "xsalsa20-poly1305"})
 
 
-def _make_prisma_with_existing(row):
+def _make_prisma_with_existing(row: MagicMock | None) -> MagicMock:
     """Build a MagicMock prisma_client whose user-credentials table returns ``row``
     for find_unique and behaves async-correctly for upsert/find_many."""
     prisma = MagicMock()
@@ -1983,7 +1983,9 @@ async def test_unverified_legacy_cache_cannot_bypass_enforcement(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", ["native", "legacy"])
 @pytest.mark.parametrize("capability", [None, False])
-async def test_saved_cimd_grant_refreshes_from_encrypted_storage_on_a_fresh_replica(monkeypatch, respx_mock, owner, capability):
+async def test_saved_cimd_grant_refreshes_from_encrypted_storage_on_a_fresh_replica(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: "MockRouter", owner: str, capability: bool | None
+) -> None:
     from urllib.parse import parse_qs
 
     from litellm.proxy import proxy_server
@@ -2012,7 +2014,7 @@ async def test_saved_cimd_grant_refreshes_from_encrypted_storage_on_a_fresh_repl
 
     update_many: Final = prisma.db.litellm_mcpusercredentials.update_many
 
-    async def read_row(**kwargs):
+    async def read_row(**kwargs: object) -> SimpleNamespace:
         credential_b64: Final[str] = (
             update_many.await_args.kwargs["data"]["credential_b64"]
             if update_many.await_count

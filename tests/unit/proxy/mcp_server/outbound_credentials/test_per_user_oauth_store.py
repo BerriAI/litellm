@@ -61,10 +61,10 @@ async def test_credential_persistence_preserves_known_and_unknown_scopes(credent
 )
 async def test_native_refresh_persists_actual_grant_through_storage_adapter(
     credentials_prisma: SimpleNamespace,
-    prior_scopes,
-    response_scope,
-    expected,
-):
+    prior_scopes: tuple[str, ...],
+    response_scope: str | None,
+    expected: list[str],
+) -> None:
     from litellm.proxy.mcp_server.db import (
         get_user_oauth_credential,
         record_oauth_scope_refusal,

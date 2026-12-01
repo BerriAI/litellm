@@ -1,5 +1,7 @@
 """Tests for the authorization_code refresher: the refresh_token grant, parsing, and persist."""
 
+from collections.abc import Awaitable, Callable
+
 import pytest
 
 from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import (
@@ -50,7 +52,9 @@ def _endpoint(body, sink=None):
     return post
 
 
-def _recording_persist(sink):
+def _recording_persist(
+    sink: list[tuple[str, str, str, str | None, int | None, tuple[str, ...] | None]],
+) -> Callable[..., Awaitable[None]]:
     async def persist(
         user_id: str,
         server_id: str,
