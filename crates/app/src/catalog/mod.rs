@@ -7,7 +7,7 @@ use std::sync::Arc;
 use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_ports::config::DeploymentRow;
-use litellm_ports::provider::{PriceLookup, ProviderId, priced_at_or, upstream_model_of};
+use litellm_ports::provider::{PriceLookup, ProviderId, upstream_model_of};
 
 use crate::config::SnapshotHandle;
 
@@ -50,11 +50,24 @@ impl PriceLookup for SnapshotPrices {
         if active.id != version.catalog {
             return None;
         }
-        let markup = snapshot.adjustment_for(
-            provider.0.as_str(),
-            None,
-            priced_at_or(jiff::Timestamp::now()),
-        );
+        snapshot
+            .entry_for(None, provider.0.as_str(), model, None)
+            .map(Arc::new)
+    }
+
+    fn model_at(
+        &self,
+        version: &PriceVersion,
+        provider: &ProviderId,
+        model: &str,
+        at: jiff::Timestamp,
+    ) -> Option<Arc<CatalogEntry>> {
+        let snapshot = self.snapshot.load();
+        let active = snapshot.global.active_catalog.as_ref()?;
+        if active.id != version.catalog {
+            return None;
+        }
+        let markup = snapshot.adjustment_for(provider.0.as_str(), None, at);
         snapshot
             .entry_for(None, provider.0.as_str(), model, markup)
             .map(Arc::new)
@@ -66,26 +79,17 @@ impl PriceLookup for SnapshotPrices {
         row: &DeploymentRow,
         provider: &ProviderId,
         model: &str,
+        at: jiff::Timestamp,
     ) -> Option<Arc<CatalogEntry>> {
         let snapshot = self.snapshot.load();
         let active = snapshot.global.active_catalog.as_ref()?;
         if active.id != version.catalog {
             return None;
         }
-        let entry = lookup(
-            snapshot.catalog_for(row.owner_org)?,
-            provider.0.as_str(),
-            model,
-        )?;
-        let adjustment = snapshot.adjustment_for(
-            &row.provider,
-            Some(row.model_group_id),
-            priced_at_or(jiff::Timestamp::now()),
-        );
-        Some(Arc::new(match adjustment {
-            Some(markup) => entry.clone().with_markup(markup),
-            None => entry.clone(),
-        }))
+        let markup = snapshot.adjustment_for(&row.provider, Some(row.model_group_id), at);
+        snapshot
+            .entry_for(row.owner_org, provider.0.as_str(), model, markup)
+            .map(Arc::new)
     }
 }
 

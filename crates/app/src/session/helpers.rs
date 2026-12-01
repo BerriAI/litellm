@@ -312,10 +312,11 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
         let deployment = decision.deployment.clone();
         let snapshot = svc.snapshot.load();
         let price = price_version(&snapshot)?;
+        let priced_at = svc.clock.now();
         let entry = snapshot.priced_entry(
             &deployment,
             &upstream_model_of(&deployment, requested.captured.as_deref()),
-            svc.clock.now(),
+            priced_at,
         );
         let prices = entry
             .as_ref()
@@ -336,7 +337,7 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
         let ctx = TurnCtx {
             prices: &prices,
             adjustments: &adjustments,
-            at: svc.clock.now(),
+            at: priced_at,
             context_tokens: Some(0),
             max_turn_window: Duration::from_secs(secs),
             audio_tokens_per_second: self.cfg.audio_tokens_per_second,
@@ -363,7 +364,13 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
             part_index: 0,
             slot: Slot::PRIMARY,
         };
-        let plan = call_plan(&requested, &deployment, key, call_bound, unboundable);
+        let plan = call_plan(
+            &requested,
+            &deployment,
+            key,
+            (call_bound, priced_at),
+            unboundable,
+        );
         let mut ticket = match svc
             .admission
             .admit(principal, AdmissionShape::WEBRTC_CALL, plan)
@@ -469,7 +476,7 @@ fn call_plan(
     requested: &ResolvedModel,
     deployment: &DeploymentRow,
     key: OperationKey,
-    bound: UpperBound,
+    (bound, priced_at): (UpperBound, jiff::Timestamp),
     unboundable: Option<Unboundable>,
 ) -> CallPlan {
     CallPlan {
@@ -501,6 +508,7 @@ fn call_plan(
             contract: SettlementContract::Metered,
             charge: ChargePolicy::Billable,
             bound,
+            priced_at,
         }],
         admit_effects: Vec::new(),
     }

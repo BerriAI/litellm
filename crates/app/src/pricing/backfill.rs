@@ -201,7 +201,8 @@ struct Held {
 impl Held {
     /// The entry that prices `model` for an event of `candidate`, as settlement under this version
     /// would: the organization's entry over the gateway-wide one for a private deployment, with
-    /// the cost adjustment in force at the event's time laid over the rates.
+    /// the cost adjustment in force when the operation was priced (its recorded instant, else the
+    /// event's time) laid over the rates.
     fn entry(
         &self,
         candidate: &BackfillCandidate,
@@ -223,8 +224,11 @@ impl Held {
             (None, None) => return None,
         };
         if let Some(markup) =
-            self.adjustments
-                .resolve(provider, candidate.model_group, candidate.at.event_at)
+            self.adjustments.resolve(
+                provider,
+                candidate.model_group,
+                candidate.priced_at.unwrap_or(candidate.at.event_at),
+            )
         {
             entry.adjustments = entry.adjustments.with_markup(markup);
         }

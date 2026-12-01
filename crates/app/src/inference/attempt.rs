@@ -558,7 +558,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             snapshot,
             resume.map_or(&f.frozen, |resume| &resume.frozen),
             f.price,
-            f.priced_at,
             std::slice::from_ref(deployment),
             target.captured.as_deref(),
         );
@@ -1133,11 +1132,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         deployment: &DeploymentRow,
         captured: Option<&str>,
     ) -> OwnedPricing {
-        // The adjustment is the one the call was bounded under, pinned at its freeze.
+        // The adjustment is the one the call was bounded under: the instant its operation persists.
         let entry = f.snapshot.priced_entry(
             deployment,
             &upstream_model_of(deployment, captured),
-            f.priced_at,
+            f.frozen.priced_at,
         );
         OwnedPricing::new(entry.as_ref(), event_at, f.price)
     }
@@ -1712,7 +1711,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 &f.snapshot,
                 &f.frozen,
                 f.price,
-                f.priced_at,
                 std::slice::from_ref(deployment),
                 f.requested.captured.as_deref(),
             );

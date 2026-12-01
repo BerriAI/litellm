@@ -731,10 +731,11 @@ impl AsyncJobPoller {
         finalized: &Finalized,
     ) -> Result<litellm_ports::billing::SettleItem, BillingError> {
         let snapshot = self.snapshot.load();
+        // The job settles under the adjustment its bound was priced under, whenever it is polled.
         let entry = snapshot.priced_entry(
             &open.deployment,
             &open.deployment.upstream_model,
-            claim.facts.event_at,
+            claim.facts.priced_at.unwrap_or(claim.facts.event_at),
         );
         let owned = OwnedPricing::new(
             entry.as_ref(),

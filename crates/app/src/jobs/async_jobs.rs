@@ -556,7 +556,7 @@ impl JobAdmission {
     /// bound when the units are priced, else a zero bound the hard budgets refuse.
     pub(crate) fn for_service(
         bound: Result<UpperBound, Unboundable>,
-        version: PriceVersion,
+        (version, priced_at): (PriceVersion, Timestamp),
         metadata: Value,
     ) -> JobAdmission {
         let (bound, unboundable) = match bound {
@@ -573,6 +573,7 @@ impl JobAdmission {
         JobAdmission {
             bound,
             unboundable,
+            priced_at,
             input: InputTokens {
                 uncached: 0,
                 cache_read: 0,
@@ -712,6 +713,9 @@ impl JobAccess {
 #[derive(Debug, Clone)]
 pub struct JobAdmission {
     pub bound: UpperBound,
+    /// The instant the bound was priced at, recorded on the job's operation: the settlement of the
+    /// job, whenever its poller reaches it, resolves the cost adjustment at it (§8.8).
+    pub priced_at: Timestamp,
     pub unboundable: Option<Unboundable>,
     pub input: InputTokens,
     pub max_output: u64,
@@ -916,6 +920,7 @@ impl AsyncJobService {
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
                 bound: admission.bound,
+                priced_at: admission.priced_at,
             }],
             admit_effects: admission.effects,
         };
@@ -937,7 +942,7 @@ impl AsyncJobService {
         let pricing_entry =
             self.snapshot
                 .load()
-                .priced_entry(&deployment, &deployment.upstream_model, event_at);
+                .priced_entry(&deployment, &deployment.upstream_model, admission.priced_at);
         let owned = OwnedPricing::new(pricing_entry.as_ref(), event_at, price);
         let credentials = match self.access.credentials.resolve(deployment, None).await {
             Ok(credentials) => credentials,

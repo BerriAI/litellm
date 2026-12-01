@@ -247,6 +247,9 @@ pub struct PlannedOp {
     pub contract: SettlementContract,
     pub charge: ChargePolicy,
     pub bound: UpperBound,
+    /// The instant the bound was priced at, which the settlement resolves the cost adjustment at
+    /// too (§8.8).
+    pub priced_at: jiff::Timestamp,
 }
 
 /// What step 2 froze for one call (§4.2): the served model group and deployment, the request's
@@ -2119,6 +2122,7 @@ fn spec(op: &PlannedOp, plan: &CallPlan) -> OperationSpec {
         contract: op.contract,
         charge: op.charge,
         bound: op.bound.clone(),
+        priced_at: op.priced_at,
     }
 }
 
@@ -2137,6 +2141,7 @@ fn spec_for_tool(op: &PlannedOp, server: McpServerId) -> OperationSpec {
         contract: op.contract,
         charge: op.charge,
         bound: op.bound.clone(),
+        priced_at: op.priced_at,
     }
 }
 

@@ -117,7 +117,7 @@ fn search_plan(
     deployment: &DeploymentRow,
     store: VectorStoreId,
     key: OperationKey,
-    bound: UpperBound,
+    (bound, priced_at): (UpperBound, jiff::Timestamp),
     unboundable: Option<Unboundable>,
 ) -> CallPlan {
     CallPlan {
@@ -149,6 +149,7 @@ fn search_plan(
             contract: SettlementContract::Metered,
             charge: ChargePolicy::Billable,
             bound,
+            priced_at,
         }],
         admit_effects: Vec::new(),
     }
@@ -274,10 +275,12 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
         let svc = &*self.svc;
         let snapshot = svc.snapshot.load();
         let price = price_version(&snapshot)?;
+        // One instant prices the call: the entry the bound and the settlement share is resolved at it.
+        let priced_at = svc.clock.now();
         let entry = snapshot.priced_entry(
             &deployment,
             &upstream_model_of(&deployment, None),
-            svc.clock.now(),
+            priced_at,
         );
         let prices = entry
             .as_ref()
@@ -288,7 +291,7 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             .map(|e| e.lowered.adjustments.clone())
             .unwrap_or_default();
         let ctx = PricingContext {
-            at: svc.clock.now(),
+            at: priced_at,
             explicit_cache: false,
             price_version: price,
         };
@@ -302,7 +305,14 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             part_index: 0,
             slot: Slot::PRIMARY,
         };
-        let plan = search_plan(group, &deployment, store, key, bound, unboundable);
+        let plan = search_plan(
+            group,
+            &deployment,
+            store,
+            key,
+            (bound, priced_at),
+            unboundable,
+        );
         let mut ticket = svc
             .admission
             .admit(p, AdmissionShape::VECTOR_STORE_SEARCH, plan)

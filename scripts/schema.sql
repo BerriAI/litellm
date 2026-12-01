@@ -724,6 +724,7 @@ CREATE TABLE billing_operations (
   overrides_revision bigint NOT NULL REFERENCES price_override_versions (revision),
   upper_bound numeric NOT NULL CHECK (upper_bound >= 0), bound_units jsonb NOT NULL,
   period_anchor timestamptz NOT NULL, event_id uuid NOT NULL UNIQUE, event_at timestamptz NOT NULL,
+  priced_at timestamptz,                     -- 上界定价时刻：成本调整（margin/discount）在该时刻解析，结算、恢复与补价沿用同一时刻，保证上界不小于结算额；旧行为 NULL（按 event_at 解析）
   lease_owner uuid, lease_generation bigint NOT NULL DEFAULT 0 CHECK (lease_generation >= 0), lease_until timestamptz,
   -- 恢复领取时写入的下次尝试时刻（E-FR-1 ⑥）：处理失败的行在此之前不再被领取，不阻塞其他行
   recovery_retry_at timestamptz,

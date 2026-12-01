@@ -108,6 +108,8 @@ pub(super) struct Rater {
     snapshot: SnapshotHandle,
     version: PriceVersion,
     at: jiff::Timestamp,
+    /// The instant the admission priced the call at, which the cost adjustment is resolved at.
+    priced_at: jiff::Timestamp,
     provider: &'static str,
     bound: Money,
     max: Option<Decimal>,
@@ -117,7 +119,7 @@ impl Rater {
     pub(super) fn new(
         snapshot: SnapshotHandle,
         version: PriceVersion,
-        at: jiff::Timestamp,
+        op: &litellm_ports::billing::AdmittedOp,
         spec: &UsageSpec,
         bound: Decimal,
         max: Option<Decimal>,
@@ -129,7 +131,8 @@ impl Rater {
         Rater {
             snapshot,
             version,
-            at,
+            at: op.event_at,
+            priced_at: op.pricing_instant(),
             provider,
             bound: Money::new(bound),
             max,
@@ -197,7 +200,7 @@ impl Rater {
             .is_some_and(|meta| meta.id == self.version.catalog);
         let entry = current
             .then(|| {
-                let markup = snapshot.adjustment_for(self.provider, None, self.at);
+                let markup = snapshot.adjustment_for(self.provider, None, self.priced_at);
                 snapshot.entry_for(None, self.provider, &model, markup)
             })
             .flatten();

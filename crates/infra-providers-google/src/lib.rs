@@ -611,7 +611,7 @@ pub(crate) fn bound(
     let model = upstream_model_of(d.row, d.captured_model);
     let entry = deps
         .prices
-        .model_for(price, d.row, provider, &model)
+        .model_for(price, d.row, provider, &model, req.priced_at)
         .ok_or(fail("cost", "price_missing"))?;
     let (input, output) = token_bounds(deps, rules, req, &entry.capabilities)?;
     let inputs = BoundInputs {
@@ -639,11 +639,12 @@ pub(crate) fn media_bound(
     d: &DeploymentView<'_>,
     body: &MediaBody,
     price: &PriceVersion,
+    priced_at: jiff::Timestamp,
 ) -> Result<UpperBound, Unboundable> {
     let model = upstream_model_of(d.row, d.captured_model);
     let entry = deps
         .prices
-        .model_for(price, d.row, provider, &model)
+        .model_for(price, d.row, provider, &model, priced_at)
         .ok_or(fail("cost", "price_missing"))?;
     let prices = &entry.lowered.prices;
     let usage = match body {

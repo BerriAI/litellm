@@ -169,7 +169,7 @@ enum Ping {
     Embeddings(Arc<dyn EmbeddingsProvider>, Box<embeddings::Request>),
 }
 
-fn frozen(body: FrozenBody) -> FrozenRequest {
+fn frozen(body: FrozenBody, priced_at: jiff::Timestamp) -> FrozenRequest {
     FrozenRequest {
         body,
         raw: Bytes::new(),
@@ -179,11 +179,16 @@ fn frozen(body: FrozenBody) -> FrozenRequest {
         image_count: 0,
         tool_schema_bytes: 0,
         streaming: false,
+        priced_at,
     }
 }
 
 impl Ping {
-    fn of(ports: &ProviderPorts, model: &str) -> Option<(Ping, FrozenRequest)> {
+    fn of(
+        ports: &ProviderPorts,
+        model: &str,
+        priced_at: jiff::Timestamp,
+    ) -> Option<(Ping, FrozenRequest)> {
         if let Some(port) = &ports.chat {
             let request: chat::Request = serde_json::from_value(json!({
                 "model": model,
@@ -192,13 +197,13 @@ impl Ping {
                 "stream": false,
             }))
             .ok()?;
-            let body = frozen(FrozenBody::Chat(request.clone()));
+            let body = frozen(FrozenBody::Chat(request.clone()), priced_at);
             return Some((Ping::Chat(Arc::clone(port), Box::new(request)), body));
         }
         let port = ports.embeddings.as_ref()?;
         let request: embeddings::Request =
             serde_json::from_value(json!({ "model": model, "input": PROBE_PROMPT })).ok()?;
-        let body = frozen(FrozenBody::Embeddings(request.clone()));
+        let body = frozen(FrozenBody::Embeddings(request.clone()), priced_at);
         Some((Ping::Embeddings(Arc::clone(port), Box::new(request)), body))
     }
 
@@ -276,6 +281,8 @@ struct Prepared {
     ping: Ping,
     base: Url,
     bound: UpperBound,
+    /// The instant the bound was priced at; the probe's operation records it.
+    priced_at: jiff::Timestamp,
     team: SystemTeam,
     credentials: ResolvedCredentials,
     /// The statuses the adapter's contract declares as not billed (§8.7.1).
@@ -342,6 +349,7 @@ const PROBE_EVIDENCE: PartialEvidence = PartialEvidence {
 struct Dispatch {
     op: OperationId,
     event_at: jiff::Timestamp,
+    priced_at: jiff::Timestamp,
     lease: Lease,
 }
 
@@ -357,8 +365,9 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
             .get(&ProviderId(row.provider.clone()))
             .ok_or("no adapter serves the provider")?;
         let model = upstream_model_of(row, None).into_owned();
-        let (ping, request) =
-            Ping::of(ports, &model).ok_or("the provider serves neither chat nor embeddings")?;
+        let priced_at = services.clock.now();
+        let (ping, request) = Ping::of(ports, &model, priced_at)
+            .ok_or("the provider serves neither chat nor embeddings")?;
         let view = DeploymentView {
             row,
             captured_model: None,
@@ -386,6 +395,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
             ping,
             base,
             bound,
+            priced_at,
             team,
             credentials,
             proven_zero,
@@ -422,6 +432,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
                 bound: p.bound.clone(),
+                priced_at: p.priced_at,
             }],
         }
     }
@@ -453,6 +464,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
         Ok(Dispatch {
             op: op.id,
             event_at: op.event_at,
+            priced_at: op.pricing_instant(),
             lease: dispatched.lease,
         })
     }
@@ -521,7 +533,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
     ) -> Result<(), String> {
         let row = target.deployment;
         let model = upstream_model_of(row, None);
-        let entry = snapshot.priced_entry(row, &model, dispatch.event_at);
+        let entry = snapshot.priced_entry(row, &model, dispatch.priced_at);
         let (prices, adjustments) = entry
             .map(|entry| {
                 (

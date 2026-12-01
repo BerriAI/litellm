@@ -605,12 +605,12 @@ impl PassthroughSockets {
         let first = window_key(request_id, 0);
         let session_plan = CallPlan {
             ops: Vec::new(),
-            ..service.plan(target, first, version, Vec::new(), None)
+            ..service.plan(target, first, version, service.p.clock.now(), Vec::new(), None)
         };
         let session = admission
             .admit(principal, SESSION_SHAPE, session_plan)
             .await?;
-        let window_plan = service.plan(target, first, version, Vec::new(), None);
+        let window_plan = service.plan(target, first, version, service.p.clock.now(), Vec::new(), None);
         let ticket = match admission.arm(principal, WINDOW_SHAPE, window_plan).await {
             Ok(ticket) => ticket,
             Err(failure) => {
@@ -916,7 +916,7 @@ impl Driver {
         Rater::new(
             self.shared.service.p.snapshot.clone(),
             ledger.version,
-            ledger.op.event_at,
+            &ledger.op,
             &target.usage,
             target.cost.bound(),
             target.cost.max_per_request,
@@ -1020,6 +1020,7 @@ impl Driver {
             &self.live.target,
             window_key(self.live.request_id, part),
             billing.version,
+            service.p.clock.now(),
             Vec::new(),
             None,
         );

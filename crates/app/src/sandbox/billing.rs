@@ -253,12 +253,14 @@ impl<B: BillingRepo, C: Clock> SandboxBilling<B, C> {
         &self,
         profile: SandboxProfileId,
         version: &PriceVersion,
+        at: Timestamp,
     ) -> Result<Arc<CatalogEntry>, SandboxBillingError> {
         self.prices
-            .model(
+            .model_at(
                 version,
                 &ProviderId(PRICE_PROVIDER.to_owned()),
                 &profile.to_string(),
+                at,
             )
             .ok_or(SandboxBillingError::Unpriced(UNPRICED))
     }
@@ -271,7 +273,7 @@ impl<B: BillingRepo, C: Clock> SandboxBilling<B, C> {
         seconds: u64,
         sessions: u64,
     ) -> Result<UpperBound, SandboxBillingError> {
-        let entry = self.entry(profile, &version)?;
+        let entry = self.entry(profile, &version, at)?;
         let ctx = PricingContext {
             at,
             explicit_cache: false,
@@ -296,7 +298,7 @@ impl<B: BillingRepo, C: Clock> SandboxBilling<B, C> {
         session: HarnessSessionId,
         part: u32,
         profile: SandboxProfileId,
-        bound: UpperBound,
+        (bound, priced_at): (UpperBound, Timestamp),
     ) -> AdmissionBatch {
         let request = RequestId::from_ulid(session.ulid());
         AdmissionBatch {
@@ -326,6 +328,7 @@ impl<B: BillingRepo, C: Clock> SandboxBilling<B, C> {
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
                 bound,
+                priced_at,
             }],
             effects: Vec::new(),
         }
@@ -339,7 +342,11 @@ impl<B: BillingRepo, C: Clock> SandboxBilling<B, C> {
         usage: Usage,
         evidence: Option<serde_json::Value>,
     ) -> Result<SettleItem, SandboxBillingError> {
-        let entry = self.entry(terms.profile, &state.price_version)?;
+        let entry = self.entry(
+            terms.profile,
+            &state.price_version,
+            state.priced_at.unwrap_or(state.event_at),
+        )?;
         let ctx = PricingContext {
             at: state.event_at,
             explicit_cache: false,
@@ -413,6 +420,7 @@ impl<B: BillingRepo, C: Clock> SandboxBilling<B, C> {
             Ok(armed) => Ok(armed.admitted.ops.first().map(|op| SessionBillingState {
                 op: op.id,
                 event_at: op.event_at,
+                priced_at: op.priced_at,
                 price_version: version,
             })),
             Err(AdmitError::BudgetExceeded { .. }) => {
@@ -427,6 +435,7 @@ impl<B: BillingRepo, C: Clock> SandboxBilling<B, C> {
                 Ok(admitted.ops.first().map(|op| SessionBillingState {
                     op: op.id,
                     event_at: op.event_at,
+                    priced_at: op.priced_at,
                     price_version: version,
                 }))
             }
@@ -458,14 +467,15 @@ impl<B: BillingRepo, C: Clock> SessionBilling for SandboxBilling<B, C> {
             .versions
             .current()
             .ok_or(SandboxBillingError::NotReady)?;
+        let priced_at = self.clock.now();
         let bound = self.bound(
             terms.profile,
             version,
-            self.clock.now(),
+            priced_at,
             u64::from(terms.max_session_seconds),
             1,
         )?;
-        let batch = self.batch(scope, session, 0, terms.profile, bound);
+        let batch = self.batch(scope, session, 0, terms.profile, (bound, priced_at));
         let admitted = self.ledger.admit(batch).await.map_err(admit_failure)?;
         let op = admitted
             .ops
@@ -474,6 +484,7 @@ impl<B: BillingRepo, C: Clock> SessionBilling for SandboxBilling<B, C> {
         let state = SessionBillingState {
             op: op.id,
             event_at: op.event_at,
+            priced_at: op.priced_at,
             price_version: version,
         };
         if let Err(error) = self.ledger.dispatch(&[op.id], owner_of(session)).await {
@@ -565,8 +576,15 @@ impl<B: BillingRepo, C: Clock> SessionBilling for SandboxBilling<B, C> {
                 .versions
                 .current()
                 .ok_or(SandboxBillingError::NotReady)?;
-            let bound = self.bound(terms.profile, version, self.clock.now(), left, 0)?;
-            let batch = self.batch(scope, session.id, next_part, terms.profile, bound);
+            let priced_at = self.clock.now();
+            let bound = self.bound(terms.profile, version, priced_at, left, 0)?;
+            let batch = self.batch(
+                scope,
+                session.id,
+                next_part,
+                terms.profile,
+                (bound, priced_at),
+            );
             self.settle_and_arm(session.id, item, batch, version)
                 .await?
         };

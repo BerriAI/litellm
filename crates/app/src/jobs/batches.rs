@@ -417,7 +417,14 @@ impl BatchesService {
             None
         };
         let version = price_version(&snapshot)?;
-        let plan = self.plan(&snapshot, principal, &deployment, &bounds, &row, version)?;
+        let priced_at = self.clock.now();
+        let plan = self.plan(
+            &snapshot,
+            principal,
+            &deployment,
+            (bounds.as_slice(), &row),
+            (version, priced_at),
+        )?;
         let tokens = plan.input.saturating_add(plan.output);
         let mut effects = vec![AdmitEffect::VerifyBatchBounds {
             file: file.id.clone(),
@@ -439,6 +446,7 @@ impl BatchesService {
         };
         let admission = JobAdmission {
             bound: plan.bound,
+            priced_at,
             unboundable: plan.unboundable,
             input: InputTokens {
                 uncached: plan.input,
@@ -518,9 +526,8 @@ impl BatchesService {
         snapshot: &crate::config::Snapshot,
         principal: &Principal,
         deployment: &DeploymentRow,
-        bounds: &[GroupBound],
-        file: &ResourceRow,
-        version: PriceVersion,
+        (bounds, file): (&[GroupBound], &ResourceRow),
+        (version, priced_at): (PriceVersion, jiff::Timestamp),
     ) -> Result<Plan, AppError> {
         let stored = !bounds.is_empty();
         let conservative;
@@ -547,7 +554,7 @@ impl BatchesService {
                     reason: "unpriced",
                 }));
             }
-            let priced = self.price_group(snapshot, principal, deployment, row, version);
+            let priced = self.price_group(snapshot, principal, deployment, row, (version, priced_at));
             match priced {
                 Ok((bound, tiers)) => {
                     amount = amount
@@ -619,7 +626,7 @@ impl BatchesService {
         principal: &Principal,
         exec: &DeploymentRow,
         row: &GroupBound,
-        version: PriceVersion,
+        (version, priced_at): (PriceVersion, jiff::Timestamp),
     ) -> Result<(UpperBound, BTreeSet<Meter>), Unboundable> {
         let missing = Unboundable {
             unit: "cost",
@@ -630,7 +637,7 @@ impl BatchesService {
             .find(|d| d.provider == exec.provider)
             .ok_or(missing)?;
         let entry = snapshot
-            .priced_entry(&priced_by, &priced_by.upstream_model, self.clock.now())
+            .priced_entry(&priced_by, &priced_by.upstream_model, priced_at)
             .ok_or(missing)?;
         let inputs = BoundInputs {
             input_tokens: Some(row.input_tokens),
@@ -639,7 +646,7 @@ impl BatchesService {
             ..BoundInputs::default()
         };
         let ctx = PricingContext {
-            at: self.clock.now(),
+            at: priced_at,
             explicit_cache: false,
             price_version: version,
         };
