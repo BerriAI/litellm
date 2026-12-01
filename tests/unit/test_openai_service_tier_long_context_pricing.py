@@ -30,10 +30,9 @@ FLEX_LONG_CONTEXT = {
     },
 }
 
-# gpt-5.6 and gpt-5.6-sol hold the list price after the promotion that
-# https://developers.openai.com/api/docs/models/gpt-5.6-sol (2026-11-30) describes as a 20% input and
-# 33% output cut "available until November 30, 2026". OpenAI publishes no post-promotion table, so these
-# are the promotional Fast rates divided by 0.8 (input, cache) and by 2/3 (output)
+# gpt-5.6 and gpt-5.6-sol hold the list price that the Fast table on
+# https://developers.openai.com/api/docs/pricing (2026-12-01) quotes for gpt-5.6-sol long context,
+# after the promotion ended on November 30, 2026
 PRIORITY_LONG_CONTEXT = {
     "gpt-5.6": {
         "input_cost_per_token_above_272k_tokens_priority": 2e-05,
