@@ -10,7 +10,7 @@ use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::pricing_admin::{
     AdjustmentTarget, CatalogAdminRepo, CatalogVersionInfo, CostAdjustment, CostAdjustmentPatch,
-    CostAdjustmentRepo, EntryChange, EntryCheck, NewCostAdjustment, OverrideDocument,
+    CostAdjustmentRepo, EntryChange, EntryCheck, GroupServing, NewCostAdjustment, OverrideDocument,
     PriceOverrideRepo, PricingAdminError,
 };
 use litellm_ports::tenancy::AuditEntry;
@@ -293,22 +293,30 @@ impl PriceOverrideRepo for PgPricingAdminRepo {
         to_u64(next)
     }
 
-    async fn group_provider(
+    async fn group_serving(
         &self,
         group: ModelGroupId,
         model: &str,
-    ) -> Result<Option<String>, PricingAdminError> {
-        sqlx::query_scalar!(
-            r#"SELECT provider FROM deployments
-                WHERE model_group_id = $1 AND deleted_at IS NULL
-                  AND (upstream_model = $2 OR provider || '/' || upstream_model = $2)
-                ORDER BY id LIMIT 1"#,
+    ) -> Result<Option<GroupServing>, PricingAdminError> {
+        let row = sqlx::query!(
+            r#"SELECT g.owner_org AS "owner_org?",
+                      (SELECT d.provider FROM deployments d
+                        WHERE d.model_group_id = g.id AND d.deleted_at IS NULL
+                          AND d.owner_org IS NOT DISTINCT FROM g.owner_org
+                          AND (d.upstream_model = $2 OR d.provider || '/' || d.upstream_model = $2)
+                        ORDER BY d.id LIMIT 1) AS "provider?"
+                 FROM model_groups g
+                WHERE g.id = $1 AND g.deleted_at IS NULL"#,
             to_uuid(group.ulid()),
             model
         )
         .fetch_optional(&self.pool)
         .await
-        .map_err(db)
+        .map_err(db)?;
+        Ok(row.map(|row| GroupServing {
+            owner: row.owner_org.map(|org| OrgId::new(from_uuid(org))),
+            provider: row.provider,
+        }))
     }
 
     async fn org_deployment_priced_by(

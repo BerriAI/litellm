@@ -92,14 +92,25 @@ pub trait PriceOverrideRepo: Send + Sync {
         key: &str,
     ) -> impl Future<Output = Result<bool, PricingAdminError>> + Send;
 
-    /// The provider of the first live deployment of `group` that serves `model` (`<model>` or
-    /// `<provider>/<model>`): the provider a call to that group is settled under, which selects
-    /// the cost adjustment that applies to it.
-    fn group_provider(
+    /// The live group `group`: its owner organization and the provider of the first live
+    /// deployment of that same owner serving `model` (`<model>` or `<provider>/<model>`), the
+    /// provider a call to that group is settled under, which selects the cost adjustment that
+    /// applies to it. `None` when there is no such group. The caller must check it may see the
+    /// owner before it uses or reveals anything of the answer.
+    fn group_serving(
         &self,
         group: ModelGroupId,
         model: &str,
-    ) -> impl Future<Output = Result<Option<String>, PricingAdminError>> + Send;
+    ) -> impl Future<Output = Result<Option<GroupServing>, PricingAdminError>> + Send;
+}
+
+/// What [`PriceOverrideRepo::group_serving`] reads of a model group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupServing {
+    /// The organization the group is private to; `None` for a gateway-wide group.
+    pub owner: Option<OrgId>,
+    /// The provider serving the model, `None` when no live deployment of the owner serves it.
+    pub provider: Option<String>,
 }
 
 /// What a cost adjustment applies to.

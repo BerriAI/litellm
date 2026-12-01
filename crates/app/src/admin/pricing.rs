@@ -548,13 +548,22 @@ where
         };
         // The provider settlement would bill under: the one asked for, else the one serving the
         // model in the group, else the catalog's.
-        let served = match (request.provider.is_none(), request.model_group) {
-            (true, Some(group)) => self
-                .overrides
-                .group_provider(group, &request.model)
-                .await
-                .map_err(pricing_failure)?,
-            _ => None,
+        // A named group is looked up for its owner first: a private group the caller cannot read
+        // is as absent as one that does not exist, and nothing of it is learnt.
+        let served = match request.model_group {
+            Some(group) => {
+                let serving = self
+                    .overrides
+                    .group_serving(group, &request.model)
+                    .await
+                    .map_err(pricing_failure)?
+                    .ok_or(AdminFailure::NotFound)?;
+                if serving.owner.is_some() {
+                    permit_scope(actor, Action::Read(AdminResource::Pricing), serving.owner)?;
+                }
+                serving.provider.filter(|_| request.provider.is_none())
+            }
+            None => None,
         };
         let provider = request
             .provider
