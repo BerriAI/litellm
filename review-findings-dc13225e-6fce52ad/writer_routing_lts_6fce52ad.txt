@@ -1,0 +1,8 @@
+source_sha 6fce52adf29d9a0283696dd8907915af1ff43bf1 module litellm.proxy._experimental.mcp_server.db
+update_many in _MODEL_READ_METHODS: False | read methods: ['count', 'find_first', 'find_first_or_raise', 'find_many', 'find_unique', 'find_unique_or_raise', 'group_by', 'query_first', 'query_raw']
+reader enabled: True
+1 fresh save                         calls [('writer', 'upsert')] | writer row {'access': 'old-access', 'needs_scopes': None} | reader row None
+2 record_oauth_scope_refusal         calls [('writer', 'find_unique'), ('writer', 'update_many')] | writer row {'access': 'old-access', 'needs_scopes': ['write:b']} | reader row None
+3 refresh save (refreshed_from)      calls [('writer', 'find_unique'), ('writer', 'update_many')] | stored True | writer row {'access': 'new-access', 'needs_scopes': ['write:b']} | reader row None
+compare-and-swap writes went to the writer only: True | CAS-path reads served by the stale reader: False | reader was never written: True
+default actions object: _RoutedActions | update_many bound to: writer | use_writer=True actions object: Actions

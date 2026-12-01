@@ -1,0 +1,16 @@
+source_sha dc13225ef6387e34733a4a6d61e3b58f7b41714c module litellm.proxy.mcp_server.db
+== current grant (has connected_at): seeded -> {'access': 'old-access', 'needs_scopes': None, 'has_connected_at': True} | decodes as OAuth grant True
+H0 plain refresh                                         -> {'access': 'refreshed-access-1', 'needs_scopes': None, 'has_connected_at': True} | refresh ok True
+H1 refusal read, refresh completes, refusal write        -> {'access': 'refreshed-access-2', 'needs_scopes': ['write:b'], 'has_connected_at': True} | refresh ok True | PASS
+H2 refresh in flight, refusal noted, refresh answer      -> {'access': 'refreshed-access-3', 'needs_scopes': ['write:b'], 'has_connected_at': True} | refresh ok True | PASS
+H3 refusal read, fresh consent saved, refusal write      -> {'access': 'fresh-access', 'needs_scopes': None, 'has_connected_at': True} | PASS
+H4 refresh in flight, fresh consent saved, refresh answer -> {'access': 'fresh-access', 'needs_scopes': None, 'has_connected_at': True} | PASS
+H5 two refusals, both read the same row first            -> {'access': 'old-access', 'needs_scopes': ['write:c', 'write:b'], 'has_connected_at': True} | PASS
+== legacy grant (no connected_at): seeded -> {'access': 'old-access', 'needs_scopes': None, 'has_connected_at': False} | decodes as OAuth grant True
+H0 plain refresh                                         -> {'access': 'refreshed-access-5', 'needs_scopes': None, 'has_connected_at': True} | refresh ok True
+H1 refusal read, refresh completes, refusal write        -> {'access': 'refreshed-access-6', 'needs_scopes': None, 'has_connected_at': True} | refresh ok True | FAIL
+H2 refresh in flight, refusal noted, refresh answer      -> {'access': 'refreshed-access-7', 'needs_scopes': ['write:b'], 'has_connected_at': True} | refresh ok True | PASS
+H3 refusal read, fresh consent saved, refusal write      -> {'access': 'fresh-access', 'needs_scopes': None, 'has_connected_at': True} | PASS
+H4 refresh in flight, fresh consent saved, refresh answer -> {'access': 'fresh-access', 'needs_scopes': None, 'has_connected_at': True} | PASS
+H5 two refusals, both read the same row first            -> {'access': 'old-access', 'needs_scopes': ['write:c', 'write:b'], 'has_connected_at': False} | PASS
+cleanup synthetic row present: False
