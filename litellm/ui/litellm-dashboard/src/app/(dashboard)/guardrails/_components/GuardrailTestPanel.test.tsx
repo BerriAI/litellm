@@ -53,7 +53,7 @@ describe("GuardrailTestPanel", () => {
 
     // Verify onSubmit was called with the correct text
     await waitFor(() => {
-      expect(mockOnSubmit).toHaveBeenCalledWith("Test input text", null);
+      expect(mockOnSubmit).toHaveBeenCalledWith("Test input text", null, null);
     });
   });
 
@@ -85,7 +85,7 @@ describe("GuardrailTestPanel", () => {
     await user.click(screen.getByRole("button", { name: /Test 2 guardrails/ }));
 
     await waitFor(() => {
-      expect(mockOnSubmit).toHaveBeenCalledWith("Test input text", { forbidden_topics: ["tax"] });
+      expect(mockOnSubmit).toHaveBeenCalledWith("Test input text", { forbidden_topics: ["tax"] }, null);
     });
   });
 
@@ -120,5 +120,78 @@ describe("GuardrailTestPanel", () => {
       expect(screen.getByText("Invalid JSON")).toBeInTheDocument();
     });
     expect(mockOnSubmit).not.toHaveBeenCalled();
+  });
+
+  it("should submit an attached image without any text", async () => {
+    const user = userEvent.setup();
+
+    render(
+      <GuardrailTestPanel
+        guardrailNames={mockGuardrailNames}
+        onSubmit={mockOnSubmit}
+        isLoading={false}
+        results={null}
+        errors={null}
+        onClose={mockOnClose}
+      />,
+    );
+
+    await user.upload(
+      screen.getByLabelText("Image (optional)"),
+      new File(["png-bytes"], "cat.png", { type: "image/png" }),
+    );
+    await screen.findByRole("img", { name: "cat.png" });
+    await user.click(screen.getByRole("button", { name: /Test 2 guardrails/ }));
+
+    expect(mockOnSubmit).toHaveBeenCalledWith("", null, `data:image/png;base64,${btoa("png-bytes")}`);
+  });
+
+  it("should refuse an image over 4 MB and keep the test button disabled", async () => {
+    const user = userEvent.setup();
+
+    render(
+      <GuardrailTestPanel
+        guardrailNames={mockGuardrailNames}
+        onSubmit={mockOnSubmit}
+        isLoading={false}
+        results={null}
+        errors={null}
+        onClose={mockOnClose}
+      />,
+    );
+
+    await user.upload(
+      screen.getByLabelText("Image (optional)"),
+      new File([new Uint8Array(4 * 1024 * 1024 + 1)], "big.png", { type: "image/png" }),
+    );
+
+    expect(await screen.findByText("Image must be 4 MB or smaller")).toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "big.png" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Test 2 guardrails/ })).toBeDisabled();
+  });
+
+  it("should stop sending an image after it is removed", async () => {
+    const user = userEvent.setup();
+
+    render(
+      <GuardrailTestPanel
+        guardrailNames={mockGuardrailNames}
+        onSubmit={mockOnSubmit}
+        isLoading={false}
+        results={null}
+        errors={null}
+        onClose={mockOnClose}
+      />,
+    );
+
+    await user.upload(
+      screen.getByLabelText("Image (optional)"),
+      new File(["png-bytes"], "cat.png", { type: "image/png" }),
+    );
+    await screen.findByRole("img", { name: "cat.png" });
+    await user.click(screen.getByRole("button", { name: "Remove image" }));
+
+    expect(screen.queryByRole("img", { name: "cat.png" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Test 2 guardrails/ })).toBeDisabled();
   });
 });

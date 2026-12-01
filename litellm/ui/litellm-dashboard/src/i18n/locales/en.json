@@ -12017,12 +12017,19 @@
       "characters": "Characters: <length/>",
       "metadataLabel": "Metadata (optional)",
       "metadataTooltip": "JSON object forwarded to the guardrail as request_data['metadata']. Custom guardrails can read per-request configuration from it.",
+      "imageLabel": "Image (optional)",
+      "imageTooltip": "One PNG or JPEG image, up to {{maxMb}} MB. A guardrail that cannot scan images answers with an error.",
+      "attachImage": "Attach image",
+      "removeImage": "Remove image",
       "errors": {
         "metadataNotObject": "Metadata must be a JSON object",
-        "invalidJson": "Invalid JSON"
+        "invalidJson": "Invalid JSON",
+        "imageUnsupportedType": "Image must be a PNG or JPEG",
+        "imageTooLarge": "Image must be {{maxMb}} MB or smaller",
+        "imageUnreadable": "Could not read the image"
       },
       "toast": {
-        "emptyText": "Please enter text to test",
+        "emptyText": "Please enter text or attach an image to test",
         "metadataError": "Metadata: {{error}}",
         "copied": "Input copied to clipboard",
         "copyFailed": "Failed to copy input"
@@ -12063,6 +12070,7 @@
       "outputLabel": "Output Text",
       "charactersLabel": "Characters:",
       "errorTitle": "<name/> - Error",
+      "passedWithoutText": "Passed. The guardrail returned no text.",
       "toast": {
         "copied": "Result copied to clipboard",
         "copyFailed": "Failed to copy result"

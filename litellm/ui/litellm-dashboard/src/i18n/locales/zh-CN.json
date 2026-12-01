@@ -12017,12 +12017,19 @@
       "characters": "字符数：<length/>",
       "metadataLabel": "元数据（可选）",
       "metadataTooltip": "此 JSON 对象将作为 request_data['metadata'] 转发给护栏，自定义护栏可从中读取每次请求的配置。",
+      "imageLabel": "图片（可选）",
+      "imageTooltip": "一张 PNG 或 JPEG 图片，最大 {{maxMb}} MB。无法扫描图片的护栏会返回错误。",
+      "attachImage": "添加图片",
+      "removeImage": "移除图片",
       "errors": {
         "metadataNotObject": "元数据必须是 JSON 对象",
-        "invalidJson": "JSON 格式无效"
+        "invalidJson": "JSON 格式无效",
+        "imageUnsupportedType": "图片必须为 PNG 或 JPEG 格式",
+        "imageTooLarge": "图片不得超过 {{maxMb}} MB",
+        "imageUnreadable": "无法读取图片"
       },
       "toast": {
-        "emptyText": "请输入要测试的文本",
+        "emptyText": "请输入要测试的文本或添加图片",
         "metadataError": "元数据：{{error}}",
         "copied": "输入已复制到剪贴板",
         "copyFailed": "复制输入失败"
@@ -12063,6 +12070,7 @@
       "outputLabel": "输出文本",
       "charactersLabel": "字符数：",
       "errorTitle": "<name/> - 错误",
+      "passedWithoutText": "已通过。护栏未返回文本。",
       "toast": {
         "copied": "结果已复制到剪贴板",
         "copyFailed": "复制结果失败"
