@@ -610,7 +610,7 @@ gateway:
   # Container lifecycle hooks (postStart / preStop) for the gateway container.
   #
   # Prefer the proxy's /health/drain preStop hook over a fixed `sleep`: it
-  # marks the pod NotReady and blocks only until in-flight requests finish
+  # marks the pod NotReady and blocks only until the requests it received finish
   # (bounded by GRACEFUL_SHUTDOWN_TIMEOUT). Each HTTP/1.x response that starts
   # during the drain carries `Connection: close`, so clients open their next
   # connection to another pod. The /health/drain wait also holds at least

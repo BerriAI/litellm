@@ -474,10 +474,9 @@ def _make_app_with_factory(factory, status_code: int) -> Starlette:
 
 def test_record_runs_before_request_leaves_the_in_flight_tracker():
     """
-    The count is recorded after the inner app returns. If this middleware sat
-    outside InFlightRequestsMiddleware, a request could be seen as drained while
-    its record() had not run, letting proxy_shutdown_event flush and stop the
-    exporter underneath it. Nested inside, the in-flight count still covers it.
+    The count is recorded after the inner app returns, while
+    InFlightRequestsMiddleware still counts the request, so the in-flight count
+    covers the record.
     """
     observed: List[int] = []
 

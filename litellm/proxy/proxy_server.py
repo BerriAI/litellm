@@ -3208,9 +3208,7 @@ app.add_middleware(
 app.add_middleware(PrometheusAuthMiddleware)
 # Added before InFlightRequestsMiddleware so it nests *inside* it: Starlette
 # makes the last-added middleware outermost. The billable count is recorded
-# after the inner app returns, so if this sat outside the in-flight tracker a
-# request could be counted as drained while its record() had not yet run, and
-# proxy_shutdown_event could flush and stop the exporter underneath it.
+# after the inner app returns, while the in-flight count still covers it.
 app.add_middleware(
     BillableRequestMetricsMiddleware,
     # Factory, not an instance: the recorder is resolved on the first request so

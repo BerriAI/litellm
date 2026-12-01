@@ -10,10 +10,13 @@ requests so callback draining can subtract the preceding connection drain.
 
 A fixed ``preStop`` sleep can not solve this: it has to be sized for the
 *worst-case* request, so it either wastes time on every routine shutdown or is
-too short for a long-running request. This manager instead waits until every
-request the worker received is answered, as ``DrainConnectionCloseMiddleware``
-counts them outside every other middleware layer, so a pod terminates as soon
-as its real work is done, and never waits longer than ``GRACEFUL_SHUTDOWN_TIMEOUT``.
+too short for a long-running request. This manager instead waits until no
+request the worker received is still open, and never longer than
+``GRACEFUL_SHUTDOWN_TIMEOUT``. ``DrainConnectionCloseMiddleware``, outside every
+other middleware layer, counts an HTTP request until its app returns (after its
+answer when a background task runs) and a websocket until its handshake is
+answered. In an app without that layer, ``InFlightRequestsMiddleware``'s count is
+used.
 
 During the drain each HTTP/1.x response that starts carries ``Connection: close``,
 so clients open their next connection to another pod. With
@@ -66,7 +69,8 @@ def _parse_float(raw: str) -> float | None:
 class GracefulShutdownManager:
     """
     Process-scoped singleton that tracks whether the worker is draining and
-    blocks until in-flight requests reach zero (or a timeout elapses).
+    blocks until no request other than the waiting drain calls is open and the
+    minimum no longer holds, or until the timeout elapses.
     """
 
     _is_shutting_down: bool = False
@@ -143,7 +147,11 @@ class GracefulShutdownManager:
 
     @classmethod
     def open_requests(cls) -> int:
-        """HTTP requests and websocket handshakes that DrainConnectionCloseMiddleware received and not yet answered."""
+        """
+        Requests open in DrainConnectionCloseMiddleware: each HTTP request until its
+        app returns, after its answer when a background task runs, and each
+        websocket until its handshake is answered.
+        """
         return cls._open_requests
 
     @classmethod
@@ -156,7 +164,10 @@ class GracefulShutdownManager:
 
     @classmethod
     def _drain_count(cls) -> int:
-        """Open requests per the drain layer, or per InFlightRequestsMiddleware in an app the drain layer does not wrap."""
+        """
+        The larger of open_requests() and InFlightRequestsMiddleware's count, so an
+        app the drain layer does not wrap still counts its requests.
+        """
         return max(cls.open_requests(), get_in_flight_requests())
 
     @classmethod
@@ -170,7 +181,7 @@ class GracefulShutdownManager:
         cls._is_shutting_down = True
         cls._shutdown_started_at = clock()
         verbose_proxy_logger.info(
-            "graceful_shutdown_started in_flight_requests=%s",
+            "graceful_shutdown_started open_requests=%s",
             cls._drain_count(),
         )
 
@@ -308,8 +319,7 @@ class GracefulShutdownManager:
             elapsed = now - start
             if elapsed >= timeout:
                 verbose_proxy_logger.warning(
-                    "graceful_shutdown_timeout in_flight_requests=%s elapsed_s=%.2f "
-                    "timeout_s=%s — proceeding with teardown",
+                    "graceful_shutdown_timeout open_requests=%s elapsed_s=%.2f timeout_s=%s — proceeding with teardown",
                     current,
                     elapsed,
                     timeout,
@@ -318,7 +328,7 @@ class GracefulShutdownManager:
 
             if now - last_log >= log_interval:
                 verbose_proxy_logger.info(
-                    "drain_waiting in_flight_requests=%s elapsed_s=%.2f",
+                    "drain_waiting open_requests=%s elapsed_s=%.2f",
                     current,
                     elapsed,
                 )
@@ -454,7 +464,8 @@ class DrainConnectionCloseMiddleware:
 class DrainingFastAPI(FastAPI):
     """
     Runs DrainConnectionCloseMiddleware outside every middleware layer, so the
-    500 that ServerErrorMiddleware sends gets the header too.
+    500 that ServerErrorMiddleware sends gets the header too, and the drain
+    counts a request while any middleware still holds it.
     """
 
     @cached_property
