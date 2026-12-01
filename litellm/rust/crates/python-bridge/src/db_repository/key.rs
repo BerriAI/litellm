@@ -57,7 +57,10 @@ impl RustKeyRepository {
             crate::db::for_caller(
                 py,
                 Box::pin(async move {
-                    let key = keys.key(&KeyHash::new(token), side).await.map_err(raised)?;
+                    let key = keys
+                        .find_key(&KeyHash::new(token), side)
+                        .await
+                        .map_err(raised)?;
                     Ok(key.map(|key| PyValue(key.into_value())))
                 }),
             )?,

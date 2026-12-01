@@ -25,7 +25,7 @@ impl RustTagRepository {
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                repository.names(limit).await.map_err(map_error)
+                repository.find_names(limit).await.map_err(map_error)
             })?,
         )
     }

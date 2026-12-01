@@ -42,7 +42,7 @@ pub(super) fn caller(
                 charged(&caller.affiliation.holder)
                     .or_else(|| {
                         caller.affiliation.org.as_ref().map(|org| {
-                            org.stored()
+                            org.as_stored()
                                 .and_then(unserved_org)
                                 .unwrap_or("organization")
                         })
@@ -87,7 +87,7 @@ fn charged(holder: &Holder<RustRows>) -> Option<&'static str> {
 /// The first column the holder's team, then its user and membership, holds that nothing Rust
 /// reads yet.
 fn unserved_held(holder: &Holder<RustRows>) -> Option<&'static str> {
-    let user = holder.user().and_then(Named::stored);
+    let user = holder.user().and_then(Named::as_stored);
     holder
         .team()
         .and_then(unserved_team_column)

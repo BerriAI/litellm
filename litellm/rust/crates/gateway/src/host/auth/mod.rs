@@ -419,7 +419,7 @@ impl AuthHost for RustAuthHost {
         None::<&NoOperatorCode>
     }
 
-    async fn managed_agent(
+    async fn resolve_managed_agent(
         &self,
         claims: &Value,
     ) -> Result<Option<ManagedAgent<Infallible>>, Error> {
@@ -429,17 +429,20 @@ impl AuthHost for RustAuthHost {
         declined("managed_agent")
     }
 
-    async fn registered_agent(&self, _: &str) -> Result<Option<RegisteredAgent>, Error> {
+    async fn find_registered_agent(&self, _: &str) -> Result<Option<RegisteredAgent>, Error> {
         declined("registered_agent")
     }
 
-    async fn delegated_agent_team(&self, _: &DelegatedTeam<'_>) -> Result<Option<String>, Error> {
+    async fn find_delegated_agent_team(
+        &self,
+        _: &DelegatedTeam<'_>,
+    ) -> Result<Option<String>, Error> {
         declined("delegated_agent_team")
     }
 
     /// A user id with no row is no owner, like the key path's `get_user_object`, which swallows
     /// `UserNotFoundError`.
-    async fn key_owner(&self, user_id: &str) -> Result<Option<Owner<UserRow>>, Error> {
+    async fn find_key_owner(&self, user_id: &str) -> Result<Option<Owner<UserRow>>, Error> {
         let read = self
             .store("key_owner")?
             .found(&SignIn::by_id(user_id))
@@ -464,7 +467,7 @@ impl AuthHost for RustAuthHost {
     /// the user is owed on the row it hands back, and `admit` makes it once the request is
     /// served in Rust, so a row that holds what the Rust app does not honor declines with
     /// nothing written.
-    async fn user(&self, lookup: &UserLookup<'_>) -> Result<UserRead<UserRow>, Error> {
+    async fn find_user(&self, lookup: &UserLookup<'_>) -> Result<UserRead<UserRow>, Error> {
         let Some(store) = &self.store else {
             return declined("user");
         };
@@ -493,7 +496,7 @@ impl AuthHost for RustAuthHost {
         lookup: &UserLookup<'_>,
         team_id: Option<&str>,
     ) -> Result<IdentityRead<RustRows>, Error> {
-        let UserRead::Found(user) = self.user(lookup).await? else {
+        let UserRead::Found(user) = self.find_user(lookup).await? else {
             return Ok(IdentityRead {
                 user: UserRead::Absent,
                 membership: None,
@@ -513,7 +516,7 @@ impl AuthHost for RustAuthHost {
     }
 
     /// The core asks for the cached team only to bring a key's own copy of the team's values up
-    /// to date. This host reads none of that copy, since [`Self::key_team`] reads the team's row,
+    /// to date. This host reads none of that copy, since [`Self::find_key_team`] reads the team's row,
     /// so it has nothing to refresh a key from.
     async fn cached_team(&self, _: &str) -> Result<Option<Refreshed<TeamRecord>>, Error> {
         Ok(None)
@@ -521,7 +524,7 @@ impl AuthHost for RustAuthHost {
 
     /// A team with no row declines, since the key is then judged by its own copy of the team's
     /// values, which this host does not read.
-    async fn key_team(&self, team_id: &str) -> Result<Option<KeyTeam<TeamRecord>>, Error> {
+    async fn find_key_team(&self, team_id: &str) -> Result<Option<KeyTeam<TeamRecord>>, Error> {
         let read = self.store("key_team")?.team(team_id).await;
         match unless_failed(read, "key_team")? {
             Some(team) => affiliation::team(&team)
@@ -548,11 +551,11 @@ impl AuthHost for RustAuthHost {
         }
     }
 
-    async fn granting_team(&self, _: &str) -> Result<TeamRead<TeamRecord>, Error> {
+    async fn find_granting_team(&self, _: &str) -> Result<TeamRead<TeamRecord>, Error> {
         declined("granting_team")
     }
 
-    async fn team_by_alias(&self, alias: &str) -> Result<AliasRead<TeamRecord>, Error> {
+    async fn find_team_by_alias(&self, alias: &str) -> Result<AliasRead<TeamRecord>, Error> {
         let read = self.store("team_by_alias")?.team_by_alias(alias).await;
         match unless_failed(read, "team_by_alias")? {
             AliasMatch::Found(team) => affiliation::team(&team)
@@ -579,7 +582,11 @@ impl AuthHost for RustAuthHost {
         }
     }
 
-    async fn org(&self, id: &str, read: AffiliationRead) -> Result<Option<Org<OrgRecord>>, Error> {
+    async fn find_org(
+        &self,
+        id: &str,
+        read: AffiliationRead,
+    ) -> Result<Option<Org<OrgRecord>>, Error> {
         if read == AffiliationRead::Jwt {
             return declined("org");
         }
@@ -589,18 +596,18 @@ impl AuthHost for RustAuthHost {
             .transpose()
     }
 
-    async fn org_by_alias(&self, _: &str) -> Result<Option<Org<OrgRecord>>, Error> {
+    async fn find_org_by_alias(&self, _: &str) -> Result<Option<Org<OrgRecord>>, Error> {
         declined("org_by_alias")
     }
 
-    async fn jwt_end_user(&self, _: &str) -> Result<EndUserRecord, Error> {
+    async fn find_jwt_end_user(&self, _: &str) -> Result<EndUserRecord, Error> {
         declined("jwt_end_user")
     }
 
     /// A request that names no end user reads none. The gateway reads the body after it
     /// authenticates, so it hands the core no end user, and `admit` reads the one a body names
     /// through [`end_user`] once the body is read.
-    async fn end_user(&self, end_user_id: Option<&str>) -> Result<EndUserRecord, Error> {
+    async fn find_end_user(&self, end_user_id: Option<&str>) -> Result<EndUserRecord, Error> {
         match end_user_id {
             None => Ok(EndUserRecord::default()),
             Some(_) => declined("end_user"),
@@ -611,13 +618,13 @@ impl AuthHost for RustAuthHost {
         declined("validated_end_user_id")
     }
 
-    async fn object_permission(&self, _: &str) -> Result<Option<Infallible>, Error> {
+    async fn find_object_permission(&self, _: &str) -> Result<Option<Infallible>, Error> {
         declined("object_permission")
     }
 
     /// A project with no row declines, since a key can name one only once its row is deleted,
     /// which this host does not judge the key after.
-    async fn project(&self, project_id: &str) -> Result<Option<ProjectRecord>, Error> {
+    async fn find_project(&self, project_id: &str) -> Result<Option<ProjectRecord>, Error> {
         let read = self.store("project")?.project(project_id).await;
         match unless_failed(read, "project")? {
             Some(project) => affiliation::project(&project).map(Some).or_else(declined),
@@ -660,7 +667,7 @@ impl AuthHost for RustAuthHost {
         Ok(key)
     }
 
-    /// No request is free here, so [`Self::key_budgets`] is asked for every key.
+    /// No request is free here, so [`Self::check_key_budgets`] is asked for every key.
     async fn key_skips_budget_checks(&self, _: &Key) -> Result<bool, Error> {
         Ok(false)
     }
@@ -668,7 +675,7 @@ impl AuthHost for RustAuthHost {
     /// `can_team_access_model`, by the rule a caller's own model lists are judged by after
     /// authentication. A team with model aliases or access group ids was declined when it was
     /// read, so its `models` is all Python reads of it here.
-    async fn team_model_access(
+    async fn check_team_model_access(
         &self,
         team: &TeamRecord,
         model: &str,
@@ -687,7 +694,7 @@ impl AuthHost for RustAuthHost {
         })
     }
 
-    async fn team_member_budget(&self, _: &Key, _: Option<&UserRow>) -> Result<(), Error> {
+    async fn check_team_member_budget(&self, _: &Key, _: Option<&UserRow>) -> Result<(), Error> {
         Ok(())
     }
 
@@ -695,7 +702,12 @@ impl AuthHost for RustAuthHost {
     /// check is registered and the budget reservation is disabled.
     // TODO(#54354): serve it with the reservation on too once the gateway reserves against a budget
     // before the call, as Python does with it on
-    async fn key_budgets(&self, key: &Key, _: Option<&UserRow>, _: bool) -> Result<(), Error> {
+    async fn check_key_budgets(
+        &self,
+        key: &Key,
+        _: Option<&UserRow>,
+        _: bool,
+    ) -> Result<(), Error> {
         match key
             .budget
             .or(key.checked_budget.filter(|_| !self.own_budget))
@@ -707,7 +719,7 @@ impl AuthHost for RustAuthHost {
 
     /// A user this host found holds no per-model budget, since `affiliation::user` declines a row
     /// with a `model_max_budget`, and Python's check reads nothing else.
-    async fn jwt_user_model_budget(
+    async fn check_jwt_user_model_budget(
         &self,
         _: &UserRow,
         _: &str,
@@ -716,7 +728,7 @@ impl AuthHost for RustAuthHost {
         Ok(())
     }
 
-    async fn proxy_budget_alert(&self, _: &Key) -> Result<(), Error> {
+    async fn send_proxy_budget_alert(&self, _: &Key) -> Result<(), Error> {
         Ok(())
     }
 
@@ -741,7 +753,7 @@ impl AuthHost for RustAuthHost {
 
     // TODO: declined until the gateway reads the credentials table, which the Rust request body
     // check needs once a gateway route runs it
-    async fn credential(&self, _: &str) -> Result<Option<Params>, Error> {
+    async fn find_credential(&self, _: &str) -> Result<Option<Params>, Error> {
         declined("credential")
     }
 }
@@ -1180,7 +1192,7 @@ mod tests {
                 .affiliation
                 .org
                 .as_ref()
-                .and_then(Named::stored)
+                .and_then(Named::as_stored)
                 .map(|record| (
                     record.organization_id.as_str(),
                     record.organization_alias.as_deref()
@@ -1508,7 +1520,7 @@ mod tests {
             let caller = bearing(&gateway, VIRTUAL_KEY).await.unwrap();
             let project = caller.affiliation.project.as_ref();
             project
-                .and_then(Named::stored)
+                .and_then(Named::as_stored)
                 .map(|project| project.blocked)
         };
 
@@ -2344,9 +2356,9 @@ router_settings:",
         held.insert_named("LiteLLM_TeamTable", &json!({"team_id": "team"}))
             .await;
         let host = affiliated(&keys::memory_cache(), &held);
-        let team = host.team("team", false).await.unwrap().found().unwrap();
+        let team = host.team("team", false).await.unwrap().into_team().unwrap();
 
-        let access = host.team_model_access(&team.row, "claude").await;
+        let access = host.check_team_model_access(&team.row, "claude").await;
 
         assert_eq!(access, Err(Error::NeedsPython));
     }
@@ -2412,7 +2424,7 @@ router_settings:",
         lookup: &UserLookup<'_>,
         settle: bool,
     ) -> Result<Option<User<UserRow>>, Error> {
-        let found = host.user(lookup).await?.found();
+        let found = host.find_user(lookup).await?.into_user();
         if let (true, Some(owed)) = (settle, found.as_ref().and_then(|user| user.row.owed())) {
             assert!(owed.settle().await, "the sign-in was not made");
         }
@@ -2620,9 +2632,11 @@ router_settings:",
             ..affiliated(&keys::memory_cache(), &held)
         };
 
-        let read = host.user(&looking_up(Some("user-1"), Some(EMAIL))).await;
+        let read = host
+            .find_user(&looking_up(Some("user-1"), Some(EMAIL)))
+            .await;
 
-        assert_eq!(read.map(|read| read.found().is_some()), found);
+        assert_eq!(read.map(|read| read.into_user().is_some()), found);
     }
 
     #[rstest]
@@ -2734,7 +2748,7 @@ router_settings:",
         let cached = cache.get(None, &membership_object()).await.unwrap();
         assert_eq!(
             (
-                read.map(|read| (read.user.found().is_some(), read.membership.is_some())),
+                read.map(|read| (read.user.into_user().is_some(), read.membership.is_some())),
                 cached.is_some()
             ),
             (expected_read, membership_read)
@@ -2821,9 +2835,9 @@ router_settings:",
             Read::Team => host
                 .team("team", false)
                 .await
-                .map(|read| read.found().is_some()),
+                .map(|read| read.into_team().is_some()),
             Read::TeamByAlias => host
-                .team_by_alias("alpha")
+                .find_team_by_alias("alpha")
                 .await
                 .map(|read| matches!(read, AliasRead::Found(_))),
             Read::Membership => host
@@ -2831,9 +2845,9 @@ router_settings:",
                 .await
                 .map(|membership| membership.is_some()),
             Read::User => host
-                .user(&looking_up(Some("user-1"), None))
+                .find_user(&looking_up(Some("user-1"), None))
                 .await
-                .map(|read| read.found().is_some()),
+                .map(|read| read.into_user().is_some()),
         }
     }
 

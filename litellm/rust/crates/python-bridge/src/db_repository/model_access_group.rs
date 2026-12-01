@@ -24,7 +24,7 @@ impl RustModelAccessGroupRepository {
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                repository.names(limit).await.map_err(map_error)
+                repository.find_names(limit).await.map_err(map_error)
             })?,
         )
     }
@@ -35,7 +35,7 @@ impl RustModelAccessGroupRepository {
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                let budgets = repository.budgets(&names).await.map_err(map_error)?;
+                let budgets = repository.find_budgets(&names).await.map_err(map_error)?;
                 Ok(budgets
                     .into_iter()
                     .map(|budget| {

@@ -178,7 +178,7 @@ impl UserRepository {
     ) -> Result<bool, litellm_db::Error> {
         self.database
             .run(FIND_FIRST_USER, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::email_belongs_to_another_user(session.executor(), user_email, user_id)
                     .await
             })
@@ -195,7 +195,7 @@ impl UserRepository {
     ) -> Result<Option<String>, litellm_db::Error> {
         self.database
             .run(UPDATE_MANY_USERS, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 queries::backfill_user_email(
                     session.executor(),
                     user_id,
@@ -230,7 +230,7 @@ impl UserRepository {
     ) -> Result<Option<User>, litellm_db::Error> {
         self.database
             .run(UPDATE_USER, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 queries::set_user_role(session.executor(), user_id, user_role).await
             })
             .await
@@ -258,7 +258,7 @@ impl UserRepository {
         litellm_call_scope::spawn_in_call(async move {
             let outcome = database
                 .run(UPDATE_USER, || async {
-                    let mut session = database.session(Side::Writer).await?;
+                    let mut session = database.open_session(Side::Writer).await?;
                     queries::set_sso_user_id(session.executor(), &user_id, &sso_user_id).await
                 })
                 .await;

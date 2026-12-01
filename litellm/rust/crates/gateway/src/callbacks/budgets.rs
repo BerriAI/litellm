@@ -72,7 +72,7 @@ pub(crate) fn counters(
     let stored_user = || {
         holder
             .user()
-            .and_then(Named::stored)
+            .and_then(Named::as_stored)
             .map(|user| &user.record)
     };
     let user = stored_user().filter(|_| !is_team_key || settings.apply_user_budget_to_team_keys);
@@ -135,7 +135,7 @@ pub(crate) fn counters(
             )
         }),
         member,
-        org.as_ref().and_then(Named::stored).and_then(|org| {
+        org.as_ref().and_then(Named::as_stored).and_then(|org| {
             planned(
                 SpendCounter::Org(org.id().to_owned()),
                 "Organization",
@@ -145,7 +145,7 @@ pub(crate) fn counters(
         }),
         project
             .as_ref()
-            .and_then(Named::stored)
+            .and_then(Named::as_stored)
             .and_then(|project| {
                 planned(
                     SpendCounter::Project(project.id().to_owned()),

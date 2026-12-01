@@ -277,7 +277,7 @@ impl Caller {
                 .and_then(|end_user| end_user.end_user_id.clone()),
             limits,
             user: user
-                .and_then(Named::stored)
+                .and_then(Named::as_stored)
                 .map(|user| user.record.limits)
                 .unwrap_or_default(),
             team: match team {
@@ -294,7 +294,7 @@ impl Caller {
                 .unwrap_or_default(),
             org: org
                 .as_ref()
-                .and_then(Named::stored)
+                .and_then(Named::as_stored)
                 .map(|org| org.limits)
                 .unwrap_or_default(),
         }

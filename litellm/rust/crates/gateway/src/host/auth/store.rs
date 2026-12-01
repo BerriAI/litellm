@@ -190,7 +190,11 @@ impl AuthStore {
         if let Some(team) = self.read(&object).await {
             return Ok(Some(team));
         }
-        let Some(team) = self.teams.team(team_id, Side::Read).await? else {
+        let Some(team) = self
+            .teams
+            .find_with_object_permission(team_id, Side::Read)
+            .await?
+        else {
             return Ok(None);
         };
         let team = TeamEntry {
@@ -208,7 +212,7 @@ impl AuthStore {
         if let Some(project) = self.read(&object).await {
             return Ok(Some(project));
         }
-        let Some(project) = self.projects.project(project_id).await? else {
+        let Some(project) = self.projects.find_project(project_id).await? else {
             return Ok(None);
         };
         let project = ProjectEntry {
@@ -226,7 +230,7 @@ impl AuthStore {
         if let Some(team) = self.read(&object).await {
             return Ok(AliasMatch::Found(team));
         }
-        let found = self.teams.team_by_alias(alias).await?;
+        let found = self.teams.find_team_by_alias(alias).await?;
         let AliasMatch::Found(team) = &found else {
             return Ok(found);
         };
@@ -242,7 +246,7 @@ impl AuthStore {
         if let Some(org) = self.read(&object).await {
             return Ok(Some(org));
         }
-        let read = self.organizations.organization(organization_id, true);
+        let read = self.organizations.find_organization(organization_id, true);
         let org =
             litellm_db::within(Some(self.lookup_deadline), async { Ok(read.await) }).await??;
         if let Some(org) = &org {
@@ -269,7 +273,7 @@ impl AuthStore {
         }
         let membership = self
             .memberships
-            .team_membership(user_id, team_id, Side::Read)
+            .find_team_membership(user_id, team_id, Side::Read)
             .await?;
         let cached = membership
             .clone()
@@ -292,7 +296,7 @@ impl AuthStore {
                 false => Found::Settled(user),
             });
         }
-        let Some(user) = self.users.found(sign_in, Side::Read).await? else {
+        let Some(user) = self.users.find_by_sign_in(sign_in, Side::Read).await? else {
             return Ok(Found::Absent);
         };
         if owes_link(&user, sign_in) || self.owes_email(&user, sign_in) {
@@ -396,7 +400,7 @@ impl AuthStore {
         if restricted.is_some_and(|ids| !ids.iter().any(|id| id == end_user_id)) {
             return EndUserRead::NoRow;
         }
-        let row = self.end_users.end_user(end_user_id);
+        let row = self.end_users.find_end_user(end_user_id);
         match self.bounded("end_user", row).await {
             Some(Some(end_user)) => {
                 self.write(&object, end_user.clone(), None).await;
@@ -428,7 +432,7 @@ impl AuthStore {
             }
         };
         let limit = i64::try_from(RESTRICTED_IDS_MAX + 1).unwrap_or(i64::MAX);
-        let listing = self.end_users.restricted_ids(limit);
+        let listing = self.end_users.find_restricted_ids(limit);
         match self.bounded("end_user_registry", listing).await {
             Some(ids) if ids.len() > RESTRICTED_IDS_MAX => {
                 self.write(&object, RestrictedEndUsers::Overflow, None)
@@ -496,7 +500,7 @@ impl AuthStore {
         issuer: Option<&str>,
     ) -> Result<Option<KeyHash>, litellm_db::Error> {
         self.mappings
-            .mapped_token(claim_field, claim_value, issuer)
+            .find_mapped_token(claim_field, claim_value, issuer)
             .await
             .map(|token| token.map(KeyHash::new))
     }

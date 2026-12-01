@@ -24,7 +24,7 @@ impl RustSpendLogRepository {
             py,
             crate::db::for_caller(py, async move {
                 repository
-                    .window_spend(owner, &owner_id, since)
+                    .find_window_spend(owner, &owner_id, since)
                     .await
                     .map_err(map_error)
             })?,

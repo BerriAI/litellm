@@ -142,11 +142,11 @@ impl StoredRows for Database {
     }
 
     async fn models(&self) -> Result<Vec<ProxyModel>, litellm_db::Error> {
-        ProxyModelRepository::new(self.clone()).all().await
+        ProxyModelRepository::new(self.clone()).find_all().await
     }
 
     async fn credentials(&self) -> Result<Vec<Credential>, litellm_db::Error> {
-        CredentialRepository::new(self.clone()).all().await
+        CredentialRepository::new(self.clone()).find_all().await
     }
 
     async fn ui_settings(&self) -> Result<Option<RawJson>, litellm_db::Error> {
