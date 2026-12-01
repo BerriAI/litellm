@@ -269,6 +269,78 @@ class TestPIIMaskingScenario:
             {"word": "[SSN]", "start": 0.9, "end": 2.0},
         ]
 
+    @pytest.mark.asyncio
+    async def test_a_long_transcript_reaches_the_guardrail_as_one_text_per_copy(self):
+        received: list[list[str]] = []
+
+        class RecordingSSNGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                import re
+
+                received.append(list(inputs.get("texts", [])))
+                return {
+                    "texts": [
+                        re.sub(r"\d{3}-\d{2}-\d{4}", "[SSN]", text)
+                        for text in inputs.get("texts", [])
+                    ]
+                }
+
+        spoken = ["word"] * 300 + ["123-45-6789"]
+        response = TranscriptionResponse(text=" ".join(spoken))
+        response["segments"] = [
+            {"id": 0, "start": 0.0, "end": 301.0, "text": " ".join(spoken)}
+        ]
+        response["words"] = [
+            {"word": word, "start": float(i), "end": float(i + 1)}
+            for i, word in enumerate(spoken)
+        ]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, RecordingSSNGuardrail(guardrail_name="mask_ssn")
+        )
+
+        assert [len(texts) for texts in received] == [3]
+        assert "123-45-6789" not in result.model_dump_json()
+        assert len(result.words) == len(spoken)
+        assert result.words[-1] == {"word": "[SSN]", "start": 300.0, "end": 301.0}
+
+    @pytest.mark.asyncio
+    async def test_a_name_masked_across_words_is_masked_in_each_of_those_words(self):
+        class NameMaskingGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                import re
+
+                return {
+                    "texts": [
+                        re.sub(r"John\s+Smith", "[PERSON]", text)
+                        for text in inputs.get("texts", [])
+                    ]
+                }
+
+        response = TranscriptionResponse(text="hi John Smith called")
+        response["words"] = [
+            {"word": "hi", "start": 0.0, "end": 0.2},
+            {"word": "John", "start": 0.3, "end": 0.6},
+            {"word": "Smith", "start": 0.6, "end": 0.9},
+            {"word": "called", "start": 1.0, "end": 1.4},
+        ]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, NameMaskingGuardrail(guardrail_name="mask_name")
+        )
+
+        assert result.text == "hi [PERSON] called"
+        assert result.words == [
+            {"word": "hi", "start": 0.0, "end": 0.2},
+            {"word": "[PERSON]", "start": 0.3, "end": 0.6},
+            {"word": "[PERSON]", "start": 0.6, "end": 0.9},
+            {"word": "called", "start": 1.0, "end": 1.4},
+        ]
+
 
 class TestContentModerationScenario:
     """Test real-world scenario: Content moderation on transcriptions"""
