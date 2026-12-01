@@ -3080,8 +3080,17 @@ def test_a_reasoning_only_assistant_turn_reaches_the_server_with_empty_content(
             id="tool-call",
         ),
         pytest.param(
+            {
+                "role": "assistant",
+                "reasoning_content": _REPLAYED_REASONING,
+                "function_call": {"name": "add", "arguments": '{"a": 2, "b": 2}'},
+            },
+            id="legacy-function-call",
+        ),
+        pytest.param(
             {"role": "assistant", "content": "4", "reasoning_content": _REPLAYED_REASONING}, id="answer-text"
         ),
+        pytest.param({"role": "assistant"}, id="no-content-and-no-reasoning"),
     ],
 )
 def test_an_assistant_turn_with_an_answer_or_tool_call_reaches_the_server_as_sent(
