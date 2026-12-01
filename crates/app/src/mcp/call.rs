@@ -36,7 +36,7 @@ use litellm_ports::mcp::{
     CallContext, ConnectError, McpCatalogRepo, ToolUsageEmitter, UpstreamClient, UpstreamConnector,
     UpstreamError,
 };
-use litellm_ports::mcp_catalog::{ToolPolicy, ToolPolicySource};
+use litellm_ports::mcp_catalog::ToolPolicy;
 use litellm_ports::secrets::SubkeySource;
 use moka::future::Cache;
 use serde_json::{Map, Value, json};
@@ -368,7 +368,6 @@ where
     connector: Arc<dyn UpstreamConnector>,
     emitter: U,
     snapshot: SnapshotHandle,
-    policies: Arc<dyn ToolPolicySource>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGen>,
     tool_ids: Cache<(McpServerId, String), McpToolId>,
@@ -411,7 +410,6 @@ where
         connector: Arc<dyn UpstreamConnector>,
         emitter: U,
         snapshot: SnapshotHandle,
-        policies: Arc<dyn ToolPolicySource>,
         clock: Arc<dyn Clock>,
         ids: Arc<dyn IdGen>,
     ) -> Self {
@@ -421,7 +419,6 @@ where
             connector,
             emitter,
             snapshot,
-            policies,
             clock,
             ids,
             tool_ids: Cache::new(TOOL_ID_CAPACITY),
@@ -454,7 +451,7 @@ where
         cancel: CancellationToken,
     ) -> Result<ToolCallOutcome, McpCallError> {
         let target = self.target(p, scope, &req).await?;
-        self.enforce_policy(p, &target).await?;
+        self.enforce_policy(p, &target)?;
         let hooks = self.catalog.hooks().freeze(p, target.resolved.server);
         let ticket = self
             .admission
@@ -521,15 +518,19 @@ where
     /// the tool's own policy; a tool with no policy row is allowed. `require_approval` is refused
     /// because a direct MCP call has no approval channel (a client approves before it calls), and an
     /// unreadable policy refuses the call: nothing is sent upstream and nothing is admitted.
-    async fn enforce_policy(&self, p: &McpPrincipal, target: &Target) -> Result<(), McpCallError> {
-        let policy = self
-            .policies
-            .effective(target.tool_id, p.principal.key, p.principal.team)
-            .await
-            .map_err(|error| {
-                tracing::error!(%error, tool = %target.tool_id, "mcp_tool_policy_unavailable");
-                McpCallError::PolicyUnavailable
-            })?;
+    fn enforce_policy(&self, p: &McpPrincipal, target: &Target) -> Result<(), McpCallError> {
+        let snapshot = self.snapshot.load();
+        let policy = super::catalog::tool_policy(
+            &snapshot,
+            target.resolved.row.def.owner_org,
+            target.resolved.server,
+            &target.resolved.tool.original_name,
+            &p.principal,
+        )
+        .map_err(|_| {
+            tracing::error!(tool = %target.tool_id, "mcp_tool_policy_unavailable");
+            McpCallError::PolicyUnavailable
+        })?;
         match policy {
             None | Some(ToolPolicy::Allow) => Ok(()),
             Some(ToolPolicy::Deny) => {

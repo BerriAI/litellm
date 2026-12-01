@@ -32,7 +32,6 @@ use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::mcp::{McpRepo, McpUsageOutbox};
-use litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo;
 use litellm_infra_redis::RedisLimiter;
 use litellm_ports::config::McpServerRow;
 use litellm_ports::limits::LimitKind;
@@ -40,7 +39,6 @@ use litellm_ports::mcp::{
     CallContext, ConnectError, CredentialSource, ItemPage, OutboundHeaders, ResolvedCredential,
     ToolPage, ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
 };
-use litellm_ports::mcp_catalog::{CatalogRepoError, ToolPolicy, ToolPolicySource};
 use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
 use litellm_test_suite::spans::SpanCapture;
 use litellm_util::secret::SecretValue;
@@ -538,7 +536,6 @@ impl Rig {
             McpRepo::new(&stack.fx.h.pools),
             Arc::new(SystemClock),
             Arc::new(UlidGen),
-            Arc::new(PgMcpCatalogRepo::new(&stack.fx.h.pools)),
             catalog_config(),
         ));
         let principal = McpPrincipal {
@@ -576,7 +573,6 @@ impl Rig {
             Arc::new(FakeConnector(Arc::clone(up))),
             McpUsageOutbox::new(&stack.fx.h.pools),
             stack.running.handle.clone(),
-            Arc::new(PgMcpCatalogRepo::new(&stack.fx.h.pools)),
             Arc::new(SystemClock),
             Arc::new(UlidGen),
         )
@@ -1328,72 +1324,61 @@ async fn every_tool_call_runs_inside_an_mcp_request_span() {
 
 mod tool_policy {
     use super::*;
-
-    /// A policy source that cannot be read.
-    struct Unreadable;
-
-    impl ToolPolicySource for Unreadable {
-        fn effective<'a>(
-            &'a self,
-            _tool: litellm_domain::ids::McpToolId,
-            _key: Option<litellm_domain::ids::ApiKeyId>,
-            _team: litellm_domain::ids::TeamId,
-        ) -> BoxFuture<'a, Result<Option<ToolPolicy>, CatalogRepoError>> {
-            Box::pin(async { Err(CatalogRepoError::Db("unreadable".to_owned())) })
-        }
-
-        fn denied<'a>(
-            &'a self,
-            _servers: &'a [McpServerId],
-            _key: Option<litellm_domain::ids::ApiKeyId>,
-            _team: litellm_domain::ids::TeamId,
-        ) -> BoxFuture<
-            'a,
-            Result<std::collections::BTreeSet<(McpServerId, String)>, CatalogRepoError>,
-        > {
-            Box::pin(async { Err(CatalogRepoError::Db("unreadable".to_owned())) })
-        }
-    }
+    use litellm_infra_postgres::revision::bump;
+    use litellm_ports::config::ConfigScope;
 
     impl Rig {
-        /// Registers the echo tool in the tool registry (the tool exists once it was called) and
-        /// returns the registry id.
-        async fn registry_id(&self) -> uuid::Uuid {
+        /// Publishes a revision of `scope` and waits until the snapshot carries it.
+        async fn publish(&mut self, scope: ConfigScope) {
+            let mut tx = self.stack.fx.h.pool.begin().await.unwrap();
+            bump(&mut tx, &scope).await.unwrap();
+            tx.commit().await.unwrap();
+            self.stack.running.caught_up(&self.stack.fx).await;
+        }
+
+        /// Registers a tool of the fixture server in the tool registry (it exists once it was
+        /// listed or called) and returns the registry id.
+        async fn registry_id(&self, tool: &str) -> uuid::Uuid {
             sqlx::query!(
                 "INSERT INTO tools (id, name, kind, mcp_tool_id, org_id)
                  SELECT gen_random_uuid(), t.tool_name, 'mcp', t.id, NULL
-                   FROM mcp_tools t WHERE t.server_id = $1 AND t.tool_name = 'echo'
+                   FROM mcp_tools t WHERE t.server_id = $1 AND t.tool_name = $2
                  ON CONFLICT (mcp_tool_id) DO NOTHING",
-                to_uuid(self.stack.server.ulid())
+                to_uuid(self.stack.server.ulid()),
+                tool
             )
             .execute(&self.stack.fx.h.pool)
             .await
             .unwrap();
             sqlx::query_scalar!(
                 r#"SELECT t.id AS "id!" FROM tools t JOIN mcp_tools m ON m.id = t.mcp_tool_id
-                    WHERE m.server_id = $1 AND m.tool_name = 'echo'"#,
-                to_uuid(self.stack.server.ulid())
+                    WHERE m.server_id = $1 AND m.tool_name = $2"#,
+                to_uuid(self.stack.server.ulid()),
+                tool
             )
             .fetch_one(&self.stack.fx.h.pool)
             .await
             .unwrap()
         }
 
-        async fn set_policy(&self, policy: &str) {
-            let tool = self.registry_id().await;
+        /// Writes the tool's own policy and publishes the revision of the scope that owns it.
+        async fn set_policy(&mut self, tool: &str, policy: &str) {
+            let id = self.registry_id(tool).await;
             sqlx::query!(
                 "INSERT INTO tool_policies (tool_id, policy) VALUES ($1, $2)
                  ON CONFLICT (tool_id) DO UPDATE SET policy = EXCLUDED.policy",
-                tool,
+                id,
                 policy
             )
             .execute(&self.stack.fx.h.pool)
             .await
             .unwrap();
+            self.publish(ConfigScope::Global).await;
         }
 
-        async fn set_key_override(&self, policy: &str) {
-            let tool = self.registry_id().await;
+        /// Writes an override of the caller's key and publishes its organization's revision.
+        async fn set_key_override(&mut self, tool: &str, policy: &str) {
+            let id = self.registry_id(tool).await;
             let key = self
                 .principal
                 .principal
@@ -1402,47 +1387,80 @@ mod tool_policy {
             sqlx::query!(
                 "INSERT INTO tool_policy_overrides (id, tool_id, key_id, policy)
                  VALUES (gen_random_uuid(), $1, $2, $3)",
-                tool,
+                id,
                 to_uuid(key.ulid()),
                 policy
             )
             .execute(&self.stack.fx.h.pool)
             .await
             .unwrap();
+            self.publish(ConfigScope::Org(self.principal.principal.org))
+                .await;
         }
 
-        async fn set_team_override(&self, policy: &str) {
-            let tool = self.registry_id().await;
+        /// Writes an override of the caller's team and publishes its organization's revision.
+        async fn set_team_override(&mut self, tool: &str, policy: &str) {
+            let id = self.registry_id(tool).await;
             sqlx::query!(
                 "INSERT INTO tool_policy_overrides (id, tool_id, team_id, policy)
                  VALUES (gen_random_uuid(), $1, $2, $3)",
-                tool,
+                id,
                 to_uuid(self.principal.principal.team.ulid()),
                 policy
             )
             .execute(&self.stack.fx.h.pool)
             .await
             .unwrap();
+            self.publish(ConfigScope::Org(self.principal.principal.org))
+                .await;
         }
 
-        /// The call is refused with `kind`, and no further upstream call or operation happened.
-        async fn assert_refused(&self, kind: &str, upstream_calls: usize) {
-            let error = self.call(json!({"text": "hi"})).await.unwrap_err();
+        /// The call is refused with `kind`; no upstream call and no operation beyond the
+        /// `upstream_calls` already made.
+        async fn assert_refused(&self, tool: &str, kind: &str, upstream_calls: usize) {
+            let error = self
+                .call_tool(tool, json!({"text": "hi"}))
+                .await
+                .unwrap_err();
             assert_eq!(error.mapping().kind, kind);
             assert_eq!(self.up.calls().len(), upstream_calls);
-            assert_eq!(self.stack.operations().await, upstream_calls as i64);
         }
+
+        /// The caller as a member of an organization the snapshot does not hold.
+        fn stranger(&self) -> McpPrincipal {
+            let mut principal = (*self.principal.principal).clone();
+            principal.org = litellm_domain::ids::OrgId::new(ulid::Ulid::new());
+            McpPrincipal {
+                principal: Arc::new(principal),
+                ..self.principal.clone()
+            }
+        }
+    }
+
+    fn names(page: &litellm_app::mcp::catalog::ToolPage) -> Vec<String> {
+        page.items.iter().map(|tool| tool.name.clone()).collect()
     }
 
     #[tokio::test]
     #[serial_test::serial(pg_heavy)]
-    async fn a_tool_without_a_policy_is_allowed_and_deny_refuses_before_admission_and_upstream() {
+    async fn a_deny_written_to_pg_is_enforced_after_the_revision_bump_and_not_before() {
         bounded(async {
-            let rig = Rig::open("mcp_policy_deny", e2e::Setup::default(), priced()).await;
+            let mut rig = Rig::open("mcp_policy_deny", e2e::Setup::default(), priced()).await;
             rig.call(json!({"text": "hi"})).await.unwrap();
-            rig.set_policy("deny").await;
-            rig.assert_refused("tool_denied", 1).await;
+            let id = rig.registry_id("echo").await;
+            sqlx::query!(
+                "INSERT INTO tool_policies (tool_id, policy) VALUES ($1, 'deny')",
+                id
+            )
+            .execute(&rig.stack.fx.h.pool)
+            .await
+            .unwrap();
+            // The snapshot is the authority: the row alone changes nothing until its revision.
+            rig.call(json!({"text": "still allowed"})).await.unwrap();
+            rig.publish(ConfigScope::Global).await;
+            rig.assert_refused("echo", "tool_denied", 2).await;
             assert_eq!(McpCallError::PolicyDenied.mapping().http_status, 403);
+            assert_eq!(rig.stack.operations().await, 2);
             rig.close().await;
         })
         .await;
@@ -1452,10 +1470,10 @@ mod tool_policy {
     #[serial_test::serial(pg_heavy)]
     async fn require_approval_is_refused_because_a_direct_call_has_no_approval_channel() {
         bounded(async {
-            let rig = Rig::open("mcp_policy_approval", e2e::Setup::default(), priced()).await;
+            let mut rig = Rig::open("mcp_policy_approval", e2e::Setup::default(), priced()).await;
             rig.call(json!({"text": "hi"})).await.unwrap();
-            rig.set_policy("require_approval").await;
-            rig.assert_refused("approval_required", 1).await;
+            rig.set_policy("echo", "require_approval").await;
+            rig.assert_refused("echo", "approval_required", 1).await;
             rig.close().await;
         })
         .await;
@@ -1465,12 +1483,12 @@ mod tool_policy {
     #[serial_test::serial(pg_heavy)]
     async fn a_key_override_beats_the_team_override_and_the_tool_policy() {
         bounded(async {
-            let rig = Rig::open("mcp_policy_key", e2e::Setup::default(), priced()).await;
+            let mut rig = Rig::open("mcp_policy_key", e2e::Setup::default(), priced()).await;
             rig.call(json!({"text": "hi"})).await.unwrap();
-            rig.set_policy("deny").await;
-            rig.set_team_override("deny").await;
-            rig.assert_refused("tool_denied", 1).await;
-            rig.set_key_override("allow").await;
+            rig.set_policy("echo", "deny").await;
+            rig.set_team_override("echo", "deny").await;
+            rig.assert_refused("echo", "tool_denied", 1).await;
+            rig.set_key_override("echo", "allow").await;
             rig.call(json!({"text": "again"})).await.unwrap();
             assert_eq!(rig.up.calls().len(), 2);
             rig.close().await;
@@ -1482,38 +1500,11 @@ mod tool_policy {
     #[serial_test::serial(pg_heavy)]
     async fn a_team_override_replaces_the_tool_policy_for_the_team() {
         bounded(async {
-            let rig = Rig::open("mcp_policy_team", e2e::Setup::default(), priced()).await;
+            let mut rig = Rig::open("mcp_policy_team", e2e::Setup::default(), priced()).await;
             rig.call(json!({"text": "hi"})).await.unwrap();
-            rig.set_policy("allow").await;
-            rig.set_team_override("deny").await;
-            rig.assert_refused("tool_denied", 1).await;
-            rig.close().await;
-        })
-        .await;
-    }
-
-    fn names(page: &litellm_app::mcp::catalog::ToolPage) -> Vec<String> {
-        page.items.iter().map(|tool| tool.name.clone()).collect()
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(pg_heavy)]
-    async fn a_denied_tool_is_hidden_from_the_listing_by_the_same_precedence_as_the_call() {
-        bounded(async {
-            let rig = Rig::open("mcp_policy_listing", e2e::Setup::default(), priced()).await;
-            let list = || async {
-                rig.catalog
-                    .list_tools(&rig.principal, &RouteScope::Aggregate, None)
-                    .await
-                    .unwrap()
-            };
-            assert!(names(&list().await).contains(&"e2e_tools-echo".to_owned()));
-            rig.set_policy("deny").await;
-            let hidden = names(&list().await);
-            assert!(!hidden.contains(&"e2e_tools-echo".to_owned()));
-            assert!(hidden.contains(&"e2e_tools-free".to_owned()));
-            rig.set_team_override("allow").await;
-            assert!(names(&list().await).contains(&"e2e_tools-echo".to_owned()));
+            rig.set_policy("echo", "allow").await;
+            rig.set_team_override("echo", "deny").await;
+            rig.assert_refused("echo", "tool_denied", 1).await;
             rig.close().await;
         })
         .await;
@@ -1521,36 +1512,20 @@ mod tool_policy {
 
     #[tokio::test]
     #[serial_test::serial(pg_heavy)]
-    async fn an_unreadable_policy_fails_the_listing_instead_of_showing_every_tool() {
+    async fn with_pg_down_the_snapshot_policy_still_denies_and_unpriced_calls_still_run() {
         bounded(async {
-            let rig = Rig::open(
-                "mcp_policy_listing_unreadable",
-                e2e::Setup::default(),
-                priced(),
-            )
-            .await;
-            let mut key = [0_u8; 32];
-            OsRng.fill_bytes(&mut key);
-            let catalog = CatalogService::new(
-                rig.stack.running.handle.clone(),
-                Arc::new(FakeConnector(Arc::clone(&rig.up))),
-                rig.creds.clone(),
-                Keys(key),
-                rig.hooks.clone(),
-                McpRepo::new(&rig.stack.fx.h.pools),
-                Arc::new(SystemClock),
-                Arc::new(UlidGen),
-                Arc::new(Unreadable),
-                catalog_config(),
-            );
-            let error = catalog
-                .list_tools(&rig.principal, &RouteScope::Aggregate, None)
-                .await
-                .unwrap_err();
-            assert_eq!(
-                error,
-                litellm_app::mcp::catalog::CatalogError::PolicyUnavailable
-            );
+            let mut rig = Rig::open("mcp_policy_pg_down", e2e::Setup::default(), priced()).await;
+            rig.call_tool("free", json!({"text": "a"})).await.unwrap();
+            rig.call(json!({"text": "a"})).await.unwrap();
+            rig.set_policy("echo", "deny").await;
+            let (closed, _) = rig.stack.fx.h.db.close_to_new_connections().await.unwrap();
+            let before = rig.up.calls().len();
+            let denied = rig.call(json!({"text": "b"})).await.unwrap_err();
+            assert_eq!(denied, McpCallError::PolicyDenied);
+            let free = rig.call_tool("free", json!({"text": "b"})).await.unwrap();
+            assert!(!free.is_error);
+            assert_eq!(rig.up.calls().len(), before + 1);
+            closed.reopen().await.unwrap();
             rig.close().await;
         })
         .await;
@@ -1558,23 +1533,13 @@ mod tool_policy {
 
     #[tokio::test]
     #[serial_test::serial(pg_heavy)]
-    async fn an_unreadable_policy_refuses_the_call_and_sends_nothing_upstream() {
+    async fn a_scope_the_snapshot_does_not_hold_fails_the_call_closed() {
         bounded(async {
-            let rig = Rig::open("mcp_policy_unreadable", e2e::Setup::default(), priced()).await;
-            let admission = Arc::new(rig.stack.service_with(rig.stack.cfg));
-            let pipeline = ToolCallPipeline::new(
-                Arc::clone(&rig.catalog),
-                admission,
-                Arc::new(FakeConnector(Arc::clone(&rig.up))),
-                McpUsageOutbox::new(&rig.stack.fx.h.pools),
-                rig.stack.running.handle.clone(),
-                Arc::new(Unreadable),
-                Arc::new(SystemClock),
-                Arc::new(UlidGen),
-            );
-            let error = pipeline
+            let rig = Rig::open("mcp_policy_no_scope", e2e::Setup::default(), priced()).await;
+            let error = rig
+                .pipeline
                 .call(
-                    &rig.principal,
+                    &rig.stranger(),
                     &RouteScope::Aggregate,
                     Rig::request("echo", json!({"text": "hi"})),
                     CancellationToken::new(),
@@ -1585,6 +1550,57 @@ mod tool_policy {
             assert_eq!(error.mapping().http_status, 503);
             assert!(rig.up.calls().is_empty());
             assert_eq!(rig.stack.operations().await, 0);
+            rig.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn a_denied_tool_is_hidden_from_the_listing_by_the_same_precedence_as_the_call() {
+        bounded(async {
+            let mut rig = Rig::open("mcp_policy_listing", e2e::Setup::default(), priced()).await;
+            let list = |rig: &Rig| {
+                let principal = rig.principal.clone();
+                let catalog = Arc::clone(&rig.catalog);
+                async move {
+                    catalog
+                        .list_tools(&principal, &RouteScope::Aggregate, None)
+                        .await
+                        .unwrap()
+                }
+            };
+            assert!(names(&list(&rig).await).contains(&"e2e_tools-echo".to_owned()));
+            rig.set_policy("echo", "deny").await;
+            let hidden = names(&list(&rig).await);
+            assert!(!hidden.contains(&"e2e_tools-echo".to_owned()));
+            assert!(hidden.contains(&"e2e_tools-free".to_owned()));
+            rig.set_team_override("echo", "allow").await;
+            assert!(names(&list(&rig).await).contains(&"e2e_tools-echo".to_owned()));
+            rig.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn a_scope_the_snapshot_does_not_hold_fails_the_listing_instead_of_showing_every_tool() {
+        bounded(async {
+            let rig = Rig::open(
+                "mcp_policy_listing_no_scope",
+                e2e::Setup::default(),
+                priced(),
+            )
+            .await;
+            let error = rig
+                .catalog
+                .list_tools(&rig.stranger(), &RouteScope::Aggregate, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error,
+                litellm_app::mcp::catalog::CatalogError::PolicyUnavailable
+            );
             rig.close().await;
         })
         .await;

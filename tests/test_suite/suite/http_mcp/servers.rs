@@ -16,7 +16,7 @@ use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::session::{CookieConfig, PublicEdge};
 use litellm_app::UlidGen;
 use litellm_app::mcp::servers::ServerService;
-use litellm_domain::ids::{OrgId, UserId};
+use litellm_domain::ids::{OrgId, TeamId, UserId};
 use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -36,6 +36,7 @@ struct World {
     _db: TestDb,
     org_a: OrgId,
     org_b: OrgId,
+    team_a: TeamId,
     admin: UserId,
 }
 
@@ -67,6 +68,15 @@ async fn world(case: &str) -> World {
         .unwrap();
         orgs.push(OrgId::new(id));
     }
+    let team_a = TeamId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, 'team-a')",
+        litellm_infra_postgres::ids::to_uuid(team_a.ulid()),
+        litellm_infra_postgres::ids::to_uuid(orgs[0].ulid())
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let admin = UserId::new(Ulid::new());
     sqlx::query!(
         "INSERT INTO users (id, email) VALUES ($1, 'admin@example.test')",
@@ -107,6 +117,7 @@ async fn world(case: &str) -> World {
         _db: db,
         org_a: orgs[0],
         org_b: orgs[1],
+        team_a,
         admin,
     }
 }
@@ -406,7 +417,7 @@ async fn auth_variant_and_credential_kind_mismatch_is_422() {
 #[tokio::test(flavor = "multi_thread")]
 async fn submission_goes_pending_review_invisible_and_member_cannot_review() {
     let w = world("http_mcp_servers_submission").await;
-    let member = format!("member:{}", w.org_a);
+    let member = format!("member-team:{}", w.team_a);
     let (status, reply) = w
         .call(
             "POST",
@@ -663,4 +674,65 @@ async fn toolset_replace_needs_the_version_and_every_write_is_audited() {
         );
     }
     w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_role_in_another_organization_does_not_allow_a_submission() {
+    let w = world("http_mcp_servers_submission_other_org").await;
+    let team_b = TeamId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, 'team-b')",
+        litellm_infra_postgres::ids::to_uuid(team_b.ulid()),
+        litellm_infra_postgres::ids::to_uuid(w.org_b.ulid())
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let outsider = format!("member-team:{team_b}");
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-server-submissions",
+            &outsider,
+            &[],
+            Some(server(
+                "intruder",
+                Some(w.org_a),
+                "https://mcp.example.org/mcp",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_administrator_submits_through_a_team_of_the_organization_only() {
+    let w = world("http_mcp_servers_submission_team_admin").await;
+    let team_b = TeamId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, 'team-b')",
+        litellm_infra_postgres::ids::to_uuid(team_b.ulid()),
+        litellm_infra_postgres::ids::to_uuid(w.org_b.ulid())
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let submit = |actor: String, name: &'static str| {
+        let w = &w;
+        async move {
+            w.call(
+                "POST",
+                "/admin/v1/mcp-server-submissions",
+                &actor,
+                &[],
+                Some(server(name, Some(w.org_a), "https://mcp.example.org/mcp")),
+            )
+            .await
+        }
+    };
+    let (status, reply) = submit(format!("team-admin:{}", w.team_a), "by_team_admin").await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["approval_status"], "pending_review");
+    let (status, reply) = submit(format!("team-admin:{team_b}"), "by_outsider").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
 }

@@ -74,7 +74,6 @@ use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::mcp::{McpRepo, McpUsageOutbox};
-use litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo;
 use litellm_infra_postgres::mcp_credentials::{
     PgSsoAssertions, PgUpstreamCredentials, PgUserVariables,
 };
@@ -557,7 +556,6 @@ pub(crate) async fn gateway(
         McpRepo::new(pools),
         Arc::clone(&clock),
         Arc::clone(&ids),
-        Arc::new(PgMcpCatalogRepo::new(pools)),
         CatalogConfig {
             separator,
             use_short_prefix: mcp.use_short_prefix,
@@ -574,7 +572,6 @@ pub(crate) async fn gateway(
         connector,
         McpUsageOutbox::new(pools),
         snapshot.clone(),
-        Arc::new(PgMcpCatalogRepo::new(pools)),
         Arc::clone(&clock),
         Arc::clone(&ids),
     ));

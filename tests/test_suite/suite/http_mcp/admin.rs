@@ -52,6 +52,20 @@ impl AdminAuthority for MasterOnly {
                     scope: RoleScope::Org(org[4..].parse().unwrap()),
                 }],
             },
+            Some(team) if team.starts_with("team-admin:") => Subject {
+                caller: Caller::Session { user },
+                grants: vec![RoleGrant {
+                    role: Role::TeamAdmin,
+                    scope: RoleScope::Team(team[11..].parse().unwrap()),
+                }],
+            },
+            Some(team) if team.starts_with("member-team:") => Subject {
+                caller: Caller::Session { user },
+                grants: vec![RoleGrant {
+                    role: Role::Member,
+                    scope: RoleScope::Team(team[12..].parse().unwrap()),
+                }],
+            },
             Some(member) if member.starts_with("member:") => Subject {
                 caller: Caller::Session { user },
                 grants: vec![RoleGrant {

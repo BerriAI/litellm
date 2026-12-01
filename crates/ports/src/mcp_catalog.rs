@@ -6,7 +6,6 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 
-use futures_util::future::BoxFuture;
 use litellm_domain::ids::{
     AccessGroupId, AgentId, ApiKeyId, EndUserId, GrantId, McpServerId, McpToolId, McpToolsetId,
     OrgId, ProjectId, TeamId, ToolId, UserId,
@@ -433,26 +432,4 @@ pub trait ToolRegistryRepo: Send + Sync {
         tool: &ToolRow,
         id: uuid::Uuid,
     ) -> impl Future<Output = Result<(), CatalogRepoError>> + Send;
-}
-
-/// The policy that applies to a tool call, read by the call pipeline before admission. Object
-/// safe because the pipeline holds it as a trait object.
-pub trait ToolPolicySource: Send + Sync {
-    /// The policy of `tool` for a caller: the caller's key override, else its team's override, else
-    /// the tool's own policy; `None` when the tool has no policy row at all.
-    fn effective<'a>(
-        &'a self,
-        tool: McpToolId,
-        key: Option<ApiKeyId>,
-        team: TeamId,
-    ) -> BoxFuture<'a, Result<Option<ToolPolicy>, CatalogRepoError>>;
-
-    /// The tools of `servers` (server, original tool name) whose effective policy for the caller is
-    /// `deny`, same precedence; the listing hides them.
-    fn denied<'a>(
-        &'a self,
-        servers: &'a [McpServerId],
-        key: Option<ApiKeyId>,
-        team: TeamId,
-    ) -> BoxFuture<'a, Result<BTreeSet<(McpServerId, String)>, CatalogRepoError>>;
 }

@@ -25,7 +25,7 @@ use litellm_domain::mcp::session::RouteScope;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::McpServerRow;
 use litellm_ports::mcp::{CallContext, McpCatalogRepo, ResolvedCredential, UpstreamConnector};
-use litellm_ports::mcp_catalog::ToolPolicySource;
+use litellm_ports::mcp_catalog::ToolPolicy;
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
 use moka::future::Cache;
 use serde_json::{Value, json};
@@ -36,6 +36,7 @@ use super::discovery::{
     Discovery, Entries, ItemKind, Kind, Loaded, UpstreamPage, outcome_of_connect,
 };
 use super::{McpCallHooks, McpPrincipal};
+use crate::auth::Principal;
 use crate::config::{Snapshot, SnapshotHandle};
 
 const CURSOR_AAD: &[u8] = b"litellm-mcp-cursor-v1";
@@ -188,7 +189,6 @@ pub struct CatalogService<K, C, H, R> {
     discovery: Discovery<H, R>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGen>,
-    policies: Arc<dyn ToolPolicySource>,
     config: CatalogConfig,
     cache: Cache<CatalogKey, Arc<Loaded>>,
 }
@@ -254,7 +254,6 @@ where
         repo: R,
         clock: Arc<dyn Clock>,
         ids: Arc<dyn IdGen>,
-        policies: Arc<dyn ToolPolicySource>,
         config: CatalogConfig,
     ) -> CatalogService<K, C, H, R> {
         let discovery = Discovery::new(
@@ -273,7 +272,6 @@ where
             discovery,
             clock,
             ids,
-            policies,
             config,
             cache: Cache::builder()
                 .time_to_live(config.cache_ttl)
@@ -322,7 +320,7 @@ where
         scope: &RouteScope,
         cursor: Option<&str>,
     ) -> Result<ToolPage, CatalogError> {
-        let denied = self.denied_tools(principal, scope).await?;
+        let denied = self.denied_tools(principal, scope)?;
         self.walk(
             principal,
             scope,
@@ -338,23 +336,25 @@ where
     /// The tools the caller's tool policy denies on the servers of `scope` (key override, else team
     /// override, else the tool's own policy). An unreadable policy fails the listing: showing every
     /// tool would show the denied ones.
-    async fn denied_tools(
+    fn denied_tools(
         &self,
         principal: &McpPrincipal,
         scope: &RouteScope,
     ) -> Result<BTreeSet<(McpServerId, String)>, CatalogError> {
-        let servers: Vec<McpServerId> = {
-            let snapshot = self.snapshot.load();
-            let plan = self.plan(&snapshot, principal, scope)?;
-            plan.servers.iter().map(|view| view.row.id).collect()
-        };
-        self.policies
-            .denied(&servers, principal.principal.key, principal.principal.team)
-            .await
-            .map_err(|error| {
-                tracing::error!(%error, "mcp_tool_policy_unavailable");
-                CatalogError::PolicyUnavailable
-            })
+        let snapshot = self.snapshot.load();
+        let plan = self.plan(&snapshot, principal, scope)?;
+        let mut denied = BTreeSet::new();
+        for view in &plan.servers {
+            let (server, owner) = (view.row.id, view.row.def.owner_org);
+            for tool in policy_tool_names(&snapshot, owner, &principal.principal, server)? {
+                let policy = tool_policy(&snapshot, owner, server, &tool, &principal.principal)
+                    .map_err(|_| CatalogError::PolicyUnavailable)?;
+                if policy == Some(ToolPolicy::Deny) {
+                    denied.insert((server, tool));
+                }
+            }
+        }
+        Ok(denied)
     }
 
     pub async fn list_prompts(
@@ -866,3 +866,78 @@ where
         Ok(body)
     }
 }
+
+/// The policy of a tool for a caller, read from the configuration snapshot: the caller's key
+/// override, else its team's override (both held by the caller's organization), else the policy
+/// of the tool (held by the scope that owns its server). `None` when nothing applies. A scope the
+/// snapshot does not hold is unreadable, never "no policy".
+pub(crate) fn tool_policy(
+    snapshot: &Snapshot,
+    owner: Option<OrgId>,
+    server: McpServerId,
+    tool: &str,
+    principal: &Principal,
+) -> Result<Option<ToolPolicy>, PolicyUnreadable> {
+    let caller = &snapshot
+        .orgs
+        .get(&principal.org)
+        .ok_or(PolicyUnreadable)?
+        .mcp;
+    let own = scope_mcp(snapshot, owner)?;
+    let key = (server, tool.to_owned());
+    if let Some(overrides) = caller.tool_overrides.get(&key) {
+        if let Some(policy) = principal.key.and_then(|id| overrides.keys.get(&id)) {
+            return Ok(Some(*policy));
+        }
+        if let Some(policy) = overrides.teams.get(&principal.team) {
+            return Ok(Some(*policy));
+        }
+    }
+    Ok(own.tool_policies.get(&key).copied())
+}
+
+/// The tools of `server` that carry any policy or override that can apply to the caller.
+fn policy_tool_names(
+    snapshot: &Snapshot,
+    owner: Option<OrgId>,
+    principal: &Principal,
+    server: McpServerId,
+) -> Result<BTreeSet<String>, CatalogError> {
+    let unreadable = |_: PolicyUnreadable| CatalogError::PolicyUnavailable;
+    let own = scope_mcp(snapshot, owner).map_err(unreadable)?;
+    let caller = &snapshot
+        .orgs
+        .get(&principal.org)
+        .ok_or(CatalogError::PolicyUnavailable)?
+        .mcp;
+    let first = (server, String::new());
+    let policies = own
+        .tool_policies
+        .range(first.clone()..)
+        .take_while(|((id, _), _)| *id == server)
+        .map(|((_, name), _)| name.clone());
+    let overrides = caller
+        .tool_overrides
+        .range(first..)
+        .take_while(|((id, _), _)| *id == server)
+        .map(|((_, name), _)| name.clone());
+    Ok(policies.chain(overrides).collect())
+}
+
+fn scope_mcp(
+    snapshot: &Snapshot,
+    owner: Option<OrgId>,
+) -> Result<&litellm_ports::config::McpConfig, PolicyUnreadable> {
+    match owner {
+        None => Ok(&snapshot.global.mcp),
+        Some(org) => snapshot
+            .orgs
+            .get(&org)
+            .map(|config| &config.mcp)
+            .ok_or(PolicyUnreadable),
+    }
+}
+
+/// A tool policy could not be read from the snapshot.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PolicyUnreadable;
