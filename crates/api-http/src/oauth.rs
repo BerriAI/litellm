@@ -23,6 +23,7 @@ use litellm_app::identity::sessions::SessionFlows;
 use litellm_app::oauth::authorize::{
     AuthorizeFailure, AuthorizeRequest, AuthorizeStep, ResourceAuth, UpstreamResult,
 };
+use litellm_app::oauth::byok::ByokRequest;
 use litellm_app::oauth::grants::IssuedTokens;
 use litellm_app::oauth::token::CodeExchange;
 use litellm_app::oauth::{OAuthError, OAuthFlows};
@@ -40,6 +41,8 @@ use crate::session::{form_pairs, only};
 
 const FLOW_COOKIE: &str = "litellm_oauth_flow";
 const BODY_LIMIT: usize = 64 * 1024;
+/// The path of the BYOK page flow, which is an authorization server of its own.
+const BYOK_BASE: &str = "v1/mcp/oauth";
 const PAGE_CSP: &str = "default-src 'none'; form-action 'self'; style-src 'unsafe-inline'";
 
 struct OAuthState<S, A> {
@@ -108,6 +111,15 @@ pub fn router<S: OAuthFlows, A: SessionFlows>(
         .route(
             "/authorize/device",
             get(device_page::<S, A>).post(device_decide::<S, A>),
+        )
+        .route(
+            "/v1/mcp/oauth/authorize",
+            get(byok_page::<S, A>).post(byok_submit::<S, A>),
+        )
+        .route("/v1/mcp/oauth/token", post(byok_token::<S, A>))
+        .route(
+            "/v1/mcp/oauth/protected-resource",
+            get(byok_resource::<S, A>),
         )
         .route("/{server}/authorize", get(authorize::<S, A>))
         .route("/{server}/token", post(token::<S, A>))
@@ -244,7 +256,9 @@ async fn authorization_server<S: OAuthFlows, A: SessionFlows>(
     let cfg = st.service.config();
     let rest = path.map(|Path(rest)| rest).unwrap_or_default();
     let prefix = match rest.trim_matches('/') {
+        BYOK_BASE => return json_ok(&byok_metadata(cfg)),
         "" | "mcp" => String::new(),
+        "mcp" => String::new(),
         name => {
             let scope = RouteScope::Server(name.to_owned());
             if st.service.resource_exists(&scope)
@@ -981,6 +995,183 @@ async fn introspect<S: OAuthFlows, Au: AdminAuthority>(
             "exp": found.exp.map(|exp| exp.as_second()),
         })),
         Ok(_) => json_ok(&json!({"active": false})),
+        Err(error) => error_body(&error),
+    }
+}
+
+/// The authorization server metadata of the BYOK page flow: its own issuer, authorization code
+/// with S256 PKCE only.
+fn byok_metadata(cfg: &litellm_app::oauth::OAuthConfig) -> Value {
+    let url = |tail: &str| cfg.url(&format!("{BYOK_BASE}/{tail}"));
+    json!({
+        "issuer": cfg.url(BYOK_BASE),
+        "authorization_endpoint": url("authorize"),
+        "token_endpoint": url("token"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "authorization_response_iss_parameter_supported": true,
+    })
+}
+
+async fn byok_resource<S: OAuthFlows, A: SessionFlows>(
+    State(st): State<OAuthState<S, A>>,
+    _admitted: Admitted,
+) -> Response {
+    if let Err(response) = configured(st.service.as_ref()) {
+        return response;
+    }
+    let cfg = st.service.config();
+    json_ok(&json!({
+        "resource": cfg.url(BYOK_BASE),
+        "authorization_servers": [cfg.url(BYOK_BASE)],
+        "bearer_methods_supported": ["header"],
+    }))
+}
+
+/// The page's parameters from a query string or a form.
+fn byok_request(pairs: &[(String, String)]) -> Result<ByokRequest, OAuthError> {
+    let text = |name: &str| only(pairs, name).map(str::to_owned);
+    let missing = || OAuthError::invalid_request("a required parameter is missing");
+    Ok(ByokRequest {
+        server: only(pairs, "server_id")
+            .and_then(|raw| raw.parse::<McpServerId>().ok())
+            .ok_or_else(missing)?,
+        client_id: text("client_id").ok_or_else(missing)?,
+        redirect_uri: text("redirect_uri").ok_or_else(missing)?,
+        code_challenge: text("code_challenge").ok_or_else(missing)?,
+        code_challenge_method: text("code_challenge_method").ok_or_else(missing)?,
+        state: text("state"),
+    })
+}
+
+/// `GET /v1/mcp/oauth/authorize`: the page where a logged in user types their own upstream key.
+async fn byok_page<S: OAuthFlows, A: SessionFlows>(
+    State(st): State<OAuthState<S, A>>,
+    Admitted(ctx): Admitted,
+    parts: Parts,
+) -> Response {
+    if let Err(response) = configured(st.service.as_ref()) {
+        return response;
+    }
+    let Some(user) = session_user(&st, &parts, &ctx, false, None).await else {
+        let back = parts
+            .uri
+            .path_and_query()
+            .map_or("/v1/mcp/oauth/authorize", |pq| pq.as_str());
+        return redirect(&format!("/login?return_to={}", urlencode(back)));
+    };
+    let pairs = form_pairs(parts.uri.query().unwrap_or_default().as_bytes());
+    let request = match byok_request(&pairs) {
+        Ok(request) => request,
+        Err(error) => return error_page(&error),
+    };
+    let target = match st.service.byok_check(user, &request).await {
+        Ok(target) => target,
+        Err(error) => return error_page(&error),
+    };
+    let csrf = read_cookies(&parts.headers, &st.edge.cookies)
+        .csrf
+        .map(|c| c.expose().to_owned())
+        .unwrap_or_default();
+    let hidden = |name: &str, value: &str| {
+        format!(
+            "<input type=\"hidden\" name=\"{name}\" value=\"{}\">",
+            escape(value)
+        )
+    };
+    let mut body = format!(
+        "<p>Enter your own key for {}.</p><form method=\"post\" action=\"/v1/mcp/oauth/authorize\">",
+        escape(&target.name)
+    );
+    body.push_str(&hidden("csrf", &csrf));
+    body.push_str(&hidden("server_id", &request.server.to_string()));
+    body.push_str(&hidden("client_id", &request.client_id));
+    body.push_str(&hidden("redirect_uri", &request.redirect_uri));
+    body.push_str(&hidden("code_challenge", &request.code_challenge));
+    body.push_str(&hidden(
+        "code_challenge_method",
+        &request.code_challenge_method,
+    ));
+    if let Some(state) = &request.state {
+        body.push_str(&hidden("state", state));
+    }
+    body.push_str(
+        "<input type=\"password\" name=\"api_key\" autocomplete=\"off\"><button>Save</button></form>",
+    );
+    page(StatusCode::OK, "Provide your key", &body)
+}
+
+/// `POST /v1/mcp/oauth/authorize`: needs the login session and the CSRF token, parks the key for
+/// five minutes and sends the browser back to the client with a one time code.
+async fn byok_submit<S: OAuthFlows, A: SessionFlows>(
+    State(st): State<OAuthState<S, A>>,
+    Admitted(ctx): Admitted,
+    request: Request,
+) -> Response {
+    if let Err(response) = configured(st.service.as_ref()) {
+        return response;
+    }
+    let (parts, form) = match form_of(request).await {
+        Ok(ok) => ok,
+        Err(response) => return response,
+    };
+    let Some(user) = session_user(&st, &parts, &ctx, true, only(&form, "csrf")).await else {
+        return error_page(&OAuthError::access_denied("sign in again"));
+    };
+    let byok = match byok_request(&form) {
+        Ok(byok) => byok,
+        Err(error) => return error_page(&error),
+    };
+    let Some(api_key) = only(&form, "api_key").map(SecretValue::new) else {
+        return error_page(&OAuthError::invalid_request("the key is empty"));
+    };
+    match st.service.byok_submit(user, &byok, api_key).await {
+        Ok(to) => redirect(&to),
+        Err(error) => error_page(&error),
+    }
+}
+
+/// `POST /v1/mcp/oauth/token`: the authorization code grant of the BYOK flow.
+async fn byok_token<S: OAuthFlows, A: SessionFlows>(
+    State(st): State<OAuthState<S, A>>,
+    _admitted: Admitted,
+    request: Request,
+) -> Response {
+    if let Err(response) = configured(st.service.as_ref()) {
+        return response;
+    }
+    let (_, form) = match form_of(request).await {
+        Ok(ok) => ok,
+        Err(response) => return response,
+    };
+    if only(&form, "grant_type") != Some("authorization_code") {
+        return error_body(&OAuthError::new(
+            litellm_app::oauth::OAuthErrorKind::UnsupportedGrantType,
+            "the grant type is not supported",
+        ));
+    }
+    let (Some(client_id), Some(code)) = (
+        only(&form, "client_id"),
+        only(&form, "code").map(SecretValue::new),
+    ) else {
+        return error_body(&OAuthError::invalid_request(
+            "client_id and code are required",
+        ));
+    };
+    let verifier = only(&form, "code_verifier").map(SecretValue::new);
+    match st
+        .service
+        .byok_token(
+            client_id,
+            &code,
+            only(&form, "redirect_uri"),
+            verifier.as_ref(),
+        )
+        .await
+    {
+        Ok(tokens) => token_json(&tokens),
         Err(error) => error_body(&error),
     }
 }

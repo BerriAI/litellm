@@ -193,6 +193,7 @@ pub fn reads_all_grants(actor: &Actor) -> bool {
         Decision::Allow
     )
 }
+use self::byok::{ByokRequest, ByokServers, ByokService, ByokTarget};
 use self::device::{DevicePrompt, DeviceService, DeviceStart};
 use self::grants::{GrantService, Introspection, IssuedTokens};
 use self::registration::RegistrationService;
@@ -299,6 +300,31 @@ pub trait OAuthFlows: Send + Sync + 'static {
         reads_all: bool,
     ) -> impl Future<Output = Result<Introspection, OAuthError>> + Send;
 
+    /// The BYOK page's request check: a registered loopback client, S256 PKCE and a server this
+    /// user may give a key for.
+    fn byok_check(
+        &self,
+        user: UserId,
+        req: &ByokRequest,
+    ) -> impl Future<Output = Result<ByokTarget, OAuthError>> + Send;
+
+    /// Parks the key the user typed and returns the redirect back to the client.
+    fn byok_submit(
+        &self,
+        user: UserId,
+        req: &ByokRequest,
+        api_key: Secret,
+    ) -> impl Future<Output = Result<String, OAuthError>> + Send;
+
+    /// Redeems a BYOK code for a session token of that one server.
+    fn byok_token(
+        &self,
+        client_id: &str,
+        code: &Secret,
+        redirect_uri: Option<&str>,
+        verifier: Option<&Secret>,
+    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send;
+
     /// The public keys the gateway signs its tokens with, as a JWK Set.
     fn jwks(&self) -> serde_json::Value;
 
@@ -310,19 +336,20 @@ pub trait OAuthFlows: Send + Sync + 'static {
 }
 
 /// The authorization server: its services behind [`OAuthFlows`].
-pub struct OAuthServer<R, F, G, T, U, D> {
+pub struct OAuthServer<R, F, G, T, U, D, S> {
     cfg: Arc<OAuthConfig>,
     registration: Arc<RegistrationService<R, F>>,
     authorize: AuthorizeService<RegistrationService<R, F>, F, T, U, D>,
     tokens: TokenService<RegistrationService<R, F>, F, G>,
     device: DeviceService<RegistrationService<R, F>, F, G, T>,
+    byok: ByokService<RegistrationService<R, F>, F, G, T, S>,
     grants: Arc<GrantService<G>>,
     resources: Arc<dyn ResourceDirectory>,
     fetcher: Arc<dyn DocumentFetcher>,
     jwks: serde_json::Value,
 }
 
-impl<R, F, G, T, U, D> OAuthServer<R, F, G, T, U, D>
+impl<R, F, G, T, U, D, S> OAuthServer<R, F, G, T, U, D, S>
 where
     R: OAuthClientRepo,
     F: FlowStore + Clone,
@@ -330,6 +357,7 @@ where
     T: UserTeams + Clone,
     U: UpstreamAuthorizer,
     D: ResourceDirectory + Clone + 'static,
+    S: ByokServers + 'static,
 {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -340,12 +368,13 @@ where
         teams: T,
         upstream: U,
         resources: D,
+        byok_servers: S,
         keys: SharedKeys,
         rng: Arc<dyn SecretRng>,
         clock: Arc<dyn litellm_ports::clock::Clock>,
         fetcher: Arc<dyn DocumentFetcher>,
         jwks: serde_json::Value,
-    ) -> OAuthServer<R, F, G, T, U, D> {
+    ) -> OAuthServer<R, F, G, T, U, D, S> {
         let directory: Arc<dyn ResourceDirectory> = Arc::new(resources.clone());
         OAuthServer {
             authorize: AuthorizeService::new(
@@ -365,6 +394,17 @@ where
                 Arc::clone(&grants),
                 keys.clone(),
                 Arc::clone(&clock),
+            ),
+            byok: ByokService::new(
+                Arc::clone(&registration),
+                flows.clone(),
+                Arc::clone(&grants),
+                teams.clone(),
+                byok_servers,
+                keys.clone(),
+                Arc::clone(&rng),
+                Arc::clone(&clock),
+                Arc::clone(&cfg),
             ),
             device: DeviceService::new(
                 Arc::clone(&registration),
@@ -386,7 +426,7 @@ where
     }
 }
 
-impl<R, F, G, T, U, D> OAuthFlows for OAuthServer<R, F, G, T, U, D>
+impl<R, F, G, T, U, D, S> OAuthFlows for OAuthServer<R, F, G, T, U, D, S>
 where
     R: OAuthClientRepo + 'static,
     F: FlowStore + Clone + 'static,
@@ -394,6 +434,7 @@ where
     T: UserTeams + Clone + 'static,
     U: UpstreamAuthorizer + 'static,
     D: ResourceDirectory + Clone + 'static,
+    S: ByokServers + 'static,
 {
     fn config(&self) -> &OAuthConfig {
         &self.cfg
@@ -538,6 +579,33 @@ where
 
     fn jwks(&self) -> serde_json::Value {
         self.jwks.clone()
+    }
+
+    fn byok_check(
+        &self,
+        user: UserId,
+        req: &ByokRequest,
+    ) -> impl Future<Output = Result<ByokTarget, OAuthError>> + Send {
+        self.byok.check(user, req)
+    }
+
+    fn byok_submit(
+        &self,
+        user: UserId,
+        req: &ByokRequest,
+        api_key: Secret,
+    ) -> impl Future<Output = Result<String, OAuthError>> + Send {
+        self.byok.submit(user, req, api_key)
+    }
+
+    fn byok_token(
+        &self,
+        client_id: &str,
+        code: &Secret,
+        redirect_uri: Option<&str>,
+        verifier: Option<&Secret>,
+    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send {
+        self.byok.token(client_id, code, redirect_uri, verifier)
     }
 
     fn revoke_user_grants(
