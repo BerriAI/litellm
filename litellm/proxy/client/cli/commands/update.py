@@ -40,19 +40,27 @@ class UpdateState(BaseModel):
 
 
 class _ToolReceipt(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     requirements: tuple[Mapping[str, object], ...] = ()
 
 
 class _Receipt(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     tool: _ToolReceipt = _ToolReceipt()
 
 
 class _PyPIInfo(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     version: str
     yanked: bool = False
 
 
 class _PyPIProject(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     info: _PyPIInfo
 
 
@@ -120,7 +128,7 @@ def _fetch_latest_version() -> str | None:
         return None
 
 
-def package_manager_env(environ: Mapping[str, str]) -> dict[str, str]:
+def package_manager_env(environ: Mapping[str, str]) -> Mapping[str, str]:
     """The environment for uv, without the proxy credentials `lite` reads from it"""
     return {name: value for name, value in environ.items() if not name.startswith("LITELLM_")}
 
