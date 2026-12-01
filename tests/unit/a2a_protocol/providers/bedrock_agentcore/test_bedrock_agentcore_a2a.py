@@ -733,9 +733,9 @@ def test_only_approved_runtime_receives_signed_verified_token(
     params: Final = bind_caller_token(request, config, authenticated, allowed)
     assert marker not in json.dumps(params)
     caplog.set_level("DEBUG", logger="botocore.auth")
-    _, headers, _ = BedrockAgentCoreA2ATransformation.get_url_and_signed_request(
+    headers: Final = BedrockAgentCoreA2ATransformation.get_url_and_signed_request(
         "id", SAMPLE_PARAMS, params, agent_extra_headers={TOKEN_HEADER_PREFIX + "0": "unverified"}
-    )
+    )[1]
     chunks: Final = {k: v for k, v in headers.items() if k.lower().startswith(TOKEN_HEADER_PREFIX.lower())}
     assert len(chunks) == parts
     assert "".join(chunks.values()) == (marker if parts else "")

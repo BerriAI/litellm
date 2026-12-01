@@ -7,7 +7,7 @@ completion bridge that would otherwise strip the envelope.
 
 import json
 from collections.abc import AsyncIterator, Mapping
-from typing import Final
+from typing import Final, NoReturn
 
 import httpx
 from pydantic import TypeAdapter
@@ -26,9 +26,13 @@ from litellm.types.llms.custom_http import httpxSpecialProvider
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
+def _raise_runtime_failure(message: str) -> NoReturn:
+    raise RuntimeError(message)
+
+
 async def _post_to_runtime(
     url: str, headers: Mapping[str, object], body: bytes, params: Mapping[str, object], *, stream: bool
-) -> httpx.Response:
+) -> httpx.Response | str:
     credentialed: Final = isinstance(params, CallerTokenParams)
     client: Final = get_async_httpx_client(
         llm_provider=httpxSpecialProvider.A2AProvider,
@@ -47,7 +51,7 @@ async def _post_to_runtime(
         )
     else:
         return response
-    raise RuntimeError(f"AgentCore invocation failed ({reason})")
+    return f"AgentCore invocation failed ({reason})"
 
 
 class BedrockAgentCoreA2AHandler:
@@ -90,6 +94,8 @@ class BedrockAgentCoreA2AHandler:
         verbose_logger.info("BedrockAgentCore A2A: Sending non-streaming request to %s", url)
 
         response: Final = await _post_to_runtime(url, headers, body, litellm_params, stream=False)
+        if isinstance(response, str):
+            _raise_runtime_failure(response)
         response_data: Final = response.json()
         decoded_response: Final = _DECODED_JSON.validate_python(response_data)
 
@@ -134,6 +140,8 @@ class BedrockAgentCoreA2AHandler:
         verbose_logger.info("BedrockAgentCore A2A: Sending streaming request to %s", url)
 
         response: Final = await _post_to_runtime(url, headers, body, litellm_params, stream=True)
+        if isinstance(response, str):
+            _raise_runtime_failure(response)
 
         credentialed: Final = isinstance(litellm_params, CallerTokenParams)
         try:
@@ -162,4 +170,4 @@ class BedrockAgentCoreA2AHandler:
         finally:
             if credentialed:
                 await response.aclose()
-        raise RuntimeError("AgentCore response stream failed")
+        _raise_runtime_failure("AgentCore response stream failed")
