@@ -1,0 +1,3 @@
+### ruff_format: ruff format --check --exclude /enterprise/ litellm/proxy/_experimental/mcp_server/catalog.py
+1 file already formatted
+ruff_format EXIT 0

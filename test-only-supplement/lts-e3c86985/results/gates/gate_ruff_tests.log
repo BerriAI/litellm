@@ -1,0 +1,3 @@
+### ruff_tests: ruff check --config ruff-tests.toml tests
+All checks passed!
+ruff_tests EXIT 0

@@ -1,0 +1,13 @@
+$ git log --format="%H %s" 5c378d05..e3c86985
+e3c86985ff87488e641b41eba7c4c6f9f2382426 test(mcp): inject the pagination upstream through httpx2's transport constructor
+1f456a5081946ef662581074f769e3ced3293190 test(mcp): fake the pagination upstream at the httpx2 transport
+2eb749cbd63b585ad00aafb81b979d490b552881 test(mcp): drive pagination IP regressions through a mocked upstream transport
+$ git diff --stat 5c378d0509914200cf089107a5a86b54b20f08ea e3c86985ff87488e641b41eba7c4c6f9f2382426
+ .../proxy/_experimental/mcp_server/test_catalog.py | 222 ++++++++++++---------
+ 1 file changed, 126 insertions(+), 96 deletions(-)
+$ git diff --stat 3961ecf4edb94aebe06069afb3422c1d922ce155 e3c86985ff87488e641b41eba7c4c6f9f2382426
+ litellm/proxy/_experimental/mcp_server/catalog.py  |   1 -
+ .../proxy/_experimental/mcp_server/test_catalog.py | 196 ++++++++++++++++++++-
+ 2 files changed, 194 insertions(+), 3 deletions(-)
+$ git diff 5c378d05 e3c86985 -- litellm | wc -c
+0

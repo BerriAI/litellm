@@ -1,0 +1,5 @@
+$ cd <head checkout> && ~/task-scratch/mcp-backports/venv/lts/bin/python -m coverage run --rcfile=~/evidence/mcp-backports/case3/testonly_e3c86985/tests/coveragerc -m pytest tests/unit/proxy/_experimental/mcp_server/test_catalog.py tests/unit/proxy/_experimental/mcp_server/test_state_tokens.py -q -n 0 -p no:cacheprovider --timeout=300
+........................................................................ [ 75%]
+.......................                                                  [100%]
+95 passed in 13.39s
+EXIT 0
