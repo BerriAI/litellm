@@ -1257,6 +1257,13 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
         pytest.param(
             True,
             "old-id",
+            "exact-outcome-change-with-shared-id",
+            [("old-id", 2, 0)],
+            id="exact-outcome-change-with-shared-id",
+        ),
+        pytest.param(
+            True,
+            "old-id",
             "annotate-block-to-match-pass-response",
             [("old-id", 1, 1), ("old-pass", 1, 0)],
             id="annotate-block-to-match-pass-response",
@@ -1333,6 +1340,7 @@ async def test_failure_callback_preserves_monitor_blocks(
     from litellm.proxy.utils import dequeue_spend_logs
 
     mixed_outcome_rebuild = callback in {"changed-outcome-then-annotated-pass", "annotated-pass-then-changed-outcome"}
+    exact_outcome_rebuild = callback in {"exact-outcome-change-and-drop-pass", "exact-outcome-change-with-shared-id"}
 
     class UpdateFailure(CustomLogger):
         async def async_post_call_failure_hook(self, request_data, **kwargs):
@@ -1366,10 +1374,11 @@ async def test_failure_callback_preserves_monitor_blocks(
                 )
                 for evaluation in evaluations:
                     evaluation["guardrail_status"] = "success"
-            elif callback in {"annotated-outcome-change", "exact-outcome-change-and-drop-pass"}:
+            elif exact_outcome_rebuild or callback == "annotated-outcome-change":
                 evaluations[:] = json.loads(json.dumps(evaluations[:1]))
                 evaluation = evaluations[0]
-                evaluation["guardrail_id"] = "canonical-block"
+                if callback != "exact-outcome-change-with-shared-id":
+                    evaluation["guardrail_id"] = "canonical-block"
                 evaluation["guardrail_status"] = "success"
                 if callback == "annotated-outcome-change":
                     evaluation["guardrail_response"]["annotation"] = "reviewed"
@@ -1447,17 +1456,17 @@ async def test_failure_callback_preserves_monitor_blocks(
     for index in range(3 if callback == "reverse-blocks-and-drop-pass" else 2):
         is_pass = index == 1 and (
             mixed_outcome_rebuild
+            or exact_outcome_rebuild
             or callback
             in {
                 "keep-rebuilt-pass",
                 "rename-rebuilt-pass",
                 "reverse-blocks-and-drop-pass",
-                "exact-outcome-change-and-drop-pass",
                 "annotate-block-to-match-pass-response",
             }
         )
         has_detail = (
-            ((mixed_outcome_rebuild or callback == "exact-outcome-change-and-drop-pass") and index == 0)
+            ((mixed_outcome_rebuild or exact_outcome_rebuild) and index == 0)
             or (callback in {"reverse-annotated-verdicts", "annotate-block-to-match-pass-response"} and index == 1)
             or index == 2
         )

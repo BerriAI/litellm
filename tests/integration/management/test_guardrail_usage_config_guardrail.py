@@ -207,6 +207,7 @@ def test_usage_detail_serves_the_stored_runs_of_a_guardrail_removed_from_config(
         pytest.param(True, None, "mixed-outcome", id="enable-error-logs-with-mixed-rebuilds"),
         pytest.param(True, None, "annotated-outcome", id="enable-error-logs-with-annotated-outcome"),
         pytest.param(True, None, "drop-rebuilt-pass", id="enable-error-logs-with-dropped-pass"),
+        pytest.param(True, None, "shared-id", id="enable-error-logs-with-shared-id"),
         pytest.param(True, None, "pulse", id="disable-error-logs-again-before-flush"),
     ],
 )
@@ -246,8 +247,9 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
         "mixed-outcome",
         "annotated-outcome",
         "drop-rebuilt-pass",
+        "shared-id",
     }
-    overlapping_responses: Final = error_log_reload in {"mixed-outcome", "drop-rebuilt-pass"}
+    overlapping_responses: Final = error_log_reload in {"mixed-outcome", "drop-rebuilt-pass", "shared-id"}
     if error_log_reload is not None:
         if error_log_reload == "pulse":
             config["general_settings"]["proxy_batch_write_at"] = 120
@@ -270,12 +272,14 @@ class InputFilter(CustomGuardrail):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         proxy_server.general_settings.apply_db_row("general_settings", {"disable_error_logs": True})
         blocked = data["messages"][0]["content"] == "rejectinput"
+        tracing_detail = {"guardrail_id": "canonical-input-filter"} if RELOAD_MODE == "shared-id" else None
         self.add_standard_logging_guardrail_information_to_request_data(
             guardrail_json_response={"blocked": blocked} if not OVERLAPPING_RESPONSES else (
                 {"source": "input-filter", "detail": "block"} if blocked else {"source": "input-filter"}
             ),
             request_data=data,
             guardrail_status="guardrail_intervened" if blocked else "success",
+            tracing_detail=tracing_detail,
         )
         if blocked:
             if OVERLAPPING_RESPONSES:
@@ -283,6 +287,7 @@ class InputFilter(CustomGuardrail):
                     guardrail_json_response={"source": "input-filter"},
                     request_data=data,
                     guardrail_status="success",
+                    tracing_detail=tracing_detail,
                 )
             raise HTTPException(400, detail="input-filter blocked the request")
         return data
@@ -294,12 +299,13 @@ class EnableErrorLogs(CustomLogger):
             evaluations = request_data["metadata"]["standard_logging_guardrail_information"]
             if not PULSE:
                 evaluations[:] = json.loads(json.dumps(evaluations))
-            if RELOAD_MODE == "drop-rebuilt-pass":
+            if RELOAD_MODE in {"drop-rebuilt-pass", "shared-id"}:
                 evaluations[:] = evaluations[:1]
             for evaluation in evaluations:
                 if evaluation["guardrail_name"] == "input-filter":
-                    assert "guardrail_id" not in evaluation
-                    evaluation["guardrail_id"] = "canonical-input-filter"
+                    if RELOAD_MODE != "shared-id":
+                        assert "guardrail_id" not in evaluation
+                        evaluation["guardrail_id"] = "canonical-input-filter"
                     if REBUILD_OUTCOME:
                         evaluation["guardrail_status"] = "success"
             if RELOAD_MODE == "mixed-outcome":
