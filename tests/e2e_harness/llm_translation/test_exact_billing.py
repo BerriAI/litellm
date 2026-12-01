@@ -88,7 +88,7 @@ class TestAssertBilledAtCatalogRate:
             assert_billed_at_catalog_rate(_row(service_tier="priority"), USAGE, CATALOG, "azure/gpt-5.4-nano")
 
     def test_a_row_missing_from_the_catalog_fails(self) -> None:
-        with pytest.raises(AssertionError, match="no azure/gpt-5.4-mini row"):
+        with pytest.raises(AssertionError, match=r"no azure/gpt-5\.4-mini row"):
             assert_billed_at_catalog_rate(_row(), USAGE, CATALOG, "azure/gpt-5.4-mini")
 
     def test_a_response_without_usage_fails(self) -> None:
