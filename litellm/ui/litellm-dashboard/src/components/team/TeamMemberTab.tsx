@@ -20,7 +20,7 @@ import { CircleHelp } from "lucide-react";
 import { useMemo, useState, type ComponentProps } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { TeamData, TeamMemberBudgetSource, TeamMembership } from "./TeamInfo";
-import { MemberAIToolBudgetAction, MemberAIToolBudgets } from "./MemberAIToolBudgets";
+import { AIToolBudgetAction, AIToolBudgets } from "./AIToolBudgets";
 
 const BUDGET_SOURCE_LABEL_KEYS: Record<Exclude<TeamMemberBudgetSource, "none">, ParseKeys> = {
   team_default: "teams.memberTab.budgetSource.teamDefault",
@@ -375,7 +375,7 @@ export default function TeamMemberTab({
         onResetSpend={setMemberToResetSpend}
         extraActions={(record) =>
           record.user_id && (
-            <MemberAIToolBudgetAction
+            <AIToolBudgetAction
               teamId={teamData.team_id}
               userId={record.user_id}
               onOpen={() => setToolBudgetMember(record)}
@@ -385,10 +385,10 @@ export default function TeamMemberTab({
         resetSpendDisabledReason={resetSpendDisabledReason}
       />
       {toolBudgetMember?.user_id && (
-        <MemberAIToolBudgets
+        <AIToolBudgets
           teamId={teamData.team_id}
           userId={toolBudgetMember.user_id}
-          memberName={toolBudgetMember.user_email || toolBudgetMember.user_id}
+          name={toolBudgetMember.user_email || toolBudgetMember.user_id}
           onClose={() => setToolBudgetMember(null)}
         />
       )}

@@ -149,6 +149,7 @@ import { Alert, AlertDescription } from "@/components/shared/Alert";
 import { BudgetAlertEmailsEditor } from "../key_team_helpers/BudgetAlertEmailsEditor";
 import { TeamVirtualKeysTable } from "./TeamVirtualKeysTable";
 import ResetMemberBudgetsDialog from "./ResetMemberBudgetsDialog";
+import { AIToolBudgetAction, AIToolBudgets } from "./AIToolBudgets";
 import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memberBudgetReset";
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
@@ -705,6 +706,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   const [isTeamSaving, setIsTeamSaving] = useState(false);
   const [teamModelAliases, setTeamModelAliases] = useState<Record<string, string>>({});
   const [teamModelMaxBudget, setTeamModelMaxBudget] = useState<ModelMaxBudget>({});
+  const [showAIToolBudgets, setShowAIToolBudgets] = useState(false);
   const [teamMemberModelMaxBudget, setTeamMemberModelMaxBudget] = useState<ModelMaxBudget>({});
   const routerSettingsRef = React.useRef<RouterSettingsAccordionRef>(null);
   const [organization, setOrganization] = useState<Organization | null>(null);
@@ -1757,6 +1759,18 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                     amount: formatNumberWithCommas(info.team_member_budget_table.max_budget, 2),
                   })}
                 </p>
+              )}
+              {canEditTeam && (
+                <div className="mt-4">
+                  <AIToolBudgetAction teamId={teamId} onOpen={() => setShowAIToolBudgets(true)} />
+                  {showAIToolBudgets && (
+                    <AIToolBudgets
+                      teamId={teamId}
+                      name={info.team_alias || teamId}
+                      onClose={() => setShowAIToolBudgets(false)}
+                    />
+                  )}
+                </div>
               )}
             </div>
           </Card>

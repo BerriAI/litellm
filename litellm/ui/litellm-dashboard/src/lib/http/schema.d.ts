@@ -19419,6 +19419,30 @@ export interface paths {
         patch: operations["patch_team_team__team_id__patch"];
         trace?: never;
     };
+    "/team/{team_id}/ai_tool_budgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Team Ai Tool Budgets
+         * @description List a team's shared AI tool limits and tracked spend.
+         */
+        get: operations["list_team_ai_tool_budgets_team__team_id__ai_tool_budgets_get"];
+        /**
+         * Update Team Ai Tool Budget
+         * @description Set a team's shared limit for one AI tool, or remove it with null.
+         */
+        put: operations["update_team_ai_tool_budget_team__team_id__ai_tool_budgets_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/team/{team_id}/callback": {
         parameters: {
             query?: never;
@@ -27305,6 +27329,14 @@ export interface components {
     schemas: {
         /** AIToolBudget */
         AIToolBudget: {
+            /** Budget Duration */
+            budget_duration?: ("1d" | "7d" | "30d") | null;
+            /** Budget Reset At */
+            budget_reset_at?: string | null;
+            /** Default Member Max Budget */
+            default_member_max_budget?: number | null;
+            /** Limit Source */
+            limit_source?: ("team_default" | "override") | null;
             /** Max Budget */
             max_budget: number | null;
             /** Spend */
@@ -27314,6 +27346,10 @@ export interface components {
         };
         /** AIToolBudgetUpdate */
         AIToolBudgetUpdate: {
+            /** Budget Duration */
+            budget_duration?: ("1d" | "7d" | "30d") | null;
+            /** Default Member Max Budget */
+            default_member_max_budget?: number | null;
             /** Max Budget */
             max_budget: number | null;
             /** Tool Id */
@@ -85066,6 +85102,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LiteLLM_TeamTable"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_team_ai_tool_budgets_team__team_id__ai_tool_budgets_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AIToolBudget"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_team_ai_tool_budget_team__team_id__ai_tool_budgets_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AIToolBudgetUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AIToolBudget"][];
                 };
             };
             /** @description Validation Error */

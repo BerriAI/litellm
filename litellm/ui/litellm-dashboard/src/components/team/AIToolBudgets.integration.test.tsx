@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { Toaster } from "@/components/ui/sonner";
 import { jsonResponse, renderWithProviders, testQueryClient } from "../../../tests/test-utils";
-import { MemberAIToolBudgetAction, MemberAIToolBudgets } from "./MemberAIToolBudgets";
+import { AIToolBudgetAction, AIToolBudgets } from "./AIToolBudgets";
 
 vi.unmock("@/lib/toast");
 
@@ -24,7 +24,7 @@ it("shows a save error and lets the admin retry the same limit", async () => {
   renderWithProviders(
     <>
       <Toaster />
-      <MemberAIToolBudgets teamId="demo" userId="alice" memberName="Alice" onClose={vi.fn()} />
+      <AIToolBudgets teamId="demo" userId="alice" name="Alice" onClose={vi.fn()} />
     </>,
   );
 
@@ -41,7 +41,10 @@ it("shows a save error and lets the admin retry the same limit", async () => {
   expect(await screen.findByText("AI tool budget saved")).toBeInTheDocument();
 });
 
-it("loads spend and saves a limit under the selected team member and tool", async () => {
+it.each([
+  { userId: "alice", path: "/team/demo/member/alice/ai_tool_budgets" },
+  { userId: undefined, path: "/team/demo/ai_tool_budgets" },
+])("loads spend and saves a limit at $path", async ({ userId, path }) => {
   const writes: Array<{ path: string; body: unknown }> = [];
   const fetchCalls = async (request: Request) => {
     if (request.method === "PUT") {
@@ -53,7 +56,7 @@ it("loads spend and saves a limit under the selected team member and tool", asyn
     ]);
   };
   vi.stubGlobal("fetch", fetchCalls);
-  renderWithProviders(<MemberAIToolBudgets teamId="demo" userId="alice" memberName="Alice" onClose={vi.fn()} />);
+  renderWithProviders(<AIToolBudgets teamId="demo" userId={userId} name={userId ?? "Demo"} onClose={vi.fn()} />);
 
   expect(await screen.findByText("$0.02 spent · No limit")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Set custom-client limit" })).toBeInTheDocument();
@@ -62,11 +65,7 @@ it("loads spend and saves a limit under the selected team member and tool", asyn
   fireEvent.change(limit, { target: { value: "0.05" } });
   fireEvent.click(screen.getByRole("button", { name: "Save Claude Code limit" }));
 
-  await waitFor(() =>
-    expect(writes).toEqual([
-      { path: "/team/demo/member/alice/ai_tool_budgets", body: { tool_id: "claude-code", max_budget: 0.05 } },
-    ]),
-  );
+  await waitFor(() => expect(writes).toEqual([{ path, body: { tool_id: "claude-code", max_budget: 0.05 } }]));
   expect(await screen.findByText("$0.02 of $0.05")).toBeInTheDocument();
 });
 
@@ -81,8 +80,8 @@ it("shows at-risk tools on the member row and updates it when a limit changes", 
   );
   renderWithProviders(
     <>
-      <MemberAIToolBudgetAction teamId="demo" userId="alice" onOpen={vi.fn()} />
-      <MemberAIToolBudgets teamId="demo" userId="alice" memberName="Alice" onClose={vi.fn()} />
+      <AIToolBudgetAction teamId="demo" userId="alice" onOpen={vi.fn()} />
+      <AIToolBudgets teamId="demo" userId="alice" name="Alice" onClose={vi.fn()} />
     </>,
   );
 
@@ -106,4 +105,34 @@ it("shows at-risk tools on the member row and updates it when a limit changes", 
   fireEvent.click(screen.getByRole("button", { name: "Save Claude Code limit" }));
   expect(await screen.findByText("$0.15 of $0.20")).toBeInTheDocument();
   expect(screen.queryByText("· 1 at limit")).not.toBeInTheDocument();
+});
+
+it("saves a team default and shows the shared budget reset date", async () => {
+  const writes: unknown[] = [];
+  vi.stubGlobal("fetch", async (request: Request) => {
+    if (request.method === "PUT") writes.push(await request.json());
+    if (!writes.length) return jsonResponse([]);
+    return jsonResponse([
+      {
+        tool_id: "claude-code",
+        spend: 0,
+        max_budget: null,
+        default_member_max_budget: 5,
+        budget_duration: "7d",
+        budget_reset_at: "2026-12-07T12:00:00Z",
+      },
+    ]);
+  });
+  renderWithProviders(<AIToolBudgets teamId="demo" name="Demo" onClose={vi.fn()} />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "Set Claude Code limit" }));
+  fireEvent.change(screen.getByRole("spinbutton", { name: "Default per member (USD)" }), { target: { value: "5" } });
+  fireEvent.change(screen.getByRole("combobox", { name: "Reset period" }), { target: { value: "7d" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save Claude Code limit" }));
+
+  expect(await screen.findByText("$5.00 default per member")).toBeInTheDocument();
+  expect(screen.getByText(/^Resets /)).toBeInTheDocument();
+  expect(writes).toEqual([
+    { tool_id: "claude-code", max_budget: null, default_member_max_budget: 5, budget_duration: "7d" },
+  ]);
 });

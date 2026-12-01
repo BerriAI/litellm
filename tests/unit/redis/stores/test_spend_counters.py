@@ -41,6 +41,7 @@ _KEYS: Final = (
     (team_counter("team-a"), "spend:team:team-a"),
     (team_window_counter("team-a", "1h"), "spend:team:team-a:window:1h"),
     (team_member_counter("user:with:colons", "team-a"), "spend:team_member:user:with:colons:team-a"),
+    (ai_tool_counter("team:a", None, "user-agent:custom"), 'spend:team_ai_tool:["team:a",null,"user-agent:custom"]'),
     (
         ai_tool_counter("team:a", "user:b", "user-agent:custom"),
         'spend:team_member_ai_tool:["team:a","user:b","user-agent:custom"]',

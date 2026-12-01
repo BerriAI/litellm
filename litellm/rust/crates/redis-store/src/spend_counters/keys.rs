@@ -40,6 +40,7 @@ pub enum SpendCounter {
         user_id: String,
         team_id: String,
     },
+    TeamAiTool(String),
     TeamMemberAiTool(String),
     CustomerWindow {
         scope: CustomerScope,
@@ -86,6 +87,7 @@ impl SpendCounter {
             Self::TeamMember { user_id, team_id } => {
                 format!("spend:team_member:{user_id}:{team_id}")
             }
+            Self::TeamAiTool(id) => format!("spend:team_ai_tool:{id}"),
             Self::TeamMemberAiTool(id) => format!("spend:team_member_ai_tool:{id}"),
             Self::CustomerWindow {
                 scope,
@@ -192,6 +194,7 @@ impl SpendCounter {
                     team_id: team_id.to_owned(),
                 }
             }
+            "team_ai_tool" => Self::TeamAiTool(id.to_owned()),
             "team_member_ai_tool" => Self::TeamMemberAiTool(id.to_owned()),
             "user" => Self::User(id.to_owned()),
             "user_window" => match id.rsplit_once(':') {
@@ -258,6 +261,7 @@ mod tests {
     #[case::user_window("spend:user_window:u:1d", None)]
     #[case::tag("spend:tag:t", None)]
     #[case::team_member("spend:team_member:u:t", None)]
+    #[case::team_ai_tool(r#"spend:team_ai_tool:["team:a",null,"user-agent:custom"]"#, None)]
     #[case::team_member_ai_tool(
         r#"spend:team_member_ai_tool:["team:a","user:b","user-agent:custom"]"#,
         None

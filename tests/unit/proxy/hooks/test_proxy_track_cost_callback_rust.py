@@ -29,7 +29,7 @@ from litellm.proxy.hooks.rust_spend_logger import (
     rust_spend_loggers,
     spend_logger,
 )
-from litellm.proxy.spend_tracking.ai_tool_budget import AI_TOOL_COUNTER_PREFIX, AIToolBudgetStore, ai_tool_spend_key
+from litellm.proxy.spend_tracking.ai_tool_budget import AIToolBudgetStore, ai_tool_counter, ai_tool_spend_key
 from litellm.proxy.spend_tracking.budget_reservation import BudgetCounter
 from litellm.proxy.spend_tracking.customer_cost_margin import (
     apply_customer_cost_margin,
@@ -568,7 +568,10 @@ async def test_a_billed_failure_counts_towards_the_ai_tool_budget_before_flush(
     monkeypatch.setattr(proxy.client, "writer_db", BudgetReader(), raising=False)
     budget: Final = AIToolBudgetStore(proxy.client)  # pyright: ignore[reportArgumentType]  # fake Prisma budget reader
     key: Final = ai_tool_spend_key("team-1", "user-1", "claude-code")
-    await ps.spend_counter_store.delete((AI_TOOL_COUNTER_PREFIX + key,))
+    team_key: Final = ai_tool_spend_key("team-1", None, "claude-code")
+    await ps.spend_counter_store.delete(
+        (ai_tool_counter("team-1", "user-1", "claude-code"), ai_tool_counter("team-1", None, "claude-code"))
+    )
     request: Final[dict[str, object]] = {
         "model": "gpt-4o",
         "metadata": {},
@@ -581,12 +584,18 @@ async def test_a_billed_failure_counts_towards_the_ai_tool_budget_before_flush(
         await bill_failure_in_rust(_auth(), error, request)
     else:
         await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(request, error, _auth())
-    with pytest.raises(litellm.BudgetExceededError, match="Budget exceeded for AI tool Claude Code") as exceeded:
-        await budget.check("team-1", "user-1", "Claude-Code/2.1")
+    with pytest.raises(
+        litellm.BudgetExceededError, match="Budget exceeded for AI tool Claude Code for team"
+    ) as exceeded:
+        await budget.check("team-1", None, "Claude-Code/2.1")
     assert exceeded.value.current_cost == pytest.approx(0.5)
+    await ps.spend_counter_store.delete((ai_tool_counter("team-1", None, "claude-code"),))
+    with pytest.raises(litellm.BudgetExceededError, match=r"Budget exceeded for AI tool Claude Code\.$") as member:
+        await budget.check("team-1", "user-1", "Claude-Code/2.1")
+    assert member.value.current_cost == pytest.approx(0.5)
     await drain_logging_tasks()
     updates: Final = await writer.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
-    assert updates.get("ai_tool_list_transactions") == {key: 0.25}
+    assert updates.get("ai_tool_list_transactions") == {key: 0.25, team_key: 0.25}
 
 
 def _attempt(outcome: Outcome, metadata: Mapping[str, object]) -> HookArgs:
