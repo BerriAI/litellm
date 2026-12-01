@@ -11,7 +11,7 @@ import asyncio
 import base64
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Container, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial, reduce
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
@@ -20,7 +20,7 @@ import anyio
 import fastapi
 from fastapi import HTTPException, Request, WebSocket, status
 from fastapi.security.api_key import APIKeyHeader
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from starlette.datastructures import Headers
 from starlette.exceptions import WebSocketException
 from starlette.requests import ClientDisconnect
@@ -41,7 +41,7 @@ from litellm.integrations.otel.runtime import (
     phase_span,
     seed_request_identity,
 )
-from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.models.end_user import LiteLLM_EndUserTable
@@ -450,8 +450,7 @@ async def _resolve_router_settings_model_group_alias(
         requested.replace("\r", "").replace("\n", ""),
         target.replace("\r", "").replace("\n", ""),
     )
-    request.scope.setdefault(CLIENT_REQUESTED_MODEL_SCOPE_KEY, requested)
-    rewrite_request_model(request_data, request, target)
+    _rewrite_model_keeping_client_name(request_data, request, requested, target)
 
 
 def _resolve_codex_native_chatgpt_model(
@@ -471,18 +470,41 @@ def _resolve_codex_native_chatgpt_model(
     target: Final = native_chatgpt_model(requested, llm_router, valid_token)
     if target is None:
         return
+    _rewrite_model_keeping_client_name(request_data, request, requested, target)
+
+
+def _rewrite_model_keeping_client_name(
+    request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
+    request: Request,
+    requested: str,
+    target: str,
+) -> None:
     request.scope.setdefault(CLIENT_REQUESTED_MODEL_SCOPE_KEY, requested)
     rewrite_request_model(request_data, request, target)
 
 
+class _SettingsByModel(BaseModel):
+    model_config = ConfigDict(from_attributes=True, frozen=True)
+
+    models: object = None
+    team_models: object = None
+    model_max_budget: object = None
+    metadata: object = None
+
+
+def _names(holder: object, model: str) -> bool:
+    return isinstance(holder, Container) and model in holder
+
+
 def _sets_something_on(valid_token: UserAPIKeyAuth, model: str) -> bool:
-    metadata: Final = valid_token.metadata
+    settings: Final = _SettingsByModel.model_validate(valid_token)
+    metadata: Final = as_str_mapping(settings.metadata) or {}
     return any(
-        model in (holder or ())
+        _names(holder, model)
         for holder in (
-            valid_token.models,
-            valid_token.team_models,
-            valid_token.model_max_budget,
+            settings.models,
+            settings.team_models,
+            settings.model_max_budget,
             metadata.get("model_rpm_limit"),
             metadata.get("model_tpm_limit"),
         )
@@ -525,8 +547,7 @@ async def _resolve_latest_alias_model(
         _warn_once_of_settings_on_latest_alias(
             valid_token.key_alias or valid_token.key_name, valid_token.team_id, requested, target
         )
-    request.scope.setdefault(CLIENT_REQUESTED_MODEL_SCOPE_KEY, requested)
-    rewrite_request_model(request_data, request, target)
+    _rewrite_model_keeping_client_name(request_data, request, requested, target)
 
 
 async def _first_callable_model(

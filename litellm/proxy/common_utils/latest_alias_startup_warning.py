@@ -1,9 +1,10 @@
+import asyncio
 from collections.abc import Iterable, Mapping, Sequence
 from itertools import chain
-from typing import Final, Protocol
+from typing import Final, Protocol, runtime_checkable
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_config_models
 from litellm.router_api import RegistryReader
 
@@ -15,16 +16,9 @@ class _HasModels(Protocol):
     models: Sequence[str]
 
 
+@runtime_checkable
 class _ModelsTable(Protocol):
     async def find_many(self, *, where: Mapping[str, object], take: int) -> Sequence[_HasModels]: ...
-
-
-class _Database(Protocol):
-    @property
-    def litellm_verificationtoken(self) -> _ModelsTable: ...
-
-    @property
-    def litellm_teamtable(self) -> _ModelsTable: ...
 
 
 def _deployment_limits(deployment: Mapping[str, object]) -> tuple[str, ...]:
@@ -64,28 +58,32 @@ def _row_warnings(
 
 
 async def _table_warnings(
-    table: _ModelsTable, label: str, id_fields: Sequence[str], served_as: Mapping[str, Sequence[str]]
+    db: object, table_name: str, label: str, id_fields: Sequence[str], served_as: Mapping[str, Sequence[str]]
 ) -> tuple[str, ...]:
+    table: Final = attribute_or_none(db, table_name)
+    if not isinstance(table, _ModelsTable):
+        return ()
     rows: Final = await table.find_many(where={"models": {"hasSome": list(served_as)}}, take=_ROWS_NAMED_PER_TABLE)
     return tuple(chain.from_iterable(_row_warnings(row, label, id_fields, served_as) for row in rows))
 
 
-async def _stored_warnings(db: _Database, served_as: Mapping[str, Sequence[str]]) -> tuple[str, ...]:
-    from prisma.errors import PrismaError
-
-    try:
-        return (
-            *await _table_warnings(db.litellm_verificationtoken, "Key", ("key_alias", "key_name"), served_as),
-            *await _table_warnings(db.litellm_teamtable, "Team", ("team_alias", "team_id"), served_as),
+async def _stored_warnings(db: object, served_as: Mapping[str, Sequence[str]]) -> tuple[str, ...]:
+    read: Final = await asyncio.gather(
+        _table_warnings(db, "litellm_verificationtoken", "Key", ("key_alias", "key_name"), served_as),
+        _table_warnings(db, "litellm_teamtable", "Team", ("team_alias", "team_id"), served_as),
+        return_exceptions=True,
+    )
+    return tuple(
+        chain.from_iterable(
+            (f"could not check keys and teams for settings on a latest alias: {result}",)
+            if isinstance(result, BaseException)
+            else result
+            for result in read
         )
-    except (PrismaError, TimeoutError) as e:
-        verbose_proxy_logger.warning(
-            "Latest alias: could not check keys and teams for settings on a latest alias: %s", e
-        )
-        return ()
+    )
 
 
-async def warn_of_settings_on_latest_aliases(llm_router: RegistryReader | None, db: _Database | None) -> None:
+async def warn_of_settings_on_latest_aliases(llm_router: RegistryReader | None, db: object | None) -> None:
     """Name each config entry, key and team that still attaches access or a limit to a latest alias that is now
     served as its versioned model"""
     if llm_router is None:

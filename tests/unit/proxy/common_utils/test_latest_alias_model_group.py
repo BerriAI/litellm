@@ -175,6 +175,34 @@ async def test_startup_names_each_config_entry_key_and_team_that_sets_something_
     ], warned
 
 
+class _UnreadableTable:
+    async def find_many(self, *, where: dict[str, dict[str, list[str]]], take: int) -> list[_Row]:
+        raise ConnectionError("database is away")
+
+
+class _DbWithUnreadableKeys:
+    litellm_verificationtoken = _UnreadableTable()
+    litellm_teamtable = _Db.litellm_teamtable
+
+
+@pytest.mark.asyncio
+async def test_startup_still_names_teams_and_config_entries_when_the_key_read_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    router = _router(("flash-latest", ALIAS, {"rpm": 2}), ("flash-pinned", VERSIONED, {"rpm": 5}))
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await warn_of_settings_on_latest_aliases(router, _DbWithUnreadableKeys())
+    warned = [record.getMessage() for record in caplog.records]
+    assert [
+        (("model_list entry flash-latest sets rpm" in w), ("database is away" in w), ("Team team-1" in w))
+        for w in warned
+    ] == [
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ], warned
+
+
 @pytest.mark.asyncio
 async def test_startup_is_silent_when_no_latest_alias_is_served_as_another_config_model(
     caplog: pytest.LogCaptureFixture,
