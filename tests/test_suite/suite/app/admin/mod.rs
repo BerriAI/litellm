@@ -2,7 +2,13 @@
 
 mod audit;
 mod budget_scope;
+mod end_users_admin;
+mod grants_admin;
 mod idempotency;
+mod limit_templates;
+mod rig;
 mod scope;
-mod throttle;
+mod tags;
 mod tenancy_orgs;
+mod tenancy_users;
+mod throttle;

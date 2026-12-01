@@ -173,6 +173,8 @@ define_ulid_id!(
     WorkflowRunId,
     ShadowEvalJobId,
     SandboxToolId,
+    LimitTemplateId,
+    AccessGroupId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).

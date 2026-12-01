@@ -10,8 +10,8 @@ use std::future::Future;
 
 use litellm_domain::authz::{Role, RoleGrant, Subject, Target};
 use litellm_domain::ids::{
-    ApiKeyId, CredentialId, EndUserId, EventId, GrantId, MembershipId, ModelGroupId, OrgId,
-    ProjectId, ServiceAccountId, TagId, TeamId, UserId,
+    AccessGroupId, ApiKeyId, CredentialId, EndUserId, EventId, GrantId, LimitTemplateId,
+    MembershipId, ModelGroupId, OrgId, ProjectId, ServiceAccountId, TagId, TeamId, UserId,
 };
 use litellm_domain::license::limits::Limits;
 use litellm_domain::limits::LimitPolicy;
@@ -163,6 +163,10 @@ pub enum ConflictKind {
     Grants,
     /// Deployments that use the credential.
     Deployments,
+    /// The only active platform administrator (it cannot be disabled, deleted or demoted).
+    LastPlatformAdmin,
+    /// Teams, keys or end users that still reference a limit policy template.
+    TemplateReferenced,
 }
 
 /// A follow-up of a cascade that a later phase performs (D26): P2 lists it, it does not run it.
@@ -660,4 +664,458 @@ pub trait TeamJoinRepo: Send + Sync {
         user: UserId,
         id: MembershipId,
     ) -> impl Future<Output = Result<MembershipId, TenancyError>> + Send;
+}
+
+// ---- Users, service accounts, tags and end users for the management API (plan P10 Task 9).
+
+/// A user as the API reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserRow {
+    pub id: UserId,
+    pub email: String,
+    /// `active`, `disabled` or `scim_deactivated`.
+    pub status: String,
+    pub platform_role: Option<Role>,
+    pub display_name: Option<String>,
+    pub version: u64,
+}
+
+/// Fields of a user an administrator may change. `platform_role` is `Some(None)` to clear it, the
+/// display name likewise.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserPatch {
+    pub email: Option<String>,
+    pub display_name: Option<Option<String>>,
+    pub platform_role: Option<Option<Role>>,
+}
+
+/// The filters of a user list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserFilter {
+    /// A substring of the email, case-insensitive.
+    pub q: Option<String>,
+    /// A platform role or a membership role the user holds.
+    pub role: Option<Role>,
+    /// Users with a membership in this organization.
+    pub org: Option<OrgId>,
+}
+
+/// One item of an atomic bulk write that failed; nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkFailure {
+    pub index: usize,
+    pub error: TenancyError,
+}
+
+/// One user of a bulk creation, with the audit record and license context of its own.
+#[derive(Debug, Clone)]
+pub struct BulkNewUser {
+    pub audit: AuditEntry,
+    pub user: NewUser,
+    pub id: UserId,
+    pub limit: LimitContext,
+}
+
+/// One user of a bulk update.
+#[derive(Debug, Clone)]
+pub struct BulkUserUpdate {
+    pub audit: AuditEntry,
+    pub id: UserId,
+    pub expected_version: u64,
+    pub patch: UserPatch,
+    /// The organizations the use case authorized against (`None` for a platform-wide actor).
+    pub authorized_orgs: Option<BTreeSet<OrgId>>,
+}
+
+/// Writes and reads of users beyond creation. Every write is one transaction with its audit row
+/// and the revision bumps of the user's organizations.
+pub trait UserAdminRepo: Send + Sync {
+    /// One live user the scope can see (a user outside it is `NotFound`).
+    fn get_user(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        id: UserId,
+    ) -> impl Future<Output = Result<UserRow, TenancyError>> + Send;
+
+    /// The live users the scope can see (a platform scope every user, an organization scope the
+    /// users with a membership or home in its organizations), by id after `after`.
+    fn list_users(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        filter: &UserFilter,
+        after: Option<UserId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<UserRow>, TenancyError>> + Send;
+
+    /// Changes the user at `expected_version`. The user's live organizations must still be
+    /// `authorized_orgs` once its row is locked (`Forbidden` otherwise), and demoting the only
+    /// active platform administrator is `CascadeConflict(LastPlatformAdmin)`.
+    fn update_user(
+        &self,
+        audit: &AuditEntry,
+        id: UserId,
+        expected_version: u64,
+        patch: &UserPatch,
+        authorized_orgs: Option<&BTreeSet<OrgId>>,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    /// Soft-deletes an already disabled user (the disable cascade ran first). Deleting the only
+    /// active platform administrator is `CascadeConflict(LastPlatformAdmin)`.
+    fn soft_delete_user(
+        &self,
+        audit: &AuditEntry,
+        id: UserId,
+        authorized_orgs: Option<&BTreeSet<OrgId>>,
+    ) -> impl Future<Output = Result<(), TenancyError>> + Send;
+
+    /// Re-enables a `disabled` user and lifts the `owner_disabled` block of its keys (a key also
+    /// blocked by an administrator stays blocked). `false`: the user was not disabled and nothing
+    /// changed. The re-activation counts the user against the license again (`limit`).
+    fn unblock_user(
+        &self,
+        audit: &AuditEntry,
+        id: UserId,
+        authorized_orgs: Option<&BTreeSet<OrgId>>,
+        limit: &LimitContext,
+    ) -> impl Future<Output = Result<bool, TenancyError>> + Send;
+
+    /// Creates every user in one transaction; one failure writes nothing.
+    fn create_users_bulk(
+        &self,
+        items: &[BulkNewUser],
+    ) -> impl Future<Output = Result<(), BulkFailure>> + Send;
+
+    /// Updates every user in one transaction; one failure writes nothing. Returns the new
+    /// versions in item order.
+    fn update_users_bulk(
+        &self,
+        items: &[BulkUserUpdate],
+    ) -> impl Future<Output = Result<Vec<u64>, BulkFailure>> + Send;
+}
+
+/// A ServiceAccount as the API reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceAccountRow {
+    pub id: ServiceAccountId,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub name: String,
+    pub role: Role,
+    /// `active` or `disabled`.
+    pub status: String,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceAccountPatch {
+    pub name: Option<String>,
+    pub role: Option<Role>,
+    pub disabled: Option<bool>,
+}
+
+/// A tag as the API reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagRow {
+    pub id: TagId,
+    pub org: OrgId,
+    pub name: String,
+    pub version: u64,
+}
+
+/// What deleting a tag cleaned up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TagCleanup {
+    pub keys: u64,
+    pub teams: u64,
+}
+
+/// ServiceAccounts and tags for the management API. Lists apply the scope in the query.
+pub trait ServiceAccountTagRepo: Send + Sync {
+    fn get_service_account(
+        &self,
+        id: ServiceAccountId,
+    ) -> impl Future<Output = Result<ServiceAccountRow, TenancyError>> + Send;
+
+    fn list_service_accounts(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        after: Option<ServiceAccountId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<ServiceAccountRow>, TenancyError>> + Send;
+
+    fn update_service_account(
+        &self,
+        audit: &AuditEntry,
+        id: ServiceAccountId,
+        expected_version: u64,
+        patch: &ServiceAccountPatch,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    /// Soft-deletes the ServiceAccount and revokes its live keys in the same transaction.
+    fn delete_service_account(
+        &self,
+        audit: &AuditEntry,
+        id: ServiceAccountId,
+    ) -> impl Future<Output = Result<CascadeEffects, TenancyError>> + Send;
+
+    fn get_tag(&self, id: TagId) -> impl Future<Output = Result<TagRow, TenancyError>> + Send;
+
+    fn list_tags(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        after: Option<TagId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<TagRow>, TenancyError>> + Send;
+
+    fn rename_tag(
+        &self,
+        audit: &AuditEntry,
+        id: TagId,
+        expected_version: u64,
+        name: &str,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    /// In one transaction: removes the tag's name from the `allowed_tags` and `default_tags` of
+    /// the organization's keys and teams, soft-deletes the tag, bumps the organization revision
+    /// and audits the counts (a key whose default tag was deleted would otherwise fail every
+    /// request with `tag_not_allowed`).
+    fn delete_tag(
+        &self,
+        audit: &AuditEntry,
+        id: TagId,
+    ) -> impl Future<Output = Result<TagCleanup, TenancyError>> + Send;
+}
+
+/// An end user as the management API reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndUserAdminRow {
+    pub id: EndUserId,
+    pub org: OrgId,
+    pub external_id: String,
+    pub blocked: bool,
+    pub policy: Option<LimitPolicy>,
+    pub template: Option<LimitTemplateId>,
+    pub version: u64,
+}
+
+/// End users for the management API.
+pub trait EndUserAdminRepo: Send + Sync {
+    fn get_end_user(
+        &self,
+        id: EndUserId,
+    ) -> impl Future<Output = Result<EndUserAdminRow, TenancyError>> + Send;
+
+    fn list_end_users(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        org: Option<OrgId>,
+        after: Option<EndUserId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<EndUserAdminRow>, TenancyError>> + Send;
+
+    /// Creates the end user and counts it against the organization's cap (`Conflict` when it
+    /// exists or the organization is at its cap).
+    fn create_end_user(
+        &self,
+        audit: &AuditEntry,
+        id: EndUserId,
+        org: OrgId,
+        external_id: &str,
+    ) -> impl Future<Output = Result<(), TenancyError>> + Send;
+
+    /// Deletes the end user and gives its place back to the organization's quota in the same
+    /// transaction.
+    fn delete_end_user(
+        &self,
+        audit: &AuditEntry,
+        id: EndUserId,
+    ) -> impl Future<Output = Result<(), TenancyError>> + Send;
+}
+
+// ---- Limit policy templates (plan P10 Task 9b, D19).
+
+/// What an entity's limits come from: its own policy or a shared template.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LimitSource {
+    Inline(LimitPolicy),
+    Template(LimitTemplateId),
+}
+
+/// A template as the API reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateRow {
+    pub id: LimitTemplateId,
+    /// `None`: a global template, usable by every organization.
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub policy: LimitPolicy,
+    pub version: u64,
+}
+
+/// Persistence of limit policy templates. A change of a template bumps the revision of every
+/// organization with a referring entity, in the same transaction.
+pub trait LimitTemplateRepo: Send + Sync {
+    fn create_template(
+        &self,
+        audit: &AuditEntry,
+        id: LimitTemplateId,
+        owner_org: Option<OrgId>,
+        name: &str,
+        policy: &LimitPolicy,
+    ) -> impl Future<Output = Result<(), TenancyError>> + Send;
+
+    fn get_template(
+        &self,
+        id: LimitTemplateId,
+    ) -> impl Future<Output = Result<TemplateRow, TenancyError>> + Send;
+
+    /// The live templates the scope can see: a platform scope every template, an organization
+    /// scope its own and the global ones.
+    fn list_templates(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        after: Option<LimitTemplateId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<TemplateRow>, TenancyError>> + Send;
+
+    fn update_template(
+        &self,
+        audit: &AuditEntry,
+        id: LimitTemplateId,
+        expected_version: u64,
+        name: Option<&str>,
+        policy: Option<&LimitPolicy>,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    /// `CascadeConflict(TemplateReferenced)` while any live entity refers to it.
+    fn delete_template(
+        &self,
+        audit: &AuditEntry,
+        id: LimitTemplateId,
+    ) -> impl Future<Output = Result<(), TenancyError>> + Send;
+
+    /// Points the entity at `template`, or back at no limits (`None`), at `expected_version`
+    /// (a key's is its lineage's `limit_version`). Only teams, end users and key lineages take a
+    /// template. The template must be global or owned by the entity's organization.
+    fn assign_template(
+        &self,
+        audit: &AuditEntry,
+        target: LimitTarget,
+        template: Option<LimitTemplateId>,
+        expected_version: u64,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+}
+
+// ---- Grants and access groups (plan P10 Task 10, §8.11.2).
+
+/// The filters of a grant list; each narrows by the grantee or the granted resource kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrantFilter {
+    pub grantee_org: Option<OrgId>,
+    pub grantee_team: Option<TeamId>,
+    pub grantee_project: Option<ProjectId>,
+    /// `model_group` or `access_group`.
+    pub resource_kind: Option<String>,
+}
+
+/// A grant as the API lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantRow {
+    pub id: GrantId,
+    pub resource_kind: String,
+    pub resource_id: String,
+    pub grantee: Grantee,
+    pub created_by: UserId,
+}
+
+/// An access group as the API reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessGroupRow {
+    pub id: AccessGroupId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub description: Option<String>,
+    pub version: u64,
+}
+
+/// One member of an access group; exactly one of the three ids is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessGroupMember {
+    pub model_group: Option<ModelGroupId>,
+    pub mcp_server: Option<litellm_domain::ids::McpServerId>,
+    pub agent: Option<litellm_domain::ids::AgentId>,
+}
+
+/// Grants (reads) and access groups with their model group members.
+pub trait GrantAdminRepo: Send + Sync {
+    /// The grants whose grantee the scope can see, by id after `after`; the visibility predicate
+    /// is part of the query.
+    fn list_grants(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        filter: &GrantFilter,
+        after: Option<GrantId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<GrantRow>, TenancyError>> + Send;
+
+    fn get_grant(&self, id: GrantId) -> impl Future<Output = Result<GrantRow, TenancyError>> + Send;
+
+    fn create_access_group(
+        &self,
+        audit: &AuditEntry,
+        id: AccessGroupId,
+        owner_org: Option<OrgId>,
+        name: &str,
+        description: Option<&str>,
+    ) -> impl Future<Output = Result<(), TenancyError>> + Send;
+
+    fn get_access_group(
+        &self,
+        id: AccessGroupId,
+    ) -> impl Future<Output = Result<AccessGroupRow, TenancyError>> + Send;
+
+    fn list_access_groups(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        after: Option<AccessGroupId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<AccessGroupRow>, TenancyError>> + Send;
+
+    fn update_access_group(
+        &self,
+        audit: &AuditEntry,
+        id: AccessGroupId,
+        expected_version: u64,
+        name: Option<&str>,
+        description: Option<Option<&str>>,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    /// Refused (`CascadeConflict(Grants)`) while grants reference the group.
+    fn delete_access_group(
+        &self,
+        audit: &AuditEntry,
+        id: AccessGroupId,
+    ) -> impl Future<Output = Result<(), TenancyError>> + Send;
+
+    fn access_group_members(
+        &self,
+        id: AccessGroupId,
+    ) -> impl Future<Output = Result<Vec<AccessGroupMember>, TenancyError>> + Send;
+
+    /// Replaces the model group members of the group (members of other kinds stay) at
+    /// `expected_version`; every model group must be one the group's owner may contain.
+    fn set_model_group_members(
+        &self,
+        audit: &AuditEntry,
+        id: AccessGroupId,
+        expected_version: u64,
+        model_groups: &[ModelGroupId],
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    /// The owner of each live model group in `ids` (`None` = global); a missing one is
+    /// `NotFound`.
+    fn model_group_owners(
+        &self,
+        ids: &[ModelGroupId],
+    ) -> impl Future<Output = Result<Vec<(ModelGroupId, Option<OrgId>)>, TenancyError>> + Send;
 }

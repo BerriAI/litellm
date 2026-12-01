@@ -32,23 +32,23 @@ impl PgTenancyAdminRepo {
     }
 }
 
-fn expected(v: u64) -> Result<i64, TenancyError> {
+pub(crate) fn expected(v: u64) -> Result<i64, TenancyError> {
     i64::try_from(v)
         .map_err(|_| TenancyError::Validation("expected_version is out of range".into()))
 }
 
-fn version_of(v: i64) -> Result<u64, TenancyError> {
+pub(crate) fn version_of(v: i64) -> Result<u64, TenancyError> {
     u64::try_from(v).map_err(persistence)
 }
 
-fn check_violation(e: sqlx::Error) -> TenancyError {
+pub(crate) fn check_violation(e: sqlx::Error) -> TenancyError {
     match e.as_database_error().and_then(|d| d.code()).as_deref() {
         Some("23514") => TenancyError::Validation("a value violates a constraint".to_owned()),
         _ => persistence(e),
     }
 }
 
-fn stale_or_missing(exists: bool, version: u64) -> TenancyError {
+pub(crate) fn stale_or_missing(exists: bool, version: u64) -> TenancyError {
     if exists {
         TenancyError::Conflict(format!("the row is no longer at version {version}"))
     } else {
@@ -417,16 +417,16 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
     }
 }
 
-fn ids(ulids: impl Iterator<Item = ulid::Ulid>) -> Vec<Uuid> {
+pub(crate) fn ids(ulids: impl Iterator<Item = ulid::Ulid>) -> Vec<Uuid> {
     ulids.map(to_uuid).collect()
 }
 
 /// Whether a scope reaches every row, then the organizations, teams and projects it reaches.
-type ScopeArrays = (bool, Vec<Uuid>, Vec<Uuid>, Vec<Uuid>);
+pub(crate) type ScopeArrays = (bool, Vec<Uuid>, Vec<Uuid>, Vec<Uuid>);
 
 /// The rows a scope reaches; `None` when it reaches no row of a tenancy table (a user's own
 /// objects are not tenancy rows).
-fn scope_arrays(scope: &VisibleScope) -> Option<ScopeArrays> {
+pub(crate) fn scope_arrays(scope: &VisibleScope) -> Option<ScopeArrays> {
     let of = |orgs: Vec<Uuid>, teams: Vec<Uuid>, projects: Vec<Uuid>| {
         Some((false, orgs, teams, projects))
     };
@@ -455,7 +455,7 @@ fn scope_arrays(scope: &VisibleScope) -> Option<ScopeArrays> {
     }
 }
 
-fn nonneg(v: i64) -> Result<u64, TenancyError> {
+pub(crate) fn nonneg(v: i64) -> Result<u64, TenancyError> {
     u64::try_from(v).map_err(persistence)
 }
 
