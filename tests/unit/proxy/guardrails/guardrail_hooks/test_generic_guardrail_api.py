@@ -32,6 +32,7 @@ from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api import (
 )
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.generic_guardrail_api import (
     _HEADER_PRESENT_PLACEHOLDER,
+    _sanitize_inbound_headers,  # pyright: ignore[reportPrivateUsage]  # the sanitizer is the unit under test
 )
 from litellm.litellm_core_utils.prompt_templates.factory import _bedrock_converse_messages_pt
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
@@ -511,6 +512,42 @@ class TestMetadataExtraction:
             assert req_headers.get("Authorization") == _HEADER_PRESENT_PLACEHOLDER
             assert req_headers.get("Cookie") == _HEADER_PRESENT_PLACEHOLDER
             assert req_headers.get("X-Request-Id") == _HEADER_PRESENT_PLACEHOLDER
+
+    def test_inbound_hop_by_hop_headers_are_not_forwarded(self):
+        sanitized: Final = _sanitize_inbound_headers(
+            {
+                "Connection": "keep-alive, X-Hop",
+                "Keep-Alive": "timeout=5",
+                "X-Hop": "per-connection",
+                "Transfer-Encoding": "chunked",
+                "Upgrade": "h2c",
+                "TE": "trailers",
+                "Proxy-Authorization": "Basic should-not-forward",
+                "User-Agent": "OpenAI/Python 2.17.0",
+                "X-Request-Id": "req_123",
+            }
+        )
+
+        assert sanitized == {"User-Agent": "OpenAI/Python 2.17.0", "X-Request-Id": _HEADER_PRESENT_PLACEHOLDER}
+
+    def test_connection_cannot_drop_the_headers_the_gateway_always_forwards(self):
+        sanitized: Final = _sanitize_inbound_headers(
+            {
+                "Connection": "Content-Type, Host, X-Forwarded-For, Cookie, X-Hop",
+                "Content-Type": "application/json",
+                "Host": "proxy.example",
+                "X-Forwarded-For": "203.0.113.9",
+                "Cookie": "session=should-not-forward",
+                "X-Hop": "per-connection",
+            }
+        )
+
+        assert sanitized == {
+            "Content-Type": "application/json",
+            "Host": "proxy.example",
+            "X-Forwarded-For": _HEADER_PRESENT_PLACEHOLDER,
+            "Cookie": _HEADER_PRESENT_PLACEHOLDER,
+        }
 
 
 class TestGuardrailActions:

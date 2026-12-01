@@ -666,10 +666,10 @@ class LiteLLMRoutes(enum.Enum):
         KeyManagementRoutes.TEAM_KEY_BULK_UPDATE.value,
         KeyManagementRoutes.TEAM_DAILY_ACTIVITY.value,
         KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED.value,
-        "/team/daily/activity/aggregated/keys",
-        "/team/daily/activity/aggregated/search",
-        "/team/daily/activity/aggregated/model_top_keys",
-        "/team/daily/activity/export",
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED_KEYS.value,
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED_SEARCH.value,
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED_MODEL_TOP_KEYS.value,
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_EXPORT.value,
         KeyManagementRoutes.SPEND_LOGS.value,
         KeyManagementRoutes.SPEND_LOGS_V2.value,
         KeyManagementRoutes.KEY_RESET_SPEND.value,
@@ -2414,6 +2414,11 @@ class PassThroughGenericEndpoint(LiteLLMPydanticObjectBase):
         default=None,
         description="Upstream request timeout in seconds for this pass-through endpoint. If unset, uses general_settings.pass_through_request_timeout (default 600).",
     )
+    preserve_trace_context: bool = Field(
+        default=False,
+        description="Forward caller traceparent and tracestate even when forward_headers is disabled, "
+        "without injecting LiteLLM trace context on this HTTP endpoint.",
+    )
     auth: bool = Field(
         default=True,
         description="Whether authentication is required for the pass-through endpoint. Defaults to True so a pass-through silently created without an explicit value still requires a valid LiteLLM API key — set to False only if the endpoint is meant to be a public forwarder (e.g. an unauthenticated webhook target).",
@@ -2652,6 +2657,14 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     use_spend_logs_ledger: bool = Field(
         True,
         description="Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.",
+    )
+    disable_spend_logs: bool = Field(
+        False,
+        description="Do not persist request details to SpendLogs. Spend accounting remains enabled.",
+    )
+    disable_error_logs: bool = Field(
+        False,
+        description="Do not persist request details for failed requests. Spend accounting remains enabled.",
     )
 
     meter_webrtc_calls: bool = Field(

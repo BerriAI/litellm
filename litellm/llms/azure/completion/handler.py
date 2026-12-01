@@ -10,6 +10,7 @@ from litellm.utils import CustomStreamWrapper, ModelResponse, TextCompletionResp
 
 from ...openai.common_utils import upstream_error_response
 from ...openai.completion.transformation import OpenAITextCompletionConfig
+from ...openai.completion.utils import as_create_arguments
 from ..common_utils import AzureOpenAIError, BaseAzureLLM
 
 openai_text_completion_config: Final = OpenAITextCompletionConfig()
@@ -75,13 +76,9 @@ class AzureTextCompletion(BaseAzureLLM):
                     litellm_params=litellm_params,
                 )
 
-                data = {"model": None, "prompt": prompt, **optional_params}
+                data = as_create_arguments({"model": None, "prompt": prompt, **optional_params})
             else:
-                data = {
-                    "model": model,
-                    "prompt": prompt,
-                    **optional_params,
-                }
+                data = as_create_arguments({"model": model, "prompt": prompt, **optional_params})
 
             if acompletion is True:
                 if optional_params.get("stream", False):

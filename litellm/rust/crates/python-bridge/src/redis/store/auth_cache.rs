@@ -27,7 +27,7 @@ impl NativeTeamRoster {
     }
 }
 
-/// One object the auth cache holds; `key` is the wire key `main` writes for it.
+/// One object the auth cache holds; `key` is the wire key Python writes for it.
 #[pyclass(frozen, eq, hash, from_py_object, name = "AuthObject")]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PyAuthObject(AuthObject);
