@@ -35,6 +35,7 @@ where
         })
 }
 
+#[utoipa::path(get, path = "/admin/v1/budget-balances", tag = "budgets", params(("scope_type" = Option<String>, Query), ("scope_id" = Option<String>, Query), ("scope" = Option<String>, Query, description = "me"), ("resource_kind" = Option<String>, Query)), responses((status = 200, body = crate::admin::openapi::BalancePage), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn balances<Au: AdminAuthority, B: BudgetFlows>(
     State(st): State<Group<Au, B>>,
     caller: AdminCaller,
@@ -85,7 +86,7 @@ async fn balances<Au: AdminAuthority, B: BudgetFlows>(
     Ok(ok(&json!({"items": items})))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct AdjustBody {
     scope_type: String,
@@ -108,6 +109,7 @@ fn period_of(name: &str) -> Result<BudgetPeriod, AdminError> {
     }
 }
 
+#[utoipa::path(post, path = "/admin/v1/budget-adjustments", tag = "budgets", request_body = AdjustBody, params(("Idempotency-Key" = String, Header)), responses((status = 201, body = crate::admin::openapi::AdjustReply), (status = 200, description = "A replay: nothing was credited again", body = crate::admin::openapi::AdjustReply), (status = 422, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn adjust<Au: AdminAuthority, B: BudgetFlows>(
     State(st): State<Group<Au, B>>,
     caller: AdminCaller,
