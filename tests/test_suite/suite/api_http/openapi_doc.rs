@@ -369,8 +369,8 @@ fn legacy_rows(file: &str) -> Vec<(String, String, String)> {
         .iter()
         .map(|row| {
             let cell = |i: usize| row[i].as_str().unwrap().to_owned();
-            assert_eq!(cell(2), "route", "{row}");
-            (cell(0), cell(1), cell(3))
+            assert!(["route", "branch"].contains(&cell(2).as_str()), "{row}");
+            (cell(0), cell(1), format!("{} {}", cell(2), cell(3)))
         })
         .collect()
 }
@@ -392,6 +392,11 @@ fn legacy_rows_are_inventoried_and_land_on_documented_routes(file: &str) {
             inventory.rows.iter().any(|r| r.id.0.starts_with("A2-") && r.id.0.ends_with(&wanted)),
             "{method} {path} is not a row of appendix A.2"
         );
+        let (kind, target) = target.split_once(' ').unwrap();
+        if kind == "branch" {
+            assert!(target.starts_with("branch:"), "{method} {path}: a row in another branch names it");
+            continue;
+        }
         let (target_method, target_path) = target.split_once(' ').unwrap();
         let operation = doc["paths"][target_path][target_method.to_lowercase()].clone();
         assert!(!operation.is_null(), "{method} {path} points at {target}, which the document does not have");

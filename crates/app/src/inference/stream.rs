@@ -770,6 +770,43 @@ struct Ended {
     upstream: Option<Duration>,
     cost: Decimal,
     carried: Carried,
+    /// What the client was sent, for the request log; set only for a stream that ended whole.
+    body: Option<Bytes>,
+}
+
+/// The frames a stream sent, kept for the request log while they fit the policy's body bound; over
+/// the bound nothing is kept.
+struct BodyCapture {
+    buf: Vec<u8>,
+    max: usize,
+    over: bool,
+}
+
+impl BodyCapture {
+    fn new(max: usize) -> BodyCapture {
+        BodyCapture {
+            buf: Vec::new(),
+            max,
+            over: false,
+        }
+    }
+
+    fn push(&mut self, frame: &Bytes) {
+        if self.over {
+            return;
+        }
+        if self.buf.len().saturating_add(frame.len()) > self.max {
+            self.over = true;
+            self.buf = Vec::new();
+            tracing::warn!(event = "request_log_stream_body_over_bound", max = self.max);
+            return;
+        }
+        self.buf.extend_from_slice(frame);
+    }
+
+    fn finish(self) -> Option<Bytes> {
+        (!self.over).then(|| Bytes::from(self.buf))
+    }
 }
 
 impl StreamOutcome {
@@ -843,6 +880,8 @@ struct Run<E: CallEndpoint> {
     held: Option<E::Chunk>,
     /// The output items the stream has finished, kept for the Response a cut stream leaves.
     items: Vec<Value>,
+    /// The frames sent so far, when the request log keeps bodies.
+    body: Option<BodyCapture>,
     /// Checks the response text of the stream for the guardrails mounted for `post_call`.
     guard: Option<StreamGuard>,
     /// The frames of the opening chunks, checked before the response was returned.
@@ -1033,6 +1072,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             team: f.principal.team,
             issued_at_ms: u64::try_from(self.svc.clock.now().as_millisecond()).unwrap_or(0),
         };
+        let log = crate::request_log::RequestLogContext::current();
         let (tx, rx) = mpsc::channel(CLIENT_BACKLOG);
         let guard = f.guardrails.take_stream_guard();
         let mut run = Run {
@@ -1054,6 +1094,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             excluded: BTreeSet::new(),
             held: None,
             items: Vec::new(),
+            body: log
+                .as_ref()
+                .and_then(|log| log.body_budget())
+                .map(BodyCapture::new),
             guard,
             unsent: Vec::new(),
             rewritten: None,
@@ -1066,7 +1110,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         // The settlement at the end of the stream runs on a task of its own, outside the request's
         // task-locals: it carries the request log context and holds the record open until the
         // stream has settled, a cut one included.
-        let log = crate::request_log::RequestLogContext::current();
         if let Some(log) = &log {
             log.set_stream(true);
         }
@@ -1270,6 +1313,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         due: &mut Option<tokio::time::Instant>,
     ) -> Option<End> {
         for frame in frames {
+            if let Some(body) = run.body.as_mut() {
+                body.push(&frame);
+            }
             if !deliver(
                 &run.tx,
                 &run.f.cancel,
@@ -1497,6 +1543,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             frames,
             error: unstored,
         } = self.stored_end(&mut run, &ending).await;
+        if let Some(body) = run.body.as_mut() {
+            if completed || stopped {
+                frames
+                    .iter()
+                    .chain(&done_frames::<E>())
+                    .for_each(|frame| body.push(frame));
+            }
+        }
         drop(run.feed);
         let report = (completed || stopped || failure.is_some()).then_some((run.ttft, failure));
         let upstream = (!run.live.mock).then(|| run.live.started.elapsed());
@@ -1564,6 +1618,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             upstream,
             cost,
             carried: run.carried,
+            body: run.body.take().and_then(BodyCapture::finish),
         };
         if completed && spent.billed.is_ok() {
             self.note_session(&run.f, run.target.group, &run.labels.model_group, cost);
@@ -1703,10 +1758,19 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         f: &Frozen<E>,
         tx: &mpsc::Sender<Bytes>,
         labels: &RequestLabels,
-        ended: Ended,
+        mut ended: Ended,
         billed: Result<Billed, AppError>,
     ) {
         let settled = billed.is_ok();
+        let captured = ended
+            .body
+            .take()
+            .filter(|_| ended.completed && settled && ended.error.is_none());
+        if let Some(body) = captured {
+            crate::request_log::RequestLogContext::with_current(|log| {
+                log.set_bodies(None, Some(body))
+            });
+        }
         if let Some(error) = &ended.error {
             let fields = ErrorFields::of(error);
             crate::request_log::RequestLogContext::with_current(|log| {
