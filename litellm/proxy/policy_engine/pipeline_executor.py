@@ -860,22 +860,21 @@ def merge_guardrail_evaluation_copies(
             unmatched.pop(index)
     if not remaining or not unmatched:
         return (*original, *remaining)
-    matches: Final = GuardrailEvaluationMatches(
+    candidates: Final = tuple(
         tuple(
-            tuple(
-                sorted(
-                    (
-                        i
-                        for i, candidate in unmatched.items()
-                        if _guardrail_evaluation_could_be_copy(entry, candidate, allow_response_annotation)
-                    ),
-                    key=lambda i: original[i] != entry,
-                )
+            sorted(
+                (
+                    i
+                    for i, candidate in unmatched.items()
+                    if _guardrail_evaluation_could_be_copy(entry, candidate, allow_response_annotation)
+                ),
+                key=lambda i: original[i] != entry,
             )
-            for entry in remaining
         )
+        for entry in remaining
     )
-    return (*original, *(entry for i, entry in enumerate(remaining) if not matches.match(i)))
+    matches: Final = GuardrailEvaluationMatches()
+    return (*original, *(entry for i, entry in enumerate(remaining) if not matches.match(i, candidates)))
 
 
 def _guardrail_evaluation_could_be_copy(

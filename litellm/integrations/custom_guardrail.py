@@ -121,8 +121,7 @@ def guardrail_response_matches_annotation(original: object, rebuilt: object) -> 
 
 
 class GuardrailEvaluationMatches:
-    def __init__(self, candidates: Sequence[Sequence[int]]) -> None:
-        self._candidates: Final = candidates
+    def __init__(self) -> None:
         self._originals: Final[dict[int, int]] = {}  # mutable-ok: update assignments along an augmenting path
         self._owners: Final[dict[int, int]] = {}  # mutable-ok: index the same assignments by original position
 
@@ -130,8 +129,9 @@ class GuardrailEvaluationMatches:
     def matched_originals(self) -> tuple[int, ...]:
         return tuple(self._originals.values())
 
-    def match(self, evaluation: int, *, expanded_candidates: Sequence[Sequence[int]] | None = None) -> bool:
-        candidates: Final = self._candidates if expanded_candidates is None else expanded_candidates
+    def match(self, evaluation: int, candidates: Sequence[Sequence[int]]) -> bool:
+        if evaluation in self._originals:
+            return False
         pending: Final = deque((evaluation,))
         visited: Final[dict[int, int]] = {}  # mutable-ok: track the path to each compatible original
         while pending:

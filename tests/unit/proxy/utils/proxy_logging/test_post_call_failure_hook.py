@@ -1243,6 +1243,20 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
         pytest.param(
             True,
             "old-id",
+            "annotated-outcome-change",
+            [("canonical-block", 1, 0), ("old-id", 1, 1)],
+            id="annotated-outcome-change",
+        ),
+        pytest.param(
+            True,
+            "old-id",
+            "exact-outcome-change-and-drop-pass",
+            [("canonical-block", 1, 0), ("old-id", 1, 0)],
+            id="exact-outcome-change-and-drop-pass",
+        ),
+        pytest.param(
+            True,
+            "old-id",
             "changed-outcome-then-annotated-pass",
             [("canonical-0", 1, 0), ("canonical-1", 1, 0)],
             id="changed-outcome-then-annotated-pass",
@@ -1338,6 +1352,13 @@ async def test_failure_callback_preserves_monitor_blocks(
                 )
                 for evaluation in evaluations:
                     evaluation["guardrail_status"] = "success"
+            elif callback in {"annotated-outcome-change", "exact-outcome-change-and-drop-pass"}:
+                evaluations[:] = json.loads(json.dumps(evaluations[:1]))
+                evaluation = evaluations[0]
+                evaluation["guardrail_id"] = "canonical-block"
+                evaluation["guardrail_status"] = "success"
+                if callback == "annotated-outcome-change":
+                    evaluation["guardrail_response"]["annotation"] = "reviewed"
             elif mixed_outcome_rebuild:
                 evaluations[:] = json.loads(json.dumps(evaluations))
                 for index, evaluation in enumerate(evaluations):
@@ -1401,10 +1422,16 @@ async def test_failure_callback_preserves_monitor_blocks(
     for index in range(3 if callback == "reverse-blocks-and-drop-pass" else 2):
         is_pass = index == 1 and (
             mixed_outcome_rebuild
-            or callback in {"keep-rebuilt-pass", "rename-rebuilt-pass", "reverse-blocks-and-drop-pass"}
+            or callback
+            in {
+                "keep-rebuilt-pass",
+                "rename-rebuilt-pass",
+                "reverse-blocks-and-drop-pass",
+                "exact-outcome-change-and-drop-pass",
+            }
         )
         has_detail = (
-            (mixed_outcome_rebuild and index == 0)
+            ((mixed_outcome_rebuild or callback == "exact-outcome-change-and-drop-pass") and index == 0)
             or (callback == "reverse-annotated-verdicts" and index == 1)
             or index == 2
         )

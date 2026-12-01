@@ -205,6 +205,8 @@ def test_usage_detail_serves_the_stored_runs_of_a_guardrail_removed_from_config(
         pytest.param(True, None, "enable", id="enable-error-logs-during-failure"),
         pytest.param(True, None, "rebuild-outcome", id="enable-error-logs-with-rebuilt-outcome"),
         pytest.param(True, None, "mixed-outcome", id="enable-error-logs-with-mixed-rebuilds"),
+        pytest.param(True, None, "annotated-outcome", id="enable-error-logs-with-annotated-outcome"),
+        pytest.param(True, None, "drop-rebuilt-pass", id="enable-error-logs-with-dropped-pass"),
         pytest.param(True, None, "pulse", id="disable-error-logs-again-before-flush"),
     ],
 )
@@ -239,15 +241,21 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
         config["general_settings"]["disable_error_logs"] = disable_error_logs
     config["general_settings"]["use_spend_logs_ledger"] = use_spend_logs_ledger
     config["litellm_settings"]["cache"] = False
-    rebuild_outcome: Final = error_log_reload in {"rebuild-outcome", "mixed-outcome"}
-    mixed_outcome: Final = error_log_reload == "mixed-outcome"
+    rebuild_outcome: Final = error_log_reload in {
+        "rebuild-outcome",
+        "mixed-outcome",
+        "annotated-outcome",
+        "drop-rebuilt-pass",
+    }
+    overlapping_responses: Final = error_log_reload in {"mixed-outcome", "drop-rebuilt-pass"}
     if error_log_reload is not None:
         if error_log_reload == "pulse":
             config["general_settings"]["proxy_batch_write_at"] = 120
         (tmp_path / "reload_logging.py").write_text(
             f"PULSE = {error_log_reload == 'pulse'}\n"
             f"REBUILD_OUTCOME = {rebuild_outcome}\n"
-            f"MIXED_OUTCOME = {mixed_outcome}\n"
+            f"OVERLAPPING_RESPONSES = {overlapping_responses}\n"
+            f"RELOAD_MODE = {error_log_reload!r}\n"
             """
 import json
 
@@ -263,14 +271,14 @@ class InputFilter(CustomGuardrail):
         proxy_server.general_settings.apply_db_row("general_settings", {"disable_error_logs": True})
         blocked = data["messages"][0]["content"] == "rejectinput"
         self.add_standard_logging_guardrail_information_to_request_data(
-            guardrail_json_response={"blocked": blocked} if not MIXED_OUTCOME else (
+            guardrail_json_response={"blocked": blocked} if not OVERLAPPING_RESPONSES else (
                 {"source": "input-filter", "detail": "block"} if blocked else {"source": "input-filter"}
             ),
             request_data=data,
             guardrail_status="guardrail_intervened" if blocked else "success",
         )
         if blocked:
-            if MIXED_OUTCOME:
+            if OVERLAPPING_RESPONSES:
                 self.add_standard_logging_guardrail_information_to_request_data(
                     guardrail_json_response={"source": "input-filter"},
                     request_data=data,
@@ -286,14 +294,18 @@ class EnableErrorLogs(CustomLogger):
             evaluations = request_data["metadata"]["standard_logging_guardrail_information"]
             if not PULSE:
                 evaluations[:] = json.loads(json.dumps(evaluations))
+            if RELOAD_MODE == "drop-rebuilt-pass":
+                evaluations[:] = evaluations[:1]
             for evaluation in evaluations:
                 if evaluation["guardrail_name"] == "input-filter":
                     assert "guardrail_id" not in evaluation
                     evaluation["guardrail_id"] = "canonical-input-filter"
                     if REBUILD_OUTCOME:
                         evaluation["guardrail_status"] = "success"
-            if MIXED_OUTCOME:
+            if RELOAD_MODE == "mixed-outcome":
                 evaluations[1]["guardrail_response"]["annotation"] = "reviewed"
+            if RELOAD_MODE == "annotated-outcome":
+                evaluations[0]["guardrail_response"]["annotation"] = "reviewed"
         if not PULSE or "input-filter" in str(original_exception):
             proxy_server.general_settings.apply_db_row("general_settings", {"disable_error_logs": False})
         else:
@@ -371,7 +383,9 @@ logger = EnableErrorLogs()
                         seconds=35,
                     )
 
-            expected: Final = (4, 1, 75.0) if mixed_outcome else (3, 1, 66.7) if rebuild_outcome else (3, 2, 33.3)
+            expected: Final = (
+                (4, 1, 75.0) if overlapping_responses else (3, 1, 66.7) if rebuild_outcome else (3, 2, 33.3)
+            )
             overview: Final = eventually(
                 lambda: proxy.get("/guardrails/usage/overview", window),
                 lambda body: body["totalRequests"] >= expected[0],

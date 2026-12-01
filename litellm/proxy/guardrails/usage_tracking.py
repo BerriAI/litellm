@@ -644,59 +644,43 @@ def covered_guardrail_actions(
             rebuilt.append(snapshot)
     if not rebuilt or not originals:
         return (*kept.elements(), *replaced)
-    same_outcomes: Final = _rebuilt_guardrail_candidates(originals, rebuilt, same_outcome=True)
-    matches: Final = GuardrailEvaluationMatches(same_outcomes)
-    unmatched: Final[list[int]] = []  # mutable-ok: collect positions for the expanded matching pass
-    for position, snapshot in enumerate(rebuilt):
-        if kept[snapshot.action] <= 0:
-            continue
-        if matches.match(position):
-            kept[snapshot.action] -= 1
-        else:
-            unmatched.append(position)
-    if unmatched:
-        changed_outcomes: Final = _rebuilt_guardrail_candidates(originals, rebuilt, same_outcome=False)
-        expanded: Final = tuple(same + changed for same, changed in zip(same_outcomes, changed_outcomes, strict=True))
-        for position in unmatched:
-            action = rebuilt[position].action
-            if kept[action] > 0 and matches.match(position, expanded_candidates=expanded):
-                kept[action] -= 1
+    ranked_candidates: Final = tuple(_rebuilt_guardrail_candidates(originals, snapshot) for snapshot in rebuilt)
+    matches: Final = GuardrailEvaluationMatches()
+    # Prefer exact responses to annotations, expanding the graph to recover unmatched evaluations.
+    for max_rank in range(4):
+        candidates = tuple(tuple(i for rank, i in entries if rank <= max_rank) for entries in ranked_candidates)
+        for position, snapshot in enumerate(rebuilt):
+            if kept[snapshot.action] > 0 and matches.match(position, candidates):
+                kept[snapshot.action] -= 1
     replaced.extend(originals[i].action for i in matches.matched_originals)
     return (*kept.elements(), *replaced)
 
 
 def _rebuilt_guardrail_candidates(
     originals: Mapping[int, GuardrailMetricSnapshot],
-    rebuilt: Sequence[GuardrailMetricSnapshot],
-    *,
-    same_outcome: bool,
-) -> tuple[tuple[int, ...], ...]:
+    snapshot: GuardrailMetricSnapshot,
+) -> tuple[tuple[int, int], ...]:
     return tuple(
-        tuple(
-            sorted(
-                (
-                    i
-                    for i, original in originals.items()
-                    if _rebuilt_guardrail_matches(original, snapshot, same_outcome=same_outcome)
-                ),
-                key=lambda i: (
-                    originals[i].response != snapshot.response,
-                    originals[i].action[0] != snapshot.action[0],
-                ),
-            )
+        sorted(
+            (
+                (rank, i)
+                for i, original in originals.items()
+                if (rank := _rebuilt_guardrail_match_rank(original, snapshot)) is not None
+            ),
+            key=lambda match: (match[0], originals[match[1]].action[0] != snapshot.action[0]),
         )
-        for snapshot in rebuilt
     )
 
 
-def _rebuilt_guardrail_matches(
-    original: GuardrailMetricSnapshot, snapshot: GuardrailMetricSnapshot, *, same_outcome: bool
-) -> bool:
-    if original.rebuild_key != snapshot.rebuild_key or (original.action[1] == snapshot.action[1]) != same_outcome:
-        return False
-    if same_outcome:
-        return guardrail_response_matches_annotation(original.response, snapshot.response)
-    return original.response == snapshot.response
+def _rebuilt_guardrail_match_rank(original: GuardrailMetricSnapshot, snapshot: GuardrailMetricSnapshot) -> int | None:
+    if original.rebuild_key != snapshot.rebuild_key:
+        return None
+    outcome_changed: Final = original.action[1] != snapshot.action[1]
+    if original.response == snapshot.response:
+        return int(outcome_changed)
+    if guardrail_response_matches_annotation(original.response, snapshot.response):
+        return 2 + int(outcome_changed)
+    return None
 
 
 async def queue_suppressed_spend_log_guardrail_metrics(rows: Sequence[Mapping[str, object]]) -> None:
