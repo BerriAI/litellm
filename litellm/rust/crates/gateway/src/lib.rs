@@ -21,7 +21,9 @@ mod state;
 mod stored;
 #[cfg(test)]
 mod test_support;
-pub use admit::{Admit, Reason, Refused};
+pub use admit::{
+    Admit, Companion, Enforcement, PythonEnforced, PythonEnforcedSettings, Reason, Refused,
+};
 pub use callbacks::{
     Callbacks, Registered, Unregistrable,
     budget_check::BudgetCheck,

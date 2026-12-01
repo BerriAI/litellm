@@ -40,7 +40,12 @@ fn configured(upstream: &MockServer, callbacks: &str, general: &str) -> Config {
 /// what it refuses, since nothing else can serve it.
 async fn standalone(config: &Config, request: Request<Body>) -> Response {
     let state = state(config).await;
-    let admit = Arc::new(Admit::new(config, &state, StoredConfig::Unused));
+    let admit = Arc::new(Admit::new(
+        config,
+        &state,
+        StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
+    ));
     match admit.admit(request).await {
         Ok(admitted) => litellm_gateway::router(state, config)
             .oneshot(admitted)
@@ -480,7 +485,12 @@ async fn in_front_of_python_a_call_is_recorded_and_the_scrape_is_left_to_python(
     let state = in_front_of_python(&config, "http://127.0.0.1:1").await;
     let app = litellm_gateway::router(state.clone(), &config);
 
-    let admit = Arc::new(Admit::new(&config, &state, StoredConfig::Unused));
+    let admit = Arc::new(Admit::new(
+        &config,
+        &state,
+        StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
+    ));
 
     assert_eq!(call(&app).await, 200);
     let left = admit

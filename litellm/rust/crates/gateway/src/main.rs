@@ -17,8 +17,8 @@ use axum::{
 use litellm_config::{Config, Environment};
 use litellm_env::Lookup;
 use litellm_gateway::{
-    Admit, AppState, CostMapRefresh, Live, Loaded, Poller, Refused, Resources, Served, Source,
-    StoredConfig, middleware::InFlight,
+    Admit, AppState, Companion, CostMapRefresh, Live, Loaded, Poller, PythonEnforced, Refused,
+    Resources, Served, Source, StoredConfig, middleware::InFlight,
 };
 use litellm_tracing::{KeyLength, Level, Logger, Metadata, Record, Scrubbed, Sink};
 use serde_json::json;
@@ -107,9 +107,12 @@ async fn standalone(
         stored,
         source,
     } = litellm_gateway::load_config(settings.litellm_config).await?;
+    PythonEnforced::refuse_alone(&config).inspect_err(|error| {
+        tracing::error!(error = %litellm_error::Report::new(error), "the gateway cannot start");
+    })?;
     let state = AppState::build(&config, environment).await?;
     scrub_at_the_configs_key_length(key_length, &*state.environment);
-    let admit = Arc::new(Admit::new(&config, &state, stored));
+    let admit = Arc::new(Admit::new(&config, &state, stored, Companion::Alone));
     refresh_cost_map(environment, &state, &config)?;
     let in_flight = InFlight::new();
     let live = Arc::new(Live::new(served(
@@ -119,7 +122,14 @@ async fn standalone(
         environment,
         &in_flight,
     )));
-    let poller = polled(source, &config, &live, environment, &in_flight);
+    let poller = polled(
+        source,
+        &config,
+        &live,
+        environment,
+        &in_flight,
+        Companion::Alone,
+    );
     let app = alone(live.clone());
     let listener = tokio::net::TcpListener::bind((settings.host.as_str(), settings.port)).await?;
 
@@ -246,7 +256,7 @@ async fn admitted_state(
 ) -> Result<(AppState, Admit), litellm_gateway::Error> {
     let resources = Resources::build(config)?;
     let state = AppState::over(config, environment, &resources).await?;
-    let admit = Admit::new(config, &state, stored);
+    let admit = Admit::new(config, &state, stored, Companion::Python);
     Ok((state, admit))
 }
 
@@ -267,6 +277,7 @@ async fn in_front_of_python(
     } = native_state(loaded, environment).await?;
     scrub_at_the_configs_key_length(key_length, &*state.environment);
     if admit.is_some() {
+        PythonEnforced::log_delegated(&config);
         refresh_cost_map(environment, &state, &config)?;
     }
     let in_flight = InFlight::new();
@@ -277,7 +288,14 @@ async fn in_front_of_python(
         environment,
         &in_flight,
     )));
-    let poller = polled(source, &config, &live, environment, &in_flight);
+    let poller = polled(
+        source,
+        &config,
+        &live,
+        environment,
+        &in_flight,
+        Companion::Python,
+    );
     let admitting = live.clone();
     let ran = litellm_gateway_forward::run(
         forward,
@@ -301,6 +319,7 @@ fn polled(
     live: &Arc<Live>,
     environment: &Environment,
     in_flight: &InFlight,
+    companion: Companion,
 ) -> Option<Poller> {
     let environment = environment.clone();
     let in_flight = in_flight.clone();
@@ -312,7 +331,7 @@ fn polled(
             let in_flight = in_flight.clone();
             async move {
                 let state = current.state.next(&config).await?;
-                let admit = Arc::new(Admit::new(&config, &state, stored));
+                let admit = Arc::new(Admit::new(&config, &state, stored, companion));
                 Ok(served(
                     state,
                     Some(admit),

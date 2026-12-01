@@ -318,6 +318,7 @@ impl Sent {
 #[rstest]
 #[case::mixed_groups("mixed_groups")]
 #[case::honored_settings("honored_settings")]
+#[case::python_enforced_settings("python_enforced_settings")]
 #[case::allowed_routes("allowed_routes")]
 #[case::allowed_routes_unwritten("allowed_routes_unwritten")]
 #[case::allowed_ips("allowed_ips")]
@@ -438,6 +439,7 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
         &config,
         &state,
         stored_config(scenario.stored, scenario.held),
+        litellm_gateway::Companion::Python,
     ));
 
     let mut answered = Vec::with_capacity(scenario.requests.len());
@@ -518,6 +520,7 @@ general_settings:
         &config,
         &state,
         StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
     ));
     let over = || {
         let admit = admit.clone();

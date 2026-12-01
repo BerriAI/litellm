@@ -13,6 +13,7 @@ use super::{
     Admit, Reason, Refused,
     fields::{IsSet, other, unknown},
 };
+use crate::admit::{Companion, PythonEnforced};
 use crate::{
     StoredConfig,
     callbacks::{
@@ -55,7 +56,7 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
         }
         StoredConfig::Unused | StoredConfig::Loaded(_) => {}
     }
-    unhonored(&admit.config, &admit.environment)
+    unhonored(&admit.config, &admit.environment, admit.companion)
         .chain(stored_objects(admit))
         .chain(forwarded_mcp_headers(admit))
         .next()
@@ -112,10 +113,12 @@ pub(super) fn messages_only(config: &Config) -> Option<Box<str>> {
 fn unhonored<'a>(
     config: &'a Config,
     environment: &Environment,
+    companion: Companion,
 ) -> impl Iterator<Item = Box<str>> + 'a {
     unread(config)
         .chain(variables(environment))
         .chain(general(config))
+        .chain(unenforced(config, companion))
         .chain(router(&config.router_settings))
         .chain(litellm(config))
         .chain(registration::unserved(config))
@@ -229,7 +232,8 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the native app
-/// cannot resolve as Python does.
+/// cannot resolve as Python does. The settings only Python's background jobs read are
+/// [`unenforced`].
 fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
         master_key: _,
@@ -275,8 +279,8 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         store_model_in_db: _,
         disable_error_logs,
         store_prompts_in_spend_logs,
-        maximum_spend_logs_retention_period,
-        maximum_spend_logs_retention_interval,
+        maximum_spend_logs_retention_period: _,
+        maximum_spend_logs_retention_interval: _,
         forward_client_headers_to_llm_api,
         cancel_on_disconnect,
         infer_model_from_keys,
@@ -311,8 +315,6 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             proxy_batch_write_at,
             disable_error_logs,
             store_prompts_in_spend_logs,
-            maximum_spend_logs_retention_period,
-            maximum_spend_logs_retention_interval,
             plugins,
             coordination_redis,
             pass_through_endpoints,
@@ -342,6 +344,13 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         &HONORED_GENERAL_SETTINGS,
     ))
     .map(|key| spelled(config, key))
+}
+
+/// The settings only the Python proxy enforces, which nothing enforces without it.
+fn unenforced(config: &Config, companion: Companion) -> impl Iterator<Item = Box<str>> + '_ {
+    PythonEnforced::set_in(config)
+        .filter(move |_| companion == Companion::Alone)
+        .map(|setting| <&str>::from(setting).into())
 }
 
 /// The settings router-core never reads. It reads every other one as Python's router does, and
@@ -551,7 +560,7 @@ mod tests {
     use crate::McpServers;
 
     fn found(config: &Config) -> Vec<String> {
-        unhonored(config, &Environment::default())
+        unhonored(config, &Environment::default(), Companion::Python)
             .map(String::from)
             .collect()
     }
@@ -651,14 +660,6 @@ mod tests {
     #[case::use_redis_transaction_buffer_is_null(
         "general_settings:\n  use_redis_transaction_buffer: null\n",
         "general_settings.use_redis_transaction_buffer"
-    )]
-    #[case::maximum_spend_logs_retention_period_is_zero(
-        "general_settings:\n  maximum_spend_logs_retention_period: 0\n",
-        "general_settings.maximum_spend_logs_retention_period"
-    )]
-    #[case::maximum_spend_logs_retention_interval_is_null(
-        "general_settings:\n  maximum_spend_logs_retention_interval: null\n",
-        "general_settings.maximum_spend_logs_retention_interval"
     )]
     #[case::a_flag_the_proxy_defaults_off(
         "general_settings:\n  forward_client_headers_to_llm_api: true\n",
@@ -861,6 +862,33 @@ mod tests {
     }
 
     #[rstest]
+    #[case::beside_python(Companion::Python, vec![])]
+    #[case::alone(
+        Companion::Alone,
+        vec![
+            "general_settings.maximum_spend_logs_retention_period",
+            "general_settings.maximum_spend_logs_retention_interval",
+        ]
+    )]
+    fn the_spend_log_retention_is_named_only_without_python_to_enforce_it(
+        #[case] companion: Companion,
+        #[case] named: Vec<&str>,
+    ) {
+        let config = Config::from_yaml(
+            "general_settings:\n  maximum_spend_logs_retention_period: 0\n  \
+             maximum_spend_logs_retention_interval: 1d\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            unhonored(&config, &Environment::default(), companion)
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            named
+        );
+    }
+
+    #[rstest]
     fn a_variable_holding_a_word_that_is_no_flag_is_named() {
         assert_eq!(
             found(&set_by("LITELLM_DROP_PARAMS", "maybe")),
@@ -881,9 +909,13 @@ mod tests {
         };
 
         assert_eq!(
-            unhonored(&Config::from_yaml(yaml).unwrap(), &environment)
-                .map(String::from)
-                .collect::<Vec<_>>(),
+            unhonored(
+                &Config::from_yaml(yaml).unwrap(),
+                &environment,
+                Companion::Python,
+            )
+            .map(String::from)
+            .collect::<Vec<_>>(),
             named
         );
     }
