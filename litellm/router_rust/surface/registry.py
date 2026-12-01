@@ -79,7 +79,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
-from litellm.litellm_core_utils.model_cost_table import SCHEDULED_PRICING, priced_now
+from litellm.litellm_core_utils.model_cost_table import SCHEDULED_PRICING, AliasedCostEntry, priced_now
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
@@ -302,7 +302,22 @@ def _backend_cost_entry(
     except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped backend model
         return None
     entry: Final[object] = host.dynamic().model_cost.get(str(info.get("key") or ""))
-    return _MODEL_INFO_ADAPTER.validate_python(priced_now(entry)) if isinstance(entry, dict) else None
+    return _MODEL_INFO_ADAPTER.validate_python(_without_overridden_schedule(entry)) if isinstance(entry, dict) else None
+
+
+def _without_overridden_schedule(entry: dict[str, object]) -> Mapping[str, object]:
+    """``entry`` as it prices now, its schedule keeping only the changes ``priced_now`` applies: a price
+    ``register_model`` wrote stays unless it registered the schedule too."""
+    priced: Final = priced_now(entry)
+    registered: Final = entry.registered_fields if isinstance(entry, AliasedCostEntry) else frozenset[str]()
+    if SCHEDULED_PRICING not in priced or SCHEDULED_PRICING in registered or not registered:
+        return priced
+    return {
+        **priced,
+        SCHEDULED_PRICING: [
+            {name: value for name, value in change.items() if name not in registered} for change in _schedule_of(priced)
+        ],
+    }
 
 
 def _inherited_cache_pricing(

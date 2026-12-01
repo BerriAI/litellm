@@ -4516,6 +4516,52 @@ def test_an_inherited_service_tier_rate_follows_the_backend_schedule_and_a_set_r
         litellm.get_model_info.cache_clear()
 
 
+def test_an_inherited_rate_register_model_overrode_on_the_backend_ignores_the_backend_schedule() -> None:
+    from datetime import datetime, timezone
+
+    from litellm._internal_context import pinned_billing_time
+    from litellm.litellm_core_utils.model_cost_table import priced_now
+
+    model_id: Final = "tier-overridden-payload"
+    model_cost_entries: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (_TIER_BACKEND_KEY, _TIER_BACKEND_MODEL, model_id)
+    }
+    scheduled_tier_rate: Final = 7e-05
+    try:
+        litellm.model_cost[_TIER_BACKEND_KEY] = {
+            **copy.deepcopy(_TIER_BACKEND_ENTRY),
+            "scheduled_pricing": [{"effective_at": "2031-01-01", "input_cost_per_token_ultrafast": scheduled_tier_rate}],
+        }
+        litellm.get_model_info.cache_clear()
+        publish(litellm.model_cost)
+        litellm.register_model({_TIER_BACKEND_KEY: {"input_cost_per_token_ultrafast": 3e-05}})
+        with pinned_billing_time(datetime(2030, 6, 1, tzinfo=timezone.utc)):
+            Router(
+                model_list=[
+                    Deployment(
+                        model_name=model_id,
+                        litellm_params=LiteLLM_Params(
+                            model=_TIER_BACKEND_MODEL,
+                            custom_llm_provider="openai",
+                            input_cost_per_token=_CUSTOM_STANDARD_INPUT_RATE,
+                            output_cost_per_token=_CUSTOM_STANDARD_OUTPUT_RATE,
+                        ),
+                        model_info=ModelInfo(id=model_id),
+                    ).to_json(exclude_none=True)
+                ]
+            )
+            before: Final = dict(priced_now(litellm.model_cost[model_id]))
+        with pinned_billing_time(datetime(2031, 6, 1, tzinfo=timezone.utc)):
+            after: Final = dict(priced_now(litellm.model_cost[model_id]))
+
+        assert before["input_cost_per_token_ultrafast"] == 3e-05
+        assert after["input_cost_per_token_ultrafast"] == 3e-05
+        assert after["input_cost_per_token"] == _CUSTOM_STANDARD_INPUT_RATE
+    finally:
+        _restore_model_cost_entries(model_cost_entries)
+        litellm.get_model_info.cache_clear()
+
+
 def test_register_deployment_in_model_cost_writes_both_key_families():
     """
     A deployment contributes its full model_info under its unique id and the
