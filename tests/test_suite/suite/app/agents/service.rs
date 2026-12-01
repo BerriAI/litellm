@@ -400,6 +400,7 @@ pub(super) fn spec(owner: Option<OrgId>, name: &str) -> AgentSpec {
         require_trace_id: false,
         guardrails: Vec::new(),
         limit_policy: None,
+        bridge_config: None,
     }
 }
 

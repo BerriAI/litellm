@@ -52,7 +52,7 @@ use super::service::{
 use crate::app::admission::e2e::{Setup, policy};
 use crate::support::bounded;
 
-const AGENT_SECRET: &str = "agent-held-credential-91c4";
+pub(super) const AGENT_SECRET: &str = "agent-held-credential-91c4";
 const CLIENT_SECRET: &str = "client-presented-token-5d20";
 const GATEWAY: &str = "https://gw.example.com/a2a/planner";
 
@@ -90,7 +90,7 @@ pub(super) struct World {
     creds: Arc<Creds>,
 }
 
-fn client(limits: A2aLimits) -> Arc<HttpA2aClient> {
+pub(super) fn client(limits: A2aLimits) -> Arc<HttpA2aClient> {
     let clients = Arc::new(HttpClients::new(HttpConfig::default()).unwrap());
     Arc::new(HttpA2aClient::new(
         clients,
@@ -111,6 +111,7 @@ fn parts_of(
     let parts = AgentCallParts {
         repo: Arc::new(env.repo.clone()),
         client: client(limits),
+        bridges: Vec::new(),
         credentials: Arc::clone(&creds) as Arc<dyn PassthroughCredentials>,
         admission: Arc::clone(&services.admission),
         snapshot: services.snapshot.clone(),
@@ -121,6 +122,26 @@ fn parts_of(
         },
     };
     (parts, creds)
+}
+
+/// A world whose caller has `bridges`, over the same registry, ledger and recording server.
+pub(super) async fn world_with_bridges(
+    case: &str,
+    bridges: Vec<Arc<dyn litellm_ports::a2a::AgentBridge>>,
+) -> World {
+    let env = env_with(case, Setup::default()).await;
+    let server = RecordingServer::start().await.unwrap();
+    let (mut parts, creds) = parts_of(&env, A2aLimits::default(), Duration::from_secs(60));
+    parts.bridges = bridges;
+    let caller = AgentCaller::new(parts);
+    let principal = principal(&env).await;
+    World {
+        env,
+        server,
+        caller,
+        principal,
+        creds,
+    }
 }
 
 async fn world(case: &str) -> World {
@@ -199,6 +220,15 @@ impl World {
             .await
     }
 
+    /// The owners the credential store was asked for, one per credential resolution.
+    pub(super) fn credential_owners(&self) -> Vec<Option<OrgId>> {
+        self.creds
+            .owners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     pub(super) fn settled(&self) -> Vec<SettleItem> {
         self.env
             .rig
@@ -271,7 +301,7 @@ pub(super) fn json_body(response: AgentResponse) -> (u16, Value) {
     }
 }
 
-async fn frames(response: AgentResponse) -> Vec<Value> {
+pub(super) async fn frames(response: AgentResponse) -> Vec<Value> {
     let AgentBody::Sse(mut stream) = response.body else {
         panic!("a JSON answer where an event stream was expected");
     };
@@ -496,6 +526,7 @@ async fn a_registry_that_cannot_answer_is_a_503_and_nothing_is_sent() {
         let blind = AgentCaller::new(AgentCallParts {
             repo: Arc::new(Down),
             client: parts.client,
+            bridges: parts.bridges,
             credentials: parts.credentials,
             admission: parts.admission,
             snapshot: parts.snapshot,
@@ -1092,7 +1123,10 @@ async fn a_relayed_resubscribe_stream_holds_a_concurrency_permit_until_it_ends()
     .await;
 }
 
-fn chat_to(w: &World, extra: Value) -> impl Future<Output = Result<AgentChatResponse, AppError>> {
+pub(super) fn chat_to(
+    w: &World,
+    extra: Value,
+) -> impl Future<Output = Result<AgentChatResponse, AppError>> {
     let mut body = json!({
         "model": "a2a/planner",
         "messages": [{"role": "user", "content": "hello agent"}],
@@ -1112,7 +1146,7 @@ fn chat_to(w: &World, extra: Value) -> impl Future<Output = Result<AgentChatResp
     )
 }
 
-fn completion_text(response: AgentChatResponse) -> String {
+pub(super) fn completion_text(response: AgentChatResponse) -> String {
     match response.body {
         AgentChatBody::Complete(value) => value["choices"][0]["message"]["content"]
             .as_str()
