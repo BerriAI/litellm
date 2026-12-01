@@ -913,6 +913,7 @@ async fn authorize_carries_the_credential_and_consumed_headers() {
         principal: Arc::new(rig.keyed()),
         upstream_credential: Some(SecretValue::new("upstream")),
         consumed: consumed.clone(),
+        client_id: None,
     };
     let aggregate = RouteScope::Aggregate;
     let (context, no_headers) = (ctx(INTERNAL), HeaderMap::new());

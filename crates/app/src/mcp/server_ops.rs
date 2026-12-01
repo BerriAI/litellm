@@ -227,13 +227,21 @@ impl<Cr: ProbeCredentials, R: SandboxRunner> ConnectorProbe<Cr, R> {
                     (&row.def, credential)
                 }
             };
+        let caller = match target {
+            ProbeTarget::Unsaved(_) => CallerScope::default(),
+            ProbeTarget::Saved { row, admin } => CallerScope {
+                org: row.def.owner_org,
+                user: Some(admin),
+                ..CallerScope::default()
+            },
+        };
         let cancel = CancellationToken::new();
         let ctx = CallContext {
             request_id: format!("probe-{}", ulid::Ulid::new()),
             principal_ref: None,
             deadline: self.limits.timeout,
             cancel: cancel.clone(),
-            caller: CallerScope::default(),
+            caller,
         };
         let client = self
             .connector

@@ -3,6 +3,7 @@ mod call;
 mod catalog;
 mod continuation;
 mod credentials;
+mod envelope_binding;
 mod server_credentials;
 mod stdio_inputs;
 mod bridge;

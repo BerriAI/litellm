@@ -666,15 +666,29 @@ impl<T: litellm_ports::sessions::ReplayGuard> litellm_ports::sessions::ReplayGua
 pub(crate) struct SnapshotResources(pub(crate) SnapshotHandle);
 
 impl SnapshotResources {
-    /// The active server called `name`: of the platform, and unless `public_only` of any
-    /// organization.
-    fn server(&self, name: &str, public_only: bool) -> Option<litellm_ports::config::McpServerRow> {
+    /// The organizations the teams belong to.
+    fn orgs_of(&self, teams: &[litellm_domain::ids::TeamId]) -> Vec<litellm_domain::ids::OrgId> {
+        let snapshot = self.0.load();
+        snapshot
+            .orgs
+            .iter()
+            .filter(|(_, org)| org.teams.iter().any(|team| teams.contains(&team.id)))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// The active server called `name`: of the platform, and of the organizations in `orgs`.
+    fn server(
+        &self,
+        name: &str,
+        orgs: &[litellm_domain::ids::OrgId],
+    ) -> Option<litellm_ports::config::McpServerRow> {
         let snapshot = self.0.load();
         let owned = snapshot
             .orgs
-            .values()
-            .filter(|_| !public_only)
-            .flat_map(|org| org.mcp.servers.iter());
+            .iter()
+            .filter(|(id, _)| orgs.contains(id))
+            .flat_map(|(_, org)| org.mcp.servers.iter());
         owned
             .chain(snapshot.global.mcp.servers.iter())
             .find(|row| {
@@ -685,37 +699,45 @@ impl SnapshotResources {
             .cloned()
     }
 
-    /// Whether a toolset called `name` exists: one of the platform, and unless `public_only` one of
-    /// any organization.
-    fn toolset(&self, name: &str, public_only: bool) -> bool {
+    /// Whether a toolset called `name` exists: one of the platform, and of the organizations in
+    /// `orgs`.
+    fn toolset(&self, name: &str, orgs: &[litellm_domain::ids::OrgId]) -> bool {
         let snapshot = self.0.load();
         let owned = snapshot
             .orgs
-            .values()
-            .filter(|_| !public_only)
-            .flat_map(|org| org.mcp.toolsets.iter());
+            .iter()
+            .filter(|(id, _)| orgs.contains(id))
+            .flat_map(|(_, org)| org.mcp.toolsets.iter());
         owned
             .chain(snapshot.global.mcp.toolsets.iter())
             .any(|row| row.name == name)
     }
 
-    fn served(&self, scope: &litellm_domain::mcp::session::RouteScope, public_only: bool) -> bool {
+    fn served(
+        &self,
+        scope: &litellm_domain::mcp::session::RouteScope,
+        orgs: &[litellm_domain::ids::OrgId],
+    ) -> bool {
         use litellm_domain::mcp::session::RouteScope;
         match scope {
             RouteScope::Aggregate | RouteScope::Proxy => true,
-            RouteScope::Server(name) => self.server(name, public_only).is_some(),
-            RouteScope::Toolset(name) => self.toolset(name, public_only),
+            RouteScope::Server(name) => self.server(name, orgs).is_some(),
+            RouteScope::Toolset(name) => self.toolset(name, orgs),
         }
     }
 }
 
 impl litellm_app::oauth::authorize::ResourceDirectory for SnapshotResources {
-    fn exists(&self, scope: &litellm_domain::mcp::session::RouteScope) -> bool {
-        self.served(scope, false)
+    fn exists(
+        &self,
+        scope: &litellm_domain::mcp::session::RouteScope,
+        teams: &[litellm_domain::ids::TeamId],
+    ) -> bool {
+        self.served(scope, &self.orgs_of(teams))
     }
 
     fn public(&self, scope: &litellm_domain::mcp::session::RouteScope) -> bool {
-        self.served(scope, true)
+        self.served(scope, &[])
     }
 
     fn auth(
@@ -727,7 +749,7 @@ impl litellm_app::oauth::authorize::ResourceDirectory for SnapshotResources {
         let RouteScope::Server(name) = scope else {
             return ResourceAuth::Gateway;
         };
-        let Some(row) = self.server(name, true) else {
+        let Some(row) = self.server(name, &[]) else {
             return ResourceAuth::Gateway;
         };
         match &row.def.auth {

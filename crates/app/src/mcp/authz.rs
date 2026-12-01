@@ -258,10 +258,9 @@ impl<R: McpPermissionRepo> McpAuthorizer<R> {
             }
             RouteScope::Toolset(name) => {
                 let granted = access.toolsets.as_ref();
-                let found = visible
-                    .toolsets
-                    .iter()
-                    .any(|row| &row.name == name && granted.is_some_and(|ids| ids.contains(&row.id)));
+                let found = visible.toolsets.iter().any(|row| {
+                    &row.name == name && granted.is_some_and(|ids| ids.contains(&row.id))
+                });
                 if !found {
                     return Err(McpDenied::UnknownScope);
                 }
@@ -270,6 +269,34 @@ impl<R: McpPermissionRepo> McpAuthorizer<R> {
             RouteScope::Aggregate | RouteScope::Proxy => drop_passthrough(&mut access, &visible),
         }
         Ok(access)
+    }
+
+    /// The one server a server route names among those `access` reaches. `None` for any other
+    /// route, a name no reachable server answers to, and a name several answer to: a credential
+    /// that is good for one server only is then refused rather than guessed at.
+    pub fn sole_server(
+        &self,
+        principal: &Principal,
+        access: &Effective,
+        request: &McpRequest<'_>,
+    ) -> Option<McpServerId> {
+        let RouteScope::Server(name) = request.scope else {
+            return None;
+        };
+        let snapshot = self.snapshot.load();
+        let visible = visible(
+            &snapshot,
+            principal,
+            request.ctx.client_ip,
+            &self.cfg.internal_cidrs,
+        );
+        let mut named = visible
+            .servers
+            .iter()
+            .filter(|row| access.servers.contains(&row.id) && names_match(row, name))
+            .map(|row| row.id);
+        let first = named.next()?;
+        named.next().is_none().then_some(first)
     }
 
     /// The call to a `true_passthrough` server of a caller that presents no gateway credential.
@@ -332,6 +359,7 @@ impl<R: McpPermissionRepo> McpAuthorizer<R> {
         let identified = match principal.via {
             AuthMethod::Jwt { .. } | AuthMethod::GatewayOAuth { .. } => request.jwt_client_id,
             AuthMethod::VirtualKey
+            | AuthMethod::BridgeEnvelope { .. }
             | AuthMethod::System
             | AuthMethod::Introspection { .. }
             | AuthMethod::Webhook { .. }
@@ -356,7 +384,8 @@ impl<R: McpPermissionRepo> McpAuthorizer<R> {
             .unwrap_or_default()
             .iter()
             .filter_map(|row| {
-                configured_layer(&row.grantee, principal).map(|layer| (layer, row.permissions.clone()))
+                configured_layer(&row.grantee, principal)
+                    .map(|layer| (layer, row.permissions.clone()))
             });
         let user = principal
             .key
@@ -388,9 +417,12 @@ impl<R: McpPermissionRepo> McpAuthorizer<R> {
         {
             return Err(McpDenied::UnknownAgent);
         }
-        let stored = subjects
-            .iter()
-            .map(|subject| (stored_layer(subject), rows.remove(subject).unwrap_or_default()));
+        let stored = subjects.iter().map(|subject| {
+            (
+                stored_layer(subject),
+                rows.remove(subject).unwrap_or_default(),
+            )
+        });
         Ok(configured.chain(stored).collect())
     }
 }
