@@ -42,6 +42,7 @@ async fn env(case: &str) -> Env {
             admin: 2,
             jobs: 2,
             analytics: 2,
+            logging: 1,
         },
         acquire_timeout: Duration::from_secs(10),
         analytics_statement_timeout: Duration::from_secs(30),

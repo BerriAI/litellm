@@ -32,6 +32,15 @@ use litellm_util::redaction::SecretRedactor;
 
 use crate::auth::Principal;
 
+/// Facts about a response that only the gateway's own handlers set (a typed response extension,
+/// never read from headers: a passthrough upstream controls its response headers).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResponseFacts {
+    pub deployment: Option<DeploymentId>,
+    pub fallback: bool,
+    pub cost: Option<Money>,
+}
+
 /// How a response ended.
 #[derive(Debug, Clone)]
 pub struct ResponseEnd {
@@ -520,13 +529,14 @@ impl RequestLogContext {
         });
     }
 
-    /// What the response headers say: the deployment that served the call, whether a fallback
-    /// did, and the cost of a call that was not streamed.
-    pub fn note_response(&self, deployment: Option<DeploymentId>, fallback: bool, cost: Option<Money>) {
+    /// What the gateway's own handler says of the response: the deployment that served the call,
+    /// whether a fallback did, and the cost of a call that was not streamed. What the settlement
+    /// already recorded wins: the ledger's figures are never replaced by these.
+    pub fn note_response(&self, facts: ResponseFacts) {
         self.with(|f| {
-            f.deployment = deployment.or(f.deployment);
-            f.fallback_used |= fallback;
-            f.cost = cost.or(f.cost);
+            f.deployment = f.deployment.or(facts.deployment);
+            f.fallback_used |= facts.fallback;
+            f.cost = f.cost.or(facts.cost);
         });
     }
 }

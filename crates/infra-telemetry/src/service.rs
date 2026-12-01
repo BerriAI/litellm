@@ -160,6 +160,8 @@ pub(crate) struct ServiceFamilies {
     video_seconds: CounterVec,
     series_folded: CounterVec,
     session_summary_write_failures: Counter,
+    request_log_dropped: CounterVec,
+    request_log_written: Counter,
 }
 
 impl ServiceFamilies {
@@ -290,6 +292,17 @@ impl ServiceFamilies {
                 registry,
                 "litellm_session_summary_write_failures_total",
                 "Session summary writes that failed or were dropped; the request itself was served.",
+            )?,
+            request_log_dropped: counter(
+                registry,
+                "litellm_request_log_dropped_total",
+                "Request log records dropped, by reason (queue_full, write_failed, shutdown).",
+                &["reason"],
+            )?,
+            request_log_written: plain_counter(
+                registry,
+                "litellm_request_log_written_total",
+                "Request log detail rows the writer stored.",
             )?,
         })
     }
@@ -492,5 +505,16 @@ impl ServiceMetrics for MetricsRegistry {
 
     fn session_summary_write_failed(&self) {
         self.service.session_summary_write_failures.inc();
+    }
+
+    fn request_log_dropped(&self, reason: &'static str, records: u64) {
+        self.service
+            .request_log_dropped
+            .with_label_values(&[reason])
+            .inc_by(records as f64);
+    }
+
+    fn request_log_written(&self, rows: u64) {
+        self.service.request_log_written.inc_by(rows as f64);
     }
 }

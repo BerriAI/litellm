@@ -13,6 +13,7 @@ use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use litellm_domain::ids::{EventId, OrgId, TeamId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
+use litellm_domain::request_log::PatternLimits;
 use litellm_ports::clock::IdGen;
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::settings::SettingsRepo;
@@ -113,6 +114,7 @@ pub fn validated(
     ns: Namespace,
     value: &Value,
     retention_cap_days: u32,
+    patterns: &PatternLimits,
 ) -> Result<Value, AdminFailure> {
     match ns {
         Namespace::Pricing => typed::<PricingSettings>(value, |_| Ok(())),
@@ -126,7 +128,7 @@ pub fn validated(
         Namespace::Hub => typed::<HubSettings>(value, HubSettings::validate),
         Namespace::RoutingDefaults => typed::<RoutingDefaults>(value, RoutingDefaults::validate),
         Namespace::RequestLogging => {
-            typed::<RequestLoggingSettings>(value, |s| s.validate(retention_cap_days))
+            typed::<RequestLoggingSettings>(value, |s| s.validate(retention_cap_days, patterns))
         }
         Namespace::WebsearchInterception => {
             typed::<WebsearchInterceptionSettings>(value, WebsearchInterceptionSettings::validate)
@@ -168,15 +170,24 @@ pub struct SettingsAdmin<S, G, L> {
     gate: Gate<L, G>,
     /// The platform ceiling of `request-logging.body_retention_days` (`[retention]`).
     retention_cap_days: u32,
+    /// `[request_log]` limits of the extra redaction patterns.
+    pattern_limits: PatternLimits,
 }
 
 impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmin<S, G, L> {
-    pub fn new(repo: S, ids: G, gate: Gate<L, G>, retention_cap_days: u32) -> Self {
+    pub fn new(
+        repo: S,
+        ids: G,
+        gate: Gate<L, G>,
+        retention_cap_days: u32,
+        pattern_limits: PatternLimits,
+    ) -> Self {
         Self {
             repo,
             ids,
             gate,
             retention_cap_days,
+            pattern_limits,
         }
     }
 
@@ -248,7 +259,7 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
         expected_version: Option<u64>,
     ) -> Result<SettingView, AdminFailure> {
         Self::permit(actor, Action::Write(ns.resource()))?;
-        let value = validated(ns, value, self.retention_cap_days)?;
+        let value = validated(ns, value, self.retention_cap_days, &self.pattern_limits)?;
         let current = self
             .repo
             .get(ns.name(), None, None)
@@ -352,7 +363,7 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
             Decision::Allow => {}
             Decision::Deny(_) => return Err(AdminFailure::Forbidden),
         }
-        let value = validated(ns, value, self.retention_cap_days)?;
+        let value = validated(ns, value, self.retention_cap_days, &self.pattern_limits)?;
         let candidate: RequestLoggingSettings =
             serde_json::from_value(value.clone()).map_err(|e| AdminFailure::InvalidRequest {
                 reason: e.to_string(),

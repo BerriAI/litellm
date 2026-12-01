@@ -88,3 +88,18 @@ impl RecordSource for QueueReceiver {
         self.rx.len()
     }
 }
+
+/// Reports the log's counters through the service metrics (`litellm_request_log_*`).
+pub struct ServiceLogMetrics(pub Arc<dyn litellm_ports::telemetry::ServiceMetrics>);
+
+impl RequestLogMetrics for ServiceLogMetrics {
+    fn dropped(&self, reason: DropReason, records: u64) {
+        self.0.request_log_dropped(reason.name(), records);
+    }
+
+    fn written(&self, rows: u64) {
+        self.0.request_log_written(rows);
+    }
+
+    fn queue_depth(&self, _depth: usize) {}
+}

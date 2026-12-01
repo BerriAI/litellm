@@ -74,9 +74,11 @@ async fn log_row(pool: &PgPool, org: Option<OrgId>, user: Option<UserId>, days_a
         .as_microsecond();
     sqlx::query!(
         r#"INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome, org_id, user_id,
-                                     client_ip, user_agent, body_stored)
+                                     client_ip, user_agent, body_stored, session_id, trace_id, tags,
+                                     error_message)
            VALUES ($1, timestamptz 'epoch' + $2::bigint * interval '1 microsecond', 'inference', 'chat', 'success',
-                   $3, $4, '10.0.0.9'::inet, 'ua', $5)"#,
+                   $3, $4, '10.0.0.9'::inet, 'ua', $5,
+                   'session-1', 'trace-1', ARRAY['tag'], 'error text')"#,
         id,
         at,
         org.map(|o| to_uuid(o.ulid())),
@@ -239,6 +241,20 @@ async fn erasure_nulls_identifiers_deletes_bodies_resumes_and_never_touches_anot
         log_row(&r.pool, Some(a), Some(user), 0, true).await;
     }
     let other = log_row(&r.pool, Some(b), Some(user), 0, true).await;
+    for (rollup_org, rows) in [(a, 5_i64), (b, 7_i64)] {
+        for (rollup_user, n) in [(Some(user), rows), (None, 1_i64)] {
+            sqlx::query!(
+                r#"INSERT INTO request_rollups (day, org_id, user_id, route_family, http_status, requests)
+                   VALUES (current_date, $1, $2, 'chat', 200, $3)"#,
+                to_uuid(rollup_org.ulid()),
+                rollup_user.map(|u| to_uuid(u.ulid())),
+                n
+            )
+            .execute(&r.pool)
+            .await
+            .unwrap();
+        }
+    }
     let request = Ulid::new();
     sqlx::query!(
         "INSERT INTO request_log_erasures (id, requested_by, org_id, user_id, state) VALUES ($1, 'tester', $2, $3, 'pending')",
@@ -266,6 +282,33 @@ async fn erasure_nulls_identifiers_deletes_bodies_resumes_and_never_touches_anot
     .await
     .unwrap();
     assert_eq!((left.named, left.traced), (0, 0));
+    let fields = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM request_logs
+            WHERE org_id = $1 AND (session_id IS NOT NULL OR trace_id IS NOT NULL OR tags IS NOT NULL
+                                   OR error_message IS NOT NULL OR key_id IS NOT NULL)"#,
+        to_uuid(a.ulid())
+    )
+    .fetch_one(&r.pool)
+    .await
+    .unwrap();
+    assert_eq!(fields, 0, "no identifying text field survives the erasure");
+    let rollup = |org: OrgId, named: bool| {
+        let pool = r.pool.clone();
+        async move {
+            sqlx::query_scalar!(
+                r#"SELECT COALESCE(sum(requests), 0)::bigint AS "n!" FROM request_rollups
+                    WHERE org_id = $1 AND (user_id IS NOT NULL) = $2"#,
+                to_uuid(org.ulid()),
+                named
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(rollup(a, true).await, 0, "the user is gone from the rollups of its organization");
+    assert_eq!(rollup(a, false).await, 6, "the counts are kept, merged into the row without a user");
+    assert_eq!((rollup(b, true).await, rollup(b, false).await), (7, 1), "another organization is untouched");
     let state = sqlx::query!("SELECT state, rows_done FROM request_log_erasures WHERE id = $1", to_uuid(request))
         .fetch_one(&r.pool)
         .await

@@ -241,6 +241,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) retention: PlatformRetentionSection,
     #[serde(default)]
+    pub(crate) request_log: RequestLogSection,
+    #[serde(default)]
     pub(crate) rag: RagSection,
     #[serde(default)]
     pub(crate) prompts: PromptsSection,
@@ -372,6 +374,7 @@ impl BootstrapConfig {
                 "must be at least 1",
             ));
         }
+        self.request_log.check()?;
         self.license.check()?;
         self.uploads.body_limits()?;
         self.rag.check()?;
@@ -809,6 +812,7 @@ impl PostgresSection {
                 admin: pools.admin.get(),
                 jobs: pools.jobs.get(),
                 analytics: pools.analytics.get(),
+                logging: pools.logging.get(),
             },
             acquire_timeout: pools.acquire_timeout,
             analytics_statement_timeout: pools.analytics_statement_timeout,
@@ -827,6 +831,7 @@ struct PoolsSection {
     admin: NonZeroU32,
     jobs: NonZeroU32,
     analytics: NonZeroU32,
+    logging: NonZeroU32,
     #[serde(deserialize_with = "de_duration")]
     acquire_timeout: Duration,
     #[serde(deserialize_with = "de_duration")]
@@ -845,6 +850,7 @@ impl Default for PoolsSection {
             admin: size(sizes.admin),
             jobs: size(sizes.jobs),
             analytics: size(sizes.analytics),
+            logging: size(sizes.logging),
             acquire_timeout: Duration::from_secs(5),
             analytics_statement_timeout: Duration::from_secs(30),
             close_timeout: Duration::from_secs(30),
@@ -3495,4 +3501,116 @@ fn de_model_budgets<'de, D: Deserializer<'de>>(
         .into_iter()
         .map(|(model, raw)| Ok((model, budgets_of(raw)?)))
         .collect()
+}
+
+/// `[request_log]` (design §8.26.3, §8.26.4, §8.16): the queue and writer of the request log, the
+/// limit of failed-authentication details, the redaction pattern limits, and the retention of the
+/// log tables that no setting overrides.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RequestLogSection {
+    /// Master switch; off, no request is logged and no log job runs.
+    pub(crate) enabled: bool,
+    pub(crate) queue_capacity: usize,
+    pub(crate) batch_rows: usize,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) batch_interval: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) rollup_interval: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) statement_timeout: Duration,
+    pub(crate) write_retries: u32,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) retry_backoff: Duration,
+    /// Writes failing for this long raise `request_log_write_failing`.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) alert_after: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) shutdown_grace: Duration,
+    /// Failed-authentication detail rows per instance per second.
+    pub(crate) auth_failure_per_second: u32,
+    /// Failed-authentication detail rows per client IP per minute.
+    pub(crate) auth_failure_per_ip_per_minute: u32,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) policy_refresh: Duration,
+    /// Most extra redaction patterns a policy may carry, and the longest one in characters.
+    pub(crate) max_redaction_patterns: usize,
+    pub(crate) max_redaction_pattern_chars: usize,
+    /// `statement_timeout` of the management reads (list, detail, analytics).
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) query_statement_timeout: Duration,
+    /// Days the rollup tables and the health checks are kept.
+    pub(crate) rollup_days: u32,
+    pub(crate) health_check_days: u32,
+}
+
+impl Default for RequestLogSection {
+    fn default() -> Self {
+        RequestLogSection {
+            enabled: true,
+            queue_capacity: 50_000,
+            batch_rows: 2_000,
+            batch_interval: Duration::from_millis(500),
+            rollup_interval: Duration::from_secs(10),
+            statement_timeout: Duration::from_secs(5),
+            write_retries: 3,
+            retry_backoff: Duration::from_millis(200),
+            alert_after: Duration::from_secs(60),
+            shutdown_grace: Duration::from_secs(10),
+            auth_failure_per_second: 50,
+            auth_failure_per_ip_per_minute: 20,
+            policy_refresh: Duration::from_secs(30),
+            max_redaction_patterns: 50,
+            max_redaction_pattern_chars: 500,
+            query_statement_timeout: Duration::from_secs(10),
+            rollup_days: 400,
+            health_check_days: 90,
+        }
+    }
+}
+
+impl RequestLogSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        for (key, value) in [
+            ("request_log.queue_capacity", self.queue_capacity),
+            ("request_log.batch_rows", self.batch_rows),
+            ("request_log.max_redaction_patterns", self.max_redaction_patterns),
+            ("request_log.max_redaction_pattern_chars", self.max_redaction_pattern_chars),
+        ] {
+            if value == 0 {
+                return Err(invalid(key, "must be at least 1"));
+            }
+        }
+        for (key, value) in [
+            ("request_log.auth_failure_per_second", self.auth_failure_per_second),
+            ("request_log.auth_failure_per_ip_per_minute", self.auth_failure_per_ip_per_minute),
+            ("request_log.rollup_days", self.rollup_days),
+            ("request_log.health_check_days", self.health_check_days),
+        ] {
+            if value == 0 {
+                return Err(invalid(key, "must be at least 1"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pattern_limits(&self) -> litellm_domain::request_log::PatternLimits {
+        litellm_domain::request_log::PatternLimits {
+            max_patterns: self.max_redaction_patterns,
+            max_pattern_chars: self.max_redaction_pattern_chars,
+        }
+    }
+
+    pub(crate) fn writer(&self) -> litellm_infra_postgres::request_log::WriterConfig {
+        litellm_infra_postgres::request_log::WriterConfig {
+            batch_interval: self.batch_interval,
+            batch_rows: self.batch_rows,
+            rollup_interval: self.rollup_interval,
+            statement_timeout: self.statement_timeout,
+            retries: self.write_retries,
+            backoff_base: self.retry_backoff,
+            alert_after: self.alert_after,
+            shutdown_grace: self.shutdown_grace,
+        }
+    }
 }

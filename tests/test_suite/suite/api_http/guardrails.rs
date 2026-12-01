@@ -238,6 +238,7 @@ impl Site {
                 admin: 8,
                 jobs: 8,
                 analytics: 4,
+                logging: 1,
             },
             acquire_timeout: Duration::from_secs(10),
             analytics_statement_timeout: Duration::from_secs(30),

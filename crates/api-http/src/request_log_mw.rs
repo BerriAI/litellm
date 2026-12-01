@@ -12,15 +12,12 @@ use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
-use http::HeaderMap;
 use http_body::{Frame, SizeHint};
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
-use litellm_app::request_log::{RequestLogContext, ResponseEnd};
-use litellm_domain::ids::{DeploymentId, RequestId};
-use litellm_domain::money::Money;
+use litellm_app::request_log::{RequestLogContext, ResponseEnd, ResponseFacts};
+use litellm_domain::ids::RequestId;
 use litellm_domain::request_log::{RouteFamily, Surface};
-use rust_decimal::Decimal;
 
 use crate::client_ip::request_context;
 use crate::error::status_and_code;
@@ -127,7 +124,11 @@ pub(crate) async fn log<A: ApiAuthentication + 'static>(
     req.extensions_mut().insert(Arc::clone(&ctx));
     let response = next.run(req).await;
     let (mut parts, body) = response.into_parts();
-    facts_of(&ctx, &parts.headers, parts.extensions.get::<LoggedError>());
+    facts_of(
+        &ctx,
+        parts.extensions.remove::<ResponseFacts>(),
+        parts.extensions.get::<LoggedError>(),
+    );
     let request_id = parts
         .headers
         .get(X_REQUEST_ID)
@@ -149,19 +150,12 @@ pub(crate) async fn log<A: ApiAuthentication + 'static>(
     )
 }
 
-/// What the response itself says: the deployment and fallback and (for a call that was not
-/// streamed) the cost from the gateway headers, and the error a refusal carried.
-fn facts_of(ctx: &RequestLogContext, headers: &HeaderMap, error: Option<&LoggedError>) {
-    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let deployment = text("x-litellm-deployment").and_then(|v| v.parse::<ulid::Ulid>().ok());
-    let cost = text("x-litellm-response-cost")
-        .and_then(|v| v.parse::<Decimal>().ok())
-        .map(Money::new);
-    ctx.note_response(
-        deployment.map(DeploymentId::new),
-        text("x-litellm-fallback") == Some("true"),
-        cost,
-    );
+/// What the gateway's own handler attached to the response, and the error a refusal carried.
+/// Response headers are never a source: a passthrough upstream sets them.
+fn facts_of(ctx: &RequestLogContext, facts: Option<ResponseFacts>, error: Option<&LoggedError>) {
+    if let Some(facts) = facts {
+        ctx.note_response(facts);
+    }
     if let Some(error) = error {
         ctx.set_error(error.code, &error.message);
     }

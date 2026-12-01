@@ -320,6 +320,7 @@ impl AdminRig {
             UlidGen,
             gate(),
             30,
+            Default::default(),
         ));
         let settings_routes = litellm_api_http::admin::settings::router(
             admin_auth.clone(),
