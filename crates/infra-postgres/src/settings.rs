@@ -35,6 +35,17 @@ fn check_error(e: sqlx::Error) -> TenancyError {
 }
 
 impl SettingsRepo for PgSettingsRepo {
+    async fn team_org(&self, team: TeamId) -> Result<Option<OrgId>, TenancyError> {
+        let org = sqlx::query_scalar!(
+            "SELECT org_id FROM teams WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(team.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persistence)?;
+        Ok(org.map(|o| OrgId::new(crate::ids::from_uuid(o))))
+    }
+
     async fn get(
         &self,
         namespace: &str,
