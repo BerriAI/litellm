@@ -14,7 +14,6 @@ use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use futures_util::future::BoxFuture;
-use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::guardrails::{GuardrailsApi, router};
 use litellm_app::auth::{ApiCredentials, AuthError, Credentials, Principal, RequestContext};
 use litellm_app::guardrails::admin::{AdminServices, GuardrailAdmin, GuardrailWriteGate};
@@ -284,6 +283,7 @@ impl Site {
             },
         );
         let tokens = BTreeMap::from([
+            (super::NOBODY.to_owned(), super::nobody()),
             (
                 PLATFORM.to_owned(),
                 actor(Role::PlatformAdmin, RoleScope::Platform),
@@ -306,14 +306,8 @@ impl Site {
             ),
         ]);
         let app = router(GuardrailsApi {
-            auth: Arc::new(TokenAuth(tokens)),
+            auth: super::admin_auth(TokenAuth(tokens.clone()), &tokens),
             admin: Arc::new(admin),
-            trusted_proxies: TrustedProxies {
-                cidrs: Vec::new(),
-                xff_hops: 1,
-            },
-            identity_header_names: Vec::new(),
-            webhook_header_names: Vec::new(),
         });
         Site {
             _db: db,
@@ -959,6 +953,30 @@ async fn a_retired_legacy_driver_is_refused_with_a_code_that_names_the_replaceme
             assert_eq!(body["error"]["code"], code, "{driver} {body}");
             assert_eq!(body["error"]["field"], "driver", "{driver}");
         }
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() {
+    bounded(async {
+        let site = Site::open("guardrails_api_session_rules").await;
+        super::assert_session_rules(
+            &site.app,
+            super::SessionRules {
+                read: "/admin/v1/guardrails",
+                write: "/admin/v1/guardrails",
+                body: json!({ "owner_org": null, "name": "by-session", "driver": PLAIN,
+                              "modes": ["pre_call"], "params": {} }),
+                reader: VIEWER,
+                writer: PLATFORM,
+                nobody: super::NOBODY,
+                accepted: &[StatusCode::CREATED],
+            },
+        )
+        .await;
         site.close().await;
     })
     .await;

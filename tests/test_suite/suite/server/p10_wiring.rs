@@ -256,6 +256,19 @@ async fn answered_call(
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
     let answer = reply.json()["choices"].clone();
+    let rows = logged_requests(live.pool()).await;
+    if wanted_rows > 0 && rows != wanted_rows {
+        let kinds = sqlx::query!(
+            r#"SELECT surface, route_family, http_status FROM request_logs WHERE outcome = 'success' ORDER BY started_at"#
+        )
+        .fetch_all(live.pool())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.surface, row.route_family, row.http_status))
+        .collect::<Vec<_>>();
+        panic!("the one call wrote {rows} success rows, not {wanted_rows}: {kinds:?}");
+    }
     (
         answer,
         ledger(live.pool()).await,

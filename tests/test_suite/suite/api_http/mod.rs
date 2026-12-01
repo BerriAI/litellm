@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -825,4 +825,216 @@ fn ready_status_names_match_the_wire_contract() {
             "maintenance"
         ])
     );
+}
+
+/// The session side of the management authentication in the route tests of the P8 admin routers: a
+/// cookie names an actor, and an unsafe method needs the CSRF header to equal the CSRF cookie, as
+/// `Sessions` requires.
+pub(crate) struct CookieSessions(BTreeMap<String, litellm_app::admin::Actor>);
+
+impl litellm_app::identity::sessions::SessionFlows for CookieSessions {
+    async fn authenticate(
+        &self,
+        session_id: &SecretValue,
+        csrf_header: Option<&SecretValue>,
+        csrf_cookie: Option<&SecretValue>,
+        unsafe_method: bool,
+        _ctx: &litellm_app::auth::RequestContext,
+    ) -> Result<litellm_app::admin::Actor, litellm_app::auth::AuthError> {
+        let actor = self
+            .0
+            .get(session_id.expose())
+            .cloned()
+            .ok_or(litellm_app::auth::AuthError::Unauthenticated)?;
+        let matched = matches!((csrf_header, csrf_cookie),
+            (Some(header), Some(cookie)) if header.expose() == cookie.expose());
+        if unsafe_method && !matched {
+            return Err(litellm_app::auth::AuthError::CsrfFailed);
+        }
+        Ok(actor)
+    }
+
+    async fn logout(
+        &self,
+        _session_id: &SecretValue,
+    ) -> Result<Option<url::Url>, litellm_app::identity::sessions::SessionError> {
+        Ok(None)
+    }
+}
+
+/// The management authentication of the P8 admin routers over a token table: the bearer token
+/// `t` names its actor, and the session cookie `sess-t` names the same one.
+pub(crate) fn admin_auth<A>(
+    keys: A,
+    tokens: &BTreeMap<String, litellm_app::admin::Actor>,
+) -> litellm_api_http::admin::extract::AdminAuth<A, CookieSessions>
+where
+    A: litellm_app::identity::api_auth::ApiAuthentication + 'static,
+{
+    let sessions = tokens
+        .iter()
+        .map(|(token, actor)| (format!("sess-{token}"), actor.clone()))
+        .collect();
+    litellm_api_http::admin::extract::AdminAuth::new(
+        Arc::new(keys),
+        Arc::new(CookieSessions(sessions)),
+        litellm_api_http::session::PublicEdge {
+            trusted_proxies: litellm_api_http::client_ip::TrustedProxies {
+                cidrs: Vec::new(),
+                xff_hops: 1,
+            },
+            cookies: litellm_api_http::session::CookieConfig {
+                secure: false,
+                domain: None,
+            },
+        },
+    )
+}
+
+/// One request to a moved router with exactly the credentials given.
+async fn raw(
+    app: &Router,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<serde_json::Value>,
+) -> StatusCode {
+    let mut builder = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let body = match body {
+        Some(body) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    let mut req = builder.body(body).unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            40_000,
+        ))));
+    app.clone().oneshot(req).await.unwrap().status()
+}
+
+/// What a moved router keeps of the management authentication (design 8.11): no credential is
+/// 401; a session holding the right reads with 200; a session without the right is refused with
+/// 403 on a write; a write with a session but without the CSRF token is refused; an API key keeps
+/// working as before. `reader` and `writer` name tokens of actors who may read and write the
+/// routes, `nobody` one with no grant at all.
+pub(crate) struct SessionRules<'a> {
+    pub(crate) read: &'a str,
+    pub(crate) write: &'a str,
+    pub(crate) body: serde_json::Value,
+    pub(crate) reader: &'a str,
+    pub(crate) writer: &'a str,
+    pub(crate) nobody: &'a str,
+    /// The statuses a write of the writer with the CSRF token may answer: the route's own answer,
+    /// whatever it is, as long as it is not an authentication refusal.
+    pub(crate) accepted: &'a [StatusCode],
+}
+
+pub(crate) async fn assert_session_rules(app: &Router, rules: SessionRules<'_>) {
+    let cookie = |token: &str| format!("litellm_session=sess-{token}");
+    let with_csrf = |token: &str| {
+        (
+            format!("litellm_session=sess-{token}; litellm_csrf=c-1"),
+            "c-1".to_owned(),
+        )
+    };
+    assert_eq!(
+        raw(app, "GET", rules.read, &[], None).await,
+        StatusCode::UNAUTHORIZED,
+        "no credential"
+    );
+    assert_eq!(
+        raw(
+            app,
+            "GET",
+            rules.read,
+            &[("cookie", &cookie(rules.reader))],
+            None
+        )
+        .await,
+        StatusCode::OK,
+        "a session that holds the right reads"
+    );
+    assert_eq!(
+        raw(
+            app,
+            "GET",
+            rules.read,
+            &[("authorization", &format!("Bearer {}", rules.reader))],
+            None
+        )
+        .await,
+        StatusCode::OK,
+        "an API key that holds the right reads"
+    );
+    let (cookies, token) = with_csrf(rules.nobody);
+    assert_eq!(
+        raw(
+            app,
+            "POST",
+            rules.write,
+            &[("cookie", &cookies), ("x-csrf-token", &token)],
+            Some(rules.body.clone())
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "a session without the right is refused"
+    );
+    assert_eq!(
+        raw(
+            app,
+            "POST",
+            rules.write,
+            &[("authorization", &format!("Bearer {}", rules.nobody))],
+            Some(rules.body.clone())
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "an API key without the right is refused"
+    );
+    assert_eq!(
+        raw(
+            app,
+            "POST",
+            rules.write,
+            &[("cookie", &cookie(rules.writer))],
+            Some(rules.body.clone())
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "a session write without the CSRF token is refused"
+    );
+    let (cookies, token) = with_csrf(rules.writer);
+    let accepted = raw(
+        app,
+        "POST",
+        rules.write,
+        &[("cookie", &cookies), ("x-csrf-token", &token)],
+        Some(rules.body),
+    )
+    .await;
+    assert!(
+        rules.accepted.contains(&accepted),
+        "a session write with the CSRF token reaches the route: {accepted}"
+    );
+}
+
+/// The token of a caller who holds no role at all.
+pub(crate) const NOBODY: &str = "tok-nobody";
+
+pub(crate) fn nobody() -> litellm_app::admin::Actor {
+    let user = litellm_domain::ids::UserId::new(Ulid::new());
+    litellm_app::admin::Actor {
+        subject: litellm_domain::authz::Subject {
+            caller: litellm_domain::authz::Caller::Session { user },
+            grants: Vec::new(),
+        },
+        audit_id: user.to_string(),
+    }
 }

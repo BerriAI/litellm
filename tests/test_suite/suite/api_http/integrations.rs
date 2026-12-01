@@ -16,7 +16,6 @@ use axum::http::{HeaderMap, Request, StatusCode, header};
 use base64::Engine;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::integrations::{IntegrationsApi, router};
 use litellm_app::auth::{ApiCredentials, AuthError, Credentials, Principal, RequestContext};
 use litellm_app::identity::api_auth::{ApiAuthentication, McpAuthenticated};
@@ -308,6 +307,7 @@ impl Site {
             },
         );
         let tokens = BTreeMap::from([
+            (super::NOBODY.to_owned(), super::nobody()),
             (
                 PLATFORM.to_owned(),
                 actor(Role::PlatformAdmin, RoleScope::Platform),
@@ -326,14 +326,8 @@ impl Site {
             ),
         ]);
         let app = router(IntegrationsApi {
-            auth: Arc::new(TokenAuth(tokens)),
+            auth: super::admin_auth(TokenAuth(tokens.clone()), &tokens),
             admin: Arc::new(admin),
-            trusted_proxies: TrustedProxies {
-                cidrs: Vec::new(),
-                xff_hops: 1,
-            },
-            identity_header_names: Vec::new(),
-            webhook_header_names: Vec::new(),
         });
         Site {
             _db: db,
@@ -1562,6 +1556,30 @@ async fn another_orgs_integration_answers_exactly_like_a_missing_one() {
         assert_eq!(other_org, export(ORG_B, missing).await);
         assert_eq!(other_org, export(PLATFORM, missing).await);
         assert_eq!(other_org.0, StatusCode::NOT_FOUND);
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() {
+    bounded(async {
+        let site = Site::open("integrations_api_session_rules").await;
+        super::assert_session_rules(
+            &site.app,
+            super::SessionRules {
+                read: "/admin/v1/integrations",
+                write: "/admin/v1/integrations",
+                body: json!({"scope": {"type": "global"}, "kind": "generic_api",
+                             "name": "by-session", "config": {"endpoint": ENDPOINT}}),
+                reader: PLATFORM,
+                writer: PLATFORM,
+                nobody: super::NOBODY,
+                accepted: &[StatusCode::CREATED],
+            },
+        )
+        .await;
         site.close().await;
     })
     .await;

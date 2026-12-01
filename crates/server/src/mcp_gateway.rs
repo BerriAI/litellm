@@ -698,22 +698,59 @@ pub(crate) async fn gateway(
         instance,
         mcp.session_idle_timeout,
     ));
-    let listener = spawn_listener(
+    let sink: Arc<dyn litellm_infra_mcp::ClientResponseSink> = Arc::new(InstanceSink {
+        manager: Arc::clone(&manager),
+        legacy: Arc::clone(&legacy),
+    });
+    let listener_stop = stop.clone();
+    // Redis down at startup is a degraded start, not a failed one (§8.9): no session of this
+    // instance exists yet, so no message can be waiting for it, and every session operation fails
+    // closed on the unavailable store until the subscription is opened.
+    match spawn_listener(
         Arc::clone(&channel),
         Arc::clone(&events),
-        Arc::new(InstanceSink {
-            manager: Arc::clone(&manager),
-            legacy: Arc::clone(&legacy),
-        }),
+        Arc::clone(&sink),
         LISTENER_RETRY,
     )
     .await
-    .map_err(|error| startup_failure("mcp_instance_channel_unavailable")(error.to_string()))?;
-    let listener_stop = stop.clone();
-    set.spawn(async move {
-        listener_stop.cancelled().await;
-        listener.abort();
-    });
+    {
+        Ok(listener) => {
+            set.spawn(async move {
+                listener_stop.cancelled().await;
+                listener.abort();
+            });
+        }
+        Err(error) => {
+            tracing::error!(%error, event = "mcp_instance_channel_unavailable", "the instance channel is not subscribed yet; retrying");
+            let (channel, events) = (Arc::clone(&channel), Arc::clone(&events));
+            set.spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = listener_stop.cancelled() => return,
+                        () = tokio::time::sleep(LISTENER_RETRY) => {}
+                    }
+                    match spawn_listener(
+                        Arc::clone(&channel),
+                        Arc::clone(&events),
+                        Arc::clone(&sink),
+                        LISTENER_RETRY,
+                    )
+                    .await
+                    {
+                        Ok(listener) => {
+                            tracing::info!(event = "mcp_instance_channel_subscribed");
+                            listener_stop.cancelled().await;
+                            listener.abort();
+                            return;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, event = "mcp_instance_channel_unavailable", "still not subscribed");
+                        }
+                    }
+                }
+            });
+        }
+    }
     let layer = OwnershipLayer::new(
         Arc::clone(&manager),
         OwnershipConfig {

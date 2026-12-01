@@ -1830,3 +1830,40 @@ async fn legacy_me_route_parity() {
         StatusCode::OK
     );
 }
+
+/// A platform administrator with no home organization holds no gateway user to own credentials
+/// for: every own-credential route refuses it with 403 (design 8.11, `me/mcp-*` is "本人凭证"), the
+/// read of the list and the write of a key alike. Only a path that is not an id at all answers 404,
+/// because the id is read before anyone's rights are looked at.
+#[tokio::test]
+async fn a_platform_administrator_without_a_home_organization_is_refused_alike_on_reads_and_writes()
+{
+    let r = rig();
+    let stranger = UserId::new(Ulid::new());
+    let as_platform = |method: &str, path: String, body: Option<Value>| {
+        let (me, method) = (r.me.clone(), method.to_owned());
+        async move { send(&me, &method, &path, "platform", Some(stranger), &[], body).await }
+    };
+    let (status, body) = as_platform("GET", "/admin/v1/me/mcp-servers".to_owned(), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let known = format!("/admin/v1/me/mcp-servers/{}/credential", r.byok);
+    let (status, body) = as_platform("PUT", known, Some(json!({"key": "k-1"}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let unknown = format!(
+        "/admin/v1/me/mcp-servers/{}/credential",
+        McpServerId::new(Ulid::new())
+    );
+    let (status, body) = as_platform("PUT", unknown, Some(json!({"key": "k-1"}))).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a well-formed id of a server that does not exist tells the caller no more: {body}"
+    );
+    let (status, _) = as_platform(
+        "PUT",
+        "/admin/v1/me/mcp-servers/{server_id}/credential".to_owned(),
+        Some(json!({"key": "k-1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a template is not an id");
+}

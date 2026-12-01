@@ -600,7 +600,8 @@ async fn agentcore_reads_an_error_answer_as_the_agents_failure() {
         &bridge,
         &backend(&server, signed()),
         &json!({"runtime_arn": ARN}),
-        None,
+        // A session of the length AWS asks for: the id generated from this test's short request id is not.
+        Some(&"s".repeat(40)),
     )
     .await;
     assert_eq!(reply, Err(A2aError::Status { status: 502 }));

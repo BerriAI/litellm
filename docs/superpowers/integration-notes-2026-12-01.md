@@ -243,3 +243,53 @@ Single phase or pinned, no change (decided from the code):
 - Floor of the parity section test: `sections.len() >= 25`. The A.3/A.4 headings give 25 sections
   (23 A.3 tokens, the A.4 lead and A.4.1) on feature/p12-replay too, so the earlier `> 25` could
   never hold; the floor only guards against a parser that finds too few.
+
+## Round 3: authentication of the P8 admin routers, the agents routes, and checkpoint follow-ups
+
+Routers moved to `AdminAuthority` and `AdminCaller` (the identity, models and tenancy pattern):
+`api-http::integrations` (`/admin/v1/integrations`, exports, policies, consents), `alerting`
+(`/admin/v1/alert-channels` and the other alert routes), `guardrails` (`/admin/v1/guardrails`) and
+`guardrail_lists` (`/admin/v1/content-filter-lists`). An API key is checked by the same API
+authentication chain as before; without one the session cookie is, and an unsafe method then also
+needs the CSRF token. Each route keeps the permission its use case decides (nothing is looked at in
+the edge); the error body of an authentication refusal is now the admin envelope. Not moved:
+`api-http::ops` (`/health/backlog`, `/health/shared-status`) are operator endpoints of the data plane
+answered to the drain token or a platform administrator key; the console never calls them, so
+giving them sessions would widen who may authenticate to them for no reader. The routers that call
+`authenticate_inference` (memory, workflows, search, the agent list) are data-plane routes and stay.
+Tests: `api_http::{guardrails, integrations, alerting, guardrail_lists}::management_authentication_
+takes_keys_and_sessions_with_the_csrf_rule` (no credential 401, session with the right 200, API key
+with the right 200, session without the right 403, API key without the right 403, session write
+without the CSRF token 403, session write with the CSRF token reaches the route).
+
+Agents: `/admin/v1/agents` was not mounted by the server. `AgentService` is now built over
+`PgAgentRepo`, `HttpAgentOutbound`, `SnapshotAgentCredentials` (an organization's agent credential
+is opened for that organization's rows only, no host or platform fallback), `PgSearchModels` and an
+embedder: the inference pipeline (`SubCallRunner`) on an instance that serves the data plane, a
+refusing embedder on an instance that does not (the search by meaning answers unavailable there).
+
+Lists and the visible scope: the `me`, `models`, `tenancy` and other list routes answer a caller who
+may read none of the rows with an empty page and 200, `list_scope` / `visible_scope` returning
+nothing; design 8.11 states the rows of a list are the ones the caller may see (the model of
+`visible_scope`), so a test of "denied" on a list route expects an empty page, a 403 only where the
+read is gated as a whole (settings, reports). A 403 on a list would tell a caller that rows exist.
+
+Own MCP credentials (`/admin/v1/me/mcp-servers`, the credential PUT): a platform administrator that
+has no home organization resolves to no gateway user, so both the read of the list and the write
+of a key answer 403 from `own_user`, before any server is looked at. The id in the path and the JSON
+body are read before the use case (`path_id`, `json_body`), so a path that is not an id (the template
+`{server_id}`) answers 404 and a body that is not JSON answers 400 whoever asks. Test:
+`http_mcp::admin_me::a_platform_administrator_without_a_home_organization_is_refused_alike_on_reads_and_writes`.
+
+MCP degraded start: a failed first subscription of the instance channel no longer fails startup; it
+is retried until Redis answers. Every session operation still fails closed on the unavailable
+store; `server::startup::redis_unreachable_still_becomes_ready_with_degraded_check` also pins that
+the MCP route refuses a caller with no credential while Redis is down.
+
+Findings of the fixtures: a price override keyed by a bare model name (`llama3`) is a second catalog
+entry with no capability, found before the catalog's own `ollama/llama3`; the cost bound refuses it
+for want of a context window. Overrides of a catalog model use the catalog's key. An organization's
+own deployment may not name a loopback or private address, so the snapshot loader drops it. The
+analytics error report no longer holds a pooled connection while it waits for another from the same
+pool. The replay gate's bridge term is `lossy rows + 2 x 2 x 18` (ADR 010: 2 successes per bridge
+and stream mode, 18 bridges); the test had doubled it.

@@ -2504,8 +2504,15 @@ async fn a_margin_and_an_org_override_price_a_containers_bound_and_settlement() 
         let mut env = env("misc_container_margin_override").await;
         let org = env.rig.org();
         let private = env.rig.private_group(org, "misc-private").await;
+        // An organization's own deployment may not name a loopback or private address (the snapshot
+        // loader drops one that does), so it names a public host the stub upstream never dials.
         env.rig
-            .deployment(private, PROVIDER, closed_base(), UPSTREAM_MODEL)
+            .deployment(
+                private,
+                PROVIDER,
+                url::Url::parse("https://private.example.test/").unwrap(),
+                UPSTREAM_MODEL,
+            )
             .await;
         env.rig.bump_org(org).await;
         env.rig.publish().await;

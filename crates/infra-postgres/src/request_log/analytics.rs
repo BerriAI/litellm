@@ -166,6 +166,9 @@ impl AnalyticsQuery for PgAnalytics {
             requests: r.requests,
         })
         .collect();
+        // The rankings take connections of their own: this one is given back first, so the report never
+        // holds a connection while it waits for another from the same pool.
+        drop(tx);
         let top = |dimension: &'static str| {
             let s = &s;
             let from = day(w.from);

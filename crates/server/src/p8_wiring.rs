@@ -98,7 +98,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::BootstrapConfig;
 use crate::guardrail_registry_gen::guardrail_registry;
-use crate::identity_wiring::{Api, PgGate};
+use crate::identity_wiring::{Api, PgAdminAuth, PgGate};
 use crate::registry_gen::{build_driver, build_export_driver};
 use crate::startup::{Exit, StartupError, Tasks, fail};
 
@@ -300,11 +300,9 @@ pub(crate) struct P8Parts<'a> {
     pub(crate) keys: &'a KeySpace,
     pub(crate) snapshot: &'a SnapshotHandle,
     pub(crate) gate: PgGate,
-    pub(crate) api: Arc<Api>,
+    pub(crate) admin_auth: PgAdminAuth,
     pub(crate) metrics: Arc<MetricsRegistry>,
     pub(crate) instance: InstanceId,
-    pub(crate) identity_headers: Vec<String>,
-    pub(crate) webhook_headers: Vec<String>,
     pub(crate) openai_bill_key: Option<SecretValue>,
 }
 
@@ -509,18 +507,12 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         },
     ));
     let surfaces = integrations_http::router(IntegrationsApi {
-        auth: Arc::clone(&parts.api),
+        auth: parts.admin_auth.clone(),
         admin,
-        trusted_proxies: cfg.server.trusted_proxies(),
-        identity_header_names: parts.identity_headers.clone(),
-        webhook_header_names: parts.webhook_headers.clone(),
     })
     .merge(alerting_http::router(AlertingApi {
-        auth: Arc::clone(&parts.api),
+        auth: parts.admin_auth.clone(),
         admin: alert_admin,
-        trusted_proxies: cfg.server.trusted_proxies(),
-        identity_header_names: parts.identity_headers.clone(),
-        webhook_header_names: parts.webhook_headers.clone(),
     }));
 
     let targets = Arc::new(SidecarTargets::new());
@@ -584,7 +576,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         }),
     );
     let surfaces = surfaces.merge(guardrails_http::router(GuardrailsApi {
-        auth: Arc::clone(&parts.api),
+        auth: parts.admin_auth.clone(),
         admin: Arc::new(GuardrailAdmin::new(
             PgGuardrailAdmin::new(parts.pools),
             GuardrailAdminServices {
@@ -598,21 +590,15 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
                 default_timeout: cfg.guardrails.default_timeout,
             },
         )),
-        trusted_proxies: cfg.server.trusted_proxies(),
-        identity_header_names: parts.identity_headers.clone(),
-        webhook_header_names: parts.webhook_headers.clone(),
     }));
     let surfaces = surfaces.merge(guardrail_lists_http::router(GuardrailListsApi {
-        auth: Arc::clone(&parts.api),
+        auth: parts.admin_auth.clone(),
         lists: Arc::new(ContentFilterLists::new(
             PgContentFilterLists::new(parts.pools),
             Arc::new(BuiltinCatalog),
             Arc::clone(&ids),
         )),
         usage: Arc::new(GuardrailUsage::new(PgGuardrailUsage::new(parts.pools))),
-        trusted_proxies: cfg.server.trusted_proxies(),
-        identity_header_names: parts.identity_headers.clone(),
-        webhook_header_names: parts.webhook_headers,
     }));
 
     let detectors = match alerts.detector_settings().await {
