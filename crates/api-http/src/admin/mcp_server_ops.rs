@@ -10,6 +10,9 @@ use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use http::StatusCode;
+use litellm_app::mcp::draft_oauth::{
+    ClientRequest, DraftAuthorize, DraftOAuthError, DraftOAuthFlows, RelayFault,
+};
 use litellm_app::mcp::openapi_specs::{
     OpenApiSpecError, OpenApiSpecFlows, SpecSource, StoredOpenApiSpec,
 };
@@ -19,6 +22,7 @@ use litellm_app::mcp::server_ops::{
 };
 use litellm_domain::ids::{McpOpenapiSpecId, McpServerId, OrgId};
 use litellm_domain::mcp::pin::ToolDef;
+use litellm_domain::mcp::server::McpServerDef;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -576,4 +580,203 @@ async fn preview_spec<Au: AdminAuthority, S: OpenApiSpecFlows>(
     Ok(ok(
         &json!({"tools": tools.iter().map(tool_json).collect::<Vec<_>>()}),
     ))
+}
+
+/// What the draft OAuth routes work with: the server operations that open a draft for its
+/// creator, and the relay that talks to the draft's authorization server.
+pub struct DraftRoutes<S, O> {
+    pub ops: Arc<S>,
+    pub oauth: Arc<O>,
+}
+
+/// `/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` (design §8.10.15): the OAuth
+/// relay of a draft, for its creator only. The upstream's callback comes back through the
+/// gateway's `/callback`.
+pub fn draft_oauth_router<Au, S, O>(
+    auth: Au,
+    ops: Arc<S>,
+    oauth: Arc<O>,
+    edge: crate::session::PublicEdge,
+) -> Router
+where
+    Au: AdminAuthority,
+    S: ServerOpsFlows,
+    O: DraftOAuthFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/mcp-server-drafts/{id}/oauth/register",
+            post(register_draft_client::<Au, S, O>),
+        )
+        .route(
+            "/admin/v1/mcp-server-drafts/{id}/oauth/authorize",
+            post(authorize_draft::<Au, S, O>),
+        )
+        .with_state(Group {
+            auth,
+            service: Arc::new(DraftRoutes { ops, oauth }),
+            edge,
+        })
+}
+
+impl From<DraftOAuthError> for AdminError {
+    fn from(error: DraftOAuthError) -> AdminError {
+        match error {
+            DraftOAuthError::NotFound => AdminError::not_found(),
+            DraftOAuthError::Forbidden => AdminError::forbidden(),
+            DraftOAuthError::Invalid(reason) => AdminError::bad_request(reason),
+            DraftOAuthError::NoClient => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "no_oauth_client",
+                "the draft has no client: register one, supply a `client_id`, or use an \
+                 authorization server that registers clients",
+            ),
+            DraftOAuthError::Busy => AdminError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "another request is registering the client",
+            )
+            .with_retry_after(1),
+            DraftOAuthError::Unavailable => AdminError::unavailable(),
+            DraftOAuthError::Upstream(fault) => upstream_error(fault),
+        }
+    }
+}
+
+/// An upstream refusal as a reply: a class, and for an RFC 7591 refusal its error code, never the
+/// upstream's own text.
+fn upstream_error(fault: RelayFault) -> AdminError {
+    let refused = |status: StatusCode, code: &'static str, message: &str| {
+        AdminError::new(status, code, message)
+    };
+    match fault {
+        RelayFault::Rejected { code, .. } => refused(
+            StatusCode::BAD_REQUEST,
+            "upstream_registration_rejected",
+            "the authorization server rejected the registration",
+        )
+        .with_details(json!({"oauth_error": code})),
+        RelayFault::Refused(_) => refused(
+            StatusCode::FORBIDDEN,
+            "upstream_registration_refused",
+            "the authorization server does not register this client",
+        ),
+        RelayFault::UpstreamFault(_) => refused(
+            StatusCode::BAD_GATEWAY,
+            "upstream_oauth_failed",
+            "the authorization server failed",
+        ),
+        RelayFault::Unsupported(missing) => refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "oauth_unsupported",
+            "the authorization server does not support this flow",
+        )
+        .with_details(json!({"missing": missing})),
+        RelayFault::NoRegistration => refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "oauth_unsupported",
+            "the authorization server does not support this flow",
+        )
+        .with_details(json!({"missing": "registration endpoint"})),
+        RelayFault::Unavailable => AdminError::unavailable(),
+        RelayFault::Blocked => refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "destination_refused",
+            "the destination is refused by the outbound policy",
+        ),
+        RelayFault::NotOAuth => refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "not_oauth_server",
+            "the server does not authorize with an authorization code",
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RegisterClientBody {
+    #[serde(default)]
+    client_name: Option<String>,
+    #[serde(default)]
+    token_endpoint_auth_method: Option<String>,
+    #[serde(default)]
+    application_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorizeDraftBody {
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    return_to: String,
+}
+
+/// The definition of a draft its creator opened.
+async fn open_definition<S: ServerOpsFlows>(
+    ops: &S,
+    caller: &AdminCaller,
+    id: &str,
+) -> Result<McpServerDef, AdminError> {
+    let contents = ops.open_draft(&caller.actor, id).await?;
+    definition_from_value(&contents.body)
+}
+
+async fn register_draft_client<Au: AdminAuthority, S: ServerOpsFlows, O: DraftOAuthFlows>(
+    State(st): State<Group<Au, DraftRoutes<S, O>>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = request.into_parts();
+    let body: RegisterClientBody = json_body(&parts.headers, body).await?;
+    let def = open_definition(st.service.ops.as_ref(), &caller, &id).await?;
+    let client = st
+        .service
+        .oauth
+        .register(
+            &caller.actor,
+            &id,
+            &def,
+            ClientRequest {
+                client_name: body.client_name,
+                token_endpoint_auth_method: body.token_endpoint_auth_method,
+                application_type: body.application_type,
+            },
+        )
+        .await?;
+    Ok(created(&json!({
+        "issuer": client.issuer,
+        "client_id": client.client_id,
+        "redirect_uris": client.redirect_uris,
+        "token_endpoint_auth_method": client.token_endpoint_auth_method,
+        "has_client_secret": client.has_secret,
+    })))
+}
+
+async fn authorize_draft<Au: AdminAuthority, S: ServerOpsFlows, O: DraftOAuthFlows>(
+    State(st): State<Group<Au, DraftRoutes<S, O>>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = request.into_parts();
+    let body: AuthorizeDraftBody = json_body(&parts.headers, body).await?;
+    let def = open_definition(st.service.ops.as_ref(), &caller, &id).await?;
+    let url = st
+        .service
+        .oauth
+        .authorize(
+            &caller.actor,
+            &id,
+            &def,
+            DraftAuthorize {
+                client_id: body.client_id,
+                scopes: body.scopes,
+                return_to: body.return_to,
+            },
+        )
+        .await?;
+    Ok(ok(&json!({"authorization_url": url.as_str()})))
 }

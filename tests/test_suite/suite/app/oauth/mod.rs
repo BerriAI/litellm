@@ -1,7 +1,7 @@
 //! The authorization server use cases over in-memory stores: registration, the authorization
 //! code grant with PKCE, refresh families, revocation, the device flow and bridge envelopes.
 
-mod admission;
+pub(crate) mod admission;
 mod bridge;
 mod byok;
 mod envelope;

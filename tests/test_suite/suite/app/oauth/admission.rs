@@ -35,7 +35,7 @@ fn client() -> ClientRecord {
     }
 }
 
-fn admission(rig: &Rig) -> GatewayAdmission<super::support::MemGrants> {
+pub(crate) fn admission(rig: &Rig) -> GatewayAdmission<super::support::MemGrants> {
     GatewayAdmission::new(
         rig.grants_repo.clone(),
         Arc::new(GatewayTokenVerifier::new(
@@ -48,12 +48,12 @@ fn admission(rig: &Rig) -> GatewayAdmission<super::support::MemGrants> {
     )
 }
 
-struct Issued {
-    user: UserId,
-    tokens: IssuedTokens,
+pub(crate) struct Issued {
+    pub(crate) user: UserId,
+    pub(crate) tokens: IssuedTokens,
 }
 
-async fn issue(
+pub(crate) async fn issue(
     rig: &Rig,
     key: Option<ApiKeyId>,
     scopes: BTreeSet<OAuthScope>,
@@ -76,11 +76,11 @@ async fn issue(
     Issued { user, tokens }
 }
 
-fn mcp() -> BTreeSet<OAuthScope> {
+pub(crate) fn mcp() -> BTreeSet<OAuthScope> {
     BTreeSet::from([OAuthScope::Mcp])
 }
 
-fn gateway(token: &SecretValue) -> ApiCredentials {
+pub(crate) fn gateway(token: &SecretValue) -> ApiCredentials {
     ApiCredentials {
         gateway: Some(Credentials::Bearer(token.clone())),
         upstream: None,
@@ -283,7 +283,7 @@ async fn credentials_that_are_not_the_gateways_are_left_to_the_ordinary_chain() 
     ));
 }
 
-fn seal(
+pub(crate) fn seal(
     rig: &Rig,
     server: McpServerId,
     subject: &str,
