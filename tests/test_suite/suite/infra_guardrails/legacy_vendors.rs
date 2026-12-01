@@ -12,8 +12,10 @@ use litellm_domain::guardrails::input::{Direction, Role};
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_infra_guardrails_saas::aim::AimDriver;
 use litellm_infra_guardrails_saas::cato_networks::CatoNetworksDriver;
+use litellm_infra_guardrails_saas::crowdstrike_aidr::CrowdStrikeAidrDriver;
 use litellm_infra_guardrails_saas::javelin::JavelinDriver;
 use litellm_infra_guardrails_saas::llm_shield_proxy::LlmShieldProxyDriver;
+use litellm_infra_guardrails_saas::pangea::PangeaDriver;
 use litellm_ports::guardrail::{GuardrailDriver, PiiVault, ResolvedGuardrail};
 use litellm_test_suite::fake_guardrail_vendor::{Behavior, FakeGuardrailVendor};
 use serde_json::{Value, json};
@@ -21,7 +23,14 @@ use serde_json::{Value, json};
 use super::saas_s1::{at, base, body, instance, keyed, message, run, run_in, run_with};
 
 const KEY: &str = "test-only-vendor-key";
-const NAMES: [&str; 4] = ["javelin", "aim", "cato_networks", "llm_shield_proxy"];
+const NAMES: [&str; 6] = [
+    "javelin",
+    "aim",
+    "cato_networks",
+    "llm_shield_proxy",
+    "pangea",
+    "crowdstrike_aidr",
+];
 
 fn driver_for(name: &str) -> Box<dyn GuardrailDriver> {
     match name {
@@ -29,6 +38,8 @@ fn driver_for(name: &str) -> Box<dyn GuardrailDriver> {
         "aim" => Box::new(AimDriver::new()),
         "cato_networks" => Box::new(CatoNetworksDriver::new()),
         "llm_shield_proxy" => Box::new(LlmShieldProxyDriver::new()),
+        "pangea" => Box::new(PangeaDriver::new()),
+        "crowdstrike_aidr" => Box::new(CrowdStrikeAidrDriver::new()),
         other => panic!("{other}"),
     }
 }
@@ -79,7 +90,9 @@ async fn an_answer_that_cannot_be_read_never_allows() {
         Behavior::Status(500),
         Behavior::Status(401),
     ];
-    let specific: [(&str, Vec<Value>); 4] = [
+    let specific: [(&str, Vec<Value>); 6] = [
+        ("pangea", vec![json!({}), json!({ "result": {} })]),
+        ("crowdstrike_aidr", vec![json!({}), json!({ "result": {} })]),
         (
             "javelin",
             vec![
@@ -741,4 +754,266 @@ fn a_vault_mints_one_session_id_for_its_request_and_none_before() {
         !format!("{vault:?}").contains(&first),
         "the id is not printed"
     );
+}
+
+fn aidr_cfg(vendor: &FakeGuardrailVendor, extra: &Value) -> ResolvedGuardrail {
+    keyed(config_for(vendor, extra))
+}
+
+const AIDR: [(&str, &str, &str, &str); 2] = [
+    ("pangea", "v1beta/guard", "input", "output"),
+    (
+        "crowdstrike_aidr",
+        "v1/guard_chat_completions",
+        "guard_input",
+        "guard_output",
+    ),
+];
+
+#[tokio::test]
+async fn the_ai_guard_vendors_send_the_conversation_with_the_event_type() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    for (name, path, field, _) in AIDR {
+        vendor.always(Behavior::Json(json!({ "result": { "blocked": false } })));
+        let extra = if name == "pangea" {
+            json!({ "pangea_input_recipe": "in-r", "pangea_output_recipe": "out-r" })
+        } else {
+            json!({})
+        };
+        let structured = vec![message(Role::System, "rules"), message(Role::User, "hi")];
+        run_with(
+            driver_for(name).as_ref(),
+            &vendor,
+            &aidr_cfg(&vendor, &extra),
+            Direction::Request,
+            Mode::PreCall,
+            &["rules", "hi"],
+            Some(structured),
+        )
+        .await
+        .unwrap();
+        let seen = vendor.requests().pop().unwrap();
+        assert_eq!(seen.path, at(&vendor, path), "{name}");
+        assert_eq!(
+            seen.headers["authorization"],
+            format!("Bearer {KEY}").as_str(),
+            "{name}"
+        );
+        let sent = body(&seen);
+        assert_eq!(
+            sent[field],
+            json!({ "messages": [
+                { "role": "system", "content": "rules" },
+                { "role": "user", "content": "hi" } ] }),
+            "{name}"
+        );
+        assert_eq!(sent["event_type"], "input", "{name}");
+        assert!(
+            sent.get("tools").is_none() && sent[field].get("tools").is_none(),
+            "{name}"
+        );
+        if name == "pangea" {
+            assert_eq!(sent["recipe"], "in-r");
+            assert_eq!(sent["debug"], false);
+        } else {
+            assert!(sent.get("recipe").is_none());
+        }
+        run_with(
+            driver_for(name).as_ref(),
+            &vendor,
+            &aidr_cfg(&vendor, &extra),
+            Direction::Response,
+            Mode::PostCall,
+            &["the answer"],
+            None,
+        )
+        .await
+        .unwrap();
+        let seen = vendor.requests().pop().unwrap();
+        let sent = body(&seen);
+        assert_eq!(sent["event_type"], "output", "{name}");
+        assert_eq!(
+            sent[field]["messages"],
+            json!([{ "role": "assistant", "content": "the answer" }]),
+            "{name}"
+        );
+        if name == "pangea" {
+            assert_eq!(sent["recipe"], "out-r");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_ai_guard_vendors_block_when_either_documented_location_says_blocked() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    for (name, ..) in AIDR {
+        for (answer, expected) in [
+            (json!({ "result": { "blocked": false } }), "allow"),
+            (
+                json!({ "result": { "guard_output": { "blocked": false } } }),
+                "allow",
+            ),
+            (json!({ "result": { "blocked": true } }), "block"),
+            (
+                json!({ "result": { "guard_output": { "blocked": true } } }),
+                "block",
+            ),
+            (
+                json!({ "result": { "blocked": false, "guard_output": { "blocked": true } } }),
+                "block",
+            ),
+            (
+                json!({ "result": { "blocked": true, "guard_output": { "blocked": false } } }),
+                "block",
+            ),
+            (
+                json!({ "result": { "blocked": null, "guard_output": { "blocked": false } } }),
+                "allow",
+            ),
+        ] {
+            assert_eq!(
+                verdict_of(name, &vendor, answer.clone()).await,
+                expected,
+                "{name} {answer}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_ai_guard_answer_without_a_readable_verdict_fails_closed() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    for (name, ..) in AIDR {
+        for answer in [
+            json!({}),
+            json!({ "result": null }),
+            json!({ "result": [] }),
+            json!({ "result": {} }),
+            json!({ "result": { "transformed": false } }),
+            json!({ "result": { "blocked": "no" } }),
+            json!({ "result": { "blocked": 0 } }),
+            json!({ "result": { "blocked": false, "guard_output": "x" } }),
+            json!({ "result": { "guard_output": { "blocked": "no" } } }),
+            json!({ "result": { "blocked": false, "transformed": "yes" } }),
+        ] {
+            vendor.always(Behavior::Json(answer.clone()));
+            let result = run(
+                driver_for(name).as_ref(),
+                &vendor,
+                &cfg(&vendor),
+                &["hello"],
+            )
+            .await;
+            assert!(
+                matches!(result, Err(DriverFailure::Error)),
+                "{name} {answer}: {result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_ai_guard_vendors_apply_only_a_transformation_that_lines_up() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    for (name, _, _, out) in AIDR {
+        let answer = |messages: Value| {
+            let mut output = json!({});
+            output["messages"] = messages;
+            let mut result = json!({ "blocked": false, "transformed": true });
+            result[out] = output;
+            json!({ "result": result })
+        };
+        vendor.always(Behavior::Json(answer(json!([
+            { "role": "user", "content": "one" },
+            { "role": "user", "content": "REDACTED" },
+        ]))));
+        let texts = ["one", "two"];
+        let verdict = run(driver_for(name).as_ref(), &vendor, &cfg(&vendor), &texts)
+            .await
+            .unwrap();
+        assert_eq!(
+            replacements(&verdict),
+            vec![("/messages/1/content".to_owned(), "REDACTED".to_owned())],
+            "{name}"
+        );
+        for misaligned in [
+            answer(json!([{ "role": "user", "content": "one" }])),
+            answer(json!([
+                { "role": "user", "content": "one" },
+                { "role": "user", "content": [{ "type": "text", "text": "x" }] },
+            ])),
+            answer(json!([
+                { "role": "user", "content": "one" },
+                { "role": "user", "content": null },
+            ])),
+            answer(json!("x")),
+            json!({ "result": { "blocked": false, "transformed": true } }),
+        ] {
+            vendor.always(Behavior::Json(misaligned.clone()));
+            let result = run(driver_for(name).as_ref(), &vendor, &cfg(&vendor), &texts).await;
+            assert!(result.is_err(), "{name} applied {misaligned}: {result:?}");
+        }
+        vendor.always(Behavior::Json(answer(json!([
+            { "role": "user", "content": "x" },
+            { "role": "user", "content": "y" },
+        ]))));
+        let flagged = run_with(
+            driver_for(name).as_ref(),
+            &vendor,
+            &cfg(&vendor),
+            Direction::Request,
+            Mode::PreCall,
+            &["a", "b"],
+            Some(vec![message(Role::User, "a"), message(Role::User, "b")]),
+        )
+        .await;
+        assert!(
+            flagged.is_err(),
+            "structured conversation cannot be mapped: {name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_ai_guard_block_wins_over_a_transformation() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    for (name, ..) in AIDR {
+        let verdict = verdict_of(
+            name,
+            &vendor,
+            json!({ "result": { "blocked": true, "transformed": true } }),
+        )
+        .await;
+        assert_eq!(verdict, "block", "{name}");
+    }
+}
+
+#[tokio::test]
+async fn only_pangea_has_recipes_and_only_crowdstrike_needs_its_host() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let recipe = aidr_cfg(&vendor, &json!({ "pangea_input_recipe": "r" }));
+    assert!(driver_for("pangea").validate(&recipe).await.is_ok());
+    assert!(
+        driver_for("crowdstrike_aidr")
+            .validate(&recipe)
+            .await
+            .is_err()
+    );
+    let empty = aidr_cfg(&vendor, &json!({ "pangea_output_recipe": "" }));
+    assert!(driver_for("pangea").validate(&empty).await.is_err());
+    let hostless = keyed(json!({}));
+    assert!(
+        driver_for("pangea").validate(&hostless).await.is_ok(),
+        "pangea has a default host"
+    );
+    assert!(
+        driver_for("crowdstrike_aidr")
+            .validate(&hostless)
+            .await
+            .is_err()
+    );
+    for name in ["pangea", "crowdstrike_aidr"] {
+        let keyless = instance(config_for(&vendor, &json!({})), None);
+        assert!(driver_for(name).validate(&keyless).await.is_err(), "{name}");
+    }
 }

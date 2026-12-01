@@ -12,20 +12,6 @@
 # `disposition = "blocked"`: the driver cannot be built with what the gateway gives a driver.
 
 [[not_implemented]]
-id = "pangea"
-disposition = "retired"
-reason = "same service as CrowdStrike AIDR, end of support 2026-11-30 (passed); the reference path /v1beta/guard is not on the documentation page. No driver is built for a service that ended"
-source = "https://pangea.cloud/docs/api/ai-guard"
-date = "2026-12-01"
-
-[[not_implemented]]
-id = "crowdstrike_aidr"
-disposition = "retired"
-reason = "AIDR reached end of support 2026-11-30 (passed); the reference reads result.blocked, the documentation says result.guard_output.blocked. No driver is built for a service that ended"
-source = "https://aidr-docs.crowdstrike.com/docs/api/aidr"
-date = "2026-12-01"
-
-[[not_implemented]]
 id = "agent_365"
 disposition = "blocked"
 reason = "the OBO exchange needs the caller's inbound Entra token, and the gateway never hands a driver a credential: header names that can carry one (auth, token, bearer, key) are withheld from the request facts, and the driver egress is pinned to one origin so it cannot reach the Entra token endpoint; the evaluation endpoint, scope and request and answer JSON are also in no public vendor page"

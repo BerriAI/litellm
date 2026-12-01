@@ -293,3 +293,169 @@ impl Firewall {
         }
     }
 }
+
+/// The AI Guard service of Pangea and CrowdStrike AIDR (one service under two names): the
+/// conversation goes out as chat messages with an `event_type` of `input` or `output`, and the
+/// answer's `result` decides. The request is blocked when `result.blocked` or
+/// `result.guard_output.blocked` is true, the two places the reference and the documentation
+/// disagree about. An answer that is not an object, has no `result` object, carries no boolean
+/// verdict in either place, or a verdict that is not a boolean, is a failure, never an allow.
+/// `result.transformed: true` rewrites the texts with the messages of the answer's output
+/// object when it has exactly one string-content message per message sent, and is a failure
+/// otherwise.
+pub(crate) struct AidrGuard {
+    pub name: &'static str,
+    pub kind: DriverKind,
+    pub path: &'static str,
+    /// The request field that holds `{messages}`.
+    pub input_field: &'static str,
+    /// The `result` field that holds the rewritten `{messages}`.
+    pub output_field: &'static str,
+    /// Extra constant fields of the request body.
+    pub extra_body: &'static [(&'static str, bool)],
+    /// Whether the instance may name a recipe per direction.
+    pub recipes: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AidrConfig {
+    api_base: Option<String>,
+    pangea_input_recipe: Option<String>,
+    pangea_output_recipe: Option<String>,
+    #[serde(default)]
+    allow_insecure_http: bool,
+}
+
+pub(crate) struct AidrSettings {
+    base: Url,
+    input_recipe: Option<String>,
+    output_recipe: Option<String>,
+}
+
+const RECIPE_MAX: usize = 128;
+
+impl AidrGuard {
+    pub(crate) fn settings(&self, cfg: &ResolvedGuardrail) -> Result<AidrSettings, ConfigError> {
+        let wire: AidrConfig = parse(cfg)?;
+        if secret(cfg, FIREWALL_KEY).is_none() {
+            return Err(invalid("secrets.api_key"));
+        }
+        let recipes = [
+            ("pangea_input_recipe", &wire.pangea_input_recipe),
+            ("pangea_output_recipe", &wire.pangea_output_recipe),
+        ];
+        for (name, recipe) in recipes {
+            match recipe {
+                Some(_) if !self.recipes => return Err(invalid(name)),
+                Some(r) if r.is_empty() || r.len() > RECIPE_MAX => return Err(invalid(name)),
+                _ => {}
+            }
+        }
+        let raw = wire
+            .api_base
+            .as_deref()
+            .or(self.kind.default_api_base())
+            .ok_or_else(|| invalid("api_base"))?;
+        Ok(AidrSettings {
+            base: checked_base(raw, wire.allow_insecure_http)?,
+            input_recipe: wire.pangea_input_recipe,
+            output_recipe: wire.pangea_output_recipe,
+        })
+    }
+
+    fn blocked_by(answer: &Value) -> Result<bool, DriverFailure> {
+        let result = answer
+            .get("result")
+            .and_then(Value::as_object)
+            .ok_or(DriverFailure::Error)?;
+        let documented = result.get("guard_output").filter(|v| !v.is_null());
+        let places = [
+            result.get("blocked"),
+            match documented {
+                Some(Value::Object(output)) => output.get("blocked"),
+                Some(_) => return Err(DriverFailure::Error),
+                None => None,
+            },
+        ];
+        let mut seen = false;
+        let mut blocked = false;
+        for place in places.into_iter().flatten().filter(|v| !v.is_null()) {
+            blocked |= place.as_bool().ok_or(DriverFailure::Error)?;
+            seen = true;
+        }
+        if seen {
+            Ok(blocked)
+        } else {
+            Err(DriverFailure::Error)
+        }
+    }
+
+    fn rewritten(&self, answer: &Value, sent: usize) -> Option<Vec<String>> {
+        let result = answer.get("result")?;
+        let output = result.get(self.output_field)?;
+        let list = output.get("messages")?.as_array()?;
+        if list.len() != sent {
+            return None;
+        }
+        list.iter()
+            .map(|m| m.get("content")?.as_str().map(str::to_owned))
+            .collect()
+    }
+
+    pub(crate) async fn check(&self, cx: &GuardrailCx<'_>) -> Result<Verdict, DriverFailure> {
+        let s = self.settings(cx.cfg).map_err(|_| DriverFailure::Error)?;
+        let chat = messages(cx.input, "user");
+        if chat.is_empty() {
+            return Ok(Verdict::Allow);
+        }
+        let (event, recipe) = match cx.mode {
+            Mode::PreCall => ("input", &s.input_recipe),
+            Mode::PostCall => ("output", &s.output_recipe),
+            _ => return Err(DriverFailure::Error),
+        };
+        let sent = chat.len();
+        let mut body = serde_json::Map::new();
+        body.insert(self.input_field.to_owned(), json!({ "messages": chat }));
+        body.insert("event_type".to_owned(), json!(event));
+        for (name, value) in self.extra_body {
+            body.insert((*name).to_owned(), json!(value));
+        }
+        if let Some(recipe) = recipe {
+            body.insert("recipe".to_owned(), json!(recipe));
+        }
+        let key = secret(cx.cfg, FIREWALL_KEY).ok_or(DriverFailure::Error)?;
+        let url = endpoint(&s.base, self.path)?;
+        let response = send_json(
+            cx.egress,
+            &url,
+            vec![(AUTHORIZATION, bearer_header(key)?)],
+            &Value::Object(body),
+        )
+        .await?;
+        let answer = json_answer(&response)?;
+        if Self::blocked_by(&answer)? {
+            return Ok(blocked(self.name, self.name));
+        }
+        let transformed = match answer["result"].get("transformed") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(DriverFailure::Error),
+        };
+        if !transformed {
+            return Ok(Verdict::Allow);
+        }
+        let texts: Vec<_> = cx
+            .input
+            .texts
+            .iter()
+            .filter(|t| !t.text.is_empty())
+            .cloned()
+            .collect();
+        if cx.input.structured_messages.is_some() || sent != texts.len() {
+            return Err(DriverFailure::Error);
+        }
+        let new = self.rewritten(&answer, sent).ok_or(DriverFailure::Error)?;
+        Ok(edits_verdict(cx.mode, self.name, &texts, new))
+    }
+}

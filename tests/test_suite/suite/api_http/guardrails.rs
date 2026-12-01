@@ -948,8 +948,6 @@ async fn a_retired_legacy_driver_is_refused_with_a_code_that_names_the_replaceme
         for (driver, code) in [
             ("lakera", "driver_retired_use_lakera_v2"),
             ("noma", "driver_retired_use_noma_v2"),
-            ("pangea", "driver_retired_service_ended"),
-            ("crowdstrike_aidr", "driver_retired_service_ended"),
             ("agent_365", "unknown_driver"),
             ("no_such_driver", "unknown_driver"),
         ] {

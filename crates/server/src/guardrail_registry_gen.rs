@@ -266,5 +266,13 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["llm_shield_proxy"],
         Arc::new(litellm_infra_guardrails_saas::llm_shield_proxy::LlmShieldProxyDriver::new()),
     )?;
+    let registry = registry.register(
+        &["pangea"],
+        Arc::new(litellm_infra_guardrails_saas::pangea::PangeaDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["crowdstrike_aidr"],
+        Arc::new(litellm_infra_guardrails_saas::crowdstrike_aidr::CrowdStrikeAidrDriver::new()),
+    )?;
     Ok(registry)
 }

@@ -58,17 +58,7 @@ pub struct RetiredDriver {
     pub code: &'static str,
 }
 
-pub const RETIRED_DRIVERS: [RetiredDriver; 4] = [
-    RetiredDriver {
-        name: "pangea",
-        replacement: None,
-        code: "driver_retired_service_ended",
-    },
-    RetiredDriver {
-        name: "crowdstrike_aidr",
-        replacement: None,
-        code: "driver_retired_service_ended",
-    },
+pub const RETIRED_DRIVERS: [RetiredDriver; 2] = [
     RetiredDriver {
         name: "lakera",
         replacement: Some("lakera_v2"),

@@ -72,10 +72,12 @@ pub enum DriverKind {
     Aim,
     CatoNetworks,
     LlmShieldProxy,
+    Pangea,
+    CrowdstrikeAidr,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 66] = [
+    pub const ALL: [DriverKind; 68] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -142,6 +144,8 @@ impl DriverKind {
         DriverKind::Aim,
         DriverKind::CatoNetworks,
         DriverKind::LlmShieldProxy,
+        DriverKind::Pangea,
+        DriverKind::CrowdstrikeAidr,
     ];
 
     pub fn name(self) -> &'static str {
@@ -212,6 +216,8 @@ impl DriverKind {
             DriverKind::Aim => "aim",
             DriverKind::CatoNetworks => "cato_networks",
             DriverKind::LlmShieldProxy => "llm_shield_proxy",
+            DriverKind::Pangea => "pangea",
+            DriverKind::CrowdstrikeAidr => "crowdstrike_aidr",
         }
     }
 
@@ -288,6 +294,8 @@ impl DriverKind {
             "aim" => Some(DriverKind::Aim),
             "cato_networks" => Some(DriverKind::CatoNetworks),
             "llm_shield_proxy" => Some(DriverKind::LlmShieldProxy),
+            "pangea" => Some(DriverKind::Pangea),
+            "crowdstrike_aidr" => Some(DriverKind::CrowdstrikeAidr),
             _ => None,
         }
     }
@@ -360,6 +368,8 @@ impl DriverKind {
             DriverKind::Aim => &[DataCategory::Content],
             DriverKind::CatoNetworks => &[DataCategory::Content],
             DriverKind::LlmShieldProxy => &[DataCategory::Content],
+            DriverKind::Pangea => &[DataCategory::Content],
+            DriverKind::CrowdstrikeAidr => &[DataCategory::Content],
         }
     }
 
@@ -431,6 +441,8 @@ impl DriverKind {
             DriverKind::Aim => &[],
             DriverKind::CatoNetworks => &[],
             DriverKind::LlmShieldProxy => &[],
+            DriverKind::Pangea => &[],
+            DriverKind::CrowdstrikeAidr => &[],
         }
     }
 
@@ -502,6 +514,8 @@ impl DriverKind {
             DriverKind::Aim => None,
             DriverKind::CatoNetworks => None,
             DriverKind::LlmShieldProxy => None,
+            DriverKind::Pangea => None,
+            DriverKind::CrowdstrikeAidr => None,
         }
     }
 
@@ -577,6 +591,8 @@ impl DriverKind {
             DriverKind::Aim => Some("https://api.aim.security"),
             DriverKind::CatoNetworks => Some("https://api.aisec.catonetworks.com"),
             DriverKind::LlmShieldProxy => None,
+            DriverKind::Pangea => Some("https://ai-guard.aws.us.pangea.cloud"),
+            DriverKind::CrowdstrikeAidr => None,
         }
     }
 }

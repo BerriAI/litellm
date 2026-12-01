@@ -1093,3 +1093,36 @@ config_schema = "LlmShieldProxyConfig"
 secrets = ["api_key"]
 request_overridable = []
 data_categories = ["content"]
+
+[[driver]]
+id = "pangea"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "pangea::PangeaDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify"]
+cost_units = []
+config_schema = "PangeaConfig"
+default_api_base = "https://ai-guard.aws.us.pangea.cloud"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "crowdstrike_aidr"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "crowdstrike_aidr::CrowdStrikeAidrDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify"]
+cost_units = []
+config_schema = "CrowdStrikeAidrConfig"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
