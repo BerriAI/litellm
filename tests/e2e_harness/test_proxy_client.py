@@ -26,13 +26,14 @@ from typing import Final, cast
 
 import pytest
 from e2e_config import StackEndpoints, parse_control_plane_replica_urls, parse_replica_urls
-from e2e_http import NoBody, Result, Success, without_retries
+from e2e_http import NoBody, Result, Success, UnknownApiError, without_retries
 from idp import Keycloak
 from lifecycle import ResourceManager
 from management.jwt_actors import ActorFactory
 from management.management_client import ManagementClient
 from models import (
     ConnectionTestBody,
+    CostMapSource,
     CredentialCreateBody,
     KeyGenerateBody,
     KeyInfo,
@@ -58,9 +59,12 @@ from models import (
     UserUpdateBody,
 )
 from proxy_client import (
+    COST_MAP_SOURCE_PATH,
     Caller,
     Converged,
     ConvergeOutcome,
+    CostMapNotPinned,
+    CostMapPinned,
     CredentialKind,
     EverywhereConverged,
     ModelNotRegistered,
@@ -78,6 +82,7 @@ from proxy_client import (
     await_servable_everywhere,
     build_proxy_client,
     converge_timeout_message,
+    cost_map_pin,
     first_lagging_replica,
 )
 from transport import Transport
@@ -779,3 +784,88 @@ class TestRegisterModels:
             assert tuple(r.model_id for r in registrations if isinstance(r, ModelRegistered)) == ("id-first", "id-last")
             assert deleted.get_nowait() == "id-ghost"
             assert deleted.empty()
+
+
+PINNED: Final = CostMapSource(source="local", is_env_forced=True, source_revision="blob-a")
+PINNED_BODY: Final = PINNED.model_dump_json().encode()
+
+
+def _source(source: CostMapSource) -> Result[CostMapSource]:
+    return Success(status_code=200, data=source)
+
+
+class TestCostMapPin:
+    def test_every_billing_replica_pinned_to_one_revision_is_pinned(self) -> None:
+        assert cost_map_pin({"gateway-1": _source(PINNED), "gateway-2": _source(PINNED)}) == CostMapPinned("blob-a")
+
+    @pytest.mark.parametrize(
+        "unpinned",
+        [
+            _source(PINNED.model_copy(update={"source": "remote"})),
+            _source(PINNED.model_copy(update={"is_env_forced": False})),
+            _source(PINNED.model_copy(update={"source_revision": "blob-b"})),
+            _source(PINNED.model_copy(update={"source_revision": None})),
+            UnknownApiError(status_code=404, body="Not Found"),
+        ],
+        ids=["remote-source", "not-env-forced", "other-revision", "no-revision", "route-trimmed"],
+    )
+    def test_any_billing_replica_off_the_pin_fails_closed_naming_it(self, unpinned: Result[CostMapSource]) -> None:
+        pin: Final = cost_map_pin({"gateway-1": _source(PINNED), "gateway-2": unpinned})
+        assert isinstance(pin, CostMapNotPinned) and "gateway-2" in pin.reason
+
+    def test_no_billing_replica_fails_closed(self) -> None:
+        assert isinstance(cost_map_pin({}), CostMapNotPinned)
+
+
+@contextmanager
+def cost_map_server(*, source_status: int = 200, catalog_status: int = 200, input_rate: float = 0.0) -> Generator[str]:
+    catalog: Final = json.dumps({"priced-model": {"input_cost_per_token": input_rate}}).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            path: Final = self.path.partition("?")[0]
+            self.send_response(source_status if path == COST_MAP_SOURCE_PATH else catalog_status)
+            self.end_headers()
+            self.wfile.write(PINNED_BODY if path == COST_MAP_SOURCE_PATH else catalog)
+
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread: Final = Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _split_proxy(data: str, control: str) -> ProxyClient:
+    return build_proxy_client(
+        base_url=data, control_plane_base_url=control, replica_urls=(data,), control_replica_urls=(control,)
+    )
+
+
+class TestPinnedCostCatalog:
+    def test_a_pinned_monolith_returns_its_catalog(self) -> None:
+        with cost_map_server(input_rate=1e-06) as url, without_retries():
+            proxy: Final = build_proxy_client(
+                base_url=url, control_plane_base_url=url, replica_urls=(url,), control_replica_urls=(url,)
+            )
+            assert proxy.pinned_cost_catalog()["priced-model"].input_cost_per_token == 1e-06
+
+    def test_a_pinned_control_plane_never_certifies_a_silent_data_plane(self) -> None:
+        with cost_map_server(source_status=404) as data, cost_map_server() as control, without_retries():
+            with pytest.raises(AssertionError, match=data):
+                _split_proxy(data, control).pinned_cost_catalog()
+
+    def test_rates_come_from_the_billing_replica_never_the_control_plane_catalog(self) -> None:
+        with cost_map_server(input_rate=1e-06) as data, cost_map_server(input_rate=9e-06) as control, without_retries():
+            assert _split_proxy(data, control).pinned_cost_catalog()["priced-model"].input_cost_per_token == 1e-06
+
+    def test_a_billing_replica_without_its_catalog_fails_closed(self) -> None:
+        with cost_map_server(catalog_status=404) as data, cost_map_server() as control, without_retries():
+            with pytest.raises(AssertionError, match=data):
+                _split_proxy(data, control).pinned_cost_catalog()

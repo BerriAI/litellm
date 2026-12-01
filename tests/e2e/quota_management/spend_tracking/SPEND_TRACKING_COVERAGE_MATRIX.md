@@ -35,6 +35,17 @@ proxy + SpendLogs rows. Status: `covered` / `partial` / `gap`.
 | Pass-through (Gemini/Vertex) | `tests/integration/observability/test_passthrough_upstream_error_visibility.py`, `tests/unit/proxy/pass_through_endpoints/test_pass_through_endpoints.py`, and `tests/e2e/llm_translation/` | covered | yes (integration and e2e suites) |
 | Image / audio / rerank / responses / realtime | per-provider unit cost tests | partial/gap | gap |
 
+## Exact basic chat price per provider route
+
+Each row charges one real uncached call's returned usage at the selected rates, computed in the test, and holds the logged input and output costs and the persisted spend to it. Translation tests are in `llm_translation/test_chat_completions_regression_e2e.py`, price tests in `llm_translation/test_custom_pricing_e2e.py` (`TestCustomPricing`) unless noted. Default cases need every data-plane replica started with `LITELLM_LOCAL_MODEL_COST_MAP=True` and answering `/model/cost_map/source` and the catalog itself (see `tests/e2e/AGENTS.md`), and require the standard service tier. 8 provider calls, 6 more than before.
+
+| Route | Translation test | Custom price (calls) | Default price (calls) |
+|-------|------------------|----------------------|-----------------------|
+| Gemini `gemini/gemini-3.8-flash` | `TestGeminiChatCompletions::test_gemini_chat_returns_content_and_logs_cost` | `test_custom_pricing_is_billed_at_configured_rate[gemini]` (1, existing) | `test_spend_tracking_e2e.py::test_chat_completion_writes_nonzero_spend_row`, row `gemini/gemini-3.8-flash` (1, existing call reused) |
+| Vertex `vertex_ai/gemini-3.8-flash`, global | `TestVertexChatCompletions::test_vertex_chat_returns_content` | `[vertex_ai]` (1) | `test_default_pricing_is_billed_at_loaded_cost_map_rate[vertex_ai]`, row `vertex_ai/gemini-3.8-flash` (1) |
+| Bedrock Converse `bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0` | `TestBedrockConverseChatCompletions::test_bedrock_converse_chat_returns_content` | `[bedrock]` (1) | `[bedrock]`, row `us.anthropic.claude-haiku-4-5-20251001-v1:0` (1) |
+| Azure OpenAI `azure/gpt-5.4-nano` | `TestAzureOpenAIChatCompletions::test_azure_openai_chat_returns_content` | `[azure]` (1) | `[azure]` with `model_info.base_model: azure/gpt-5.4-nano` and no rate override, row `azure/gpt-5.4-nano` (1). This checks the standard base_model config. Pricing from Azure's served dated model name without base_model is not covered |
+
 ## Entity spend aggregation
 
 | Entity | Existing | Status | Live e2e |
@@ -59,7 +70,7 @@ proxy + SpendLogs rows. Status: `covered` / `partial` / `gap`.
 
 | Test | Invariant |
 |------|-----------|
-| `test_chat_completion_writes_nonzero_spend_row` | nonzero cost, token arithmetic, status, row findable by `response.id` |
+| `test_chat_completion_writes_nonzero_spend_row` | nonzero cost, token arithmetic, status, row findable by `response.id`, input/output cost and spend equal to the returned usage at the pinned cost map's default rates |
 | `test_streaming_chat_completion_tracks_spend` | streamed responses still costed |
 | `test_embedding_writes_nonzero_spend_row` | embedding cost, `completion_tokens == 0` |
 | `test_cache_hit_is_zero_cost_and_suffixed` | cache hits not double-charged; `_cache_hit` suffix |

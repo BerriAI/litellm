@@ -53,6 +53,8 @@ from models import (
     ConfigListParams,
     CostMap,
     CostMapEntry,
+    CostMapParams,
+    CostMapSource,
     CountTokensBody,
     CountTokensResponse,
     CredentialCreateBody,
@@ -456,6 +458,43 @@ def converge_timeout_message(*, what: str, replica: str, timeout: float, last_re
 CredentialKind = Literal["master", "direct_jwt", "virtual_key", "dashboard_session"]
 
 
+COST_MAP_SOURCE_PATH: Final = "/model/cost_map/source"
+COST_MAP_CATALOG_PATH: Final = "/public/litellm_model_cost_map"
+
+
+@dataclass(frozen=True, slots=True)
+class CostMapPinned:
+    revision: str
+
+
+@dataclass(frozen=True, slots=True)
+class CostMapNotPinned:
+    reason: str
+
+
+def _is_pinned(source: CostMapSource) -> bool:
+    return source.source == "local" and source.is_env_forced and source.source_revision is not None
+
+
+def cost_map_pin(reads: Mapping[str, Result[CostMapSource]]) -> CostMapPinned | CostMapNotPinned:
+    """Whether every billing replica's own /model/cost_map/source read shows the same bundled revision forced at
+    startup. A replica that does not answer fails closed, which is what a split stack's data-plane pods do when they
+    trim management routes, since nothing else observes what those pods loaded."""
+    if not reads:
+        return CostMapNotPinned("no billing replica is configured")
+    unanswered: Final = tuple((url, read) for url, read in reads.items() if not isinstance(read, Success))
+    if unanswered:
+        return CostMapNotPinned(f"these billing replicas did not report their own cost map source: {unanswered}")
+    sources: Final = MappingProxyType({url: read.data for url, read in reads.items() if isinstance(read, Success)})
+    unpinned: Final = MappingProxyType({url: source for url, source in sources.items() if not _is_pinned(source)})
+    if unpinned:
+        return CostMapNotPinned(f"these billing replicas did not load the env-forced bundled map: {dict(unpinned)}")
+    revisions: Final = frozenset(source.source_revision for source in sources.values() if source.source_revision)
+    if len(revisions) != 1:
+        return CostMapNotPinned(f"billing replicas loaded different cost map revisions: {dict(sources)}")
+    return CostMapPinned(revision=next(iter(revisions)))
+
+
 @dataclass(frozen=True, slots=True)
 class Caller:
     credential: str = field(repr=False)
@@ -632,6 +671,43 @@ class ProxyClient:
                 response_type=CostMap,
             )
         ).root
+
+    @step("Read the cost map catalog every billing replica pinned at startup")
+    def pinned_cost_catalog(self) -> dict[str, CostMapEntry]:
+        """The loaded catalog rows, without runtime registrations, read from a configured data-plane replica (the
+        replicas that bill) once every one of them reports on its own the bundled map forced at startup by
+        LITELLM_LOCAL_MODEL_COST_MAP=True. A reload then reinstalls the same file, so the rows read here are the rates
+        those replicas bill at for the rest of the run. The control plane never answers for a data-plane replica,
+        neither its source nor its catalog."""
+        pin: Final = cost_map_pin(
+            MappingProxyType(
+                {
+                    url: transport.get(
+                        COST_MAP_SOURCE_PATH,
+                        headers=self.management_headers(transport=transport),
+                        params=NoBody(),
+                        response_type=CostMapSource,
+                    )
+                    for url, transport in self.replicas.items()
+                }
+            )
+        )
+        match pin:
+            case CostMapNotPinned(reason=reason):
+                raise AssertionError(
+                    f"default-price checks need every billing replica started with LITELLM_LOCAL_MODEL_COST_MAP=True "
+                    f"and answering {COST_MAP_SOURCE_PATH}: {reason}"
+                )
+            case CostMapPinned():
+                replica, transport = next(iter(self.replicas.items()))
+                catalog: Final = transport.get(
+                    COST_MAP_CATALOG_PATH,
+                    headers=self.management_headers(transport=transport),
+                    params=CostMapParams(catalog_only=True),
+                    response_type=CostMap,
+                )
+                assert isinstance(catalog, Success), f"billing replica {replica} did not serve its catalog: {catalog}"
+                return catalog.data.root
 
     @step("List files from /v1/files")
     def list_files(self, key: str) -> Result[FileListResponse]:

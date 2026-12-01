@@ -1285,6 +1285,7 @@ class CostMapEntry(BaseModel):
     input_cost_per_token: float | None = None
     output_cost_per_token: float | None = None
     cache_read_input_token_cost: float | None = None
+    output_cost_per_reasoning_token: float | None = None
     supports_function_calling: bool | None = None
     supports_reasoning: bool | None = None
     supports_response_schema: bool | None = None
@@ -1292,6 +1293,67 @@ class CostMapEntry(BaseModel):
 
 class CostMap(RootModel[dict[str, CostMapEntry]]):
     pass
+
+
+class CostMapParams(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    catalog_only: bool
+
+
+class CostMapSource(BaseModel):
+    """GET /model/cost_map/source: where this replica loaded its cost map from."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    source: str
+    is_env_forced: bool
+    source_revision: str | None = None
+
+
+class TokenCharge(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    input_cost: float
+    output_cost: float
+
+    @property
+    def total(self) -> float:
+        return self.input_cost + self.output_cost
+
+
+def uncached_token_charge(usage: Usage, *, input_rate: float, output_rate: float, reasoning_rate: float) -> TokenCharge:
+    """The charge for a call's returned usage at the given rates, computed here rather than by litellm's
+    cost calculator. Only prices plain prompt, output and reasoning tokens, so usage carrying cache tokens
+    fails instead of being mispriced at the input rate."""
+    prompt: Final = usage.prompt_tokens or 0
+    completion: Final = usage.completion_tokens or 0
+    reasoning: Final = (usage.completion_tokens_details.reasoning_tokens or 0) if usage.completion_tokens_details else 0
+    cache_tokens: Final = (
+        (usage.cache_read_input_tokens or 0),
+        (usage.cache_creation_input_tokens or 0),
+        (usage.prompt_tokens_details.cached_tokens or 0) if usage.prompt_tokens_details else 0,
+        (usage.prompt_tokens_details.cache_write_tokens or 0) if usage.prompt_tokens_details else 0,
+    )
+    assert prompt > 0 and completion > 0, f"response usage has no billable prompt and completion tokens: {usage}"
+    assert not any(cache_tokens), f"the prompt is meant to be uncached, but the response reports cache tokens: {usage}"
+    assert reasoning <= completion, f"reasoning tokens are expected inside completion_tokens: {usage}"
+    return TokenCharge(
+        input_cost=prompt * input_rate,
+        output_cost=(completion - reasoning) * output_rate + reasoning * reasoning_rate,
+    )
+
+
+def default_token_charge(usage: Usage, rates: CostMapEntry) -> TokenCharge:
+    """`uncached_token_charge` at a cost map row's own rates. A zero rate is a real price, and only a row without
+    a reasoning price bills reasoning at its output price."""
+    input_rate: Final = rates.input_cost_per_token
+    output_rate: Final = rates.output_cost_per_token
+    assert input_rate is not None and output_rate is not None, f"the cost map row has no token rates: {rates}"
+    reasoning_rate: Final = rates.output_cost_per_reasoning_token
+    return uncached_token_charge(
+        usage,
+        input_rate=input_rate,
+        output_rate=output_rate,
+        reasoning_rate=output_rate if reasoning_rate is None else reasoning_rate,
+    )
 
 
 class BedrockGuardrailParams(BaseModel):
@@ -1448,6 +1510,7 @@ class ModelInfoBody(BaseModel):
     allowed_fails: int | None = None
     allowed_fails_policy: dict[str, int] | None = None
     token_count_model: TokenCountModelBody | None = None
+    base_model: str | None = None
 
 
 class ModelNewBody(BaseModel):
