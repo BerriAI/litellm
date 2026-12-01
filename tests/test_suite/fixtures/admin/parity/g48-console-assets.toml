@@ -1,0 +1,11 @@
+# Legacy static and branding routes (appendix A.2 g48) and where they went (plan P10 Task 33, 35).
+rows = [
+  ["GET", "/get_logo_url", "route", "GET /ui/v1/logo"],
+  ["GET", "/get_image", "route", "GET /ui/v1/logo"],
+  ["GET", "/get_favicon", "route", "GET /ui/v1/favicon"],
+  ["GET", "/ui", "route", "GET /ui"],
+  ["GET", "/", "route", "GET / (302 to /ui)"],
+  ["GET", "/swagger", "route", "GET /swagger (302 to /ui/api-reference)"],
+  ["GET", "/_next", "not_applicable", "Next.js build output prefix; the console is a Vite build under /ui/assets"],
+  ["GET", "/litellm-asset-prefix/_next", "not_applicable", "Next.js build output prefix; the console is a Vite build under /ui/assets"],
+]

@@ -232,9 +232,10 @@ fn policy_test_action_requires_org_admin_or_above() {
         Role::Member,
         Role::Viewer,
     ] {
-        assert!(
-            !allowed(authorize(&subject(role), &test, &in_org(1))),
-            "{role:?}"
+        assert_eq!(
+            allowed(authorize(&subject(role), &test, &in_org(1))),
+            role == Role::PlatformAdmin,
+            "{role:?}: Test is a platform_admin action on prompts, nobody else gains it"
         );
     }
     let reader = Subject {
@@ -307,8 +308,15 @@ fn admin_resource_variants_do_not_widen_any_existing_role_mapping() {
             Role::Viewer,
         ] {
             for action in [Action::Read(resource), Action::Write(resource)] {
-                assert!(
-                    !allowed(authorize(&subject(role), &action, &in_org(1))),
+                let prompts_read = resource == AdminResource::Prompts
+                    && matches!(
+                        role,
+                        Role::Member | Role::Viewer | Role::TeamAdmin | Role::ProjectAdmin
+                    )
+                    && action == Action::Read(resource);
+                assert_eq!(
+                    allowed(authorize(&subject(role), &action, &in_org(1))),
+                    prompts_read,
                     "{role:?} {action:?}"
                 );
             }
@@ -378,6 +386,83 @@ fn admin_resource_variants_do_not_widen_any_existing_role_mapping() {
         &Action::Write(AdminResource::Credentials),
         &in_org(1)
     )));
+}
+
+#[test]
+fn prompts_are_read_by_team_roles_through_their_own_scope_and_written_by_none_of_them() {
+    let read = Action::Read(AdminResource::Prompts);
+    let write = Action::Write(AdminResource::Prompts);
+    let test = Action::Test(AdminResource::Prompts);
+    let other_team = Target {
+        team: Some(litellm_domain::ids::TeamId::new(Ulid::from_parts(
+            1_793_491_200_000,
+            8,
+        ))),
+        ..in_org(1)
+    };
+    let org_only = Target {
+        org: Some(org(1)),
+        ..Target::default()
+    };
+    for role in ALL_ROLES {
+        let reads = matches!(
+            role,
+            Role::PlatformAdmin
+                | Role::PlatformViewer
+                | Role::OrgAdmin
+                | Role::Member
+                | Role::Viewer
+                | Role::TeamAdmin
+                | Role::ProjectAdmin
+        );
+        assert_eq!(
+            allowed(authorize(&subject(role), &read, &in_org(1))),
+            reads,
+            "{role:?}"
+        );
+        let writes = matches!(role, Role::PlatformAdmin | Role::OrgAdmin);
+        assert_eq!(
+            allowed(authorize(&subject(role), &write, &in_org(1))),
+            writes,
+            "{role:?}"
+        );
+        assert_eq!(
+            allowed(authorize(&subject(role), &test, &in_org(1))),
+            role == Role::PlatformAdmin,
+            "{role:?}: only the platform admin holds Test on prompts, nobody gains it"
+        );
+    }
+    for role in [Role::Member, Role::Viewer, Role::TeamAdmin] {
+        assert!(
+            !allowed(authorize(&subject(role), &read, &other_team)),
+            "{role:?}: a role held through one team never reaches another team's target"
+        );
+        assert!(
+            !allowed(authorize(&subject(role), &read, &org_only)),
+            "{role:?}: a target without a team is not reached by a team role"
+        );
+        assert!(
+            !allowed(authorize(&subject(role), &read, &Target::default())),
+            "{role:?}: a global prompt is not reached by a team role"
+        );
+    }
+    // A project administrator reaches its own project only: not another project of the same
+    // team, not the team-level or organization-level target, not a global one.
+    let project_admin = subject(Role::ProjectAdmin);
+    let other_project = Target {
+        project: Some(litellm_domain::ids::ProjectId::new(Ulid::from_parts(
+            1_793_491_200_000,
+            10,
+        ))),
+        ..in_org(1)
+    };
+    for target in [other_project, org_only, Target::default()] {
+        assert!(
+            !allowed(authorize(&project_admin, &read, &target)),
+            "a project role never reaches {target:?}"
+        );
+    }
+    assert!(allowed(authorize(&project_admin, &read, &in_org(1))));
 }
 
 #[test]

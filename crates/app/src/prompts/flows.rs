@@ -15,7 +15,7 @@ use litellm_ports::tenancy::Actor;
 
 use super::service::{
     AllowedPrompts, CreatePrompt, CreateSourcedPrompt, IdempotencyRequest, PromptError,
-    PromptService, TestPrompt, TestRequest,
+    PromptService, PromptVersions, TestPrompt, TestRequest,
 };
 
 pub trait PromptFlows: Send + Sync + 'static {
@@ -69,7 +69,7 @@ pub trait PromptFlows: Send + Sync + 'static {
         actor: &Actor,
         id: PromptId,
         permitted: &AllowedPrompts,
-    ) -> impl Future<Output = Result<Vec<PromptVersion>, PromptError>> + Send;
+    ) -> impl Future<Output = Result<PromptVersions, PromptError>> + Send;
 
     fn list(
         &self,
@@ -159,7 +159,7 @@ where
         actor: &Actor,
         id: PromptId,
         permitted: &AllowedPrompts,
-    ) -> impl Future<Output = Result<Vec<PromptVersion>, PromptError>> + Send {
+    ) -> impl Future<Output = Result<PromptVersions, PromptError>> + Send {
         PromptService::versions(self, actor, id, permitted)
     }
 

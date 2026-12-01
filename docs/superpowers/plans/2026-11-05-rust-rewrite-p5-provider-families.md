@@ -1043,7 +1043,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 40: G3 agent 平台 chat 适配器批（6 个，创建 `infra-providers-agents`）
 
-**状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。langgraph 与 langflow 响应与 SSE 事件未确认，microsoft_365_copilot 仅委托权限（沿用推迟），databricks_agent 无用量字段文档，agentcore 是 SigV4 与 MCP 工具调用，a2a 方法名 `SendMessage` 与计划的 `message/send` 冲突，搁置，属 P9 边界，未裁定。
+**状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。langgraph 与 langflow 响应与 SSE 事件未确认，microsoft_365_copilot 仅委托权限（沿用推迟），databricks_agent 无用量字段文档，agentcore 是 SigV4 与 MCP 工具调用，a2a 已于 2026-11-30 裁定并实现 chat（线上方法名 `message/send` 与 `message/stream`，`SendMessage` 只作网关 A2A 路由的入站别名）；桥接 `custom_llm_provider` 与 `model=a2a/<agent>` 入口仍待接（P9 Task 30 顺延项）。
 
 **Files:**
 - Create: `crates/infra-providers-agents/{Cargo.toml, src/{lib.rs, langgraph.rs, langflow.rs, microsoft_365_copilot.rs, databricks_agent.rs, a2a.rs}}`、`crates/infra-providers-aws/src/agentcore.rs`

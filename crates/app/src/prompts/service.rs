@@ -8,9 +8,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use litellm_domain::authz::{
-    Action, AdminResource, Caller, Decision, RoleScope, Target, authorize,
+    Action, AdminResource, Caller, Decision, Role, RoleScope, Subject, Target, authorize,
 };
-use litellm_domain::ids::{CredentialId, EventId, OrgId, PromptId, PromptVersionId, UserId};
+use litellm_domain::ids::{
+    CredentialId, EventId, OrgId, ProjectId, PromptId, PromptVersionId, TeamId, UserId,
+};
 use litellm_domain::platform::prompt::dotprompt::{split_roles, variables_forge_roles};
 use litellm_domain::platform::prompt::merge::Params;
 use litellm_domain::platform::prompt::source::{
@@ -179,6 +181,17 @@ fn allowed(actor: &Actor, action: Action, owner: Option<OrgId>) -> bool {
     )
 }
 
+/// Whether the actor may take `action` on a prompt of `scope.org` through its role in `scope.team`.
+fn allowed_in(actor: &Actor, action: Action, scope: &ReadScope) -> bool {
+    let target = Target {
+        org: Some(scope.org),
+        team: scope.team,
+        project: scope.project,
+        ..Target::default()
+    };
+    matches!(authorize(&actor.subject, &action, &target), Decision::Allow)
+}
+
 fn acting_user(actor: &Actor) -> Option<UserId> {
     match actor.subject.caller {
         Caller::Session { user }
@@ -197,16 +210,32 @@ fn acting_user(actor: &Actor) -> Option<UserId> {
     }
 }
 
-fn actor_orgs(actor: &Actor) -> Vec<OrgId> {
-    actor
-        .subject
-        .grants
-        .iter()
-        .filter_map(|grant| match grant.scope {
-            RoleScope::Org(org) => Some(org),
-            RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
-        })
-        .collect()
+/// An organization the actor holds a role in, and the team that role is held through (`None` for an
+/// organization role).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadScope {
+    org: OrgId,
+    team: Option<TeamId>,
+    /// Set when the role is held through a project (a project administrator).
+    project: Option<ProjectId>,
+}
+
+impl ReadScope {
+    fn agent_scope(&self) -> AgentScope {
+        AgentScope {
+            org: self.org,
+            team: self.team,
+            project: self.project,
+        }
+    }
+}
+
+/// What a read of a prompt's versions shows: the templates, or only their metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptVersions {
+    pub rows: Vec<PromptVersion>,
+    /// `false` for a viewer, who sees which versions exist but not their templates.
+    pub content_visible: bool,
 }
 
 fn environment_of(given: Option<&str>) -> Result<&str, PromptError> {
@@ -247,26 +276,66 @@ where
             })
     }
 
+    /// The organizations the actor holds a role in: those of its organization roles, and those of the
+    /// teams it holds roles through, read from the team rows (a team of a deleted organization or no
+    /// longer live reaches none).
+    async fn read_scopes(&self, actor: &Actor) -> Result<Vec<ReadScope>, PromptError> {
+        let mut scopes: Vec<ReadScope> = Vec::new();
+        let mut teams: Vec<TeamId> = Vec::new();
+        let mut projects: Vec<ProjectId> = Vec::new();
+        for grant in &actor.subject.grants {
+            match grant.scope {
+                RoleScope::Org(org) => scopes.push(ReadScope {
+                    org,
+                    team: None,
+                    project: None,
+                }),
+                RoleScope::Team(team) => teams.push(team),
+                RoleScope::Project(project) => projects.push(project),
+                RoleScope::Platform => {}
+            }
+        }
+        if !projects.is_empty() {
+            let found = self.repo.project_scopes(&projects).await?;
+            scopes.extend(projects.into_iter().filter_map(|project| {
+                found.get(&project).map(|(org, team)| ReadScope {
+                    org: *org,
+                    team: Some(*team),
+                    project: Some(project),
+                })
+            }));
+        }
+        if !teams.is_empty() {
+            let orgs = self.repo.team_orgs(&teams).await?;
+            scopes.extend(teams.into_iter().filter_map(|team| {
+                orgs.get(&team).map(|org| ReadScope {
+                    org: *org,
+                    team: Some(team),
+                    project: None,
+                })
+            }));
+        }
+        Ok(scopes)
+    }
+
     async fn can_read(&self, actor: &Actor, prompt: &Prompt) -> Result<bool, PromptError> {
         let read = Action::Read(AdminResource::Prompts);
         if allowed(actor, read, prompt.owner_org) {
             return Ok(true);
         }
-        if prompt.owner_org.is_some() {
-            return Ok(false);
-        }
-        for org in actor_orgs(actor) {
-            if !allowed(actor, read, Some(org)) {
+        for scope in self.read_scopes(actor).await? {
+            if !allowed_in(actor, read, &scope) {
                 continue;
             }
-            let scope = AgentScope {
-                org,
-                team: None,
-                project: None,
-            };
+            if let Some(owner) = prompt.owner_org {
+                if owner == scope.org {
+                    return Ok(true);
+                }
+                continue;
+            }
             if self
                 .repo
-                .list_visible(scope)
+                .list_visible(scope.agent_scope())
                 .await?
                 .iter()
                 .any(|visible| visible.id == prompt.id)
@@ -275,6 +344,24 @@ where
             }
         }
         Ok(false)
+    }
+
+    /// Whether the actor reads the templates of `prompt`: every reader but a viewer does.
+    async fn sees_content(&self, actor: &Actor, prompt: &Prompt) -> Result<bool, PromptError> {
+        let without_viewer = Actor {
+            subject: Subject {
+                caller: actor.subject.caller.clone(),
+                grants: actor
+                    .subject
+                    .grants
+                    .iter()
+                    .filter(|grant| grant.role != Role::Viewer)
+                    .copied()
+                    .collect(),
+            },
+            audit_id: actor.audit_id.clone(),
+        };
+        self.can_read(&without_viewer, prompt).await
     }
 
     async fn load(
@@ -489,9 +576,14 @@ where
         actor: &Actor,
         id: PromptId,
         permitted: &AllowedPrompts,
-    ) -> Result<Vec<PromptVersion>, PromptError> {
-        self.load(actor, id, permitted).await?;
-        Ok(self.repo.versions(id).await?)
+    ) -> Result<PromptVersions, PromptError> {
+        let prompt = self.load(actor, id, permitted).await?;
+        let content_visible = self.sees_content(actor, &prompt).await?;
+        let rows = self.repo.versions(id).await?;
+        Ok(PromptVersions {
+            rows,
+            content_visible,
+        })
     }
 
     pub async fn list(
@@ -509,18 +601,13 @@ where
                     .map(|prompt| (prompt.id, prompt)),
             );
         } else {
-            for org in actor_orgs(actor) {
-                if !allowed(actor, Action::Read(AdminResource::Prompts), Some(org)) {
+            for scope in self.read_scopes(actor).await? {
+                if !allowed_in(actor, Action::Read(AdminResource::Prompts), &scope) {
                     continue;
                 }
-                let scope = AgentScope {
-                    org,
-                    team: None,
-                    project: None,
-                };
                 found.extend(
                     self.repo
-                        .list_visible(scope)
+                        .list_visible(scope.agent_scope())
                         .await?
                         .into_iter()
                         .map(|prompt| (prompt.id, prompt)),

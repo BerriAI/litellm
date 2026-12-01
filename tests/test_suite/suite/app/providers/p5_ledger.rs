@@ -219,6 +219,7 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         .flat_map(|declared| declared.aliases)
         .collect();
     let registered: BTreeSet<&str> = BTreeSet::from([
+        litellm_infra_providers_agents::a2a::PROVIDER_ID,
         litellm_infra_providers_native::ollama::PROVIDER_ID,
         litellm_infra_providers_anthropic::PROVIDER_ID,
         litellm_infra_providers_openai::OPENAI_ID,
@@ -227,6 +228,7 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         litellm_infra_providers_google::vertex::PROVIDER_ID,
         litellm_infra_providers_aws::PROVIDER_ID,
         litellm_infra_providers_aws::POLLY_ID,
+        litellm_infra_providers_aws::DECIDER_ID,
         litellm_infra_providers_aws::TEXTRACT_ID,
         litellm_infra_providers_azure_ai::PROVIDER_ID,
         litellm_infra_providers_native::cohere::PROVIDER_ID,

@@ -567,3 +567,35 @@ async fn check_config_reads_the_global_no_log_switch_as_a_boolean() {
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("global_disable_no_log_param"), "{stderr}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn body_retention_cap_is_configurable_and_at_least_one_day() {
+    let fx = Fixture::new("server_body_retention_cap");
+    let mut ok = fx.config();
+    set(
+        &mut ok,
+        "retention.body_retention_cap_days",
+        toml::Value::Integer(90),
+    );
+    let (code, _) = check_config(
+        "server_body_retention_cap_ok",
+        &toml::to_string(&ok).unwrap(),
+    );
+    assert_eq!(code, Some(0));
+    let mut zero = fx.config();
+    set(
+        &mut zero,
+        "retention.body_retention_cap_days",
+        toml::Value::Integer(0),
+    );
+    let (code, stderr) = check_config(
+        "server_body_retention_cap_zero",
+        &toml::to_string(&zero).unwrap(),
+    );
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("retention.body_retention_cap_days"),
+        "{stderr}"
+    );
+}

@@ -90,7 +90,8 @@ impl CompatQuirks for FireworksAi {
             | FrozenBody::Messages(_)
             | FrozenBody::GenerateContent(_)
             | FrozenBody::Interactions(_)
-            | FrozenBody::Media(_) => {
+            | FrozenBody::Media(_)
+            | FrozenBody::AssistantsRun(_) => {
                 return Ok(report);
             }
         };

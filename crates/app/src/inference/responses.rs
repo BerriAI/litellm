@@ -123,12 +123,14 @@ pub struct PreparedMeta {
     pub conversation: Option<ConversationUse>,
     /// `Some` when the request runs in the background (§8.18.4.1).
     pub background: Option<BackgroundRun>,
+    /// `Some` for a streamed assistants run, whose job row the settlement writes (§8.18.6.8).
+    pub run: Option<super::assistants_runs::RunMeta>,
 }
 
 impl PreparedMeta {
     /// Whether the settlement of the call writes state: a stored resource or a conversation record.
     pub fn persists(&self) -> bool {
-        self.store.is_some() || self.conversation.is_some()
+        self.store.is_some() || self.conversation.is_some() || self.run.is_some()
     }
 }
 
@@ -274,6 +276,7 @@ pub(super) async fn prepare_call<A: ApiAuthentication + 'static>(
         store,
         conversation: None,
         background: None,
+        run: None,
     };
     if let Some(registration) = registration {
         meta.background = Some(queue(svc, &req, &meta, group, registration).await?);
@@ -358,6 +361,7 @@ async fn prepare_conversation<A: ApiAuthentication + 'static>(
             previous_response_id: None,
         },
         background: None,
+        run: None,
         store: None,
         conversation: Some(ConversationUse {
             id,

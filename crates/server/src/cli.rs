@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use litellm_ports::ops::Role;
 
 #[derive(Debug, Parser)]
@@ -30,6 +30,19 @@ pub(crate) enum Command {
     },
     /// Prints the hash of the database schema this binary was built for.
     SchemaHash,
+    /// Prints an OpenAPI document (`xtask openapi` writes both for the console).
+    Openapi {
+        /// Which document: the management API or the data plane.
+        #[arg(value_enum, default_value_t = OpenapiDocument::Admin)]
+        document: OpenapiDocument,
+    },
+}
+
+/// The two OpenAPI documents the server can print.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum OpenapiDocument {
+    Admin,
+    DataPlane,
 }
 
 fn parse_role(raw: &str) -> Result<Role, String> {

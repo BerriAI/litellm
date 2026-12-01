@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT org_id FROM teams\n                WHERE id = $1 AND joinable AND deleted_at IS NULL AND NOT is_system AND NOT blocked\n                FOR KEY SHARE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dbf9eca0446c48e5106b06f7b71fce170a0fc0c14c3a6d4df1b339f9ce74957b"
+}

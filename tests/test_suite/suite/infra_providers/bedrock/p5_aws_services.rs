@@ -37,20 +37,20 @@ fn dec(text: &str) -> Decimal {
     Decimal::from_str(text).unwrap()
 }
 
-fn unsent(error: &UpstreamError) -> (UpstreamErrorClass, bool) {
+pub(super) fn unsent(error: &UpstreamError) -> (UpstreamErrorClass, bool) {
     (error.class, error.sent)
 }
 
-struct Rejecting(Mutex<Vec<(String, String, String)>>);
+pub(super) struct Rejecting(Mutex<Vec<(String, String, String)>>);
 
 impl Rejecting {
-    fn new() -> (Arc<Rejecting>, ResolvedCredentials) {
+    pub(super) fn new() -> (Arc<Rejecting>, ResolvedCredentials) {
         let signer = Arc::new(Rejecting(Mutex::new(Vec::new())));
         let credentials = ResolvedCredentials::AwsSigV4(signer.clone());
         (signer, credentials)
     }
 
-    fn seen(&self) -> Vec<(String, String, String)> {
+    pub(super) fn seen(&self) -> Vec<(String, String, String)> {
         self.0.lock().unwrap().clone()
     }
 }
@@ -74,7 +74,7 @@ impl AwsCredentials for Rejecting {
     }
 }
 
-fn organization(target: &mut Target) {
+pub(super) fn organization(target: &mut Target) {
     target.row.owner_org = Some(OrgId::new(Ulid::new()));
 }
 

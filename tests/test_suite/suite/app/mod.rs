@@ -1,3 +1,4 @@
+mod admin;
 pub(crate) mod admission;
 pub(crate) mod alerting;
 mod agents;

@@ -65,6 +65,7 @@
   "devDependencies": {
     "@types/node": "22.20.3",
     "@types/vscode": "1.115.0",
+    "@vscode/vsce": "4.1.1",
     "typescript": "5.9.3"
   }
 }

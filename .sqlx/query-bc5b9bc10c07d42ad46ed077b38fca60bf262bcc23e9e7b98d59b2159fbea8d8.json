@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO idempotency_keys (principal_id, key, request_sha256, completed, expires_at)\n           VALUES ($1, $2, encode($3, 'hex'), false,\n                   clock_timestamp() + $4::bigint * interval '1 microsecond')\n           ON CONFLICT (principal_id, key) DO UPDATE\n              SET request_sha256 = EXCLUDED.request_sha256, completed = false,\n                  resource_id = NULL, response = NULL,\n                  created_at = clock_timestamp(), expires_at = EXCLUDED.expires_at\n            WHERE idempotency_keys.expires_at <= clock_timestamp()\n           RETURNING true AS \"taken!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "taken!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bytea",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bc5b9bc10c07d42ad46ed077b38fca60bf262bcc23e9e7b98d59b2159fbea8d8"
+}
