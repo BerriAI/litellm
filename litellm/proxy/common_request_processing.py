@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import copy
 import itertools
 import json
 import logging
@@ -53,6 +54,9 @@ from litellm._logging import redact_internal_details_from_client_message, verbos
 from litellm._uuid import uuid
 from litellm.anthropic_interface.exceptions import AnthropicErrorSseFrame, anthropic_error_sse_frame
 from litellm.constants import (
+    CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
+    CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS,
+    CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS,
     DD_TRACER_STREAMING_CHUNK_YIELD_RESOURCE,
     DEFAULT_MAX_RECURSE_DEPTH,
     IMAGE_CALL_TYPES,
@@ -74,7 +78,10 @@ from litellm.integrations.custom_logger import subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
 from litellm.integrations.otel.runtime import phase_event
-from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
+from litellm.litellm_core_utils.add_retry_fallback_headers import (
+    HiddenParamsAsyncIteratorWrapper,
+    get_hidden_params_dict,
+)
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
 from litellm.litellm_core_utils.bug_report import (
     allowlisted,
@@ -130,6 +137,7 @@ from litellm.litellm_core_utils.served_output_texts import (
 )
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
 from litellm.litellm_core_utils.streaming_handler import (
+    CustomStreamWrapper,
     backfill_missing_cache_usage_fields,
 )
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
@@ -511,6 +519,37 @@ async def _record_streaming_client_disconnect_if_needed(
     return True
 
 
+_LOGGED_MESSAGES: Final[TypeAdapter[str | Sequence[object]]] = TypeAdapter(
+    str | Sequence[object], config=ConfigDict(strict=True)
+)
+
+
+def _is_responses_body_with_input(data: Mapping[str, object], route_type: str) -> bool:
+    return route_type == "aresponses" and bool(data.get("input"))
+
+
+def _messages_beside_responses_input(data: Mapping[str, object], route_type: str) -> object:
+    return copy.deepcopy(data.get("messages")) if _is_responses_body_with_input(data, route_type) else None
+
+
+def _logged_input_after_hooks(
+    data: Mapping[str, object], route_type: str, messages_before_hooks: object
+) -> Sequence[object] | None:
+    """What the logged input should show once the pre-call hooks have run.
+
+    The Responses API reads ``input``, so that is what gets logged, with every item and whatever a hook
+    rewrote in it. A ``messages`` field sent beside it is logged instead only when a hook rewrote it
+    (a guardrail that masks ``messages`` alone), which keeps the masked copy in the logs.
+    """
+    logs_input: Final = (
+        _is_responses_body_with_input(data, route_type) and data.get("messages") == messages_before_hooks
+    )
+    try:
+        return _LOGGED_MESSAGES.validate_python(data.get("input" if logs_input else "messages")) or None
+    except ValidationError:
+        return None
+
+
 def _deferred_stream_logging_is_armed(request_data: Mapping[str, object]) -> bool:
     logging_obj: Final = request_data.get("litellm_logging_obj")
     if logging_obj is None:
@@ -639,6 +678,152 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
             )
         )
     return await _dispatch_disconnect_billing_event(logging_obj, partial_response)
+
+
+_DETACHED_STREAM_DRAINS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: strong refs keep drains from GC
+
+
+def _unwrapped_stream(response: object) -> object:
+    return response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
+
+
+def arm_disconnect_drain(response: object) -> None:
+    """Let a chat stream outlive a client disconnect when its provider generates on regardless, so its spend is
+    the provider's terminal usage."""
+    stream: Final = _unwrapped_stream(response)
+    if (
+        CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS > 0
+        and isinstance(stream, CustomStreamWrapper)
+        and stream.custom_llm_provider in CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS
+    ):
+        stream.arm_disconnect_drain()
+
+
+def _disconnect_drain_target(response: object) -> CustomStreamWrapper | None:
+    stream: Final = _unwrapped_stream(response)
+    return stream.disconnect_drain_target() if isinstance(stream, CustomStreamWrapper) else None
+
+
+def _spawn_detached_stream_drain(drain: Coroutine[object, object, None]) -> bool:
+    """Run ``drain`` detached from the torn-down response, unless the concurrent drain cap is reached."""
+    if len(_DETACHED_STREAM_DRAINS) >= CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS:
+        drain.close()
+        verbose_proxy_logger.warning(
+            "Detached stream drain cap (%d) reached; billing the disconnected stream on the chunks already sent",
+            CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS,
+        )
+        return False
+    task: Final = asyncio.create_task(drain)
+    _DETACHED_STREAM_DRAINS.add(task)
+    task.add_done_callback(_DETACHED_STREAM_DRAINS.discard)
+    return True
+
+
+async def _read_stream_to_end(stream: CustomStreamWrapper, owner: CustomStreamWrapper) -> bool:
+    """Read ``stream`` to its end and tell ``owner``, the wrapper the request was served through, how it ended."""
+    last: object = None  # rebind-ok: the newest item
+    try:
+        while True:
+            last = await stream.__anext__()
+    except StopAsyncIteration:
+        owner.report_disconnect_drain(last)
+        return True
+    except Exception as e:  # noqa: BLE001  # the stream already logged its own failure; the drain must still clean up
+        verbose_proxy_logger.debug("Draining a stream after client disconnect failed: %s", e)
+        owner.report_disconnect_drain(last, e)
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class _DisconnectedStream:
+    response: object
+    logging_obj: LiteLLMLoggingObj | None
+    fire_deferred_logging: Callable[[], None]
+    bill_partial_spend: Callable[[], Awaitable[bool]]
+    user_api_key_dict: UserAPIKeyAuth | None
+    proxy_logging_obj: "ProxyLogging | None"
+
+
+async def _bill_drained_stream_after_disconnect(stream: CustomStreamWrapper, disconnected: _DisconnectedStream) -> None:
+    """Read the rest of a stream whose client left, so it bills what the provider generated.
+
+    The provider keeps generating (and charging for) the response after the
+    client disconnects, and its usage only arrives on the final chunk. Reading
+    the stream to its end runs its normal end-of-stream logging with that usage,
+    or its failure logging (with the partial usage) when the provider errors.
+    A drain still running at the time limit bills the chunks it has read and
+    closes the provider stream instead.
+    """
+    unwrapped: Final = _unwrapped_stream(disconnected.response)
+    owner: Final = unwrapped if isinstance(unwrapped, CustomStreamWrapper) else stream
+    try:
+        drained: Final = await asyncio.wait_for(
+            _read_stream_to_end(stream, owner), timeout=CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS
+        )
+    except asyncio.TimeoutError:
+        verbose_proxy_logger.warning(
+            "Detached stream drain hit its %ss limit; billing the %d chunks read so far",
+            CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
+            len(stream.chunks),
+        )
+        with anyio.CancelScope(shield=True):
+            await _settle_detached_stream(disconnected, drained=False, partially_read=owner)
+        return
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            await _settle_detached_stream(disconnected, drained=False, partially_read=owner)
+        raise
+    with anyio.CancelScope(shield=True):
+        await _settle_detached_stream(disconnected, drained=drained)
+
+
+async def bill_detached_stream_drains_on_shutdown(timeout: float) -> None:
+    """Stop the drains still running at shutdown, so each bills the chunks it has read before the spend flush."""
+    drains: Final = tuple(_DETACHED_STREAM_DRAINS)
+    if not drains:
+        return
+    await asyncio.sleep(0)  # a drain cancelled before its first step would never bill
+    for drain in drains:
+        drain.cancel()
+    unfinished: Final = (await asyncio.wait(drains, timeout=timeout))[1]
+    if unfinished:
+        verbose_proxy_logger.warning(
+            "%d detached stream drains did not bill within %.3fs of shutdown; their spend may be lost",
+            len(unfinished),
+            timeout,
+        )
+
+
+async def _settle_detached_stream(
+    disconnected: _DisconnectedStream, drained: bool, *, partially_read: CustomStreamWrapper | None = None
+) -> None:
+    try:
+        if partially_read is not None:
+            await disconnected.bill_partial_spend()
+            partially_read.report_disconnect_drain(None)
+        if drained:
+            disconnected.fire_deferred_logging()
+        if disconnected.proxy_logging_obj is not None and disconnected.user_api_key_dict is not None:
+            await disconnected.proxy_logging_obj.arelease_max_parallel_requests(disconnected.user_api_key_dict)
+    finally:
+        await _close_stream_and_settle_cache_estimate(disconnected.response, disconnected.logging_obj, drained)
+
+
+async def _close_stream_and_settle_cache_estimate(
+    response: object, logging_obj: LiteLLMLoggingObj | None, completed: bool
+) -> None:
+    if has_attributes(response, _ClosesAsync, "aclose"):
+        try:
+            await response.aclose()
+        except BaseException as e:  # noqa: BLE001
+            verbose_proxy_logger.debug("async_streaming_data_generator: error closing response stream: %s", e)
+    if (
+        not completed
+        and logging_obj is not None
+        and logging_obj.baseline_cache_context is not None
+        and logging_obj.model_call_details.get("prompt_cache_response_complete") is not True
+    ):
+        await logging_obj.invalidate_baseline_cache_estimate("incomplete_response", completed=True)
 
 
 def _choices_without_unobserved_finish_reasons(
@@ -3485,6 +3670,10 @@ class ProxyBaseLLMRequestProcessing:
         prefetch_model = self.data.get("model")
         if llm_router is not None and isinstance(prefetch_model, str):
             RoutingContext(llm_router).arm_read_prefetch(prefetch_model, self.data)
+        messages_before_hooks: Final = _messages_beside_responses_input(
+            cast("Mapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
+            route_type,
+        )
         self.data = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=self.data,
@@ -3512,8 +3701,9 @@ class ProxyBaseLLMRequestProcessing:
         # add_litellm_data_to_request predates that mutation.
         refresh_proxy_server_request_body_snapshot(self.data, guardrails_applied=True)
 
-        if "messages" in self.data and self.data["messages"]:
-            logging_obj.update_messages(self.data["messages"])
+        logged_input: Final = _logged_input_after_hooks(self.data, route_type, messages_before_hooks)
+        if logged_input:
+            logging_obj.update_messages(logged_input)
 
         if (
             self.served_model is not None
@@ -5639,13 +5829,39 @@ class ProxyBaseLLMRequestProcessing:
                     request_data,
                     client_disconnected,
                 )
+            request_logging_obj: Final = request_data.get("litellm_logging_obj")
+            logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
             drained_to_provider_usage: Final = await settle_responses_stream_after_consumer_left(
                 response, drain=recorded_client_disconnect
             )
             if recorded_client_disconnect:
                 await _bill_in_flight_round_on_disconnect(_REQUEST_FIELDS.validate_python(request_data))
                 deferred_stream_logging_armed: Final = _deferred_stream_logging_is_armed(request_data)
-                ProxyLogging.fire_deferred_stream_logging(request_data)
+                fire_deferred_logging: Final[Callable[[], None]] = partial(
+                    ProxyLogging.fire_deferred_stream_logging, request_data
+                )
+                fire_deferred_logging()
+                drain_target: Final = (
+                    None
+                    if deferred_stream_logging_armed or drained_to_provider_usage
+                    else _disconnect_drain_target(response)
+                )
+                if drain_target is not None and _spawn_detached_stream_drain(
+                    _bill_drained_stream_after_disconnect(
+                        drain_target,
+                        _DisconnectedStream(
+                            response=response,
+                            logging_obj=logging_obj,
+                            fire_deferred_logging=fire_deferred_logging,
+                            bill_partial_spend=partial(
+                                _bill_partial_streamed_spend_on_disconnect, request_data, response
+                            ),
+                            user_api_key_dict=user_api_key_dict,
+                            proxy_logging_obj=proxy_logging_obj,
+                        ),
+                    )
+                ):
+                    return
                 # A disconnect-time success event (the deferred-guardrail flush
                 # above, or the partial-spend billing below) releases the
                 # request's max_parallel_requests slot through the limiter's
@@ -5668,22 +5884,7 @@ class ProxyBaseLLMRequestProcessing:
                 ):
                     await release_budget_reservation_on_cancel(user_api_key_dict.budget_reservation)
 
-            if has_attributes(response, _ClosesAsync, "aclose"):
-                try:
-                    await response.aclose()
-                except BaseException as e:  # noqa: BLE001
-                    verbose_proxy_logger.debug(
-                        "async_streaming_data_generator: error closing response stream: %s",
-                        e,
-                    )
-            logging_obj: Final = request_data.get("litellm_logging_obj")
-            if (
-                not stream_completed
-                and isinstance(logging_obj, LiteLLMLoggingObj)
-                and logging_obj.baseline_cache_context is not None
-                and logging_obj.model_call_details.get("prompt_cache_response_complete") is not True
-            ):
-                await logging_obj.invalidate_baseline_cache_estimate("incomplete_response", completed=True)
+            await _close_stream_and_settle_cache_estimate(response, logging_obj, stream_completed)
 
     _finalize_streaming_generator_cleanup = finalize_streaming_generator_cleanup
 

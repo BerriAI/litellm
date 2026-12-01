@@ -66,7 +66,7 @@ def test_provider_list_lists_every_provider():
     assert litellm.provider_list == list(litellm.LlmProviders)
 
 
-@pytest.mark.parametrize("name", ["proxy", "guardrails", "harness", "_service_logger"])
+@pytest.mark.parametrize("name", ["proxy", "guardrails", "harness", "_service_logger", "fine_tuning"])
 def test_submodule_attribute_is_the_submodule(name: str):
     assert getattr(litellm, name) is importlib.import_module(f"litellm.{name}")
 
