@@ -52,7 +52,7 @@ from litellm.router import (
     _stream_commits_now,
     _anthropic_stream_error_is_gateway_verdict,
     _stream_fallback_error_for_raised,
-    _anthropic_stream_forwards_ping_live,
+    _AnthropicStreamProgress,
     _stream_raised_error_status,
     _anthropic_stream_should_decline_fallback,
     _is_retriable_anthropic_status,
@@ -15396,9 +15396,10 @@ class _AnthropicMessagesFakeByteStream:
     """Minimal AsyncIterator[bytes], carrying _hidden_params like
     AnthropicMessagesStreamingResponse does."""
 
-    def __init__(self, chunks: list) -> None:
+    def __init__(self, chunks: list, litellm_logging_obj: LiteLLMLogging | None = None) -> None:
         self._chunks = list(chunks)
         self._hidden_params = {"additional_headers": {"x-amzn-requestid": "req-1"}}
+        self.litellm_logging_obj = litellm_logging_obj
         self.closed = False
         self.closed_as_superseded = False
 
@@ -16028,6 +16029,7 @@ async def test_aanthropic_messages_fallback_attempt_yields_fallback_stream():
                 error,
                 {"model": "primary", "messages": [{"role": "user", "content": "hi"}]},
                 _anthropic_messages_make_wrapper(),
+                False,
             )
         ]
 
@@ -16057,7 +16059,7 @@ async def test_aanthropic_messages_fallback_attempt_raises_original_exception_on
     ):
         with pytest.raises(litellm.APIError) as exc_info:
             async for _ in router._aanthropic_messages_fallback_attempt(
-                error, {"model": "primary"}, _anthropic_messages_make_wrapper()
+                error, {"model": "primary"}, _anthropic_messages_make_wrapper(), False
             ):
                 pass
 
@@ -16083,7 +16085,7 @@ async def test_aanthropic_messages_fallback_attempt_yields_non_streaming_fallbac
         collected = [
             item
             async for item in router._aanthropic_messages_fallback_attempt(
-                error, {"model": "primary"}, _anthropic_messages_make_wrapper()
+                error, {"model": "primary"}, _anthropic_messages_make_wrapper(), False
             )
         ]
 
@@ -16116,7 +16118,7 @@ async def test_aanthropic_messages_fallback_attempt_reraises_plain_exception_on_
     ):
         with pytest.raises(ValueError, match="no healthy deployments") as exc_info:
             async for _ in router._aanthropic_messages_fallback_attempt(
-                error, {"model": "primary"}, _anthropic_messages_make_wrapper()
+                error, {"model": "primary"}, _anthropic_messages_make_wrapper(), False
             ):
                 pass
 
@@ -16260,14 +16262,6 @@ def test_merge_fallback_hidden_params_direct_call():
         "x-amzn-requestid": "req-2",
         "x-fallback-only": "yes",
     }
-
-
-def test_anthropic_stream_forwards_ping_live_direct_call():
-    ping = _anthropic_messages_ping_chunk()
-    content = _anthropic_messages_content_chunk("hi")
-    assert _anthropic_stream_forwards_ping_live(ping, has_generated_content=False) is True
-    assert _anthropic_stream_forwards_ping_live(ping, has_generated_content=True) is False
-    assert _anthropic_stream_forwards_ping_live(content, has_generated_content=False) is False
 
 
 def test_anthropic_stream_error_is_gateway_verdict_direct_call():
@@ -16806,19 +16800,18 @@ def test_anthropic_messages_wrapper_follows_the_attribution_of_a_source_that_fel
 @pytest.mark.parametrize("drops", [1, 2])
 async def test_anthropic_messages_mid_stream_retries_are_counted_in_the_response_retry_headers(drops: int):
     """A retry made after the stream opened never passes through async_function_with_retries, so the wrapper
-    stamps the retry headers that path would have and the client reads them along with the first byte."""
+    stamps the retry headers that path would have, and the client still gets one message_start."""
     router = _anthropic_messages_retry_router(num_retries=2)
     provider = _AnthropicMessagesScriptedProvider(
         *([_anthropic_messages_dropped_before_content] * drops), _anthropic_messages_retried_stream
     )
 
     stream = await _anthropic_messages_stream_through_router(router, provider)
-    first = await stream.__anext__()
+    body = [chunk async for chunk in stream]
     headers = stream._hidden_params["additional_headers"]
 
-    assert first == _anthropic_messages_message_start_chunk()
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
     assert (headers["x-litellm-attempted-retries"], headers["x-litellm-max-retries"]) == (drops, 2)
-    assert [chunk async for chunk in stream] == [_anthropic_messages_content_chunk("pong")]
 
 
 def _anthropic_messages_raise_authentication_error():
@@ -17257,27 +17250,571 @@ async def test_anthropic_messages_retries_keep_the_budget_the_first_drop_committ
     assert [(attempted, budget) for _, attempted, budget in provider.calls] == expected_counters
 
 
+_ANTHROPIC_MESSAGES_THINKING_START: Final = (
+    b'event: content_block_start\ndata: {"type": "content_block_start", "index": 0, '
+    b'"content_block": {"type": "thinking", "thinking": "", "signature": ""}}\n\n'
+)
+_ANTHROPIC_MESSAGES_TEXT_START: Final = (
+    b'event: content_block_start\ndata: {"type": "content_block_start", "index": 0, '
+    b'"content_block": {"type": "text", "text": ""}}\n\n'
+)
+_ANTHROPIC_MESSAGES_SIGNATURE_DELTA: Final = (
+    b'event: content_block_delta\ndata: {"type": "content_block_delta", "index": 0, '
+    b'"delta": {"type": "signature_delta", "signature": "sig"}}\n\n'
+)
+_ANTHROPIC_MESSAGES_BLOCK_STOP: Final = (
+    b'event: content_block_stop\ndata: {"type": "content_block_stop", "index": 0}\n\n'
+)
+_ANTHROPIC_MESSAGES_MESSAGE_STOP: Final = b'event: message_stop\ndata: {"type": "message_stop"}\n\n'
+_ANTHROPIC_MESSAGES_SSE_COMMENT: Final = b": upstream keepalive\n\n"
+_ANTHROPIC_MESSAGES_RETRY_MESSAGE_START: Final = (
+    b'event: message_start\ndata: {"type": "message_start", "message": {"id": "msg_2", "type": "message", '
+    b'"role": "assistant", "content": [], "usage": {"input_tokens": 1, "cache_read_input_tokens": 9}}}\n\n'
+)
+
+
+def _anthropic_messages_tool_use_start(tool_use_id: str) -> bytes:
+    block: Final = {"type": "tool_use", "id": tool_use_id, "name": "lookup", "input": {}}
+    payload: Final = {"type": "content_block_start", "index": 0, "content_block": block}
+    return f"event: content_block_start\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+def _anthropic_messages_input_json_delta() -> bytes:
+    payload: Final = {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "input_json_delta", "partial_json": "{}"},
+    }
+    return f"event: content_block_delta\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+def _anthropic_messages_api_error_chunk() -> bytes:
+    return b'event: error\ndata: {"type": "error", "error": {"type": "api_error", "message": "retry failed"}}\n\n'
+
+
+def _anthropic_messages_recording_stream(received: list[bytes], reads: list[tuple[bytes, ...]], *frames: bytes):
+    """Answers with `frames`, noting before each read what the client had already received."""
+
+    async def stream():
+        for frame in frames:
+            reads.append(tuple(received))
+            yield frame
+
+    return stream
+
+
+def _anthropic_messages_answers(*frames: bytes):
+    return lambda: _AnthropicMessagesFakeByteStream(list(frames))
+
+
+def _anthropic_messages_request_logging() -> LiteLLMLogging:
+    return LiteLLMLogging(
+        model="glm",
+        messages=[{"role": "user", "content": "ping"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=time.time(),
+        litellm_call_id="call-messages-retry",
+        function_id="f",
+    )
+
+
+def _anthropic_messages_group_router(router_arguments: Mapping[str, object]) -> Router:
+    return Router(
+        model_list=[
+            *(
+                {"model_name": "glm", "litellm_params": {"model": model, "api_key": "sk-test"}}
+                for model in _ANTHROPIC_MESSAGES_RETRY_GROUP
+            ),
+            {"model_name": "fb", "litellm_params": {"model": "anthropic/fb-model", "api_key": "sk-test"}},
+        ],
+        num_retries=2,
+        **router_arguments,
+    )
+
+
+async def _anthropic_messages_read_into(stream, received: list[bytes]) -> None:
+    async for chunk in stream:
+        received.append(chunk)
+
+
 @pytest.mark.asyncio
-async def test_anthropic_messages_lifecycle_frames_wait_for_content_while_a_retry_remains():
-    """A retry can only restart cleanly while nothing reached the client, so with retries left a
-    fallback-less group holds message_start back until the first content frame, as a fallback does."""
+async def test_anthropic_messages_message_start_goes_out_live_while_block_starts_wait_for_content_with_only_a_retry_left():
+    """With only a retry left the stream sends message_start and pings right away, since a retry drops its own
+    message_start, while a block start still waits for content so the retry can send its own blocks."""
     router = _anthropic_messages_retry_router(num_retries=2)
     content_released = asyncio.Event()
 
-    async def held_stream():
+    async def thinking_stream():
         yield _anthropic_messages_message_start_chunk()
+        yield _ANTHROPIC_MESSAGES_THINKING_START
+        yield _anthropic_messages_ping_chunk()
         await content_released.wait()
-        yield _anthropic_messages_content_chunk("hi")
+        yield _ANTHROPIC_MESSAGES_SIGNATURE_DELTA
 
-    provider = _AnthropicMessagesScriptedProvider(held_stream)
-    stream = await _anthropic_messages_stream_through_router(router, provider)
+    stream = await _anthropic_messages_stream_through_router(
+        router, _AnthropicMessagesScriptedProvider(thinking_stream)
+    )
 
+    assert await asyncio.wait_for(stream.__anext__(), timeout=1) == _anthropic_messages_message_start_chunk()
+    assert await asyncio.wait_for(stream.__anext__(), timeout=1) == _anthropic_messages_ping_chunk()
     pending = asyncio.ensure_future(stream.__anext__())
     await asyncio.sleep(0.2)
     assert not pending.done()
     content_released.set()
-    assert await asyncio.wait_for(pending, timeout=1) == _anthropic_messages_message_start_chunk()
-    assert [chunk async for chunk in stream] == [_anthropic_messages_content_chunk("hi")]
+    assert await asyncio.wait_for(pending, timeout=1) == _ANTHROPIC_MESSAGES_THINKING_START
+    assert [chunk async for chunk in stream] == [_ANTHROPIC_MESSAGES_SIGNATURE_DELTA]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("frames", "before_content"),
+    [
+        (
+            (
+                _anthropic_messages_message_start_chunk(),
+                _ANTHROPIC_MESSAGES_THINKING_START,
+                _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+                _ANTHROPIC_MESSAGES_BLOCK_STOP,
+                _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+            ),
+            _anthropic_messages_message_start_chunk(),
+        ),
+        (
+            (
+                _ANTHROPIC_MESSAGES_SSE_COMMENT,
+                _anthropic_messages_message_start_chunk(),
+                _ANTHROPIC_MESSAGES_THINKING_START,
+                _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+                _ANTHROPIC_MESSAGES_BLOCK_STOP,
+                _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+            ),
+            _ANTHROPIC_MESSAGES_SSE_COMMENT + _anthropic_messages_message_start_chunk(),
+        ),
+        (
+            (
+                _anthropic_messages_message_start_chunk()[:20],
+                _anthropic_messages_message_start_chunk()[20:] + _ANTHROPIC_MESSAGES_THINKING_START[:15],
+                _ANTHROPIC_MESSAGES_THINKING_START[15:],
+                _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+                _ANTHROPIC_MESSAGES_BLOCK_STOP,
+                _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+            ),
+            _anthropic_messages_message_start_chunk(),
+        ),
+        (
+            (
+                _ANTHROPIC_MESSAGES_SSE_COMMENT
+                + _anthropic_messages_message_start_chunk()
+                + _ANTHROPIC_MESSAGES_THINKING_START,
+                _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+                _ANTHROPIC_MESSAGES_BLOCK_STOP,
+                _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+            ),
+            _ANTHROPIC_MESSAGES_SSE_COMMENT + _anthropic_messages_message_start_chunk(),
+        ),
+    ],
+    ids=["whole-frames", "after-an-sse-comment", "split-across-chunks", "sharing-a-chunk-with-a-block-start"],
+)
+async def test_anthropic_messages_message_start_reaches_the_client_before_content_with_only_a_retry_left(
+    frames: tuple[bytes, ...], before_content: bytes
+):
+    received: list[bytes] = []
+    reads: list[tuple[bytes, ...]] = []
+    router = _anthropic_messages_retry_router(num_retries=2)
+    provider = _AnthropicMessagesScriptedProvider(_anthropic_messages_recording_stream(received, reads, *frames))
+
+    await _anthropic_messages_read_into(await _anthropic_messages_stream_through_router(router, provider), received)
+
+    assert b"".join(reads[frames.index(_ANTHROPIC_MESSAGES_SIGNATURE_DELTA)]) == before_content
+    assert b"".join(received) == b"".join(frames)
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_arguments", "request_kwargs"),
+    [
+        ({"fallbacks": [{"glm": ["fb"]}]}, {}),
+        ({"context_window_fallbacks": [{"glm": ["fb"]}]}, {}),
+        ({"content_policy_fallbacks": [{"glm": ["fb"]}]}, {}),
+        ({"default_fallbacks": ["fb"]}, {"fallbacks": []}),
+        ({"enable_weighted_failover": True}, {}),
+    ],
+    ids=[
+        "fallbacks",
+        "context-window-fallbacks",
+        "content-policy-fallbacks",
+        "refusal-fallback-only",
+        "weighted-failover",
+    ],
+)
+async def test_anthropic_messages_lifecycle_frames_wait_for_content_while_a_fallback_remains(
+    router_arguments: Mapping[str, object], request_kwargs: Mapping[str, object]
+):
+    """A fallback answers with its own message_start, so with one left every lifecycle frame waits for content
+    even when retries remain, and only pings go out live."""
+    received: list[bytes] = []
+    reads: list[tuple[bytes, ...]] = []
+    frames: Final = (
+        _anthropic_messages_message_start_chunk(),
+        _ANTHROPIC_MESSAGES_THINKING_START,
+        _anthropic_messages_ping_chunk(),
+        _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+        _ANTHROPIC_MESSAGES_BLOCK_STOP,
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    )
+    router = _anthropic_messages_group_router(router_arguments)
+    provider = _AnthropicMessagesScriptedProvider(_anthropic_messages_recording_stream(received, reads, *frames))
+
+    stream = await _anthropic_messages_stream_through_router(router, provider, **request_kwargs)
+    await _anthropic_messages_read_into(stream, received)
+
+    assert reads[frames.index(_ANTHROPIC_MESSAGES_SIGNATURE_DELTA)] == (_anthropic_messages_ping_chunk(),)
+    assert received == [
+        _anthropic_messages_ping_chunk(),
+        _anthropic_messages_message_start_chunk(),
+        _ANTHROPIC_MESSAGES_THINKING_START,
+        _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+        _ANTHROPIC_MESSAGES_BLOCK_STOP,
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "router_arguments",
+    [{"fallbacks": [{"glm": ["fb"]}]}, {"context_window_fallbacks": [{"glm": ["fb"]}]}],
+    ids=["fallbacks", "context-window-fallbacks"],
+)
+async def test_anthropic_messages_message_start_goes_out_live_when_the_request_turns_fallbacks_off(
+    router_arguments: Mapping[str, object],
+):
+    received: list[bytes] = []
+    reads: list[tuple[bytes, ...]] = []
+    frames: Final = (
+        _anthropic_messages_message_start_chunk(),
+        _ANTHROPIC_MESSAGES_THINKING_START,
+        _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+        _ANTHROPIC_MESSAGES_BLOCK_STOP,
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    )
+    router = _anthropic_messages_group_router(router_arguments)
+    provider = _AnthropicMessagesScriptedProvider(_anthropic_messages_recording_stream(received, reads, *frames))
+
+    stream = await _anthropic_messages_stream_through_router(router, provider, disable_fallbacks=True)
+    await _anthropic_messages_read_into(stream, received)
+
+    assert reads[frames.index(_ANTHROPIC_MESSAGES_SIGNATURE_DELTA)] == (_anthropic_messages_message_start_chunk(),)
+    assert b"".join(received) == b"".join(frames)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_block", "retry_block", "delta"),
+    [
+        (_ANTHROPIC_MESSAGES_THINKING_START, _ANTHROPIC_MESSAGES_THINKING_START, _ANTHROPIC_MESSAGES_SIGNATURE_DELTA),
+        (_ANTHROPIC_MESSAGES_THINKING_START, _ANTHROPIC_MESSAGES_TEXT_START, _anthropic_messages_content_chunk("A")),
+        (
+            _anthropic_messages_tool_use_start("toolu_1"),
+            _anthropic_messages_tool_use_start("toolu_2"),
+            _anthropic_messages_input_json_delta(),
+        ),
+    ],
+    ids=["thinking", "text-after-thinking", "tool-use-with-a-new-id"],
+)
+async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own_and_sends_its_blocks(
+    first_block: bytes, retry_block: bytes, delta: bytes
+):
+    """The client already holds attempt 1's message_start, so the retry's own is dropped, even when it arrives
+    split across reads, and the retry's blocks replace the held ones."""
+    message_start: Final = _anthropic_messages_message_start_chunk()
+    ping: Final = _anthropic_messages_ping_chunk()
+    router = _anthropic_messages_retry_router(num_retries=1)
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(message_start, first_block, ping, _anthropic_messages_overloaded_error_chunk()),
+        _anthropic_messages_answers(
+            ping,
+            _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START[:25],
+            _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START[25:] + retry_block,
+            delta,
+            _ANTHROPIC_MESSAGES_BLOCK_STOP,
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = b"".join([chunk async for chunk in stream])
+
+    assert body == (
+        message_start
+        + ping
+        + ping
+        + retry_block
+        + delta
+        + _ANTHROPIC_MESSAGES_BLOCK_STOP
+        + _ANTHROPIC_MESSAGES_MESSAGE_STOP
+    )
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("per_attempt_logging", [False, True], ids=["proxy", "sdk-router"])
+@pytest.mark.parametrize("retry_records_its_own_id", [False, True], ids=["native", "bridged"])
+@pytest.mark.parametrize("cut_attempts", [1, 2], ids=["one-retry", "two-retries"])
+async def test_anthropic_messages_retry_after_a_live_message_start_logs_the_message_id_the_client_saw(
+    per_attempt_logging: bool, retry_records_its_own_id: bool, cut_attempts: int
+):
+    """The spend row and callbacks are keyed on the message id the client saw, attempt 1's, whether the
+    proxy shares one logging object across attempts or each SDK attempt logs on its own, and even when a
+    bridged retry recorded the id it minted."""
+    shared_logging: Final = _anthropic_messages_request_logging()
+    opened: list[_AnthropicMessagesFakeByteStream] = []
+
+    def attempt(minted_id: str | None, *frames: bytes):
+        def open_attempt() -> _AnthropicMessagesFakeByteStream:
+            logging_obj = _anthropic_messages_request_logging() if per_attempt_logging else shared_logging
+            if retry_records_its_own_id and minted_id is not None:
+                logging_obj.record_streamed_anthropic_message_id(minted_id)
+            stream = _AnthropicMessagesFakeByteStream(
+                list(frames), litellm_logging_obj=logging_obj if per_attempt_logging else None
+            )
+            opened.append(stream)
+            return stream
+
+        return open_attempt
+
+    error: Final = _anthropic_messages_overloaded_error_chunk()
+    cut_retries: Final = [
+        attempt(f"msg_cut_{n}", _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START, _ANTHROPIC_MESSAGES_THINKING_START, error)
+        for n in range(1, cut_attempts)
+    ]
+    provider = _AnthropicMessagesScriptedProvider(
+        attempt(None, _anthropic_messages_message_start_chunk(), _ANTHROPIC_MESSAGES_THINKING_START, error),
+        *cut_retries,
+        attempt(
+            "msg_answered",
+            _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START,
+            _anthropic_messages_content_chunk("A"),
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+    router = _anthropic_messages_retry_router(num_retries=cut_attempts)
+    request: Final = {} if per_attempt_logging else {"litellm_logging_obj": shared_logging}
+
+    stream = await _anthropic_messages_stream_through_router(router, provider, **request)
+    body = [chunk async for chunk in stream]
+
+    assert body == [
+        _anthropic_messages_message_start_chunk(),
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert len(opened) == cut_attempts + 1
+    answered_logging = opened[-1].litellm_logging_obj if per_attempt_logging else shared_logging
+    assert answered_logging is not None
+    assert answered_logging.streamed_anthropic_message_id == "msg_1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_the_response_cache", [False, True], ids=["streaming-response", "response-cache"])
+async def test_anthropic_messages_retry_answered_through_the_handler_wrappers_logs_the_message_id_the_client_saw(
+    through_the_response_cache: bool,
+):
+    from litellm.caching.caching_handler import LLMCachingHandler
+    from litellm.llms.anthropic.pass_through.messages import handler as messages_handler
+    from litellm.llms.anthropic.pass_through.messages.response_cache import AnthropicMessagesStreamCacheWriter
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
+        AnthropicMessagesStreamHiddenParams,
+        AnthropicMessagesStreamingResponse,
+    )
+
+    retry_logging: Final = _anthropic_messages_request_logging()
+
+    def answered():
+        response = AnthropicMessagesStreamingResponse(
+            completion_stream=_AnthropicMessagesFakeByteStream(
+                [
+                    _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START,
+                    _anthropic_messages_content_chunk("A"),
+                    _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+                ]
+            ),
+            hidden_params=AnthropicMessagesStreamHiddenParams(additional_headers={}),
+            litellm_logging_obj=retry_logging,
+        )
+        if not through_the_response_cache:
+            return response
+        caching_handler = LLMCachingHandler(
+            original_function=messages_handler.anthropic_messages,
+            request_kwargs={"model": "anthropic/glm-a", "messages": [{"role": "user", "content": "ping"}]},
+            start_time=datetime.now(),
+        )
+        return AnthropicMessagesStreamCacheWriter(stream=response, caching_handler=caching_handler)
+
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
+        ),
+        answered,
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+
+    assert [chunk async for chunk in stream] == [
+        _anthropic_messages_message_start_chunk(),
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert retry_logging.streamed_anthropic_message_id == "msg_1"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_retry_after_a_live_message_start_event_drops_its_own_when_the_stream_yields_events():
+    """A bridged stream can yield parsed events instead of SSE bytes, and its message_start goes out live
+    and is kept over the retry's the same way."""
+    message_start: Final = {"type": "message_start", "message": {"id": "msg_1", "type": "message", "content": []}}
+    retry_message_start: Final = {"type": "message_start", "message": {"id": "msg_2", "type": "message", "content": []}}
+    delta: Final = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "A"}}
+    message_stop: Final = {"type": "message_stop"}
+    provider = _AnthropicMessagesScriptedProvider(
+        lambda: _AnthropicMessagesRaisingByteStream(
+            [message_start], litellm.InternalServerError(message="cut", llm_provider="anthropic", model="glm")
+        ),
+        lambda: _AnthropicMessagesFakeByteStream([retry_message_start, delta, message_stop]),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+
+    assert [chunk async for chunk in stream] == [message_start, delta, message_stop]
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_retry_after_a_live_message_start_without_an_id_still_sends_one_message_start():
+    no_id_message_start: Final = (
+        b'event: message_start\ndata: {"type": "message_start", "message": {"type": "message", "content": []}}\n\n'
+    )
+    shared_logging: Final = _anthropic_messages_request_logging()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(no_id_message_start, _anthropic_messages_overloaded_error_chunk()),
+        _anthropic_messages_answers(
+            _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START,
+            _anthropic_messages_content_chunk("A"),
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(
+        _anthropic_messages_retry_router(num_retries=1), provider, litellm_logging_obj=shared_logging
+    )
+
+    assert [chunk async for chunk in stream] == [
+        no_id_message_start,
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert shared_logging.streamed_anthropic_message_id is None
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_keepalive_sharing_a_read_with_the_retrys_message_start_still_reaches_the_client():
+    router = _anthropic_messages_retry_router(num_retries=1)
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
+        ),
+        _anthropic_messages_answers(
+            _ANTHROPIC_MESSAGES_SSE_COMMENT + _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START,
+            _anthropic_messages_content_chunk("A"),
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = b"".join([chunk async for chunk in stream])
+
+    assert body == (
+        _anthropic_messages_message_start_chunk()
+        + _ANTHROPIC_MESSAGES_SSE_COMMENT
+        + _anthropic_messages_content_chunk("A")
+        + _ANTHROPIC_MESSAGES_MESSAGE_STOP
+    )
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_retry_that_errors_before_its_message_start_ends_with_its_error_frame():
+    """Once message_start is out the status is 200, so a last retry that fails ends as its error frame, the
+    way Anthropic answers once its own message_start is out."""
+    router = _anthropic_messages_retry_router(num_retries=1)
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
+        ),
+        _anthropic_messages_answers(_anthropic_messages_api_error_chunk()),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+
+    assert [chunk async for chunk in stream] == [
+        _anthropic_messages_message_start_chunk(),
+        _anthropic_messages_api_error_chunk(),
+    ]
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_last_retry_cut_inside_its_message_start_sends_no_second_message_start():
+    router = _anthropic_messages_retry_router(num_retries=1)
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
+        ),
+        lambda: _AnthropicMessagesRaisingByteStream(
+            [_ANTHROPIC_MESSAGES_RETRY_MESSAGE_START[:30]],
+            litellm.InternalServerError(message="cut", llm_provider="anthropic", model="glm"),
+        ),
+    )
+    seen: list[bytes] = []
+
+    with pytest.raises(litellm.InternalServerError):
+        await _anthropic_messages_read_into(await _anthropic_messages_stream_through_router(router, provider), seen)
+
+    assert seen == [_anthropic_messages_message_start_chunk()]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_retry_answering_without_streaming_after_a_live_message_start_is_replayed_without_its_own():
+    router = _anthropic_messages_retry_router(num_retries=1)
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
+        ),
+        lambda: {
+            "id": "msg_2",
+            "type": "message",
+            "role": "assistant",
+            "model": "glm",
+            "content": [{"type": "text", "text": "A"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    frames = [chunk async for chunk in stream]
+
+    assert frames[0] == _anthropic_messages_message_start_chunk()
+    assert [frame.split(b"\n", 1)[0].removeprefix(b"event: ") for frame in frames] == [
+        b"message_start",
+        b"content_block_start",
+        b"content_block_delta",
+        b"content_block_stop",
+        b"message_delta",
+        b"message_stop",
+    ]
+    assert len(provider.calls) == 2
 
 
 @pytest.mark.asyncio
@@ -17809,7 +18346,12 @@ async def test_aanthropic_messages_recover_stream_error_flushes_buffered_frames_
 
     with patch.object(router, "_aanthropic_messages_fallback_attempt") as mock_attempt:
         recovery = router._aanthropic_messages_recover_stream_error(
-            declined, True, buffered, "primary", {"model": "primary"}, _anthropic_messages_make_wrapper(), AsyncMock()
+            declined,
+            _AnthropicStreamProgress(has_generated_content=True, message_start_sent=False, buffered=buffered),
+            "primary",
+            {"model": "primary"},
+            _anthropic_messages_make_wrapper(),
+            AsyncMock(),
         )
         with pytest.raises(BedrockError) as exc_info:
             await drain(recovery)
@@ -17824,13 +18366,18 @@ async def test_aanthropic_messages_recover_stream_error_hands_converted_raise_to
     raised = BedrockError(status_code=503, message="unavailable")
     handed_over = []
 
-    async def fake_attempt(fallback_error, initial_kwargs, wrapper):
+    async def fake_attempt(fallback_error, initial_kwargs, wrapper, message_start_sent):
         handed_over.append(fallback_error)
         yield b"fallback"
 
     with patch.object(router, "_aanthropic_messages_fallback_attempt", new=fake_attempt):
         recovery = router._aanthropic_messages_recover_stream_error(
-            raised, False, (), "primary", {"model": "primary"}, _anthropic_messages_make_wrapper(), AsyncMock()
+            raised,
+            _AnthropicStreamProgress(has_generated_content=False, message_start_sent=False, buffered=()),
+            "primary",
+            {"model": "primary"},
+            _anthropic_messages_make_wrapper(),
+            AsyncMock(),
         )
         collected = [chunk async for chunk in recovery]
     assert collected == [b"fallback"]

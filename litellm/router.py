@@ -13,6 +13,7 @@ import copy
 import enum
 import hashlib
 import inspect
+import itertools
 import json
 import logging
 import re
@@ -686,13 +687,123 @@ def _with_router_resolved_session_model(session: object, model_name: str) -> Map
 MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS: Final = 200
 
 
-def _anthropic_stream_forwards_ping_live(chunk: object, has_generated_content: bool) -> bool:
-    """A `ping` keepalive reaches the client live whenever the stream has not committed: it carries no
-    lifecycle, so it cannot create overlapping lifecycles on the wire, and it keeps the connection alive
-    while lifecycle frames sit buffered for a possible fallback during a long thinking pass."""
+def _is_sse_comment_frame(chunk: object) -> bool:
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import SSE_FRAME_TERMINATORS
+
+    return (
+        isinstance(chunk, (bytes, bytearray))
+        and chunk.endswith(SSE_FRAME_TERMINATORS)
+        and all(line.startswith(b":") or not line.strip() for line in chunk.splitlines())
+    )
+
+
+def _is_keepalive_frame(chunk: object) -> bool:
     from litellm.llms.anthropic.pass_through.messages.streaming_iterator import is_anthropic_ping_chunk
 
-    return not has_generated_content and is_anthropic_ping_chunk(chunk)
+    return is_anthropic_ping_chunk(chunk) or _is_sse_comment_frame(chunk)
+
+
+def _opens_message_start(chunk: object) -> bool:
+    event: Final = as_str_mapping(chunk)
+    if event is not None:
+        return event.get("type") == "message_start"
+    return isinstance(chunk, (bytes, bytearray)) and chunk.startswith(
+        (b"event: message_start\n", b"event: message_start\r\n")
+    )
+
+
+def _message_start_id(chunk: object) -> str | None:
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import sse_frame_event
+
+    event: Final = as_str_mapping(chunk) or (
+        sse_frame_event(bytes(chunk)) if isinstance(chunk, (bytes, bytearray)) else None
+    )
+    message: Final = as_str_mapping(event.get("message")) if event is not None else None
+    message_id: Final = message.get("id") if message is not None else None
+    return message_id if isinstance(message_id, str) else None
+
+
+def _is_whole_message_start(chunk: object) -> bool:
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import SSE_FRAME_TERMINATORS
+
+    return _opens_message_start(chunk) and (
+        not isinstance(chunk, (bytes, bytearray)) or chunk.endswith(SSE_FRAME_TERMINATORS)
+    )
+
+
+def _stands_apart(frame: object) -> bool:
+    return not isinstance(frame, (bytes, bytearray)) or _opens_message_start(frame)
+
+
+def _message_start_apart(frames: Sequence[bytes]) -> Iterator[bytes]:
+    for apart, run in itertools.groupby(frames, key=_stands_apart):
+        if apart:
+            yield from run
+        else:
+            yield b"".join(run)
+
+
+async def _whole_frames_by_read(source: AsyncIterator[bytes]) -> AsyncGenerator[bytes, None]:
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import sse_frames_by_read
+
+    reads: Final = sse_frames_by_read(source)
+    try:
+        async for frames in reads:
+            for run in _message_start_apart(frames):
+                yield run
+    finally:
+        await reads.aclose()
+
+
+def _goes_out_live_while_held(chunk: object, holding: bool, message_start_live: bool, nothing_held: bool) -> bool:
+    """While a retry or a fallback can still take over, a ping goes out live, since it carries no lifecycle.
+    While only a retry can, ``message_start`` goes out live too, ahead of any held frame, because the retry
+    drops its own, and so does an SSE comment keepalive."""
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import is_anthropic_ping_chunk
+
+    if not holding:
+        return False
+    if not message_start_live:
+        return is_anthropic_ping_chunk(chunk)
+    return _is_keepalive_frame(chunk) or (nothing_held and _is_whole_message_start(chunk))
+
+
+def _anthropic_stream_logging(stream: object) -> LiteLLMLogging | None:
+    if isinstance(stream, FallbackAwareAnthropicMessagesStream):
+        return stream.source_logging
+    logging_obj: Final = getattr(stream, "logging_obj", getattr(stream, "litellm_logging_obj", None))
+    return logging_obj if isinstance(logging_obj, LiteLLMLogging) else None
+
+
+def _keep_client_message_id(
+    recovered: object, wrapper: "FallbackAwareAnthropicMessagesStream", kwargs: Mapping[str, object]
+) -> None:
+    message_id: Final = wrapper.client_message_id
+    if message_id is None:
+        return
+    if isinstance(recovered, FallbackAwareAnthropicMessagesStream):
+        recovered.adopt_client_message_id(message_id)
+    for logging_obj in (kwargs.get("litellm_logging_obj"), _anthropic_stream_logging(recovered)):
+        if isinstance(logging_obj, LiteLLMLogging):
+            logging_obj.record_streamed_anthropic_message_id(message_id)
+
+
+async def _anthropic_replayed_stream(response: object) -> AsyncGenerator[bytes, None]:
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
+        anthropic_messages_response_as_sse_events,
+    )
+
+    for event in anthropic_messages_response_as_sse_events(
+        cast("AnthropicMessagesResponse", response)  # cast-ok: the non-streaming shape by elimination
+    ):
+        yield event
+
+
+@dataclass(frozen=True, slots=True)
+class _AnthropicStreamProgress:
+    has_generated_content: bool
+    message_start_sent: bool
+    buffered: tuple[bytes, ...]
 
 
 def _is_retriable_anthropic_status(status_code: int) -> bool:
@@ -927,6 +1038,18 @@ class FallbackAwareAnthropicMessagesStream:
         self.fallback_headers_adopted = False
         self._hidden_params = dict(getattr(source_iterator, "_hidden_params", None) or {})
         self._followed_source_params: object = None
+        self.client_message_id: str | None = None
+
+    def note_client_message_start(self, chunk: object) -> None:
+        if self.client_message_id is None and _opens_message_start(chunk):
+            self.client_message_id = _message_start_id(chunk)
+
+    def adopt_client_message_id(self, message_id: str) -> None:
+        self.client_message_id = message_id
+
+    @property
+    def source_logging(self) -> LiteLLMLogging | None:
+        return _anthropic_stream_logging(self._source_iterator)
 
     @property
     def has_buffered_provider_output(self) -> bool:
@@ -6006,16 +6129,19 @@ class Router:
         Lifecycle/bookkeeping frames (message_start, content_block_start,
         ping, ...) do not by themselves disqualify a fallback attempt -
         Anthropic routinely sends message_start before an overload error.
-        When a fallback can still take over they are BUFFERED rather than
-        forwarded immediately, since forwarding one and then appending a
-        fallback attempt's own message_start would produce two overlapping
-        message lifecycles on one SSE stream; a `ping` carries no lifecycle,
-        so it is forwarded live even while lifecycle frames sit buffered,
-        keeping the connection alive during a long thinking pass. Buffered
+        When a retry or a fallback can still take over they are BUFFERED
+        rather than forwarded immediately, since forwarding one and then
+        appending a fallback attempt's own message_start would produce two
+        overlapping message lifecycles on one SSE stream; a `ping` carries no
+        lifecycle, so it is forwarded live even while lifecycle frames sit
+        buffered, keeping the connection alive during a long thinking pass.
+        While only a retry can take over, the stream is read as whole SSE
+        frames and message_start goes out live too, since the retry drops
+        its own message_start and the client keeps one lifecycle. Buffered
         frames are flushed, in order, the moment real content arrives (the
         primary attempt has committed by then anyway) or once the stream
-        ends without ever producing content or an error. When no fallback
-        can take over the request is already committed, so every frame,
+        ends without ever producing content or an error. When nothing can
+        take over the request is already committed, so every frame,
         including pings and provider error frames, is forwarded live and
         verbatim instead.
         """
@@ -6031,8 +6157,9 @@ class Router:
 
         source_iterator: Final = response
 
-        async def close_source() -> None:
+        async def close_source(reads: AsyncIterator[bytes]) -> None:
             with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
+                await aclose_if_supported(reads)
                 await aclose_if_supported(source_iterator)
 
         async def close_superseded() -> None:
@@ -6042,37 +6169,31 @@ class Router:
         async def stream_with_fallbacks() -> AsyncGenerator[bytes, None]:
             from litellm.exceptions import MidStreamFallbackError
 
-            # Lifecycle/bookkeeping frames (message_start, content_block_start,
-            # ...) are held back rather than forwarded immediately, but only
-            # while a fallback can still take over: Anthropic routinely sends
-            # message_start before an overload error, and once a byte reaches
-            # the client a fallback attempt can only append its OWN
-            # message_start, producing two overlapping message lifecycles on
-            # one SSE stream. A `ping` keepalive carries no lifecycle, so it
-            # is forwarded live even behind buffered frames, keeping the
-            # connection alive through a long thinking pass. Buffered frames
-            # are flushed the moment real content (content_block_delta)
-            # arrives - at that point the primary attempt has committed and a
-            # clean retry is no longer possible anyway - or once the primary
-            # stream ends without ever producing content. Hitting
-            # MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS forces the same early
-            # commit as real content arriving, so a hostile or pathological
-            # upstream can't grow the buffer forever. With no fallback able
-            # to take over there is nothing to buffer for, so every frame,
-            # including pings and provider error frames, is forwarded live.
+            # Hitting MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS forces the same early commit as real
+            # content arriving, so a hostile or pathological upstream can't grow the buffer forever.
             model: Final = cast(str, initial_kwargs.get("model"))  # cast-ok: kwargs always carries the model group
+            can_retry: Final = self._anthropic_messages_stream_can_retry(initial_kwargs)
+            can_fall_back: Final = self._anthropic_messages_stream_can_fall_back(model, initial_kwargs)
             has_generated_content = not (  # rebind-ok: set once real content is seen, the buffer cap is hit, or neither a retry nor a fallback can take over
-                self._anthropic_messages_stream_can_retry(initial_kwargs)
-                or self._anthropic_messages_stream_can_fall_back(model, initial_kwargs)
+                can_retry or can_fall_back
             )
+            sends_message_start_live: Final = (
+                can_retry
+                and not can_fall_back
+                and not self._anthropic_messages_other_fallback_available(model, initial_kwargs)
+            )
+            reads: Final = _whole_frames_by_read(source_iterator) if sends_message_start_live else source_iterator
+            message_start_sent = False  # rebind-ok: set once message_start went out ahead of the held frames
             buffered_lifecycle_chunks: tuple[bytes, ...] = ()  # rebind-ok: flushed once committed or on decline
             try:
-                async for chunk in source_iterator:
-                    if _anthropic_stream_forwards_ping_live(chunk, has_generated_content):
+                async for chunk in reads:
+                    if _goes_out_live_while_held(
+                        chunk, not has_generated_content, sends_message_start_live, not buffered_lifecycle_chunks
+                    ):
+                        message_start_sent = message_start_sent or _opens_message_start(chunk)
+                        wrapper.note_client_message_start(chunk)
                         yield chunk
                         continue
-                    if _stream_commits_now(chunk, has_generated_content, len(buffered_lifecycle_chunks)):
-                        has_generated_content = True
                     # A transport can split one SSE data line across byte chunks, so pre-content
                     # detection parses the accumulated buffer plus the current chunk, never the
                     # chunk alone; the buffer is already capped, which bounds this window too.
@@ -6081,6 +6202,8 @@ class Router:
                         if not has_generated_content and isinstance(chunk, (bytes, bytearray))  # pyright: ignore[reportUnnecessaryIsInstance]  # bridge-path chunks are not always bytes at runtime
                         else chunk
                     )
+                    if _stream_commits_now(parse_window, has_generated_content, len(buffered_lifecycle_chunks)):
+                        has_generated_content = True
                     error_event = parse_anthropic_error_event(parse_window)
                     recoverable_frame_error = self._anthropic_messages_recoverable_frame_error(
                         error_event, chunk, has_generated_content, model, initial_kwargs
@@ -6120,8 +6243,7 @@ class Router:
             except Exception as stream_error:  # noqa: BLE001  # any raised provider error must reach the fallback gate
                 async for item in self._aanthropic_messages_recover_stream_error(
                     stream_error,
-                    has_generated_content,
-                    buffered_lifecycle_chunks,
+                    _AnthropicStreamProgress(has_generated_content, message_start_sent, buffered_lifecycle_chunks),
                     model,
                     initial_kwargs,
                     wrapper,
@@ -6129,7 +6251,7 @@ class Router:
                 ):
                     yield item
             finally:
-                await close_source()
+                await close_source(reads)
 
         # Referenced by stream_with_fallbacks via closure - assigned here, before
         # the generator body ever runs, so the reference resolves fine despite
@@ -6140,8 +6262,7 @@ class Router:
     async def _aanthropic_messages_recover_stream_error(
         self,
         stream_error: Exception,
-        has_generated_content: bool,
-        buffered_lifecycle_chunks: tuple[bytes, ...],
+        progress: _AnthropicStreamProgress,
         model: str,
         initial_kwargs: dict[str, Any],  # mutable-ok: handed to _aanthropic_messages_fallback_attempt, which mutates it
         wrapper: "FallbackAwareAnthropicMessagesStream",
@@ -6151,9 +6272,9 @@ class Router:
         from litellm.exceptions import MidStreamFallbackError
 
         if isinstance(stream_error, MidStreamFallbackError) and _anthropic_stream_should_decline_fallback(
-            has_generated_content, stream_error
+            progress.has_generated_content, stream_error
         ):
-            for buffered_chunk in buffered_lifecycle_chunks:
+            for buffered_chunk in progress.buffered:
                 yield buffered_chunk
             if stream_error.original_exception is not None:
                 raise stream_error.original_exception from stream_error
@@ -6161,7 +6282,7 @@ class Router:
         fallback_error: Final = (
             stream_error
             if isinstance(stream_error, MidStreamFallbackError)
-            else _stream_fallback_error_for_raised(stream_error, model, has_generated_content)
+            else _stream_fallback_error_for_raised(stream_error, model, progress.has_generated_content)
         )
         if fallback_error is None:
             raise stream_error
@@ -6173,10 +6294,14 @@ class Router:
         )
         match outcome:
             case _StreamRetryOpened(response=retried, attempted_retries=attempted, max_retries=budget):
-                async for item in self._aanthropic_messages_yield_recovered(retried, wrapper, (attempted, budget)):
+                async for item in self._aanthropic_messages_yield_recovered(
+                    retried, wrapper, initial_kwargs, progress.message_start_sent, (attempted, budget)
+                ):
                     yield item
             case _StreamRetriesExhausted(error=last_error):
-                async for item in self._aanthropic_messages_fallback_attempt(last_error, initial_kwargs, wrapper):
+                async for item in self._aanthropic_messages_fallback_attempt(
+                    last_error, initial_kwargs, wrapper, progress.message_start_sent
+                ):
                     yield item
             case _:
                 assert_never(outcome)
@@ -6376,42 +6501,47 @@ class Router:
         self,
         recovered: object,
         wrapper: "FallbackAwareAnthropicMessagesStream",
+        kwargs: Mapping[str, object],
+        message_start_sent: bool,
         retry_counters: tuple[int, int] | None = None,
     ) -> AsyncGenerator[bytes, None]:
         """
         Hands a retry's or a fallback's response to the client through the wrapper, closing it afterwards.
         A retry stamps the retry headers async_function_with_retries would have for a pre-stream retry;
         a later hop the recovered stream makes replaces them with its own, the way a fallback's do.
+        A complete response for a streaming request (e.g. an agentic tool-use interception loop) is
+        replayed as the SSE lifecycle a stream sends. When the client already has a message_start, the
+        response is read as whole frames, its own message_start is dropped, and its logs keep the id the
+        client saw.
         """
-        from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
-            aclose_if_supported,
-            anthropic_messages_response_as_sse_events,
-        )
+        from litellm.llms.anthropic.pass_through.messages.streaming_iterator import aclose_if_supported, sse_frames
 
         hidden_params, headers = Router._prepare_fallback_hidden_params(recovered)
         wrapper.merge_fallback_hidden_params(hidden_params, headers)
         wrapper.adopt_fallback_source(recovered)
+        if message_start_sent:
+            _keep_client_message_id(recovered, wrapper, kwargs)
         if retry_counters is not None:
             add_retry_headers_to_response(
                 response=wrapper, attempted_retries=retry_counters[0], max_retries=retry_counters[1]
             )
+        events: Final = (
+            cast("AsyncIterator[bytes]", recovered)  # cast-ok: __aiter__ checked
+            if hasattr(recovered, "__aiter__")
+            else _anthropic_replayed_stream(recovered)
+        )
+        frames: Final = sse_frames(events) if message_start_sent else events
+        awaiting_repeat = message_start_sent  # rebind-ok: until the response's message_start or other output comes
         try:
-            if hasattr(recovered, "__aiter__"):
-                async for item in cast("AsyncIterator[bytes]", recovered):  # cast-ok: __aiter__ checked above
-                    wrapper.follow_source_attribution()
-                    yield item
-                return
-            # A recovery can resolve to a complete AnthropicMessagesResponse
-            # dict even for a streaming request (e.g. an agentic tool-use
-            # interception loop) - yielding it as-is would put a raw dict
-            # into a byte stream, so it's synthesized into the SSE
-            # lifecycle a real stream would have sent instead.
-            for event in anthropic_messages_response_as_sse_events(
-                cast("AnthropicMessagesResponse", recovered)  # cast-ok: non-streaming shape by elimination
-            ):
-                yield event
+            async for frame in frames:
+                wrapper.follow_source_attribution()
+                repeats_message_start = awaiting_repeat and _opens_message_start(frame)
+                awaiting_repeat = awaiting_repeat and _is_keepalive_frame(frame)
+                if not repeats_message_start:
+                    yield frame
         finally:
             with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
+                await aclose_if_supported(frames)
                 await aclose_if_supported(recovered)
 
     async def _aanthropic_messages_fallback_attempt(
@@ -6419,6 +6549,7 @@ class Router:
         e: "MidStreamFallbackError",
         initial_kwargs: dict[str, Any],  # mutable-ok: mutated in-place before re-entering the fallback chain
         wrapper: "FallbackAwareAnthropicMessagesStream",
+        message_start_sent: bool,
     ) -> AsyncGenerator[bytes, None]:
         """
         Re-enters the Router's fallback chain for a mid-stream
@@ -6468,7 +6599,9 @@ class Router:
                     include_fallback_errors=initial_kwargs.get("include_fallback_errors", False) is True,
                 )
             )
-            async for fallback_item in self._aanthropic_messages_yield_recovered(fallback_response, wrapper):
+            async for fallback_item in self._aanthropic_messages_yield_recovered(
+                fallback_response, wrapper, initial_kwargs, message_start_sent
+            ):
                 yield fallback_item
         except Exception as fallback_error:
             verbose_router_logger.error("Anthropic messages streaming fallback also failed: %s", fallback_error)
@@ -9474,6 +9607,30 @@ class Router:
                 }
             )
         )
+
+    def _anthropic_messages_other_fallback_available(self, model_group: str, kwargs: Mapping[str, object]) -> bool:
+        """
+        Whether a refusal or a context-window error could still reach a fallback, which the regular
+        fallback check leaves out, so the stream keeps holding message_start for it.
+        """
+        if self._refusal_fallback_available(model_group, kwargs):
+            return True
+        if fallbacks_disabled_for_request(kwargs):
+            return False
+        context_window_fallbacks: Final = _request_fallback_list(
+            kwargs,
+            "context_window_fallbacks",
+            cast("list[object] | None", self.context_window_fallbacks),  # cast-ok: untyped router attribute
+        )
+        if not context_window_fallbacks:
+            return False
+        resolved, _ = get_fallback_model_group_for_lookup_groups(
+            fallbacks=cast(  # cast-ok: the context_window_fallbacks config shape the router never validates
+                "Sequence[Mapping[str, list[str]]]", context_window_fallbacks
+            ),
+            lookup_groups=fallback_lookup_groups(kwargs, model_group),
+        )
+        return has_unattempted_fallback_target(resolved, kwargs)
 
     def _anthropic_messages_stream_can_fall_back(self, model_group: str, kwargs: Mapping[str, Any]) -> bool:
         """
