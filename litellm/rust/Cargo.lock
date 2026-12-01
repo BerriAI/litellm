@@ -4158,6 +4158,7 @@ dependencies = [
  "litellm-env",
  "litellm-error",
  "litellm-redaction",
+ "rand 0.8.7",
  "regex",
  "rstest",
  "serde",

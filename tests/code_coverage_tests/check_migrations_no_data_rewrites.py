@@ -29,7 +29,7 @@ INDEX` blocks writes to the table until the build finishes, and `CREATE INDEX
 CONCURRENTLY` is refused by Postgres on a partitioned parent, which LiteLLM_SpendLogs
 is wherever the operator ran litellm/scripts/db/partition_spend_logs.sql. The migration job builds
 those indexes after `migrate deploy`, concurrently and per partition, from the list in
-litellm_proxy_extras/request_log_indexes.py, so that list is where a new one goes.
+litellm/rust/crates/db-migrate/src/request_log_indexes.rs, so that list is where a new one goes.
 
 Flagged, per statement, by its leading keyword:
 
@@ -218,7 +218,7 @@ statement with the bound spelled out:
 
 An index on a request-log table is not a migration, and no marker exempts one. Declare it with `@@index` in
 schema.prisma and add it to REQUEST_LOG_INDEXES in
-litellm_proxy_extras/request_log_indexes.py under the name Prisma derives for it; the
+litellm/rust/crates/db-migrate/src/request_log_indexes.rs under the name Prisma derives for it; the
 migration job builds it after `migrate deploy`, concurrently on a plain table and per
 partition on a partitioned one, which no single migration statement can do.
 
@@ -621,7 +621,7 @@ def consequence_of(found: str) -> str:
     if found.startswith("CREATE INDEX"):
         return (
             "blocks writes until the build finishes, or fails on a partitioned table; "
-            "add it to REQUEST_LOG_INDEXES in litellm_proxy_extras/request_log_indexes.py instead"
+            "add it to REQUEST_LOG_INDEXES in litellm/rust/crates/db-migrate/src/request_log_indexes.rs instead"
         )
     return "rewrites existing rows at boot"
 

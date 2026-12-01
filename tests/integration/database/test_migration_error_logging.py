@@ -3,10 +3,8 @@ from __future__ import annotations
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
-import traceback
 import uuid
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +16,6 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 import psycopg
 import pytest
-from litellm_proxy_extras.migration_lock import migration_lock
 from litellm_proxy_extras.utils import ProxyExtrasDBManager
 from psycopg import sql
 
@@ -293,37 +290,6 @@ def test_unreachable_database_exits_2_and_says_it_could_not_reach_it(tmp_path: P
         assert UNREACHABLE in output, _safe_output(output)
         assert error_lines(output) == (), _safe_output(output)
         _assert_no_password_fragments(output)
-
-
-def test_migration_lock_unreachable_database_names_p1001_and_redacts_password(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(("127.0.0.1", 0))
-        port: Final = int(listener.getsockname()[1])
-    database_url: Final = f"postgresql://u:{PASSWORD}@127.0.0.1:{port}/litellm"
-    monkeypatch.setenv("DATABASE_URL", database_url)
-    lock_url: Final = ProxyExtrasDBManager._strip_prisma_query_params(database_url)
-    prefix: Final = "Lost or could not establish v2 migration coordination with the database: "
-
-    with pytest.raises(RuntimeError) as error:
-        with migration_lock(lock_url):
-            pytest.fail("the closed database port unexpectedly connected")
-
-    message: Final = str(error.value)
-    assert message.startswith(prefix)
-    assert "P1001" in message
-    assert f"127.0.0.1:{port}" in message
-    assert [fragment for fragment in ("wr ong'pw9", "wr ong", "ong'pw9") if fragment in message] == []
-
-    with pytest.raises(RuntimeError) as raw_error:
-        with migration_lock(database_url):
-            pytest.fail("the raw password URL unexpectedly connected")
-
-    raw_message: Final = str(raw_error.value)
-    assert [fragment for fragment in ("wr ong'pw9", "wr ong", "ong'pw9") if fragment in raw_message] == []
-    raw_traceback: Final = "".join(traceback.format_exception(raw_error.value))
-    assert [fragment for fragment in ("wr ong'pw9", "wr ong", "ong'pw9") if fragment in raw_traceback] == []
 
 
 def test_migrations_apply_with_an_unencoded_password(tmp_path: Path, request: pytest.FixtureRequest) -> None:

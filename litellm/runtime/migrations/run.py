@@ -3,7 +3,7 @@
 Applies the bundled SQL migrations to the LiteLLM writer database using the
 recovery logic in `ProxyExtrasDBManager.setup_database`, then
 builds the request-log indexes the migrations leave out
-(`litellm_proxy_extras.request_log_indexes`), waiting for them. The job exits
+(`REQUEST_LOG_INDEXES` in the Rust migration engine), waiting for them. The job exits
 non-zero when an index could not be built so that it is rerun. A serving proxy
 that runs the migrations itself builds the same indexes in the background once
 it serves.

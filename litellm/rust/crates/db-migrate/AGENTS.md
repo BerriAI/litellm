@@ -6,7 +6,9 @@ This crate is a close-parity port of the proxy's migration tooling in `litellm/p
 
 - A host gives the engine connections through `Connector` and `Session`, and the migrations through `MigrationSource`. Every statement, rule and decision lives here, never in a host
 - Pure decisions (checksum policy, failure settlement, recovery verdicts, placeholder detection) are plain functions with unit tests. Code that talks to PostgreSQL stays a thin protocol around them
-- A job still in Python (request-log indexes, replica identity, lock-holder logs, recovery leftovers) is ported here as a step over `Session`, and the PR that ports it deletes the Python copy. No new migration logic goes into Python
+- A job still in Python (lock-holder logs, the newer-build warning, creating a missing database) is ported here as a step over `Session`, and the PR that ports it deletes the Python copy. No new migration logic goes into Python
+- The post-deploy steps (`build_request_log_indexes`, `repair_invalid_indexes`, `apply_replica_identity_full`) never fail a deploy. Each logs what it skipped and returns whether everything is in place, so the migration job can be rerun
+- Index builds and repairs hold the coordinator lock (`llm_mig2` read as a big-endian integer) at session level, one DDL statement at a time, so two replicas never build or repair the same index at once. Migrations take only Prisma's lock and never wait for an index build
 
 ## Transport
 

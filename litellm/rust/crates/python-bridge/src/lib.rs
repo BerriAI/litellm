@@ -106,8 +106,10 @@ mod _native {
     use crate::http::unsupported_tls_settings;
     #[pymodule_export]
     use crate::migrations::{
-        RustMigrationError, migration_deploy, migration_dry_run, migration_index_entries_report,
+        RustMigrationError, migration_apply_replica_identity_full,
+        migration_build_request_log_indexes, migration_deploy, migration_dry_run,
         migration_is_inert, migration_newer_than_build, migration_recover,
+        migration_repair_invalid_indexes,
     };
     #[pymodule_export]
     use crate::model_cost::{
@@ -394,12 +396,14 @@ mod tests {
                 "jwt_unverified_claims",
                 "MIGRATION_BASELINE_REQUIRED",
                 "RustMigrationError",
+                "migration_apply_replica_identity_full",
+                "migration_build_request_log_indexes",
                 "migration_deploy",
                 "migration_dry_run",
-                "migration_index_entries_report",
                 "migration_is_inert",
                 "migration_newer_than_build",
                 "migration_recover",
+                "migration_repair_invalid_indexes",
             ];
             #[cfg(feature = "huggingface")]
             expected.push("HuggingFaceEncoding");

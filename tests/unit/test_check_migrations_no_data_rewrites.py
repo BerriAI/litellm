@@ -210,7 +210,7 @@ class TestDefaultedColumnsOnRequestLogTables:
 class TestIndexesOnLogTables:
     """Every CREATE INDEX on a request-log table is rejected: a plain one blocks writes for
     the whole build and a concurrent one fails on a partitioned parent, so the migration job
-    (litellm_proxy_extras/request_log_indexes.py) builds those instead."""
+    (litellm/rust/crates/db-migrate/src/request_log_indexes.rs) builds those instead."""
 
     def test_the_original_spend_log_index_statement_is_flagged(self, tmp_path):
         sql = (
@@ -285,7 +285,7 @@ class TestIndexesOnLogTables:
         rendered = _scan(tmp_path, sql)[0].render()
         assert "20260101000000_fixture/migration.sql:1" in rendered
         assert "blocks writes until the build finishes, or fails on a partitioned table" in rendered
-        assert "REQUEST_LOG_INDEXES in litellm_proxy_extras/request_log_indexes.py" in rendered
+        assert "REQUEST_LOG_INDEXES in litellm/rust/crates/db-migrate/src/request_log_indexes.rs" in rendered
 
     @pytest.mark.parametrize(
         "name",

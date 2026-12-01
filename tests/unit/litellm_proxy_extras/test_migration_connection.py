@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 from psycopg.conninfo import conninfo_to_dict
 
 
-def test_the_index_job_uses_the_configured_client_identity_only_during_the_build(
+def test_the_migration_target_holds_the_configured_client_identity_only_while_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm_proxy_extras.utils import ProxyExtrasDBManager
@@ -41,11 +41,11 @@ def test_the_index_job_uses_the_configured_client_identity_only_during_the_build
     monkeypatch.setenv("DATABASE_URL", "postgresql://proxy/db?schema=tenant")
     monkeypatch.setenv("DIRECT_URL", f"postgresql://migration-user@writer/db?{query}")
 
-    class BuildFailure(Exception):
+    class Done(Exception):
         def __init__(self, path: Path) -> None:
             self.path = path
 
-    def build(url: str, schema: str, entries_report: object) -> bool:
+    def connect(url: str, schema: str) -> None:
         params: Final = conninfo_to_dict(url)
         assert schema == "tenant" and params["host"] == "writer" and params["sslmode"] == "verify-full"
         cert_file: Final = Path(params["sslcert"])
@@ -55,9 +55,9 @@ def test_the_index_job_uses_the_configured_client_identity_only_during_the_build
         assert loaded_key.public_key() == key.public_key()
         assert S_IMODE(key_file.stat().st_mode) == 0o600
         assert S_IMODE(key_file.parent.stat().st_mode) == 0o700
-        raise BuildFailure(key_file.parent)
+        raise Done(key_file.parent)
 
-    with pytest.raises(BuildFailure) as failure:
-        ProxyExtrasDBManager.build_request_log_indexes(build)
+    with pytest.raises(Done) as failure, ProxyExtrasDBManager._migration_target() as (url, schema):
+        connect(url, schema)
 
     assert not failure.value.path.exists()

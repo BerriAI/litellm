@@ -73,6 +73,8 @@ pub struct DbError {
 /// The SQLSTATE codes the engine decides on.
 #[derive(Clone, Debug, PartialEq, Eq, strum::EnumString, strum::Display)]
 pub enum SqlState {
+    #[strum(serialize = "54000")]
+    ProgramLimitExceeded,
     #[strum(serialize = "57014")]
     QueryCanceled,
     #[strum(serialize = "55P03")]

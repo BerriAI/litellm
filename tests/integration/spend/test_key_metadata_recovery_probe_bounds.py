@@ -5,7 +5,6 @@ from typing import Final
 
 import psycopg
 import pytest
-from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES
 from psycopg.types.json import Jsonb
 from pydantic import JsonValue
 
@@ -28,10 +27,6 @@ _SPEND_LOGS_DDL: Final = """
     )
 """
 
-_API_KEY_START_TIME_INDEX: Final = next(
-    index for index in REQUEST_LOG_INDEXES if index.name == "LiteLLM_SpendLogs_api_key_startTime_idx"
-)
-
 _STATS_SQL: Final = """
     SELECT seq_scan, idx_scan, seq_tup_read, idx_tup_fetch, n_tup_ins
     FROM pg_stat_user_tables
@@ -53,8 +48,7 @@ class _Settle:
 def _create_spend_logs_table(database_url: str) -> None:
     write_rows(_SPEND_LOGS_DDL, (), database_url=database_url)
     write_rows(
-        f'CREATE INDEX "{_API_KEY_START_TIME_INDEX.name}" ON "{_API_KEY_START_TIME_INDEX.table}" '  # pyright: ignore[reportArgumentType]  # DDL from the migration job index list
-        f"{_API_KEY_START_TIME_INDEX.definition}",
+        'CREATE INDEX "LiteLLM_SpendLogs_api_key_startTime_idx" ON "LiteLLM_SpendLogs" ("api_key", "startTime")',
         (),
         database_url=database_url,
     )

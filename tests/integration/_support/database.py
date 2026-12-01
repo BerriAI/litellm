@@ -10,6 +10,16 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from pydantic import JsonValue, TypeAdapter
 
+REQUEST_LOG_INDEXES: Final = (
+    "LiteLLM_SpendLogs_api_key_startTime_idx",
+    "LiteLLM_SpendLogs_litellm_call_id_idx",
+    "LiteLLM_DailyUserSpend_api_key_date_idx",
+    "LiteLLM_EndUserTable_restricted_idx",
+    "LiteLLM_SpendLogs_session_id_idx",
+    "LiteLLM_SpendLogs_startTime_request_id_idx",
+    "LiteLLM_SpendLogToolIndex_tool_name_start_time_idx",
+    "LiteLLM_SpendLogToolIndex_start_time_idx",
+)
 ROWS: Final = TypeAdapter(list[dict[str, JsonValue]])
 
 

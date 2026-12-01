@@ -8,11 +8,7 @@ import os
 import uuid
 
 import pytest
-
-from litellm_proxy_extras.replica_identity import (
-    REPLICA_IDENTITY_FULL_ENV_VAR,
-)
-from litellm_proxy_extras.utils import ProxyExtrasDBManager
+from litellm_proxy_extras.utils import REPLICA_IDENTITY_FULL_ENV_VAR, ProxyExtrasDBManager
 
 psycopg = pytest.importorskip("psycopg")
 

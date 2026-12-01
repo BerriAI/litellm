@@ -14,9 +14,8 @@ from typing import Final
 import psycopg
 import pytest
 from integration._support.client import Gateway, eventually
-from integration._support.database import scratch_database
+from integration._support.database import REQUEST_LOG_INDEXES, scratch_database
 from integration._support.process import owned_proxy_process
-from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES
 from psycopg import sql
 from psycopg.rows import class_row
 
@@ -91,9 +90,7 @@ SPEND_LOGS_INDEXES: Final = (
     "LiteLLM_SpendLogs_startTime_request_id_idx",
 )
 JOB_ONLY_INDEXES: Final = tuple(
-    index.name
-    for index in REQUEST_LOG_INDEXES
-    if not any(index.name in script for script in ORIGINAL_MIGRATION_SQL.values())
+    name for name in REQUEST_LOG_INDEXES if not any(name in script for script in ORIGINAL_MIGRATION_SQL.values())
 )
 POPULATED_PARTITIONS: Final = MappingProxyType(
     {
