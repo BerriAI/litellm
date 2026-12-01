@@ -33,7 +33,7 @@ use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
 use litellm_infra_postgres::mcp_toolsets::PgMcpToolsetRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
-use litellm_ports::config::{Grantee, McpGrantTarget};
+use litellm_ports::config::{Grantee, McpGrantTarget, SnapshotSource};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};

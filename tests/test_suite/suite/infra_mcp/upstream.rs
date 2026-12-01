@@ -125,7 +125,7 @@ fn ctx() -> CallContext {
 async fn text_of_call(client: &Arc<dyn UpstreamClient>, tool: &str, text: &str) -> String {
     let cancel = CancellationToken::new();
     let value = client
-        .call_tool(tool, Some(serde_json::json!({ "text": text })), &cancel)
+        .call_tool(tool, Some(serde_json::json!({ "text": text })), None, &cancel)
         .await
         .unwrap();
     value["content"][0]["text"].as_str().unwrap().to_owned()

@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT approval_status FROM mcp_servers WHERE name = 'proposed'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "approval_status",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5c5711cc8596d4d136e7ee15b481091eb74f707d0ccb062c18e1f6d26f5bcf65"
+}

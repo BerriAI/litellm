@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spend_rollups (scope_type, scope_id, period_type, period_start,\n                                        resource_kind, resource_id, provider, cost, requests)\n             VALUES ($1, 'scope', 'month', DATE '2026-12-01', 'mcp_tool', $2, 'mcp', $3::text::numeric, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2ba07e0be8e485c01d164fc2452b33d21f4d1f673bb0ea82fd611dba2c93c3f7"
+}

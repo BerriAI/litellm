@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tool_policies (tool_id, policy) VALUES ($1, $2)\n                 ON CONFLICT (tool_id) DO UPDATE SET policy = EXCLUDED.policy",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3c1301013331b8180841cedb49a2e9fbb655cd7b81fb4c9a1892a6e6c0bcb51b"
+}

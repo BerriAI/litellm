@@ -401,7 +401,7 @@ impl litellm_ports::sandbox::SandboxRunner for UnconfiguredRunner {
 
     async fn delete_instance(
         &self,
-        _instance: &litellm_ports::sandbox::InstanceId,
+        _instance: &litellm_domain::ids::InstanceId,
     ) -> Result<(), litellm_ports::sandbox::RunnerError> {
         Err(litellm_ports::sandbox::RunnerError::Unavailable)
     }
@@ -416,7 +416,7 @@ impl litellm_ports::sandbox::SandboxRunner for UnconfiguredRunner {
 
     async fn bridge_client(
         &self,
-        _instance: &litellm_ports::sandbox::InstanceId,
+        _instance: &litellm_domain::ids::InstanceId,
     ) -> Result<litellm_ports::sandbox::BridgeEndpoint, litellm_ports::sandbox::RunnerError> {
         Err(litellm_ports::sandbox::RunnerError::Unavailable)
     }

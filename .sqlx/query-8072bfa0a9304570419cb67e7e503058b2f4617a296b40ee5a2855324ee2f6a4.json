@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(\n                       (SELECT o.policy FROM tool_policy_overrides o\n                          JOIN tools t ON t.id = o.tool_id\n                         WHERE t.mcp_tool_id = $1 AND o.key_id = $2),\n                       (SELECT o.policy FROM tool_policy_overrides o\n                          JOIN tools t ON t.id = o.tool_id\n                         WHERE t.mcp_tool_id = $1 AND o.team_id = $3),\n                       (SELECT p.policy FROM tool_policies p\n                          JOIN tools t ON t.id = p.tool_id\n                         WHERE t.mcp_tool_id = $1)\n                   ) AS \"policy?\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "policy?",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8072bfa0a9304570419cb67e7e503058b2f4617a296b40ee5a2855324ee2f6a4"
+}
