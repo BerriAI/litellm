@@ -87,6 +87,7 @@ from litellm.constants import (
     DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL,
     DEFAULT_SHARED_HEALTH_CHECK_TTL,
     DEFAULT_SLACK_ALERTING_THRESHOLD,
+    DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS,
     GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS,
     INTERNAL_CALLBACK_NAMES,
     LANGFUSE_SHUTDOWN_FLUSH_TIMEOUT_MILLIS,
@@ -553,6 +554,8 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     ProxyBaseLLMRequestProcessing,
     _is_azure_model_router_request,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _should_return_raw_model_name,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    arm_disconnect_drain,
+    bill_detached_stream_drains_on_shutdown,
     close_guarded_stream,
     create_response,
     is_azure_model_router_request,
@@ -2227,6 +2230,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                     GracefulShutdownManager.start_shutdown()
                     await GracefulShutdownManager.wait_for_drain()
         finally:
+            await bill_detached_stream_drains_on_shutdown(
+                max(DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS, GracefulShutdownManager.remaining(5.0))
+            )
             # Shutdown event - close shared aiohttp session
             if shared_aiohttp_session is not None:
                 try:
@@ -2819,7 +2825,7 @@ async def otel_unhandled_exception_handler(request: Request, exc: Exception):
 
 
 async def _unhandled_exception_response(request: Request, exc: Exception) -> Response:
-    if PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(exc):
+    if PrismaDBExceptionHandler.is_database_outage_in_chain(exc):
         verbose_proxy_logger.warning("Database unavailable during request: %s", type(exc).__name__)
         return await openai_exception_handler(
             request=request, exc=PrismaDBExceptionHandler.service_unavailable_proxy_exception(exc)
@@ -2894,6 +2900,33 @@ def _get_cors_config(
 
 
 origins, allow_cors_credentials = _get_cors_config()
+
+
+def _restructure_ui_html_files(ui_root: str) -> None:
+    """Ensure each exported HTML route is available as <route>/index.html."""
+
+    for current_root, _, files in os.walk(ui_root):
+        rel_root = os.path.relpath(current_root, ui_root)
+        first_segment = "" if rel_root == "." else rel_root.split(os.sep)[0]
+
+        # Ignore Next.js asset directories
+        if first_segment in {"_next", "litellm-asset-prefix"}:
+            continue
+
+        for filename in files:
+            if not filename.endswith(".html") or filename == "index.html":
+                continue
+
+            file_path = os.path.join(current_root, filename)
+            target_dir = os.path.splitext(file_path)[0]
+            target_path = os.path.join(target_dir, "index.html")
+
+            os.makedirs(target_dir, exist_ok=True)
+            try:
+                os.replace(file_path, target_path)
+            except FileNotFoundError:
+                # Another process may have already moved this file.
+                continue
 
 
 # get current directory
@@ -3140,32 +3173,6 @@ try:
     # print(f"mounted _next at {server_root_path}/ui/_next")
 
     app.mount("/ui", StaticFiles(directory=ui_path, html=True), name="ui")
-
-    def _restructure_ui_html_files(ui_root: str) -> None:
-        """Ensure each exported HTML route is available as <route>/index.html."""
-
-        for current_root, _, files in os.walk(ui_root):
-            rel_root = os.path.relpath(current_root, ui_root)
-            first_segment = "" if rel_root == "." else rel_root.split(os.sep)[0]
-
-            # Ignore Next.js asset directories
-            if first_segment in {"_next", "litellm-asset-prefix"}:
-                continue
-
-            for filename in files:
-                if not filename.endswith(".html") or filename == "index.html":
-                    continue
-
-                file_path = os.path.join(current_root, filename)
-                target_dir = os.path.splitext(file_path)[0]
-                target_path = os.path.join(target_dir, "index.html")
-
-                os.makedirs(target_dir, exist_ok=True)
-                try:
-                    os.replace(file_path, target_path)
-                except FileNotFoundError:
-                    # Another process may have already moved this file.
-                    continue
 
     # Handle HTML file restructuring
     # Only restructure if:
@@ -10767,6 +10774,7 @@ async def async_data_generator(
     verbose_proxy_logger.debug("inside generator")
     stream_completed = False
     client_disconnected = False
+    arm_disconnect_drain(response)
     error_state: Final = ResponsesStreamErrorState() if responses_stream_errors else None
     ends_with_openai_done: Final = not responses_stream_errors and not request_data.get(
         "_litellm_skip_openai_stream_done"
@@ -17956,7 +17964,7 @@ def _sort_models(
 
     Args:
         all_models: List of models to sort
-        sort_by: Field to sort by (model_name, created_at, updated_at, costs, status)
+        sort_by: Field to sort by (model_name, created_at, updated_at, costs, status, id)
         sort_order: Sort order (asc or desc)
 
     Returns:
@@ -17965,6 +17973,7 @@ def _sort_models(
     if not sort_by or sort_by not in [
         "model_name",
         "created_at",
+        "id",
         "updated_at",
         "costs",
         "status",
@@ -17989,16 +17998,12 @@ def _sort_models(
             return _lowered(model.get("model_name", ""))
 
         elif sort_by == "created_at":
-            created_at: Final = model_info.get("created_at")
-            normalized_dt = _normalize_datetime_for_sorting(created_at)
-            if normalized_dt is None:
-                # Put None values at the end for asc, at the start for desc
-                return (
-                    datetime.max.replace(tzinfo=timezone.utc)
-                    if not reverse
-                    else datetime.min.replace(tzinfo=timezone.utc)
-                )
-            return normalized_dt
+            created_at: Final = _normalize_datetime_for_sorting(model_info.get("created_at"))
+            missing_date: Final = datetime.min if reverse else datetime.max
+            return created_at or missing_date.replace(tzinfo=timezone.utc), str(model_info.get("id") or "")
+
+        elif sort_by == "id":
+            return str(model_info.get("id") or "")
 
         elif sort_by == "updated_at":
             updated_at: Final = model_info.get("updated_at")
@@ -18413,7 +18418,7 @@ async def model_info_v2(
     ),
     sortBy: str | None = fastapi.Query(
         None,
-        description="Field to sort by. Options: model_name, created_at, updated_at, costs, status",
+        description="Field to sort by. Options: model_name, created_at, updated_at, costs, status, id",
     ),
     sortOrder: str | None = fastapi.Query(
         "asc",
@@ -18460,7 +18465,7 @@ async def model_info_v2(
         modelId: Return a single deployment by LiteLLM model id.
         use_stored_params: With modelId, return only persisted litellm_params keys, retaining normal redaction.
         teamId: Filter to models with direct access or team membership for this team id.
-        sortBy / sortOrder: Sort by model_name, created_at, updated_at, costs, or status.
+        sortBy / sortOrder: Sort by model_name, created_at, updated_at, costs, status, or id (deployment ID).
         blocked: Filter by routing status (false = active, true = paused).
         access_group: Only return deployments in this model access group.
         wildcard_only: Only return deployments whose `model_name` contains `*`.
@@ -21062,8 +21067,7 @@ async def get_favicon():
         resolve_validated_local_image_path,
     )
 
-    current_dir: Final = os.path.dirname(os.path.abspath(__file__))
-    default_favicon: Final = os.path.join(current_dir, "_experimental", "out", "favicon.ico")
+    default_favicon: Final = os.path.join(ui_path, "favicon.ico")
 
     favicon_url: Final = os.getenv("LITELLM_FAVICON_URL", "")
 

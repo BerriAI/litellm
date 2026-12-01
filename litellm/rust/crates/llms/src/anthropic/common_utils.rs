@@ -697,7 +697,7 @@ pub fn strip_billing_metadata_from_system(
 }
 
 /// Blocks carrying another provider's encrypted reasoning go, and a message left with no blocks
-/// goes with them, as main's native route strips them.
+/// goes with them, as Python's native route strips them.
 pub fn strip_encrypted_reasoning_blocks(messages: Vec<Message>) -> Vec<Message> {
     retain_blocks(messages, |_, block| !is_encrypted_reasoning_block(block))
 }

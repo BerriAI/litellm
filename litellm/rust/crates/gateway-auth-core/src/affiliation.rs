@@ -13,7 +13,6 @@ use crate::{
 #[derive(Clone, Debug, PartialEq)]
 pub struct Affiliation<R: Rows> {
     pub holder: Holder<R>,
-    /// Only a JWT's for now: the key path reads no organization.
     pub org: Option<Named<R::Org>>,
     pub project: Option<Named<R::Project>>,
 }
@@ -35,7 +34,7 @@ pub enum Holder<R: Rows> {
     Nobody,
     User(Named<R::User>),
     Team(Team<R>),
-    /// `membership` is the user's row in `team`, which only a JWT reads for now.
+    /// `membership` is the user's stored membership in `team`, if there is one.
     Member {
         user: Named<R::User>,
         team: Team<R>,
