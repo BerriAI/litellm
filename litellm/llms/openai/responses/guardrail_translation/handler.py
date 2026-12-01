@@ -845,10 +845,6 @@ def _has_answer_stream_text(responses_so_far: Sequence[object]) -> bool:
     return any(_carries_stream_text(event) and not _is_reasoning_event(event) for event in responses_so_far)
 
 
-def _reads_like_a_dict(chunk: object) -> bool:
-    return hasattr(chunk, "get")
-
-
 def _envelope_has_reasoning_text(chunk: object) -> bool:
     outputs: Final = stream_item_items(stream_item_field(chunk, "response"), "output")
     return any(_reasoning_output_texts(item, output_index) for output_index, item in enumerate(outputs))
@@ -1854,10 +1850,11 @@ class OpenAIResponsesHandler(BaseTranslation):
         if not responses_so_far:
             return responses_so_far
 
-        final_chunk: Final = responses_so_far[-1]
+        unchecked_final_chunk: Final = responses_so_far[-1]
+        final_chunk: Final[object] = unchecked_final_chunk
         # Accept both plain dicts and Pydantic models (BaseLiteLLMOpenAIResponseObject
         # exposes a .get() shim, so all the .get() calls below work for both).
-        if not _reads_like_a_dict(final_chunk):
+        if not has_attributes(final_chunk, _StreamEventFields, "get"):
             return responses_so_far
 
         # ------------------------------------------------------------------ #
@@ -1867,7 +1864,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         # string fallback when the envelope yields nothing to check.          #
         # ------------------------------------------------------------------ #
         if final_chunk.get("type") in _TERMINAL_ENVELOPE_EVENT_TYPES:
-            response_obj: Final[ResponseOutputEnvelope] = final_chunk.get("response") or {}
+            response_obj: Final[ResponseOutputEnvelope] = unchecked_final_chunk.get("response") or {}
             outputs: Final[Sequence[object]] = (
                 (response_obj.get("output") or []) if hasattr(response_obj, "get") else []
             )
@@ -2032,9 +2029,10 @@ class OpenAIResponsesHandler(BaseTranslation):
         string_so_far: Final = self.get_streaming_string_so_far(responses_so_far)
         if string_so_far:
             fallback_inputs: Final = GenericGuardrailAPIInputs(texts=[string_so_far])
-            response_model = (
-                final_chunk.get("response", {}).get("model") if isinstance(final_chunk.get("response"), dict) else None
+            fallback_response: Final[ResponseOutputEnvelope] = (
+                unchecked_final_chunk.get("response", {}) if isinstance(final_chunk.get("response"), dict) else {}
             )
+            response_model = fallback_response.get("model")
             if response_model:
                 fallback_inputs["model"] = response_model
             fallback_outputs: Final = await guardrail_to_apply.apply_guardrail(
