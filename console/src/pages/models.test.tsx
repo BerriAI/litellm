@@ -82,7 +82,7 @@ describe('models', () => {
           idempotencyKey: crypto.randomUUID(),
         })
       ).data.id;
-    const global = await made('global-group-for-org-admin');
+    const globalGroup = await made('global-group-for-org-admin');
     await made('private-group-of-org', gateway.org_admin.org_id);
     cleanup();
     clearBrowserCookies();
@@ -93,13 +93,13 @@ describe('models', () => {
     const listed = await items('/admin/v1/model-groups');
     for (const item of listed) expect([null, gateway.org_admin.org_id]).toContain(item.owner_org_id ?? null);
     // A global group is read-only to an organization administrator: the gateway refuses the write.
-    const refused = await request('DELETE', `/admin/v1/model-groups/${global}`).catch((error: unknown) => error);
+    const refused = await request('DELETE', `/admin/v1/model-groups/${globalGroup}`).catch((error: unknown) => error);
     expect([403, 404]).toContain((refused as { status?: number }).status);
     cleanup();
     clearBrowserCookies();
     const again = wire();
     await signIn(again.admin);
-    expect((await items('/admin/v1/model-groups')).some((item) => item.id === global)).toBe(true);
+    expect((await items('/admin/v1/model-groups')).some((item) => item.id === globalGroup)).toBe(true);
   });
 
   it('pages_models::api_reference_renders_documents_as_text_with_no_remote_assets', async () => {
