@@ -16,6 +16,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
+from litellm._uuid import uuid
 from litellm.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
@@ -94,6 +95,19 @@ _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.Cont
 _guardrail_evaluation_observer: Final[
     contextvars.ContextVar[Callable[[StandardLoggingGuardrailInformation], None] | None]
 ] = contextvars.ContextVar("litellm_guardrail_evaluation_observer", default=None)
+
+
+class _GuardrailEvaluation(dict[str, object]):
+    __slots__ = ("evaluation_id",)
+
+    def __init__(self, fields: Mapping[str, object]) -> None:
+        super().__init__(fields)
+        self.evaluation_id: Final = str(uuid.uuid4())
+
+
+def guardrail_evaluation_identity(entry: Mapping[str, object]) -> str | int:
+    # The slot survives deepcopy without becoming part of the logging payload.
+    return entry.evaluation_id if isinstance(entry, _GuardrailEvaluation) else id(entry)
 
 
 @contextlib.contextmanager
@@ -1738,23 +1752,27 @@ class CustomGuardrail(CustomLogger):
             masked_entity_count=masked_entity_count,
             **(tracing_detail or {}),
         )
+        evaluation: Final = cast(  # cast-ok: the dict subclass preserves the TypedDict's keys and values
+            StandardLoggingGuardrailInformation,
+            _GuardrailEvaluation(slg),
+        )
 
         def _append_guardrail_info(container: dict[str, object]) -> None:
             key: Final = "standard_logging_guardrail_information"
             existing: Final = container.get(key)
             if existing is None:
-                container[key] = [slg]
+                container[key] = [evaluation]
             elif isinstance(existing, list):
-                existing.append(slg)
+                existing.append(evaluation)
             else:
                 # should not happen
-                container[key] = [existing, slg]
+                container[key] = [existing, evaluation]
 
         _, metadata_bucket = get_or_create_metadata_bucket(request_data)
         _append_guardrail_info(metadata_bucket)
         observer: Final = _guardrail_evaluation_observer.get()
         if observer is not None:
-            observer(slg)
+            observer(evaluation)
         _sync_guardrail_info_to_logging_obj(request_data, request_data.get("litellm_logging_obj"))
 
         _guardrail_self_recorded.set(True)

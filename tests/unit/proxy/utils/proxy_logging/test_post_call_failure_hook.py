@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from copy import deepcopy
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final
@@ -1234,6 +1235,7 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
         pytest.param(True, None, "keep", [("local-block", 2, 2)], id="enable-error-logs"),
         pytest.param(True, None, "enrich", [("canonical-block", 2, 2)], id="enable-error-logs-and-set-guardrail-id"),
         pytest.param(True, "old-id", "enrich", [("canonical-block", 2, 2)], id="replace-guardrail-id"),
+        pytest.param(True, "old-id", "copy", [("canonical-block", 2, 2)], id="replace-copied-guardrail-id"),
         pytest.param(
             True,
             "local-block",
@@ -1247,6 +1249,7 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
 async def test_failure_callback_preserves_monitor_blocks(
     proxy_logging, make_user_api_key_auth, monkeypatch, enable_error_logs, original_id, callback, expected_counts
 ):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.proxy import proxy_server
     from litellm.proxy.guardrails import usage_tracking
     from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
@@ -1255,17 +1258,19 @@ async def test_failure_callback_preserves_monitor_blocks(
     class UpdateFailure(CustomLogger):
         async def async_post_call_failure_hook(self, request_data, **kwargs):
             evaluations = request_data["metadata"]["standard_logging_guardrail_information"]
-            if callback == "enrich":
+            if callback == "copy":
+                evaluations[:] = deepcopy(evaluations)
+            if callback in {"enrich", "copy"}:
                 for evaluation in evaluations:
                     evaluation["guardrail_id"] = "canonical-block"
             elif callback == "replace":
-                evaluations[:] = [
-                    {
-                        "guardrail_name": "local-block",
-                        "guardrail_status": "guardrail_intervened",
-                        "guardrail_id": "canonical-block",
-                    }
-                ]
+                evaluations.clear()
+                guardrail.add_standard_logging_guardrail_information_to_request_data(
+                    guardrail_json_response={},
+                    request_data=request_data,
+                    guardrail_status="guardrail_intervened",
+                    tracing_detail={"guardrail_id": "canonical-block"},
+                )
             elif callback == "clear":
                 evaluations.clear()
             if enable_error_logs:
@@ -1291,17 +1296,16 @@ async def test_failure_callback_preserves_monitor_blocks(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": "blocked"}],
         litellm_call_id="blocked-during-error-log-reload",
-        metadata={
-            "standard_logging_guardrail_information": [
-                {
-                    "guardrail_name": "local-block",
-                    "guardrail_status": "guardrail_intervened",
-                    **({"guardrail_id": original_id} if original_id else {}),
-                }
-                for _ in range(2)
-            ]
-        },
+        metadata={},
     )
+    guardrail = CustomGuardrail(guardrail_name="local-block")
+    for _ in range(2):
+        guardrail.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={},
+            request_data=request,
+            guardrail_status="guardrail_intervened",
+            tracing_detail={"guardrail_id": original_id} if original_id else None,
+        )
     request["litellm_logging_obj"] = logging_obj
 
     await proxy_logging.post_call_failure_hook(

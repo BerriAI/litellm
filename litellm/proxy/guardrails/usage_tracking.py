@@ -18,6 +18,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
+from litellm.integrations.custom_guardrail import guardrail_evaluation_identity
 from litellm.litellm_core_utils.core_helpers import as_object_list, require_attributes
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import billed_guardrail_cost_by_unit
 from litellm.proxy.db.exception_handler import db_write_never_sent, prisma_parser_failed_on_unreachable_database
@@ -600,10 +601,10 @@ def covered_guardrail_actions(
     current: Sequence[Mapping[str, object]],
 ) -> tuple[tuple[str, str], ...]:
     kept: Final = Counter(spend_log_guardrail_actions(payload))
-    original_actions: Final = {id(entry): action for entry, action in before}
+    original_actions: Final = {guardrail_evaluation_identity(entry): action for entry, action in before}
     replaced: Final[list[tuple[str, str]]] = []  # mutable-ok: collect matched occurrences in one pass
     for entry, action in guardrail_metric_snapshots(current):
-        original = original_actions.get(id(entry))
+        original = original_actions.get(guardrail_evaluation_identity(entry))
         if original is None or original == action:
             continue
         if original[1] == action[1] and kept[action] > 0:

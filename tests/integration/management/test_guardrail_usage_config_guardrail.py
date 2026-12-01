@@ -336,6 +336,16 @@ logger = EnableErrorLogs()
                     {"model": model, "messages": [{"role": "user", "content": prompt}]},
                 )
                 assert response.status_code == 400 and guardrail in response.text, response.text
+                if error_log_reload == "enable" and guardrail == "input-filter":
+                    eventually(
+                        lambda: read_rows(
+                            'SELECT status FROM "LiteLLM_SpendLogs" WHERE model_group = %s',
+                            (model,),
+                            database_url=database_url,
+                        ),
+                        lambda rows: rows == [{"status": "failure"}],
+                        seconds=35,
+                    )
 
             overview: Final = eventually(
                 lambda: proxy.get("/guardrails/usage/overview", window),

@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import Counter
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -2176,14 +2177,21 @@ async def record_suppressed_failure_guardrail_metrics(
         yield
         return
     recorded: Final = recorded_guardrail_information(request) if request_evaluations is None else request_evaluations
-    recorded_ids: Final = frozenset(map(id, recorded))
+    recorded_ids: Final = Counter(map(id, recorded))
     try:
         before = guardrail_metric_snapshots(recorded)
     except (AttributeError, TypeError, ValueError):
         verbose_proxy_logger.warning("Skipped malformed guardrail evaluations for the Guardrails Monitor")
         before = ()
     actions: Final = tuple(snapshot.action for snapshot in before) if recorded else _snapshot_guardrail_actions(entries)
-    raw_actions: Final = _snapshot_guardrail_actions(tuple(entry for entry in raw if id(entry) not in recorded_ids))
+    raw_only: Final[list[StandardLoggingGuardrailInformation]] = []  # mutable-ok: consume overlapping occurrences
+    for entry in raw:
+        entry_id = id(entry)
+        if recorded_ids[entry_id] > 0:
+            recorded_ids[entry_id] -= 1
+        else:
+            raw_only.append(entry)
+    raw_actions: Final = _snapshot_guardrail_actions(raw_only)
     kept: Final = _KeptFailureGuardrailEvaluations(call_id if isinstance(call_id, str) else "", before)
     token: Final = _kept_failure_spend_log.set(kept if kept.call_id else None)
     try:
