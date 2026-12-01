@@ -4094,7 +4094,7 @@
     "default_model_placeholder": "gpt-3.5-turbo"
   },
   {
-    "provider": "ZoomAI",
+    "provider": "ZOOM_AI",
     "provider_display_name": "Zoom AI Services",
     "litellm_provider": "zoom_ai",
     "credential_fields": [
