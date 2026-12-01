@@ -4727,7 +4727,11 @@ all_litellm_params = [  # rebind-ok: two star imports in litellm/__init__.py re-
 
 
 def is_litellm_owned_kwarg(name: str) -> bool:
-    return name in all_litellm_params or name.startswith(INTERNAL_KWARG_PREFIX)
+    return (
+        name in all_litellm_params
+        or name.startswith(INTERNAL_KWARG_PREFIX)
+        or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(name) is not None
+    )
 
 
 class KeyGenerationConfig(TypedDict, total=False):
