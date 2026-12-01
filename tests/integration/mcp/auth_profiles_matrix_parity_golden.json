@@ -1,0 +1,2018 @@
+{
+ "delegate-flag:catalog-listing": {
+  "responses": [
+   {
+    "body": "{\"alias\": \"<ALIAS>\", \"allow_all_keys\": false, \"allowed_tools\": [], \"approval_status\": \"active\", \"args\": [], \"audience\": null, \"auth_type\": \"oauth2\", \"authorization_url\": null, \"available_on_public_internet\": true, \"byok_api_key_help_url\": null, \"byok_description\": [], \"command\": null, \"connected_app_reachable\": null, \"created_by\": \"default_user_id\", \"credentials\": null, \"dcr_bridge\": null, \"delegate_auth_to_upstream\": true, \"description\": null, \"env\": {}, \"env_vars\": [], \"events\": null, \"extra_headers\": [], \"has_user_credential\": null, \"instructions\": null, \"is_byok\": false, \"is_config\": false, \"issuer\": null, \"max_concurrent_requests\": null, \"mcp_access_groups\": [], \"mcp_info\": {\"is_public\": false, \"is_public_explicit\": false}, \"oauth2_flow\": \"authorization_code\", \"oauth_passthrough\": false, \"per_server_oauth_discovery\": false, \"pinned_tools\": null, \"registration_url\": null, \"review_notes\": null, \"reviewed_at\": null, \"rpm\": null, \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\", \"source_url\": null, \"spec_path\": null, \"static_headers\": {}, \"subject_token_type\": null, \"submitted_at\": null, \"submitted_by\": null, \"teams\": [], \"timeout\": null, \"token_exchange_endpoint\": null, \"token_exchange_profile\": null, \"token_url\": null, \"tool_name_to_description\": {}, \"tool_name_to_display_name\": {}, \"transport\": \"http\", \"updated_by\": \"default_user_id\", \"url\": \"http://<LOCAL>/mcp\"}",
+    "status": 200,
+    "step": "server",
+    "www-authenticate": ""
+   },
+   {
+    "body": "[{\"server_id\": \"<ALIAS>\", \"status\": \"unknown\"}]",
+    "status": 200,
+    "step": "health",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "delegate-flag:connect-challenge": {
+  "responses": [
+   {
+    "body": "{\"detail\": \"OAuth metadata discovery returned incomplete metadata for MCP server '<ALIAS>'\"}",
+    "status": 503,
+    "step": "anonymous initialize",
+    "www-authenticate": ""
+   },
+   {
+    "body": "{\"authorization_servers\": [\"http://<LOCAL>/<ALIAS>\"], \"resource\": \"http://<LOCAL>/<ALIAS>/mcp\", \"scopes_supported\": []}",
+    "status": 200,
+    "step": "discovery",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "delegate-flag:mcp-resources-prompts": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"internal\"}}},\"resources\":[]}}\r\n\r\n",
+    "status": 200,
+    "step": "resources/list",
+    "www-authenticate": ""
+   },
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"internal\"}}},\"prompts\":[]}}\r\n\r\n",
+    "status": 200,
+    "step": "prompts/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "delegate-flag:mcp-tools-call": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"text\":\"Error: Tool 'add' not found\",\"type\":\"text\"}],\"isError\":true}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "delegate-flag:mcp-tools-list": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"Every MCP server in scope failed to list tools\",\"data\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"internal\",\"http_status\":503}}}}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "delegate-flag:rest-tools-call": {
+  "responses": [
+   {
+    "body": "{\"detail\": {\"error\": \"internal_server_error\", \"message\": \"An unexpected error occurred: Tool add not found\"}}",
+    "status": 500,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "delegate-flag:rest-tools-list": {
+  "responses": [
+   {
+    "body": "{\"detail\": {\"error\": \"internal\", \"message\": \"Failed to list tools from server <ALIAS>\"}}",
+    "status": 500,
+    "step": "rest list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "delegate-flag:upstream-401-retry": {
+  "responses": [
+   {
+    "body": "{\"detail\": {\"error\": \"internal_server_error\", \"message\": \"An unexpected error occurred: Tool add not found\"}}",
+    "status": 500,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "id-jag:catalog-listing": {
+  "responses": [
+   {
+    "body": "{\"alias\": \"<ALIAS>\", \"allow_all_keys\": false, \"allowed_tools\": [], \"approval_status\": \"active\", \"args\": [], \"audience\": \"urn:p1:peer\", \"auth_type\": \"oauth2_id_jag\", \"authorization_url\": null, \"available_on_public_internet\": true, \"byok_api_key_help_url\": null, \"byok_description\": [], \"command\": null, \"connected_app_reachable\": null, \"created_by\": \"default_user_id\", \"credentials\": null, \"dcr_bridge\": null, \"delegate_auth_to_upstream\": false, \"description\": null, \"env\": {}, \"env_vars\": [], \"events\": null, \"extra_headers\": [], \"has_user_credential\": null, \"instructions\": null, \"is_byok\": false, \"is_config\": false, \"issuer\": null, \"max_concurrent_requests\": null, \"mcp_access_groups\": [], \"mcp_info\": {\"is_public\": false, \"is_public_explicit\": false}, \"oauth2_flow\": null, \"oauth_passthrough\": false, \"per_server_oauth_discovery\": false, \"pinned_tools\": null, \"registration_url\": null, \"review_notes\": null, \"reviewed_at\": null, \"rpm\": null, \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\", \"source_url\": null, \"spec_path\": null, \"static_headers\": {}, \"subject_token_type\": null, \"submitted_at\": null, \"submitted_by\": null, \"teams\": [], \"timeout\": null, \"token_exchange_endpoint\": \"http://<LOCAL>/token\", \"token_exchange_profile\": null, \"token_url\": null, \"tool_name_to_description\": {}, \"tool_name_to_display_name\": {}, \"transport\": \"http\", \"updated_by\": \"default_user_id\", \"url\": \"http://<LOCAL>/mcp\"}",
+    "status": 200,
+    "step": "server",
+    "www-authenticate": ""
+   },
+   {
+    "body": "[{\"server_id\": \"<ALIAS>\", \"status\": \"unknown\"}]",
+    "status": 200,
+    "step": "health",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "id-jag:connect-challenge": {
+  "responses": [
+   {
+    "body": "{\"detail\": \"Authentication Error, Malformed API Key passed in. Ensure Key has `Bearer ` prefix.\"}",
+    "status": 401,
+    "step": "anonymous initialize",
+    "www-authenticate": ""
+   },
+   {
+    "body": "{\"detail\": \"MCP server '<ALIAS>' is not an OAuth-protected resource\"}",
+    "status": 404,
+    "step": "discovery",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "id-jag:mcp-resources-prompts": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"internal\"}}},\"resources\":[]}}\r\n\r\n",
+    "status": 200,
+    "step": "resources/list",
+    "www-authenticate": ""
+   },
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"internal\"}}},\"prompts\":[]}}\r\n\r\n",
+    "status": 200,
+    "step": "prompts/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "id-jag:mcp-tools-call": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"text\":\"Error: Tool 'add' not found\",\"type\":\"text\"}],\"isError\":true}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "id-jag:mcp-tools-list": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"Every MCP server in scope failed to list tools\",\"data\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"internal\",\"http_status\":500}}}}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "id-jag:rest-tools-call": {
+  "responses": [
+   {
+    "body": "{\"detail\": {\"error\": \"internal_server_error\", \"message\": \"An unexpected error occurred: Tool add not found\"}}",
+    "status": 500,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "id-jag:rest-tools-list": {
+  "responses": [
+   {
+    "body": "{\"detail\": {\"error\": \"internal\", \"message\": \"Failed to list tools from server <ALIAS>\"}}",
+    "status": 500,
+    "step": "rest list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "id-jag:upstream-401-retry": {
+  "responses": [
+   {
+    "body": "{\"detail\": {\"error\": \"internal_server_error\", \"message\": \"An unexpected error occurred: Tool add not found\"}}",
+    "status": 500,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "none:catalog-listing": {
+  "responses": [
+   {
+    "body": "{\"alias\": \"<ALIAS>\", \"allow_all_keys\": false, \"allowed_tools\": [], \"approval_status\": \"active\", \"args\": [], \"audience\": null, \"auth_type\": null, \"authorization_url\": null, \"available_on_public_internet\": true, \"byok_api_key_help_url\": null, \"byok_description\": [], \"command\": null, \"connected_app_reachable\": null, \"created_by\": \"default_user_id\", \"credentials\": null, \"dcr_bridge\": null, \"delegate_auth_to_upstream\": false, \"description\": null, \"env\": {}, \"env_vars\": [], \"events\": null, \"extra_headers\": [], \"has_user_credential\": null, \"instructions\": null, \"is_byok\": false, \"is_config\": false, \"issuer\": null, \"max_concurrent_requests\": null, \"mcp_access_groups\": [], \"mcp_info\": {\"is_public\": false, \"is_public_explicit\": false}, \"oauth2_flow\": null, \"oauth_passthrough\": false, \"per_server_oauth_discovery\": false, \"pinned_tools\": null, \"registration_url\": null, \"review_notes\": null, \"reviewed_at\": null, \"rpm\": null, \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\", \"source_url\": null, \"spec_path\": null, \"static_headers\": {}, \"subject_token_type\": null, \"submitted_at\": null, \"submitted_by\": null, \"teams\": [], \"timeout\": null, \"token_exchange_endpoint\": null, \"token_exchange_profile\": null, \"token_url\": null, \"tool_name_to_description\": {}, \"tool_name_to_display_name\": {}, \"transport\": \"http\", \"updated_by\": \"default_user_id\", \"url\": \"http://<LOCAL>/mcp\"}",
+    "status": 200,
+    "step": "server",
+    "www-authenticate": ""
+   },
+   {
+    "body": "[{\"server_id\": \"<ALIAS>\", \"status\": \"healthy\"}]",
+    "status": 200,
+    "step": "health",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {},
+    "method": "initialize"
+   },
+   {
+    "credentials": {},
+    "method": "notifications/initialized"
+   }
+  ]
+ },
+ "none:connect-challenge": {
+  "responses": [
+   {
+    "body": "{\"detail\": {\"error\": \"authentication_required\", \"message\": \"Authenticate with the gateway to use the MCP endpoint.\"}}",
+    "status": 401,
+    "step": "anonymous initialize",
+    "www-authenticate": "Bearer resource_metadata=\"http://<LOCAL>/.well-known/oauth-protected-resource/<ALIAS>/mcp\""
+   },
+   {
+    "body": "{\"authorization_servers\": [\"http://<LOCAL>/mcp\"], \"resource\": \"http://<LOCAL>/<ALIAS>/mcp\", \"scopes_supported\": []}",
+    "status": 200,
+    "step": "discovery",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "none:mcp-resources-prompts": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resources\":[{\"description\":\"\",\"mimeType\":\"text/plain\",\"name\":\"<ALIAS>-status\",\"uri\":\"status://ready\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "resources/list",
+    "www-authenticate": ""
+   },
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"prompts\":[{\"arguments\":[{\"name\":\"name\",\"required\":true}],\"description\":\"\",\"name\":\"<ALIAS>-greeting\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "prompts/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {},
+    "method": "initialize"
+   },
+   {
+    "credentials": {},
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {},
+    "method": "prompts/list"
+   },
+   {
+    "credentials": {},
+    "method": "resources/list"
+   }
+  ]
+ },
+ "none:mcp-tools-call": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"text\":\"5\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"result\":5}}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {},
+    "method": "initialize"
+   },
+   {
+    "credentials": {},
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {},
+    "method": "tools/call"
+   },
+   {
+    "credentials": {},
+    "method": "tools/list"
+   }
+  ]
+ },
+ "none:mcp-tools-list": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"ok\",\"tool_count\":8}}},\"tools\":[{\"description\":\"Add two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"addArguments\"},\"name\":\"<ALIAS>-add\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"addOutput\"}},{\"description\":\"Multiply two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"multiplyArguments\"},\"name\":\"<ALIAS>-multiply\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"multiplyOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{},\"type\":\"object\",\"title\":\"failArguments\"},\"name\":\"<ALIAS>-fail\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"failOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"seconds\":{\"title\":\"Seconds\",\"type\":\"number\"}},\"required\":[\"seconds\"],\"type\":\"object\",\"title\":\"slowArguments\"},\"name\":\"<ALIAS>-slow\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"slowOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"steps\":{\"title\":\"Steps\",\"type\":\"integer\"}},\"required\":[\"steps\"],\"type\":\"object\",\"title\":\"progressArguments\"},\"name\":\"<ALIAS>-progress\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"progressOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"prompt\":{\"title\":\"Prompt\",\"type\":\"string\"}},\"required\":[\"prompt\"],\"type\":\"object\",\"title\":\"sampleArguments\"},\"name\":\"<ALIAS>-sample\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"sampleOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"question\":{\"title\":\"Question\",\"type\":\"string\"}},\"required\":[\"question\"],\"type\":\"object\",\"title\":\"elicitArguments\"},\"name\":\"<ALIAS>-elicit\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"elicitOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"elicitation_id\":{\"title\":\"Elicitation Id\",\"type\":\"string\"}},\"required\":[\"elicitation_id\"],\"type\":\"object\",\"title\":\"consentArguments\"},\"name\":\"<ALIAS>-consent\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"consentOutput\"}}]}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {},
+    "method": "initialize"
+   },
+   {
+    "credentials": {},
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {},
+    "method": "tools/list"
+   }
+  ]
+ },
+ "none:rest-tools-call": {
+  "responses": [
+   {
+    "body": "{\"_meta\": null, \"content\": [{\"_meta\": null, \"annotations\": null, \"text\": \"5\", \"type\": \"text\"}], \"isError\": false, \"resultType\": \"complete\", \"structuredContent\": {\"result\": 5}}",
+    "status": 200,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {},
+    "method": "initialize"
+   },
+   {
+    "credentials": {},
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {},
+    "method": "tools/call"
+   },
+   {
+    "credentials": {},
+    "method": "tools/list"
+   }
+  ]
+ },
+ "none:rest-tools-list": {
+  "responses": [
+   {
+    "body": "{\"error\": null, \"message\": \"Successfully retrieved tools\", \"tools\": [{\"_meta\": null, \"annotations\": null, \"description\": \"Add two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"addArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"add\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"addOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"Multiply two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"multiplyArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"multiply\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"multiplyOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {}, \"title\": \"failArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"fail\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"failOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"seconds\": {\"title\": \"Seconds\", \"type\": \"number\"}}, \"required\": [\"seconds\"], \"title\": \"slowArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"slow\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"slowOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"steps\": {\"title\": \"Steps\", \"type\": \"integer\"}}, \"required\": [\"steps\"], \"title\": \"progressArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"progress\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"progressOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"prompt\": {\"title\": \"Prompt\", \"type\": \"string\"}}, \"required\": [\"prompt\"], \"title\": \"sampleArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"sample\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"sampleOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"question\": {\"title\": \"Question\", \"type\": \"string\"}}, \"required\": [\"question\"], \"title\": \"elicitArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"elicit\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"elicitOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"elicitation_id\": {\"title\": \"Elicitation Id\", \"type\": \"string\"}}, \"required\": [\"elicitation_id\"], \"title\": \"consentArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"consent\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"consentOutput\", \"type\": \"object\"}, \"title\": null}]}",
+    "status": 200,
+    "step": "rest list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {},
+    "method": "initialize"
+   },
+   {
+    "credentials": {},
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {},
+    "method": "tools/list"
+   }
+  ]
+ },
+ "none:upstream-401-retry": {
+  "responses": [
+   {
+    "body": "{\"_meta\": null, \"content\": [{\"_meta\": null, \"annotations\": null, \"text\": \"HTTPStatusError: Client error '401 Unauthorized' for url 'http://<LOCAL>/mcp'\\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/401\", \"type\": \"text\"}], \"isError\": true, \"resultType\": \"complete\", \"structuredContent\": null}",
+    "status": 200,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {},
+    "method": "initialize"
+   },
+   {
+    "credentials": {},
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {},
+    "method": "tools/call"
+   },
+   {
+    "credentials": {},
+    "method": "tools/list"
+   }
+  ]
+ },
+ "oauth-delegate:catalog-listing": {
+  "responses": [
+   {
+    "body": "{\"alias\": \"<ALIAS>\", \"allow_all_keys\": false, \"allowed_tools\": [], \"approval_status\": \"active\", \"args\": [], \"audience\": null, \"auth_type\": \"oauth_delegate\", \"authorization_url\": null, \"available_on_public_internet\": true, \"byok_api_key_help_url\": null, \"byok_description\": [], \"command\": null, \"connected_app_reachable\": null, \"created_by\": \"default_user_id\", \"credentials\": null, \"dcr_bridge\": null, \"delegate_auth_to_upstream\": false, \"description\": null, \"env\": {}, \"env_vars\": [], \"events\": null, \"extra_headers\": [], \"has_user_credential\": null, \"instructions\": null, \"is_byok\": false, \"is_config\": false, \"issuer\": null, \"max_concurrent_requests\": null, \"mcp_access_groups\": [], \"mcp_info\": {\"is_public\": false, \"is_public_explicit\": false}, \"oauth2_flow\": null, \"oauth_passthrough\": false, \"per_server_oauth_discovery\": false, \"pinned_tools\": null, \"registration_url\": null, \"review_notes\": null, \"reviewed_at\": null, \"rpm\": null, \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\", \"source_url\": null, \"spec_path\": null, \"static_headers\": {}, \"subject_token_type\": null, \"submitted_at\": null, \"submitted_by\": null, \"teams\": [], \"timeout\": null, \"token_exchange_endpoint\": null, \"token_exchange_profile\": null, \"token_url\": null, \"tool_name_to_description\": {}, \"tool_name_to_display_name\": {}, \"transport\": \"http\", \"updated_by\": \"default_user_id\", \"url\": \"http://<LOCAL>/mcp\"}",
+    "status": 200,
+    "step": "server",
+    "www-authenticate": ""
+   },
+   {
+    "body": "[{\"server_id\": \"<ALIAS>\", \"status\": \"unknown\"}]",
+    "status": 200,
+    "step": "health",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "oauth-delegate:connect-challenge": {
+  "responses": [
+   {
+    "body": "{\"detail\": \"Authentication Error, Malformed API Key passed in. Ensure Key has `Bearer ` prefix.\"}",
+    "status": 401,
+    "step": "anonymous initialize",
+    "www-authenticate": ""
+   },
+   {
+    "body": "{\"detail\": \"Upstream oauth-protected-resource metadata unavailable for MCP server '<ALIAS>'\"}",
+    "status": 502,
+    "step": "discovery",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "oauth-delegate:mcp-resources-prompts": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resources\":[{\"description\":\"\",\"mimeType\":\"text/plain\",\"name\":\"<ALIAS>-status\",\"uri\":\"status://ready\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "resources/list",
+    "www-authenticate": ""
+   },
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"prompts\":[{\"arguments\":[{\"name\":\"name\",\"required\":true}],\"description\":\"\",\"name\":\"<ALIAS>-greeting\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "prompts/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "prompts/list"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "resources/list"
+   }
+  ]
+ },
+ "oauth-delegate:mcp-tools-call": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"text\":\"5\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"result\":5}}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "oauth-delegate:mcp-tools-list": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"ok\",\"tool_count\":8}}},\"tools\":[{\"description\":\"Add two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"addArguments\"},\"name\":\"<ALIAS>-add\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"addOutput\"}},{\"description\":\"Multiply two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"multiplyArguments\"},\"name\":\"<ALIAS>-multiply\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"multiplyOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{},\"type\":\"object\",\"title\":\"failArguments\"},\"name\":\"<ALIAS>-fail\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"failOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"seconds\":{\"title\":\"Seconds\",\"type\":\"number\"}},\"required\":[\"seconds\"],\"type\":\"object\",\"title\":\"slowArguments\"},\"name\":\"<ALIAS>-slow\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"slowOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"steps\":{\"title\":\"Steps\",\"type\":\"integer\"}},\"required\":[\"steps\"],\"type\":\"object\",\"title\":\"progressArguments\"},\"name\":\"<ALIAS>-progress\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"progressOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"prompt\":{\"title\":\"Prompt\",\"type\":\"string\"}},\"required\":[\"prompt\"],\"type\":\"object\",\"title\":\"sampleArguments\"},\"name\":\"<ALIAS>-sample\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"sampleOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"question\":{\"title\":\"Question\",\"type\":\"string\"}},\"required\":[\"question\"],\"type\":\"object\",\"title\":\"elicitArguments\"},\"name\":\"<ALIAS>-elicit\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"elicitOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"elicitation_id\":{\"title\":\"Elicitation Id\",\"type\":\"string\"}},\"required\":[\"elicitation_id\"],\"type\":\"object\",\"title\":\"consentArguments\"},\"name\":\"<ALIAS>-consent\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"consentOutput\"}}]}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "oauth-delegate:rest-tools-call": {
+  "responses": [
+   {
+    "body": "{\"_meta\": null, \"content\": [{\"_meta\": null, \"annotations\": null, \"text\": \"5\", \"type\": \"text\"}], \"isError\": false, \"resultType\": \"complete\", \"structuredContent\": {\"result\": 5}}",
+    "status": 200,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "oauth-delegate:rest-tools-list": {
+  "responses": [
+   {
+    "body": "{\"error\": null, \"message\": \"Successfully retrieved tools\", \"tools\": [{\"_meta\": null, \"annotations\": null, \"description\": \"Add two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"addArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"add\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"addOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"Multiply two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"multiplyArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"multiply\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"multiplyOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {}, \"title\": \"failArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"fail\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"failOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"seconds\": {\"title\": \"Seconds\", \"type\": \"number\"}}, \"required\": [\"seconds\"], \"title\": \"slowArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"slow\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"slowOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"steps\": {\"title\": \"Steps\", \"type\": \"integer\"}}, \"required\": [\"steps\"], \"title\": \"progressArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"progress\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"progressOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"prompt\": {\"title\": \"Prompt\", \"type\": \"string\"}}, \"required\": [\"prompt\"], \"title\": \"sampleArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"sample\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"sampleOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"question\": {\"title\": \"Question\", \"type\": \"string\"}}, \"required\": [\"question\"], \"title\": \"elicitArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"elicit\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"elicitOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"elicitation_id\": {\"title\": \"Elicitation Id\", \"type\": \"string\"}}, \"required\": [\"elicitation_id\"], \"title\": \"consentArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"consent\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"consentOutput\", \"type\": \"object\"}, \"title\": null}]}",
+    "status": 200,
+    "step": "rest list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {},
+    "method": "initialize"
+   },
+   {
+    "credentials": {},
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {},
+    "method": "tools/list"
+   }
+  ]
+ },
+ "oauth-delegate:upstream-401-retry": {
+  "responses": [
+   {
+    "body": "{\"detail\": \"Unauthorized\"}",
+    "status": 401,
+    "step": "rest call",
+    "www-authenticate": "Bearer realm=\"p1\""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-caller-token"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "oauth2-client-credentials:catalog-listing": {
+  "responses": [
+   {
+    "body": "{\"alias\": \"<ALIAS>\", \"allow_all_keys\": false, \"allowed_tools\": [], \"approval_status\": \"active\", \"args\": [], \"audience\": null, \"auth_type\": \"oauth2\", \"authorization_url\": null, \"available_on_public_internet\": true, \"byok_api_key_help_url\": null, \"byok_description\": [], \"command\": null, \"connected_app_reachable\": null, \"created_by\": \"default_user_id\", \"credentials\": null, \"dcr_bridge\": null, \"delegate_auth_to_upstream\": false, \"description\": null, \"env\": {}, \"env_vars\": [], \"events\": null, \"extra_headers\": [], \"has_user_credential\": null, \"instructions\": null, \"is_byok\": false, \"is_config\": false, \"issuer\": null, \"max_concurrent_requests\": null, \"mcp_access_groups\": [], \"mcp_info\": {\"is_public\": false, \"is_public_explicit\": false}, \"oauth2_flow\": \"client_credentials\", \"oauth_passthrough\": false, \"per_server_oauth_discovery\": false, \"pinned_tools\": null, \"registration_url\": null, \"review_notes\": null, \"reviewed_at\": null, \"rpm\": null, \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\", \"source_url\": null, \"spec_path\": null, \"static_headers\": {}, \"subject_token_type\": null, \"submitted_at\": null, \"submitted_by\": null, \"teams\": [], \"timeout\": null, \"token_exchange_endpoint\": null, \"token_exchange_profile\": null, \"token_url\": \"http://<LOCAL>/token\", \"tool_name_to_description\": {}, \"tool_name_to_display_name\": {}, \"transport\": \"http\", \"updated_by\": \"default_user_id\", \"url\": \"http://<LOCAL>/mcp\"}",
+    "status": 200,
+    "step": "server",
+    "www-authenticate": ""
+   },
+   {
+    "body": "[{\"server_id\": \"<ALIAS>\", \"status\": \"unknown\"}]",
+    "status": 200,
+    "step": "health",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "oauth2-client-credentials:connect-challenge": {
+  "responses": [
+   {
+    "body": "{\"detail\": {\"error\": \"authentication_required\", \"message\": \"Authenticate with the gateway to use the MCP endpoint.\"}}",
+    "status": 401,
+    "step": "anonymous initialize",
+    "www-authenticate": "Bearer resource_metadata=\"http://<LOCAL>/.well-known/oauth-protected-resource/<ALIAS>/mcp\""
+   },
+   {
+    "body": "{\"authorization_servers\": [\"http://<LOCAL>/mcp\"], \"resource\": \"http://<LOCAL>/<ALIAS>/mcp\", \"scopes_supported\": []}",
+    "status": 200,
+    "step": "discovery",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "oauth2-client-credentials:mcp-resources-prompts": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resources\":[{\"description\":\"\",\"mimeType\":\"text/plain\",\"name\":\"<ALIAS>-status\",\"uri\":\"status://ready\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "resources/list",
+    "www-authenticate": ""
+   },
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"prompts\":[{\"arguments\":[{\"name\":\"name\",\"required\":true}],\"description\":\"\",\"name\":\"<ALIAS>-greeting\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "prompts/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "prompts/list"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "resources/list"
+   }
+  ]
+ },
+ "oauth2-client-credentials:mcp-tools-call": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"text\":\"5\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"result\":5}}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "oauth2-client-credentials:mcp-tools-list": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"ok\",\"tool_count\":8}}},\"tools\":[{\"description\":\"Add two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"addArguments\"},\"name\":\"<ALIAS>-add\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"addOutput\"}},{\"description\":\"Multiply two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"multiplyArguments\"},\"name\":\"<ALIAS>-multiply\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"multiplyOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{},\"type\":\"object\",\"title\":\"failArguments\"},\"name\":\"<ALIAS>-fail\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"failOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"seconds\":{\"title\":\"Seconds\",\"type\":\"number\"}},\"required\":[\"seconds\"],\"type\":\"object\",\"title\":\"slowArguments\"},\"name\":\"<ALIAS>-slow\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"slowOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"steps\":{\"title\":\"Steps\",\"type\":\"integer\"}},\"required\":[\"steps\"],\"type\":\"object\",\"title\":\"progressArguments\"},\"name\":\"<ALIAS>-progress\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"progressOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"prompt\":{\"title\":\"Prompt\",\"type\":\"string\"}},\"required\":[\"prompt\"],\"type\":\"object\",\"title\":\"sampleArguments\"},\"name\":\"<ALIAS>-sample\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"sampleOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"question\":{\"title\":\"Question\",\"type\":\"string\"}},\"required\":[\"question\"],\"type\":\"object\",\"title\":\"elicitArguments\"},\"name\":\"<ALIAS>-elicit\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"elicitOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"elicitation_id\":{\"title\":\"Elicitation Id\",\"type\":\"string\"}},\"required\":[\"elicitation_id\"],\"type\":\"object\",\"title\":\"consentArguments\"},\"name\":\"<ALIAS>-consent\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"consentOutput\"}}]}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "oauth2-client-credentials:rest-tools-call": {
+  "responses": [
+   {
+    "body": "{\"_meta\": null, \"content\": [{\"_meta\": null, \"annotations\": null, \"text\": \"5\", \"type\": \"text\"}], \"isError\": false, \"resultType\": \"complete\", \"structuredContent\": {\"result\": 5}}",
+    "status": 200,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "oauth2-client-credentials:rest-tools-list": {
+  "responses": [
+   {
+    "body": "{\"error\": null, \"message\": \"Successfully retrieved tools\", \"tools\": [{\"_meta\": null, \"annotations\": null, \"description\": \"Add two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"addArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"add\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"addOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"Multiply two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"multiplyArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"multiply\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"multiplyOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {}, \"title\": \"failArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"fail\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"failOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"seconds\": {\"title\": \"Seconds\", \"type\": \"number\"}}, \"required\": [\"seconds\"], \"title\": \"slowArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"slow\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"slowOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"steps\": {\"title\": \"Steps\", \"type\": \"integer\"}}, \"required\": [\"steps\"], \"title\": \"progressArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"progress\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"progressOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"prompt\": {\"title\": \"Prompt\", \"type\": \"string\"}}, \"required\": [\"prompt\"], \"title\": \"sampleArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"sample\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"sampleOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"question\": {\"title\": \"Question\", \"type\": \"string\"}}, \"required\": [\"question\"], \"title\": \"elicitArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"elicit\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"elicitOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"elicitation_id\": {\"title\": \"Elicitation Id\", \"type\": \"string\"}}, \"required\": [\"elicitation_id\"], \"title\": \"consentArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"consent\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"consentOutput\", \"type\": \"object\"}, \"title\": null}]}",
+    "status": 200,
+    "step": "rest list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "oauth2-client-credentials:upstream-401-retry": {
+  "responses": [
+   {
+    "body": "{\"_meta\": null, \"content\": [{\"_meta\": null, \"annotations\": null, \"text\": \"5\", \"type\": \"text\"}], \"isError\": false, \"resultType\": \"complete\", \"structuredContent\": null}",
+    "status": 200,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-client_credentials"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "oauth2-pkce:catalog-listing": {
+  "responses": [
+   {
+    "body": "{\"alias\": \"<ALIAS>\", \"allow_all_keys\": false, \"allowed_tools\": [], \"approval_status\": \"active\", \"args\": [], \"audience\": null, \"auth_type\": \"oauth2\", \"authorization_url\": \"http://<LOCAL>/authorize\", \"available_on_public_internet\": true, \"byok_api_key_help_url\": null, \"byok_description\": [], \"command\": null, \"connected_app_reachable\": null, \"created_by\": \"default_user_id\", \"credentials\": {\"scopes\": [\"tools.call\"]}, \"dcr_bridge\": null, \"delegate_auth_to_upstream\": false, \"description\": null, \"env\": {}, \"env_vars\": [], \"events\": null, \"extra_headers\": [], \"has_user_credential\": null, \"instructions\": null, \"is_byok\": false, \"is_config\": false, \"issuer\": \"http://<LOCAL>\", \"max_concurrent_requests\": null, \"mcp_access_groups\": [], \"mcp_info\": {\"is_public\": false, \"is_public_explicit\": false}, \"oauth2_flow\": \"authorization_code\", \"oauth_passthrough\": false, \"per_server_oauth_discovery\": false, \"pinned_tools\": null, \"registration_url\": \"http://<LOCAL>/register\", \"review_notes\": null, \"reviewed_at\": null, \"rpm\": null, \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\", \"source_url\": null, \"spec_path\": null, \"static_headers\": {}, \"subject_token_type\": null, \"submitted_at\": null, \"submitted_by\": null, \"teams\": [], \"timeout\": null, \"token_exchange_endpoint\": null, \"token_exchange_profile\": null, \"token_url\": \"http://<LOCAL>/token\", \"tool_name_to_description\": {}, \"tool_name_to_display_name\": {}, \"transport\": \"http\", \"updated_by\": \"default_user_id\", \"url\": \"http://<LOCAL>/mcp\"}",
+    "status": 200,
+    "step": "server",
+    "www-authenticate": ""
+   },
+   {
+    "body": "[{\"server_id\": \"<ALIAS>\", \"status\": \"unknown\"}]",
+    "status": 200,
+    "step": "health",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "oauth2-pkce:connect-challenge": {
+  "responses": [
+   {
+    "body": "{\"detail\": {\"error\": \"authentication_required\", \"message\": \"Authenticate with the gateway to use the MCP endpoint.\"}}",
+    "status": 401,
+    "step": "anonymous initialize",
+    "www-authenticate": "Bearer resource_metadata=\"http://<LOCAL>/.well-known/oauth-protected-resource/<ALIAS>/mcp\""
+   },
+   {
+    "body": "{\"authorization_servers\": [\"http://<LOCAL>/mcp\"], \"resource\": \"http://<LOCAL>/<ALIAS>/mcp\", \"scopes_supported\": [\"tools.call\"]}",
+    "status": 200,
+    "step": "discovery",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "oauth2-pkce:mcp-resources-prompts": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"internal\"}}},\"resources\":[]}}\r\n\r\n",
+    "status": 200,
+    "step": "resources/list",
+    "www-authenticate": ""
+   },
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"internal\"}}},\"prompts\":[]}}\r\n\r\n",
+    "status": 200,
+    "step": "prompts/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "oauth2-pkce:mcp-tools-call": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"text\":\"Error: Tool 'add' not found\",\"type\":\"text\"}],\"isError\":true}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "oauth2-pkce:mcp-tools-list": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"auth_required\",\"http_status\":401}}},\"tools\":[]}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "oauth2-pkce:rest-tools-call": {
+  "responses": [
+   {
+    "body": "{\"detail\": {\"error\": \"internal_server_error\", \"message\": \"An unexpected error occurred: Tool add not found\"}}",
+    "status": 500,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "oauth2-pkce:rest-tools-list": {
+  "responses": [
+   {
+    "body": "{\"detail\": \"Unauthorized\"}",
+    "status": 401,
+    "step": "rest list",
+    "www-authenticate": "Bearer resource_metadata=\"/.well-known/oauth-protected-resource/mcp/<ALIAS>\""
+   }
+  ],
+  "upstream": []
+ },
+ "oauth2-pkce:upstream-401-retry": {
+  "responses": [
+   {
+    "body": "{\"detail\": {\"error\": \"internal_server_error\", \"message\": \"An unexpected error occurred: Tool add not found\"}}",
+    "status": 500,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "sigv4:catalog-listing": {
+  "responses": [
+   {
+    "body": "{\"alias\": \"<ALIAS>\", \"allow_all_keys\": false, \"allowed_tools\": [], \"approval_status\": \"active\", \"args\": [], \"audience\": null, \"auth_type\": \"aws_sigv4\", \"authorization_url\": null, \"available_on_public_internet\": true, \"byok_api_key_help_url\": null, \"byok_description\": [], \"command\": null, \"connected_app_reachable\": null, \"created_by\": \"default_user_id\", \"credentials\": null, \"dcr_bridge\": null, \"delegate_auth_to_upstream\": false, \"description\": null, \"env\": {}, \"env_vars\": [], \"events\": null, \"extra_headers\": [], \"has_user_credential\": null, \"instructions\": null, \"is_byok\": false, \"is_config\": false, \"issuer\": null, \"max_concurrent_requests\": null, \"mcp_access_groups\": [], \"mcp_info\": {\"is_public\": false, \"is_public_explicit\": false}, \"oauth2_flow\": null, \"oauth_passthrough\": false, \"per_server_oauth_discovery\": false, \"pinned_tools\": null, \"registration_url\": null, \"review_notes\": null, \"reviewed_at\": null, \"rpm\": null, \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\", \"source_url\": null, \"spec_path\": null, \"static_headers\": {}, \"subject_token_type\": null, \"submitted_at\": null, \"submitted_by\": null, \"teams\": [], \"timeout\": null, \"token_exchange_endpoint\": null, \"token_exchange_profile\": null, \"token_url\": null, \"tool_name_to_description\": {}, \"tool_name_to_display_name\": {}, \"transport\": \"http\", \"updated_by\": \"default_user_id\", \"url\": \"http://<LOCAL>/mcp\"}",
+    "status": 200,
+    "step": "server",
+    "www-authenticate": ""
+   },
+   {
+    "body": "[{\"server_id\": \"<ALIAS>\", \"status\": \"healthy\"}]",
+    "status": 200,
+    "step": "health",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "initialize"
+   }
+  ]
+ },
+ "sigv4:connect-challenge": {
+  "responses": [
+   {
+    "body": "{\"detail\": {\"error\": \"authentication_required\", \"message\": \"Authenticate with the gateway to use the MCP endpoint.\"}}",
+    "status": 401,
+    "step": "anonymous initialize",
+    "www-authenticate": "Bearer resource_metadata=\"http://<LOCAL>/.well-known/oauth-protected-resource/<ALIAS>/mcp\""
+   },
+   {
+    "body": "{\"authorization_servers\": [\"http://<LOCAL>/mcp\"], \"resource\": \"http://<LOCAL>/<ALIAS>/mcp\", \"scopes_supported\": []}",
+    "status": 200,
+    "step": "discovery",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "sigv4:mcp-resources-prompts": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resources\":[{\"description\":\"\",\"mimeType\":\"text/plain\",\"name\":\"<ALIAS>-status\",\"uri\":\"status://ready\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "resources/list",
+    "www-authenticate": ""
+   },
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"prompts\":[{\"arguments\":[{\"name\":\"name\",\"required\":true}],\"description\":\"\",\"name\":\"<ALIAS>-greeting\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "prompts/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "prompts/list"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "resources/list"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "initialize"
+   }
+  ]
+ },
+ "sigv4:mcp-tools-call": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"text\":\"5\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"result\":5}}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "tools/list"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "initialize"
+   }
+  ]
+ },
+ "sigv4:mcp-tools-list": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"ok\",\"tool_count\":8}}},\"tools\":[{\"description\":\"Add two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"addArguments\"},\"name\":\"<ALIAS>-add\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"addOutput\"}},{\"description\":\"Multiply two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"multiplyArguments\"},\"name\":\"<ALIAS>-multiply\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"multiplyOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{},\"type\":\"object\",\"title\":\"failArguments\"},\"name\":\"<ALIAS>-fail\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"failOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"seconds\":{\"title\":\"Seconds\",\"type\":\"number\"}},\"required\":[\"seconds\"],\"type\":\"object\",\"title\":\"slowArguments\"},\"name\":\"<ALIAS>-slow\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"slowOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"steps\":{\"title\":\"Steps\",\"type\":\"integer\"}},\"required\":[\"steps\"],\"type\":\"object\",\"title\":\"progressArguments\"},\"name\":\"<ALIAS>-progress\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"progressOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"prompt\":{\"title\":\"Prompt\",\"type\":\"string\"}},\"required\":[\"prompt\"],\"type\":\"object\",\"title\":\"sampleArguments\"},\"name\":\"<ALIAS>-sample\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"sampleOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"question\":{\"title\":\"Question\",\"type\":\"string\"}},\"required\":[\"question\"],\"type\":\"object\",\"title\":\"elicitArguments\"},\"name\":\"<ALIAS>-elicit\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"elicitOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"elicitation_id\":{\"title\":\"Elicitation Id\",\"type\":\"string\"}},\"required\":[\"elicitation_id\"],\"type\":\"object\",\"title\":\"consentArguments\"},\"name\":\"<ALIAS>-consent\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"consentOutput\"}}]}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "tools/list"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "initialize"
+   }
+  ]
+ },
+ "sigv4:rest-tools-call": {
+  "responses": [
+   {
+    "body": "{\"_meta\": null, \"content\": [{\"_meta\": null, \"annotations\": null, \"text\": \"5\", \"type\": \"text\"}], \"isError\": false, \"resultType\": \"complete\", \"structuredContent\": {\"result\": 5}}",
+    "status": 200,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "tools/list"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "initialize"
+   }
+  ]
+ },
+ "sigv4:rest-tools-list": {
+  "responses": [
+   {
+    "body": "{\"error\": null, \"message\": \"Successfully retrieved tools\", \"tools\": [{\"_meta\": null, \"annotations\": null, \"description\": \"Add two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"addArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"add\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"addOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"Multiply two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"multiplyArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"multiply\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"multiplyOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {}, \"title\": \"failArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"fail\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"failOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"seconds\": {\"title\": \"Seconds\", \"type\": \"number\"}}, \"required\": [\"seconds\"], \"title\": \"slowArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"slow\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"slowOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"steps\": {\"title\": \"Steps\", \"type\": \"integer\"}}, \"required\": [\"steps\"], \"title\": \"progressArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"progress\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"progressOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"prompt\": {\"title\": \"Prompt\", \"type\": \"string\"}}, \"required\": [\"prompt\"], \"title\": \"sampleArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"sample\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"sampleOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"question\": {\"title\": \"Question\", \"type\": \"string\"}}, \"required\": [\"question\"], \"title\": \"elicitArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"elicit\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"elicitOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"elicitation_id\": {\"title\": \"Elicitation Id\", \"type\": \"string\"}}, \"required\": [\"elicitation_id\"], \"title\": \"consentArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"consent\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"consentOutput\", \"type\": \"object\"}, \"title\": null}]}",
+    "status": 200,
+    "step": "rest list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "tools/list"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "initialize"
+   }
+  ]
+ },
+ "sigv4:upstream-401-retry": {
+  "responses": [
+   {
+    "body": "{\"_meta\": null, \"content\": [{\"_meta\": null, \"annotations\": null, \"text\": \"HTTPStatusError: Client error '401 Unauthorized' for url 'http://<LOCAL>/mcp'\\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/401\", \"type\": \"text\"}], \"isError\": true, \"resultType\": \"complete\", \"structuredContent\": null}",
+    "status": 200,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;mcp-protocol-version;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "tools/list"
+   },
+   {
+    "credentials": {
+     "authorization": "AWS4-HMAC-SHA256 Credential=AKIDP1EXAMPLE/<DATE>/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=accept;accept-encoding;content-length;content-type;host;x-amz-date, Signature=<SIGNATURE>"
+    },
+    "method": "initialize"
+   }
+  ]
+ },
+ "static-header:catalog-listing": {
+  "responses": [
+   {
+    "body": "{\"alias\": \"<ALIAS>\", \"allow_all_keys\": false, \"allowed_tools\": [], \"approval_status\": \"active\", \"args\": [], \"audience\": null, \"auth_type\": \"bearer_token\", \"authorization_url\": null, \"available_on_public_internet\": true, \"byok_api_key_help_url\": null, \"byok_description\": [], \"command\": null, \"connected_app_reachable\": null, \"created_by\": \"default_user_id\", \"credentials\": null, \"dcr_bridge\": null, \"delegate_auth_to_upstream\": false, \"description\": null, \"env\": {}, \"env_vars\": [], \"events\": null, \"extra_headers\": [], \"has_user_credential\": null, \"instructions\": null, \"is_byok\": false, \"is_config\": false, \"issuer\": null, \"max_concurrent_requests\": null, \"mcp_access_groups\": [], \"mcp_info\": {\"is_public\": false, \"is_public_explicit\": false}, \"oauth2_flow\": null, \"oauth_passthrough\": false, \"per_server_oauth_discovery\": false, \"pinned_tools\": null, \"registration_url\": null, \"review_notes\": null, \"reviewed_at\": null, \"rpm\": null, \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\", \"source_url\": null, \"spec_path\": null, \"static_headers\": {}, \"subject_token_type\": null, \"submitted_at\": null, \"submitted_by\": null, \"teams\": [], \"timeout\": null, \"token_exchange_endpoint\": null, \"token_exchange_profile\": null, \"token_url\": null, \"tool_name_to_description\": {}, \"tool_name_to_display_name\": {}, \"transport\": \"http\", \"updated_by\": \"default_user_id\", \"url\": \"http://<LOCAL>/mcp\"}",
+    "status": 200,
+    "step": "server",
+    "www-authenticate": ""
+   },
+   {
+    "body": "[{\"server_id\": \"<ALIAS>\", \"status\": \"healthy\"}]",
+    "status": 200,
+    "step": "health",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "notifications/initialized"
+   }
+  ]
+ },
+ "static-header:connect-challenge": {
+  "responses": [
+   {
+    "body": "{\"detail\": {\"error\": \"authentication_required\", \"message\": \"Authenticate with the gateway to use the MCP endpoint.\"}}",
+    "status": 401,
+    "step": "anonymous initialize",
+    "www-authenticate": "Bearer resource_metadata=\"http://<LOCAL>/.well-known/oauth-protected-resource/<ALIAS>/mcp\""
+   },
+   {
+    "body": "{\"authorization_servers\": [\"http://<LOCAL>/mcp\"], \"resource\": \"http://<LOCAL>/<ALIAS>/mcp\", \"scopes_supported\": []}",
+    "status": 200,
+    "step": "discovery",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "static-header:mcp-resources-prompts": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resources\":[{\"description\":\"\",\"mimeType\":\"text/plain\",\"name\":\"<ALIAS>-status\",\"uri\":\"status://ready\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "resources/list",
+    "www-authenticate": ""
+   },
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"prompts\":[{\"arguments\":[{\"name\":\"name\",\"required\":true}],\"description\":\"\",\"name\":\"<ALIAS>-greeting\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "prompts/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "prompts/list"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "resources/list"
+   }
+  ]
+ },
+ "static-header:mcp-tools-call": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"text\":\"5\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"result\":5}}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "static-header:mcp-tools-list": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"ok\",\"tool_count\":8}}},\"tools\":[{\"description\":\"Add two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"addArguments\"},\"name\":\"<ALIAS>-add\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"addOutput\"}},{\"description\":\"Multiply two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"multiplyArguments\"},\"name\":\"<ALIAS>-multiply\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"multiplyOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{},\"type\":\"object\",\"title\":\"failArguments\"},\"name\":\"<ALIAS>-fail\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"failOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"seconds\":{\"title\":\"Seconds\",\"type\":\"number\"}},\"required\":[\"seconds\"],\"type\":\"object\",\"title\":\"slowArguments\"},\"name\":\"<ALIAS>-slow\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"slowOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"steps\":{\"title\":\"Steps\",\"type\":\"integer\"}},\"required\":[\"steps\"],\"type\":\"object\",\"title\":\"progressArguments\"},\"name\":\"<ALIAS>-progress\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"progressOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"prompt\":{\"title\":\"Prompt\",\"type\":\"string\"}},\"required\":[\"prompt\"],\"type\":\"object\",\"title\":\"sampleArguments\"},\"name\":\"<ALIAS>-sample\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"sampleOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"question\":{\"title\":\"Question\",\"type\":\"string\"}},\"required\":[\"question\"],\"type\":\"object\",\"title\":\"elicitArguments\"},\"name\":\"<ALIAS>-elicit\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"elicitOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"elicitation_id\":{\"title\":\"Elicitation Id\",\"type\":\"string\"}},\"required\":[\"elicitation_id\"],\"type\":\"object\",\"title\":\"consentArguments\"},\"name\":\"<ALIAS>-consent\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"consentOutput\"}}]}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "static-header:rest-tools-call": {
+  "responses": [
+   {
+    "body": "{\"_meta\": null, \"content\": [{\"_meta\": null, \"annotations\": null, \"text\": \"5\", \"type\": \"text\"}], \"isError\": false, \"resultType\": \"complete\", \"structuredContent\": {\"result\": 5}}",
+    "status": 200,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "static-header:rest-tools-list": {
+  "responses": [
+   {
+    "body": "{\"error\": null, \"message\": \"Successfully retrieved tools\", \"tools\": [{\"_meta\": null, \"annotations\": null, \"description\": \"Add two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"addArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"add\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"addOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"Multiply two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"multiplyArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"multiply\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"multiplyOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {}, \"title\": \"failArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"fail\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"failOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"seconds\": {\"title\": \"Seconds\", \"type\": \"number\"}}, \"required\": [\"seconds\"], \"title\": \"slowArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"slow\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"slowOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"steps\": {\"title\": \"Steps\", \"type\": \"integer\"}}, \"required\": [\"steps\"], \"title\": \"progressArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"progress\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"progressOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"prompt\": {\"title\": \"Prompt\", \"type\": \"string\"}}, \"required\": [\"prompt\"], \"title\": \"sampleArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"sample\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"sampleOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"question\": {\"title\": \"Question\", \"type\": \"string\"}}, \"required\": [\"question\"], \"title\": \"elicitArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"elicit\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"elicitOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"elicitation_id\": {\"title\": \"Elicitation Id\", \"type\": \"string\"}}, \"required\": [\"elicitation_id\"], \"title\": \"consentArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"consent\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"consentOutput\", \"type\": \"object\"}, \"title\": null}]}",
+    "status": 200,
+    "step": "rest list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "static-header:upstream-401-retry": {
+  "responses": [
+   {
+    "body": "{\"_meta\": null, \"content\": [{\"_meta\": null, \"annotations\": null, \"text\": \"HTTPStatusError: Client error '401 Unauthorized' for url 'http://<LOCAL>/mcp'\\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/401\", \"type\": \"text\"}], \"isError\": true, \"resultType\": \"complete\", \"structuredContent\": null}",
+    "status": 200,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-static-credential"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "token-exchange:catalog-listing": {
+  "responses": [
+   {
+    "body": "{\"alias\": \"<ALIAS>\", \"allow_all_keys\": false, \"allowed_tools\": [], \"approval_status\": \"active\", \"args\": [], \"audience\": \"urn:p1:peer\", \"auth_type\": \"oauth2_token_exchange\", \"authorization_url\": null, \"available_on_public_internet\": true, \"byok_api_key_help_url\": null, \"byok_description\": [], \"command\": null, \"connected_app_reachable\": null, \"created_by\": \"default_user_id\", \"credentials\": null, \"dcr_bridge\": null, \"delegate_auth_to_upstream\": false, \"description\": null, \"env\": {}, \"env_vars\": [], \"events\": null, \"extra_headers\": [], \"has_user_credential\": null, \"instructions\": null, \"is_byok\": false, \"is_config\": false, \"issuer\": null, \"max_concurrent_requests\": null, \"mcp_access_groups\": [], \"mcp_info\": {\"is_public\": false, \"is_public_explicit\": false}, \"oauth2_flow\": null, \"oauth_passthrough\": false, \"per_server_oauth_discovery\": false, \"pinned_tools\": null, \"registration_url\": null, \"review_notes\": null, \"reviewed_at\": null, \"rpm\": null, \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\", \"source_url\": null, \"spec_path\": null, \"static_headers\": {}, \"subject_token_type\": null, \"submitted_at\": null, \"submitted_by\": null, \"teams\": [], \"timeout\": null, \"token_exchange_endpoint\": \"http://<LOCAL>/token\", \"token_exchange_profile\": null, \"token_url\": null, \"tool_name_to_description\": {}, \"tool_name_to_display_name\": {}, \"transport\": \"http\", \"updated_by\": \"default_user_id\", \"url\": \"http://<LOCAL>/mcp\"}",
+    "status": 200,
+    "step": "server",
+    "www-authenticate": ""
+   },
+   {
+    "body": "[{\"server_id\": \"<ALIAS>\", \"status\": \"unknown\"}]",
+    "status": 200,
+    "step": "health",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "token-exchange:connect-challenge": {
+  "responses": [
+   {
+    "body": "{\"detail\": \"Authentication Error, Malformed API Key passed in. Ensure Key has `Bearer ` prefix.\"}",
+    "status": 401,
+    "step": "anonymous initialize",
+    "www-authenticate": ""
+   },
+   {
+    "body": "{\"authorization_servers\": [\"http://<LOCAL>/<ALIAS>\"], \"resource\": \"http://<LOCAL>/<ALIAS>/mcp\", \"scopes_supported\": []}",
+    "status": 200,
+    "step": "discovery",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "token-exchange:mcp-resources-prompts": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resources\":[{\"description\":\"\",\"mimeType\":\"text/plain\",\"name\":\"<ALIAS>-status\",\"uri\":\"status://ready\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "resources/list",
+    "www-authenticate": ""
+   },
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"prompts\":[{\"arguments\":[{\"name\":\"name\",\"required\":true}],\"description\":\"\",\"name\":\"<ALIAS>-greeting\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "prompts/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "prompts/list"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "resources/list"
+   }
+  ]
+ },
+ "token-exchange:mcp-tools-call": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"text\":\"5\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"result\":5}}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "token-exchange:mcp-tools-list": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"ok\",\"tool_count\":8}}},\"tools\":[{\"description\":\"Add two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"addArguments\"},\"name\":\"<ALIAS>-add\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"addOutput\"}},{\"description\":\"Multiply two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"multiplyArguments\"},\"name\":\"<ALIAS>-multiply\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"multiplyOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{},\"type\":\"object\",\"title\":\"failArguments\"},\"name\":\"<ALIAS>-fail\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"failOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"seconds\":{\"title\":\"Seconds\",\"type\":\"number\"}},\"required\":[\"seconds\"],\"type\":\"object\",\"title\":\"slowArguments\"},\"name\":\"<ALIAS>-slow\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"slowOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"steps\":{\"title\":\"Steps\",\"type\":\"integer\"}},\"required\":[\"steps\"],\"type\":\"object\",\"title\":\"progressArguments\"},\"name\":\"<ALIAS>-progress\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"progressOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"prompt\":{\"title\":\"Prompt\",\"type\":\"string\"}},\"required\":[\"prompt\"],\"type\":\"object\",\"title\":\"sampleArguments\"},\"name\":\"<ALIAS>-sample\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"sampleOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"question\":{\"title\":\"Question\",\"type\":\"string\"}},\"required\":[\"question\"],\"type\":\"object\",\"title\":\"elicitArguments\"},\"name\":\"<ALIAS>-elicit\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"elicitOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"elicitation_id\":{\"title\":\"Elicitation Id\",\"type\":\"string\"}},\"required\":[\"elicitation_id\"],\"type\":\"object\",\"title\":\"consentArguments\"},\"name\":\"<ALIAS>-consent\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"consentOutput\"}}]}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "token-exchange:rest-tools-call": {
+  "responses": [
+   {
+    "body": "{\"_meta\": null, \"content\": [{\"_meta\": null, \"annotations\": null, \"text\": \"5\", \"type\": \"text\"}], \"isError\": false, \"resultType\": \"complete\", \"structuredContent\": {\"result\": 5}}",
+    "status": 200,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "token-exchange:rest-tools-list": {
+  "responses": [
+   {
+    "body": "{\"error\": null, \"message\": \"Successfully retrieved tools\", \"tools\": [{\"_meta\": null, \"annotations\": null, \"description\": \"Add two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"addArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"add\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"addOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"Multiply two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"multiplyArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"multiply\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"multiplyOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {}, \"title\": \"failArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"fail\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"failOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"seconds\": {\"title\": \"Seconds\", \"type\": \"number\"}}, \"required\": [\"seconds\"], \"title\": \"slowArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"slow\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"slowOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"steps\": {\"title\": \"Steps\", \"type\": \"integer\"}}, \"required\": [\"steps\"], \"title\": \"progressArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"progress\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"progressOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"prompt\": {\"title\": \"Prompt\", \"type\": \"string\"}}, \"required\": [\"prompt\"], \"title\": \"sampleArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"sample\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"sampleOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"question\": {\"title\": \"Question\", \"type\": \"string\"}}, \"required\": [\"question\"], \"title\": \"elicitArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"elicit\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"elicitOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"elicitation_id\": {\"title\": \"Elicitation Id\", \"type\": \"string\"}}, \"required\": [\"elicitation_id\"], \"title\": \"consentArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"consent\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"consentOutput\", \"type\": \"object\"}, \"title\": null}]}",
+    "status": 200,
+    "step": "rest list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "token-exchange:upstream-401-retry": {
+  "responses": [
+   {
+    "body": "{\"_meta\": null, \"content\": [{\"_meta\": null, \"annotations\": null, \"text\": \"5\", \"type\": \"text\"}], \"isError\": false, \"resultType\": \"complete\", \"structuredContent\": null}",
+    "status": 200,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-minted-token_exchange"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "true-passthrough:catalog-listing": {
+  "responses": [
+   {
+    "body": "{\"alias\": \"<ALIAS>\", \"allow_all_keys\": false, \"allowed_tools\": [], \"approval_status\": \"active\", \"args\": [], \"audience\": null, \"auth_type\": \"true_passthrough\", \"authorization_url\": null, \"available_on_public_internet\": true, \"byok_api_key_help_url\": null, \"byok_description\": [], \"command\": null, \"connected_app_reachable\": null, \"created_by\": \"default_user_id\", \"credentials\": null, \"dcr_bridge\": null, \"delegate_auth_to_upstream\": false, \"description\": null, \"env\": {}, \"env_vars\": [], \"events\": null, \"extra_headers\": [], \"has_user_credential\": null, \"instructions\": null, \"is_byok\": false, \"is_config\": false, \"issuer\": null, \"max_concurrent_requests\": null, \"mcp_access_groups\": [], \"mcp_info\": {\"is_public\": false, \"is_public_explicit\": false}, \"oauth2_flow\": null, \"oauth_passthrough\": false, \"per_server_oauth_discovery\": false, \"pinned_tools\": null, \"registration_url\": null, \"review_notes\": null, \"reviewed_at\": null, \"rpm\": null, \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\", \"source_url\": null, \"spec_path\": null, \"static_headers\": {}, \"subject_token_type\": null, \"submitted_at\": null, \"submitted_by\": null, \"teams\": [], \"timeout\": null, \"token_exchange_endpoint\": null, \"token_exchange_profile\": null, \"token_url\": null, \"tool_name_to_description\": {}, \"tool_name_to_display_name\": {}, \"transport\": \"http\", \"updated_by\": \"default_user_id\", \"url\": \"http://<LOCAL>/mcp\"}",
+    "status": 200,
+    "step": "server",
+    "www-authenticate": ""
+   },
+   {
+    "body": "[{\"server_id\": \"<ALIAS>\", \"status\": \"unknown\"}]",
+    "status": 200,
+    "step": "health",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": []
+ },
+ "true-passthrough:connect-challenge": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"prompts\":{\"listChanged\":true},\"resources\":{\"subscribe\":true,\"listChanged\":true},\"tools\":{\"listChanged\":true}},\"serverInfo\":{\"name\":\"<ALIAS>\",\"version\":\"1.0.0\"}}}\r\n\r\n",
+    "status": 200,
+    "step": "anonymous initialize",
+    "www-authenticate": ""
+   },
+   {
+    "body": "{\"detail\": \"Upstream oauth-protected-resource metadata unavailable for MCP server '<ALIAS>'\"}",
+    "status": 502,
+    "step": "discovery",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {},
+    "method": "initialize"
+   }
+  ]
+ },
+ "true-passthrough:mcp-resources-prompts": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resources\":[{\"description\":\"\",\"mimeType\":\"text/plain\",\"name\":\"<ALIAS>-status\",\"uri\":\"status://ready\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "resources/list",
+    "www-authenticate": ""
+   },
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"prompts\":[{\"arguments\":[{\"name\":\"name\",\"required\":true}],\"description\":\"\",\"name\":\"<ALIAS>-greeting\"}]}}\r\n\r\n",
+    "status": 200,
+    "step": "prompts/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "prompts/list"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "resources/list"
+   }
+  ]
+ },
+ "true-passthrough:mcp-tools-call": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"text\":\"5\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"result\":5}}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "true-passthrough:mcp-tools-list": {
+  "responses": [
+   {
+    "body": "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"_meta\":{\"litellm.ai/server_outcomes\":{\"<ALIAS>\":{\"status\":\"ok\",\"tool_count\":8}}},\"tools\":[{\"description\":\"Add two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"addArguments\"},\"name\":\"<ALIAS>-add\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"addOutput\"}},{\"description\":\"Multiply two integers\",\"inputSchema\":{\"properties\":{\"a\":{\"title\":\"A\",\"type\":\"integer\"},\"b\":{\"title\":\"B\",\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"type\":\"object\",\"title\":\"multiplyArguments\"},\"name\":\"<ALIAS>-multiply\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"integer\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"multiplyOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{},\"type\":\"object\",\"title\":\"failArguments\"},\"name\":\"<ALIAS>-fail\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"failOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"seconds\":{\"title\":\"Seconds\",\"type\":\"number\"}},\"required\":[\"seconds\"],\"type\":\"object\",\"title\":\"slowArguments\"},\"name\":\"<ALIAS>-slow\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"slowOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"steps\":{\"title\":\"Steps\",\"type\":\"integer\"}},\"required\":[\"steps\"],\"type\":\"object\",\"title\":\"progressArguments\"},\"name\":\"<ALIAS>-progress\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"progressOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"prompt\":{\"title\":\"Prompt\",\"type\":\"string\"}},\"required\":[\"prompt\"],\"type\":\"object\",\"title\":\"sampleArguments\"},\"name\":\"<ALIAS>-sample\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"sampleOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"question\":{\"title\":\"Question\",\"type\":\"string\"}},\"required\":[\"question\"],\"type\":\"object\",\"title\":\"elicitArguments\"},\"name\":\"<ALIAS>-elicit\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"elicitOutput\"}},{\"description\":\"\",\"inputSchema\":{\"properties\":{\"elicitation_id\":{\"title\":\"Elicitation Id\",\"type\":\"string\"}},\"required\":[\"elicitation_id\"],\"type\":\"object\",\"title\":\"consentArguments\"},\"name\":\"<ALIAS>-consent\",\"outputSchema\":{\"properties\":{\"result\":{\"title\":\"Result\",\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\",\"title\":\"consentOutput\"}}]}}\r\n\r\n",
+    "status": 200,
+    "step": "tools/list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "true-passthrough:rest-tools-call": {
+  "responses": [
+   {
+    "body": "{\"_meta\": null, \"content\": [{\"_meta\": null, \"annotations\": null, \"text\": \"5\", \"type\": \"text\"}], \"isError\": false, \"resultType\": \"complete\", \"structuredContent\": {\"result\": 5}}",
+    "status": 200,
+    "step": "rest call",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "true-passthrough:rest-tools-list": {
+  "responses": [
+   {
+    "body": "{\"error\": null, \"message\": \"Successfully retrieved tools\", \"tools\": [{\"_meta\": null, \"annotations\": null, \"description\": \"Add two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"addArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"add\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"addOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"Multiply two integers\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"a\": {\"title\": \"A\", \"type\": \"integer\"}, \"b\": {\"title\": \"B\", \"type\": \"integer\"}}, \"required\": [\"a\", \"b\"], \"title\": \"multiplyArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"multiply\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"integer\"}}, \"required\": [\"result\"], \"title\": \"multiplyOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {}, \"title\": \"failArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"fail\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"failOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"seconds\": {\"title\": \"Seconds\", \"type\": \"number\"}}, \"required\": [\"seconds\"], \"title\": \"slowArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"slow\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"slowOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"steps\": {\"title\": \"Steps\", \"type\": \"integer\"}}, \"required\": [\"steps\"], \"title\": \"progressArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"progress\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"progressOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"prompt\": {\"title\": \"Prompt\", \"type\": \"string\"}}, \"required\": [\"prompt\"], \"title\": \"sampleArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"sample\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"sampleOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"question\": {\"title\": \"Question\", \"type\": \"string\"}}, \"required\": [\"question\"], \"title\": \"elicitArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"elicit\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"elicitOutput\", \"type\": \"object\"}, \"title\": null}, {\"_meta\": null, \"annotations\": null, \"description\": \"\", \"execution\": null, \"icons\": null, \"inputSchema\": {\"properties\": {\"elicitation_id\": {\"title\": \"Elicitation Id\", \"type\": \"string\"}}, \"required\": [\"elicitation_id\"], \"title\": \"consentArguments\", \"type\": \"object\"}, \"mcp_info\": {\"alias\": \"<ALIAS>\", \"server_id\": \"<ALIAS>\", \"server_name\": \"<ALIAS>\"}, \"name\": \"consent\", \"outputSchema\": {\"properties\": {\"result\": {\"title\": \"Result\", \"type\": \"string\"}}, \"required\": [\"result\"], \"title\": \"consentOutput\", \"type\": \"object\"}, \"title\": null}]}",
+    "status": 200,
+    "step": "rest list",
+    "www-authenticate": ""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "tools/list"
+   }
+  ]
+ },
+ "true-passthrough:upstream-401-retry": {
+  "responses": [
+   {
+    "body": "{\"detail\": \"Unauthorized\"}",
+    "status": 401,
+    "step": "rest call",
+    "www-authenticate": "Bearer realm=\"p1\""
+   }
+  ],
+  "upstream": [
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "initialize"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "notifications/initialized"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "tools/call"
+   },
+   {
+    "credentials": {
+     "authorization": "Bearer p1-per-server"
+    },
+    "method": "tools/list"
+   }
+  ]
+ }
+}
