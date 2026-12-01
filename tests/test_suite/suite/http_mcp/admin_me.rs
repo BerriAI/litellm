@@ -278,6 +278,13 @@ impl McpServerRepo for Servers {
             .collect())
     }
 
+    async fn team_org(
+        &self,
+        _: litellm_domain::ids::TeamId,
+    ) -> Result<Option<OrgId>, ServerRepoError> {
+        Ok(None)
+    }
+
     async fn create(
         &self,
         _: &AuditEntry,
@@ -870,8 +877,10 @@ async fn user_credential_listing_is_metadata_only() {
     );
     assert_eq!(items[0]["kind"], "api_key");
     assert!(!body.to_string().contains("seeded-secret-value-31337"));
+    // The row of another organization on this organization's server is absent for everyone, the
+    // platform included (it is shown by neither list).
     let (_, all) = r.as_admin("platform", "GET", &path).await;
-    assert_eq!(all["items"].as_array().unwrap().len(), 3);
+    assert_eq!(all["items"].as_array().unwrap().len(), 2);
     // The credentials of a global server are listed to the platform only; members never list.
     let global = format!("/admin/v1/mcp-servers/{}/user-credentials", r.byok);
     assert_eq!(
@@ -1008,7 +1017,7 @@ async fn settings_org_override_can_only_narrow() {
         "PUT",
         &platform_path("client-allowlist"),
         "platform",
-        None,
+        Some(1),
         Some(list),
     )
     .await;
@@ -1028,7 +1037,7 @@ async fn settings_org_override_can_only_narrow() {
         "PUT",
         &org_path("client-allowlist"),
         "platform",
-        None,
+        Some(1),
         Some(json!({"allowed": [{"alias": "Cursor", "value": "cursor"}]})),
     )
     .await;

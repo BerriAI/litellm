@@ -6,8 +6,8 @@
 
 use std::future::Future;
 
-use litellm_domain::authz::{Action, AdminResource};
-use litellm_domain::ids::{EventId, McpServerId, OrgId};
+use litellm_domain::authz::{Action, AdminResource, Decision, Role, RoleScope, Target, authorize};
+use litellm_domain::ids::{EventId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::server::{
     ApprovalStatus, McpServerDef, ServerInvalid, ServerWriteContext, validate_server,
 };
@@ -143,6 +143,43 @@ pub struct ServerService<R, G> {
 }
 
 impl<R: McpServerRepo, G: IdGen> ServerService<R, G> {
+    /// Whether `actor` may submit a server into `org` on their own behalf. A platform or organization
+    /// administrator is judged at the organization; a member (or team administrator) acts through a
+    /// team they hold a role in, and that team must belong to `org`: a team role says nothing about
+    /// another organization.
+    async fn may_submit(
+        &self,
+        actor: &Actor,
+        org: OrgId,
+        by: UserId,
+    ) -> Result<(), ServerAdminError> {
+        let judged = |team| {
+            let target = Target {
+                org: Some(org),
+                team,
+                owner_user: Some(by),
+                ..Target::default()
+            };
+            matches!(
+                authorize(&actor.subject, &Action::McpSubmit, &target),
+                Decision::Allow
+            )
+        };
+        if judged(None) {
+            return Ok(());
+        }
+        for grant in &actor.subject.grants {
+            let (Role::Member | Role::TeamAdmin, RoleScope::Team(team)) = (grant.role, grant.scope)
+            else {
+                continue;
+            };
+            if self.repo.team_org(team).await? == Some(org) && judged(Some(team)) {
+                return Ok(());
+            }
+        }
+        Err(ServerAdminError::Forbidden)
+    }
+
     pub fn new(repo: R, ids: G) -> ServerService<R, G> {
         ServerService { repo, ids }
     }
@@ -232,8 +269,8 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         let Some(org) = def.owner_org else {
             return Err(ServerAdminError::Forbidden);
         };
-        check(actor, Action::McpSubmit, Some(org))?;
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
+        self.may_submit(actor, org, by).await?;
         if def.transport == litellm_domain::mcp::server::UpstreamTransport::Stdio {
             return Err(ServerAdminError::StdioSubmission);
         }

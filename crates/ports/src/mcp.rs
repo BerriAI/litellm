@@ -1364,6 +1364,12 @@ pub trait McpServerRepo: Send + Sync {
         id: McpServerId,
     ) -> impl Future<Output = Result<Option<crate::config::McpServerRow>, ServerRepoError>> + Send;
 
+    /// The organization a live team belongs to.
+    fn team_org(
+        &self,
+        team: litellm_domain::ids::TeamId,
+    ) -> impl Future<Output = Result<Option<OrgId>, ServerRepoError>> + Send;
+
     /// The live servers of one owner scope (`None`: the global scope), every approval status.
     fn list(
         &self,

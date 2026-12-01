@@ -25,8 +25,9 @@ use litellm_app::mcp::server_ops::{
 };
 use litellm_app::mcp::servers::{ServerAdminError, ServerService};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{McpServerId, OrgId, UserId};
+use litellm_domain::ids::{McpServerId, OrgId, TeamId, UserId};
 use litellm_domain::mcp::pin::ToolDef;
+use litellm_domain::mcp::session::UpstreamRef;
 use litellm_infra_postgres::mcp_openapi_specs::PgOpenApiSpecRepo;
 use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
@@ -35,16 +36,15 @@ use litellm_ports::mcp::{
     CallContext, ConnectError, CredentialSource, ItemPage, OutboundHeaders, ResolvedCredential,
     ToolPage, ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
 };
-use litellm_domain::mcp::session::UpstreamRef;
 use litellm_ports::mcp_server_ops::{DraftOAuthClient, DraftStore, DraftStoreError};
 use litellm_ports::media::{DocumentFetcher, FetchError, FetchScope, FetchedDocument};
 use litellm_ports::sandbox::{
     BridgeEndpoint, EnsureRequest, EnsureResponse, InstanceInfo, RunnerError, SandboxRunner,
 };
+use litellm_ports::secrets::EnvelopeError;
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_test_suite::redis::TestRedis;
-use litellm_ports::secrets::EnvelopeError;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -191,6 +191,7 @@ struct World {
     _redis: TestRedis,
     org_a: OrgId,
     org_b: OrgId,
+    team_a: TeamId,
     admin: UserId,
     other: UserId,
     probe: Arc<ProbeLog>,
@@ -252,6 +253,15 @@ async fn world(case: &str) -> World {
         .unwrap();
         orgs.push(OrgId::new(id));
     }
+    let team_a = TeamId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, 'team-a')",
+        litellm_infra_postgres::ids::to_uuid(team_a.ulid()),
+        litellm_infra_postgres::ids::to_uuid(orgs[0].ulid())
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let mut users = Vec::new();
     for email in ["admin@example.test", "other@example.test"] {
         let id = UserId::new(Ulid::new());
@@ -341,6 +351,7 @@ async fn world(case: &str) -> World {
         _redis: redis,
         org_a: orgs[0],
         org_b: orgs[1],
+        team_a,
         admin: users[0],
         other: users[1],
         probe,
@@ -1523,7 +1534,7 @@ async fn legacy_server_capabilities_are_served_by_the_new_resources() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    let member = format!("member:{}", w.org_a);
+    let member = format!("member-team:{}", w.team_a);
     let (status, submitted) = w
         .call(
             "POST",

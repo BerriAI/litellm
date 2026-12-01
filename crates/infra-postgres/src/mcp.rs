@@ -8,31 +8,32 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use litellm_domain::ids::{
-    AgentId, ApiKeyId, CredentialId, EndUserId, GrantId, McpOpenapiSpecId, McpServerId, McpStdioSpecId,
-    McpToolId, McpToolsetId, OrgId, ProjectId, TeamId, UserId,
+    AgentId, ApiKeyId, CredentialId, EndUserId, GrantId, McpOpenapiSpecId, McpServerId,
+    McpStdioSpecId, McpToolId, McpToolsetId, OrgId, ProjectId, TeamId, UserId,
 };
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::filter::ServerFilter;
 use litellm_domain::mcp::permission::{McpPermissionSet, ToolsetDef, TriState};
 use litellm_domain::mcp::pin::{PinnedCatalog, ToolDef};
 use litellm_domain::mcp::price::{PriceKey, ToolPrice};
-use litellm_domain::mcp::variable::{McpVariable, VarScope};
-use litellm_domain::secret_ref::SecretRef;
 use litellm_domain::mcp::server::{
-    McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion, UpstreamTransport, Visibility,
-    ApprovalStatus,
+    ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion, UpstreamTransport,
+    Visibility,
 };
+use litellm_domain::mcp::variable::{McpVariable, VarScope};
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
+use litellm_domain::secret_ref::SecretRef;
 use litellm_domain::usage::event::UsageEvent;
 use litellm_ports::config::{
     ConfigScope, Grantee, McpConfig, McpGrantRow, McpGrantTarget, McpPermissionRow, McpServerRow,
-    McpToolsetRow, SnapshotError,
+    McpToolOverrides, McpToolsetRow, SnapshotError,
 };
 use litellm_ports::mcp::{
     CatalogAlert, CatalogRepoError, McpCatalogRepo, McpPermissionRepo, PermissionRepoError,
     PermissionSubject, ToolIdentity, ToolUsageEmitter, ToolUsageError,
 };
+use litellm_ports::mcp_catalog::ToolPolicy;
 use serde::Deserialize;
 use sqlx::{PgConnection, PgPool};
 use url::Url;
@@ -126,8 +127,8 @@ struct VariableRecord {
 }
 
 fn variables_of(id: Uuid, raw: serde_json::Value) -> Result<Vec<McpVariable>, SnapshotError> {
-    let records: Vec<VariableRecord> = serde_json::from_value(raw)
-        .map_err(|_| decode("mcp_servers", id, "variables"))?;
+    let records: Vec<VariableRecord> =
+        serde_json::from_value(raw).map_err(|_| decode("mcp_servers", id, "variables"))?;
     records
         .into_iter()
         .map(|record| {
@@ -157,7 +158,11 @@ fn variables_of(id: Uuid, raw: serde_json::Value) -> Result<Vec<McpVariable>, Sn
 fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
     let protocol = match r.protocol_version.as_str() {
         "auto" => ProtocolPin::Auto,
-        other => ProtocolPin::Fixed(parse_name::<ProtocolVersion>(r.id, "protocol_version", other)?),
+        other => ProtocolPin::Fixed(parse_name::<ProtocolVersion>(
+            r.id,
+            "protocol_version",
+            other,
+        )?),
     };
     let url = r
         .url
@@ -175,8 +180,8 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
         .map_err(|_| decode("mcp_servers", r.id, "tool_display_names"))?;
     let descriptions: BTreeMap<String, String> = serde_json::from_value(r.tool_descriptions)
         .map_err(|_| decode("mcp_servers", r.id, "tool_descriptions"))?;
-    let timeout_ms = u64::try_from(r.timeout_ms)
-        .map_err(|_| decode("mcp_servers", r.id, "timeout_ms"))?;
+    let timeout_ms =
+        u64::try_from(r.timeout_ms).map_err(|_| decode("mcp_servers", r.id, "timeout_ms"))?;
     let rpm = r
         .rpm
         .map(u64::try_from)
@@ -315,6 +320,90 @@ async fn fetch_toolsets(
                 tools: tools.remove(&s.id).unwrap_or_default(),
                 version: unsigned("mcp_toolsets", s.id, s.version)?,
             })
+        })
+        .collect()
+}
+
+async fn fetch_tool_policies(
+    conn: &mut PgConnection,
+    want_global: bool,
+    org_ids: &[Uuid],
+) -> Result<Vec<(Option<OrgId>, McpServerId, String, ToolPolicy)>, SnapshotError> {
+    let rows = sqlx::query!(
+        "SELECT m.server_id, m.tool_name, p.policy, s.owner_org
+           FROM tool_policies p
+           JOIN tools t ON t.id = p.tool_id
+           JOIN mcp_tools m ON m.id = t.mcp_tool_id
+           JOIN mcp_servers s ON s.id = m.server_id AND s.deleted_at IS NULL
+          WHERE (s.owner_org IS NULL AND $1::boolean) OR s.owner_org = ANY($2)
+          ORDER BY m.server_id, m.tool_name",
+        want_global,
+        org_ids
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(snapshot_db)?;
+    rows.into_iter()
+        .map(|r| {
+            let policy = ToolPolicy::parse(&r.policy).ok_or_else(|| {
+                decode("tool_policies", r.server_id, format!("policy {}", r.policy))
+            })?;
+            Ok((
+                r.owner_org.map(org_of),
+                McpServerId::new(from_uuid(r.server_id)),
+                r.tool_name,
+                policy,
+            ))
+        })
+        .collect()
+}
+
+async fn fetch_tool_overrides(
+    conn: &mut PgConnection,
+    org_ids: &[Uuid],
+) -> Result<
+    Vec<(
+        OrgId,
+        McpServerId,
+        String,
+        Option<ApiKeyId>,
+        Option<TeamId>,
+        ToolPolicy,
+    )>,
+    SnapshotError,
+> {
+    let rows = sqlx::query!(
+        r#"SELECT m.server_id, m.tool_name, o.key_id, o.team_id, o.policy,
+                  COALESCE(k.org_id, tm.org_id) AS "org_id!"
+             FROM tool_policy_overrides o
+             JOIN tools t ON t.id = o.tool_id
+             JOIN mcp_tools m ON m.id = t.mcp_tool_id
+             LEFT JOIN api_keys k ON k.id = o.key_id
+             LEFT JOIN teams tm ON tm.id = o.team_id
+            WHERE COALESCE(k.org_id, tm.org_id) = ANY($1)
+            ORDER BY m.server_id, m.tool_name, o.id"#,
+        org_ids
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(snapshot_db)?;
+    rows.into_iter()
+        .map(|r| {
+            let policy = ToolPolicy::parse(&r.policy).ok_or_else(|| {
+                decode(
+                    "tool_policy_overrides",
+                    r.server_id,
+                    format!("policy {}", r.policy),
+                )
+            })?;
+            Ok((
+                org_of(r.org_id),
+                McpServerId::new(from_uuid(r.server_id)),
+                r.tool_name,
+                r.key_id.map(|id| ApiKeyId::new(from_uuid(id))),
+                r.team_id.map(|id| TeamId::new(from_uuid(id))),
+                policy,
+            ))
         })
         .collect()
 }
@@ -502,6 +591,34 @@ async fn fetch_permissions(
 }
 
 /// The MCP sections of the global scope (when `want_global`) and of each requested organization.
+/// The overrides of the keys and teams of `org`, by (server, tool).
+fn tool_overrides_of(
+    rows: &[(
+        OrgId,
+        McpServerId,
+        String,
+        Option<ApiKeyId>,
+        Option<TeamId>,
+        ToolPolicy,
+    )],
+    org: OrgId,
+) -> BTreeMap<(McpServerId, String), McpToolOverrides> {
+    let mut out: BTreeMap<(McpServerId, String), McpToolOverrides> = BTreeMap::new();
+    for (owner, server, tool, key, team, policy) in rows {
+        if *owner != org {
+            continue;
+        }
+        let entry = out.entry((*server, tool.clone())).or_default();
+        if let Some(key) = key {
+            entry.keys.insert(*key, *policy);
+        }
+        if let Some(team) = team {
+            entry.teams.insert(*team, *policy);
+        }
+    }
+    out
+}
+
 pub(crate) async fn fetch_mcp(
     conn: &mut PgConnection,
     want_global: bool,
@@ -511,6 +628,8 @@ pub(crate) async fn fetch_mcp(
     let servers = fetch_servers(conn, want_global, &uuids).await?;
     let toolsets = fetch_toolsets(conn, want_global, &uuids).await?;
     let prices = fetch_prices(conn, want_global, &uuids).await?;
+    let policies = fetch_tool_policies(conn, want_global, &uuids).await?;
+    let overrides = fetch_tool_overrides(conn, &uuids).await?;
     let mut grants = fetch_grants(conn, &uuids).await?;
     let mut permissions = fetch_permissions(conn, &uuids).await?;
     let section = |owner: Option<OrgId>| McpConfig {
@@ -529,6 +648,12 @@ pub(crate) async fn fetch_mcp(
             .filter(|(o, _)| *o == owner)
             .map(|(_, p)| p.clone())
             .collect(),
+        tool_policies: policies
+            .iter()
+            .filter(|(o, ..)| *o == owner)
+            .map(|(_, server, tool, policy)| ((*server, tool.clone()), *policy))
+            .collect(),
+        tool_overrides: BTreeMap::new(),
         grants: Vec::new(),
         permissions: Vec::new(),
     };
@@ -538,6 +663,7 @@ pub(crate) async fn fetch_mcp(
             (
                 *id,
                 McpConfig {
+                    tool_overrides: tool_overrides_of(&overrides, *id),
                     grants: grants.remove(id).unwrap_or_default(),
                     permissions: permissions.remove(id).unwrap_or_default(),
                     ..section(Some(*id))
@@ -639,8 +765,8 @@ pub(crate) async fn insert_row(
     created_by: Option<UserId>,
 ) -> Result<(), McpRepoError> {
     let auth = serde_json::to_value(&def.auth).map_err(|e| McpRepoError::Db(e.to_string()))?;
-    let headers = serde_json::to_value(&def.static_headers)
-        .map_err(|e| McpRepoError::Db(e.to_string()))?;
+    let headers =
+        serde_json::to_value(&def.static_headers).map_err(|e| McpRepoError::Db(e.to_string()))?;
     let protocol = match def.protocol {
         ProtocolPin::Auto => "auto",
         ProtocolPin::Fixed(version) => version.name(),

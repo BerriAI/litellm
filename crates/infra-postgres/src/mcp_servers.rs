@@ -129,6 +129,20 @@ impl McpServerRepo for PgMcpServerRepo {
         fetch_server(&mut conn, id).await.map_err(db)
     }
 
+    async fn team_org(
+        &self,
+        team: litellm_domain::ids::TeamId,
+    ) -> Result<Option<OrgId>, ServerRepoError> {
+        let org = sqlx::query_scalar!(
+            "SELECT org_id FROM teams WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(team.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(org.map(|id| OrgId::new(crate::ids::from_uuid(id))))
+    }
+
     async fn list(&self, owner: Option<OrgId>) -> Result<Vec<McpServerRow>, ServerRepoError> {
         let mut conn = self.pool.acquire().await.map_err(db)?;
         fetch_scope_servers(&mut conn, owner).await.map_err(db)
