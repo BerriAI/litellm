@@ -1,5 +1,5 @@
 //! Whether the model lists a host read for a caller reach the model it asks for. The host
-//! supplies each list it read as a [`Layer`] and the [`ModelAsk`] it resolved the name to, and
+//! supplies each list it read as a [`Layer`] and the [`RequestedModel`] it resolved the name to, and
 //! decides nothing itself.
 
 mod aliases;
@@ -8,7 +8,7 @@ mod list;
 pub use aliases::candidates;
 pub use list::ModelList;
 
-use super::ModelAsk;
+use super::RequestedModel;
 use crate::{AuthzDenial, DeniedList};
 
 /// One model list the host read for a caller, named by the row that holds it. A request has to
@@ -26,29 +26,29 @@ impl<'a> Layer<'a> {
         }
     }
 
-    fn denial(&self, ask: &ModelAsk<'_>) -> AuthzDenial {
+    fn denial(&self, requested: &RequestedModel<'_>) -> AuthzDenial {
         let list = match self {
             Self::Key(_) => DeniedList::Key,
             Self::Team(_) => DeniedList::Team,
         };
         AuthzDenial::ModelAccess {
             list,
-            model: ask.name.to_owned(),
+            model: requested.name.to_owned(),
         }
     }
 }
 
-/// Whether every one of `layers` reaches `ask`, with the denial of the first that does not. No
+/// Whether every one of `layers` reaches `requested`, with the denial of the first that does not. No
 /// layer at all, as the master key has, reaches every model.
 pub fn authorize<'a>(
     layers: impl IntoIterator<Item = Layer<'a>>,
-    ask: &ModelAsk<'_>,
+    requested: &RequestedModel<'_>,
 ) -> Result<(), AuthzDenial> {
     layers.into_iter().try_for_each(|layer| {
-        if layer.list().reaches(ask) {
+        if layer.list().reaches(requested) {
             Ok(())
         } else {
-            Err(layer.denial(ask))
+            Err(layer.denial(requested))
         }
     })
 }
@@ -82,13 +82,13 @@ mod tests {
         #[case] allowed: bool,
     ) {
         let (models, access_groups) = (owned(models), owned(access_groups));
-        let ask = ModelAsk {
+        let requested = RequestedModel {
             name: candidates[0],
             candidates,
             access_groups: &access_groups,
         };
 
-        let authorized = authorize([Layer::Key(ModelList::read(&models))], &ask);
+        let authorized = authorize([Layer::Key(ModelList::read(&models))], &requested);
 
         assert_eq!(
             authorized,
@@ -105,14 +105,17 @@ mod tests {
 
     #[rstest]
     fn a_refused_model_reads_as_every_model_denial_does() {
-        let ask = ModelAsk {
+        let requested = RequestedModel {
             name: "gpt",
             candidates: &["gpt"],
             access_groups: &[],
         };
 
-        let refused =
-            authorize([Layer::Key(ModelList::read(&owned(&["claude"])))], &ask).unwrap_err();
+        let refused = authorize(
+            [Layer::Key(ModelList::read(&owned(&["claude"])))],
+            &requested,
+        )
+        .unwrap_err();
 
         assert_eq!(
             refused.to_string(),
@@ -129,7 +132,7 @@ mod tests {
         #[case] denied: DeniedList,
     ) {
         let (key, team) = (owned(key), owned(team));
-        let ask = ModelAsk {
+        let requested = RequestedModel {
             name: "claude",
             candidates: &["claude"],
             access_groups: &[],
@@ -140,7 +143,7 @@ mod tests {
                 Layer::Key(ModelList::read(&key)),
                 Layer::Team(ModelList::read(&team)),
             ],
-            &ask,
+            &requested,
         );
 
         assert_eq!(
@@ -154,12 +157,12 @@ mod tests {
 
     #[rstest]
     fn a_caller_with_no_layer_reaches_every_model() {
-        let ask = ModelAsk {
+        let requested = RequestedModel {
             name: "gpt",
             candidates: &["gpt"],
             access_groups: &[],
         };
 
-        assert_eq!(authorize([], &ask), Ok(()));
+        assert_eq!(authorize([], &requested), Ok(()));
     }
 }

@@ -280,10 +280,13 @@ fn add_event(tally: &SharedEventStreamTally, message: &Message) {
 }
 
 /// Port of Python's `EventStreamTally.undecoded_stream`.
-fn undecoded_stream_error(tally: &EventStreamTally, headers: &[(String, String)]) -> Option<Error> {
+fn check_stream_decoded(
+    tally: &EventStreamTally,
+    headers: &[(String, String)],
+) -> Result<(), Error> {
     let undecoded = tally.bytes_received.saturating_sub(tally.bytes_decoded);
     if tally.recognized_events > 0 && undecoded == 0 {
-        return None;
+        return Ok(());
     }
     let detail = format!(
         "content-type={}, x-amzn-requestid={}, {} bytes received",
@@ -321,7 +324,7 @@ fn undecoded_stream_error(tally: &EventStreamTally, headers: &[(String, String)]
             tally.events
         )
     };
-    Some(bedrock_error(502, message, headers))
+    Err(bedrock_error(502, message, headers))
 }
 
 fn framing(error: EventStreamError) -> Error {
@@ -438,7 +441,7 @@ pub fn aiter_bytes(
         .filter_map(futures_util::future::ready)
     };
     let end = stream::once(async move {
-        with_tally(&tally, |tally| undecoded_stream_error(tally, &headers)).map_or(Ok(None), Err)
+        with_tally(&tally, |tally| check_stream_decoded(tally, &headers)).map(|()| None)
     });
     events
         .chain(end)

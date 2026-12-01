@@ -239,7 +239,7 @@ impl ParallelRequestLimiter {
                 self.engine()
                     .reserve_io_tokens(&descriptors, input_tokens, output_tokens, ctx)
                     .await
-                    .map(|(response, _, _)| response),
+                    .map(|reserved| reserved.response),
             ),
             Action::SettleIo {
                 input_tokens,

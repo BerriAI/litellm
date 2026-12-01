@@ -1249,7 +1249,7 @@ pub fn deployment_id(model_group: &str, litellm_params: &Map<String, Value>) -> 
                 text.push_str(&json::dumps(&json::from_json(value.clone())).unwrap_or_default());
             }
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {
-                python_str(value, &mut text);
+                hash_text(value, &mut text);
             }
         }
     }
@@ -1268,20 +1268,22 @@ fn number(value: &serde_json::Number, out: &mut String) {
     }
 }
 
-/// Python's `str()` of a JSON value: `repr` for the items of a list or dict.
-fn python_str(value: &Value, out: &mut String) {
+/// The text `deployment_id` hashes for a non-string, non-dict param. Generated ids end up in batch
+/// and file handles, so this encoding stays fixed: strings escape only C0 controls and DEL, where
+/// `repr()` escapes more.
+fn hash_text(value: &Value, out: &mut String) {
     match value {
         Value::Null => out.push_str("None"),
         Value::Bool(flag) => out.push_str(if *flag { "True" } else { "False" }),
         Value::Number(value) => number(value, out),
-        Value::String(text) => python_repr_str(text, out),
+        Value::String(text) => hash_quoted(text, out),
         Value::Array(items) => {
             out.push('[');
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                python_str(item, out);
+                hash_text(item, out);
             }
             out.push(']');
         }
@@ -1291,16 +1293,16 @@ fn python_str(value: &Value, out: &mut String) {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                python_repr_str(key, out);
+                hash_quoted(key, out);
                 out.push_str(": ");
-                python_str(item, out);
+                hash_text(item, out);
             }
             out.push('}');
         }
     }
 }
 
-fn python_repr_str(text: &str, out: &mut String) {
+fn hash_quoted(text: &str, out: &mut String) {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
@@ -40,6 +40,16 @@ from litellm.integrations.otel.model.utils import (
 from litellm.integrations.otel.routing import RoutingAttributeValue, routing_decision_attributes
 from litellm.litellm_core_utils.core_helpers import SupportsGet, as_object_list, iter_items, json_contains, require_get
 from litellm.types.llms.anthropic import claude_hosted_web_tool_call
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedEmbeddingResponse,
+    LoggedImageResponse,
+    LoggedItemsResponse,
+    LoggedOtherResponse,
+    LoggedRerankResponse,
+    LoggedTextResponse,
+    parse_logged_response,
+)
 
 # ``RequestIdentity`` and the request-metadata translation now live in
 # :mod:`metadata`; re-exported here so existing ``model.payloads`` imports keep
@@ -394,12 +404,22 @@ class EmbeddingOutput:
 
     @classmethod
     def from_response(cls, response: Mapping[str, object]) -> EmbeddingOutput | None:
-        vectors: Final = tuple(row.get("embedding") for row in _dicts(response.get("data")))
-        if not vectors:
-            return None
-        first: Final = vectors[0]
-        width: Final = len(cast(Sequence[object], first)) if isinstance(first, list) else None
-        return cls(count=len(vectors), dimensions=width)
+        match parse_logged_response(response):
+            case LoggedEmbeddingResponse(data=(first, *_) as rows):
+                return cls(
+                    count=len(rows), dimensions=None if isinstance(first.embedding, str) else len(first.embedding)
+                )
+            case (
+                LoggedEmbeddingResponse()
+                | LoggedChatResponse()
+                | LoggedImageResponse()
+                | LoggedRerankResponse()
+                | LoggedTextResponse()
+                | LoggedItemsResponse()
+                | LoggedOtherResponse()
+                | None
+            ):
+                return None
 
     def as_json(self) -> str:
         return json.dumps({"count": self.count, "dimensions": self.dimensions})

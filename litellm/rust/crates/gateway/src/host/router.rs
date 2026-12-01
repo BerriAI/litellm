@@ -25,7 +25,7 @@ impl NativeHost {
     /// The pre-call facts are answered for a group whose every deployment has a window in
     /// [`ContextWindows`], since the proxy's own cost map may hold a window the native host reads none
     /// for.
-    pub(crate) fn unanswered(&self, reached: &Reached) -> Option<Box<str>> {
+    pub(crate) fn unhandled_step(&self, reached: &Reached) -> Option<Box<str>> {
         reached.steps.iter().find_map(|step| match step {
             HostStep::PreCallFacts => (!self.windows.cover(&reached.group))
                 .then(|| "model_list.model_info.max_input_tokens".into()),
@@ -65,7 +65,7 @@ impl<A: RouteAttempt> RouterHost for NativeRouterHost<'_, A> {
         _ctx: &RoutingContext<'_>,
         _candidates: Vec<Arc<Deployment>>,
     ) -> Result<Vec<Arc<Deployment>>, litellm_router_core::Error> {
-        Err(ConfigError::Unanswered {
+        Err(ConfigError::NoResponse {
             step: "a selection stage",
         }
         .into())

@@ -4,7 +4,7 @@
 mod query;
 
 pub(crate) use query::{
-    NativeRateCard, RoutePricing, adjust, adjustment_config, bound, price, rates,
+    AdjustedCost, NativeRateCard, RoutePricing, adjust, adjustment_config, bound, price, rates,
 };
 
 use std::time::Duration;

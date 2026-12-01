@@ -31,7 +31,7 @@ use super::passthrough::route_list;
 
 use super::{
     convert::{py_method, py_optional_timestamp, py_timestamp, timestamp},
-    host::{Ask, PyRow, PyRows, PythonAuthHost},
+    host::{AuthHostCall, PyRow, PyRows, PythonAuthHost},
     settings::AuthSettings,
     stepper::Stepper,
 };
@@ -215,7 +215,7 @@ fn team(facts: TeamFacts, row: Py<PyAny>) -> Team<PyRow> {
 
 /// A team read: the team, or `facts.TeamMissing` / `facts.AliasMissing` naming why there is none.
 #[derive(FromPyObject)]
-pub(crate) enum TeamAnswer {
+pub(crate) enum TeamResponse {
     Found(TeamFacts),
     Missing(String),
 }
@@ -1018,57 +1018,57 @@ fn role(role: litellm_config::LitellmRole) -> String {
 }
 
 impl AuthStep {
-    fn asked(py: Python<'_>, ask: &Ask) -> PyResult<Self> {
-        Ok(match ask {
-            Ask::ValidatedEndUserId { end_user_id, .. } => Self::ValidatedEndUserId {
+    fn for_call(py: Python<'_>, host_call: &AuthHostCall) -> PyResult<Self> {
+        Ok(match host_call {
+            AuthHostCall::ValidatedEndUserId { end_user_id, .. } => Self::ValidatedEndUserId {
                 end_user_id: end_user_id.clone(),
             },
-            Ask::PrefetchIdentity {
+            AuthHostCall::PrefetchIdentity {
                 token, end_user_id, ..
             } => Self::PrefetchIdentity {
                 token: token.as_ref().map(|token| token.expose().to_owned()),
                 end_user_id: end_user_id.clone(),
             },
-            Ask::EndUser { end_user_id, .. } => Self::EndUser {
+            AuthHostCall::EndUser { end_user_id, .. } => Self::EndUser {
                 end_user_id: end_user_id.clone(),
             },
-            Ask::CachedKey { hash, .. } => Self::CachedKey {
+            AuthHostCall::CachedKey { hash, .. } => Self::CachedKey {
                 hash: hash.as_str().to_owned(),
             },
-            Ask::UiKey { token, .. } => Self::UiKey {
+            AuthHostCall::UiKey { token, .. } => Self::UiKey {
                 token: token.expose().to_owned(),
             },
-            Ask::EvictKey { hash, .. } => Self::EvictKey {
+            AuthHostCall::EvictKey { hash, .. } => Self::EvictKey {
                 hash: hash.as_str().to_owned(),
             },
-            Ask::CachedTeam { team_id, .. } => Self::CachedTeam {
+            AuthHostCall::CachedTeam { team_id, .. } => Self::CachedTeam {
                 team_id: team_id.clone(),
             },
-            Ask::WithTeam { key, team, .. } => Self::WithTeam {
+            AuthHostCall::WithTeam { key, team, .. } => Self::WithTeam {
                 key: row(py, key),
                 team: row(py, team),
             },
-            Ask::DbKey { hash, end_user, .. } => Self::DbKey {
+            AuthHostCall::DbKey { hash, end_user, .. } => Self::DbKey {
                 hash: hash.as_str().to_owned(),
                 end_user: row(py, end_user),
             },
-            Ask::WithTempBudget { key, .. } => Self::WithTempBudget { key: row(py, key) },
-            Ask::NormalizeModel { key, .. } => Self::NormalizeModel { key: row(py, key) },
-            Ask::PrefetchAuthObjects { key, end_user, .. } => Self::PrefetchAuthObjects {
+            AuthHostCall::WithTempBudget { key, .. } => Self::WithTempBudget { key: row(py, key) },
+            AuthHostCall::NormalizeModel { key, .. } => Self::NormalizeModel { key: row(py, key) },
+            AuthHostCall::PrefetchAuthObjects { key, end_user, .. } => Self::PrefetchAuthObjects {
                 key: row(py, key),
                 end_user: row(py, end_user),
             },
-            Ask::KeyOwner { user_id, .. } => Self::KeyOwner {
+            AuthHostCall::KeyOwner { user_id, .. } => Self::KeyOwner {
                 user_id: user_id.clone(),
             },
-            Ask::KeySkipsBudgetChecks { key, .. } => {
+            AuthHostCall::KeySkipsBudgetChecks { key, .. } => {
                 Self::KeySkipsBudgetChecks { key: row(py, key) }
             }
-            Ask::TeamMemberBudget { key, owner, .. } => Self::TeamMemberBudget {
+            AuthHostCall::TeamMemberBudget { key, owner, .. } => Self::TeamMemberBudget {
                 key: row(py, key),
                 owner: rows(py, owner.as_ref()),
             },
-            Ask::KeyBudgets {
+            AuthHostCall::KeyBudgets {
                 key,
                 owner,
                 runs_inference_checks,
@@ -1078,7 +1078,7 @@ impl AuthStep {
                 owner: rows(py, owner.as_ref()),
                 runs_inference_checks: *runs_inference_checks,
             },
-            Ask::JwtUserModelBudget {
+            AuthHostCall::JwtUserModelBudget {
                 user,
                 user_id,
                 team_id,
@@ -1088,35 +1088,37 @@ impl AuthStep {
                 user_id: user_id.clone(),
                 team_id: team_id.clone(),
             },
-            Ask::KeyTeam { team_id, .. } => Self::KeyTeam {
+            AuthHostCall::KeyTeam { team_id, .. } => Self::KeyTeam {
                 team_id: team_id.clone(),
             },
-            Ask::ObjectPermission { id, .. } => Self::ObjectPermission { id: id.clone() },
-            Ask::Project { project_id, .. } => Self::Project {
+            AuthHostCall::ObjectPermission { id, .. } => Self::ObjectPermission { id: id.clone() },
+            AuthHostCall::Project { project_id, .. } => Self::Project {
                 project_id: project_id.clone(),
             },
-            Ask::ProxyBudgetAlert { key, .. } => Self::ProxyBudgetAlert { key: row(py, key) },
-            Ask::FetchJson { url, .. } => Self::FetchJson { url: url.clone() },
-            Ask::FetchUserinfo {
+            AuthHostCall::ProxyBudgetAlert { key, .. } => {
+                Self::ProxyBudgetAlert { key: row(py, key) }
+            }
+            AuthHostCall::FetchJson { url, .. } => Self::FetchJson { url: url.clone() },
+            AuthHostCall::FetchUserinfo {
                 endpoint, token, ..
             } => Self::FetchUserinfo {
                 endpoint: endpoint.clone(),
                 token: token.expose().to_owned(),
             },
-            Ask::CachedDocument { key, .. } => Self::CachedDocument { key: key.clone() },
-            Ask::CacheDocument {
+            AuthHostCall::CachedDocument { key, .. } => Self::CachedDocument { key: key.clone() },
+            AuthHostCall::CacheDocument {
                 key, value, ttl, ..
             } => Self::CacheDocument {
                 key: key.clone(),
                 value: to_py(py, &**value)?,
                 ttl_seconds: ttl.as_secs_f64(),
             },
-            Ask::CachedKeyMapping { claim, .. } => Self::CachedKeyMapping {
+            AuthHostCall::CachedKeyMapping { claim, .. } => Self::CachedKeyMapping {
                 claim_field: claim.field.clone(),
                 claim_value: claim.value.clone(),
                 issuer: claim.issuer.clone(),
             },
-            Ask::CacheKeyMapping {
+            AuthHostCall::CacheKeyMapping {
                 claim, value, ttl, ..
             } => Self::CacheKeyMapping {
                 claim_field: claim.field.clone(),
@@ -1125,24 +1127,24 @@ impl AuthStep {
                 value: to_py(py, &**value)?,
                 ttl_seconds: ttl.as_secs_f64(),
             },
-            Ask::ForgetKeyMapping { claim, .. } => Self::ForgetKeyMapping {
+            AuthHostCall::ForgetKeyMapping { claim, .. } => Self::ForgetKeyMapping {
                 claim_field: claim.field.clone(),
                 claim_value: claim.value.clone(),
                 issuer: claim.issuer.clone(),
             },
-            Ask::Team {
+            AuthHostCall::Team {
                 team_id, upsert, ..
             } => Self::Team {
                 team_id: team_id.clone(),
                 upsert: *upsert,
             },
-            Ask::TeamByAlias { alias, .. } => Self::TeamByAlias {
+            AuthHostCall::TeamByAlias { alias, .. } => Self::TeamByAlias {
                 alias: alias.clone(),
             },
-            Ask::GrantingTeam { team_id, .. } => Self::GrantingTeam {
+            AuthHostCall::GrantingTeam { team_id, .. } => Self::GrantingTeam {
                 team_id: team_id.clone(),
             },
-            Ask::BindTeamMember {
+            AuthHostCall::BindTeamMember {
                 team,
                 roster,
                 user_id,
@@ -1152,17 +1154,17 @@ impl AuthStep {
                 roster: roster.clone_ref(py),
                 user_id: user_id.clone(),
             },
-            Ask::LoadTeamMembership {
+            AuthHostCall::LoadTeamMembership {
                 user_id, team_id, ..
             } => Self::LoadTeamMembership {
                 user_id: user_id.clone(),
                 team_id: team_id.clone(),
             },
-            Ask::TeamModelAccess { team, model, .. } => Self::TeamModelAccess {
+            AuthHostCall::TeamModelAccess { team, model, .. } => Self::TeamModelAccess {
                 team: row(py, team),
                 model: model.clone(),
             },
-            Ask::User { lookup, .. } => Self::User {
+            AuthHostCall::User { lookup, .. } => Self::User {
                 user_id: lookup.user_id.clone(),
                 user_email: lookup.user_email.clone(),
                 sso_user_id: lookup.sso_user_id.clone(),
@@ -1173,7 +1175,7 @@ impl AuthStep {
                     .map(|value| to_py(py, value))
                     .transpose()?,
             },
-            Ask::ResolveUserIdentity {
+            AuthHostCall::ResolveUserIdentity {
                 lookup, team_id, ..
             } => Self::ResolveUserIdentity {
                 user_id: lookup.user_id.clone(),
@@ -1187,7 +1189,7 @@ impl AuthStep {
                     .map(|value| to_py(py, value))
                     .transpose()?,
             },
-            Ask::SetUserRole {
+            AuthHostCall::SetUserRole {
                 user,
                 role: new_role,
                 ..
@@ -1195,29 +1197,29 @@ impl AuthStep {
                 user: row(py, user),
                 role: role(*new_role),
             },
-            Ask::PatchTeamMembership {
+            AuthHostCall::PatchTeamMembership {
                 user, add, remove, ..
             } => Self::PatchTeamMembership {
                 user: row(py, user),
                 add: add.clone(),
                 remove: remove.clone(),
             },
-            Ask::AddTeamMember {
+            AuthHostCall::AddTeamMember {
                 user_id, team_id, ..
             } => Self::AddTeamMember {
                 user_id: user_id.clone(),
                 team_id: team_id.clone(),
             },
-            Ask::Org { org_id, .. } => Self::Org {
+            AuthHostCall::Org { org_id, .. } => Self::Org {
                 org_id: org_id.clone(),
             },
-            Ask::OrgByAlias { alias, .. } => Self::OrgByAlias {
+            AuthHostCall::OrgByAlias { alias, .. } => Self::OrgByAlias {
                 alias: alias.clone(),
             },
-            Ask::JwtEndUser { end_user_id, .. } => Self::JwtEndUser {
+            AuthHostCall::JwtEndUser { end_user_id, .. } => Self::JwtEndUser {
                 end_user_id: end_user_id.clone(),
             },
-            Ask::KeyMappingHash {
+            AuthHostCall::KeyMappingHash {
                 claim_field,
                 claim_value,
                 issuer,
@@ -1227,16 +1229,16 @@ impl AuthStep {
                 claim_value: claim_value.clone(),
                 issuer: issuer.clone(),
             },
-            Ask::KeyByHash { hash, .. } => Self::KeyByHash {
+            AuthHostCall::KeyByHash { hash, .. } => Self::KeyByHash {
                 hash: hash.as_str().to_owned(),
             },
-            Ask::ReusableKeyHash {
+            AuthHostCall::ReusableKeyHash {
                 user_id, team_id, ..
             } => Self::ReusableKeyHash {
                 user_id: user_id.clone(),
                 team_id: team_id.clone(),
             },
-            Ask::CreateKeyMapping { row, .. } => Self::CreateKeyMapping {
+            AuthHostCall::CreateKeyMapping { row, .. } => Self::CreateKeyMapping {
                 claim_field: row.claim_field.clone(),
                 claim_value: row.claim_value.clone(),
                 issuer: row.issuer.clone(),
@@ -1250,23 +1252,25 @@ impl AuthStep {
                 org_id: row.org_id.clone(),
                 agent_id: row.agent_id.clone(),
             },
-            Ask::ManagedAgent { claims, .. } => Self::ManagedAgent {
+            AuthHostCall::ManagedAgent { claims, .. } => Self::ManagedAgent {
                 claims: to_py(py, claims)?,
             },
-            Ask::RecordAgentAuthentication { agent, .. } => Self::RecordAgentAuthentication {
-                agent: row(py, agent),
-            },
-            Ask::RegisteredAgent { claim, .. } => Self::RegisteredAgent {
+            AuthHostCall::RecordAgentAuthentication { agent, .. } => {
+                Self::RecordAgentAuthentication {
+                    agent: row(py, agent),
+                }
+            }
+            AuthHostCall::RegisteredAgent { claim, .. } => Self::RegisteredAgent {
                 claim: claim.clone(),
             },
-            Ask::DelegatedAgentTeam { delegation, .. } => Self::DelegatedAgentTeam {
+            AuthHostCall::DelegatedAgentTeam { delegation, .. } => Self::DelegatedAgentTeam {
                 user_id: delegation.user_id.clone(),
                 agent_id: delegation.agent_id.clone(),
                 team_id: delegation.team_id.clone(),
                 explicit_team: delegation.explicit_team,
                 allowed_team_ids: delegation.allowed_team_ids.clone(),
             },
-            Ask::CustomValidate { claims, .. } => Self::CustomValidate {
+            AuthHostCall::CustomValidate { claims, .. } => Self::CustomValidate {
                 claims: to_py(py, claims)?,
             },
         })
@@ -1289,7 +1293,7 @@ fn ended<T>(result: Result<T, Error>, end: impl FnOnce(Result<T, Error>) -> Ende
 /// `Done`. A step Python could not answer is reported with `fail`.
 #[pyclass(frozen, name = "RustAuth", module = "litellm.rust_bridge._native")]
 pub(crate) struct AuthCall {
-    stepper: Stepper<Ask, Called>,
+    stepper: Stepper<AuthHostCall, Called>,
 }
 
 fn call<F>(body: impl FnOnce(PythonAuthHost) -> F) -> AuthCall
@@ -1311,10 +1315,10 @@ fn found_row(row: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
     row.ok_or_else(|| PyValueError::new_err("auth host answered a found team without its row"))
 }
 
-fn team_read(answer: TeamAnswer, row: Option<Py<PyAny>>) -> PyResult<TeamRead<PyRow>> {
-    match answer {
-        TeamAnswer::Found(facts) => Ok(TeamRead::Found(team(facts, found_row(row)?))),
-        TeamAnswer::Missing(reason) => match reason.as_str() {
+fn team_read(response: TeamResponse, row: Option<Py<PyAny>>) -> PyResult<TeamRead<PyRow>> {
+    match response {
+        TeamResponse::Found(facts) => Ok(TeamRead::Found(team(facts, found_row(row)?))),
+        TeamResponse::Missing(reason) => match reason.as_str() {
             "absent" => Ok(TeamRead::Absent),
             "unreadable" => Ok(TeamRead::Unreadable),
             other => Err(missing("a team read", other)),
@@ -1322,10 +1326,10 @@ fn team_read(answer: TeamAnswer, row: Option<Py<PyAny>>) -> PyResult<TeamRead<Py
     }
 }
 
-fn alias_read(answer: TeamAnswer, row: Option<Py<PyAny>>) -> PyResult<AliasRead<PyRow>> {
-    match answer {
-        TeamAnswer::Found(facts) => Ok(AliasRead::Found(team(facts, found_row(row)?))),
-        TeamAnswer::Missing(reason) => match reason.as_str() {
+fn alias_read(response: TeamResponse, row: Option<Py<PyAny>>) -> PyResult<AliasRead<PyRow>> {
+    match response {
+        TeamResponse::Found(facts) => Ok(AliasRead::Found(team(facts, found_row(row)?))),
+        TeamResponse::Missing(reason) => match reason.as_str() {
             "absent" => Ok(AliasRead::Absent),
             "ambiguous" => Ok(AliasRead::Ambiguous),
             "no_db" => Ok(AliasRead::NoDb),
@@ -1467,7 +1471,10 @@ impl AuthCall {
     }
 
     fn resume(&self, py: Python<'_>) -> PyResult<AuthStep> {
-        match self.stepper.resume(|ask| AuthStep::asked(py, ask))? {
+        match self
+            .stepper
+            .resume(|host_call| AuthStep::for_call(py, host_call))?
+        {
             Ok(step) => step,
             Err(Ok(outcome)) => Ok(AuthStep::Done {
                 outcome: Py::new(py, outcome)?,
@@ -1479,78 +1486,82 @@ impl AuthCall {
     /// The host step raised. The core sees a host error: it skips the steps whose failure the proxy
     /// tolerated and otherwise ends the call, and `core.drive` re-raises the exception.
     fn fail(&self) -> PyResult<()> {
-        self.stepper.answer("a failure", |ask| {
-            drop(ask);
+        self.stepper.respond("a failure", |host_call| {
+            drop(host_call);
             Ok(())
         })
     }
 
     fn done(&self) -> PyResult<()> {
-        self.stepper.answer("a completed step", |ask| match ask {
-            Ask::EvictKey { reply, .. }
-            | Ask::ProxyBudgetAlert { reply, .. }
-            | Ask::CacheDocument { reply, .. }
-            | Ask::CacheKeyMapping { reply, .. }
-            | Ask::ForgetKeyMapping { reply, .. }
-            | Ask::NormalizeModel { reply, .. }
-            | Ask::PrefetchIdentity { reply, .. }
-            | Ask::PrefetchAuthObjects { reply, .. }
-            | Ask::AddTeamMember { reply, .. } => {
-                reply.send(());
-                Ok(())
-            }
-            Ask::TeamMemberBudget { reply, .. }
-            | Ask::KeyBudgets { reply, .. }
-            | Ask::JwtUserModelBudget { reply, .. } => {
-                reply.send(Ok(()));
-                Ok(())
-            }
-            other => Err(other),
-        })
+        self.stepper
+            .respond("a completed step", |host_call| match host_call {
+                AuthHostCall::EvictKey { reply, .. }
+                | AuthHostCall::ProxyBudgetAlert { reply, .. }
+                | AuthHostCall::CacheDocument { reply, .. }
+                | AuthHostCall::CacheKeyMapping { reply, .. }
+                | AuthHostCall::ForgetKeyMapping { reply, .. }
+                | AuthHostCall::NormalizeModel { reply, .. }
+                | AuthHostCall::PrefetchIdentity { reply, .. }
+                | AuthHostCall::PrefetchAuthObjects { reply, .. }
+                | AuthHostCall::AddTeamMember { reply, .. } => {
+                    reply.send(());
+                    Ok(())
+                }
+                AuthHostCall::TeamMemberBudget { reply, .. }
+                | AuthHostCall::KeyBudgets { reply, .. }
+                | AuthHostCall::JwtUserModelBudget { reply, .. } => {
+                    reply.send(Ok(()));
+                    Ok(())
+                }
+                other => Err(other),
+            })
     }
 
     /// A budget step, or the end user's budget, refused the request with this
     /// `litellm.BudgetExceededError`.
     fn budget_exceeded(&self, error: BudgetFacts) -> PyResult<()> {
         let exceeded = BudgetExceeded::from(error);
-        self.stepper.answer("an exceeded budget", |ask| match ask {
-            Ask::TeamMemberBudget { reply, .. }
-            | Ask::KeyBudgets { reply, .. }
-            | Ask::JwtUserModelBudget { reply, .. } => {
-                reply.send(Err(exceeded));
-                Ok(())
-            }
-            Ask::EndUser { reply, .. } => {
-                reply.send(Err(exceeded));
-                Ok(())
-            }
-            other => Err(other),
-        })
+        self.stepper
+            .respond("an exceeded budget", |host_call| match host_call {
+                AuthHostCall::TeamMemberBudget { reply, .. }
+                | AuthHostCall::KeyBudgets { reply, .. }
+                | AuthHostCall::JwtUserModelBudget { reply, .. } => {
+                    reply.send(Err(exceeded));
+                    Ok(())
+                }
+                AuthHostCall::EndUser { reply, .. } => {
+                    reply.send(Err(exceeded));
+                    Ok(())
+                }
+                other => Err(other),
+            })
     }
 
     fn found(&self, found: bool) -> PyResult<()> {
-        self.stepper.answer("a yes or no", |ask| match ask {
-            Ask::CustomValidate { reply, .. } | Ask::KeySkipsBudgetChecks { reply, .. } => {
-                reply.send(found);
-                Ok(())
-            }
-            other => Err(other),
-        })
+        self.stepper
+            .respond("a yes or no", |host_call| match host_call {
+                AuthHostCall::CustomValidate { reply, .. }
+                | AuthHostCall::KeySkipsBudgetChecks { reply, .. } => {
+                    reply.send(found);
+                    Ok(())
+                }
+                other => Err(other),
+            })
     }
 
     /// A row the host built: the end user, a key with team values or prepared for the checks, or a
     /// user with its role or teams synced.
     fn row(&self, row: Py<PyAny>) -> PyResult<()> {
         let row = PyRow::new(row);
-        self.stepper.answer("a row", |ask| match ask {
-            Ask::EndUser { reply, .. } => {
+        self.stepper.respond("a row", |host_call| match host_call {
+            AuthHostCall::EndUser { reply, .. } => {
                 reply.send(Ok(row));
                 Ok(())
             }
-            Ask::WithTeam { reply, .. }
-            | Ask::SetUserRole { reply, .. }
-            | Ask::PatchTeamMembership { reply, .. }
-            | Ask::JwtEndUser { reply, .. } => {
+            AuthHostCall::WithTeam { reply, .. }
+            | AuthHostCall::SetUserRole { reply, .. }
+            | AuthHostCall::PatchTeamMembership { reply, .. }
+            | AuthHostCall::JwtEndUser { reply, .. } => {
                 reply.send(row);
                 Ok(())
             }
@@ -1562,16 +1573,17 @@ impl AuthCall {
     #[pyo3(signature = (row = None))]
     fn found_row(&self, row: Option<Py<PyAny>>) -> PyResult<()> {
         let row = row.map(PyRow::new);
-        self.stepper.answer("a row or nothing", |ask| match ask {
-            Ask::KeyTeam { reply, .. }
-            | Ask::ObjectPermission { reply, .. }
-            | Ask::Project { reply, .. }
-            | Ask::LoadTeamMembership { reply, .. } => {
-                reply.send(row);
-                Ok(())
-            }
-            other => Err(other),
-        })
+        self.stepper
+            .respond("a row or nothing", |host_call| match host_call {
+                AuthHostCall::KeyTeam { reply, .. }
+                | AuthHostCall::ObjectPermission { reply, .. }
+                | AuthHostCall::Project { reply, .. }
+                | AuthHostCall::LoadTeamMembership { reply, .. } => {
+                    reply.send(row);
+                    Ok(())
+                }
+                other => Err(other),
+            })
     }
 
     /// A key and the fields the core decides on, or no key.
@@ -1586,20 +1598,23 @@ impl AuthCall {
                 ));
             }
         };
-        self.stepper.answer("a key", |ask| match (ask, key) {
-            (
-                Ask::CachedKey { reply, .. } | Ask::UiKey { reply, .. } | Ask::DbKey { reply, .. },
-                key,
-            ) => {
-                reply.send(key);
-                Ok(())
-            }
-            (Ask::WithTempBudget { reply, .. }, Some(key)) => {
-                reply.send(key);
-                Ok(())
-            }
-            (other, _) => Err(other),
-        })
+        self.stepper
+            .respond("a key", |host_call| match (host_call, key) {
+                (
+                    AuthHostCall::CachedKey { reply, .. }
+                    | AuthHostCall::UiKey { reply, .. }
+                    | AuthHostCall::DbKey { reply, .. },
+                    key,
+                ) => {
+                    reply.send(key);
+                    Ok(())
+                }
+                (AuthHostCall::WithTempBudget { reply, .. }, Some(key)) => {
+                    reply.send(key);
+                    Ok(())
+                }
+                (other, _) => Err(other),
+            })
     }
 
     #[pyo3(signature = (row = None, *, deactivated = false))]
@@ -1608,13 +1623,14 @@ impl AuthCall {
             deactivated,
             row: PyRow::new(row),
         });
-        self.stepper.answer("a key owner", |ask| match ask {
-            Ask::KeyOwner { reply, .. } => {
-                reply.send(owner);
-                Ok(())
-            }
-            other => Err(other),
-        })
+        self.stepper
+            .respond("a key owner", |host_call| match host_call {
+                AuthHostCall::KeyOwner { reply, .. } => {
+                    reply.send(owner);
+                    Ok(())
+                }
+                other => Err(other),
+            })
     }
 
     #[pyo3(signature = (row = None, *, refreshed_at = None))]
@@ -1623,13 +1639,14 @@ impl AuthCall {
             at: refreshed_at.map(timestamp),
             row: PyRow::new(row),
         });
-        self.stepper.answer("a cached team", |ask| match ask {
-            Ask::CachedTeam { reply, .. } => {
-                reply.send(team);
-                Ok(())
-            }
-            other => Err(other),
-        })
+        self.stepper
+            .respond("a cached team", |host_call| match host_call {
+                AuthHostCall::CachedTeam { reply, .. } => {
+                    reply.send(team);
+                    Ok(())
+                }
+                other => Err(other),
+            })
     }
 
     #[pyo3(signature = (value = None))]
@@ -1638,26 +1655,27 @@ impl AuthCall {
             .filter(|value| !value.is_none())
             .map(|value| from_py(&value))
             .transpose()?;
-        self.stepper.answer("a JSON document", |ask| match ask {
-            Ask::FetchJson { reply, .. }
-            | Ask::FetchUserinfo { reply, .. }
-            | Ask::CachedDocument { reply, .. }
-            | Ask::CachedKeyMapping { reply, .. } => {
-                reply.send(value);
-                Ok(())
-            }
-            other => Err(other),
-        })
+        self.stepper
+            .respond("a JSON document", |host_call| match host_call {
+                AuthHostCall::FetchJson { reply, .. }
+                | AuthHostCall::FetchUserinfo { reply, .. }
+                | AuthHostCall::CachedDocument { reply, .. }
+                | AuthHostCall::CachedKeyMapping { reply, .. } => {
+                    reply.send(value);
+                    Ok(())
+                }
+                other => Err(other),
+            })
     }
 
     /// A `get_team_object` read: the team and its row, or a `facts.TeamMissing`.
     #[pyo3(signature = (read, row = None))]
-    fn team(&self, read: TeamAnswer, row: Option<Py<PyAny>>) -> PyResult<()> {
+    fn team(&self, read: TeamResponse, row: Option<Py<PyAny>>) -> PyResult<()> {
         let read = team_read(read, row)?;
-        self.stepper.answer("a team", |ask| match ask {
-            Ask::Team { reply, .. }
-            | Ask::GrantingTeam { reply, .. }
-            | Ask::BindTeamMember { reply, .. } => {
+        self.stepper.respond("a team", |host_call| match host_call {
+            AuthHostCall::Team { reply, .. }
+            | AuthHostCall::GrantingTeam { reply, .. }
+            | AuthHostCall::BindTeamMember { reply, .. } => {
                 reply.send(read);
                 Ok(())
             }
@@ -1667,15 +1685,16 @@ impl AuthCall {
 
     /// A `get_team_object_by_alias` read: the team and its row, or a `facts.AliasMissing`.
     #[pyo3(signature = (read, row = None))]
-    fn team_alias(&self, read: TeamAnswer, row: Option<Py<PyAny>>) -> PyResult<()> {
+    fn team_alias(&self, read: TeamResponse, row: Option<Py<PyAny>>) -> PyResult<()> {
         let read = alias_read(read, row)?;
-        self.stepper.answer("a team alias", |ask| match ask {
-            Ask::TeamByAlias { reply, .. } => {
-                reply.send(read);
-                Ok(())
-            }
-            other => Err(other),
-        })
+        self.stepper
+            .respond("a team alias", |host_call| match host_call {
+                AuthHostCall::TeamByAlias { reply, .. } => {
+                    reply.send(read);
+                    Ok(())
+                }
+                other => Err(other),
+            })
     }
 
     /// `can_team_access_model`, which the host still decides.
@@ -1686,13 +1705,14 @@ impl AuthCall {
         } else {
             ModelAccess::Denied
         };
-        self.stepper.answer("a team model access", |ask| match ask {
-            Ask::TeamModelAccess { reply, .. } => {
-                reply.send(access);
-                Ok(())
-            }
-            other => Err(other),
-        })
+        self.stepper
+            .respond("a team model access", |host_call| match host_call {
+                AuthHostCall::TeamModelAccess { reply, .. } => {
+                    reply.send(access);
+                    Ok(())
+                }
+                other => Err(other),
+            })
     }
 
     /// A `get_user_object` read with its row; `None` is its `UserNotFoundError`. A
@@ -1722,12 +1742,12 @@ impl AuthCall {
         };
         let membership = membership.map(PyRow::new);
         self.stepper
-            .answer("a user", |ask| match (ask, membership) {
-                (Ask::User { reply, .. }, None) => {
+            .respond("a user", |host_call| match (host_call, membership) {
+                (AuthHostCall::User { reply, .. }, None) => {
                     reply.send(read);
                     Ok(())
                 }
-                (Ask::ResolveUserIdentity { reply, .. }, membership) => {
+                (AuthHostCall::ResolveUserIdentity { reply, .. }, membership) => {
                     reply.send(IdentityRead {
                         user: read,
                         membership,
@@ -1752,8 +1772,8 @@ impl AuthCall {
                 ));
             }
         };
-        self.stepper.answer("an org", |ask| match ask {
-            Ask::Org { reply, .. } | Ask::OrgByAlias { reply, .. } => {
+        self.stepper.respond("an org", |host_call| match host_call {
+            AuthHostCall::Org { reply, .. } | AuthHostCall::OrgByAlias { reply, .. } => {
                 reply.send(org);
                 Ok(())
             }
@@ -1764,18 +1784,22 @@ impl AuthCall {
     /// A key hash, a team id or an end-user id, or nothing.
     #[pyo3(signature = (value = None))]
     fn text(&self, value: Option<String>) -> PyResult<()> {
-        self.stepper
-            .answer("a key hash, team id or end-user id", |ask| match ask {
-                Ask::KeyMappingHash { reply, .. } | Ask::ReusableKeyHash { reply, .. } => {
+        self.stepper.respond(
+            "a key hash, team id or end-user id",
+            |host_call| match host_call {
+                AuthHostCall::KeyMappingHash { reply, .. }
+                | AuthHostCall::ReusableKeyHash { reply, .. } => {
                     reply.send(value.map(KeyHash::new));
                     Ok(())
                 }
-                Ask::DelegatedAgentTeam { reply, .. } | Ask::ValidatedEndUserId { reply, .. } => {
+                AuthHostCall::DelegatedAgentTeam { reply, .. }
+                | AuthHostCall::ValidatedEndUserId { reply, .. } => {
                     reply.send(value);
                     Ok(())
                 }
                 other => Err(other),
-            })
+            },
+        )
     }
 
     #[pyo3(signature = (facts = None, row = None, *, user_email = None))]
@@ -1797,13 +1821,14 @@ impl AuthCall {
                 ));
             }
         };
-        self.stepper.answer("a mapped key", |ask| match ask {
-            Ask::KeyByHash { reply, .. } => {
-                reply.send(mapped);
-                Ok(())
-            }
-            other => Err(other),
-        })
+        self.stepper
+            .respond("a mapped key", |host_call| match host_call {
+                AuthHostCall::KeyByHash { reply, .. } => {
+                    reply.send(mapped);
+                    Ok(())
+                }
+                other => Err(other),
+            })
     }
 
     /// The mapping write: the hash it maps to, `conflict` when a concurrent request won the
@@ -1818,13 +1843,14 @@ impl AuthCall {
                 return Err(PyValueError::new_err("a created key mapping names its key"));
             }
         };
-        self.stepper.answer("a key mapping write", |ask| match ask {
-            Ask::CreateKeyMapping { reply, .. } => {
-                reply.send(write);
-                Ok(())
-            }
-            other => Err(other),
-        })
+        self.stepper
+            .respond("a key mapping write", |host_call| match host_call {
+                AuthHostCall::CreateKeyMapping { reply, .. } => {
+                    reply.send(write);
+                    Ok(())
+                }
+                other => Err(other),
+            })
     }
 
     #[pyo3(signature = (agent = None))]
@@ -1840,13 +1866,14 @@ impl AuthCall {
                 })
             })
             .transpose()?;
-        self.stepper.answer("a managed agent", |ask| match ask {
-            Ask::ManagedAgent { reply, .. } => {
-                reply.send(agent);
-                Ok(())
-            }
-            other => Err(other),
-        })
+        self.stepper
+            .respond("a managed agent", |host_call| match host_call {
+                AuthHostCall::ManagedAgent { reply, .. } => {
+                    reply.send(agent);
+                    Ok(())
+                }
+                other => Err(other),
+            })
     }
 
     #[pyo3(signature = (failure = None))]
@@ -1855,14 +1882,16 @@ impl AuthCall {
             policy_unavailable: failure.code == "policy_unavailable",
             message: failure.message,
         });
-        self.stepper
-            .answer("an agent authentication record", |ask| match ask {
-                Ask::RecordAgentAuthentication { reply, .. } => {
+        self.stepper.respond(
+            "an agent authentication record",
+            |host_call| match host_call {
+                AuthHostCall::RecordAgentAuthentication { reply, .. } => {
                     reply.send(failure);
                     Ok(())
                 }
                 other => Err(other),
-            })
+            },
+        )
     }
 
     #[pyo3(signature = (agent = None))]
@@ -1873,13 +1902,14 @@ impl AuthCall {
             has_identity: agent.has_identity,
             has_legacy_identity: agent.has_legacy_identity,
         });
-        self.stepper.answer("a registered agent", |ask| match ask {
-            Ask::RegisteredAgent { reply, .. } => {
-                reply.send(agent);
-                Ok(())
-            }
-            other => Err(other),
-        })
+        self.stepper
+            .respond("a registered agent", |host_call| match host_call {
+                AuthHostCall::RegisteredAgent { reply, .. } => {
+                    reply.send(agent);
+                    Ok(())
+                }
+                other => Err(other),
+            })
     }
 }
 

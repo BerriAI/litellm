@@ -34,14 +34,14 @@ const STREAM: &str = concat!(
     "data: {\"type\":\"message_stop\"}\n\n",
 );
 
-type Answer = fn(Hook) -> HookOutput;
+type HookBehavior = fn(Hook) -> HookOutput;
 
 /// A callback on every hook the route tells, which records each one with what it read and
-/// answers as `answer` says.
+/// answers as `behavior` says.
 struct Recording {
     manifest: Manifest,
     seen: Mutex<Vec<(Hook, Value)>>,
-    answer: Answer,
+    behavior: HookBehavior,
 }
 
 const ENDED: [Field; 4] = [
@@ -52,7 +52,7 @@ const ENDED: [Field; 4] = [
 ];
 
 impl Recording {
-    fn answering(answer: Answer) -> Arc<Self> {
+    fn with_behavior(behavior: HookBehavior) -> Arc<Self> {
         Arc::new(Self {
             manifest: Manifest {
                 selection: Selection::named("recording"),
@@ -79,12 +79,12 @@ impl Recording {
                 has_request_state: false,
             },
             seen: Mutex::default(),
-            answer,
+            behavior,
         })
     }
 
     fn silent() -> Arc<Self> {
-        Self::answering(|_| Ok(None))
+        Self::with_behavior(|_| Ok(None))
     }
 
     /// The hooks seen once `count` of them were, since the success log runs after the answer.
@@ -127,7 +127,7 @@ impl Callback for Recording {
             read.insert("FailedWith".to_owned(), Value::from(class));
         }
         self.seen.lock().push((input.hook, Value::Object(read)));
-        Box::pin(async move { (self.answer)(input.hook) })
+        Box::pin(async move { (self.behavior)(input.hook) })
     }
 }
 
@@ -141,7 +141,7 @@ fn app_of(model: &str, upstream: &MockServer, recording: &Arc<Recording>) -> Rou
     support::app_with_callbacks(model, &upstream.uri(), vec![callback])
 }
 
-async fn ask(app: Router, stream: bool) -> Response {
+async fn send_message(app: Router, stream: bool) -> Response {
     let body = json!({"model": "public/model", "messages": [{"role": "user", "content": "hi"}],
         "max_tokens": 16, "stream": stream});
     app.oneshot(
@@ -154,7 +154,7 @@ async fn ask(app: Router, stream: bool) -> Response {
     .unwrap()
 }
 
-async fn answering(template: ResponseTemplate) -> MockServer {
+async fn upstream_returning(template: ResponseTemplate) -> MockServer {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(template)
@@ -194,10 +194,10 @@ fn ended(outcome: &str, prompt: u64, completion: u64, cached: u64) -> Value {
 #[rstest]
 #[tokio::test]
 async fn a_complete_answer_runs_the_hooks_in_the_proxys_order_and_logs_what_it_used() {
-    let upstream = answering(message()).await;
+    let upstream = upstream_returning(message()).await;
     let recording = Recording::silent();
 
-    let response = ask(app(&upstream, &recording), false).await;
+    let response = send_message(app(&upstream, &recording), false).await;
 
     assert_eq!(response.status(), 200);
     let seen = recording.seen(4).await;
@@ -219,10 +219,11 @@ async fn a_complete_answer_runs_the_hooks_in_the_proxys_order_and_logs_what_it_u
 #[tokio::test]
 async fn a_stream_is_logged_when_its_body_ends_and_never_reaches_post_call_success() {
     let upstream =
-        answering(ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream")).await;
+        upstream_returning(ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream"))
+            .await;
     let recording = Recording::silent();
 
-    let response = ask(app(&upstream, &recording), true).await;
+    let response = send_message(app(&upstream, &recording), true).await;
     let before_the_body = hooks(&recording.seen.lock());
     to_bytes(response.into_body(), 4096).await.unwrap();
 
@@ -262,7 +263,7 @@ async fn the_success_log_reads_the_price_of_what_the_call_used(
     #[case] rows: Value,
     #[case] expected: Option<f64>,
 ) {
-    let upstream = answering(match stream {
+    let upstream = upstream_returning(match stream {
         true => ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream"),
         false => message(),
     })
@@ -276,7 +277,7 @@ async fn the_success_log_reads_the_price_of_what_the_call_used(
     );
     gateway.install(support::cost_map(rows));
 
-    let response = ask(app, stream).await;
+    let response = send_message(app, stream).await;
     to_bytes(response.into_body(), 4096).await.unwrap();
 
     let seen = recording.seen(if stream { 3 } else { 4 }).await;
@@ -295,10 +296,11 @@ async fn the_success_log_reads_the_price_of_what_the_call_used(
 #[tokio::test]
 async fn a_stream_the_client_drops_after_its_first_event_is_logged_once_with_what_it_counted() {
     let upstream =
-        answering(ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream")).await;
+        upstream_returning(ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream"))
+            .await;
     let recording = Recording::silent();
 
-    let mut body = ask(app(&upstream, &recording), true)
+    let mut body = send_message(app(&upstream, &recording), true)
         .await
         .into_body()
         .into_data_stream();
@@ -324,10 +326,11 @@ async fn a_stream_the_client_drops_after_its_first_event_is_logged_once_with_wha
 #[tokio::test]
 async fn a_stream_the_client_drops_before_its_first_event_tells_neither_log() {
     let upstream =
-        answering(ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream")).await;
+        upstream_returning(ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream"))
+            .await;
     let recording = Recording::silent();
 
-    drop(ask(app(&upstream, &recording), true).await);
+    drop(send_message(app(&upstream, &recording), true).await);
 
     assert_eq!(
         hooks(&recording.seen(3).await),
@@ -343,7 +346,7 @@ async fn what_the_hooks_change_reaches_the_provider_and_the_client() {
         .expect(1)
         .mount(&upstream)
         .await;
-    let recording = Recording::answering(|hook| {
+    let recording = Recording::with_behavior(|hook| {
         Ok(match hook {
             Hook::PreCall => Some(Verdict::Patch(Patch::default().merge(
                 Field::OptionalParams,
@@ -357,7 +360,7 @@ async fn what_the_hooks_change_reaches_the_provider_and_the_client() {
         })
     });
 
-    let response = ask(app(&upstream, &recording), false).await;
+    let response = send_message(app(&upstream, &recording), false).await;
 
     assert_eq!(
         (
@@ -391,15 +394,15 @@ fn fails(hook: Hook) -> HookOutput {
 )]
 #[tokio::test]
 async fn a_call_a_pre_call_hook_ends_is_answered_for_it_and_never_reaches_the_provider(
-    #[case] answer: Answer,
-    #[case] answered: u16,
+    #[case] behavior: HookBehavior,
+    #[case] expected_status: u16,
     #[case] kind: &str,
     #[case] message: &str,
 ) {
-    let upstream = answering(self::message()).await;
-    let recording = Recording::answering(answer);
+    let upstream = upstream_returning(self::message()).await;
+    let recording = Recording::with_behavior(behavior);
 
-    let response = ask(app(&upstream, &recording), false).await;
+    let response = send_message(app(&upstream, &recording), false).await;
 
     let status = response.status().as_u16();
     let body = support::json(response).await;
@@ -413,7 +416,7 @@ async fn a_call_a_pre_call_hook_ends_is_answered_for_it_and_never_reaches_the_pr
             seen.last().map(|(_, read)| read["Outcome"].clone())
         ),
         (
-            answered,
+            expected_status,
             json!({"type": "error", "error": {"type": kind, "message": message}}),
             0,
             vec![Hook::PreCall, Hook::PostCallFailure, Hook::AttemptEnded],
@@ -452,24 +455,24 @@ async fn a_call_that_fails_tells_the_failure_hooks_how_it_failed(
     let recording = Recording::silent();
     let response = match fails {
         Fails::Refusing => {
-            let upstream = answering(ResponseTemplate::new(400).set_body_json(
+            let upstream = upstream_returning(ResponseTemplate::new(400).set_body_json(
                 json!({"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}),
             ))
             .await;
-            ask(app(&upstream, &recording), false).await
+            send_message(app(&upstream, &recording), false).await
         }
         Fails::BreakingItsStream => {
             let base = support::truncating_upstream("event: message_start\ndata: {}\n\n").await;
             let callback: Arc<dyn ErasedCallback> = recording.clone();
             let app = support::app_with_callbacks("anthropic/test-model", &base, vec![callback]);
-            ask(app, true).await
+            send_message(app, true).await
         }
         Fails::SendingAnErrorEvent => {
-            let upstream = answering(
+            let upstream = upstream_returning(
                 ResponseTemplate::new(200).set_body_raw(ERROR_EVENT_STREAM, "text/event-stream"),
             )
             .await;
-            ask(app(&upstream, &recording), true).await
+            send_message(app(&upstream, &recording), true).await
         }
     };
     let _ = to_bytes(response.into_body(), 4096).await;
@@ -492,7 +495,7 @@ async fn a_call_that_fails_tells_the_failure_hooks_how_it_failed(
 #[rstest]
 #[tokio::test]
 async fn a_body_that_cannot_be_read_tells_the_failure_hooks() {
-    let upstream = answering(message()).await;
+    let upstream = upstream_returning(message()).await;
     let recording = Recording::silent();
 
     let response = app(&upstream, &recording)
@@ -575,8 +578,8 @@ async fn a_call_a_limit_refuses_before_its_body_tells_the_failure_hooks_of_the_r
 #[case::ocr("/v1/ocr")]
 #[tokio::test]
 async fn every_route_asks_the_pre_call_hook_before_it_reaches_a_provider(#[case] path: &str) {
-    let upstream = answering(message()).await;
-    let recording = Recording::answering(refuses);
+    let upstream = upstream_returning(message()).await;
+    let recording = Recording::with_behavior(refuses);
 
     let response = support::post(
         app(&upstream, &recording),
@@ -686,12 +689,12 @@ async fn the_success_log_is_told_who_called_which_deployment_answered_when_and_u
     } else {
         message()
     };
-    let upstream = answering(template).await;
+    let upstream = upstream_returning(template).await;
     let facts = Arc::new(Facts::default());
     let callback: Arc<dyn ErasedCallback> = facts.clone();
     let app = support::app_with_callbacks("anthropic/test-model", &upstream.uri(), vec![callback]);
 
-    let response = ask(app, stream).await;
+    let response = send_message(app, stream).await;
     to_bytes(response.into_body(), 4096).await.unwrap();
     let (read, call) = facts.seen().await;
 
@@ -733,11 +736,11 @@ async fn the_success_log_is_told_who_called_which_deployment_answered_when_and_u
 #[rstest]
 #[tokio::test]
 async fn a_served_calls_spend_log_is_tagged_with_the_requests_user_agent() {
-    let upstream = answering(
-        ResponseTemplate::new(200).set_body_json(json!({"type": "message",
+    let upstream = upstream_returning(ResponseTemplate::new(200).set_body_json(
+        json!({"type": "message",
         "role": "assistant", "model": "test-model", "content": [{"type": "text", "text": "hi"}],
-        "stop_reason": "end_turn", "usage": {"input_tokens": 8, "output_tokens": 14}})),
-    )
+        "stop_reason": "end_turn", "usage": {"input_tokens": 8, "output_tokens": 14}}),
+    ))
     .await;
     let facts = Arc::new(Facts::default());
     let callback: Arc<dyn ErasedCallback> = facts.clone();
@@ -771,11 +774,11 @@ async fn a_served_calls_spend_log_is_tagged_with_the_requests_user_agent() {
 #[rstest]
 #[tokio::test]
 async fn an_answer_without_an_id_is_logged_under_the_call_id() {
-    let upstream = answering(
-        ResponseTemplate::new(200).set_body_json(json!({"type": "message",
+    let upstream = upstream_returning(ResponseTemplate::new(200).set_body_json(
+        json!({"type": "message",
         "role": "assistant", "model": "test-model", "content": [{"type": "text", "text": "hi"}],
-        "stop_reason": "end_turn", "usage": {"input_tokens": 8, "output_tokens": 14}})),
-    )
+        "stop_reason": "end_turn", "usage": {"input_tokens": 8, "output_tokens": 14}}),
+    ))
     .await;
     let facts = Arc::new(Facts::default());
     let callback: Arc<dyn ErasedCallback> = facts.clone();

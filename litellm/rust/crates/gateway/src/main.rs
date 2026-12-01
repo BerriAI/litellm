@@ -696,7 +696,7 @@ mod tests {
     /// `general_settings`, through `alone` with nothing in front, and through what
     /// `in_front_of_python` hands `gateway-forward` in front of Python, where a request `admitted`
     /// refuses is Python's.
-    async fn answered(front: Front, general: &str, request: Request) -> Option<StatusCode> {
+    async fn status_for(front: Front, general: &str, request: Request) -> Option<StatusCode> {
         litellm_gateway::install_crypto_provider();
         let config = Config::from_yaml(&format!(
             "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_key: provider-key\n      api_base: http://127.0.0.1:9\ngeneral_settings:\n  master_key: gateway-key\n{general}"
@@ -773,7 +773,7 @@ mod tests {
         #[case] forwarded_for: Option<&str>,
     ) {
         assert_eq!(
-            answered(front, general, sent_from(peer, forwarded_for)).await,
+            status_for(front, general, sent_from(peer, forwarded_for)).await,
             Some(StatusCode::FORBIDDEN)
         );
     }
@@ -784,7 +784,7 @@ mod tests {
         #[values(Front::Nothing, Front::Python)] front: Front,
     ) {
         assert_eq!(
-            answered(
+            status_for(
                 front,
                 "  allowed_ips: [10.0.0.1]\n",
                 sent_from("10.0.0.1", None)
@@ -800,7 +800,7 @@ mod tests {
     #[tokio::test]
     async fn a_forwarded_address_python_resolves_itself_is_left_to_python() {
         assert_eq!(
-            answered(
+            status_for(
                 Front::Python,
                 "  allowed_ips: [10.0.0.1]\n",
                 sent_from("10.0.0.9", Some("10.0.0.1"))

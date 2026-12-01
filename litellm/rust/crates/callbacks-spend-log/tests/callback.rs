@@ -243,14 +243,14 @@ async fn run_on(
                 request,
                 reply,
             }) => {
-                let answer = if call == "charge_failure_counters" {
+                let response = if call == "charge_failure_counters" {
                     charge_as_the_proxy(&harness.counters, redis.as_ref(), &request).await;
                     Json::Null
                 } else {
-                    answer(call, &request, chains)
+                    host_response(call, &request, chains)
                 };
                 calls.push((call.to_owned(), request));
-                reply.send(Ok(answer));
+                reply.send(Ok(response));
             }
         }
     }
@@ -259,7 +259,7 @@ async fn run_on(
 const SEARCH_COUNTER_TOTAL_AFTER: f64 = 6.0;
 
 /// The proxy's answer to a host call, with nothing cached or stored.
-fn answer(call: &str, request: &Json, chains: bool) -> Json {
+fn host_response(call: &str, request: &Json, chains: bool) -> Json {
     match call {
         "accounting_context" => json!({
             "windows": [],
@@ -311,7 +311,7 @@ async fn charge_as_the_proxy(
                     call,
                     request,
                     reply,
-                }) => reply.send(Ok(answer(call, &request, false))),
+                }) => reply.send(Ok(host_response(call, &request, false))),
             }
         }
     }
