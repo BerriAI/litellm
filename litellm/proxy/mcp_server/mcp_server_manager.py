@@ -1670,7 +1670,7 @@ def is_legacy_upstream_delegate(server: MCPServer) -> bool:
     )
 
 
-def _consumes_caller_authorization(server: MCPServer) -> bool:
+def consumes_caller_authorization(server: MCPServer) -> bool:
     """True when this server's egress forwards the caller's request-wide ``Authorization`` upstream:
     the client-forwarded token modes, legacy OAuth pass-through, and legacy upstream-delegated
     interactive oauth2. An unstamped oauth2 row (flow column not yet backfilled) reads as a consumer,
@@ -1726,7 +1726,7 @@ def caller_authorization_fans_out(
     if scope_servers is None:
         return False
     return any(
-        other is not None and other.server_id != server.server_id and _consumes_caller_authorization(other)
+        other is not None and other.server_id != server.server_id and consumes_caller_authorization(other)
         for other in scope_servers
     )
 
@@ -4995,7 +4995,7 @@ class MCPServerManager:
         ``_admission_identity``: the hashed key, user, team and organization, plus the admission
         credential of a caller admitted with neither a key nor a user (a team-only JWT). Forwarded
         headers, header-driven stdio env, the caller bearer on every server whose egress forwards it
-        (``_consumes_caller_authorization``) or exchanges it as the OBO or ID-JAG subject, and the
+        (``consumes_caller_authorization``) or exchanges it as the OBO or ID-JAG subject, and the
         server-specific auth header also reach upstream and split the slot further. Only unkeyed
         listings with none of those share the ``None`` slot.
         """
@@ -5007,7 +5007,7 @@ class MCPServerManager:
         stdio_env: Final = None if header_env == self.build_stdio_env(server) else header_env
         caller_bearer: Final = (
             self.extract_subject_token(caller.oauth2_headers, caller.raw_headers, auth)
-            if _consumes_caller_authorization(server)
+            if consumes_caller_authorization(server)
             else self._tool_subject_token(server, caller.oauth2_headers, caller.raw_headers, auth)
         )
         identity: Final = None if auth is None else _admission_identity(auth, caller.raw_headers)

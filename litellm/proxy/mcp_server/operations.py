@@ -129,6 +129,7 @@ from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: F401  # legac
     _should_strip_caller_authorization,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     caller_authorization_fans_out,
     client_forwarded_authorization_headers,
+    consumes_caller_authorization,
     global_mcp_server_manager,
     listed_tools_caller_for,
     resolve_openapi_tool_auth,
@@ -3659,15 +3660,15 @@ async def _execute_handle_list_tools(
             global_mcp_server_manager,
             listing=partial(list_gateway_catalog, log_list_tools_to_spendlogs=log_list_tools_to_spendlogs),
         )
-        result: Final = await catalog.list(context, ListToolsRequest(params=params))
-        assert isinstance(result, ListToolsResult)
-        if params.cursor is None:
-            fallbacks: Final = await _list_fallback_tools(context)
+        with shared_mcp_listing(()):
+            result: Final = await catalog.list(context, ListToolsRequest(params=params))
+            assert isinstance(result, ListToolsResult)
+            fallbacks: Final = await _list_fallback_tools(context) if params.cursor is None else ()
+        if fallbacks:
             names: Final = frozenset(tool.name for tool in fallbacks)
-            if fallbacks:
-                return result.model_copy(
-                    update={"tools": [*(tool for tool in result.tools if tool.name not in names), *fallbacks]}
-                )
+            return result.model_copy(
+                update={"tools": [*(tool for tool in result.tools if tool.name not in names), *fallbacks]}
+            )
         return result
     except MCPError:
         raise
@@ -3711,26 +3712,31 @@ async def _list_fallback_tools(context: OperationContext) -> Sequence[MCPTool]:
     caller: Final = await MCPRequestHandler.refresh_catalog_authority(auth)
     servers: Final = await _get_allowed_mcp_servers(caller, scope, client_ip)
     result: Final[list[MCPTool]] = []  # mutable-ok: accumulated virtual definitions
-    for name, entries in groups.items():
-        primary = entries[0]
-        server = _fallback_server(primary, servers)
-        if server is None:
-            continue
-        with shared_mcp_listing(servers):
-            listing = await _list_mcp_tools(
-                user_api_key_auth=caller,
-                mcp_auth_header=token,
-                mcp_servers=[server.server_id],
-                mcp_server_auth_headers=server_headers,
-                oauth2_headers=oauth_headers,
-                raw_headers=raw_headers,
-                client_ip=client_ip,
-            )
-        published = server.tool_name_to_display_name or {}
-        wire_name = published.get(primary.tool, add_server_prefix_to_name(primary.tool, get_server_prefix(server)))
-        source = next((tool for tool in listing.tools if tool.name == wire_name), None)
-        if source is not None:
-            result.append(MCPTool(name=name, description=source.description, input_schema=source.input_schema))
+    listings: Final[dict[str, AggregateToolListing]] = {}  # mutable-ok: one listing per primary server
+    with shared_mcp_listing(servers):
+        for name, entries in groups.items():
+            primary = entries[0]
+            server = _fallback_server(primary, servers)
+            if server is None:
+                continue
+            if server.server_id not in listings:
+                try:
+                    listings[server.server_id] = await _list_mcp_tools(
+                        user_api_key_auth=caller,
+                        mcp_auth_header=token,
+                        mcp_servers=[server.server_id],
+                        mcp_server_auth_headers=server_headers,
+                        oauth2_headers=oauth_headers,
+                        raw_headers=raw_headers,
+                        client_ip=client_ip,
+                    )
+                except ProxyRateLimitError:
+                    listings[server.server_id] = AggregateToolListing(tools=[], outcomes={})
+            published = server.tool_name_to_display_name or {}
+            wire_name = published.get(primary.tool, add_server_prefix_to_name(primary.tool, get_server_prefix(server)))
+            source = next((tool for tool in listings[server.server_id].tools if tool.name == wire_name), None)
+            if source is not None:
+                result.append(MCPTool(name=name, description=source.description, input_schema=source.input_schema))
     return result
 
 
@@ -3768,7 +3774,7 @@ def _fallback_context(
     server: MCPServer,
     candidates: Sequence[MCPServer],
 ) -> OperationContext:
-    if caller_authorization_fans_out(server, candidates):
+    if consumes_caller_authorization(server) and caller_authorization_fans_out(server, candidates):
         return replace(
             context,
             mcp_servers=(server.server_id,),

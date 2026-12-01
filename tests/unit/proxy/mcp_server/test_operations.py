@@ -17,13 +17,14 @@ from mcp.types import (
     GetPromptResult,
     JSONRPCMessage,
     JSONRPCRequest,
+    ListToolsRequest,
     ListToolsResult,
     ReadResourceResult,
     TextContent,
     TextResourceContents,
 )
 from mcp.types import Tool as MCPTool
-from pydantic import TypeAdapter
+from pydantic import SecretStr, TypeAdapter
 
 import litellm
 from litellm.caching.dual_cache import DualCache
@@ -93,6 +94,55 @@ async def test_fallback_advances_after_transient_errors_only(
             (("first",), {"query": "MCP"}),
             (("second",), {}),
         ]
+
+
+def test_fallback_preserves_token_exchange_subject_when_backup_forwards_authorization() -> None:
+    primary: Final = MCPServer(
+        server_id="first", name="first", transport=MCPTransport.http, auth_type=MCPAuth.oauth2_token_exchange
+    )
+    backup: Final = MCPServer(
+        server_id="second", name="second", transport=MCPTransport.http, auth_type=MCPAuth.true_passthrough
+    )
+    subject: Final = SecretStr("subject")
+    context: Final = operations.OperationContext(None, incoming_bearer_token=subject)
+
+    assert operations._fallback_context(context, primary, (primary, backup)).incoming_bearer_token is subject
+    another_forwarder: Final = backup.model_copy(update={"server_id": "third"})
+    assert operations._fallback_context(context, backup, (backup, another_forwarder)).incoming_bearer_token is None
+
+
+@pytest.mark.asyncio
+async def test_listing_fallback_groups_shares_the_primary_rate_limit_admission() -> None:
+    from unittest.mock import MagicMock
+
+    from litellm.proxy.mcp_server import catalog
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerListOk
+
+    server: Final = MCPServer(server_id="first", name="first", server_name="first", transport=MCPTransport.http, rpm=1)
+    caller: Final = UserAPIKeyAuth(api_key=hash_token("sk-fallback-rpm"))
+    context: Final = prepare_context(caller, mcp_servers=[server.server_id])
+    primary: Final = ToolFallback(server="first", tool="search")
+    upstream: Final = AsyncMock(
+        return_value=(
+            ListToolsResult(tools=[MCPTool(name="first-search", inputSchema={"type": "object"})]),
+            ServerListOk(tool_count=1),
+        )
+    )
+    admission: Final = AsyncMock(side_effect=[None, ProxyRateLimitError(detail="server RPM exceeded")])
+    manager: Final = operations.global_mcp_server_manager
+    with (
+        patch.object(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server])),
+        patch.object(manager, "tool_fallbacks", {"web_search": (primary,), "other_search": (primary,)}),
+        patch.dict(manager.registry, {server.server_id: server}),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock(enforce_mcp_server_rate_limits=admission)),
+        patch("litellm.proxy.proxy_server.prisma_client", None),
+        patch.object(catalog, "get_filtered_server_tools", upstream),
+    ):
+        result: Final = await GatewayOperations().execute(ListToolsRequest(), context)
+
+    assert isinstance(result, ListToolsResult)
+    assert {tool.name for tool in result.tools} == {"first-search", "web_search", "other_search"}
+    admission.assert_awaited_once()
 
 
 class _CatalogHookCapture(CustomLogger):
