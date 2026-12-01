@@ -127828,5 +127828,11 @@
         "supported_output_modalities": [
             "video"
         ]
+    },
+    "replicate/prunaai/p-video-2-pro-lipsync": {
+        "litellm_provider": "replicate",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.025,
+        "source": "https://replicate.com/prunaai/p-video-2-pro-lipsync"
     }
 }
