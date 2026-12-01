@@ -566,7 +566,6 @@ async def route_create_file(
             )
 
         provider_file_id: Final = routed_upload.id
-        # rebind-ok: the logger holds this response, so a copy would leave the spend log under the provider id
         routed_upload.id = encode_file_id_with_model(file_id=provider_file_id, model=model)
         return await _with_recorded_owner(routed_upload, provider_file_id, model, proxy_logging_obj, user_api_key_dict)
 
