@@ -197,10 +197,8 @@ async fn public<S: SettingsFlows>(service: &S, kind: AssetKind, headers: &Header
         asset.bytes.into_response()
     };
     let h = resp.headers_mut();
-    if !unchanged {
-        if let Ok(ct) = HeaderValue::from_str(&asset.content_type) {
-            h.insert(CONTENT_TYPE, ct);
-        }
+    if !unchanged && let Ok(ct) = HeaderValue::from_str(&asset.content_type) {
+        h.insert(CONTENT_TYPE, ct);
     }
     if let Ok(etag) = HeaderValue::from_str(&asset.etag) {
         h.insert(ETAG, etag);

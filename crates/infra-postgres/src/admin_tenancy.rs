@@ -145,7 +145,7 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
         let store = patch
             .store_policy
             .flatten()
-            .map(|policy| serde_json::to_value(policy))
+            .map(serde_json::to_value)
             .transpose()
             .map_err(persistence)?;
         let priority_set = patch.priority_class.is_some();
@@ -421,9 +421,12 @@ fn ids(ulids: impl Iterator<Item = ulid::Ulid>) -> Vec<Uuid> {
     ulids.map(to_uuid).collect()
 }
 
-/// The organizations, teams and projects a scope reaches; `None` when it reaches no row of a
-/// tenancy table (a user's own objects are not tenancy rows).
-fn scope_arrays(scope: &VisibleScope) -> Option<(bool, Vec<Uuid>, Vec<Uuid>, Vec<Uuid>)> {
+/// Whether a scope reaches every row, then the organizations, teams and projects it reaches.
+type ScopeArrays = (bool, Vec<Uuid>, Vec<Uuid>, Vec<Uuid>);
+
+/// The rows a scope reaches; `None` when it reaches no row of a tenancy table (a user's own
+/// objects are not tenancy rows).
+fn scope_arrays(scope: &VisibleScope) -> Option<ScopeArrays> {
     let of = |orgs: Vec<Uuid>, teams: Vec<Uuid>, projects: Vec<Uuid>| {
         Some((false, orgs, teams, projects))
     };

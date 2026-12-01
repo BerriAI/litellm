@@ -956,6 +956,7 @@ pub(super) async fn bump_lease(
 /// groups, ...) audit without org. The limit copies and their policy
 /// version are untouched: admission reads `adjustments` under the same lock (plan review 6). An
 /// adjustment never creates an account (its limit copies would be unknown).
+#[allow(clippy::too_many_arguments)] // the transaction's collaborators, the account, the amount, its reason, actor and idempotency key
 async fn adjust_budget(
     pool: &PgPool,
     ids: &dyn IdGen,

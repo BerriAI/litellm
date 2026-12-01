@@ -50,6 +50,7 @@ pub trait SettingsRepo: Send + Sync {
     /// at `expected_version`; audits the write; bumps the configuration revision of its scope when
     /// `affects_requests` (the global row for a global setting, the organization's otherwise).
     /// Returns the new version.
+    #[allow(clippy::too_many_arguments)] // the audit entry, the row key (3), the value, its version and the revision flag
     fn put(
         &self,
         audit: &AuditEntry,

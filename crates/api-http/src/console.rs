@@ -208,10 +208,8 @@ fn reply(asset: Asset, request: &HeaderMap, cache: &str) -> Response {
         asset.bytes.into_response()
     };
     let headers = resp.headers_mut();
-    if !unchanged {
-        if let Ok(value) = HeaderValue::from_str(&asset.content_type) {
-            headers.insert(header::CONTENT_TYPE, value);
-        }
+    if !unchanged && let Ok(value) = HeaderValue::from_str(&asset.content_type) {
+        headers.insert(header::CONTENT_TYPE, value);
     }
     if let Ok(value) = HeaderValue::from_str(&asset.etag) {
         headers.insert(header::ETAG, value);

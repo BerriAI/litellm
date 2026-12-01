@@ -618,12 +618,12 @@ where
             patch.allowed_prompts.as_ref(),
             patch.allowed_search_tools.as_ref(),
         )?;
-        if let Some(Some(share)) = patch.ptu_share {
-            if share <= rust_decimal::Decimal::ZERO || share > rust_decimal::Decimal::ONE {
-                return Err(TenancyError::Validation(
-                    "ptu_share must be above 0 and at most 1".to_owned(),
-                ));
-            }
+        if let Some(Some(share)) = patch.ptu_share
+            && (share <= rust_decimal::Decimal::ZERO || share > rust_decimal::Decimal::ONE)
+        {
+            return Err(TenancyError::Validation(
+                "ptu_share must be above 0 and at most 1".to_owned(),
+            ));
         }
         let object = GatedObject {
             kind: "team",
