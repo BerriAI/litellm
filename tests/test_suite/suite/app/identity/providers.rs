@@ -1020,7 +1020,7 @@ async fn auth_settings_patch_merges_validates_and_bumps_global() {
             "session": {"idle_s": 600, "absolute_s": 7200},
             "ip_allowlist": ["10.0.0.0/8"],
         });
-        assert_eq!(env.admin.patch_auth_settings(&env.root, 1, &patch).await, Ok(2));
+        assert_eq!(env.admin.patch_auth_settings(&env.root, 1, &patch, None).await, Ok(2));
         let (merged, version) = env.admin.auth_settings(&env.root).await.unwrap();
         assert_eq!(version, 2);
         assert_eq!(merged.session.idle_s, 600);
@@ -1029,7 +1029,7 @@ async fn auth_settings_patch_merges_validates_and_bumps_global() {
         assert_eq!(env.global_revision().await, before + 1);
 
         let cleared = json!({"ip_allowlist": null, "session": null});
-        assert_eq!(env.admin.patch_auth_settings(&env.root, 2, &cleared).await, Ok(3));
+        assert_eq!(env.admin.patch_auth_settings(&env.root, 2, &cleared, None).await, Ok(3));
         let (reset, _) = env.admin.auth_settings(&env.root).await.unwrap();
         assert_eq!(reset.ip_allowlist, None);
         assert_eq!(reset.session, defaults.session);
@@ -1041,26 +1041,26 @@ async fn auth_settings_patch_merges_validates_and_bumps_global() {
             (json!({"ip_allowlist": ["::ffff:10.0.0.0/104"]}), "ip_allowlist"),
             (json!({"admin_only_routes": ["/v1/chat*"]}), "admin_only_routes"),
         ] {
-            let result = env.admin.patch_auth_settings(&env.root, 3, &patch).await;
+            let result = env.admin.patch_auth_settings(&env.root, 3, &patch, None).await;
             assert!(
                 matches!(&result, Err(IdentityError::Config(ConfigError::Invalid { field: f, .. })) if *f == field),
                 "{patch}: {result:?}"
             );
         }
         assert!(matches!(
-            env.admin.patch_auth_settings(&env.root, 3, &json!({"unknown": 1})).await,
+            env.admin.patch_auth_settings(&env.root, 3, &json!({"unknown": 1}), None).await,
             Err(IdentityError::Config(ConfigError::Malformed { .. }))
         ));
         assert_eq!(
-            env.admin.patch_auth_settings(&env.root, 1, &json!({})).await,
+            env.admin.patch_auth_settings(&env.root, 1, &json!({}), None).await,
             Err(IdentityError::VersionConflict)
         );
         assert_eq!(
-            env.admin.patch_auth_settings(&env.org_admin_a(), 3, &json!({})).await,
+            env.admin.patch_auth_settings(&env.org_admin_a(), 3, &json!({}), None).await,
             Err(IdentityError::Forbidden)
         );
         assert_eq!(
-            env.admin.patch_auth_settings(&env.viewer(), 3, &json!({})).await,
+            env.admin.patch_auth_settings(&env.viewer(), 3, &json!({}), None).await,
             Err(IdentityError::Forbidden)
         );
         assert_eq!(env.admin.auth_settings(&env.org_admin_a()).await, Err(IdentityError::Forbidden));
@@ -1341,6 +1341,7 @@ async fn stale_versions_are_refused_before_the_change_is_examined() {
                 &env.root,
                 9,
                 &json!({"login_throttle": {"max_failures": 0}}),
+                None,
             )
             .await;
         assert_eq!(stale_settings, Err(IdentityError::VersionConflict));

@@ -20,6 +20,7 @@ use litellm_app::admin::budgets::BudgetAdmin;
 use litellm_app::admin::key_views::KeyViews;
 use litellm_app::admin::keys::{KeyStores, Keys};
 use litellm_app::admin::settings::SettingsAdmin;
+use litellm_app::admin::throttle::{AdminThrottle, AdminThrottleConfig};
 use litellm_app::admin::tenancy::{Tenancy, TenancyAdmin};
 use litellm_app::auth::bootstrap::Bootstrapper;
 use litellm_app::config::SnapshotHandle;
@@ -353,7 +354,23 @@ pub(crate) async fn build(
         Exit::Other,
         "dns_resolver_invalid",
     ))?;
-    let admin_auth = AdminAuth::new(Arc::clone(&api), Arc::clone(&sessions), edge.clone());
+    // The management throttle only counts windowed calls; the permit lifetime of this limiter is
+    // never used.
+    let admin_limiter = Arc::new(RedisLimiter::new(
+        parts.redis.clone(),
+        parts.keys.clone(),
+        std::time::Duration::from_secs(30),
+    ));
+    let admin_throttle = Arc::new(AdminThrottle::new(
+        admin_limiter,
+        AdminThrottleConfig {
+            read_per_min: cfg.admin.rate_limit.read_per_min,
+            write_per_min: cfg.admin.rate_limit.write_per_min,
+            expensive_per_min: cfg.admin.rate_limit.expensive_per_min,
+        },
+    ));
+    let admin_auth = AdminAuth::new(Arc::clone(&api), Arc::clone(&sessions), edge.clone())
+        .with_throttle(admin_throttle);
     let admin = AdminState {
         auth: admin_auth.clone(),
         bootstrap: Arc::new(Bootstrapper::new(

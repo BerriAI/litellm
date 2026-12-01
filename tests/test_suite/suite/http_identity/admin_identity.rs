@@ -179,6 +179,22 @@ impl AdminRig {
     }
 
     pub(super) async fn with_invitations(case: &str, creation: InvitationCreation) -> AdminRig {
+        AdminRig::build(case, creation, None).await
+    }
+
+    /// A rig whose management calls are counted against `limits` per principal.
+    pub(super) async fn with_throttle(
+        case: &str,
+        limits: litellm_app::admin::throttle::AdminThrottleConfig,
+    ) -> AdminRig {
+        AdminRig::build(case, InvitationCreation::Mounted, Some(limits)).await
+    }
+
+    async fn build(
+        case: &str,
+        creation: InvitationCreation,
+        throttle: Option<litellm_app::admin::throttle::AdminThrottleConfig>,
+    ) -> AdminRig {
         let base = Base::new(case).await;
         let public_edge = edge(&[], true, None);
         let source = PgSnapshotSource::new(
@@ -249,6 +265,19 @@ impl AdminRig {
             Arc::clone(&base.sessions),
             public_edge.clone(),
         );
+        let admin_auth = match throttle {
+            Some(limits) => admin_auth.with_throttle(Arc::new(
+                litellm_app::admin::throttle::AdminThrottle::new(
+                    Arc::new(RedisLimiter::new(
+                        base.client.clone(),
+                        KeySpace::new(base.redis.prefix()),
+                        Duration::from_secs(30),
+                    )),
+                    limits,
+                ),
+            )),
+            None => admin_auth,
+        };
         let state = AdminState {
             auth: admin_auth.clone(),
             bootstrap: Arc::new(Bootstrapper::new(

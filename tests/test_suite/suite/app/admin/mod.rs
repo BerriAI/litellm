@@ -4,4 +4,5 @@ mod audit;
 mod budget_scope;
 mod idempotency;
 mod scope;
+mod throttle;
 mod tenancy_orgs;
