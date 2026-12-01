@@ -2510,6 +2510,7 @@ SPEND_CAPTURE_RATE_DOCS_URL: Final[str] = "https://docs.litellm.ai/docs/proxy/sp
 OPENAI_ADMIN_API_DEFAULT_BASE: Final[str] = "https://api.openai.com/v1"
 AZURE_COST_MANAGEMENT_DEFAULT_ENDPOINT: Final[str] = "https://management.azure.com"
 AZURE_COST_MANAGEMENT_API_VERSION: Final[str] = "2025-03-01"
+AZURE_COST_MANAGEMENT_MAX_DAILY_QUERY_DAYS: Final[int] = 31
 AWS_COST_EXPLORER_DEFAULT_ENDPOINT: Final[str] = "https://ce.us-east-1.amazonaws.com"
 AWS_COST_EXPLORER_SIGNING_REGION: Final[str] = "us-east-1"
 BEDROCK_COST_EXPLORER_DEFAULT_SERVICES: Final[tuple[str, ...]] = ("Amazon Bedrock",)

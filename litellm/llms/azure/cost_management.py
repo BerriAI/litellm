@@ -8,7 +8,7 @@ https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from itertools import chain, permutations
 from types import MappingProxyType
 from typing import Final, TypeAlias
@@ -19,6 +19,7 @@ from pydantic import ConfigDict, Field, ValidationError
 from litellm.constants import (
     AZURE_COST_MANAGEMENT_API_VERSION,
     AZURE_COST_MANAGEMENT_DEFAULT_ENDPOINT,
+    AZURE_COST_MANAGEMENT_MAX_DAILY_QUERY_DAYS,
     PROVIDER_BILLING_TIMEOUT_SECONDS,
 )
 from litellm.llms.custom_httpx.provider_billing import PROVIDER_BILLING_TRANSPORT_ERRORS, provider_billing_client
@@ -106,6 +107,18 @@ def _nested_scopes(scopes: Sequence[str]) -> tuple[str, str] | None:
     return next(((outer, inner) for outer, inner in permutations(scopes, 2) if _covers(outer, inner)), None)
 
 
+def _daily_query_windows(start_date: date, end_date: date) -> tuple[tuple[date, date], ...]:
+    """Cost Management shortens a daily query that spans more than a month, so a longer range is read in windows."""
+    starts: Final = range(0, (end_date - start_date).days + 1, AZURE_COST_MANAGEMENT_MAX_DAILY_QUERY_DAYS)
+    return tuple(
+        (
+            start_date + timedelta(days=offset),
+            min(end_date, start_date + timedelta(days=offset + AZURE_COST_MANAGEMENT_MAX_DAILY_QUERY_DAYS - 1)),
+        )
+        for offset in starts
+    )
+
+
 async def fetch_azure_daily_costs(
     start_date: date,
     end_date: date,
@@ -126,25 +139,33 @@ async def fetch_azure_daily_costs(
     by_service: Final = {
         "filter": {"dimensions": {"name": "ServiceName", "operator": "In", "values": [*service_names]}}
     }
-    query: Final[Mapping[str, object]] = MappingProxyType(
-        {
-            "type": "ActualCost",
-            "timeframe": "Custom",
-            "timePeriod": {"from": f"{start_date.isoformat()}T00:00:00Z", "to": f"{end_date.isoformat()}T23:59:59Z"},
-            "dataset": {
-                "granularity": "Daily",
-                "aggregation": {"totalCost": {"name": _COST_COLUMN, "function": "Sum"}},
-                **(by_service if service_names else {}),
-            },
-        }
-    )
+
+    def query_for(window_start: date, window_end: date) -> Mapping[str, object]:
+        return MappingProxyType(
+            {
+                "type": "ActualCost",
+                "timeframe": "Custom",
+                "timePeriod": {
+                    "from": f"{window_start.isoformat()}T00:00:00Z",
+                    "to": f"{window_end.isoformat()}T23:59:59Z",
+                },
+                "dataset": {
+                    "granularity": "Daily",
+                    "aggregation": {"totalCost": {"name": _COST_COLUMN, "function": "Sum"}},
+                    **(by_service if service_names else {}),
+                },
+            }
+        )
+
     try:
         bearer: Final = await token(base)
     except Exception as exc:  # noqa: BLE001  # azure-identity raises many types; each means the bill is unreadable
         return AzureCostManagementRequestFailed(f"could not get an Azure token for {base}: {exc}")
     headers: Final = MappingProxyType({"Authorization": f"Bearer {bearer}"})
 
-    async def fetch_from(url: str) -> tuple[tuple[str, float], ...] | AzureCostManagementRequestFailed:
+    async def fetch_from(
+        url: str, query: Mapping[str, object]
+    ) -> tuple[tuple[str, float], ...] | AzureCostManagementRequestFailed:
         try:
             response: Final = await http_post(url, query, headers)
         except httpx.HTTPStatusError as exc:
@@ -162,15 +183,17 @@ async def fetch_azure_daily_costs(
         costs: Final = _daily_costs(page)
         if isinstance(costs, AzureCostManagementRequestFailed) or not page.next_link:
             return costs
-        rest: Final = await fetch_from(page.next_link)
+        rest: Final = await fetch_from(page.next_link, query)
         return rest if isinstance(rest, AzureCostManagementRequestFailed) else costs + rest
 
     per_scope: Final = [
         await fetch_from(
             f"{base}/{scope.strip('/')}/providers/Microsoft.CostManagement/query"
-            f"?api-version={AZURE_COST_MANAGEMENT_API_VERSION}"
+            f"?api-version={AZURE_COST_MANAGEMENT_API_VERSION}",
+            query_for(window_start, window_end),
         )
         for scope in scopes
+        for window_start, window_end in _daily_query_windows(start_date, end_date)
     ]
     failed: Final = next((costs for costs in per_scope if isinstance(costs, AzureCostManagementRequestFailed)), None)
     if failed is not None:

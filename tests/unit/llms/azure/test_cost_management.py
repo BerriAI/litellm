@@ -161,3 +161,19 @@ async def test_a_missing_azure_identity_fails_before_any_request_is_sent():
     assert isinstance(billed, AzureCostManagementRequestFailed)
     assert "failed to retrieve a token" in billed.detail
     assert api.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_range_longer_than_a_month_is_read_in_windows_that_cover_every_day_once():
+    api = _FakeCostManagement({_url(_SUB_A): _page([[1, 20260701, "USD"]])})
+
+    billed = await fetch_azure_daily_costs(
+        date(2026, 7, 1), date(2026, 9, 5), scopes=(_SUB_A,), token=api.token, http_post=api.post
+    )
+
+    assert billed == {"2026-07-01": 3.0}
+    assert [body["timePeriod"] for _, body, _ in api.calls] == [
+        {"from": "2026-07-01T00:00:00Z", "to": "2026-07-31T23:59:59Z"},
+        {"from": "2026-08-01T00:00:00Z", "to": "2026-08-31T23:59:59Z"},
+        {"from": "2026-09-01T00:00:00Z", "to": "2026-09-05T23:59:59Z"},
+    ]
