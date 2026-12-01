@@ -7,7 +7,8 @@ use litellm_test_suite::console::{console_dir, ensure_installed};
 use litellm_test_suite::live::{evaluate, mode, skip_log};
 use serde_json::Value;
 use xtask::console::{
-    Rule, check, check_locales, check_lock, check_package, check_pages, check_source,
+    Rule, check, check_case_collisions, check_locales, check_lock, check_package, check_pages,
+    check_source,
 };
 
 use super::fixture_json;
@@ -330,4 +331,12 @@ fn install_is_reproducible_and_skips_when_node_is_missing() {
                 .exists()
         );
     }
+}
+
+#[test]
+fn file_names_differing_only_by_case_are_refused() {
+    let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    assert!(check_case_collisions(&names(&["src/a/Page.tsx", "src/a/state.tsx"])).is_empty());
+    let clash = check_case_collisions(&names(&["src/a/Playground.tsx", "src/a/playground.tsx"]));
+    assert_eq!(rules(&clash), BTreeSet::from([Rule::CaseCollision]));
 }
