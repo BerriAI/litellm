@@ -160,7 +160,11 @@ def test_auto_model_bills_a_served_model_without_a_price_at_the_auto_rate(
         ("zoom-scribe-en", {"text_polishing": "true"}, ("text_polishing",)),
         ("zoom-scribe-multilingual", {}, ("language_detection",)),
         ("zoom-scribe-multilingual", {"language": "fr"}, ()),
-        ("zoom-scribe-en", {"language_detection": "once", "diarization": True}, ("diarization", "language_detection")),
+        ("zoom-scribe-multilingual", {"text_polishing": "true"}, ("text_polishing",)),
+        ("whisper", {}, ("language_detection",)),
+        ("auto", {}, ("language_detection",)),
+        ("auto", {"language": "ko"}, ()),
+        ("auto", {"language_detection": "once", "diarization": True}, ("diarization", "language_detection")),
     ],
 )
 def test_spend_adds_each_add_on_zoom_bills_on_top_of_the_model_rate(
@@ -171,7 +175,8 @@ def test_spend_adds_each_add_on_zoom_bills_on_top_of_the_model_rate(
     params: Mapping[str, object],
     add_ons: tuple[str, ...],
 ) -> None:
-    respx_mock.post(ZOOM_AI_FAST_URL).respond(json={**SCRIBE_RESPONSE, "model": model})
+    polishing: Final = {"outputs": {"text_polishing": {"text": "Hi there."}}} if "text_polishing" in params else {}
+    respx_mock.post(ZOOM_AI_FAST_URL).respond(json={**SCRIBE_RESPONSE, "model": model, **polishing})
 
     response: Final = litellm.transcription(model=f"zoom_ai/{model}", file=AUDIO, **params)
 
@@ -180,6 +185,21 @@ def test_spend_adds_each_add_on_zoom_bills_on_top_of_the_model_rate(
     )
     rate: Final = _rate(model) + sum(_rate(f"add-on/{add_on}") for add_on in add_ons)
     assert cost == pytest.approx(SCRIBE_RESPONSE["usage"]["input_units"] * rate)
+
+
+def test_a_failed_polish_bills_only_the_model_rate(
+    zoom_ai_env: None, local_model_cost_map: None, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post(ZOOM_AI_FAST_URL).respond(
+        json={**SCRIBE_RESPONSE, "outputs": {"text_polishing": {"text": "[polishing_failed: timeout]"}}}
+    )
+
+    response: Final = litellm.transcription(model="zoom_ai/zoom-scribe-en", file=AUDIO, text_polishing="true")
+
+    cost: Final = litellm.completion_cost(
+        completion_response=response, model="zoom_ai/zoom-scribe-en", call_type="transcription"
+    )
+    assert cost == pytest.approx(SCRIBE_RESPONSE["usage"]["input_units"] * _rate("zoom-scribe-en"))
 
 
 def test_an_add_on_missing_from_the_cost_map_still_bills_the_model_rate(
@@ -294,13 +314,16 @@ def test_unsupported_response_format_is_rejected_before_sending(
             {"model": "zoom-scribe-multilingual", "language_detection": {"mode": "continuous"}},
         ),
         (
-            "zoom-scribe-multilingual",
-            {"language_detection": "once"},
-            {"model": "zoom-scribe-multilingual", "language_detection": {"mode": "once"}},
+            "auto",
+            {"language_detection": {"mode": "once", "candidate_languages": ["en-US", "ko-KR"]}},
+            {"language_detection": {"mode": "once", "candidate_languages": ["en-US", "ko-KR"]}},
         ),
         ("a-future-model", {}, {"model": "a-future-model"}),
         ("auto", {"language": "ko"}, {"language": "ko-KR"}),
-        ("auto", {}, {}),
+        ("auto", {}, {"language_detection": {"mode": "once"}}),
+        ("auto", {"text_polishing": "true"}, {}),
+        ("zoom-scribe-multilingual", {"text_polishing": "true"}, {"model": "zoom-scribe-multilingual"}),
+        ("whisper", {}, {"model": "whisper", "language_detection": {"mode": "continuous"}}),
         ("whisper", {"language": "es"}, {"model": "whisper", "language": "es-ES"}),
         (
             "zoom-scribe-multilingual",

@@ -50,7 +50,7 @@ ZOOM_AI_STR_CONFIG_PARAMS: Final = frozenset({"segmentation_mode", "vocabulary_i
 ZOOM_AI_CONFIG_PARAMS: Final = (
     ZOOM_AI_BOOL_CONFIG_PARAMS | ZOOM_AI_STR_CONFIG_PARAMS | {"vocabulary", "language_detection"}
 )
-# `zoom_ai/auto` leaves the model to Scribe, which picks one from the language and detection settings
+# `zoom_ai/auto` leaves the model to Scribe, which detects the language once and picks a model for it
 ZOOM_AI_AUTO_MODEL: Final = "auto"
 _LANGUAGE_MODEL: Final = re.compile(r"zoom-scribe-(?P<language>[a-z]{2,3})(?:-pro(?:-[a-z0-9.]+)*)?")
 _FORM_BOOL: Final = TypeAdapter(bool)
@@ -227,6 +227,14 @@ def _pinned_language(optional_params: Mapping[str, object]) -> str | None:
     return language if isinstance(language, str) and language.strip() else None
 
 
+def _automatic_detection_mode(model: str) -> str | None:
+    if model == ZOOM_AI_AUTO_MODEL:
+        return "once"
+    if _detects_language_continuously(model):
+        return "continuous"
+    return None
+
+
 def zoom_ai_recognition_config(model: str, optional_params: Mapping[str, object]) -> Mapping[str, object]:
     pinned_language: Final = _pinned_language(optional_params)
     locale: Final = zoom_ai_locale(pinned_language) if pinned_language is not None else _model_locale(model)
@@ -243,11 +251,13 @@ def zoom_ai_recognition_config(model: str, optional_params: Mapping[str, object]
         },
         **({"word_time_offsets": True} if response_format in SUBTITLE_RESPONSE_FORMATS else {}),
     }
+    detection_mode: Final = _automatic_detection_mode(model)
     detection: Final[Mapping[str, object]] = (
-        {"language_detection": {"mode": "continuous"}}
-        if _detects_language_continuously(model)
+        {"language_detection": {"mode": detection_mode}}
+        if detection_mode is not None
         and pinned_language is None
         and "language_detection" not in provider_config
+        and not zoom_ai_outputs(optional_params)
         else {}
     )
     return {
@@ -341,12 +351,12 @@ def zoom_ai_outputs(optional_params: Mapping[str, object]) -> Mapping[str, str]:
     return {"outputs": json.dumps({"text_polishing": {"enabled": True}})}
 
 
-def zoom_ai_addon_pricing_models(model: str, optional_params: Mapping[str, object]) -> tuple[str, ...]:
+def zoom_ai_addon_pricing_models(model: str, optional_params: Mapping[str, object], polished: bool) -> tuple[str, ...]:
     config: Final = zoom_ai_recognition_config(model, optional_params)
     requested: Final = (
         ("diarization", config.get("diarization") is True),
         ("language_detection", "language_detection" in config),
-        ("text_polishing", bool(zoom_ai_outputs(optional_params))),
+        ("text_polishing", polished and bool(zoom_ai_outputs(optional_params))),
     )
     return tuple(f"{ZOOM_AI_ADDON_PRICING_PREFIX}{addon}" for addon, billed in requested if billed)
 
@@ -387,6 +397,30 @@ def _transcription_response(scribe: _ScribeResponse, response_format: object) ->
             )
             response.hidden_params = {**response.hidden_params, "audio_transcription_duration": scribe.duration_sec}
             return response
+
+
+def _scribe_response(raw_response: Response) -> _ScribeResponse:
+    try:
+        return _ScribeResponse.model_validate_json(raw_response.content)
+    except ValidationError:
+        raise ZoomAIException(
+            message="Zoom Scribe returned a response that is not a transcription",
+            status_code=raw_response.status_code,
+            headers=raw_response.headers,
+        ) from None
+
+
+def _priced_response(
+    scribe: _ScribeResponse, response_format: object, addon_pricing_models: tuple[str, ...]
+) -> TranscriptionResponse:
+    response: Final = _transcription_response(scribe, response_format)
+    served_model: Final[Mapping[str, object]] = {"provider_response_model": scribe.model} if scribe.model else {}
+    response.hidden_params = {
+        **response.hidden_params,
+        **served_model,
+        TRANSCRIPTION_ADDON_PRICING_MODELS_KEY: addon_pricing_models,
+    }
+    return response
 
 
 class ZoomAIAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
@@ -500,9 +534,7 @@ class ZoomAIAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         self,
         raw_response: Response,
     ) -> TranscriptionResponse:
-        return self.transform_audio_transcription_response_for_request(
-            model=ZOOM_AI_AUTO_MODEL, raw_response=raw_response, optional_params={}
-        )
+        return _priced_response(_scribe_response(raw_response), response_format=None, addon_pricing_models=())
 
     def transform_audio_transcription_response_for_request(
         self,
@@ -510,19 +542,11 @@ class ZoomAIAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         raw_response: Response,
         optional_params: Mapping[str, object],
     ) -> TranscriptionResponse:
-        try:
-            scribe: Final = _ScribeResponse.model_validate_json(raw_response.content)
-        except ValidationError:
-            raise ZoomAIException(
-                message="Zoom Scribe returned a response that is not a transcription",
-                status_code=raw_response.status_code,
-                headers=raw_response.headers,
-            ) from None
-        response: Final = _transcription_response(scribe, optional_params.get("response_format"))
-        served_model: Final[Mapping[str, object]] = {"provider_response_model": scribe.model} if scribe.model else {}
-        response.hidden_params = {
-            **response.hidden_params,
-            **served_model,
-            TRANSCRIPTION_ADDON_PRICING_MODELS_KEY: zoom_ai_addon_pricing_models(model, optional_params),
-        }
-        return response
+        scribe: Final = _scribe_response(raw_response)
+        return _priced_response(
+            scribe,
+            response_format=optional_params.get("response_format"),
+            addon_pricing_models=zoom_ai_addon_pricing_models(
+                model, optional_params, polished=scribe.polished_text() is not None
+            ),
+        )
