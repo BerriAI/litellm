@@ -109,6 +109,7 @@ from litellm.litellm_core_utils.core_helpers import (
     callable_of,
     float_of,
     iter_items,
+    process_response_headers,
     require_attributes,
     set_provider_response_headers_in_hidden_params,
     str_param,
@@ -3140,6 +3141,10 @@ class BaseLLMHTTPHandler:
                 raw_response=response,
                 logging_obj=logging_obj,
             )
+            non_stream_additional_headers: Final = process_response_headers(response.headers)
+            if non_stream_additional_headers:
+                stamped: Final = cast(dict[str, object], initial_response)  # cast-ok: public type omits the key
+                stamped["_hidden_params"] = {"additional_headers": non_stream_additional_headers}
             logging_obj.record_native_bedrock_guardrail(initial_response)
 
         return await self._finalize_anthropic_messages_response(

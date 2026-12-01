@@ -387,7 +387,7 @@ async def test_a_continue_resends_the_betas_its_create_turn_sent_next_to_its_own
     assert continued is not None
     assert continued["extra_headers"] == {
         "x-trace": "abc",
-        "anthropic-beta": "advisor-tool-2026-03-01,context-1m-2025-08-07,message-threads-2026-08-12",
+        "anthropic-beta": "context-1m-2025-08-07,advisor-tool-2026-03-01,message-threads-2026-08-12",
     }
     assert continued["thread"] == continue_from("msg_advisor")["thread"]
 
@@ -448,7 +448,7 @@ CLIENT_BETAS: Final = {
 CLIENT_VERSION: Final = {"custom_llm_provider": "anthropic", "extra_headers": {"anthropic-version": "2023-06-01"}}
 CLIENT_BETAS_WITH_THE_CREATES: Final = {
     "custom_llm_provider": "anthropic,azure_ai",
-    "extra_headers": {"anthropic-beta": "advisor-tool-2026-03-01,context-1m-2025-08-07,message-threads-2026-08-12"},
+    "extra_headers": {"anthropic-beta": "context-1m-2025-08-07,advisor-tool-2026-03-01,message-threads-2026-08-12"},
 }
 
 

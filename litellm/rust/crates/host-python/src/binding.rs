@@ -34,6 +34,11 @@ pub trait PythonBinding: PythonOwned {
         Ok(response)
     }
 
+    /// Provider response headers observed for a call that answers whole.
+    /// Bindings that serve them (e.g. as hidden params) stash them here; the
+    /// driver reports every provider response, streaming or not.
+    fn note_provider_response_headers(&mut self, _headers: &[(String, String)]) {}
+
     fn encode_stream_head(
         &mut self,
         py: Python<'_>,

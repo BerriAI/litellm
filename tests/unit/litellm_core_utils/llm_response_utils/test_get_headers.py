@@ -7,6 +7,7 @@ import litellm
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     _get_llm_provider_headers,
     get_response_headers,
+    get_provider_organization_id,
     get_provider_request_id,
     provider_request_id_headers,
 )
@@ -88,6 +89,18 @@ def test_native_clients_receive_the_provider_request_id(header: str) -> None:
 @pytest.mark.parametrize("headers", (None, {}, {"request-id": ""}, {"request-id": 42}))
 def test_invalid_provider_request_ids_remain_absent(headers: object) -> None:
     assert get_provider_request_id(headers) is None
+
+
+@pytest.mark.parametrize(
+    "header", ("anthropic-organization-id", "Anthropic-Organization-Id", "llm_provider-anthropic-organization-id")
+)
+def test_native_clients_receive_the_provider_organization_id(header: str) -> None:
+    assert get_provider_organization_id({header: "org_test", "unrelated": "value"}) == "org_test"
+
+
+@pytest.mark.parametrize("headers", (None, {}, {"anthropic-organization-id": ""}, {"anthropic-organization-id": 42}))
+def test_invalid_provider_organization_ids_remain_absent(headers: object) -> None:
+    assert get_provider_organization_id(headers) is None
 
 
 @pytest.mark.parametrize(

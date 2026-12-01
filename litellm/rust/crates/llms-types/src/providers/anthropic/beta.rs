@@ -1,12 +1,12 @@
 use std::{
     cmp::Ordering,
-    collections::BTreeSet,
     convert::Infallible,
     fmt,
     hash::{Hash, Hasher},
     str::FromStr,
 };
 
+use indexmap::IndexSet;
 use strum::VariantArray;
 
 /// A provider column of `litellm/anthropic_beta_headers_config.json`: which betas a host accepts
@@ -441,9 +441,11 @@ impl Ord for AnthropicBeta {
     }
 }
 
-/// The values of one `anthropic-beta` header: sorted, deduplicated, comma-joined on the wire.
+/// The values of one `anthropic-beta` header: deduplicated first-seen-wins, comma-joined
+/// on the wire. Iteration follows insertion order, like Python's `dict.fromkeys` merge, while
+/// equality still compares the values as a set.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BetaSet(BTreeSet<AnthropicBeta>);
+pub struct BetaSet(IndexSet<AnthropicBeta>);
 
 impl BetaSet {
     pub fn is_empty(&self) -> bool {
@@ -471,7 +473,7 @@ impl FromIterator<AnthropicBeta> for BetaSet {
 
 impl IntoIterator for BetaSet {
     type Item = AnthropicBeta;
-    type IntoIter = std::collections::btree_set::IntoIter<AnthropicBeta>;
+    type IntoIter = indexmap::set::IntoIter<AnthropicBeta>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
@@ -753,25 +755,34 @@ mod tests {
     #[case::empty("", "")]
     #[case::blank_pieces(" , ,", "")]
     #[case::single("b", "b")]
-    #[case::sorted("c,a", "a,c")]
-    #[case::trimmed_and_deduplicated("b, a ,b", "a,b")]
+    #[case::insertion_order_kept("c,a", "c,a")]
+    #[case::trimmed_and_deduplicated("b, a ,b", "b,a")]
     #[case::blank_pieces_skipped("a,,b", "a,b")]
-    #[case::known_and_unknown_sort_together(
+    #[case::known_and_unknown_keep_first_seen_order(
         "web-search-2025-03-05,claude-code-20250219,fast-mode-2026-02-01",
-        "claude-code-20250219,fast-mode-2026-02-01,web-search-2025-03-05"
+        "web-search-2025-03-05,claude-code-20250219,fast-mode-2026-02-01"
     )]
-    fn header_values_round_trip_sorted_and_deduplicated(#[case] header: &str, #[case] wire: &str) {
+    fn header_values_round_trip_deduplicated_in_first_seen_order(
+        #[case] header: &str,
+        #[case] wire: &str,
+    ) {
         assert_eq!(set(header).to_string(), wire);
         assert_eq!(set(header).is_empty(), wire.is_empty());
     }
 
     #[rstest]
-    #[case::disjoint("a,c", "b", "a,b,c")]
+    #[case::disjoint("a,c", "b", "a,c,b")]
     #[case::overlapping("a,b", "b,c", "a,b,c")]
     #[case::empty_right("a", "", "a")]
     #[case::empty_left("", "a", "a")]
     fn union_merges_both_sides(#[case] left: &str, #[case] right: &str, #[case] wire: &str) {
         assert_eq!(set(left).union(set(right)).to_string(), wire);
+    }
+
+    #[rstest]
+    fn equality_ignores_insertion_order() {
+        assert_eq!(set("a,b"), set("b,a"));
+        assert_ne!(set("a,b").to_string(), set("b,a").to_string());
     }
 
     #[test]

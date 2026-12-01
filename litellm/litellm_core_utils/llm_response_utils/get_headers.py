@@ -8,6 +8,7 @@ from litellm.constants import PROVIDER_REQUEST_ID_HEADERS
 
 _HEADERS: Final = TypeAdapter(Mapping[str, str])
 _REQUEST_ID_HEADERS: Final = ("request-id", "x-request-id", "llm_provider-request-id", "llm_provider-x-request-id")
+_ORGANIZATION_ID_HEADERS: Final = ("anthropic-organization-id", "llm_provider-anthropic-organization-id")
 
 
 def get_provider_request_id(headers: object) -> str | None:
@@ -17,6 +18,15 @@ def get_provider_request_id(headers: object) -> str | None:
         return None
     normalized: Final = {name.lower(): value for name, value in values.items()}
     return next((normalized[name] for name in _REQUEST_ID_HEADERS if normalized.get(name)), None)
+
+
+def get_provider_organization_id(headers: object) -> str | None:
+    try:
+        values: Final = _HEADERS.validate_python(headers)
+    except ValidationError:
+        return None
+    normalized: Final = {name.lower(): value for name, value in values.items()}
+    return next((normalized[name] for name in _ORGANIZATION_ID_HEADERS if normalized.get(name)), None)
 
 
 def provider_request_id_headers(headers: Mapping[str, object] | None) -> httpx.Headers | None:

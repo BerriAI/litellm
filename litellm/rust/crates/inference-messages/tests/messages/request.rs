@@ -652,7 +652,7 @@ fn sent_betas(request: &wiremock::Request) -> BetaSet {
     &[AnthropicBeta::StructuredOutputs20251113, AnthropicBeta::FastMode20260201]
 )]
 #[tokio::test]
-async fn feature_betas_join_the_callers_betas_in_one_sorted_header(
+async fn feature_betas_join_the_callers_betas_in_one_header(
     call: MessagesCall,
     #[values("anthropic", "minimax")] provider: &str,
     #[case] fields: Value,

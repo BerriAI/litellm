@@ -941,7 +941,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             beta_map_provider: Provider whose beta map column gates safeguards, defaults to custom_llm_provider
             drop_params: Whether the deployment or request set drop_params
         """
-        beta_values: Final[set[str]] = set()
+        # Insertion-ordered: the client's betas keep their sent order and injected betas append after.
+        beta_values: Final[dict[str, None]] = {}
         threaded: Final = optional_params.get("thread") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
         scanned_messages: Final = (
             ()
@@ -956,12 +957,12 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             for piece in value.split(",")
             if piece.strip()
         )
-        beta_values.update(existing_beta)
+        beta_values.update(dict.fromkeys(existing_beta))  # pyright: ignore[reportUnknownArgumentType]  # the headers arrive as a bare dict
 
         if requires_native_compaction_beta(custom_llm_provider, optional_params, scanned_messages):
-            beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.COMPACT_2026_09_04.value)
+            beta_values[ANTHROPIC_BETA_HEADER_VALUES.COMPACT_2026_09_04.value] = None
 
-        beta_values.update(context_management_betas(optional_params.get("context_management")))
+        beta_values.update(dict.fromkeys(context_management_betas(optional_params.get("context_management"))))  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
 
         # Check for structured outputs. Anthropic's newer request shape nests
         # the schema under output_config.format; the older top-level
@@ -970,30 +971,30 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         if optional_params.get("output_format") is not None or (
             isinstance(output_config, dict) and output_config.get("format") is not None
         ):
-            beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value)
+            beta_values[ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value] = None
 
         # Check for fast mode
         if optional_params.get("speed") == "fast":
-            beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.FAST_MODE_2026_02_01.value)
+            beta_values[ANTHROPIC_BETA_HEADER_VALUES.FAST_MODE_2026_02_01.value] = None
 
         if optional_params.get("safeguards") is not None and is_beta_header_supported_by_bundled_config(
             ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value,
             beta_map_provider or custom_llm_provider,
         ):
-            beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value)
+            beta_values[ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value] = None
 
         if messages_carry_output_config(scanned_messages):
-            beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value)
+            beta_values[ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value] = None
 
         if threaded:
-            beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.MESSAGE_THREADS_2026_08_12.value)
+            beta_values[ANTHROPIC_BETA_HEADER_VALUES.MESSAGE_THREADS_2026_08_12.value] = None
 
         tools: Final = optional_params.get("tools")
         if any(isinstance(tool, dict) and tool.get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE for tool in tools or ()):
-            beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.ADVISOR_TOOL_2026_03_01.value)
+            beta_values[ANTHROPIC_BETA_HEADER_VALUES.ADVISOR_TOOL_2026_03_01.value] = None
 
         if AnthropicModelInfo().is_tool_search_used(tools):
-            beta_values.add(get_tool_search_beta_header(custom_llm_provider))
+            beta_values[get_tool_search_beta_header(custom_llm_provider)] = None
 
         thinking_betas: Final = AnthropicModelInfo().thinking_betas(optional_params.get("thinking"))
         tool_change_betas: Final = (
@@ -1001,10 +1002,10 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             if AnthropicModelInfo().is_mid_conversation_tool_change_used(scanned_messages)
             else ()
         )
-        all_beta_values: Final = beta_values.union(thinking_betas, tool_change_betas)
+        all_beta_values: Final = {**beta_values, **dict.fromkeys((*thinking_betas, *tool_change_betas))}
         dangerous_tool_use: Final = ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value
-        forwarded_beta_values: Final = (  # pyright: ignore[reportUnknownVariableType]  # derived from the bare beta set
-            all_beta_values - {dangerous_tool_use}
+        forwarded_beta_values: Final = (  # pyright: ignore[reportUnknownVariableType]  # derived from the bare beta dict
+            {beta: None for beta in all_beta_values if beta != dangerous_tool_use}
             if dangerous_tool_use in all_beta_values
             and self.drops_safeguards(
                 optional_params.get("safeguards"),  # pyright: ignore[reportUnknownArgumentType]  # the optional params arrive as a bare dict
@@ -1017,5 +1018,5 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             return headers
         merged: Final = {key: value for key, value in headers.items() if key.lower() != "anthropic-beta"}
         if forwarded_beta_values:
-            merged["anthropic-beta"] = ",".join(sorted(forwarded_beta_values))
+            merged["anthropic-beta"] = merge_anthropic_beta_headers(tuple(forwarded_beta_values), None)
         return merged

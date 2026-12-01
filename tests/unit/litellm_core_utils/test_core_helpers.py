@@ -147,6 +147,27 @@ def test_native_request_id_survives_stream_header_processing(header: str) -> Non
     assert processed[header if header.startswith("llm_provider-") else "llm_provider-" + header] == "req_native"
 
 
+def test_process_response_headers_returns_bare_provider_ids() -> None:
+    """#55035 H2: both provider ids return bare plus identical llm_provider-* copies."""
+    processed: Final = process_response_headers(
+        httpx.Headers({"request-id": "req_mock_0123", "anthropic-organization-id": "org-mock-0123"})
+    )
+
+    assert processed["request-id"] == "req_mock_0123"
+    assert processed["anthropic-organization-id"] == "org-mock-0123"
+    assert processed["llm_provider-request-id"] == "req_mock_0123"
+    assert processed["llm_provider-anthropic-organization-id"] == "org-mock-0123"
+
+    mixed: Final = process_response_headers(
+        {"X-Request-Id": "req_mock_0123", "Anthropic-Organization-Id": "org-mock-0123"}
+    )
+
+    assert mixed["request-id"] == "req_mock_0123"
+    assert mixed["anthropic-organization-id"] == "org-mock-0123"
+    assert mixed["llm_provider-X-Request-Id"] == "req_mock_0123"
+    assert mixed["llm_provider-Anthropic-Organization-Id"] == "org-mock-0123"
+
+
 def test_preserve_upstream_non_openai_attributes_keeps_scalar_and_structured_values() -> None:
     original_chunk: Final = ModelResponseStream(
         choices=[StreamingChoices(index=0, delta=Delta(content="hello"))],

@@ -539,6 +539,7 @@ pub(super) struct MessagesPythonHost {
     host_response: Option<Py<PyAny>>,
     response_kind: Option<ResponseKind>,
     stream_opened: bool,
+    complete_response_headers: Vec<(String, String)>,
 }
 
 impl MessagesPythonHost {
@@ -567,6 +568,7 @@ impl MessagesPythonHost {
             host_response: None,
             response_kind: None,
             stream_opened: false,
+            complete_response_headers: Vec::new(),
         }
     }
 
@@ -1262,6 +1264,127 @@ impl MessagesPythonHost {
     }
 }
 
+/// Bare rate-limit allowlist, mirroring gateway-inference `OPENAI_RESPONSE_HEADERS`.
+const OPENAI_RESPONSE_HEADERS: [&str; 6] = [
+    "x-ratelimit-remaining-requests",
+    "x-ratelimit-remaining-tokens",
+    "x-ratelimit-limit-requests",
+    "x-ratelimit-limit-tokens",
+    "x-ratelimit-reset-requests",
+    "x-ratelimit-reset-tokens",
+];
+
+/// Request-id sources in read order, mirroring `REQUEST_ID_HEADERS`.
+const REQUEST_ID_HEADERS: [&str; 4] = [
+    "request-id",
+    "x-request-id",
+    "llm_provider-request-id",
+    "llm_provider-x-request-id",
+];
+
+/// Organization-id sources in read order, mirroring `ORGANIZATION_ID_HEADERS`.
+const ORGANIZATION_ID_HEADERS: [&str; 2] = [
+    "anthropic-organization-id",
+    "llm_provider-anthropic-organization-id",
+];
+
+const PROVIDER_PREFIX: &str = "llm_provider-";
+
+/// Additional headers for a complete provider response, mirroring
+/// gateway-inference `served_provider_headers`: bare rate-limit allowlist,
+/// `llm_provider-`-prefixed copies, request-id plus org-id re-adds.
+fn complete_additional_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    // Lowercased first-seen map; duplicate names join with ", " (mirrors Headers via provider()).
+    let mut names: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        match names.iter().position(|held| *held == lower) {
+            Some(i) => values[i] = format!("{}, {}", values[i], value),
+            None => {
+                names.push(lower);
+                values.push(value.clone());
+            }
+        }
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut put = |name: String, value: String| {
+        match out.iter_mut().find(|(held, _)| *held == name) {
+            Some((_, held)) => *held = value,
+            None => out.push((name, value)),
+        }
+    };
+    for (name, value) in names.iter().zip(values.iter()) {
+        if OPENAI_RESPONSE_HEADERS.contains(&name.as_str()) {
+            put(name.clone(), value.clone());
+        }
+    }
+    for (name, value) in names.iter().zip(values.iter()) {
+        if name.starts_with(PROVIDER_PREFIX) {
+            put(name.clone(), value.clone());
+        }
+    }
+    for (name, value) in names.iter().zip(values.iter()) {
+        if !name.starts_with(PROVIDER_PREFIX) {
+            put(format!("{PROVIDER_PREFIX}{name}"), value.clone());
+        }
+    }
+    for (bare, accepted) in [
+        ("request-id", REQUEST_ID_HEADERS.as_slice()),
+        (
+            "anthropic-organization-id",
+            ORGANIZATION_ID_HEADERS.as_slice(),
+        ),
+    ] {
+        let found = accepted.iter().find_map(|want| {
+            names
+                .iter()
+                .position(|held| held == want)
+                .map(|i| values[i].as_str())
+                .filter(|value| !value.is_empty())
+        });
+        if let Some(id) = found {
+            put(bare.to_owned(), id.to_owned());
+        }
+    }
+    out
+}
+
+/// Stash served provider headers where the proxy reads them: `_hidden_params`
+/// `additional_headers` on the complete response dict. The proxy serves them as
+/// response headers and pops the key before responding, so it never reaches the
+/// client body. Mirrors the stream `stream_hidden_params` channel, which complete
+/// responses never open.
+fn attach_complete_hidden_params(
+    py: Python<'_>,
+    public: &Py<PyAny>,
+    headers: Vec<(String, String)>,
+) -> PyResult<()> {
+    let additional = complete_additional_headers(&headers);
+    if additional.is_empty() {
+        return Ok(());
+    }
+    let Ok(dict) = public.bind(py).cast::<PyDict>() else {
+        return Ok(());
+    };
+    let entries = PyDict::new(py);
+    for (name, value) in additional {
+        entries.set_item(name, value)?;
+    }
+    let hidden = dict
+        .get_item("_hidden_params")?
+        .and_then(|existing| existing.cast_into::<PyDict>().ok());
+    match hidden {
+        Some(hidden) => hidden.set_item("additional_headers", entries)?,
+        None => {
+            let hidden = PyDict::new(py);
+            hidden.set_item("additional_headers", entries)?;
+            dict.set_item("_hidden_params", hidden)?;
+        }
+    }
+    Ok(())
+}
+
 impl PythonBinding for MessagesPythonHost {
     type Protocol = Messages;
     type Failure = PyErr;
@@ -1322,7 +1445,17 @@ impl PythonBinding for MessagesPythonHost {
         py.import(ROUTE_HOST_MODULE)?
             .getattr("record_guardrail")?
             .call1((&public, self.view.request(py)?))?;
-        self.safeguards.published(py, public)
+        let public = self.safeguards.published(py, public)?;
+        attach_complete_hidden_params(
+            py,
+            &public,
+            std::mem::take(&mut self.complete_response_headers),
+        )?;
+        Ok(public)
+    }
+
+    fn note_provider_response_headers(&mut self, headers: &[(String, String)]) {
+        self.complete_response_headers = headers.to_vec();
     }
 
     fn deliver_response(&mut self, py: Python<'_>, response: Py<PyAny>) -> PyResult<Py<PyAny>> {
@@ -1852,6 +1985,178 @@ mod tests {
                 (Err(error), Err(())) => assert!(error.is_request(), "{error:?}"),
                 (projected, expected) => panic!("got {projected:?}, expected {expected:?}"),
             }
+        });
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[rstest]
+    #[case::issue_repro_ids_returned_bare(
+        &[
+            ("request-id", "req_mock_0123"),
+            ("anthropic-organization-id", "org-mock-0123"),
+            ("x-request-id", "req_mock_0123"),
+        ],
+        &[
+            ("llm_provider-request-id", "req_mock_0123"),
+            ("llm_provider-anthropic-organization-id", "org-mock-0123"),
+            ("llm_provider-x-request-id", "req_mock_0123"),
+            ("request-id", "req_mock_0123"),
+            ("anthropic-organization-id", "org-mock-0123"),
+        ],
+    )]
+    #[case::ratelimit_goes_bare_and_prefixed_rest_prefixed(
+        &[
+            ("x-ratelimit-remaining-requests", "5"),
+            ("content-type", "application/json"),
+        ],
+        &[
+            ("x-ratelimit-remaining-requests", "5"),
+            ("llm_provider-x-ratelimit-remaining-requests", "5"),
+            ("llm_provider-content-type", "application/json"),
+        ],
+    )]
+    #[case::mixed_case_ids_match(
+        &[("Request-ID", "r1"), ("Anthropic-Organization-Id", "o1")],
+        &[
+            ("llm_provider-request-id", "r1"),
+            ("llm_provider-anthropic-organization-id", "o1"),
+            ("request-id", "r1"),
+            ("anthropic-organization-id", "o1"),
+        ],
+    )]
+    #[case::duplicate_names_join(
+        &[("x-custom", "a"), ("X-Custom", "b")],
+        &[("llm_provider-x-custom", "a, b")],
+    )]
+    #[case::empty_stays_empty(&[], &[])]
+    fn complete_additional_headers_mirrors_served_funnel(
+        #[case] input: &[(&str, &str)],
+        #[case] expected: &[(&str, &str)],
+    ) {
+        assert_eq!(
+            complete_additional_headers(&headers(input)),
+            headers(expected)
+        );
+    }
+
+    #[test]
+    fn attach_complete_hidden_params_serves_ids_without_touching_the_body() {
+        Python::initialize();
+        Python::attach(|py| {
+            let public = PyDict::new(py);
+            public.set_item("id", "msg_1").unwrap();
+            let owned: Py<PyAny> = public.clone().into_any().unbind();
+            attach_complete_hidden_params(
+                py,
+                &owned,
+                headers(&[("request-id", "req_1"), ("anthropic-organization-id", "org_1")]),
+            )
+            .unwrap();
+            assert_eq!(
+                public
+                    .get_item("id")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "msg_1"
+            );
+            let hidden = public
+                .get_item("_hidden_params")
+                .unwrap()
+                .unwrap()
+                .cast_into::<PyDict>()
+                .unwrap();
+            let additional = hidden
+                .get_item("additional_headers")
+                .unwrap()
+                .unwrap()
+                .cast_into::<PyDict>()
+                .unwrap();
+            assert_eq!(
+                additional
+                    .get_item("request-id")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "req_1"
+            );
+            assert_eq!(
+                additional
+                    .get_item("anthropic-organization-id")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "org_1"
+            );
+        });
+    }
+
+    #[test]
+    fn attach_complete_hidden_params_merges_into_existing_hidden_params() {
+        Python::initialize();
+        Python::attach(|py| {
+            let public = PyDict::new(py);
+            let hidden = PyDict::new(py);
+            hidden.set_item("model", "mock-anthropic").unwrap();
+            public.set_item("_hidden_params", &hidden).unwrap();
+            let owned: Py<PyAny> = public.clone().into_any().unbind();
+            attach_complete_hidden_params(
+                py,
+                &owned,
+                headers(&[("request-id", "req_1")]),
+            )
+            .unwrap();
+            assert_eq!(
+                hidden
+                    .get_item("model")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "mock-anthropic"
+            );
+            let additional = hidden
+                .get_item("additional_headers")
+                .unwrap()
+                .unwrap()
+                .cast_into::<PyDict>()
+                .unwrap();
+            assert_eq!(
+                additional
+                    .get_item("request-id")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "req_1"
+            );
+        });
+    }
+
+    #[test]
+    fn attach_complete_hidden_params_skips_empty_and_non_dicts() {
+        Python::initialize();
+        Python::attach(|py| {
+            let public = PyDict::new(py);
+            let owned: Py<PyAny> = public.clone().into_any().unbind();
+            attach_complete_hidden_params(py, &owned, Vec::new()).unwrap();
+            assert!(public.get_item("_hidden_params").unwrap().is_none());
+            let not_a_dict: Py<PyAny> = PyList::new(py, [1, 2, 3]).unwrap().into_any().unbind();
+            attach_complete_hidden_params(
+                py,
+                &not_a_dict,
+                headers(&[("request-id", "req_1")]),
+            )
+            .unwrap();
         });
     }
 }
