@@ -1,0 +1,50 @@
+db.py :: refresh_user_oauth_token  branches 7/14
+   2180->2181 (dest untouched) | untouched line | if binding is not None and binding.mode == "enforce":
+   2181->2182 (dest untouched) | untouched line | if not await credential_binding_matches(binding, user_id, server.server_id, cred):
+   2181->2184 (dest untouched) | untouched line | if not await credential_binding_matches(binding, user_id, server.server_id, cred):
+   2190->2191 (dest untouched) | untouched line | if not refresh_token:
+   2197->2198 (dest untouched) | untouched line | if not token_url:
+   2243->2244 (dest untouched) | untouched line | if exc.status_code != 403:
+   2248->2249 (dest untouched) | untouched line | if not access_token:
+discoverable_endpoints.py :: _store_per_user_token_server_side  branches 3/4
+   725->726 (dest untouched) | untouched line | if not access_token:
+discoverable_endpoints.py :: _vendor_credential_state  branches 3/4
+   2592->2593 (dest untouched) | untouched line | if prisma_client is None:
+mcp_server_manager.py :: MCPServerManager.get_tools_page  branches 17/20
+   4588->4589 (dest untouched) | untouched line | if resolved_static_headers:
+   4589->4590 (dest untouched) | untouched line | if extra_headers is None:
+   4589->4591 (dest untouched) | untouched line | if extra_headers is None:
+mcp_server_manager.py :: MCPServerManager.get_optional_catalog_page  branches 9/16
+   5024->5026 (dest untouched) | untouched line | case ListResourceTemplatesRequest():
+   5055->5056 (dest untouched) | untouched line | case ListPromptsResult():
+   5055->5057 (dest untouched) | untouched line | case ListPromptsResult():
+   5057->5058 (dest untouched) | untouched line | case ListResourcesResult():
+   5057->5059 (dest untouched) | untouched line | case ListResourcesResult():
+   5059->5060 (dest untouched) | untouched line | case ListResourceTemplatesResult():
+   5059->5065 (dest untouched) | untouched line | case ListResourceTemplatesResult():
+mcp_server_manager.py :: MCPServerManager.read_resource_from_server  branches 3/4
+   5279->5280 (dest untouched) | untouched line | if extra_headers is None:
+mcp_server_manager.py :: MCPServerManager.get_prompt_from_server  branches 1/4
+   5328->5329 (dest untouched) | untouched line | if server.static_headers:
+   5329->5330 (dest untouched) | untouched line | if extra_headers is None:
+   5329->5331 (dest untouched) | untouched line | if extra_headers is None:
+mcp_server_manager.py :: MCPServerManager._call_regular_mcp_tool  branches 28/40
+   6869->6871 (dest untouched) | untouched line | if mcp_server.has_client_credentials:
+   6906->6907 (dest untouched) | untouched line | if not isinstance(header, str):
+   6911->6912 (dest untouched) | untouched line | if header_value is None:
+   6920->6921 (dest untouched) | untouched line | if resolved_static_headers:
+   6921->6922 (dest untouched) | untouched line | if extra_headers is None:
+   6921->6923 (dest untouched) | untouched line | if extra_headers is None:
+   6925->6926 (dest untouched) | untouched line | if hook_extra_headers:
+   6926->6927 (dest untouched) | untouched line | if extra_headers is None:
+   6926->6928 (dest untouched) | untouched line | if extra_headers is None:
+   6935->6939 (dest untouched) | untouched line | if hook_has_authorization and (existing_has_authorization or server_auth_occupies_authorization):
+   6935->6947 (dest untouched) | untouched line | if hook_has_authorization and (existing_has_authorization or server_auth_occupies_authorization):
+   6950->6951 (dest untouched) | untouched line | if extra_headers is not None and len(extra_headers) == 0:
+authz_code_refresher.py :: AuthorizationCodeRefresher._refresh  branches 12/14
+   111->112 (dest untouched) | untouched line | if server is None:
+   130->131 (dest untouched) | untouched line | if binding is not None and binding.mode == "enforce":
+per_user_oauth_store.py :: _read_credential  branches 1/2
+   62->63 (dest untouched) | untouched line | if prisma_client is None:
+per_user_oauth_store.py :: _persist_credential  branches 1/2
+   83->84 (dest untouched) | untouched line | if prisma_client is None:

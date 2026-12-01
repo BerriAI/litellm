@@ -1,0 +1,14 @@
+litellm/proxy/_experimental/mcp_server/db.py | added/changed lines 100 | removed lines 9 | executable 54 | executed 41 | missed [1888, 1889, 1890, 1891, 1892, 1893, 1894, 1895, 1896, 1897, 1898, 1963, 1967]
+   function _db_find_user_credential_row statements 1/1 branches 0/0
+   function store_user_oauth_credential statements 20/23 branches 8/16
+   function _store_refreshed_oauth_credential statements 7/18 branches 3/12
+   function get_user_oauth_credential statements 6/7 branches 3/4
+   function record_oauth_scope_refusal statements 2/2 branches 0/0
+   function _record_oauth_scope_refusal statements 14/16 branches 8/10
+   function refresh_user_oauth_token statements 33/50 branches 6/14
+   function  statements 166/166 branches 0/0
+Traceback (most recent call last):
+  File "<home>/evidence/mcp-backports/scripts/changed_line_cov.py", line 9, in <module>
+    c = data[f]; ex, miss = set(c["executed_lines"]), set(c["missing_lines"])
+        ~~~~^^^
+KeyError: 'litellm/proxy/_experimental/mcp_server/discoverable_endpoints.py'

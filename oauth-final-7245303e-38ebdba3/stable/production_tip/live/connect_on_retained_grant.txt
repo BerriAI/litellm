@@ -1,0 +1,26 @@
+{
+ "page_text_before_each_click": [
+  "\ud83c\udf11 | v1.111.1 | AI Gateway | Docs | Blog | DE | Account |  | Allow http://localhost:<port> to use atlassian_mcp |  | Click Finish connecting to give http://localhost:<port> access to atlassian_mcp as you. |  | Finish connectingCancel | My client is on a remote or SSH machine",
+  "\ud83c\udf11 | v1.111.1 | AI Gateway | Docs | Blog | DE | Account |  | Allow http://localhost:<port> to use atlassian_mcp |  | Click Finish connecting to give http://localhost:<port> access to atlassian_mcp as you. |  | Finish connectingCancel | My client is on a remote or SSH machine"
+ ],
+ "final_url_path": "localhost:<port>/callback",
+ "hops": [
+  "303 GET 127.0.0.1:4413/authorize/mcp-session",
+  "200 GET 127.0.0.1:4413/sso/key/generate",
+  "303 POST 127.0.0.1:4413/login",
+  "303 GET 127.0.0.1:4413/authorize/mcp-session",
+  "307 GET 127.0.0.1:4413/ui/connect",
+  "200 GET 127.0.0.1:4413/ui/connect/",
+  "ui-login-submitted",
+  "200 GET 127.0.0.1:4413/get_favicon",
+  "200 GET 127.0.0.1:4413/litellm/.well-known/litellm-ui-config",
+  "200 GET 127.0.0.1:4413/litellm/.well-known/litellm-ui-config",
+  "200 GET 127.0.0.1:4413/management/v1/users/me",
+  "200 GET 127.0.0.1:4413/authorize/flow",
+  "200 HEAD 127.0.0.1:4413/ui/",
+  "no button: Connect",
+  "303 POST 127.0.0.1:4413/authorize/complete",
+  "200 GET localhost:<port>/callback",
+  "clicked: Finish connecting"
+ ]
+}

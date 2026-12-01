@@ -1,0 +1,3 @@
+### openapi: python scripts/openapi_docs_gate.py --base 3961ecf4edb94aebe06069afb3422c1d922ce155
+OK: no OA rule grew past its merge-base count (base 3961ecf4edb94aebe06069afb3422c1d922ce155)
+openapi EXIT 0

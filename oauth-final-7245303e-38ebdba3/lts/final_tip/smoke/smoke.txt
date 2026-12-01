@@ -1,0 +1,5 @@
+gateway source 38ebdba3aa8732b9afe04e25155a156739776973 (production identical to f8f59c60), private origin, copy of the LTS task database, retained baseline-issued grant, note removed in the copy
+initialize 200 atlassian_mcp False
+tools/list 200 count 26 error None
+tools/call atlassian_mcp-atlassianUserInfo 200 isError False jsonrpc_error None content_items 1 text_len 68 shape dict keys=['data']
+atlassian: <private gateway>/atlassian_mcp/mcp (HTTP) - ✔ Connected

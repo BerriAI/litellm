@@ -1,0 +1,4 @@
+[run]
+branch = True
+relative_files = True
+include = litellm/proxy/mcp_server/db.py,litellm/proxy/mcp_server/discoverable_endpoints.py,litellm/proxy/mcp_server/gateway_dcr_flow.py,litellm/proxy/mcp_server/mcp_server_manager.py,litellm/proxy/mcp_server/oauth_utils.py,litellm/proxy/mcp_server/outbound_credentials/authz_code_refresher.py,litellm/proxy/mcp_server/outbound_credentials/oauth_token_store.py,litellm/proxy/mcp_server/outbound_credentials/per_user_oauth_store.py

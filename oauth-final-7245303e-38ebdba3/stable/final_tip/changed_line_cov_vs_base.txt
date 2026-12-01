@@ -1,0 +1,38 @@
+litellm/proxy/mcp_server/db.py | added/changed lines 100 | removed lines 9 | executable 54 | executed 53 | missed [2008]
+   function _db_find_user_credential_row statements 1/1 branches 0/0
+   function store_user_oauth_credential statements 23/23 branches 16/16
+   function _store_refreshed_oauth_credential statements 18/18 branches 12/12
+   function get_user_oauth_credential statements 7/7 branches 4/4
+   function record_oauth_scope_refusal statements 2/2 branches 0/0
+   function _record_oauth_scope_refusal statements 15/16 branches 9/10
+   function refresh_user_oauth_token statements 36/50 branches 7/14
+   function  statements 169/169 branches 0/0
+litellm/proxy/mcp_server/discoverable_endpoints.py | added/changed lines 25 | removed lines 21 | executable 17 | executed 17 | missed []
+   function _store_per_user_token_server_side statements 24/27 branches 3/4
+   function _managed_authorization_scope statements 11/11 branches 0/0
+   function _with_server_refresh_scope statements 4/4 branches 2/2
+   function _vendor_credential_state statements 8/11 branches 3/4
+   function  statements 242/242 branches 0/0
+litellm/proxy/mcp_server/gateway_dcr_flow.py | added/changed lines 3 | removed lines 11 | executable 2 | executed 2 | missed []
+   function _describe_interactive_target statements 5/5 branches 2/2
+   function  statements 284/284 branches 0/0
+litellm/proxy/mcp_server/mcp_server_manager.py | added/changed lines 46 | removed lines 5 | executable 33 | executed 33 | missed []
+   function _note_scope_refusal statements 11/11 branches 2/2
+   function MCPServerManager.get_tools_page statements 58/61 branches 17/20
+   function MCPServerManager.get_optional_catalog_page statements 20/31 branches 9/16
+   function MCPServerManager.get_prompts_from_server statements 16/16 branches 2/2
+   function MCPServerManager.list_resources_from_server statements 16/16 branches 2/2
+   function MCPServerManager.get_resource_templates_from_server statements 16/16 branches 2/2
+   function MCPServerManager.read_resource_from_server statements 14/15 branches 3/4
+   function MCPServerManager.get_prompt_from_server statements 13/16 branches 1/4
+   function MCPServerManager._call_regular_mcp_tool statements 64/82 branches 28/40
+   function  statements 508/515 branches 2/2
+litellm/proxy/mcp_server/oauth_utils.py | added/changed lines 1 | removed lines 32 | executable 1 | executed 1 | missed []
+   function  statements 76/76 branches 0/0
+litellm/proxy/mcp_server/outbound_credentials/authz_code_refresher.py | added/changed lines 6 | removed lines 2 | executable 3 | executed 3 | missed []
+   function AuthorizationCodeRefresher._refresh statements 32/34 branches 12/14
+litellm/proxy/mcp_server/outbound_credentials/oauth_token_store.py | added/changed lines 2 | removed lines 1 | executable 2 | executed 2 | missed []
+   function RefreshingTokenStore.fetch.refresh_latest_token statements 5/5 branches 2/2
+litellm/proxy/mcp_server/outbound_credentials/per_user_oauth_store.py | added/changed lines 5 | removed lines 3 | executable 2 | executed 2 | missed []
+   function _read_credential statements 4/5 branches 1/2
+   function _persist_credential statements 4/5 branches 1/2

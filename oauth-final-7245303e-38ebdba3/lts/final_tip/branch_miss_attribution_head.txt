@@ -1,0 +1,53 @@
+db.py :: _record_oauth_scope_refusal  branches 9/10
+   1979->1980 (dest changed) | CHANGED line | if latest is None or latest_grant is None or latest.credential_b64 == row.credential_b64:
+db.py :: refresh_user_oauth_token  branches 7/14
+   2152->2153 (dest untouched) | untouched line | if binding is not None and binding.mode == "enforce":
+   2153->2154 (dest untouched) | untouched line | if not await credential_binding_matches(binding, user_id, server.server_id, cred):
+   2153->2156 (dest untouched) | untouched line | if not await credential_binding_matches(binding, user_id, server.server_id, cred):
+   2162->2163 (dest untouched) | untouched line | if not refresh_token:
+   2169->2170 (dest untouched) | untouched line | if not token_url:
+   2215->2216 (dest untouched) | untouched line | if exc.status_code != 403:
+   2220->2221 (dest untouched) | untouched line | if not access_token:
+discoverable_endpoints.py :: _store_per_user_token_server_side  branches 3/4
+   698->699 (dest untouched) | untouched line | if not access_token:
+discoverable_endpoints.py :: _vendor_credential_state  branches 3/4
+   2565->2566 (dest untouched) | untouched line | if prisma_client is None:
+mcp_server_manager.py :: MCPServerManager.get_tools_page  branches 17/20
+   4469->4470 (dest untouched) | untouched line | if resolved_static_headers:
+   4470->4471 (dest untouched) | untouched line | if extra_headers is None:
+   4470->4472 (dest untouched) | untouched line | if extra_headers is None:
+mcp_server_manager.py :: MCPServerManager.get_optional_catalog_page  branches 9/16
+   4809->4811 (dest untouched) | untouched line | case ListResourceTemplatesRequest():
+   4840->4841 (dest untouched) | untouched line | case ListPromptsResult():
+   4840->4842 (dest untouched) | untouched line | case ListPromptsResult():
+   4842->4843 (dest untouched) | untouched line | case ListResourcesResult():
+   4842->4844 (dest untouched) | untouched line | case ListResourcesResult():
+   4844->4845 (dest untouched) | untouched line | case ListResourceTemplatesResult():
+   4844->4850 (dest untouched) | untouched line | case ListResourceTemplatesResult():
+mcp_server_manager.py :: MCPServerManager.read_resource_from_server  branches 3/4
+   5040->5041 (dest untouched) | untouched line | if extra_headers is None:
+mcp_server_manager.py :: MCPServerManager.get_prompt_from_server  branches 1/4
+   5089->5090 (dest untouched) | untouched line | if server.static_headers:
+   5090->5091 (dest untouched) | untouched line | if extra_headers is None:
+   5090->5092 (dest untouched) | untouched line | if extra_headers is None:
+mcp_server_manager.py :: MCPServerManager._call_regular_mcp_tool  branches 29/42
+   6510->6512 (dest untouched) | untouched line | if mcp_server.has_client_credentials:
+   6536->6539 (dest untouched) | untouched line | if extra_headers is None:
+   6547->6548 (dest untouched) | untouched line | if not isinstance(header, str) or header.lower() == "x-litellm-api-key":
+   6552->6553 (dest untouched) | untouched line | if header_value is None:
+   6561->6562 (dest untouched) | untouched line | if resolved_static_headers:
+   6562->6563 (dest untouched) | untouched line | if extra_headers is None:
+   6562->6564 (dest untouched) | untouched line | if extra_headers is None:
+   6566->6567 (dest untouched) | untouched line | if hook_extra_headers:
+   6567->6568 (dest untouched) | untouched line | if extra_headers is None:
+   6567->6569 (dest untouched) | untouched line | if extra_headers is None:
+   6576->6580 (dest untouched) | untouched line | if hook_has_authorization and (existing_has_authorization or server_auth_occupies_authorization):
+   6576->6588 (dest untouched) | untouched line | if hook_has_authorization and (existing_has_authorization or server_auth_occupies_authorization):
+   6591->6592 (dest untouched) | untouched line | if extra_headers is not None and len(extra_headers) == 0:
+authz_code_refresher.py :: AuthorizationCodeRefresher._refresh  branches 12/14
+   111->112 (dest untouched) | untouched line | if server is None:
+   130->131 (dest untouched) | untouched line | if binding is not None and binding.mode == "enforce":
+per_user_oauth_store.py :: _read_credential  branches 1/2
+   62->63 (dest untouched) | untouched line | if prisma_client is None:
+per_user_oauth_store.py :: _persist_credential  branches 1/2
+   83->84 (dest untouched) | untouched line | if prisma_client is None:

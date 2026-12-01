@@ -1,0 +1,10 @@
+### type_check: python litellm/scripts/type_check_gate.py --base 5da7b2353e560e137bfff716fa7247692fed7883
+provisioning .venv-typecheck (first run installs packages and generates the Prisma client; re-runs are near-instant no-ops)
+warning: `VIRTUAL_ENV=<home>/task-scratch/mcp-backports/venv/stable` does not match the project environment path `.venv-typecheck` and will be ignored; use `--active` to target the active environment instead
+Using CPython 3.12.16 interpreter at: <home>/.pyenv/versions/3.12.16/bin/python3.12
+Creating virtual environment at: .venv-typecheck
+   Building litellm @ file://<home>/task-scratch/mcp-backports/wt/stable_old
+INFO add_decision: Id::<PubGrubPackage>(0) @ 0a0.dev0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(1) @ 1.15.0 without checking dependencies    
+could not provision the type-check environment at <home>/task-scratch/mcp-backports/wt/stable_old/.venv-typecheck: `uv sync --frozen --python 3.12 --group proxy-dev --group e2e-dev` failed
+type_check EXIT 1

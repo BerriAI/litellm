@@ -1,0 +1,5 @@
+gateway source f8f59c609dc16d8a2ee584d7c9011f7ddd4bf443, private origin http://127.0.0.1:4413, database = copy of the LTS task database
+grant in the copy: the retained baseline-issued grant (35 scopes, no refresh token, offline_access not granted); the refusal note was removed in the copy for this capture (public database keeps its note)
+claude mcp login -> Connect page: 'Finish connecting' clicked, POST /authorize/complete 303, 0 requests to Atlassian
+Authenticated with "atlassian". Its tools are now available in Claude Code.
+atlassian: <private gateway>/atlassian_mcp/mcp (HTTP) - ✔ Connected

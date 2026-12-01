@@ -1,0 +1,42 @@
+$ coverage run -m pytest <7 mapped files> -q -n 0
+
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py: 48 warnings
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 25 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    return self._jws.encode(
+
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py: 43 warnings
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/jwt/api_jwt.py:370: InsecureKeyLengthWarning: The HMAC key is 25 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    decoded = self.decode_complete(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "172.66.147.243" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "2606:4700:10::6814:179a" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "104.20.23.154" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "2606:4700:10::ac42:93f3" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_gateway_authorize_routes_forward_server_scope[/authorize/mcp-session]
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_gateway_authorize_routes_forward_server_scope[/authorize]
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/starlette/testclient.py:454: DeprecationWarning: Setting per-request cookies=<...> is being deprecated, because the expected behaviour on cookie persistence is ambiguous. Set cookies directly on the client instance instead.
+    return super().request(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+2981 passed, 112 warnings in 95.16s (0:01:35)
+EXIT 0

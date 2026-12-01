@@ -1,0 +1,23 @@
+gateway source 3961ecf4edb94aebe06069afb3422c1d922ce155 (LTS release base), private origin http://127.0.0.1:4413, database = copy of the LTS task database
+retained baseline grant in that copy: 35 scopes, no refresh token, offline_access not granted, no refusal note
+claude mcp login -> gateway Connect page, headless browser; stops at Atlassian's sign-in page (no sign-in, no consent)
+hops:
+  303 POST 127.0.0.1:4413/login
+  303 GET 127.0.0.1:4413/authorize/mcp-session
+  307 GET 127.0.0.1:4413/ui/connect
+  200 GET 127.0.0.1:4413/ui/connect/
+  ui-login-submitted
+  200 GET 127.0.0.1:4413/get_favicon
+  200 GET 127.0.0.1:4413/litellm/.well-known/litellm-ui-config
+  200 GET 127.0.0.1:4413/litellm/.well-known/litellm-ui-config
+  200 GET 127.0.0.1:4413/management/v1/users/me
+  200 GET 127.0.0.1:4413/authorize/flow
+  200 HEAD 127.0.0.1:4413/ui/
+  200 POST 127.0.0.1:4413/v1/mcp/server/oauth/af309339d7e8fdaf56cd71d985b895b8/register
+  307 GET 127.0.0.1:4413/v1/mcp/server/oauth/af309339d7e8fdaf56cd71d985b895b8/authorize
+  302 GET auth.atlassian.com/authorize
+  200 GET id.atlassian.com/login
+  no button: Connect
+  no button: Finish connecting
+final page: id.atlassian.com/login
+authorize URL not found in gateway log

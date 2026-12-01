@@ -1,0 +1,50 @@
+# gateway source f8f59c609dc16d8a2ee584d7c9011f7ddd4bf443. fixture refuses resources/read unless the token carries admin:z
+# 1. resources/read with the current grant
+resources/read             http 200 | result None | error {"code": 0, "message": "Client error '403 Forbidden' for url '
+   stored grant: ['admin:x', 'admin:y', 'offline_access', 'read:base', 'read:prompts', 'read:resources', 'read:tools', 'write:tools'] | refresh token True | needs_scopes ['admin:z'] | access_sha10 b2d5464e11
+# 2. Claude Code signs in again (claude mcp login), headless browser on the gateway Connect page
+ "final_url_path": "localhost:<port>/callback",
+  "303 GET 127.0.0.1:4422/authorize/mcp-session",
+  "200 GET 127.0.0.1:4422/sso/key/generate",
+  "303 POST 127.0.0.1:4422/login",
+  "303 GET 127.0.0.1:4422/authorize/mcp-session",
+  "307 GET 127.0.0.1:4422/ui/connect",
+  "200 GET 127.0.0.1:4422/ui/connect/",
+  "200 GET 127.0.0.1:4422/get_favicon",
+  "200 GET 127.0.0.1:4422/litellm/.well-known/litellm-ui-config",
+  "200 GET 127.0.0.1:4422/litellm/.well-known/litellm-ui-config",
+  "200 GET 127.0.0.1:4422/management/v1/users/me",
+  "200 GET 127.0.0.1:4422/authorize/flow",
+  "200 HEAD 127.0.0.1:4422/ui/",
+  "200 POST 127.0.0.1:4422/v1/mcp/server/<server_id>/5600c6eac05ac9691fdb75149033853e/register",
+  "307 GET 127.0.0.1:4422/v1/mcp/server/<server_id>/5600c6eac05ac9691fdb75149033853e/authorize",
+  "302 GET 127.0.0.1:4430/authorize",
+  "302 GET 127.0.0.1:4422/callback",
+  "307 GET 127.0.0.1:4422/ui/mcp/oauth/callback",
+  "200 GET 127.0.0.1:4422/ui/mcp/oauth/callback/",
+  "200 GET 127.0.0.1:4422/get_favicon",
+  "200 GET 127.0.0.1:4422/litellm/.well-known/litellm-ui-config",
+  "200 GET 127.0.0.1:4422/ui/connect/",
+  "200 GET 127.0.0.1:4422/get_favicon",
+  "200 GET 127.0.0.1:4422/litellm/.well-known/litellm-ui-config",
+  "200 GET 127.0.0.1:4422/litellm/.well-known/litellm-ui-config",
+  "200 GET 127.0.0.1:4422/management/v1/users/me",
+  "200 GET 127.0.0.1:4422/ui/connect/index.txt",
+  "200 GET 127.0.0.1:4422/authorize/flow",
+  "200 HEAD 127.0.0.1:4422/ui/",
+  "200 GET 127.0.0.1:4422/get_favicon",
+  "200 POST 127.0.0.1:4422/v1/mcp/server/<server_id>/5600c6eac05ac9691fdb75149033853e/token",
+  "200 POST 127.0.0.1:4422/v1/mcp/server/<server_id>/oauth-user-credential",
+  "200 GET 127.0.0.1:4422/authorize/flow",
+  "no button: Connect",
+  "303 POST 127.0.0.1:4422/authorize/complete",
+  "200 GET localhost:<port>/callback",
+  "clicked: Finish connecting"
+Authenticated with "fixture". Its tools are now available in Claude Code.
+# fixture authorization server log for this sign-in
+{"t": 1796109218.616, "ev": "authorize", "requested": ["read:base", "read:tools", "write:tools", "read:prompts", "read:resources", "offline_access", "admin:x", "admin:y", "admin:z"], "granted": ["read:base", "read:tools", "write:tools", "read:prompts", "read:resources", "offline_access", "admin:x", "admin:y", "admin:z"]}
+{"t": 1796109218.961, "ev": "token", "grant_type": "authorization_code", "ok": true, "scopes": ["read:base", "read:tools", "write:tools", "read:prompts", "read:resources", "offline_access", "admin:x", "admin:y", "admin:z"]}
+   stored grant: ['admin:x', 'admin:y', 'admin:z', 'offline_access', 'read:base', 'read:prompts', 'read:resources', 'read:tools', 'write:tools'] | refresh token True | needs_scopes None | access_sha10 ca9fae3987
+# 3. resources/read with the new grant
+resources/read             http 200 | result {'contents': 1} | error None | challenge None
+REAUTHDONE

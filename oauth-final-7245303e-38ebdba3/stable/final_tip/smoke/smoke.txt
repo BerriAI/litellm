@@ -1,0 +1,5 @@
+gateway source 7245303e62b132077852cd343f56b218e68c3eef (production identical to 045a2617), private origin, retained stable task database and grant, no new consent
+initialize 200 atlassian_mcp False
+tools/list 200 count 26 error None
+tools/call atlassian_mcp-atlassianUserInfo 200 isError False jsonrpc_error None content_items 1 text_len 68 shape dict keys=['data']
+atlassian: <private gateway>/atlassian_mcp/mcp (HTTP) - ✔ Connected

@@ -1,0 +1,9 @@
+source_sha 045a2617f4743c7422bf1e4bbe71c160535b29a5 module litellm.proxy.mcp_server.db
+A refresh keeps the refusal note            -> {'access': 'refreshed-access-1', 'needs_scopes': ['write:b']} | refresh ok True | PASS
+B fresh consent clears the refusal note      -> {'access': 'fresh-access', 'needs_scopes': None} | PASS
+C two refusals, both read the same row first -> {'access': 'old-access', 'needs_scopes': ['write:c', 'write:b']} | PASS
+D three refusals, all read the same row first -> {'access': 'old-access', 'needs_scopes': ['write:d', 'write:b', 'write:c']} | PASS
+E refusal read, fresh consent saved, refusal write -> {'access': 'fresh-access', 'needs_scopes': None} | PASS
+F refresh in flight, fresh consent saved, refresh answer arrives -> {'access': 'fresh-access', 'needs_scopes': None} | refresh returned fresh-access | PASS
+G refresh in flight, refusal noted, refresh answer arrives -> {'access': 'refreshed-access-3', 'needs_scopes': ['write:b']} | refresh ok True | PASS
+cleanup synthetic row present: False

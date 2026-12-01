@@ -1,0 +1,41 @@
+# gateway source 045a2617f4743c7422bf1e4bbe71c160535b29a5, local fixture MCP server, virtual key
+# all operations allowed
+initialize 200 www-authenticate: None
+tools/list                 http 200 | result {'tools': 2} | error None | challenge None
+tools/call                 http 200 | result {'content': 1} | error None | challenge None
+prompts/list               http 200 | result {'prompts': 1} | error None | challenge None
+prompts/get                http 200 | result {'messages': 1} | error None | challenge None
+resources/list             http 200 | result {'resources': 1} | error None | challenge None
+resources/templates/list   http 200 | result {'resourceTemplates': 1} | error None | challenge None
+resources/read             http 200 | result {'contents': 1} | error None | challenge None
+   stored grant: scopes 6 | refresh token True | needs_scopes None
+# fixture answers tools/list with HTTP 403, WWW-Authenticate: Bearer error="insufficient_scope", scope="admin:x"
+tools/list                 http 200 | result {'tools': 0} | error None | challenge None
+
+   stored grant: scopes 6 | refresh token True | needs_scopes ['admin:x']
+# fixture answers tools/call with HTTP 403, WWW-Authenticate: Bearer error="insufficient_scope", scope="admin:x"
+tools/call                 http 403 | result None | error None | challenge True
+
+   stored grant: scopes 6 | refresh token True | needs_scopes ['admin:x']
+# fixture answers prompts/list with HTTP 403, WWW-Authenticate: Bearer error="insufficient_scope", scope="admin:x"
+prompts/list               http 200 | result {'prompts': 0} | error None | challenge None
+
+   stored grant: scopes 6 | refresh token True | needs_scopes ['admin:x']
+# fixture answers prompts/get with HTTP 403, WWW-Authenticate: Bearer error="insufficient_scope", scope="admin:x"
+prompts/get                http 200 | result None | error {"code": 0, "message": "Client error '403 Forbidden' for url 'http://127.0.0.1:4430/mcp'\nFor more information check: https://developer.mozi | challenge None
+
+   stored grant: scopes 6 | refresh token True | needs_scopes ['admin:x']
+# fixture answers resources/list with HTTP 403, WWW-Authenticate: Bearer error="insufficient_scope", scope="admin:x"
+resources/list             http 200 | result {'resources': 0} | error None | challenge None
+
+   stored grant: scopes 6 | refresh token True | needs_scopes ['admin:x']
+# fixture answers resources/templates/list with HTTP 403, WWW-Authenticate: Bearer error="insufficient_scope", scope="admin:x"
+resources/templates/list   http 200 | result {'resourceTemplates': 0} | error None | challenge None
+
+   stored grant: scopes 6 | refresh token True | needs_scopes ['admin:x']
+# fixture answers resources/read with HTTP 403, WWW-Authenticate: Bearer error="insufficient_scope", scope="admin:x"
+resources/read             http 200 | result None | error {"code": 0, "message": "Client error '403 Forbidden' for url 'http://127.0.0.1:4430/mcp'\nFor more information check: https://developer.mozi | challenge None
+
+   stored grant: scopes 6 | refresh token True | needs_scopes ['admin:x']
+# fixture saw 49 refused requests in total
+MATRIXDONE

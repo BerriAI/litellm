@@ -1,0 +1,16 @@
+$ cd <sens_base checkout> && <home>/task-scratch/mcp-backports/venv/stable/bin/python -m pytest tests/unit/proxy/mcp_server/test_db_credentials.py tests/unit/proxy/mcp_server/test_discoverable_endpoints.py tests/unit/proxy/mcp_server/test_gateway_dcr_flow.py tests/unit/proxy/mcp_server/test_mcp_server_manager.py tests/unit/proxy/mcp_server/outbound_credentials/test_authz_code_refresher.py tests/unit/proxy/mcp_server/outbound_credentials/test_oauth_token_store.py tests/unit/proxy/mcp_server/outbound_credentials/test_per_user_oauth_store.py -q -n 0 -p no:cacheprovider --timeout=300 -rf
+
+==================================== ERRORS ====================================
+_____ ERROR collecting tests/unit/proxy/mcp_server/test_db_credentials.py ______
+ImportError while importing test module '<home>/task-scratch/mcp-backports/wt/stable_base/tests/unit/proxy/mcp_server/test_db_credentials.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+../../../../.pyenv/versions/3.12.16/lib/python3.12/importlib/__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/unit/proxy/mcp_server/test_db_credentials.py:32: in <module>
+    from litellm.proxy.mcp_server.db import (
+E   ImportError: cannot import name 'record_oauth_scope_refusal' from 'litellm.proxy.mcp_server.db' (<home>/task-scratch/mcp-backports/wt/stable_base/litellm/proxy/mcp_server/db.py)
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error in 8.80s
+EXIT 2

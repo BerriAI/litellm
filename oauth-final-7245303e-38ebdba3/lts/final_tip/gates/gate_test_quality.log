@@ -1,0 +1,3 @@
+### test_quality: python scripts/test_quality_gate.py --base 3961ecf4edb94aebe06069afb3422c1d922ce155
+OK: no TQ rule grew past its merge-base count (base 3961ecf4edb94aebe06069afb3422c1d922ce155)
+test_quality EXIT 0

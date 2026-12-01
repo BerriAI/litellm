@@ -1,0 +1,1 @@
+Authenticated with "atlassian". Its tools are now available in Claude Code.

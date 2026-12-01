@@ -1,0 +1,1 @@
+mode refuse needs_scopes now ['write:bitbucket:agent-interface'] scope_count 35 has_refresh False

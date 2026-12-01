@@ -1,0 +1,4 @@
+### type_check: python scripts/type_check_gate.py --base 3961ecf4edb94aebe06069afb3422c1d922ce155
+provisioning .venv-typecheck (first run installs packages and generates the Prisma client; re-runs are near-instant no-ops)
+OK: every basedpyright rule is within its ceiling (107574 errors total, base 3961ecf4edb9)
+type_check EXIT 0

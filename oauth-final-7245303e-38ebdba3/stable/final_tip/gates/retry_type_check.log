@@ -1,0 +1,3 @@
+provisioning .venv-typecheck (first run installs packages and generates the Prisma client; re-runs are near-instant no-ops)
+OK: every basedpyright rule is within its ceiling (94298 errors total, base 5da7b2353e56)
+type_check_retry EXIT 0

@@ -1,0 +1,32 @@
+{
+ "page_text": "\ud83c\udf11 | v1.108.21 | AI Gateway | Docs | Blog | DE | Account |  | Allow http://localhost:55737 to use atlassian_mcp |  | Click Finish connecting to give http://localhost:55737 access to atlassian_mcp as you. |  | Finish connectingCancel | My client is on a remote or SSH machine",
+ "atlassian_request": {},
+ "hops": [
+  "303 GET <gateway>/authorize/mcp-session",
+  "303 GET <gateway>/sso/key/generate",
+  "303 GET <gateway>/authorize/mcp-session",
+  "307 GET <gateway>/ui/connect",
+  "301 GET <gateway>/ui/connect/",
+  "200 GET <gateway>/ui/connect/",
+  "200 GET <gateway>/get_favicon",
+  "404 GET <gateway>/ui/litellm-runtime-config.json",
+  "404 GET <gateway>/ui/litellm-runtime-config.json",
+  "200 GET <gateway>/litellm/.well-known/litellm-ui-config",
+  "200 GET <gateway>/litellm/.well-known/litellm-ui-config",
+  "200 GET <gateway>/management/v1/users/me",
+  "200 GET <gateway>/get/ui_theme_settings",
+  "200 GET <gateway>/get/ui_settings",
+  "200 GET <gateway>/get_image",
+  "200 GET <gateway>/authorize/flow",
+  "200 HEAD <gateway>/ui/",
+  "200 GET <gateway>/get_image",
+  "200 GET <gateway>/public/litellm_blog_posts",
+  "200 GET <gateway>/get/latest_release_info",
+  "200 GET <gateway>/sso/get/ui_settings",
+  "200 GET <gateway>/health/readiness/details",
+  "no button: Connect",
+  "200 POST <gateway>/authorize/complete",
+  "clicked: Finish connecting"
+ ]
+}
+cookie_names ['mcp_connect', 'token']

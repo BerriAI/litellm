@@ -1,0 +1,12 @@
+Name                                                                                  Stmts   Miss Branch BrPart  Cover
+-----------------------------------------------------------------------------------------------------------------------
+litellm/proxy/_experimental/mcp_server/db.py                                            965    337    364     50    62%
+litellm/proxy/_experimental/mcp_server/discoverable_endpoints.py                       1223    119    420     38    88%
+litellm/proxy/_experimental/mcp_server/gateway_dcr_flow.py                              862     41    310     20    94%
+litellm/proxy/_experimental/mcp_server/mcp_server_manager.py                           2780    305    958    100    87%
+litellm/proxy/_experimental/mcp_server/oauth_utils.py                                   373     65    160     24    79%
+litellm/proxy/_experimental/mcp_server/outbound_credentials/authz_code_refresher.py      75      8     22      5    87%
+litellm/proxy/_experimental/mcp_server/outbound_credentials/oauth_token_store.py        104      0     20      0   100%
+litellm/proxy/_experimental/mcp_server/outbound_credentials/per_user_oauth_store.py     127     11     32      6    89%
+-----------------------------------------------------------------------------------------------------------------------
+TOTAL                                                                                  6509    886   2286    243    84%

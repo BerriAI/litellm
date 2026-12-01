@@ -1,0 +1,4 @@
+$ cd <base_outbound checkout> && <home>/task-scratch/mcp-backports/venv/lts/bin/python -m pytest tests/unit/proxy/_experimental/mcp_server/outbound_credentials/test_authz_code_refresher.py tests/unit/proxy/_experimental/mcp_server/outbound_credentials/test_oauth_token_store.py tests/unit/proxy/_experimental/mcp_server/outbound_credentials/test_per_user_oauth_store.py -q -n 0 -p no:cacheprovider --timeout=300
+...........................................................              [100%]
+59 passed in 4.23s
+EXIT 0

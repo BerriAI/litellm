@@ -1,0 +1,122 @@
+$ cd <sens_old_tip checkout> && <home>/task-scratch/mcp-backports/venv/stable/bin/python -m pytest tests/unit/proxy/mcp_server/test_db_credentials.py tests/unit/proxy/mcp_server/test_discoverable_endpoints.py tests/unit/proxy/mcp_server/test_gateway_dcr_flow.py tests/unit/proxy/mcp_server/test_mcp_server_manager.py tests/unit/proxy/mcp_server/outbound_credentials/test_authz_code_refresher.py tests/unit/proxy/mcp_server/outbound_credentials/test_oauth_token_store.py tests/unit/proxy/mcp_server/outbound_credentials/test_per_user_oauth_store.py -q -n 0 -p no:cacheprovider --timeout=300 -rf
+E        +    where <AsyncMock name='mock.db.litellm_mcpusercredentials.upsert' id='133697987650928'> = <MagicMock name='mock.db.litellm_mcpusercredentials' id='133697987473152'>.upsert
+
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py:15051: AssertionError
+----------------------------- Captured stderr call -----------------------------
+07:16:59 - LiteLLM:WARNING: mcp_server_manager.py:3698 - Failed to read BYOM submitted MCP servers from database: object MagicMock can't be used in 'await' expression
+------------------------------ Captured log call -------------------------------
+WARNING  LiteLLM:mcp_server_manager.py:3698 Failed to read BYOM submitted MCP servers from database: object MagicMock can't be used in 'await' expression
+=============================== warnings summary ===============================
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_a_db_stdio_server_stays_registered_and_warns_while_stdio_is_not_enabled
+tests/unit/proxy/mcp_server/test_db_credentials.py::test_partial_update_defers_omitted_eligibility_fields_to_the_stored_row
+tests/unit/proxy/mcp_server/test_db_credentials.py::test_prepare_mcp_server_data_carries_per_server_oauth_discovery
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'dcr_issuer', 'dcr_server_url', 'id_jag_subject_source', 'id_jag_resource_client_id' on TypedDict class 'MCPCredentials' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_a_recovery_during_a_slow_alert_send_is_not_undone_when_the_send_completes
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'text' on TypedDict class '_SSETextDelta' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_a_recovery_during_a_slow_alert_send_is_not_undone_when_the_send_completes
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'delta' on TypedDict class '_SSETextDeltaEvent' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_a_recovery_during_a_slow_alert_send_is_not_undone_when_the_send_completes
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'stop_reason' on TypedDict class '_SSEStopDelta' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_a_recovery_during_a_slow_alert_send_is_not_undone_when_the_send_completes
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'delta' on TypedDict class '_SSEStopDeltaEvent' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py: 48 warnings
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 25 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    return self._jws.encode(
+
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py: 43 warnings
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/jwt/api_jwt.py:370: InsecureKeyLengthWarning: The HMAC key is 25 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    decoded = self.decode_complete(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "172.66.147.243" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "2606:4700:10::ac42:93f3" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "104.20.23.154" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "2606:4700:10::6814:179a" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_gateway_authorize_routes_forward_server_scope[/authorize/mcp-session]
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_gateway_authorize_routes_forward_server_scope[/authorize]
+  <home>/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/starlette/testclient.py:454: DeprecationWarning: Setting per-request cookies=<...> is being deprecated, because the expected behaviour on cookie persistence is ambiguous. Set cookies directly on the client instance instead.
+    return super().request(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_concurrent_refusals_preserve_each_missing_permission[scopes0]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_concurrent_refusals_preserve_each_missing_permission[scopes2]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_the_scope_on_the_callers_grant[get-prompt]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_the_scope_on_the_callers_grant[prompt-discovery]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_the_scope_on_the_callers_grant[prompts-page]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_the_scope_on_the_callers_grant[read-resource]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_the_scope_on_the_callers_grant[resource-discovery]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_the_scope_on_the_callers_grant[resources-page]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_the_scope_on_the_callers_grant[template-discovery]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_the_scope_on_the_callers_grant[templates-page]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_managed_refresh_retains_only_the_actual_grant[-None-expected2-None]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_managed_refresh_retains_only_the_actual_grant[-None-expected2-server_scopes1]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_managed_refresh_retains_only_the_actual_grant[-tools.write-expected5-None]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_managed_refresh_retains_only_the_actual_grant[-tools.write-expected5-server_scopes1]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_managed_refresh_retains_only_the_actual_grant[None-None-expected0-None]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_managed_refresh_retains_only_the_actual_grant[None-None-expected0-server_scopes1]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_managed_refresh_retains_only_the_actual_grant[None-tools.write-expected3-None]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_managed_refresh_retains_only_the_actual_grant[None-tools.write-expected3-server_scopes1]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_managed_refresh_retains_only_the_actual_grant[tools.read-None-expected1-None]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_managed_refresh_retains_only_the_actual_grant[tools.read-None-expected1-server_scopes1]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_managed_refresh_retains_only_the_actual_grant[tools.read-tools.write-expected4-None]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_managed_refresh_retains_only_the_actual_grant[tools.read-tools.write-expected4-server_scopes1]
+FAILED tests/unit/proxy/mcp_server/outbound_credentials/test_per_user_oauth_store.py::test_native_refresh_persists_actual_grant_through_storage_adapter[prior_scopes0-None-expected0]
+FAILED tests/unit/proxy/mcp_server/outbound_credentials/test_per_user_oauth_store.py::test_native_refresh_persists_actual_grant_through_storage_adapter[prior_scopes1--expected1]
+FAILED tests/unit/proxy/mcp_server/outbound_credentials/test_per_user_oauth_store.py::test_native_refresh_persists_actual_grant_through_storage_adapter[prior_scopes2-None-expected2]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[False-False-delete]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[False-False-expired_signin]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[False-False-none]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[False-False-refusal]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[False-False-signin]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[False-True-delete]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[False-True-expired_signin]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[False-True-none]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[False-True-refusal]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[False-True-signin]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[True-False-delete]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[True-False-expired_signin]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[True-False-none]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[True-False-refusal]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[True-False-signin]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[True-True-delete]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[True-True-expired_signin]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[True-True-none]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[True-True-refusal]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refresh_preserves_refusals_without_replacing_a_new_signin[True-True-signin]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refusal_read_before_a_save_is_kept_only_on_the_same_grant[refresh-note1-False]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refusal_read_before_a_save_is_kept_only_on_the_same_grant[refresh-note1-True]
+FAILED tests/unit/proxy/mcp_server/outbound_credentials/test_oauth_token_store.py::test_rejected_refresh_returns_only_a_fresh_replacement[replacement1]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_token_route_preserves_saved_cimd_grant_after_origin_change[None]
+FAILED tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_token_route_preserves_saved_cimd_grant_after_origin_change[https://renamed-gateway.example.com]
+50 failed, 2927 passed, 112 warnings in 84.70s (0:01:24)
+EXIT 1
