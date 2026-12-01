@@ -12114,9 +12114,9 @@ class _RouterRowsTransaction:
             self.holds_lock = True
             return [{"locked": 1}]
         name, model_id = args
-        current = next((row for row in self.database.committed if row["model_id"] == model_id), None)
-        resolved = name if name is not None else (None if current is None else current["model_name"])
-        matching = [
+        current: Final = next((row for row in self.database.committed if row["model_id"] == model_id), None)
+        resolved: Final = name if name is not None else (None if current is None else current["model_name"])
+        matching: Final = [
             row for row in self.database.committed if row["model_id"] == model_id or row["model_name"] == resolved
         ]
         return [_identity_columns(row) for row in matching]
@@ -12133,7 +12133,7 @@ class _RouterRowsTransaction:
 
 
 def _identity_columns(row: Mapping[str, object]) -> dict[str, object]:
-    params = json.loads(str(row["litellm_params"]))
+    params: Final = json.loads(str(row["litellm_params"]))
     return {
         "model_id": row["model_id"],
         "model_name": row["model_name"],
@@ -12143,7 +12143,7 @@ def _identity_columns(row: Mapping[str, object]) -> dict[str, object]:
 
 
 def _router_row(model_id: str, model_name: str, model: str, tags: list[str] | None = None) -> dict[str, object]:
-    params = {"model": encrypt_value_helper(model), "complexity_router_config": _STRATEGY_ROUTER_CONFIG}
+    params: Final = {"model": encrypt_value_helper(model), "complexity_router_config": _STRATEGY_ROUTER_CONFIG}
     return {
         "model_id": model_id,
         "model_name": model_name,
@@ -12364,11 +12364,11 @@ async def test_strategy_router_slot_refuses_a_router_the_registry_would_hide(
     )
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt-key-for-encryption")
-    database = _RouterRowsDatabase(tuple(_router_row(*row) for row in stored))
-    before = {row["model_id"]: row for row in database.committed}
-    stored_name = next((name for model_id, name, _, _ in stored if model_id == written_id), None)
-    written_row = _router_row(written_id, written_name or str(stored_name), written_model, written_tags)
-    slot = _auto_router_capability_slot(
+    database: Final = _RouterRowsDatabase(tuple(_router_row(*row) for row in stored))
+    before: Final = {row["model_id"]: row for row in database.committed}
+    stored_name: Final = next((name for model_id, name, _, _ in stored if model_id == written_id), None)
+    written_row: Final = _router_row(written_id, written_name or str(stored_name), written_model, written_tags)
+    slot: Final = _auto_router_capability_slot(
         database,
         effective_params={"model": written_model},
         model_id=written_id,
@@ -12400,7 +12400,7 @@ async def test_strategy_router_slot_refuses_a_duplicate_of_a_config_router() -> 
         _strategy_router_identity,
     )
 
-    config_router = Router(
+    config_router: Final = Router(
         model_list=[
             {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"}},
             {
@@ -12410,7 +12410,7 @@ async def test_strategy_router_slot_refuses_a_duplicate_of_a_config_router() -> 
             },
         ]
     )
-    database = _RouterRowsDatabase(())
+    database: Final = _RouterRowsDatabase(())
     with _slot_environment(config_router), pytest.raises(HTTPException) as exc_info:
         async with _auto_router_capability_slot(
             database,
@@ -12433,9 +12433,9 @@ async def test_concurrent_strategy_router_creates_save_exactly_one_row(router_mo
         _strategy_router_identity,
     )
 
-    database = _RouterRowsDatabase(())
-    first_checked = asyncio.Event()
-    release_first = asyncio.Event()
+    database: Final = _RouterRowsDatabase(())
+    first_checked: Final = asyncio.Event()
+    release_first: Final = asyncio.Event()
 
     async def create(model_id: str, hold: bool) -> None:
         async with _auto_router_capability_slot(
@@ -12455,13 +12455,19 @@ async def test_concurrent_strategy_router_creates_save_exactly_one_row(router_mo
                 }
             )
 
+    second_go: Final = asyncio.Event()
+
+    async def create_second() -> None:
+        await second_go.wait()
+        await create("second", hold=False)
+
     with _slot_environment():
-        first = asyncio.create_task(create("first", hold=True))
-        second: asyncio.Task[None] | None = None
+        first: Final = asyncio.create_task(create("first", hold=True))
+        second: Final = asyncio.create_task(create_second())
         try:
             await asyncio.wait_for(first_checked.wait(), timeout=5)
             assert await database.lock_requests.get()
-            second = asyncio.create_task(create("second", hold=False))
+            second_go.set()
             assert await asyncio.wait_for(database.lock_requests.get(), timeout=5)
             assert not second.done()
             assert database.committed == []
@@ -12471,10 +12477,9 @@ async def test_concurrent_strategy_router_creates_save_exactly_one_row(router_mo
                 await asyncio.wait_for(second, timeout=5)
         finally:
             release_first.set()
-            owned = [task for task in (first, second) if task is not None]
-            for task in owned:
+            for task in (first, second):
                 task.cancel()
-            await asyncio.gather(*owned, return_exceptions=True)
+            await asyncio.gather(first, second, return_exceptions=True)
     assert exc_info.value.status_code == 409
     assert [row["model_id"] for row in database.committed] == ["first"]
     assert not database.advisory.locked()
@@ -12490,7 +12495,7 @@ async def test_rename_judged_on_the_locked_row_not_the_stale_read(monkeypatch: p
     )
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt-key-for-encryption")
-    database = _RouterRowsDatabase(
+    database: Final = _RouterRowsDatabase(
         (
             _router_row("edited", "ar-moved", _COMPLEXITY, ["prod"]),
             _router_row("newcomer", "ar-dup", _COMPLEXITY, ["prod"]),
