@@ -60,6 +60,7 @@ pub enum Rule {
     HardcodedVisibleText,
     LocaleKeyMismatch,
     PagesJsonInvalid,
+    CaseCollision,
 }
 
 impl Rule {
@@ -76,6 +77,7 @@ impl Rule {
             Rule::HardcodedVisibleText => "hardcoded_visible_text",
             Rule::LocaleKeyMismatch => "locale_key_mismatch",
             Rule::PagesJsonInvalid => "pages_json_invalid",
+            Rule::CaseCollision => "case_collision",
         }
     }
 }
@@ -377,6 +379,7 @@ pub fn check(dir: &Path) -> Result<Vec<Finding>, XtaskError> {
             .to_string();
         findings.extend(check_source(&relative, &std::fs::read_to_string(&path)?));
     }
+    findings.extend(check_case_collisions(&tracked_files(dir)?));
     if dir.join("openapi/admin.json").exists() && !dir.join("src/api/schema.d.ts").exists() {
         findings.push(found(
             Rule::GeneratedSchemaStale,
@@ -384,6 +387,40 @@ pub fn check(dir: &Path) -> Result<Vec<Finding>, XtaskError> {
         ));
     }
     Ok(findings)
+}
+
+/// Two tracked files whose names differ only by case cannot both exist on a case-insensitive
+/// file system: one silently overwrites the other in a checkout.
+pub fn check_case_collisions(tracked: &[String]) -> Vec<Finding> {
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    let mut findings = Vec::new();
+    for name in tracked {
+        if let Some(first) = seen.insert(name.to_lowercase(), name) {
+            findings.push(found(
+                Rule::CaseCollision,
+                format!("{first} and {name} differ only by case"),
+            ));
+        }
+    }
+    findings
+}
+
+fn tracked_files(dir: &Path) -> Result<Vec<String>, XtaskError> {
+    let output = Command::new("git")
+        .args(["ls-files", "--", "."])
+        .current_dir(dir)
+        .output()?;
+    if !output.status.success() {
+        return Err(XtaskError::Command {
+            program: "git",
+            status: output.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect())
 }
 
 fn npm(dir: &Path, args: &[&str]) -> Result<(), XtaskError> {
