@@ -3649,6 +3649,8 @@ class StandardLoggingHiddenParams(TypedDict):
     response_cost: str | float | None
     litellm_overhead_time_ms: float | None
     additional_headers: StandardLoggingAdditionalHeaders | None
+    router_remaining_requests: ReadOnly[NotRequired[int | float]]
+    router_remaining_tokens: ReadOnly[NotRequired[int | float]]
     batch_models: list[str] | None
     batch_successful_requests: ReadOnly[int | None]
     batch_failed_requests: ReadOnly[int | None]

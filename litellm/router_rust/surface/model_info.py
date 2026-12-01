@@ -999,5 +999,5 @@ class HostModelInfo:
 
         if model_group is not None:
             remaining_usage: Final = await self._core_get_remaining_model_group_usage(model_group)
-            apply_remaining_usage_headers(additional_headers, remaining_usage)
+            apply_remaining_usage_headers(response, remaining_usage)
         return response

@@ -17,8 +17,9 @@ from integration._support.prometheus_series import Sample, scrape, series_cap_co
 from integration._support.vertex import service_account_json
 from integration._support.wire import Reply, Request, Wire, wire_server
 from integration._support.worker_readiness import wait_for_worker_readiness
-from litellm.constants import PROXY_CONFIG_RELOAD_INTERVAL_SECONDS
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
+
+from litellm.constants import PROXY_CONFIG_RELOAD_INTERVAL_SECONDS
 
 Endpoint: TypeAlias = Literal["chat", "responses", "messages"]
 Deploy: TypeAlias = Callable[[Gateway, Scenario, Wire], str]
@@ -448,3 +449,49 @@ def test_rate_limit_headers_set_the_remaining_gauges_and_keep_the_deployment_met
         )
         assert observed == dict.fromkeys(calls, (1.0, (12.5,), ())), observed
         assert len(wire.drain()) == len(calls)
+
+
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 2 * PROXY_CONFIG_RELOAD_INTERVAL_SECONDS + 120)
+@pytest.mark.parametrize(
+    ("provider_headers", "limits"),
+    [
+        pytest.param({"x-ratelimit-remaining-requests": "12.5"}, {"rpm": 200, "tpm": 2000}, id="mixed"),
+        pytest.param({}, {"rpm": 200, "tpm": 2000}, id="router-only"),
+        pytest.param({}, {}, id="no-limits"),
+    ],
+)
+def test_remaining_gauges_keep_provider_and_router_quota_separate(
+    gateway: Gateway, tmp_path: Path, provider_headers: Mapping[str, str], limits: Mapping[str, JsonValue]
+) -> None:
+    with (
+        wire_server(_peer(provider_headers)) as wire,
+        owned_proxy(gateway, tmp_path, {}, config=series_cap_config(tmp_path, {})) as metered,
+        metered.scenario() as scenario,
+    ):
+        model: Final = _keyed("openai/gpt-5.4-mini", **limits)(metered, scenario, wire)
+        key: Final = scenario.key(models=[model])
+        response: Final = _send(metered, "chat", model, key)
+        assert response.status_code == 200, response.text
+
+        def remaining(source: str, unit: str) -> tuple[float, ...]:
+            header: Final = f"x-ratelimit-remaining-{unit}"
+            if source == "provider":
+                return (float(provider_headers[header]),) if header in provider_headers else ()
+            if header in provider_headers or not limits:
+                return ()
+            return (float(response.headers[header]),)
+
+        samples: Final = eventually(
+            lambda: scrape(metered),
+            lambda found: _model_values(found, "litellm_deployment_success_responses_total", model) == (1.0,),
+            seconds=30,
+        )
+        assert {
+            (source, unit): _model_values(samples, f"litellm_{prefix}remaining_{unit}_metric", model)
+            for source, prefix in (("provider", ""), ("router", "router_"))
+            for unit in ("requests", "tokens")
+        } == {
+            (source, unit): remaining(source, unit)
+            for source in ("provider", "router")
+            for unit in ("requests", "tokens")
+        }

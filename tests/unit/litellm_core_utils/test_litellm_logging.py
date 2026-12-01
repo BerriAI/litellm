@@ -15034,8 +15034,7 @@ def test_get_hidden_params():
     assert result["additional_headers"] is None
     assert result.get("upstream_provider") is None
 
-    # assert all fields in StandardLoggingHiddenParams are present
-    assert all(field in result for field in StandardLoggingHiddenParams.__annotations__ if field != "upstream_provider")
+    assert StandardLoggingHiddenParams.__required_keys__ <= result.keys()
 
     # Test with valid params
     hidden_params = {
@@ -15057,8 +15056,7 @@ def test_get_hidden_params():
     assert result["additional_headers"] is not None
     assert result["additional_headers"]["x_ratelimit_limit_requests"] == 2000
     assert result.get("upstream_provider") == "serving-site-a"
-    # assert all fields in StandardLoggingHiddenParams are present
-    assert all(field in result for field in StandardLoggingHiddenParams.__annotations__ if field != "upstream_provider")
+    assert StandardLoggingHiddenParams.__required_keys__ <= result.keys()
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")

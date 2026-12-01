@@ -829,8 +829,11 @@ def rate_limit_state(args: HookArgs) -> RateLimitState | None:
     raised: Final = error is not None
     metadata: Final = litellm_params(args).get("metadata")
     hidden: Final = member(payload_of(args), "hidden_params")
-    headers: Final = member(mapping(hidden), "additional_headers")
+    hidden_map: Final = mapping(hidden)
+    headers: Final = member(hidden_map, "additional_headers")
     header_map: Final = mapping(headers)
+    router_requests: Final = member(hidden_map, "router_remaining_requests")
+    router_tokens: Final = member(hidden_map, "router_remaining_tokens")
     return coerce_record(
         RateLimitState,
         {
@@ -844,8 +847,14 @@ def rate_limit_state(args: HookArgs) -> RateLimitState | None:
             "limiter_headers": None
             if header_map is None
             else {key: value for key, value in header_map.items() if key.startswith(_LIMITER_HEADER_PREFIX)},
-            "provider_remaining_requests": member(header_map, "x_ratelimit_remaining_requests"),
-            "provider_remaining_tokens": member(header_map, "x_ratelimit_remaining_tokens"),
+            "provider_remaining_requests": member(header_map, "x_ratelimit_remaining_requests")
+            if router_requests is None
+            else None,
+            "provider_remaining_tokens": member(header_map, "x_ratelimit_remaining_tokens")
+            if router_tokens is None
+            else None,
+            "router_remaining_requests": router_requests,
+            "router_remaining_tokens": router_tokens,
             "hidden_params_present": isinstance(hidden, Mapping),
             "additional_headers_present": header_map is not None,
         },

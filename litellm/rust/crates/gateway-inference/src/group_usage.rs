@@ -3,11 +3,6 @@
 
 use std::{sync::Arc, time::SystemTime};
 
-use axum::{
-    extract::{Request, State},
-    middleware::Next,
-    response::Response,
-};
 use litellm_redis_store::{Number, router_usage::Kind};
 use litellm_router_core::{Deployment, UsageWindow, health::current_minute};
 
@@ -130,12 +125,7 @@ async fn group_headers<H: Host>(gateway: &Gateway<H>, group: &str) -> Vec<(&'sta
 /// Writes the served group's remaining-usage headers to the call's record as defaults, which
 /// `headers::render_response_headers` sends only where nothing else set a header of the same name,
 /// as `apply_remaining_usage_headers` does.
-pub(crate) async fn told<H: Host>(
-    State(gateway): State<Arc<Gateway<H>>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let response = next.run(request).await;
+pub(crate) async fn tell<H: Host>(gateway: &Gateway<H>) {
     let Some(group) = record::read(|entries| {
         entries
             .routing()
@@ -143,12 +133,11 @@ pub(crate) async fn told<H: Host>(
             .map(str::to_owned)
     })
     .flatten() else {
-        return response;
+        return;
     };
-    for (name, value) in group_headers(&gateway, &group).await {
+    for (name, value) in group_headers(gateway, &group).await {
         if let Err(error) = record::default_header(name, value.to_json()) {
             tracing::error!(%error, header = name, "model group usage header was not written");
         }
     }
-    response
 }

@@ -401,6 +401,8 @@
     },
     "provider_remaining_requests": 42,
     "provider_remaining_tokens": 42,
+    "router_remaining_requests": 42,
+    "router_remaining_tokens": 42,
     "hidden_params_present": true,
     "additional_headers_present": true
   },

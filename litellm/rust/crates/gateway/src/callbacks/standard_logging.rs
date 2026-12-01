@@ -239,8 +239,8 @@ fn tokens(usage: &Map<String, Value>, name: &str) -> u64 {
 
 /// The `hidden_params.additional_headers` Python logs: the exception's response headers on a
 /// failure (`_extract_response_obj_and_hidden_params`, none when it carried none), those
-/// `AnthropicConfig.transform_response` keeps on a complete answer, and none on a stream, whose
-/// joined `ModelResponse` carries no hidden params.
+/// `AnthropicConfig.transform_response` keeps on a complete answer, and the remaining quota
+/// headers read from the provider on a stream.
 fn logged_headers(
     failure: Option<&CallFailure>,
     served: Option<&ServedMessage>,
@@ -249,14 +249,21 @@ fn logged_headers(
     if let Some(CallFailure::Raised { headers, .. }) = failure {
         return (!headers.is_empty()).then(|| additional_headers(&httpx_items(headers)));
     }
+    let provider_headers = attempt.map_or(&[][..], |attempt| &attempt.provider_headers);
     match served? {
-        ServedMessage::Complete(_) => {
-            let provider_headers = attempt.map_or(&[][..], |attempt| &attempt.provider_headers);
-            Some(additional_headers(&anthropic_response_headers(
-                provider_headers,
-            )))
+        ServedMessage::Complete(_) => Some(additional_headers(&anthropic_response_headers(
+            provider_headers,
+        ))),
+        ServedMessage::Streamed(_) => {
+            let mut headers = additional_headers(&anthropic_response_headers(provider_headers));
+            headers.retain(|name, _| {
+                matches!(
+                    name.as_str(),
+                    "x_ratelimit_remaining_requests" | "x_ratelimit_remaining_tokens"
+                )
+            });
+            (!headers.is_empty()).then_some(headers)
         }
-        ServedMessage::Streamed(_) => None,
     }
 }
 
@@ -312,6 +319,38 @@ pub fn standard_logging_payload(
     );
 
     let served_message = entries.served_message.as_ref().filter(|_| !raised);
+    let logged = logged_headers(
+        entries.failure.as_ref(),
+        served_message,
+        entries.attempt.as_ref(),
+    );
+    let additional_headers = if raised {
+        logged
+    } else {
+        with_limiter_headers(logged, entries.response_headers())
+    };
+    let router_remaining = |name: &str, normalized: &str| {
+        if raised
+            || additional_headers
+                .as_ref()
+                .is_some_and(|headers| headers.contains_key(normalized))
+        {
+            return None;
+        }
+        entries
+            .default_response_headers()
+            .get(name)
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse().ok())
+    };
+    let router_remaining_requests = router_remaining(
+        "x-ratelimit-remaining-requests",
+        "x_ratelimit_remaining_requests",
+    );
+    let router_remaining_tokens = router_remaining(
+        "x-ratelimit-remaining-tokens",
+        "x_ratelimit_remaining_tokens",
+    );
     let created = context
         .now
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -463,17 +502,9 @@ pub fn standard_logging_payload(
         model_parameters: logged.model_parameters.clone(),
         hidden_params: HiddenParams {
             response_cost: hidden_response_cost,
-            additional_headers: {
-                let logged = logged_headers(
-                    entries.failure.as_ref(),
-                    served_message,
-                    entries.attempt.as_ref(),
-                );
-                match raised {
-                    true => logged,
-                    false => with_limiter_headers(logged, entries.response_headers()),
-                }
-            },
+            additional_headers,
+            router_remaining_requests,
+            router_remaining_tokens,
             litellm_model_name: deployment.map(|deployment| deployment.params.model.clone()),
             ..HiddenParams::default()
         },

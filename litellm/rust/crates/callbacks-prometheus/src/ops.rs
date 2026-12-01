@@ -976,8 +976,8 @@ impl Ops<'_> {
 
     fn router_remaining(&self, facts: &RouterRemaining) -> OpResult {
         for (amount, metric) in [
-            (&facts.tokens, "litellm_remaining_tokens_metric"),
-            (&facts.requests, "litellm_remaining_requests_metric"),
+            (&facts.tokens, "litellm_router_remaining_tokens_metric"),
+            (&facts.requests, "litellm_router_remaining_requests_metric"),
         ] {
             if !amount.is_null() {
                 self.record_labelled_with(

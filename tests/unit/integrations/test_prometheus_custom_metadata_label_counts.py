@@ -539,6 +539,7 @@ _PROVIDER_HEADERS: Final = {"x_ratelimit_remaining_requests": 99, "x_ratelimit_r
 _V3_LIMITER_HEADERS: Final = {"x-ratelimit-api_key-limit-requests": 100, "x-ratelimit-api_key-remaining-requests": 99}
 _ROUTER_REMAINING_LIMITS: Final = {"x-ratelimit-remaining-requests": 9, "x-ratelimit-remaining-tokens": 75}
 _REMAINING_GAUGES: Final = ("litellm_remaining_requests_metric", "litellm_remaining_tokens_metric")
+_ROUTER_REMAINING_GAUGES: Final = ("litellm_router_remaining_requests_metric", "litellm_router_remaining_tokens_metric")
 _V3_GAUGES: Final = ("litellm_api_key_rate_limit_allowed_metric", "litellm_api_key_rate_limit_used_metric")
 
 
@@ -554,11 +555,18 @@ class _RouterWithRemainingLimits:
 
 
 @pytest.mark.parametrize(
-    ("logged_headers", "router_remaining", "gauges"),
+    ("logged_headers", "logged_router_quota", "router_remaining", "gauges"),
     [
-        pytest.param(_PROVIDER_HEADERS, {}, _REMAINING_GAUGES, id="provider headers"),
-        pytest.param(_V3_LIMITER_HEADERS, {}, _V3_GAUGES, id="v3 limiter headers"),
-        pytest.param({}, _ROUTER_REMAINING_LIMITS, _REMAINING_GAUGES, id="router remaining limits"),
+        pytest.param(_PROVIDER_HEADERS, {}, {}, _REMAINING_GAUGES, id="provider headers"),
+        pytest.param(_V3_LIMITER_HEADERS, {}, {}, _V3_GAUGES, id="v3 limiter headers"),
+        pytest.param({}, {}, _ROUTER_REMAINING_LIMITS, _ROUTER_REMAINING_GAUGES, id="router usage lookup"),
+        pytest.param(
+            {},
+            {"router_remaining_requests": 9, "router_remaining_tokens": 75},
+            {},
+            _ROUTER_REMAINING_GAUGES,
+            id="logged router quota",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -574,6 +582,7 @@ async def test_rate_limit_gauges_of_an_auto_routed_call_never_take_its_tier(
     auto_router: litellm.Router,
     monkeypatch: pytest.MonkeyPatch,
     logged_headers: Mapping[str, int],
+    logged_router_quota: Mapping[str, int],
     router_remaining: Mapping[str, int],
     gauges: tuple[str, ...],
     key_metadata: Mapping[str, object] | None,
@@ -591,7 +600,11 @@ async def test_rate_limit_gauges_of_an_auto_routed_call_never_take_its_tier(
             **kwargs,
             "standard_logging_object": {
                 **payload,
-                "hidden_params": {**payload["hidden_params"], "additional_headers": dict(logged_headers)},
+                "hidden_params": {
+                    **payload["hidden_params"],
+                    **logged_router_quota,
+                    "additional_headers": dict(logged_headers),
+                },
             },
         },
         response_obj=response_obj,

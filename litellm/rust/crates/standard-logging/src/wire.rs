@@ -82,6 +82,10 @@ pub(crate) struct HiddenParams {
     pub(crate) api_base: Option<String>,
     pub(crate) response_cost: Option<f64>,
     pub(crate) additional_headers: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) router_remaining_requests: Option<serde_json::Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) router_remaining_tokens: Option<serde_json::Number>,
     pub(crate) litellm_overhead_time_ms: Option<f64>,
     pub(crate) batch_models: Option<Vec<String>>,
     pub(crate) batch_successful_requests: Option<u64>,

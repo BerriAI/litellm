@@ -382,6 +382,10 @@ pub struct RateLimitState {
     pub limiter_headers: Option<BTreeMap<String, Scalar>>,
     pub provider_remaining_requests: Option<Scalar>,
     pub provider_remaining_tokens: Option<Scalar>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router_remaining_requests: Option<Scalar>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router_remaining_tokens: Option<Scalar>,
     pub hidden_params_present: Option<bool>,
     pub additional_headers_present: Option<bool>,
 }

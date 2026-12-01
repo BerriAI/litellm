@@ -6061,7 +6061,7 @@ class _Driver:
             remaining: Final = core._hosted._core_get_remaining_model_group_usage_sync(  # pyright: ignore[reportPrivateUsage]  # the core reads its own host registry
                 name, core.io_token_usage_sync
             )
-            apply_remaining_usage_headers(ensure_response_additional_headers(response), remaining)
+            apply_remaining_usage_headers(response, remaining)
         counted: Final = self._count_response(response, step)
         self.log_outcomes_sync()
         return counted
@@ -6080,7 +6080,7 @@ class _Driver:
         if name is not None:
             remaining: Final = await self._core.health().usage(name, kind="remaining")
             if isinstance(remaining, Mapping):
-                apply_remaining_usage_headers(ensure_response_additional_headers(response), dict(remaining))
+                apply_remaining_usage_headers(response, dict(remaining))
         counted: Final = self._count_response(response, step)
         await await_all(self.outcomes.take_pending())
         return counted

@@ -313,6 +313,11 @@ impl CallState {
         &self.response_headers.added
     }
 
+    /// Headers from the router's configured model-group limits, kept separately from provider headers.
+    pub fn default_response_headers(&self) -> &Map<String, Value> {
+        &self.response_headers.defaults
+    }
+
     /// Adds a header to the response. Refused once the response's head was written.
     pub fn add_header(&mut self, name: String, value: Value) -> Result<(), HeadSent> {
         if self.response_headers.sent {
