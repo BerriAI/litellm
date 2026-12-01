@@ -1018,6 +1018,15 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
             litellm_params: Final = existing_litellm_params.copy()
 
             # Prepare kwargs for logging
+            # The proxy stamps call id and stream on model_call_details
+            # (pass_through_request); the pre-built standard logging payload
+            # reads both from these kwargs. stream also has to be copied onto
+            # passthrough_stream, because get_standard_logging_object_payload
+            # only takes kwargs["stream"] when a complete_streaming_response
+            # is present, which this Responses pre-build does not set.
+            stream: Final = litellm_logging_obj.model_call_details.get("stream")
+            if stream is True:
+                litellm_logging_obj.passthrough_stream = True
             kwargs: Final = {
                 "response_cost": response_cost,
                 SETTLES_BACKGROUND_RESPONSE_KWARG: settles_background_response,
@@ -1026,6 +1035,8 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
                 "call_type": litellm_logging_obj.call_type,
                 "messages": litellm_logging_obj.model_call_details.get("messages"),
                 "litellm_params": litellm_params,
+                "litellm_call_id": litellm_logging_obj.model_call_details.get("litellm_call_id"),
+                "stream": stream,
             }
 
             # Extract user information for tracking
