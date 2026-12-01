@@ -1,0 +1,3 @@
+Checking MCP server health…
+
+atlassian: <gateway>/atlassian_mcp/mcp (HTTP) - ✔ Connected

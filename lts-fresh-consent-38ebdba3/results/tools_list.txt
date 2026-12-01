@@ -1,0 +1,2 @@
+initialize 200 atlassian_mcp False
+tools/list 200 count 26 error None
