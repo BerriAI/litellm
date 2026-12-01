@@ -675,11 +675,14 @@ def test_github_copilot_messages_forward_safeguards_without_deriving_the_beta(
             owned.scenario() as scenario,
         ):
             model: Final = scenario.model(model="github_copilot/claude-sonnet-4-5", api_base=peers.api.url)
-            response: Final = _post(owned, messages_body(model, marker))
+            response: Final = _post(owned, messages_body(model, marker), beta=_CLIENT_BETAS_WITH_DANGEROUS)
             _assert_answered(response, marker)
             observed: Final = _only(peers.api.secure)
             _expect_messages(
-                observed, target="/v1/messages", auth=("authorization", "Bearer synthetic-copilot-token"), beta=None
+                observed,
+                target="/v1/messages",
+                auth=("authorization", "Bearer synthetic-copilot-token"),
+                beta="context-management-2025-06-27,interleaved-thinking-2025-05-14",
             )
             assert observed.headers.get("openai-intent") == "messages-proxy", observed.header_names
             _spend_row(f"msg_{marker}")

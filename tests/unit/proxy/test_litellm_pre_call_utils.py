@@ -9343,6 +9343,42 @@ def test_client_anthropic_api_headers_reach_copilot_only_on_native_messages() ->
     ) == client_headers
 
 
+@pytest.mark.parametrize(
+    ("client_beta", "copilot_beta"),
+    [
+        (
+            "claude-code-20250219,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14,"
+            "context-management-2025-06-27,context-1m-2025-08-07,dangerous-tool-use-2026-09-03,"
+            "advanced-tool-use-2025-11-20,extended-cache-ttl-2025-04-11,per-turn-control-2026-07-01,"
+            "thinking-display-updates-2026-08-18,mid-conversation-output-config-2026-07-01",
+            "interleaved-thinking-2025-05-14,context-management-2025-06-27,advanced-tool-use-2025-11-20,"
+            "extended-cache-ttl-2025-04-11,per-turn-control-2026-07-01,thinking-display-updates-2026-08-18,"
+            "mid-conversation-output-config-2026-07-01",
+        ),
+        ("claude-code-20250219, context-management", None),
+    ],
+)
+def test_copilot_receives_only_the_client_betas_copilot_accepts(client_beta: str, copilot_beta: str | None) -> None:
+    client_headers: Final = {"anthropic-beta": client_beta, "anthropic-version": "2023-06-01"}
+    data: Final[
+        dict[str, ProviderSpecificHeader | list[ProviderSpecificHeader]]
+    ] = {}  # mutable-ok: the function under test writes into it
+    add_provider_specific_headers_to_request(data=data, headers=client_headers)
+
+    copilot: Final = ProviderSpecificHeaderUtils.get_provider_specific_headers(
+        data["provider_specific_header"], "github_copilot", native_anthropic_messages=True
+    )
+    azure_ai: Final = ProviderSpecificHeaderUtils.get_provider_specific_headers(
+        data["provider_specific_header"], "azure_ai", native_anthropic_messages=True
+    )
+
+    assert copilot == {
+        "anthropic-version": "2023-06-01",
+        **({"anthropic-beta": copilot_beta} if copilot_beta is not None else {}),
+    }
+    assert azure_ai == client_headers
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("local_beta_headers_config")
 async def test_client_thinking_binding_beta_reaches_azure_ai_foundry_claude():

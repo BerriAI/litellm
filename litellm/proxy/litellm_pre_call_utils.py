@@ -4956,10 +4956,21 @@ _ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
     )
 )
 _NATIVE_MESSAGES_ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
-    (LlmProviders.AZURE_AI.value, LlmProviders.DATABRICKS.value, LlmProviders.GITHUB_COPILOT.value)
+    (LlmProviders.AZURE_AI.value, LlmProviders.DATABRICKS.value)
 )
 _ANTHROPIC_OAUTH_CREDENTIAL_PROVIDERS: Final = ",".join(sorted(ANTHROPIC_OAUTH_FORWARD_PROVIDERS))
 _CHATGPT_OAUTH_CREDENTIAL_PROVIDERS: Final = LlmProviders.CHATGPT.value
+
+
+def _copilot_anthropic_api_headers(anthropic_api_headers: Mapping[str, str]) -> dict[str, str]:
+    from litellm.llms.github_copilot.common_utils import copilot_supported_anthropic_betas
+
+    caller_beta: Final = anthropic_api_headers.get("anthropic-beta")
+    supported_beta: Final = None if caller_beta is None else copilot_supported_anthropic_betas(caller_beta)
+    return {
+        **{header: value for header, value in anthropic_api_headers.items() if header != "anthropic-beta"},
+        **({"anthropic-beta": supported_beta} if supported_beta is not None else {}),
+    }
 
 
 def add_provider_specific_headers_to_request(
@@ -4992,6 +5003,11 @@ def add_provider_specific_headers_to_request(
             ProviderSpecificHeader(
                 custom_llm_provider=_NATIVE_MESSAGES_ANTHROPIC_API_HEADER_PROVIDERS,
                 extra_headers=anthropic_api_headers,
+                native_anthropic_messages_only=True,
+            ),
+            ProviderSpecificHeader(
+                custom_llm_provider=LlmProviders.GITHUB_COPILOT.value,
+                extra_headers=_copilot_anthropic_api_headers(anthropic_api_headers),
                 native_anthropic_messages_only=True,
             ),
             ProviderSpecificHeader(
