@@ -647,16 +647,17 @@ def _node_without_rejected_regex(
 def _without_changed_non_monotone_constraints(
     original: Mapping[str, object], rewritten: Mapping[str, object]
 ) -> Mapping[str, object]:
-    dropped: Final = (
-        {"unevaluatedProperties", "unevaluatedItems"}
-        | {key for key in ("not", "oneOf") if rewritten.get(key) is not original.get(key)}
-        | ({"if", "then", "else"} if rewritten.get("if") is not original.get("if") else set())
-        | (
-            {"contains", "minContains", "maxContains"}
+    dropped: Final = {
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        *(key for key in ("not", "oneOf") if rewritten.get(key) is not original.get(key)),
+        *(("if", "then", "else") if rewritten.get("if") is not original.get("if") else ()),
+        *(
+            ("contains", "minContains", "maxContains")
             if "maxContains" in original and rewritten.get("contains") is not original.get("contains")
-            else set()
-        )
-    )
+            else ()
+        ),
+    }
     return {key: value for key, value in rewritten.items() if key not in dropped}
 
 
