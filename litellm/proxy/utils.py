@@ -6192,7 +6192,7 @@ async def query_raw_within_statement_timeout(
 
     Prisma's HTTP client gives up on a statement after 30s anyway, so without
     this the Admin UI's error is the same but Postgres keeps running the scan.
-    A cancelled read surfaces as a 503 carrying ``hint``.
+    Whichever of the two limits fires first, the read surfaces as a 503 carrying ``hint``.
     """
     try:
         async with prisma_client.read_db.tx(
@@ -6201,7 +6201,7 @@ async def query_raw_within_statement_timeout(
             await transaction.execute_raw(f"SET LOCAL statement_timeout = {int(timeout / timedelta(milliseconds=1))}")
             return await transaction.query_raw(sql, *params)
     except Exception as e:
-        if not PrismaDBExceptionHandler.is_statement_timeout_error(e):
+        if not (PrismaDBExceptionHandler.is_statement_timeout_error(e) or isinstance(e, httpx.TimeoutException)):
             raise
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

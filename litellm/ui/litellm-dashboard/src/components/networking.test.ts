@@ -619,6 +619,28 @@ describe("uiSpendLogsCall exclude_internal_health_checks serialization", () => {
 
     expect(lastUrl(mockFetch).searchParams.has("exclude_internal_health_checks")).toBe(false);
   });
+
+  it("stops waiting on the proxy once the caller aborts the request", async () => {
+    const controller = new AbortController();
+    global.fetch = vi.fn<typeof fetch>(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        }),
+    );
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const request = {
+      accessToken: "token",
+      start_date: "2026-01-01 00:00:00",
+      end_date: "2026-01-02 00:00:00",
+      signal: controller.signal,
+    };
+
+    const pending = Networking.uiSpendLogsCall(request);
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
 });
 
 describe("uiSpendLogDetailsCall", () => {

@@ -52,6 +52,7 @@ from litellm.proxy.auth.authorization_dependencies import (
     LogTeamLookupDependency,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.client_disconnect import stops_when_client_disconnects
 from litellm.proxy.common_utils.openai_error_payload import error_status_code, openai_error_param, openai_error_type
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_tracked, drop_committed_spend
@@ -2620,6 +2621,7 @@ def _build_spend_log_search_condition(
         200: {"model": list[LiteLLM_SpendLogs]},
     },
 )
+@stops_when_client_disconnects
 async def ui_view_spend_logs(
     request: Request,
     log_team_lookup: LogTeamLookupDependency,

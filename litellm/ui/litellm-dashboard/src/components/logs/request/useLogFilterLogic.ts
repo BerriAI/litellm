@@ -194,7 +194,7 @@ export function useLogFilterLogic({
       excludeInternalHealthChecks,
       sessionCursor,
     ],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!accessToken || !token || !userRole || !userID) {
         return {
           data: [],
@@ -205,7 +205,7 @@ export function useLogFilterLogic({
         };
       }
 
-      return await uiSpendLogsCall(getRequestOptions());
+      return await uiSpendLogsCall({ ...getRequestOptions(), signal });
     },
     enabled: !!accessToken && !!token && !!userRole && !!userID && activeTab === "request logs",
     refetchInterval: getLiveTailRefetchInterval(isLiveTail, pagination.pageIndex),
