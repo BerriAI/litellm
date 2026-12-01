@@ -9,18 +9,49 @@ import json
 from collections.abc import AsyncIterator, Mapping
 from typing import Final
 
+import httpx
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
+from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import CallerTokenParams
 from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import (
     BedrockAgentCoreA2ATransformation,
 )
+from litellm.exceptions import Timeout
 from litellm.litellm_core_utils.core_helpers import json_contains, subscript
 from litellm.llms.bedrock.base_aws_llm import run_aws_signing
-from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+from litellm.llms.custom_httpx.http_handler import default_cached_client_timeout, get_async_httpx_client
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+async def _post_to_runtime(
+    url: str, headers: dict[str, object], body: bytes, params: dict[str, object], *, stream: bool
+) -> httpx.Response:
+    if not isinstance(params, CallerTokenParams):
+        client = get_async_httpx_client(llm_provider=httpxSpecialProvider.A2AProvider)
+        response = await client.post(url, headers=headers, data=body, stream=stream)
+        response.raise_for_status()
+        return response
+
+    client = get_async_httpx_client(
+        llm_provider=httpxSpecialProvider.A2AProvider,
+        params={"follow_redirects": False, "timeout": default_cached_client_timeout()},
+    )
+    try:
+        response = await client.post(url, headers=headers, data=body, stream=stream)
+        response.raise_for_status()
+    except httpx.HTTPStatusError as error:
+        status = error.response.status_code
+        await error.response.aclose()
+    except (Timeout, httpx.TimeoutException):
+        status = 504
+    except httpx.RequestError:
+        status = 502
+    else:
+        return response
+    raise RuntimeError(f"AgentCore invocation failed (HTTP {status})")
 
 
 class BedrockAgentCoreA2AHandler:
@@ -62,21 +93,14 @@ class BedrockAgentCoreA2AHandler:
 
         verbose_logger.info("BedrockAgentCore A2A: Sending non-streaming request to %s", url)
 
-        client: Final = get_async_httpx_client(
-            llm_provider=httpxSpecialProvider.A2AProvider,
-        )
-        response: Final = await client.post(
-            url,
-            headers=headers,
-            data=body,
-        )
-        response.raise_for_status()
+        response: Final = await _post_to_runtime(url, headers, body, litellm_params, stream=False)
         response_data: Final = response.json()
         decoded_response: Final = _DECODED_JSON.validate_python(response_data)
 
         if json_contains(decoded_response, "error"):
             verbose_logger.warning(
-                "BedrockAgentCore A2A: Agent returned error: %s", subscript(decoded_response, "error")
+                "BedrockAgentCore A2A: Agent returned error: %s",
+                "[redacted]" if isinstance(litellm_params, CallerTokenParams) else subscript(decoded_response, "error"),
             )
 
         return response_data
@@ -113,29 +137,33 @@ class BedrockAgentCoreA2AHandler:
 
         verbose_logger.info("BedrockAgentCore A2A: Sending streaming request to %s", url)
 
-        client: Final = get_async_httpx_client(
-            llm_provider=httpxSpecialProvider.A2AProvider,
-        )
-        response: Final = await client.post(
-            url,
-            headers=headers,
-            data=body,
-            stream=True,
-        )
-        response.raise_for_status()
+        response: Final = await _post_to_runtime(url, headers, body, litellm_params, stream=True)
 
-        # Check content type — AgentCore may return JSON instead of SSE
-        content_type: Final = ", ".join(response.headers.get_list("content-type")).lower()
+        credentialed: Final = isinstance(litellm_params, CallerTokenParams)
+        try:
+            # Check content type — AgentCore may return JSON instead of SSE
+            content_type: Final = ", ".join(response.headers.get_list("content-type")).lower()
 
-        if "application/json" in content_type:
-            # Single JSON response fallback (not SSE)
-            verbose_logger.debug(
-                "BedrockAgentCore A2A streaming: received JSON instead of SSE, yielding as single event"
-            )
-            response_body: Final = await response.aread()
-            response_data: Final = json.loads(response_body)
-            yield response_data
+            if "application/json" in content_type:
+                # Single JSON response fallback (not SSE)
+                verbose_logger.debug(
+                    "BedrockAgentCore A2A streaming: received JSON instead of SSE, yielding as single event"
+                )
+                response_body: Final = await response.aread()
+                response_data: Final = json.loads(response_body)
+                yield response_data
+            else:
+                # SSE stream — parse data: lines
+                async for event in BedrockAgentCoreA2ATransformation.parse_sse_events(
+                    response, log_invalid_data=not credentialed
+                ):
+                    yield event
+        except httpx.RequestError:
+            if not credentialed:
+                raise
         else:
-            # SSE stream — parse data: lines
-            async for event in BedrockAgentCoreA2ATransformation.parse_sse_events(response):
-                yield event
+            return
+        finally:
+            if credentialed:
+                await response.aclose()
+        raise RuntimeError("AgentCore response stream failed")

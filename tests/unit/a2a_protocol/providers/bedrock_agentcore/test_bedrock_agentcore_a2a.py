@@ -700,3 +700,79 @@ class TestStreamingContentType:
             ]
 
         assert events == expected_events
+
+
+@pytest.mark.parametrize("approved,authenticated,parts", [(True, True, 3), (False, True, 0), (True, False, 0)])
+def test_only_approved_runtime_receives_signed_verified_token(approved, authenticated, parts, monkeypatch, caplog):
+    from pydantic import SecretStr
+    from starlette.requests import Request
+
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import (
+        TOKEN_HEADER_PREFIX,
+        bind_caller_token,
+        set_agentcore_caller_token,
+        validate_runtime_arns,
+    )
+    from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import BedrockAgentCoreA2ATransformation
+
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    arn = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
+    config = {
+        "model": f"bedrock/agentcore/{arn}",
+        "custom_llm_provider": "bedrock",
+        "aws_access_key_id": "test-access",
+        "aws_secret_access_key": "test-material",
+        "aws_region_name": "us-west-2",
+    }
+    request = Request({"type": "http", "headers": []})
+    marker = "synthetic-only-" * 600
+    set_agentcore_caller_token(request, SecretStr(marker))
+    allowed = validate_runtime_arns([arn] if approved else [arn + "other"])
+    params = bind_caller_token(request, config, authenticated, allowed)
+    assert marker not in json.dumps(params)
+    caplog.set_level("DEBUG", logger="botocore.auth")
+    _, headers, _ = BedrockAgentCoreA2ATransformation.get_url_and_signed_request(
+        "id", SAMPLE_PARAMS, params, agent_extra_headers={TOKEN_HEADER_PREFIX + "0": "unverified"}
+    )
+    chunks = {k: v for k, v in headers.items() if k.lower().startswith(TOKEN_HEADER_PREFIX.lower())}
+    assert len(chunks) == parts
+    assert "".join(chunks.values()) == (marker if parts else "")
+    signed_names = headers["Authorization"].split("SignedHeaders=")[1].split(",")[0].split(";")
+    assert all(name.lower() in signed_names for name in chunks)
+    assert marker[:500] not in caplog.text
+
+
+@pytest.mark.parametrize("value", ["arn:aws:*", ["*"], [""]])
+def test_caller_token_allowlist_requires_complete_runtime_arns(value):
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
+
+    with pytest.raises(ValueError, match="complete AgentCore runtime ARNs"):
+        validate_runtime_arns(value)
+
+
+@pytest.mark.parametrize("value", ["", "short\r\ninvalid", "a" * 32_001])
+def test_invalid_caller_token_is_refused_without_exposing_it(value):
+    from pydantic import SecretStr
+
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import token_headers
+
+    with pytest.raises(ValueError, match="at most 32000 characters"):
+        token_headers(SecretStr(value))
+
+
+@pytest.mark.parametrize("setting", ["aws_bedrock_runtime_endpoint", "api_key", "AWS_BEARER_TOKEN_BEDROCK"])
+def test_verified_token_requires_the_aws_endpoint_and_sigv4(setting, monkeypatch):
+    from pydantic import SecretStr
+
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import CallerTokenParams
+    from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import BedrockAgentCoreA2ATransformation
+    from litellm.exceptions import BadRequestError
+
+    arn = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
+    params = CallerTokenParams({"model": "bedrock/agentcore/" + arn}, SecretStr("test-material"), arn)
+    if setting == "AWS_BEARER_TOKEN_BEDROCK":
+        monkeypatch.setenv(setting, "test-aws-bearer")
+    else:
+        params[setting] = "https://qa.invalid" if setting == "aws_bedrock_runtime_endpoint" else "test-aws-bearer"
+    with pytest.raises(BadRequestError, match="approved AWS runtime and SigV4"):
+        BedrockAgentCoreA2ATransformation.get_url_and_signed_request("id", SAMPLE_PARAMS, params)
