@@ -15,9 +15,8 @@ from litellm.proxy.guardrails.guardrail_hooks.azure import initialize_guardrail
 from litellm.proxy.guardrails.guardrail_hooks.azure.text_moderation import (
     AzureContentSafetyTextModerationGuardrail,
 )
-from litellm.types.guardrails import LitellmParams
-from litellm.types.utils import Choices, Message, ModelResponse
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+from litellm.types.guardrails import LitellmParams
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import CallTypesLiteral, Choices, Message, ModelResponse
 
