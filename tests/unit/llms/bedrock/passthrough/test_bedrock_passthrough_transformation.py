@@ -1013,6 +1013,57 @@ def test_mistral_chat_invoke_stream_collector_logs_text_and_bedrock_usage():
     assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (17, 64)
 
 
+def test_mistral_chat_invoke_stream_collector_logs_parallel_tool_calls_and_bedrock_usage():
+    endpoint: Final = f"/model/{PIXTRAL_MODEL}/invoke-with-response-stream"
+    collector: Final = BedrockPassthroughConfig().create_stream_collector(
+        model=PIXTRAL_MODEL, custom_llm_provider="bedrock", endpoint=endpoint
+    )
+    _feed(
+        collector,
+        _invoke_chunk(
+            {
+                "object": "chat.completion.chunk",
+                "model": "pixtral-large-2502",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": None,
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "xBjUQc3ph",
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                                    "index": 0,
+                                },
+                                {
+                                    "id": "BITywjIc9",
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": '{"city": "Tokyo"}'},
+                                    "index": 1,
+                                },
+                            ],
+                        },
+                        "stop_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 79, "total_tokens": 123, "completion_tokens": 44},
+            }
+        ),
+    )
+
+    response: Final = collector.build_logged_response(_stream_logging_obj(endpoint, model=PIXTRAL_MODEL))
+
+    assert isinstance(response, ModelResponse)
+    assert [
+        (call.id, call.function.name, json.loads(call.function.arguments))
+        for call in response.choices[0].message.tool_calls or ()
+    ] == [("xBjUQc3ph", "get_weather", {"city": "Paris"}), ("BITywjIc9", "get_weather", {"city": "Tokyo"})]
+    assert response.choices[0].finish_reason == "tool_calls"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (79, 44)
+
+
 def test_stream_collector_logs_nothing_for_an_unrecognized_endpoint():
     collector = BedrockPassthroughConfig().create_stream_collector(
         model=CONVERSE_MODEL, custom_llm_provider="bedrock", endpoint=f"/model/{CONVERSE_MODEL}/rerank"

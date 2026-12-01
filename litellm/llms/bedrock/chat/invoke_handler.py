@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import TYPE_CHECKING, Annotated, Final, TypeVar
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
@@ -42,7 +42,9 @@ from litellm.types.llms.openai import (
     ChatCompletionUsageBlock,
 )
 from litellm.types.utils import (
+    ChatCompletionDeltaToolCall,
     Delta,
+    Function,
     ModelResponse,
     ModelResponseStream,
     StreamingChoices,
@@ -86,10 +88,29 @@ NOVA_INVOKE_STREAM_EVENT_TYPES: Final = (
 NOVA_INVOKE_STREAM_EVENT_PAYLOAD: Final = TypeAdapter(dict[str, object])
 
 
+class _MistralInvokeChatFunction(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    arguments: str
+
+
+class _MistralInvokeChatToolCall(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    function: _MistralInvokeChatFunction
+
+
+class _MistralInvokeChatToolCalls(RootModel[tuple[_MistralInvokeChatToolCall, ...]]):
+    model_config = ConfigDict(frozen=True)
+
+
 class _MistralInvokeChatMessage(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     content: Annotated[str | object, Field(union_mode="left_to_right")] = None
+    tool_calls: Annotated[_MistralInvokeChatToolCalls | object, Field(union_mode="left_to_right")] = None
 
 
 class _MistralInvokeChatChoice(BaseModel):
@@ -120,20 +141,61 @@ _MISTRAL_INVOKE_CHAT_EVENT_OR_OTHER: Final[TypeAdapter[_MistralInvokeChatEvent |
 )
 
 
-def _mistral_invoke_chat_chunk(event: _MistralInvokeChatEvent) -> GChunk:
+def _mistral_invoke_tool_call_chunk(
+    text: str,
+    tool_calls: _MistralInvokeChatToolCalls,
+    finish_reason: str | None,
+    usage: _MistralInvokeChatUsage | None,
+) -> ModelResponseStream:
+    return ModelResponseStream(
+        choices=[
+            StreamingChoices(
+                index=0,
+                delta=Delta(
+                    content=text or None,
+                    tool_calls=[
+                        ChatCompletionDeltaToolCall(
+                            index=index,
+                            id=call.id,
+                            type="function",
+                            function=Function(name=call.function.name, arguments=call.function.arguments),
+                        )
+                        for index, call in enumerate(tool_calls.root)
+                    ],
+                ),
+                finish_reason=finish_reason,
+            )
+        ],
+        usage=(
+            Usage(
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                total_tokens=usage.total_tokens,
+            )
+            if usage is not None
+            else None
+        ),
+    )
+
+
+def _mistral_invoke_chat_chunk(event: _MistralInvokeChatEvent) -> GChunk | ModelResponseStream:
     choice: Final = event.choices[0]
     finish_reason: Final = choice.finish_reason or choice.stop_reason
+    text: Final = choice.message.content if isinstance(choice.message.content, str) else ""
+    usage: Final = event.usage if isinstance(event.usage, _MistralInvokeChatUsage) else None
+    if isinstance(choice.message.tool_calls, _MistralInvokeChatToolCalls) and choice.message.tool_calls.root:
+        return _mistral_invoke_tool_call_chunk(text, choice.message.tool_calls, finish_reason, usage)
     return GChunk(
-        text=choice.message.content if isinstance(choice.message.content, str) else "",
+        text=text,
         is_finished=finish_reason is not None,
         finish_reason=finish_reason or "",
         usage=(
             ChatCompletionUsageBlock(
-                prompt_tokens=event.usage.prompt_tokens,
-                completion_tokens=event.usage.completion_tokens,
-                total_tokens=event.usage.total_tokens,
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                total_tokens=usage.total_tokens,
             )
-            if isinstance(event.usage, _MistralInvokeChatUsage)
+            if usage is not None
             else None
         ),
         index=0,
@@ -786,6 +848,11 @@ class AWSEventStreamDecoder:
             raise Exception(f"Received streaming error - {e}")
 
     def _chunk_parser(self, chunk_data: dict) -> GChunk | ModelResponseStream | dict[str, object]:
+        mistral_chat_event: Final = (
+            _MISTRAL_INVOKE_CHAT_EVENT_OR_OTHER.validate_python(chunk_data) if "choices" in chunk_data else None
+        )
+        if isinstance(mistral_chat_event, _MistralInvokeChatEvent):
+            return _mistral_invoke_chat_chunk(mistral_chat_event)
         text = ""
         is_finished = False
         finish_reason = ""
@@ -817,11 +884,6 @@ class AWSEventStreamDecoder:
             if stop_reason is not None:
                 is_finished = True
                 finish_reason = stop_reason
-        elif "choices" in chunk_data and isinstance(
-            mistral_chat_event := _MISTRAL_INVOKE_CHAT_EVENT_OR_OTHER.validate_python(chunk_data),
-            _MistralInvokeChatEvent,
-        ):
-            return _mistral_invoke_chat_chunk(mistral_chat_event)
         ######## bedrock.cohere mappings ###############
         # meta mapping
         elif "generation" in chunk_data:

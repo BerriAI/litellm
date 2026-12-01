@@ -1487,11 +1487,7 @@ def test_mistral_chat_completion_invoke_stream_yields_text_finish_reason_and_usa
         pytest.param(
             (
                 _pixtral_stream_chunk("Hi.", stop_reason="stop"),
-                {
-                    "object": "chat.completion.chunk",
-                    "choices": [],
-                    "usage": {"prompt_tokens": 17, "total_tokens": 19, "completion_tokens": 2},
-                },
+                {"object": "chat.completion.chunk", "choices": []},
             ),
             id="trailing-chunk-with-empty-choices",
         ),
@@ -1505,6 +1501,74 @@ def test_mistral_chat_completion_invoke_stream_keeps_text_when_usage_or_choices_
 
     assert "".join(choice.delta.content or "" for choice in choices) == "Hi."
     assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["stop"]
+
+
+def _mistral_tool_call(call_id: str, city: str, index: int | None) -> Mapping[str, object]:
+    call: Final = {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+    }
+    return call if index is None else {**call, "index": index}
+
+
+def _mistral_parallel_tool_call_event(
+    model: str, call_ids: tuple[str, str], indexed: bool, usage: tuple[int, int, int]
+) -> Mapping[str, object]:
+    return {
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "logprobs": None,
+                "message": {
+                    "role": None,
+                    "content": None,
+                    "tool_calls": [
+                        _mistral_tool_call(call_ids[0], "Paris", 0 if indexed else None),
+                        _mistral_tool_call(call_ids[1], "Tokyo", 1 if indexed else None),
+                    ],
+                    "index": None,
+                    "tool_call_id": None,
+                },
+                "stop_reason": "tool_calls",
+            }
+        ],
+        "usage": {"prompt_tokens": usage[0], "completion_tokens": usage[1], "total_tokens": usage[2]},
+        "amazon-bedrock-invocationMetrics": {"inputTokenCount": usage[0], "outputTokenCount": usage[1]},
+    }
+
+
+@pytest.mark.parametrize(
+    ("model", "event"),
+    [
+        pytest.param(
+            "bedrock/invoke/mistral.mistral-large-2407-v1:0",
+            _mistral_parallel_tool_call_event("mistral-large-2407", ("MAlCgoJKt", "Kurgp2bVc"), False, (79, 43, 122)),
+            id="large-2407-calls-without-index",
+        ),
+        pytest.param(
+            "bedrock/invoke/us.mistral.pixtral-large-2502-v1:0",
+            _mistral_parallel_tool_call_event("pixtral-large-2502", ("MAlCgoJKt", "Kurgp2bVc"), True, (79, 43, 122)),
+            id="pixtral-large-calls-with-index",
+        ),
+    ],
+)
+def test_mistral_chat_completion_invoke_stream_yields_parallel_tool_calls(
+    _aws_test_credentials: None, model: str, event: Mapping[str, object]
+) -> None:
+    chunks: Final = _stream_mistral_invoke_events(model, (event,))
+    choices: Final = tuple(itertools.chain.from_iterable(chunk.choices for chunk in chunks))
+    tool_calls: Final = tuple(itertools.chain.from_iterable(choice.delta.tool_calls or () for choice in choices))
+
+    assert [(call.index, call.id, call.function.name, json.loads(call.function.arguments)) for call in tool_calls] == [
+        (0, "MAlCgoJKt", "get_weather", {"city": "Paris"}),
+        (1, "Kurgp2bVc", "get_weather", {"city": "Tokyo"}),
+    ]
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["tool_calls"]
+    usages: Final = tuple(chunk.usage for chunk in chunks if getattr(chunk, "usage", None) is not None)
+    assert [(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) for usage in usages] == [(79, 43, 122)]
 
 
 def test_converse_streaming_tool_call_arguments_are_valid_json(
