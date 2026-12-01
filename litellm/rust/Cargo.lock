@@ -4150,6 +4150,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-db-migrate"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "litellm-db-testing",
+ "litellm-env",
+ "litellm-error",
+ "litellm-redaction",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "strum",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "litellm-db-resolve"
 version = "0.1.0"
 dependencies = [
@@ -4175,9 +4198,9 @@ dependencies = [
 name = "litellm-db-testing"
 version = "0.1.0"
 dependencies = [
+ "litellm-db-migrate",
  "rstest",
  "sqlx",
- "tempfile",
  "testcontainers-modules",
  "thiserror 2.0.21",
  "tokio",
