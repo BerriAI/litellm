@@ -1786,7 +1786,9 @@ async def _update_single_user_helper(
     if user_request.user_id:
         existing_user_row = await _user_table(prisma_client).find_first(where={"user_id": user_request.user_id})
     elif user_request.user_email:
-        existing_user_row = await _user_table(prisma_client).find_first(where={"user_email": user_request.user_email})
+        existing_user_row = await _user_table(prisma_client).find_first(
+            where={"user_email": {"equals": escape_ilike(user_request.user_email), "mode": "insensitive"}}
+        )
 
     _check_user_update_authz(user_request, user_api_key_dict, existing_user_row)
 
@@ -1917,10 +1919,8 @@ async def _update_single_user_helper(
         )
     elif user_request.user_email:
         # Handle email-based updates
-        existing_user_rows: Final = await prisma_client.get_data(
-            key_val={"user_email": user_request.user_email},
-            table_name="user",
-            query_type="find_all",
+        existing_user_rows: Final = await _user_table(prisma_client).find_many(
+            where={"user_email": {"equals": escape_ilike(user_request.user_email), "mode": "insensitive"}}
         )
 
         if existing_user_rows and isinstance(existing_user_rows, list) and len(existing_user_rows) > 0:
