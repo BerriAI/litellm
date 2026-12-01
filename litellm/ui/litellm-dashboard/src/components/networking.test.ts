@@ -628,7 +628,7 @@ describe("uiSpendLogsCall exclude_internal_health_checks serialization", () => {
           init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
         }),
     );
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const request = {
       accessToken: "token",
       start_date: "2026-01-01 00:00:00",
@@ -640,6 +640,7 @@ describe("uiSpendLogsCall exclude_internal_health_checks serialization", () => {
     controller.abort();
 
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    consoleError.mockRestore();
   });
 });
 

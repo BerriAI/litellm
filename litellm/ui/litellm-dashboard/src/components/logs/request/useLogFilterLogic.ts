@@ -1,6 +1,7 @@
 import moment from "moment";
+import { useEffect } from "react";
 import type { ParseKeys } from "i18next";
-import { keepPreviousData, useQuery, type UseQueryOptions } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient, type UseQueryOptions } from "@tanstack/react-query";
 import type { ColumnFiltersState, PaginationState, SortingState } from "@tanstack/react-table";
 import { uiSpendLogsCall } from "../../networking";
 import { Team } from "../../key_team_helpers/key_list";
@@ -214,6 +215,11 @@ export function useLogFilterLogic({
   };
 
   const logsQuery = useQuery(logsQueryOptions);
+
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    if (activeTab !== "request logs") void queryClient.cancelQueries({ queryKey: ["logs", "table"] });
+  }, [activeTab, queryClient]);
 
   const filteredLogs: PaginatedResponse = logsQuery.data ?? {
     data: [],
