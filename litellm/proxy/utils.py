@@ -1412,9 +1412,10 @@ def _estimated_token_input_cost(
 def _routed_deployment_pricing_details(
     model_call_details: Mapping[str, object], deployment_id: str | None
 ) -> Mapping[str, object]:
-    """The failure handler logs the model group as the model, so price the deployment the router picked,
-    a wildcard deployment at the model the request's model group names through it, under the provider a call
-    to it resolves. A logged model other than the model group is the attempt's own and is priced as logged."""
+    """The failure handler logs the requested model group as the model, so price the deployment the router
+    picked, a wildcard deployment at the model the request's model group names through it, under the provider a
+    call to it resolves. After a fallback the model group is the one that took over and the requested group is
+    the original one. A logged model other than either group is the attempt's own and is priced as logged."""
     from litellm.proxy.proxy_server import llm_router
 
     deployment: Final = (
@@ -1423,8 +1424,9 @@ def _routed_deployment_pricing_details(
     if deployment is None:
         return model_call_details
     logged_model: Final = model_call_details.get("model")
-    model_group: Final = _requested_model_group(model_call_details)
-    if model_group is not None and model_group != logged_model:
+    model_group: Final = _request_metadata_name(model_call_details, "model_group")
+    request_groups: Final = (model_group, _request_metadata_name(model_call_details, "original_model_group"))
+    if model_group is not None and logged_model not in request_groups:
         return model_call_details
     routed_model: Final = _model_requested_through(deployment, model_group)
     if "*" in routed_model:
@@ -1447,11 +1449,11 @@ def _deployment_provider(model: str, declared_provider: str | None, api_base: st
         return declared_provider
 
 
-def _requested_model_group(model_call_details: Mapping[str, object]) -> str | None:
+def _request_metadata_name(model_call_details: Mapping[str, object], key: str) -> str | None:
     litellm_params: Final = _as_str_mapping(model_call_details.get("litellm_params"))
-    metadata: Final = (_as_str_mapping(litellm_params.get(key)) for key in ("litellm_metadata", "metadata"))
-    groups: Final = (entry.get("model_group") for entry in metadata)
-    return next((group for group in groups if isinstance(group, str)), None)
+    buckets: Final = (_as_str_mapping(litellm_params.get(bucket)) for bucket in ("litellm_metadata", "metadata"))
+    names: Final = (bucket.get(key) for bucket in buckets)
+    return next((name for name in names if isinstance(name, str)), None)
 
 
 def _model_requested_through(deployment: "Deployment", requested: str | None) -> str:
