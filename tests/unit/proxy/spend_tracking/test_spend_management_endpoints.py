@@ -3101,6 +3101,8 @@ async def test_ui_view_request_response_custom_logger_denies_foreign_payload_own
             self.db = MockDB()
 
     class ColdStorageLogger:
+        reads_only_rows_without_stored_bodies = False
+
         async def get_request_response_payload(self, request_id, start_time_utc, end_time_utc):
             return {
                 "messages": [{"role": "user", "content": "victim prompt"}],
@@ -3163,6 +3165,8 @@ async def test_ui_view_request_response_custom_logger_is_keyed_by_callers_own_re
     requested_ids = []
 
     class ColdStorageLogger:
+        reads_only_rows_without_stored_bodies = False
+
         async def get_request_response_payload(self, request_id, start_time_utc, end_time_utc):
             requested_ids.append(request_id)
             return cold_storage.get(request_id)
@@ -8467,13 +8471,133 @@ def test_ui_view_request_response_internal_user_owner_gets_payload(client, monke
 class _RecordingAdditionalLoggingUtils:
     """Injectable custom logger that records every request_id it's asked for."""
 
+    reads_only_rows_without_stored_bodies = False
+
     def __init__(self, payload):
         self._payload = payload
         self.requested_ids = []
+        self.start_times = []
 
     async def get_request_response_payload(self, request_id, start_time_utc, end_time_utc):
         self.requested_ids.append(request_id)
+        self.start_times.append(start_time_utc)
         return self._payload
+
+
+class _RowScopedLoggingUtils(_RecordingAdditionalLoggingUtils):
+    reads_only_rows_without_stored_bodies = True
+
+
+def _spend_log_row_prisma(rows):
+    class _DB:
+        async def query_raw(self, _sql, *_args):
+            return rows
+
+    db = _DB()
+    return SimpleNamespace(db=db, read_db=ReadTargetOf(db))
+
+
+def _open_drawer_as_admin(client, monkeypatch, rows, custom_logger, request_id="req-1"):
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _spend_log_row_prisma(rows))
+    monkeypatch.setattr(
+        litellm.logging_callback_manager,
+        "get_active_additional_logging_utils_from_custom_logger",
+        lambda: [custom_logger],
+    )
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"
+    )
+    try:
+        return client.get(
+            f"/spend/logs/ui/{request_id}",
+            params={"start_date": "2026-11-24 00:00:00"},
+            headers={"Authorization": "Bearer sk-test"},
+        )
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+_PAGE_FILTER_START: Final = datetime.datetime(2026, 11, 24, tzinfo=datetime.timezone.utc)
+_STORED_PAYLOAD: Final = {
+    "id": "resp-stored",
+    "messages": [{"role": "user", "content": "from storage"}],
+    "response": {"choices": [{"message": {"content": "stored answer"}}]},
+    "metadata": {"user_api_key_hash": "hashed-key"},
+    "hidden_params": {"api_base": "https://provider.example"},
+}
+_STORED_BODIES: Final = {
+    "messages": _STORED_PAYLOAD["messages"],
+    "response": _STORED_PAYLOAD["response"],
+    "proxy_server_request": "{}",
+}
+
+
+def _spend_log_row(messages="{}", response="{}"):
+    return {
+        "request_id": "resp-stored",
+        "messages": messages,
+        "response": response,
+        "proxy_server_request": "{}",
+        "metadata": "{}",
+        "user": "user_a",
+        "team_id": None,
+        "start_time_utc": "2026-11-30T23:10:05",
+    }
+
+
+def test_row_scoped_reader_gets_the_rows_own_start_time_when_postgres_holds_no_bodies(client, monkeypatch):
+    """The Logs page sends the start of its time filter, days before the request. A reader that finds its file by
+    the request's date is handed the row's stored start time and stored request id instead. The answer keeps the
+    three fields the row itself would have given, so nothing else in the stored payload reaches the caller."""
+    reader = _RowScopedLoggingUtils(_STORED_PAYLOAD)
+    response = _open_drawer_as_admin(client, monkeypatch, [_spend_log_row()], reader, request_id="call-id-1")
+    assert response.status_code == 200
+    assert response.json() == _STORED_BODIES
+    assert reader.requested_ids == ["resp-stored"]
+    assert reader.start_times == [datetime.datetime(2026, 11, 30, 23, 10, 5, tzinfo=datetime.timezone.utc)]
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"messages": json.dumps([{"role": "user", "content": "from postgres"}])},
+        {"response": json.dumps({"choices": []})},
+    ],
+)
+def test_row_scoped_reader_is_not_asked_when_postgres_holds_the_bodies(client, monkeypatch, stored):
+    reader = _RowScopedLoggingUtils(_STORED_PAYLOAD)
+    row = _spend_log_row(**stored)
+    response = _open_drawer_as_admin(client, monkeypatch, [row], reader)
+    assert response.status_code == 200
+    assert response.json() == {
+        "messages": row["messages"],
+        "response": row["response"],
+        "proxy_server_request": "{}",
+    }
+    assert reader.requested_ids == []
+
+
+def test_row_scoped_reader_falls_back_to_the_page_filter_start_when_the_row_is_gone(client, monkeypatch):
+    reader = _RowScopedLoggingUtils(_STORED_PAYLOAD)
+    response = _open_drawer_as_admin(client, monkeypatch, [], reader, request_id="resp-stored")
+    assert response.json() == {**_STORED_BODIES, "proxy_server_request": {}}
+    assert (reader.requested_ids, reader.start_times) == (["resp-stored"], [_PAGE_FILTER_START])
+
+
+def test_row_scoped_reader_without_a_file_leaves_the_postgres_placeholders(client, monkeypatch):
+    reader = _RowScopedLoggingUtils(None)
+    response = _open_drawer_as_admin(client, monkeypatch, [_spend_log_row()], reader)
+    assert response.json() == {"messages": "{}", "response": "{}", "proxy_server_request": "{}"}
+    assert reader.requested_ids == ["resp-stored"]
+
+
+def test_other_readers_are_still_asked_first_with_the_page_filter_start(client, monkeypatch):
+    """A reader that is not row scoped keeps answering before Postgres is looked at, with the caller's start date."""
+    reader = _RecordingAdditionalLoggingUtils(_STORED_PAYLOAD)
+    row = _spend_log_row(messages=json.dumps([{"role": "user", "content": "from postgres"}]))
+    response = _open_drawer_as_admin(client, monkeypatch, [row], reader)
+    assert response.json() == _STORED_PAYLOAD
+    assert (reader.requested_ids, reader.start_times) == (["resp-stored"], [_PAGE_FILTER_START])
 
 
 def test_ui_view_request_response_internal_user_non_owner_forbidden(client, monkeypatch):
