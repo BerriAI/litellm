@@ -81,6 +81,7 @@ from proxy_client import (
     ProxyClient,
     ReplicaRead,
     Servable,
+    agreed_prices,
     await_converged_everywhere,
     await_everywhere,
     await_servable_everywhere,
@@ -863,6 +864,10 @@ def _loaded(rate: float, revision: str = "blob-a") -> LoadedPrices:
 
 
 class TestObservePrices:
+    def test_no_configured_billing_replica_leaves_the_price_unavailable(self) -> None:
+        prices: Final = agreed_prices(MappingProxyType({}))
+        assert isinstance(prices, PricesUnavailable) and "no billing replica" in prices.reason
+
     def test_a_remote_map_is_read_from_the_billing_replicas_memory(self) -> None:
         with cost_map_server() as url, without_retries():
             assert _billing_replicas(url).observe_prices(_relevant) == _loaded(LIVE_RATE)
@@ -925,6 +930,10 @@ class TestStablePrices:
         failed: Final = PriceReadFailed("401")
         assert stable_prices(PricesUnavailable("404"), failed) == failed
         assert stable_prices(failed, _loaded(LIVE_RATE)) == failed
+
+    def test_prices_unavailable_before_the_call_stay_unavailable_when_loaded_after(self) -> None:
+        unavailable: Final = PricesUnavailable("billing replica does not serve /model/cost_map/source")
+        assert stable_prices(unavailable, _loaded(LIVE_RATE)) == unavailable
 
 
 class TestPricingOutcome:
