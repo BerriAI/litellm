@@ -31,6 +31,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
 from litellm.proxy.auth.login_throttle import LoginAttempt, LoginThrottle
+from litellm.proxy.auth.mcp_management_policy import mcp_management_rbac_enabled
 from litellm.proxy.auth.password_policy import is_breach_check_enabled, is_password_breached
 from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.management_endpoints.internal_user_endpoints import user_update
@@ -49,6 +50,7 @@ from litellm.proxy.utils import (
 )
 from litellm.repositories.user_repository import UserRepository
 from litellm.secret_managers.main import get_secret_bool
+from litellm.types.proxy.auth.user_roles import MCP_MANAGEMENT_ROLES
 from litellm.types.proxy.ui_sso import ReturnedUITokenObject
 
 INVALID_UI_CREDENTIALS_MESSAGE: Final = (
@@ -438,6 +440,19 @@ async def _sign_in(
                 prisma_client=prisma_client,
             )
             password_reset_required: Final = breached_now or getattr(_user_row, "password_reset_required", None) is True
+            if user_role in MCP_MANAGEMENT_ROLES:
+                from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+
+                if not mcp_management_rbac_enabled() or password_reset_required:
+                    raise HTTPException(status_code=403, detail="MCP management access denied")
+                await attempt.succeeded()
+                return LoginResult(
+                    user_id=user_id,
+                    key=ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(_user_row),
+                    user_email=user_email,
+                    user_role=LitellmUserRoles(user_role).value,
+                    login_method="username_password",
+                )
             if os.getenv("DATABASE_URL") is not None:
                 response = await generate_key_helper_fn(
                     llm_router=None,

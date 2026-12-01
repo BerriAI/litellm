@@ -355,6 +355,7 @@ def validate_url(url: str, *, pin_https: bool = False) -> tuple[str, str]:
 
     Args:
         url: The user-supplied URL to validate.
+        pin_https: Rewrite HTTPS URLs to the validated IP even with TLS verification enabled.
 
     Returns:
         Tuple of (rewritten_url, host_header).
@@ -405,8 +406,8 @@ def validate_url(url: str, *, pin_https: bool = False) -> tuple[str, str]:
     # to a different server because the cert wouldn't match.
     # When SSL verification is disabled, this defense doesn't apply, so
     # we rewrite to the validated IP like HTTP.
-    ssl_verify: Final = getattr(litellm, "ssl_verify", True)
-    if parsed.scheme == "https" and ssl_verify is not False and not pin_https:
+    preserve_tls_hostname: Final = not pin_https and getattr(litellm, "ssl_verify", True) is not False
+    if parsed.scheme == "https" and preserve_tls_hostname:
         return url, host_header
 
     # For HTTP, rewrite URL to connect to the validated IP directly

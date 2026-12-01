@@ -2240,7 +2240,7 @@ async def _authorize_mcp_identity(
         return auth
     if not enabled or minted is None or current_role is None:
         raise HTTPException(status_code=403, detail="MCP management access denied")
-    if not minted_scoped or not current_scoped or minted_role != current_role:
+    if not (minted_scoped and current_scoped) or minted_role != current_role:
         raise HTTPException(status_code=403, detail="MCP management access denied")
     if minted.user_id != auth.user_id or minted.is_session_token or IMPERSONATE_USER_HEADER in request.headers:
         raise HTTPException(status_code=403, detail="MCP management access denied")

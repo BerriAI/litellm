@@ -1200,7 +1200,7 @@ if MCP_AVAILABLE:
                     approval_status="active",
                     config=MCPManagementConfig(
                         origin=management_origin(server.url),
-                        allowed_tools=tuple(server.allowed_tools or ()),
+                        allowed_tools=tuple(server.allowed_tools) if server.allowed_tools is not None else (),
                     )
                     if include_config
                     else None,
@@ -3605,6 +3605,39 @@ if MCP_AVAILABLE:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    async def _edit_delegated_mcp_server(prisma: "PrismaClient", auth: UserAPIKeyAuth, body: object) -> JSONResponse:
+        protected: Final = _protected_mcp_identifiers()
+        delegated: Final = delegated_update(body, protected)
+        if normalize_server_name(delegated.server_id).lower() in protected:
+            raise HTTPException(status_code=403, detail="MCP server identifier is protected")
+
+        async def check_stored(row: "prisma_models.LiteLLM_MCPServerTable") -> None:
+            await require_eligible_remote_server(row, protected, status=MCPApprovalStatus.active)
+            require_narrower_tools(row, delegated)
+
+        updated: Final = await update_mcp_server(
+            prisma,
+            delegated,
+            touched_by=auth.user_id or LITELLM_PROXY_ADMIN_NAME,
+            check_stored=check_stored,
+            **_registry_audit_args(auth),
+        )
+        if isinstance(updated, McpIdentifierConflict):
+            raise_mcp_identifier_conflict(updated)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="MCP server not found")
+        await _refresh_delegated_registry()
+        return _delegated_server_response(updated, status.HTTP_202_ACCEPTED)
+
+    async def _refresh_edited_mcp_server(server: LiteLLM_MCPServerTable) -> None:
+        try:
+            await global_mcp_server_manager.update_server(server)
+            await global_mcp_server_manager.reload_servers_from_database()
+        except Exception:
+            if not mcp_management_rbac_enabled():
+                raise
+            verbose_proxy_logger.warning("MCP server update committed but registry refresh failed")
+
     @router.put(
         "/server",
         description="Allows deleting mcp serves in the db",
@@ -3639,28 +3672,7 @@ if MCP_AVAILABLE:
         )
 
         if _management_permissions(user_api_key_dict, MCPManagementPermission.REGISTRY_WRITE) is not None:
-            protected: Final = _protected_mcp_identifiers()
-            delegated: Final = delegated_update(delegated_body, protected)
-            if normalize_server_name(delegated.server_id).lower() in protected:
-                raise HTTPException(status_code=403, detail="MCP server identifier is protected")
-
-            async def check_stored(row: "prisma_models.LiteLLM_MCPServerTable") -> None:
-                await require_eligible_remote_server(row, protected, status=MCPApprovalStatus.active)
-                require_narrower_tools(row, delegated)
-
-            updated: Final = await update_mcp_server(
-                prisma_client,
-                delegated,
-                touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
-                check_stored=check_stored,
-                **_registry_audit_args(user_api_key_dict),
-            )
-            if isinstance(updated, McpIdentifierConflict):
-                raise_mcp_identifier_conflict(updated)
-            if updated is None:
-                raise HTTPException(status_code=404, detail="MCP server not found")
-            await _refresh_delegated_registry()
-            return _delegated_server_response(updated, status.HTTP_202_ACCEPTED)
+            return await _edit_delegated_mcp_server(prisma_client, user_api_key_dict, delegated_body)
 
         payload_fields_set: Final = set(payload.fields_set())
 
@@ -3754,13 +3766,7 @@ if MCP_AVAILABLE:
                 detail={"error": f"MCP Server not found, passed server_id={payload.server_id}"},
             )
         warn_if_id_jag_server_outruns_sso(mcp_server_record_updated.server_id, mcp_server_record_updated.auth_type)
-        try:
-            await global_mcp_server_manager.update_server(mcp_server_record_updated)
-            await global_mcp_server_manager.reload_servers_from_database()
-        except Exception:
-            if not mcp_management_rbac_enabled():
-                raise
-            verbose_proxy_logger.warning("MCP server update committed but registry refresh failed")
+        await _refresh_edited_mcp_server(mcp_server_record_updated)
 
         # If a field that determines which upstream OAuth token gets minted changed (url/audience, OAuth
         # mode/grant, authorization-server endpoints, or the OAuth client + scopes), every stored per-user
