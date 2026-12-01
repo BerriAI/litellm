@@ -1,9 +1,32 @@
 import type { PageSpec } from '../kit/types';
-import { body, form, id, integrationForm, list, remove, row, setting, text, unavailable } from './helpers';
+import type { Field } from '../kit/types';
+import { body, form, id, integrationForm, json, list, names, remove, report, row, secretJson, setting, text, unavailable } from './helpers';
 
 const INTEGRATIONS = '/admin/v1/integrations';
 const GUARDRAILS = '/admin/v1/guardrails';
 const POLICIES = '/admin/v1/policies';
+const MCP = '/admin/v1/mcp-servers';
+const OPENAPI_SPECS = '/admin/v1/mcp-openapi-specs';
+const TOOLSETS = '/admin/v1/mcp-toolsets';
+
+/** What defines an MCP server: its auth and static headers may hold credentials, so they are typed
+ * into masked fields and sent once. */
+const SERVER_FIELDS: readonly Field[] = [
+  text('name', true),
+  text('owner_org'),
+  text('alias'),
+  text('short_prefix'),
+  text('transport', true),
+  text('url'),
+  text('protocol_version'),
+  text('stdio_spec_id'),
+  text('openapi_spec_id'),
+  secretJson('auth', true),
+  secretJson('static_headers'),
+  names('forward_headers'),
+  text('visibility'),
+  text('network_exposure'),
+];
 
 /** Integration, guardrail, policy, prompt, MCP and vector store pages. Request bodies whose shape
  * the gateway owns (provider kinds, policy documents) are one JSON field: the page never names a
@@ -143,19 +166,110 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
     external_source_sync_status: unavailable('/admin/v1/prompts/sync-status'),
   },
   'mcp-servers': {
-    server_crud_import_discover_openapi: unavailable('/admin/v1/mcp-servers', '/admin/v1/mcp-openapi-specs'),
-    health_status: unavailable('/admin/v1/mcp-servers/{id}/health'),
-    submissions_and_toolsets: unavailable('/admin/v1/mcp-submissions', '/admin/v1/mcp-toolsets'),
-    sessions_list_terminate: unavailable('/admin/v1/mcp-sessions'),
-    user_credentials_and_variables: unavailable('/admin/v1/mcp-servers/{id}/user-credentials'),
+    server_crud_import_discover_openapi: [
+      list(MCP, {
+        columns: ['id', 'name', 'transport', 'url', 'visibility', 'network_exposure', 'approval_status', 'owner_org', 'version'],
+        filters: ['org_id'],
+        create: { method: 'POST', path: MCP, needs: 'mcp_servers:write', fields: SERVER_FIELDS },
+        rowActions: [remove(`${MCP}/{id}`, 'mcp_servers:write')],
+      }),
+      form('save', {
+        method: 'PUT',
+        path: `${MCP}/{id}`,
+        etagFrom: `${MCP}/{id}`,
+        needs: 'mcp_servers:write',
+        fields: [id, ...SERVER_FIELDS],
+      }),
+      form('import', { method: 'POST', path: `${MCP}:import`, needs: 'mcp_servers:write', fields: [secretJson('servers', true)] }),
+      list(OPENAPI_SPECS, {
+        columns: ['id', 'name', 'owner_org', 'source_url', 'content_sha256', 'fetched_at', 'version'],
+        filters: ['org_id'],
+        create: {
+          method: 'POST',
+          path: OPENAPI_SPECS,
+          needs: 'mcp_openapi_specs:write',
+          fields: [text('name', true), text('owner_org'), text('url'), { name: 'content', type: 'json' }],
+        },
+        rowActions: [
+          row('refresh', 'POST', `${OPENAPI_SPECS}/{id}/refresh`, {
+            ifMatchFrom: 'version',
+            needs: 'mcp_openapi_specs:write',
+          }),
+        ],
+      }),
+      list(`${OPENAPI_SPECS}/{spec_id}/tools`),
+      list('/admin/v1/mcp-catalog/discover', { filters: ['query', 'category'] }),
+    ],
+    health_status: list(`${MCP}/{server_id}/health`),
+    submissions_and_toolsets: [
+      form('submit', { method: 'POST', path: '/admin/v1/mcp-server-submissions', needs: 'mcp:submit', fields: SERVER_FIELDS }),
+      list(MCP, {
+        columns: ['id', 'name', 'owner_org', 'approval_status', 'version'],
+        rowActions: [
+          row('approve', 'POST', '/admin/v1/mcp-server-submissions/{id}/approve', { needs: 'mcp:review_submission' }),
+          row('reject', 'POST', '/admin/v1/mcp-server-submissions/{id}/reject', {
+            confirm: true,
+            needs: 'mcp:review_submission',
+          }),
+        ],
+      }),
+      list(TOOLSETS, {
+        filters: ['org_id'],
+        create: {
+          method: 'POST',
+          path: TOOLSETS,
+          needs: 'mcp_toolsets:write',
+          fields: [text('name', true), text('owner_org'), json('tools')],
+        },
+        rowActions: [remove(`${TOOLSETS}/{id}`, 'mcp_toolsets:write')],
+      }),
+      form('replace_toolset', {
+        method: 'PUT',
+        path: `${TOOLSETS}/{id}`,
+        etagFrom: `${TOOLSETS}/{id}`,
+        needs: 'mcp_toolsets:write',
+        fields: [id, json('tools', true)],
+      }),
+    ],
+    sessions_list_terminate: list('/admin/v1/mcp-sessions?org_id={org_id}', {
+      idField: 'session_id_prefix',
+      columns: ['session_id_prefix', 'client_name', 'client_version', 'user_id', 'team_id', 'client_ip', 'idle_seconds', 'in_flight'],
+      rowActions: [
+        row('terminate', 'DELETE', '/admin/v1/mcp-sessions?org_id={org_id}&session_id_prefix={session_id_prefix}', {
+          confirm: true,
+          needs: 'mcp:terminate_session',
+        }),
+      ],
+    }),
+    user_credentials_and_variables: list(`${MCP}/{server_id}/user-credentials`, {
+      idField: 'user_id',
+      columns: ['user_id', 'org_id', 'kind', 'expires_at', 'scopes', 'updated_at'],
+      rowActions: [
+        row('revoke', 'DELETE', `${MCP}/{server_id}/user-credentials/{user_id}`, {
+          confirm: true,
+          needs: 'mcp:revoke_user_credential',
+        }),
+      ],
+    }),
     semantic_filter_and_tool_search_settings: setting('/admin/v1/mcp-settings/semantic-filter', {
       value: 'settings',
       version: 'version',
       needs: 'mcp_settings:write',
     }),
-    tool_test_list_call: unavailable('/admin/v1/mcp-servers/{id}/tools'),
-    gateway_egress_ip: unavailable('/admin/v1/mcp-servers/egress-ip'),
-    make_public: unavailable('/admin/v1/mcp-servers/{id}/make-public'),
+    // The tools a saved server lists, and the test of a server before it is saved. Calling a
+    // tool is a data plane request with a key (`/mcp-rest/tools/call`), not a management route.
+    tool_test_list_call: [
+      list(`${MCP}/{server_id}/tools`),
+      form('test_list_tools', { method: 'POST', path: `${MCP}:test-list-tools`, needs: 'mcp_servers:test', fields: [text('server_id', true)] }),
+    ],
+    gateway_egress_ip: report('/admin/v1/system/egress-ips'),
+    make_public: form('make_public', {
+      method: 'PATCH',
+      path: `${MCP}/{id}`,
+      etagFrom: `${MCP}/{id}`,
+      needs: 'mcp:make_public',
+      fields: [id, { name: 'public_listing', type: 'bool' }],
+    }),
   },
   'vector-stores': {
     register_create_edit_delete: unavailable('/admin/v1/vector-stores'),

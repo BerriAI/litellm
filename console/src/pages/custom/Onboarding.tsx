@@ -10,6 +10,8 @@ import { Text } from '../../components/Text';
 import { landingPath } from '../../routes';
 import { Failure } from '../kit/Failure';
 import { PanelView } from '../kit/Panels';
+import type { Panel } from '../kit/types';
+import { form } from '../specs/helpers';
 import { getFullUiConfig } from './uiConfig';
 import type { FullUiConfig } from './uiConfig';
 
@@ -18,6 +20,14 @@ interface OnboardingToken {
   login_url: string;
   expires_at: string;
 }
+
+/** A signed-in account takes the membership of an invitation addressed to it: the link is a secret,
+ * typed into a masked field and sent once. */
+const ACCEPT_INVITATION: Panel = form('accept_invitation', {
+  method: 'POST',
+  path: '/admin/v1/me/invitations/accept',
+  fields: [{ name: 'invitation_link', type: 'password', required: true }],
+});
 
 /** An invited person trades the link for a password and a session, over the gateway's own
  * `/onboarding/*` routes (the only ones; the console has no second set). */
@@ -93,7 +103,7 @@ export function Onboarding() {
       </section>
       <section aria-labelledby="onboarding-existing_account_accept">
         <h2 id="onboarding-existing_account_accept">{t('pages.onboarding.existing_account_accept')}</h2>
-        <PanelView panel={{ kind: 'unavailable', routes: ['/admin/v1/me/invitations/accept'] }} />
+        <PanelView panel={ACCEPT_INVITATION} />
       </section>
       <section aria-labelledby="onboarding-sso_link_for_enforced_org">
         <h2 id="onboarding-sso_link_for_enforced_org">{t('pages.onboarding.sso_link_for_enforced_org')}</h2>

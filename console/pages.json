@@ -35,7 +35,8 @@
       "api": [
         "/onboarding/get_token",
         "/onboarding/claim_token",
-        "/ui/v1/config"
+        "/ui/v1/config",
+        "/admin/v1/me/invitations/accept"
       ],
       "depends": [
         "P6"
@@ -93,7 +94,8 @@
         "budget_remaining"
       ],
       "api": [
-        "/admin/v1/budget-balances"
+        "/admin/v1/budget-balances",
+        "/admin/v1/spend"
       ],
       "depends": []
     },
@@ -140,7 +142,9 @@
       "functions": [
         "my_request_logs"
       ],
-      "api": [],
+      "api": [
+        "/admin/v1/request-logs"
+      ],
       "depends": []
     },
     {
@@ -150,12 +154,14 @@
       "requires": [],
       "gated": [],
       "functions": [
-        "list_connections",
-        "start_device_flow",
-        "poll_states",
-        "disconnect"
+        "list_connections"
       ],
-      "api": [],
+      "api": [
+        "/admin/v1/me/provider-connections",
+        "/admin/v1/me/provider-connections/{credential_name}",
+        "/admin/v1/me/provider-connections/{credential_name}/start",
+        "/admin/v1/me/provider-connections/{credential_name}/poll"
+      ],
       "depends": [
         "P5"
       ]
@@ -171,7 +177,12 @@
         "per_server_oauth_or_byok",
         "client_config"
       ],
-      "api": [],
+      "api": [
+        "/admin/v1/me/mcp-servers",
+        "/admin/v1/me/mcp-servers/{server_id}/credential",
+        "/admin/v1/me/mcp-servers/{server_id}/oauth-credential",
+        "/admin/v1/me/mcp-servers/{server_id}/variables"
+      ],
       "depends": [
         "P7"
       ]
@@ -298,7 +309,13 @@
         "grant_to_org_team_key",
         "group_budget"
       ],
-      "api": [],
+      "api": [
+        "/admin/v1/access-groups",
+        "/admin/v1/access-groups/{id}",
+        "/admin/v1/access-groups/{id}/members",
+        "/admin/v1/grants",
+        "/admin/v1/grants/{id}"
+      ],
       "depends": []
     },
     {
@@ -313,7 +330,10 @@
         "template_crud",
         "referrers_update_together"
       ],
-      "api": [],
+      "api": [
+        "/admin/v1/limit-policy-templates",
+        "/admin/v1/limit-policy-templates/{id}"
+      ],
       "depends": []
     },
     {
@@ -330,7 +350,14 @@
         "models_limits_object_permissions",
         "teams_under_org"
       ],
-      "api": [],
+      "api": [
+        "/admin/v1/organizations",
+        "/admin/v1/organizations/{id}",
+        "/admin/v1/organizations/{id}/limit-policy",
+        "/admin/v1/organizations/{org_id}/members",
+        "/admin/v1/organizations/{org_id}/members/{id}",
+        "/admin/v1/organizations/{org_id}/members/{membership_id}"
+      ],
       "depends": []
     },
     {
@@ -347,7 +374,10 @@
         "model_quota"
       ],
       "api": [
-        "/admin/v1/keys"
+        "/admin/v1/keys",
+        "/admin/v1/projects",
+        "/admin/v1/projects/{id}",
+        "/admin/v1/projects/{id}/limit-policy"
       ],
       "depends": []
     },
@@ -363,7 +393,11 @@
         "crud",
         "tag_usage"
       ],
-      "api": [],
+      "api": [
+        "/admin/v1/tags",
+        "/admin/v1/tags/{id}",
+        "/admin/v1/analytics/tags"
+      ],
       "depends": []
     },
     {
@@ -390,7 +424,19 @@
       "api": [
         "/admin/v1/teams",
         "/admin/v1/budget-adjustments",
-        "/admin/v1/teams/{id}/join"
+        "/admin/v1/teams/{id}/join",
+        "/admin/v1/teams/{id}",
+        "/admin/v1/teams/{id}/block",
+        "/admin/v1/teams/{id}/unblock",
+        "/admin/v1/teams/{id}/limit-policy",
+        "/admin/v1/teams/{team_id}/members",
+        "/admin/v1/teams/{team_id}/members/{id}",
+        "/admin/v1/teams/{team_id}/members/{membership_id}",
+        "/admin/v1/teams/{team_id}/members/bulk",
+        "/admin/v1/teams/{team_id}/member-permissions",
+        "/admin/v1/teams/{team_id}/logging-policy",
+        "/admin/v1/tenant-defaults/team",
+        "/admin/v1/spend"
       ],
       "depends": []
     },
@@ -413,7 +459,18 @@
       ],
       "api": [
         "/admin/v1/invitations",
-        "/admin/v1/invitations/{id}"
+        "/admin/v1/invitations/{id}",
+        "/admin/v1/users",
+        "/admin/v1/users/{id}",
+        "/admin/v1/users/{id}/block",
+        "/admin/v1/users/{id}/unblock",
+        "/admin/v1/users/{user_id}",
+        "/admin/v1/users/bulk-create",
+        "/admin/v1/users/bulk-update",
+        "/admin/v1/invitations/{id}/resend",
+        "/admin/v1/meta/roles",
+        "/admin/v1/tenant-defaults/user",
+        "/admin/v1/license/entitlements"
       ],
       "depends": []
     },
@@ -469,7 +526,9 @@
         "/admin/v1/settings/request-logging",
         "/admin/v1/orgs/{org_id}/logging-policy",
         "/admin/v1/teams/{team_id}/logging-policy",
-        "/admin/v1/settings/websearch-interception"
+        "/admin/v1/settings/websearch-interception",
+        "/admin/v1/system/secret-backends",
+        "/admin/v1/system/secret-backends:test"
       ],
       "depends": [
         "P9"
@@ -789,7 +848,12 @@
       ],
       "api": [
         "/admin/v1/analytics/tools",
-        "/admin/v1/request-logs"
+        "/admin/v1/request-logs",
+        "/admin/v1/tools",
+        "/admin/v1/tools/policy-options",
+        "/admin/v1/tools/{id}/policy",
+        "/admin/v1/tools/{tool_id}/overrides",
+        "/admin/v1/tools/{tool_id}/overrides/{id}"
       ],
       "depends": [
         "P7"
@@ -967,7 +1031,26 @@
         "make_public"
       ],
       "api": [
-        "/admin/v1/mcp-settings/semantic-filter"
+        "/admin/v1/mcp-settings/semantic-filter",
+        "/admin/v1/mcp-servers",
+        "/admin/v1/mcp-servers/{id}",
+        "/admin/v1/mcp-servers:import",
+        "/admin/v1/mcp-servers:test-list-tools",
+        "/admin/v1/mcp-servers/{server_id}/health",
+        "/admin/v1/mcp-servers/{server_id}/tools",
+        "/admin/v1/mcp-servers/{server_id}/user-credentials",
+        "/admin/v1/mcp-servers/{server_id}/user-credentials/{user_id}",
+        "/admin/v1/mcp-openapi-specs",
+        "/admin/v1/mcp-openapi-specs/{id}/refresh",
+        "/admin/v1/mcp-openapi-specs/{spec_id}/tools",
+        "/admin/v1/mcp-catalog/discover",
+        "/admin/v1/mcp-server-submissions",
+        "/admin/v1/mcp-server-submissions/{id}/approve",
+        "/admin/v1/mcp-server-submissions/{id}/reject",
+        "/admin/v1/mcp-toolsets",
+        "/admin/v1/mcp-toolsets/{id}",
+        "/admin/v1/mcp-sessions",
+        "/admin/v1/system/egress-ips"
       ],
       "depends": [
         "P7"
@@ -1102,7 +1185,9 @@
         "claude_code_plugin_toggle"
       ],
       "api": [
-        "/admin/v1/hub-settings"
+        "/admin/v1/hub-settings",
+        "/admin/v1/model-groups",
+        "/admin/v1/model-groups/{id}/visibility"
       ],
       "depends": [
         "P9"

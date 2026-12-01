@@ -7,7 +7,7 @@ import { readCsrfToken } from '../../auth/csrf';
 import { useMe } from '../../auth/AuthProvider';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { Text } from '../../components/Text';
-import { toApiError } from '../../api/errors';
+import { ApiError, toApiError } from '../../api/errors';
 import { Failure } from './Failure';
 import { IntegrationForm } from './IntegrationForm';
 import { SecretOnce } from './SecretOnce';
@@ -119,7 +119,7 @@ function FieldInput({
 }) {
   const { t } = useTranslation();
   const id = useId();
-  const label = t(`fields.${field.name}`);
+  const label = t(`fields.${field.label ?? field.name}`);
   const common = { 'aria-invalid': invalid, required: field.required === true };
   let input: ReactNode;
   switch (field.type ?? 'text') {
@@ -732,6 +732,10 @@ function SettingData({ panel, path }: { panel: SettingPanel; path: string }) {
   const [text, setText] = useState<string | undefined>(undefined);
   const [failure, setFailure] = useState<unknown>(undefined);
   const [invalid, setInvalid] = useState(false);
+  // The write the gateway said would lock the caller out, with the IP and allowlist it named.
+  const [lockout, setLockout] = useState<{ body: unknown; clientIp: string; allowlist: string[] } | undefined>(
+    undefined,
+  );
   const id = useId();
 
   if (state.status === 'loading') return <p role="status">{t('shell.loading')}</p>;
@@ -748,9 +752,26 @@ function SettingData({ panel, path }: { panel: SettingPanel; path: string }) {
   const shown = text ?? JSON.stringify(held, null, 2);
   const writable = offered(panel);
 
+  async function write(body: unknown, confirmed: boolean) {
+    setFailure(undefined);
+    setLockout(undefined);
+    try {
+      await request<unknown>(panel.method ?? 'PUT', path, {
+        body,
+        ...(ifMatch === undefined ? {} : { ifMatch }),
+        ...(confirmed ? { headers: { 'x-confirm-lockout': 'true' } } : {}),
+      });
+      setText(undefined);
+      reload();
+    } catch (error) {
+      const warned = lockoutOf(error);
+      if (panel.confirmLockout === true && warned !== undefined) setLockout({ body, ...warned });
+      else setFailure(error);
+    }
+  }
+
   async function save(event: FormEvent) {
     event.preventDefault();
-    setFailure(undefined);
     setInvalid(false);
     let parsed: unknown;
     try {
@@ -759,16 +780,7 @@ function SettingData({ panel, path }: { panel: SettingPanel; path: string }) {
       setInvalid(true);
       return;
     }
-    try {
-      await request<unknown>(panel.method ?? 'PUT', path, {
-        body: parsed,
-        ...(ifMatch === undefined ? {} : { ifMatch }),
-      });
-      setText(undefined);
-      reload();
-    } catch (error) {
-      setFailure(error);
-    }
+    await write(parsed, false);
   }
 
   if (!writable) {
@@ -788,8 +800,33 @@ function SettingData({ panel, path }: { panel: SettingPanel; path: string }) {
       {invalid ? <p role="alert">{t('kit.invalidJson')}</p> : null}
       <button type="submit">{t('actions.save')}</button>
       {failure === undefined ? null : <Failure error={failure} />}
+      {lockout === undefined ? null : (
+        <div role="alert" data-lockout="true">
+          <p>{t('kit.lockoutWarning', { ip: lockout.clientIp })}</p>
+          <ul>
+            {lockout.allowlist.map((entry) => (
+              <li key={entry}>
+                <Text>{entry}</Text>
+              </li>
+            ))}
+          </ul>
+          <button type="button" onClick={() => void write(lockout.body, true)}>
+            {t('actions.confirm_lockout')}
+          </button>
+        </div>
+      )}
     </form>
   );
+}
+
+/** The caller IP and allowlist of a `lockout_warning` refusal; undefined for any other failure. */
+function lockoutOf(error: unknown): { clientIp: string; allowlist: string[] } | undefined {
+  if (!(error instanceof ApiError) || error.status !== 409 || error.code !== 'lockout_warning') return undefined;
+  const details = error.details as { client_ip?: unknown; allowlist?: unknown } | null;
+  return {
+    clientIp: typeof details?.client_ip === 'string' ? details.client_ip : '',
+    allowlist: Array.isArray(details?.allowlist) ? details.allowlist.filter((e): e is string => typeof e === 'string') : [],
+  };
 }
 
 /** Sends the chosen bitmap as the raw body. The gateway sniffs the bytes and refuses SVG and
