@@ -1505,6 +1505,7 @@ fn usage_event(a: &Applied, s: &Settlement) -> Result<UsageEvent, DbError> {
         error: s.meta.error,
         adjusts_event_id: None,
         controls: EventControls::from_stored(r.event_controls.clone()),
+        imported: false,
         agent_actor_id: s.meta.agent.and_then(|agent| agent.actor),
         agent_target_id: s.meta.agent.and_then(|agent| agent.target),
         agent_billing_id: s.meta.agent.and_then(|agent| agent.billing()),

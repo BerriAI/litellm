@@ -28,6 +28,24 @@ pub struct ImportedTag {
     pub name: String,
 }
 
+/// A budget scope besides the owner chain that the settlement path charges: `model_group`,
+/// `mcp_server`, `agent_session` or `shadow_eval_job`, with the id its account carries (an agent
+/// session is `<org>:<session>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportedScope {
+    pub kind: String,
+    pub id: String,
+}
+
+/// The scope kinds an import may name besides the owner chain.
+pub const EXTRA_SCOPE_KINDS: [&str; 4] = [
+    "model_group",
+    "mcp_server",
+    "agent_session",
+    "shadow_eval_job",
+];
+
 /// One settled operation and its spend event. The enum-like columns keep the names the ledger
 /// stores; the use case validates them against the domain before the repository sees the record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,6 +84,9 @@ pub struct ImportedOperation {
     pub membership: Option<MembershipId>,
     #[serde(default)]
     pub tags: Vec<ImportedTag>,
+    /// The other budget scopes the operation was charged to; each must exist.
+    #[serde(default)]
+    pub extra_scopes: Vec<ImportedScope>,
     pub resource_kind: String,
     pub resource_id: ulid::Ulid,
     #[serde(default)]
