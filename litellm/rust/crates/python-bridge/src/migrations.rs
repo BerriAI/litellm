@@ -5,7 +5,9 @@
 use std::{future::Future, path::PathBuf, time::Duration};
 
 use litellm_db::ClientIdentity;
-use litellm_db_migrate::{Error, PrismaFolder, Resolution, SqlxConnector, Target, policy};
+use litellm_db_migrate::{
+    Error, IndexCheck, PrismaFolder, Resolution, SqlxConnector, Target, check_report, policy,
+};
 use litellm_db_resolve::{Limits, Overlay, Rule, WRITER_URL};
 use litellm_env::ProcessEnvironment;
 use litellm_error::Report;
@@ -325,10 +327,70 @@ pub(crate) fn migration_recover(
     })
 }
 
-/// Bundled migrations history has not finished, in the order the engine applies them.
+/// Runs each pending migration in a transaction that always rolls back: whether every one applied, and the report.
 #[pyfunction]
-pub(crate) fn migration_pending_names(bundled: Vec<String>, finished: Vec<String>) -> Vec<String> {
-    policy::pending_names(&bundled, &finished)
+#[pyo3(signature = (database_url, direct_url, migrations_dir, timeout, client_identity=None))]
+pub(crate) fn migration_dry_run(
+    py: Python<'_>,
+    database_url: String,
+    direct_url: Option<String>,
+    migrations_dir: PathBuf,
+    timeout: f64,
+    #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
+        ClientIdentity,
+    >,
+) -> PyResult<(bool, String)> {
+    let timeout = seconds(timeout)?;
+    let database = Database {
+        url: database_url,
+        direct_url,
+        client_identity,
+    };
+    run(py, async move {
+        let (connector, schema, database_name) = database.connect().await?;
+        litellm_db_migrate::dry_run(&connector, &PrismaFolder(&migrations_dir), &schema, timeout)
+            .await
+            .map(|run| (run.ok(), run.report()))
+            .map_err(|error| Failure::Engine(error, Some(database_name)))
+    })
+}
+
+/// The refusal naming the rows whose entry would not fit `index` on `schema.table`, `None` when every row fits.
+#[pyfunction]
+#[pyo3(signature = (database_url, direct_url, schema, table, index, columns, timeout, client_identity=None))]
+#[expect(clippy::too_many_arguments, reason = "one Python argument each")]
+pub(crate) fn migration_index_entries_report(
+    py: Python<'_>,
+    database_url: String,
+    direct_url: Option<String>,
+    schema: String,
+    table: String,
+    index: String,
+    columns: Vec<String>,
+    timeout: f64,
+    #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
+        ClientIdentity,
+    >,
+) -> PyResult<Option<String>> {
+    let timeout = seconds(timeout)?;
+    let database = Database {
+        url: database_url,
+        direct_url,
+        client_identity,
+    };
+    run(py, async move {
+        let (connector, _, database_name) = database.connect().await?;
+        let check = IndexCheck {
+            schema: &schema,
+            table: &table,
+            index: &index,
+            columns: &columns,
+        };
+        litellm_db_migrate::check_index(&connector, &check, timeout)
+            .await
+            .map(|finding| finding.map(|finding| check_report(&check, &finding)))
+            .map_err(|error| Failure::Engine(error, Some(database_name)))
+    })
 }
 
 /// Finished migrations a newer build than this one applied.
@@ -338,12 +400,6 @@ pub(crate) fn migration_newer_than_build(
     finished: Vec<String>,
 ) -> Vec<String> {
     policy::newer_than_build(&bundled, &finished)
-}
-
-/// Whether history may record `recorded` for the migration `name` whose file is now `source`.
-#[pyfunction]
-pub(crate) fn migration_accepts_checksum(name: &str, source: &[u8], recorded: &str) -> bool {
-    policy::accepts_checksum(name, source, recorded)
 }
 
 /// Whether a migration holds nothing but `SELECT 1` placeholders.

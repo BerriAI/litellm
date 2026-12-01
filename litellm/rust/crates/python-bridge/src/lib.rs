@@ -106,8 +106,8 @@ mod _native {
     use crate::http::unsupported_tls_settings;
     #[pymodule_export]
     use crate::migrations::{
-        RustMigrationError, migration_accepts_checksum, migration_deploy, migration_is_inert,
-        migration_newer_than_build, migration_pending_names, migration_recover, migration_resolve,
+        RustMigrationError, migration_deploy, migration_dry_run, migration_index_entries_report,
+        migration_is_inert, migration_newer_than_build, migration_recover, migration_resolve,
     };
     #[pymodule_export]
     use crate::model_cost::{
@@ -208,6 +208,10 @@ mod _native {
         module.add(
             "BOUND_DEFAULT_MAX_OUTPUT_TOKENS",
             litellm_cost::bound::DEFAULT_MAX_OUTPUT_TOKENS,
+        )?;
+        module.add(
+            "MIGRATION_BASELINE_REQUIRED",
+            litellm_db_migrate::BASELINE_REQUIRED,
         )?;
         let py = module.py();
         let dict = module.dict();
@@ -388,12 +392,13 @@ mod tests {
                 "jwt_is_jwt",
                 "jwt_presents_claims",
                 "jwt_unverified_claims",
+                "MIGRATION_BASELINE_REQUIRED",
                 "RustMigrationError",
-                "migration_accepts_checksum",
                 "migration_deploy",
+                "migration_dry_run",
+                "migration_index_entries_report",
                 "migration_is_inert",
                 "migration_newer_than_build",
-                "migration_pending_names",
                 "migration_recover",
                 "migration_resolve",
             ];

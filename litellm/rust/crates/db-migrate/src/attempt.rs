@@ -17,7 +17,11 @@ use crate::{
     source::Script,
 };
 
-static REDACTOR: LazyLock<SecretRedactor> = LazyLock::new(|| SecretRedactor::new(8));
+/// The script as one DO block, inside which PostgreSQL refuses statements that end or start a transaction.
+pub(crate) const DO_BLOCK: &str = "SELECT pg_catalog.format('DO LANGUAGE plpgsql %L',
+    pg_catalog.format('BEGIN EXECUTE %L; END', $1::text))";
+
+pub(crate) static REDACTOR: LazyLock<SecretRedactor> = LazyLock::new(|| SecretRedactor::new(8));
 
 /// Why an attempt stopped before its completion was recorded.
 #[derive(Debug)]
@@ -221,11 +225,7 @@ impl Attempt<'_> {
             script
         } else {
             wrapped = writer
-                .scalar(
-                    "SELECT pg_catalog.format('DO LANGUAGE plpgsql %L',
-                    pg_catalog.format('BEGIN EXECUTE %L; END', $1::text))",
-                    &[Some(script)],
-                )
+                .scalar(DO_BLOCK, &[Some(script)])
                 .await?
                 .ok_or(LedgerFault::MalformedRow)?;
             &wrapped

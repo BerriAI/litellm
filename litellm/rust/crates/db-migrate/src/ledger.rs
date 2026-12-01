@@ -1,6 +1,8 @@
 //! The `_prisma_migrations` table existing installations already have. Rows keep Prisma's columns and the full
 //! migration folder name, so Prisma, older LiteLLM builds and this engine read the same history.
 
+use std::collections::BTreeSet;
+
 use uuid::Uuid;
 
 use crate::{
@@ -82,6 +84,55 @@ impl<'a> Ledger<'a> {
         Ok(())
     }
 
+    async fn finished<S: Session>(&self, conn: &mut Conn<S>) -> Result<Vec<[String; 2]>, Error> {
+        let rows = conn
+            .query(
+                &format!(
+                    "SELECT migration_name, checksum FROM {}
+                    WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL",
+                    self.table
+                ),
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(fields::<2>)
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// The scripts a deploy would apply, read without writing anything, or `None` when the schema has tables but
+    /// no history and needs a baseline first.
+    pub(crate) async fn read_pending<S: Session>(
+        &self,
+        conn: &mut Conn<S>,
+        source: &impl MigrationSource,
+    ) -> Result<Option<Vec<Script>>, Error> {
+        let names = source.names()?;
+        conn.batch("BEGIN READ ONLY; SET LOCAL row_security = off")
+            .await?;
+        let exists = conn
+            .exists(
+                "SELECT ''::text WHERE to_regclass($1::text) IS NOT NULL",
+                &[Some(&self.table)],
+            )
+            .await?;
+        let populated = exists
+            && conn
+                .exists(&format!("SELECT ''::text FROM {} LIMIT 1", self.table), &[])
+                .await?;
+        if !populated && conn.exists(USER_TABLES, &[Some(self.schema)]).await? {
+            conn.batch("ROLLBACK").await?;
+            return Ok(None);
+        }
+        let finished = match populated {
+            true => self.finished(conn).await?,
+            false => Vec::new(),
+        };
+        conn.batch("ROLLBACK").await?;
+        pending(source, &names, finished).map(Some)
+    }
+
     /// The scripts to apply in name order, after checking that history has no unfinished attempt and that every
     /// finished migration's file still holds the SQL history recorded.
     pub(crate) async fn plan<S: Session>(
@@ -112,28 +163,8 @@ impl<'a> Ledger<'a> {
                 logs,
             });
         }
-        let finished = conn
-            .query(
-                &format!(
-                    "SELECT migration_name, checksum FROM {}
-                    WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL",
-                    self.table
-                ),
-                &[],
-            )
-            .await?
-            .into_iter()
-            .map(fields::<2>)
-            .collect::<Result<Vec<_>, _>>()?;
-        for [name, checksum] in finished.iter().filter(|[name, _]| names.contains(name)) {
-            source::verify(source, name, checksum)?;
-        }
-        let bundled: Vec<String> = names.into_iter().collect();
-        let applied: Vec<String> = finished.into_iter().map(|[name, _]| name).collect();
-        let scripts = policy::pending_names(&bundled, &applied)
-            .iter()
-            .map(|name| source::script(source, name))
-            .collect::<Result<_, _>>()?;
+        let finished = self.finished(conn).await?;
+        let scripts = pending(source, &names, finished)?;
         conn.batch("COMMIT").await?;
         Ok(scripts)
     }
@@ -197,6 +228,24 @@ impl<'a> Ledger<'a> {
         }
         Ok(())
     }
+}
+
+/// The bundled scripts history has not finished, after checking that every finished migration's file still holds
+/// the SQL history recorded.
+fn pending(
+    source: &impl MigrationSource,
+    names: &BTreeSet<String>,
+    finished: Vec<[String; 2]>,
+) -> Result<Vec<Script>, Error> {
+    for [name, checksum] in finished.iter().filter(|[name, _]| names.contains(name)) {
+        source::verify(source, name, checksum)?;
+    }
+    let bundled: Vec<String> = names.iter().cloned().collect();
+    let applied: Vec<String> = finished.into_iter().map(|[name, _]| name).collect();
+    policy::pending_names(&bundled, &applied)
+        .iter()
+        .map(|name| source::script(source, name))
+        .collect()
 }
 
 /// The text values of a row with exactly `N` non-NULL columns.

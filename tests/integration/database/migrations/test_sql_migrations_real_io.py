@@ -457,8 +457,6 @@ def test_hidden_migration_history_cannot_trigger_baselining_or_replay(tmp_path: 
             ledger: Final = sql.Identifier(schema, "_prisma_migrations")
             connection.execute(sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(ledger))
             connection.execute(sql.SQL("ALTER TABLE {} FORCE ROW LEVEL SECURITY").format(ledger))
-            with pytest.raises(psycopg.errors.InsufficientPrivilege, match="row-level security"):
-                sql_migrations.schema_needs_baseline(connection, schema)
         with pytest.raises(RuntimeError, match="row-level security"):
             sql_migrations.deploy(_url(url, schema=schema), tmp_path, 30)
 
@@ -469,9 +467,13 @@ def test_partitioned_table_without_history_requires_a_baseline(tmp_path: Path, e
     _migration(tmp_path, "001_drop", "DROP TABLE existing_events")
     with psycopg.connect(database_url, autocommit=True) as admin:
         if empty_ledger:
-            sql_migrations.create_ledger(admin, "public")
+            admin.execute(
+                "CREATE TABLE _prisma_migrations (id varchar(36) PRIMARY KEY, checksum varchar(64) NOT NULL, "
+                "finished_at timestamptz, migration_name varchar(255) NOT NULL, logs text, "
+                "rolled_back_at timestamptz, started_at timestamptz NOT NULL DEFAULT now(), "
+                "applied_steps_count integer NOT NULL DEFAULT 0)"
+            )
         admin.execute("CREATE TABLE existing_events (id int) PARTITION BY RANGE (id)")
-        assert sql_migrations.schema_needs_baseline(admin, "public")
         with pytest.raises(sql_migrations.ExistingSchema):
             sql_migrations.deploy(database_url, tmp_path, 30)
         assert admin.execute("SELECT to_regclass('existing_events') IS NOT NULL").fetchone() == (True,)

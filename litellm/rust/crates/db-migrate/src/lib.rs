@@ -2,8 +2,10 @@
 //! installations already have. Hosts supply connections through [`Connector`], the engine owns every statement.
 
 mod attempt;
+mod checks;
 mod conn;
 mod deploy;
+mod dry_run;
 mod error;
 mod inert;
 mod ledger;
@@ -15,7 +17,12 @@ mod settle;
 mod source;
 mod sqlx;
 
+pub use checks::{
+    DATA_CHECK_TIMEOUT_VARIABLE, DEFAULT_DATA_CHECK_TIMEOUT, Finding, IndexCheck,
+    btree_max_entry_bytes, check_index, report as check_report,
+};
 pub use deploy::{Resolution, Target, deploy, resolve};
+pub use dry_run::{Applied, BASELINE_REQUIRED, DryRun, Rejected, dry_run, transactional};
 pub use error::{Error, LedgerFault};
 pub use inert::is_inert_migration;
 pub use ledger::{TRANSACTION_ROLLED_BACK_LOG, UNCONFIRMED_LOG};

@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -15,8 +16,6 @@ from litellm_proxy_extras import sql_migrations
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras._redaction import _redact_credentials
 from litellm_proxy_extras.migration_connection import ClientIdentityError, libpq_url, strip_prisma_query_params
-from litellm_proxy_extras.migration_dry_run import dry_run
-from litellm_proxy_extras.migration_dry_run import report as dry_run_report
 from litellm_proxy_extras.migration_lock import (
     MigrationConnectionError,
     MissingDatabase,
@@ -33,7 +32,7 @@ from litellm_proxy_extras.replica_identity import (
     REPLICA_IDENTITY_FULL_ENV_VAR,
     apply_replica_identity_full,
 )
-from litellm_proxy_extras.request_log_indexes import ensure_request_log_indexes
+from litellm_proxy_extras.request_log_indexes import EntriesReport, ensure_request_log_indexes
 
 if TYPE_CHECKING:
     import psycopg
@@ -63,7 +62,7 @@ def removed_migration_setting(*, db_push: bool, legacy_resolver: bool) -> str | 
         return (
             "--use_prisma_db_push (USE_PRISMA_DB_PUSH) was removed: startup always applies the SQL migrations "
             "LiteLLM ships. Remove the option. A database that was only ever pushed has no migration history, so "
-            f"baseline it first. {sql_migrations.BASELINE_REQUIRED}"
+            f"baseline it first. {sql_migrations.baseline_required()}"
         )
     if legacy_resolver:
         return (
@@ -402,7 +401,7 @@ class ProxyExtrasDBManager:
                 ProxyExtrasDBManager._deploy_sql_migrations(migrations_dir)
                 return True
             except sql_migrations.ExistingSchema as exc:
-                raise RuntimeError(f"{exc}. {sql_migrations.BASELINE_REQUIRED}") from None
+                raise RuntimeError(f"{exc}. {sql_migrations.baseline_required()}") from None
             except MissingDatabase as exc:
                 ProxyExtrasDBManager._create_missing_database(exc.name)
                 return False
@@ -552,36 +551,34 @@ class ProxyExtrasDBManager:
         DIRECT_URL or DATABASE_URL inside one transaction that is rolled back, so Postgres reports
         what the upgrade would hit. (True, the per-migration timings) when they all apply,
         (False, Postgres's own error) when one does not."""
-        import psycopg
-
-        database_url: Final = os.environ.get("DATABASE_URL")
-        if not database_url:
+        if not os.environ.get("DATABASE_URL"):
             return (False, "DATABASE_URL is not set.")
-        prisma_dir: Final = Path(ProxyExtrasDBManager._get_prisma_dir())
+        database_url, direct_url = ProxyExtrasDBManager._engine_urls()
+        migrations_dir: Final = Path(ProxyExtrasDBManager._get_prisma_dir()) / "migrations"
         try:
-            with (
-                ProxyExtrasDBManager._migration_target() as (url, schema),
-                psycopg.connect(url, connect_timeout=10, autocommit=True, client_encoding="utf8") as connection,
-            ):
-                result: Final = dry_run(connection, schema, prisma_dir / "migrations")
-        except psycopg.OperationalError as exc:
-            return (False, f"Could not reach the database: {_redact_credentials(str(exc))}")
-        except (psycopg.Error, sql_migrations.InvalidMigrationHistory, ClientIdentityError, OSError) as exc:
+            return sql_migrations.dry_run(
+                database_url, migrations_dir, prisma_migrate_deploy_timeout(), direct_url=direct_url
+            )
+        except MigrationConnectionError as exc:
+            return (False, f"Could not reach the database: {exc}")
+        except (RuntimeError, OSError, ValueError) as exc:
             return (False, _redact_credentials(str(exc)))
-        return (result.ok, dry_run_report(result))
 
     @staticmethod
-    def build_request_log_indexes(build: Callable[[str, str], bool] = ensure_request_log_indexes) -> bool:
+    def build_request_log_indexes(
+        build: Callable[[str, str, EntriesReport], bool] = ensure_request_log_indexes,
+    ) -> bool:
         """Build the indexes in `REQUEST_LOG_INDEXES` on the writer, in the schema the
         migrations target. Idempotent and never raises; False when an index is still
         missing or invalid, so the migration job reports it and gets rerun instead of
         leaving the table unindexed until the next deploy."""
-        database_url: Final = os.environ.get("DATABASE_URL")
-        if not database_url:
+        if not os.environ.get("DATABASE_URL"):
             return True
+        database_url, direct_url = ProxyExtrasDBManager._engine_urls()
+        entries_report: Final = partial(sql_migrations.index_entries_report, database_url, direct_url)
         try:
             with ProxyExtrasDBManager._migration_target() as (url, schema):
-                return build(url, schema)
+                return build(url, schema, entries_report)
         except ClientIdentityError as exc:
             logger.warning("Could not build request log indexes: %s", _redact_credentials(str(exc)))
             return False

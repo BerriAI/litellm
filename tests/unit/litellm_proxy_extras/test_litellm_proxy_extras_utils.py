@@ -878,7 +878,7 @@ class TestBuildRequestLogIndexes:
 
     @pytest.fixture
     def build(self, builds):
-        def record(database_url: str, schema: str) -> bool:
+        def record(database_url: str, schema: str, entries_report: object) -> bool:
             builds.append((database_url, schema))
             return True
 
@@ -903,7 +903,7 @@ class TestBuildRequestLogIndexes:
     def test_a_build_that_leaves_indexes_missing_is_reported_so_the_job_reruns(self, monkeypatch):
         monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@primary:5432/db")
 
-        assert ProxyExtrasDBManager.build_request_log_indexes(build=lambda url, schema: False) is False
+        assert ProxyExtrasDBManager.build_request_log_indexes(build=lambda url, schema, entries_report: False) is False
 
     def test_without_a_database_url_nothing_is_built(self, monkeypatch, builds, build):
         monkeypatch.delenv("DATABASE_URL", raising=False)
