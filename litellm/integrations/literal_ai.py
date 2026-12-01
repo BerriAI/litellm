@@ -12,7 +12,7 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
-from litellm.litellm_core_utils.core_helpers import require_get
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_get
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
@@ -190,17 +190,16 @@ class LiteralAILogger(CustomBatchLogger):
         settings: Final = logging_payload["model_parameters"]
         messages: Final = logging_payload["messages"]
         response: Final = logging_payload["response"]
-        choices: list = []
-        if isinstance(response, dict) and "choices" in response:
-            choices = response["choices"]
-        message_completion: Final = choices[0]["message"] if choices else None
+        raw_choices: Final = response.get("choices") if isinstance(response, dict) else None
+        first_choice: Final = as_str_mapping(raw_choices[0]) if isinstance(raw_choices, list) and raw_choices else None
+        message_completion: Final = first_choice["message"] if first_choice is not None else None
         prompt_id = None
         variables = None
 
         if messages and isinstance(messages, list) and isinstance(messages[0], dict):
             for message in messages:
                 literal_prompt: Mapping[str, object] | None = getattr(message, "__literal_prompt__", None)
-                if literal_prompt:
+                if literal_prompt and isinstance(message, dict):
                     prompt_id = literal_prompt.get("prompt_id")
                     variables = literal_prompt.get("variables")
                     message["uuid"] = literal_prompt.get("uuid")

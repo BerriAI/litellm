@@ -18,6 +18,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -138,7 +139,7 @@ class ArgillaLogger(CustomBatchLogger):
             ARGILLA_DATASET_NAME=_credentials_dataset_name,
         )
 
-    def get_chat_messages(self, payload: StandardLoggingPayload) -> list[dict[str, object]]:
+    def get_chat_messages(self, payload: StandardLoggingPayload) -> list[object]:
         payload_messages: Final = payload.get("messages", None)
 
         if payload_messages is None:
@@ -151,7 +152,7 @@ class ArgillaLogger(CustomBatchLogger):
         else:
             raise Exception(f"Invalid chat messages format: {payload_messages}")
 
-    def get_str_response(self, payload: StandardLoggingPayload) -> str:
+    def get_str_response(self, payload: StandardLoggingPayload) -> object:
         response: Final = payload["response"]
 
         if response is None:
@@ -159,10 +160,12 @@ class ArgillaLogger(CustomBatchLogger):
 
         if isinstance(response, str):
             return response
-        elif isinstance(response, dict):
-            return response.get("choices", [{}])[0].get("message", {}).get("content", "")
-        else:
+        choices: Final = response.get("choices", [{}]) if isinstance(response, dict) else None
+        first_choice: Final = as_str_mapping(choices[0]) if isinstance(choices, list) and choices else None
+        message: Final = as_str_mapping(first_choice.get("message", {})) if first_choice is not None else None
+        if message is None:
             raise Exception(f"Invalid response format: {response}")
+        return message.get("content", "")
 
     def _prepare_log_data(
         self, kwargs: _ArgillaLoggingKwargs, response_obj: object, start_time: object, end_time: object
