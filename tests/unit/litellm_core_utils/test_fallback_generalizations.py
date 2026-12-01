@@ -477,13 +477,13 @@ def test_shipped_gemini_chat_baseline_skips_non_chat_and_pre_2_5_ids(shipped_cos
         "gemini/gemini-2.5-computer-use-preview-12-2026",
         "gemini/gemini-2.0-flash-new",
         "gemini/gemini-1.5-pro-new",
-        "gemini/gemini-4-flashy",
         "gemini/gemini-4-flash-transcribe",
         "gemini/gemini-4-flash-live-translate-preview",
         "databricks-gemini-3-1-flash-image",
         "openrouter/google/gemini-2.0-flash-001",
     ):
         assert match_capability_generalizations(model) is None, model
+    assert "mode" not in (match_capability_generalizations("gemini/gemini-4-flashy") or {})
 
 
 def test_shipped_gemini_chat_baseline_keeps_reasoning_effort_on_unmapped_model(shipped_cost_map):

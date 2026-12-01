@@ -13,7 +13,7 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_key
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import user_window_counter
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.proxy.carried_budget_state import EntitySpendCounterKeys
 from tests.unit.proxy.proxy_server import test_spend_counters as scenarios
 from tests.unit.proxy.spend_counters_ledger_twin import (
@@ -284,7 +284,7 @@ async def test_increment_spend_counters_pipeline_failure_invalidates_all_counter
     with rust_redis_store(monkeypatch, redis) as store:
         for counter in _PENDING_SPEND_COUNTER_KEYS:
             store.set_local(counter, 1.0)
-        with pytest.raises(NativeRedisStoreError):
+        with pytest.raises(RedisStoreError):
             await _increment_every_spend_counter()
         memory: Final = store.snapshot()
 

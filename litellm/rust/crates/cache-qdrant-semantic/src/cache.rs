@@ -3,6 +3,7 @@ use litellm_cache::{
     BaseCache, CacheCodec, Error, SemanticCacheContext,
     semantic::{Embedder, SemanticCache, SemanticLookup, prompt_from_messages},
 };
+use litellm_python_compat::json::loaded_str;
 use qdrant_client::{
     Payload, Qdrant,
     qdrant::{
@@ -268,10 +269,7 @@ impl<E: Embedder, C: CacheCodec> SemanticCache for QdrantSemanticCache<E, C> {
 /// null (a pre-isolation point without a key) and for containers, which never equal a key.
 fn python_str(value: &Value) -> Option<String> {
     match value {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        Value::Bool(true) => Some("True".into()),
-        Value::Bool(false) => Some("False".into()),
         Value::Null | Value::Array(_) | Value::Object(_) => None,
+        scalar => Some(loaded_str(scalar)),
     }
 }

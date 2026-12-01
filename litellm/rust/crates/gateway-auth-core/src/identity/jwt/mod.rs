@@ -105,7 +105,7 @@ pub enum UserRead<R> {
 }
 
 impl<R> UserRead<R> {
-    pub fn found(self) -> Option<User<R>> {
+    pub fn into_user(self) -> Option<User<R>> {
         match self {
             Self::Found(user) => Some(user),
             Self::Absent => None,
