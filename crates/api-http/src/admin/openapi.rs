@@ -192,15 +192,31 @@ pub struct MeReply {
         super::me::me,
         super::me::playground_key,
         crate::ui_config::config,
+        super::request_logs::list,
+        super::request_logs::detail,
+        super::request_logs::body,
+        super::request_logs::session,
+        super::request_logs::erase,
+        super::analytics::overview,
+        super::analytics::requests,
+        super::analytics::errors,
+        super::analytics::cache,
+        super::analytics::insights,
+        super::analytics::user_agents,
+        super::analytics::tools,
+        super::analytics::guardrails,
+        super::analytics::guardrail,
+        super::analytics::prompt_caching,
+        super::analytics::leaky_keys,
     ),
     components(schemas(
         ErrorEnvelope, ErrorBody, IssuedSecret, PlaygroundKeyReply, KeyView, KeyPage, VersionReply,
         BulkResult, BulkReply, BalanceView, BalancePage, AdjustReply, SettingReply, TeamView,
-        TeamPage, JoinReply, UiConfigReply, MeReply
+        TeamPage, JoinReply, UiConfigReply, MeReply, super::request_logs::ErasureBody
     )),
     tags(
         (name = "keys"), (name = "budgets"), (name = "settings"), (name = "teams"),
-        (name = "me"), (name = "console")
+        (name = "me"), (name = "console"), (name = "request-logs"), (name = "analytics")
     )
 )]
 pub struct AdminApi;
