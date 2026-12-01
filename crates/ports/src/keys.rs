@@ -413,6 +413,10 @@ pub struct KeyPatch {
     pub policies: Option<Vec<String>>,
     pub allowed_prompts: Option<Vec<String>>,
     pub allowed_search_tools: Option<Vec<String>>,
+    /// The passthrough route ACL: the outer `Option` says whether to change the list, the inner
+    /// `None` clears it back to the default (no ACL). A licensed feature to set or widen.
+    pub allowed_passthrough_routes: Option<Option<Vec<String>>>,
+    pub denied_passthrough_routes: Option<Option<Vec<String>>>,
 }
 
 /// Listing, reading and editing keys for the management API (design §8.11.3).
@@ -428,6 +432,12 @@ pub trait KeyAdminRepo: Send + Sync {
     ) -> impl Future<Output = Result<Vec<KeyRow>, KeyError>> + Send;
 
     fn get_key(&self, id: ApiKeyId) -> impl Future<Output = Result<KeyRow, KeyError>> + Send;
+
+    /// The key's passthrough route ACL as stored: `(allowed, denied)`, `None` for no list.
+    fn passthrough_acl(
+        &self,
+        id: ApiKeyId,
+    ) -> impl Future<Output = Result<(Option<Vec<String>>, Option<Vec<String>>), KeyError>> + Send;
 
     /// Updates the key at `expected_version` (`Validation` naming the version when it moved),
     /// audits the write and bumps its organization's revision; returns the new version.
