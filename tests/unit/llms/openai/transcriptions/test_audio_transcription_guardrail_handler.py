@@ -244,17 +244,15 @@ class TestPIIMaskingScenario:
                     ]
                 }
 
-        response = TranscriptionResponse(
-            text="my ssn is 123-45-6789",
-            polished_text="My SSN is 123-45-6789.",
-            segments=[
-                {"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is 123-45-6789"}
-            ],
-            words=[
-                {"word": "ssn", "start": 0.2, "end": 0.6},
-                {"word": "123-45-6789", "start": 0.9, "end": 2.0},
-            ],
-        )
+        response = TranscriptionResponse(text="my ssn is 123-45-6789")
+        response["polished_text"] = "My SSN is 123-45-6789."
+        response["segments"] = [
+            {"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is 123-45-6789"}
+        ]
+        response["words"] = [
+            {"word": "ssn", "start": 0.2, "end": 0.6},
+            {"word": "123-45-6789", "start": 0.9, "end": 2.0},
+        ]
 
         result = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, SSNMaskingGuardrail(guardrail_name="mask_ssn")
