@@ -1,0 +1,10 @@
+$ <5da7b2353e560e137bfff716fa7247692fed7883> ruff format --check --exclude '/enterprise/' tests/unit/proxy/mcp_server/test_catalog.py
+Would reformat: tests/unit/proxy/mcp_server/test_catalog.py
+1 file would be reformatted
+EXIT 1
+$ <efc4faf83f378a907f860898d1964a36bfc45eba> ruff format --check --exclude '/enterprise/' tests/unit/proxy/mcp_server/test_catalog.py
+Would reformat: tests/unit/proxy/mcp_server/test_catalog.py
+1 file would be reformatted
+EXIT 1
+$ git show ed22d63f:tests/unit/proxy/mcp_server/test_catalog.py | ruff format --check --stdin-filename tests/unit/proxy/mcp_server/test_catalog.py
+EXIT 1

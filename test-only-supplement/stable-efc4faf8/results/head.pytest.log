@@ -1,0 +1,14 @@
+$ cd <head checkout> && ~/task-scratch/mcp-backports/venv/stable/bin/python -m coverage run --rcfile=~/evidence/mcp-backports/case1/testonly_efc4faf8/tests/coveragerc -m pytest tests/unit/proxy/mcp_server/test_catalog.py tests/unit/proxy/mcp_server/test_state_tokens.py -q -n 0 -p no:cacheprovider --timeout=300
+........................................................................ [ 51%]
+....................................................................     [100%]
+=============================== warnings summary ===============================
+tests/unit/proxy/mcp_server/test_catalog.py::test_catalog_refresh_keeps_selected_toolset_with_current_grants_and_contents[None-False-expected2]
+tests/unit/proxy/mcp_server/test_catalog.py::test_catalog_refresh_keeps_selected_toolset_with_current_grants_and_contents[full-False-expected1]
+tests/unit/proxy/mcp_server/test_catalog.py::test_catalog_refresh_keeps_selected_toolset_with_current_grants_and_contents[narrow-False-expected0]
+tests/unit/proxy/mcp_server/test_catalog.py::test_catalog_refresh_keeps_selected_toolset_with_current_grants_and_contents[narrow-True-expected3]
+  ~/task-scratch/mcp-backports/wt/stable_pag/litellm/proxy/auth/auth_checks.py:4596: PydanticDeprecatedSince20: The `dict` method is deprecated; use `model_dump` instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    _perm_obj: Final = LiteLLM_ObjectPermissionTable.model_validate(response.dict())
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+140 passed, 4 warnings in 5.31s
+EXIT 0

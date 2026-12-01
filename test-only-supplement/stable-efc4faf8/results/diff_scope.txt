@@ -1,0 +1,9 @@
+$ git diff --stat ed22d63f32bc31fb27cc2af3f3dbce632226500d efc4faf83f378a907f860898d1964a36bfc45eba
+ tests/unit/proxy/mcp_server/test_catalog.py | 216 +++++++++++++++-------------
+ 1 file changed, 120 insertions(+), 96 deletions(-)
+$ git diff --stat 5da7b2353e560e137bfff716fa7247692fed7883 efc4faf83f378a907f860898d1964a36bfc45eba
+ litellm/proxy/mcp_server/catalog.py         |   1 -
+ tests/unit/proxy/mcp_server/test_catalog.py | 190 +++++++++++++++++++++++++++-
+ 2 files changed, 188 insertions(+), 3 deletions(-)
+$ git diff ed22d63f efc4faf8 -- litellm | wc -c
+0

@@ -1,0 +1,3 @@
+### ruff_format_prod: ruff format --check --exclude /enterprise/ litellm/proxy/mcp_server/catalog.py
+1 file already formatted
+EXIT 0

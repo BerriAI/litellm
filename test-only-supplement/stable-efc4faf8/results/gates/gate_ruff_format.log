@@ -1,0 +1,4 @@
+### ruff_format: ruff format --check --exclude /enterprise/ tests/unit/proxy/mcp_server/test_catalog.py
+Would reformat: tests/unit/proxy/mcp_server/test_catalog.py
+1 file would be reformatted
+ruff_format EXIT 1

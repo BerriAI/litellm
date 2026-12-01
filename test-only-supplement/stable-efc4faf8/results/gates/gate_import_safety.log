@@ -1,0 +1,3 @@
+### import_safety
+[from litellm import *] OK! no issues!
+EXIT 0
