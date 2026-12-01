@@ -241,6 +241,7 @@ if MCP_AVAILABLE:
         oauth_credentials_for_upstream_edit,
         purge_user_oauth_credentials_for_server,
         reject_mcp_server,
+        reject_pending_mcp_submission,
         set_mcp_server_pinned_tools,
         stale_mcp_auth_fields,
         store_user_credential,
@@ -258,6 +259,12 @@ if MCP_AVAILABLE:
         redeem_passthrough_authorization_code,
         register_client_with_server,
         resolve_ephemeral_dcr_client,
+    )
+    from litellm.proxy.mcp_server.management_audit import (
+        MCPAuditEvent,
+        MCPAuditPage,
+        get_mcp_audit_event,
+        list_mcp_audit_events,
     )
     from litellm.proxy.mcp_server.management_views import (
         MCPManagementConfig,
@@ -1194,6 +1201,35 @@ if MCP_AVAILABLE:
             "permissions": sorted(permission.value for permission in permissions or ()),
         }
 
+    def _require_mcp_audit_access(auth: UserAPIKeyAuth) -> None:
+        if not mcp_management_rbac_enabled():
+            raise HTTPException(status_code=404, detail="MCP audit is not enabled")
+        permissions: Final = _management_permissions(auth, MCPManagementPermission.AUDIT_READ)
+        if permissions is None and auth.user_role != LitellmUserRoles.PROXY_ADMIN:
+            raise HTTPException(status_code=403, detail="MCP management access denied")
+
+    @router.get("/audit", description="List MCP change events")
+    async def list_mcp_audit(
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+        offset: Annotated[int, Query(ge=0, le=10000)] = 0,
+        user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    ) -> MCPAuditPage:
+        _require_mcp_audit_access(user_api_key_dict)
+        return await list_mcp_audit_events(
+            get_prisma_client_or_throw("Database not connected"), limit=limit, offset=offset
+        )
+
+    @router.get("/audit/{event_id}", description="Get an MCP change event")
+    async def fetch_mcp_audit(
+        event_id: str,
+        user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    ) -> MCPAuditEvent:
+        _require_mcp_audit_access(user_api_key_dict)
+        event: Final = await get_mcp_audit_event(get_prisma_client_or_throw("Database not connected"), event_id)
+        if event is None:
+            raise HTTPException(status_code=404, detail="MCP audit event not found")
+        return event
+
     # Router to fetch all MCP tools available for the current key
 
     @router.get(
@@ -2026,6 +2062,23 @@ if MCP_AVAILABLE:
         """
         Admin rejects a pending MCP server — sets approval_status=rejected with optional review_notes.
         """
+        if _management_permissions(user_api_key_dict, MCPManagementPermission.SUBMISSION_DECIDE) is not None:
+            actor: Final = user_api_key_dict.user_id
+            if not actor:
+                raise HTTPException(status_code=403, detail="MCP management access denied")
+            if payload.review_notes is not None and len(payload.review_notes) > 2000:
+                raise HTTPException(status_code=422, detail="MCP review notes are too long")
+            submitted_by: Final = await reject_pending_mcp_submission(
+                get_prisma_client_or_throw("Database not connected"),
+                server_id,
+                actor=actor,
+                review_notes=payload.review_notes,
+            )
+            try:
+                await global_mcp_server_manager.invalidate_byom_submitted_servers_cache(submitted_by)
+            except Exception:
+                verbose_proxy_logger.warning("MCP submission rejection committed but BYOM cache invalidation failed")
+            return JSONResponse({"server_id": server_id, "approval_status": "rejected"})
         if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

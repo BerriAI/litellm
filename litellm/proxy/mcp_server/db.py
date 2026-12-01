@@ -36,6 +36,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # 
     get_salt_key,
 )
 from litellm.proxy.common_utils.fips import fips_mode_active
+from litellm.proxy.mcp_server.management_audit import MCP_AUDIT_SERVER_TABLE, MCPAuditTransition
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshTokenPresented,
     credential_binding_matches,
@@ -946,7 +947,11 @@ async def get_mcp_management_rows(
     submissions: bool = False,
 ) -> Sequence["prisma_db_models.LiteLLM_MCPServerTable"]:
     lifecycle: Final[prisma_db_types.LiteLLM_MCPServerTableWhereInput] = (
-        {"submitted_at": {"not": None}, "approval_status": {"in": ["pending_review", "rejected"]}}
+        {
+            "submitted_at": {"not": None},
+            "submitted_by": {"notIn": [""]},
+            "approval_status": {"in": ["pending_review", "rejected"]},
+        }
         if submissions
         else {"OR": [{"approval_status": None}, {"approval_status": {"in": ["active", "approved"]}}]}
     )
@@ -2654,6 +2659,44 @@ async def reject_mcp_server(
     table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
     decrypt_global_env_var_values(table.env_vars)
     return table
+
+
+async def reject_pending_mcp_submission(
+    prisma_client: PrismaClient, server_id: str, *, actor: str, review_notes: str | None
+) -> str:
+    async with prisma_client.writer_db.tx() as tx:
+        await tx.execute_raw('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', server_id)
+        table: Final = tx.litellm_mcpservertable
+        row: Final = await table.find_unique(where={"server_id": server_id})
+        if row is None or row.submitted_at is None or not row.submitted_by:
+            raise HTTPException(status_code=404, detail="MCP submission not found")
+        if row.approval_status != MCPApprovalStatus.pending_review:
+            raise HTTPException(status_code=409, detail="MCP submission is not pending review")
+        now: Final = datetime.now(timezone.utc)
+        updated: Final = await table.update(
+            where={"server_id": server_id},
+            data={
+                "approval_status": MCPApprovalStatus.rejected,
+                "reviewed_at": now,
+                "updated_by": actor,
+                **({"review_notes": review_notes} if review_notes is not None else {}),
+            },
+        )
+        if updated is None:
+            raise HTTPException(status_code=409, detail="MCP submission could not be updated")
+        await tx.litellm_auditlog.create(
+            data={
+                "id": str(uuid.uuid4()),
+                "updated_at": now,
+                "changed_by": actor,
+                "action": "updated",
+                "table_name": MCP_AUDIT_SERVER_TABLE,
+                "object_id": server_id,
+                "before_value": MCPAuditTransition(approval_status="pending_review").model_dump_json(),
+                "updated_values": MCPAuditTransition(approval_status="rejected").model_dump_json(),
+            }
+        )
+        return row.submitted_by
 
 
 async def get_mcp_submissions(

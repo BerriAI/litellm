@@ -150,6 +150,9 @@ if TYPE_CHECKING:
         def litellm_accessgrouptable(self) -> TableActions[prisma_models.LiteLLM_AccessGroupTable]: ...
 
         @property
+        def litellm_auditlog(self) -> TableActions[prisma_models.LiteLLM_AuditLog]: ...
+
+        @property
         def litellm_agentstable(self) -> TableActions[prisma_models.LiteLLM_AgentsTable]: ...
 
         @property

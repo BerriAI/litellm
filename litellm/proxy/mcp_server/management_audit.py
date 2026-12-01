@@ -1,0 +1,92 @@
+from datetime import datetime
+from typing import TYPE_CHECKING, Final, Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from litellm.repositories.table_repositories import AuditLogRepository
+
+if TYPE_CHECKING:
+    from prisma.models import LiteLLM_AuditLog
+
+    from litellm.proxy.utils import PrismaClient
+
+MCP_AUDIT_SERVER_TABLE: Final = "LiteLLM_MCPServerTable"
+MCP_AUDIT_TOOLSET_TABLE: Final = "LiteLLM_MCPToolsetTable"
+
+
+class MCPAuditTransition(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    approval_status: Literal["active", "approved", "pending_review", "rejected"] | None = None
+
+
+class MCPAuditEvent(BaseModel):
+    id: str
+    updated_at: datetime
+    actor: str
+    effective_subject: str
+    table_name: str
+    object_id: str
+    action: Literal["created", "updated", "deleted"]
+    outcome: Literal["committed"] = "committed"
+    changed_fields: tuple[str, ...] = ()
+    before: MCPAuditTransition | None = None
+    after: MCPAuditTransition | None = None
+
+
+class MCPAuditPage(BaseModel):
+    events: tuple[MCPAuditEvent, ...]
+    total: int
+
+
+def _transition(value: object) -> MCPAuditTransition | None:
+    try:
+        parsed: Final = (
+            MCPAuditTransition.model_validate_json(value)
+            if isinstance(value, str)
+            else MCPAuditTransition.model_validate(value)
+        )
+    except ValidationError:
+        return None
+    return parsed if parsed.approval_status is not None else None
+
+
+def _event(row: "LiteLLM_AuditLog") -> MCPAuditEvent:
+    before: Final = _transition(row.before_value)
+    after: Final = _transition(row.updated_values)
+    return MCPAuditEvent(
+        id=row.id,
+        updated_at=row.updated_at,
+        actor=row.changed_by,
+        effective_subject=row.changed_by,
+        table_name=row.table_name,
+        object_id=row.object_id,
+        action="created" if row.action == "created" else "deleted" if row.action == "deleted" else "updated",
+        before=before,
+        after=after,
+        changed_fields=("approval_status",) if before != after and (before is not None or after is not None) else (),
+    )
+
+
+async def list_mcp_audit_events(prisma: "PrismaClient", *, limit: int, offset: int) -> MCPAuditPage:
+    table: Final = AuditLogRepository(prisma, use_writer=True).table
+    where: Final = {
+        "table_name": {"in": [MCP_AUDIT_SERVER_TABLE, MCP_AUDIT_TOOLSET_TABLE]},
+        "action": {"in": ["created", "updated", "deleted"]},
+    }
+    rows: Final = await table.find_many(
+        where=where, take=limit, skip=offset, order=[{"updated_at": "desc"}, {"id": "desc"}]
+    )
+    return MCPAuditPage(events=tuple(_event(row) for row in rows), total=await table.count(where=where))
+
+
+async def get_mcp_audit_event(prisma: "PrismaClient", event_id: str) -> MCPAuditEvent | None:
+    table: Final = AuditLogRepository(prisma, use_writer=True).table
+    row: Final = await table.find_first(
+        where={
+            "id": event_id,
+            "table_name": {"in": [MCP_AUDIT_SERVER_TABLE, MCP_AUDIT_TOOLSET_TABLE]},
+            "action": {"in": ["created", "updated", "deleted"]},
+        }
+    )
+    return _event(row) if row is not None else None

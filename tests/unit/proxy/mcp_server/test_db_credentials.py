@@ -13,12 +13,14 @@ import base64
 import itertools
 import json
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone, tzinfo
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import HTTPException
 from prisma.models import LiteLLM_MCPServerTable as PrismaMCPServer
 
 from litellm.proxy._types import LiteLLM_MCPServerTable, NewMCPServerRequest, UpdateMCPServerRequest
@@ -48,6 +50,7 @@ from litellm.proxy.mcp_server.db import (
     list_user_oauth_credentials,
     record_oauth_scope_refusal,
     refresh_user_oauth_token,
+    reject_pending_mcp_submission,
     resolve_valid_user_oauth_token,
     rotate_mcp_server_credentials_master_key,
     rotate_mcp_user_credentials_master_key,
@@ -62,6 +65,73 @@ if TYPE_CHECKING:
     from respx import MockRouter
 
 SALT_KEY = "test-salt-key-for-byok-credential-tests-1234"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("initial_status", "submitted_by", "fail_audit", "error_status"),
+    (
+        ("pending_review", "submitter", False, None),
+        ("pending_review", "submitter", True, None),
+        ("pending_review", None, False, 404),
+        ("active", "submitter", False, 409),
+        ("rejected", "submitter", False, 409),
+    ),
+)
+async def test_reviewer_rejection_commits_only_pending_submissions_with_audit(
+    initial_status: str, submitted_by: str | None, fail_audit: bool, error_status: int | None
+) -> None:
+    committed = SimpleNamespace(approval_status=initial_status, audit=None)
+    staged = SimpleNamespace(approval_status=initial_status, audit=None)
+
+    async def update(*, where, data):
+        staged.approval_status = data["approval_status"]
+        return staged
+
+    async def create(*, data):
+        if fail_audit:
+            raise RuntimeError("audit unavailable")
+        staged.audit = data
+
+    @asynccontextmanager
+    async def transaction():
+        yield SimpleNamespace(
+            execute_raw=AsyncMock(),
+            litellm_mcpservertable=SimpleNamespace(
+                find_unique=AsyncMock(
+                    return_value=SimpleNamespace(
+                        approval_status=initial_status,
+                        submitted_by=submitted_by,
+                        submitted_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    )
+                ),
+                update=update,
+            ),
+            litellm_auditlog=SimpleNamespace(create=create),
+        )
+        committed.approval_status = staged.approval_status
+        committed.audit = staged.audit
+
+    prisma = MagicMock(writer_db=SimpleNamespace(tx=transaction))
+    operation = reject_pending_mcp_submission(prisma, "server-1", actor="reviewer", review_notes="private")
+    if fail_audit:
+        with pytest.raises(RuntimeError, match="audit unavailable"):
+            await operation
+        assert committed.approval_status == "pending_review"
+        assert committed.audit is None
+    elif error_status is not None:
+        with pytest.raises(HTTPException) as error:
+            await operation
+        assert error.value.status_code == error_status
+        assert committed.approval_status == initial_status
+        assert committed.audit is None
+    else:
+        assert await operation == submitted_by
+        assert committed.approval_status == "rejected"
+        assert committed.audit["changed_by"] == "reviewer"
+        assert committed.audit["object_id"] == "server-1"
+        assert json.loads(committed.audit["before_value"]) == {"approval_status": "pending_review"}
+        assert json.loads(committed.audit["updated_values"]) == {"approval_status": "rejected"}
 
 
 @pytest.fixture(autouse=True)
