@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 import urllib.parse as urlparse
-from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -1034,17 +1034,9 @@ class ProxyInitializationHelpers:
 
     @staticmethod
     def _prometheus_callback_configured(litellm_settings: Mapping[str, object] | None) -> bool:
-        if litellm_settings is None:
-            return False
-        configured: Final = tuple(
-            litellm_settings.get(key) for key in ("callbacks", "success_callback", "failure_callback")
-        )
-        return any(
-            setting == "prometheus"
-            if isinstance(setting, str)
-            else isinstance(setting, Sequence) and "prometheus" in setting
-            for setting in configured
-        )
+        from litellm.proxy.prometheus_cleanup import prometheus_callback_configured
+
+        return prometheus_callback_configured(litellm_settings)
 
     @staticmethod
     def maybe_setup_prometheus_multiproc_dir(
@@ -1057,26 +1049,16 @@ class ProxyInitializationHelpers:
         with prometheus configured as a callback in config.yaml, or the separate metrics server (always, since
         callbacks may also be enabled from the DB after startup).
         """
-        import tempfile
+        from litellm.proxy.prometheus_cleanup import configured_directory, prepare_shared_directory, wipe_directory
 
-        from litellm.proxy.prometheus_cleanup import wipe_directory
-
-        configured_dir: Final = os.environ.get("PROMETHEUS_MULTIPROC_DIR") or os.environ.get("prometheus_multiproc_dir")
+        configured_dir: Final = configured_directory(os.environ)
         if prometheus_metrics_port is None and (
             num_workers <= 1 or not ProxyInitializationHelpers._prometheus_callback_configured(litellm_settings)
         ):
             if configured_dir:
                 wipe_directory(configured_dir)
             return None
-
-        multiproc_dir: Final = configured_dir or os.path.join(tempfile.gettempdir(), "litellm_prometheus_multiproc")
-        os.environ["PROMETHEUS_MULTIPROC_DIR"] = multiproc_dir
-
-        os.makedirs(multiproc_dir, exist_ok=True)
-        wipe_directory(multiproc_dir)
-        action: Final = "Using existing" if configured_dir else "Auto-created"
-        print_startup_message(f"LiteLLM: {action} PROMETHEUS_MULTIPROC_DIR={multiproc_dir}")
-        return multiproc_dir
+        return prepare_shared_directory(os.environ)
 
     _maybe_setup_prometheus_multiproc_dir = maybe_setup_prometheus_multiproc_dir
 
@@ -1591,6 +1573,7 @@ def run_server(
     from litellm.proxy.rust_forward.mode import (
         Mode,
         environment_error,
+        prepared_prometheus_multiproc_dir,
         private_listener,
         rust_forward_mode,
         stop_with_supervisor,
@@ -2103,7 +2086,9 @@ def run_server(
             return
 
         # Auto-create PROMETHEUS_MULTIPROC_DIR for multi-worker setups
-        prometheus_multiproc_dir: Final = ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+        prometheus_multiproc_dir: Final = prepared_prometheus_multiproc_dir(
+            forward_mode
+        ) or ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
             num_workers=num_workers,
             litellm_settings=litellm_settings if config else None,
             prometheus_metrics_port=prometheus_metrics_port,

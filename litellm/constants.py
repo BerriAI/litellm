@@ -1,5 +1,4 @@
 import os
-import re
 import sys
 from enum import Enum
 from types import MappingProxyType
@@ -29,7 +28,6 @@ DROP_UNSUPPORTED_PARAMS_HINT: Final = (
 MICROSOFT_365_COPILOT_DEFAULT_TOKEN_EXCHANGE_SCOPE: Final = "https://graph.microsoft.com/.default"
 # Replies depend on the caller's delegated identity, which response-cache keys do not include.
 RESPONSE_CACHE_EXCLUDED_PROVIDERS: Final = frozenset({"microsoft_365_copilot", "databricks_agent"})
-CLAUDE_CODE_PICKER_PATTERN: Final = re.compile(r"claude|anthropic", re.IGNORECASE)
 GATEWAY_CLIENT_HEADER: Final = "x-gateway-client"
 CONTROL_PLANE_FLEET_RECONCILE_SECONDS: Final = 5
 CONTROL_PLANE_FLEET_CONCURRENCY: Final = 4
@@ -471,6 +469,7 @@ OPENAI_LIVE_TERMINAL_RESPONSE_EVENT_TYPES: Final = frozenset(
 )
 REALTIME_SESSION_FAILURE_LOGGED_KEY: Final = "realtime_session_failure_logged"
 REALTIME_SESSION_ENDED_ABNORMALLY_KEY: Final = "realtime_session_ended_abnormally"
+REALTIME_SESSION_REFUSAL_KEY: Final = "realtime_session_refusal"
 
 # SSL/TLS cipher configuration for faster handshakes
 # Strategy: Strongly prefer fast modern ciphers, but allow fallback to commonly supported ones
@@ -773,6 +772,22 @@ ANTHROPIC_MESSAGES_STREAM_CLIENT_STALL_TIMEOUT_SECONDS: Final = get_env_float(
 ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS: Final = get_env_float(
     "ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS", 600.0
 )
+# Same bound for /v1/chat/completions streams the proxy keeps reading after the
+# client disconnects, so it can bill the provider's terminal usage. 0 disables
+# the drain: the request is billed on the chunks the client already received.
+CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS: Final = get_env_int("CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS", 100)
+# Wall-clock limit on one such drain. On expiry the request is billed on the chunks
+# read so far and the provider stream is closed, so a stalled upstream can't hold
+# a drain slot, its buffered chunks or the request's concurrency slot forever.
+CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS: Final = get_env_float(
+    "CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS", 600.0
+)
+# At shutdown the drains still running are stopped and bill the chunks they read. They get
+# at least this long to do it even when in-flight requests used up the shutdown budget.
+DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS: Final = 1.0
+# Bedrock keeps generating, and charging, after the proxy disconnects. A provider that stops when the
+# connection closes would generate the rest of the reply only because of the drain, so it is not drained.
+CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS: Final = frozenset({"bedrock"})
 RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS: Final = get_env_float(
     "RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS", 600.0
 )
@@ -1507,7 +1522,7 @@ WANDB_MODELS: Final[set[str]] = set(
     ]
 )
 
-modelscope_models: Final[set] = set(
+modelscope_models: Final[set[str]] = set(
     [
         # Qwen series models
         "Qwen/Qwen3-0.6B",
@@ -1753,6 +1768,7 @@ OLD_LITELLM_METADATA_FIELD: Final = "metadata"
 RETURN_RAW_MODEL_NAME_METADATA_KEY: Final = "_complexity_router_return_raw_model_name"
 SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY: Final = "_session_deployment_affinity_ttl"
 SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY: Final = "_session_deployment_affinity_conversation"
+SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY: Final = "_session_deployment_affinity_declined"
 REDACTED_HEADER_VALUE: Final = "***REDACTED***"
 OUTPUT_TOKEN_CEILING_PARAMS: Final = frozenset({"max_tokens", "max_completion_tokens", "max_output_tokens"})
 CLIENT_OUTPUT_CEILING_METADATA_KEY: Final = "_client_output_ceiling"
@@ -1810,6 +1826,7 @@ INVALID_API_KEY_ERROR_MESSAGE: Final = "Authentication Error, Invalid API key pr
 # provenance. Message text is caller-influenceable on other 401s, so it must not
 # be used to classify.
 INVALID_VIRTUAL_KEY_ERROR_MARKER: Final = "_litellm_invalid_virtual_key_error"
+AUTHENTICATION_FAILURE_MARKER: Final = "_litellm_authentication_failure"
 
 # Python garbage collection threshold configuration
 # Format: "gen0,gen1,gen2" e.g., "1000,50,50"

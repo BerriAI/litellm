@@ -936,37 +936,46 @@ class TestExecuteSessionOperationSurfacesTransportError:
         assert caught.value is signal
         transport.__aexit__.assert_awaited_once()
 
-    @pytest.mark.asyncio
     @patch("litellm.mcp_client.client.ClientSession")
-    async def test_session_and_termination_share_one_cleanup_deadline(self, session_class):
+    def test_session_and_termination_share_one_cleanup_deadline(self, session_class):
         self._make_session(session_class, AsyncMock(return_value=_initialized()))
-        deleting: Final = asyncio.Event()
+        loop: Final = AutojumpClockLoop()
 
-        async def close_session(*args):
-            await anyio.sleep(1)
+        async def scenario() -> None:
+            deleting: Final = asyncio.Event()
 
-        async def respond(request: httpx2.Request) -> httpx2.Response:
-            deleting.set()
-            await anyio.sleep_forever()
-            raise AssertionError("termination unexpectedly resumed")
+            async def close_session(*args):
+                await anyio.sleep(1)
 
-        client: Final = MCPClient(server_url="https://example.com/mcp")
-        http_client: Final = client._create_httpx_client_factory(transport=httpx2.MockTransport(respond))()
-        session_class.return_value.__aexit__ = AsyncMock(side_effect=close_session)
+            async def respond(request: httpx2.Request) -> httpx2.Response:
+                deleting.set()
+                await anyio.sleep_forever()
+                raise AssertionError("termination unexpectedly resumed")
 
-        async def close_transport(*args):
-            await http_client.delete(client.server_url)
+            client: Final = MCPClient(server_url="https://example.com/mcp")
+            http_client: Final = client._create_httpx_client_factory(transport=httpx2.MockTransport(respond))()
+            session_class.return_value.__aexit__ = AsyncMock(side_effect=close_session)
 
-        before: Final = anyio.current_time()
+            async def close_transport(*args):
+                await http_client.delete(client.server_url)
+
+            before: Final = anyio.current_time()
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await client._execute_session_operation(
+                        self._make_transport(close_transport),
+                        AsyncMock(return_value="completed"),
+                        http_client=http_client,
+                    )
+                assert deleting.is_set()
+                assert anyio.current_time() - before == pytest.approx(5)
+            finally:
+                await http_client.aclose()
+
         try:
-            with pytest.raises(asyncio.CancelledError):
-                await client._execute_session_operation(
-                    self._make_transport(close_transport), AsyncMock(return_value="completed"), http_client=http_client
-                )
-            assert deleting.is_set()
-            assert 4.8 <= anyio.current_time() - before < 5.8
+            loop.run_until_complete(scenario())
         finally:
-            await http_client.aclose()
+            loop.close()
 
 
 class TestMCPClientResolvedAuth:
@@ -4034,3 +4043,42 @@ async def test_a_skipped_validation_passes_the_upstreams_result_through_unchange
 
     assert isinstance(result, CallToolResult)
     assert result.structured_content == {"n": "not-an-integer"}
+
+
+@pytest.mark.asyncio
+async def test_mcp_http_headers_preserve_explicit_trace_context_and_skip_baggage() -> None:
+    from opentelemetry import baggage, context
+    from opentelemetry.context import Context as OtelContext
+    from opentelemetry.sdk.trace import TracerProvider
+
+    url: Final = "http://mcp.test/sse"
+    client: Final = MCPClient(url)
+    factory: Final = client._create_httpx_client_factory(transport=httpx2.MockTransport(lambda _: httpx2.Response(200)))
+    tracer: Final = TracerProvider().get_tracer("mcp-test")
+    foreign: Final = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+    token: Final = context.attach(baggage.set_baggage("private-key", "private-value", context=OtelContext()))
+    try:
+        async with factory() as http:
+            empty: Final = (await http.get(url)).request.headers
+            assert "traceparent" not in empty
+            with tracer.start_as_current_span("sse opener") as span:
+                generated: Final = (await http.get(url)).request.headers
+                current: Final = span.get_span_context()
+                parent: Final = f"00-{current.trace_id:032x}-{current.span_id:016x}-{current.trace_flags:02x}"
+                assert generated["traceparent"] == parent
+                assert "baggage" not in generated
+                configured: Final = (await http.get(url, headers={"tracestate": "vendor=configured"})).request.headers
+                assert configured["traceparent"] == parent
+                assert configured["tracestate"] == "vendor=configured"
+                headers: Final = [
+                    ("TraceParent", foreign),
+                    ("TraceState", "vendor=opaque"),
+                    ("X-Tag", "a"),
+                    ("X-Tag", "b"),
+                ]
+                explicit: Final = (await http.get(url, headers=headers)).request.headers
+                assert explicit.get_list("traceparent") == [foreign]
+                assert explicit["tracestate"] == "vendor=opaque"
+                assert explicit.get_list("x-tag") == ["a", "b"]
+    finally:
+        context.detach(token)
