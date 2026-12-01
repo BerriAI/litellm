@@ -1,6 +1,6 @@
-//! Anthropic Messages usage read into the quantities the pricing core bills. A port of main's
+//! Anthropic Messages usage read into the quantities the pricing core bills. A port of Python's
 //! `AnthropicConfig.calculate_usage` (`llms/anthropic/chat/transformation.py`) followed by `billed_usage` and
-//! `priced_usage` (`litellm_core_utils/llm_cost_calc`), the two steps every `/v1/messages` call priced on main went
+//! `priced_usage` (`litellm_core_utils/llm_cost_calc`), the two steps every `/v1/messages` call priced in Python went
 //! through, so one reader serves message bodies and streams alike
 
 use litellm_cost::call::{InferenceGeo, Speed};
@@ -20,11 +20,11 @@ pub(crate) struct Metered {
 /// What a caller of [`metered`] knows besides the usage object
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UsageContext {
-    /// The request asked for `speed: fast`, which main falls back to when the usage names no speed
+    /// The request asked for `speed: fast`, which Python falls back to when the usage names no speed
     pub(crate) requested_fast: bool,
 }
 
-/// What main prices outside the Rust token path, so a call whose answer uses it is left `Deferred`. Each variant
+/// What Python prices outside the Rust token path, so a call whose answer uses it is left `Deferred`. Each variant
 /// names both the answer that leaves a call unpriced ([`metered`]) and the request that can get such an answer
 /// ([`Unpriced::asked_by`]), so a caller that must know before the call reads the same rule. The route prices every
 /// usage it reads today, so there is none, and a new deferral does not compile until it names its request
@@ -58,7 +58,7 @@ pub(crate) fn searches(request: &Map<String, Value>) -> bool {
         .any(|kind| kind.starts_with("web_search_"))
 }
 
-/// The billed quantities of `usage`, or what in it main prices outside the Rust token path
+/// The billed quantities of `usage`, or what in it Python prices outside the Rust token path
 pub(crate) fn metered(usage: &MessagesUsage, context: UsageContext) -> Result<Metered, Unpriced> {
     let iterations = usage.iterations.as_deref().filter(|its| !its.is_empty());
     let counts = match iterations {

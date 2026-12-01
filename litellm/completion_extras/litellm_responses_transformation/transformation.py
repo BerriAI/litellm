@@ -1311,32 +1311,24 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         }
                     )
             elif role == "tool":
-                # Convert tool message to function call output format
-                # The Responses API expects 'output' to be a list with input_text/input_image types
-                # Using list format for consistency across text and multimodal content
-                tool_output: list[dict[str, object]]
+                tool_output: str | list[dict[str, object]]
                 if content is None:
-                    tool_output = []
-                elif isinstance(content, str):
-                    # Convert string to list with input_text
-                    tool_output = [{"type": "input_text", "text": content}]
+                    tool_output = ""
                 elif isinstance(content, list):
-                    # Transform list content to Responses API format
                     tool_output = self._convert_content_to_responses_format(
                         content,
-                        "user",  # Use "user" role to get input_* types
+                        "user",
                         drop_params=drop_params,
                         target_trims_breakpoints=target_trims_breakpoints,
                     )
                 else:
-                    # Fallback: convert unexpected types to input_text
-                    tool_output = [{"type": "input_text", "text": str(content)}]
+                    tool_output = content if isinstance(content, str) else str(content)
                 if tool_call_id in custom_tool_call_ids:
                     input_items.append(
                         ResponseCustomToolCallOutputParam(
                             type="custom_tool_call_output",
                             call_id=tool_call_id,
-                            output=content if isinstance(content, str) else tool_output,
+                            output=tool_output,
                         )
                     )
                 else:

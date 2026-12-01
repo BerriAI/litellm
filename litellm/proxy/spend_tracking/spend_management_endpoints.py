@@ -3168,16 +3168,32 @@ async def ui_view_spend_logs(
         total_is_capped: Final = raw_total > SPEND_LOGS_PAGINATION_COUNT_CAP
         total_records: Final = SPEND_LOGS_PAGINATION_COUNT_CAP if total_is_capped else raw_total
 
+        session_total_join: Final = (
+            f"""
+                LEFT JOIN LATERAL (
+                    SELECT SUM(spend) AS session_sort_spend
+                    FROM "LiteLLM_SpendLogs" AS session_calls
+                    WHERE session_calls.session_id = session_representatives.session_id
+                      AND session_calls.api_key = session_representatives.api_key
+                      {"AND session_calls.organization_id = ANY($1::text[])" if organization_ids is not None else ""}
+                ) AS session_totals ON session_representatives.session_id <> ''
+            """
+            if order_column == "spend"
+            else ""
+        )
+        session_order_expr: Final = (
+            "COALESCE(session_sort_spend, session_representatives.spend)" if session_total_join else _order_expr
+        )
         sql_query: Final = (
             f"""
-                SELECT * FROM (
+                SELECT session_representatives.* FROM (
                     SELECT DISTINCT ON ({_SESSION_GROUP_KEY_SQL})
                         {_SPEND_LOG_LIST_COLUMNS}
                     FROM "LiteLLM_SpendLogs"
                     WHERE {joined_conditions}
                     ORDER BY {_SESSION_GROUP_KEY_SQL}, {SESSION_REPRESENTATIVE_ORDER_SQL}
-                ) AS session_representatives
-                ORDER BY {exact_request_id_first}{_order_expr} {_sql_dir}{_nulls_clause}, request_id
+                ) AS session_representatives{session_total_join}
+                ORDER BY {exact_request_id_first}{session_order_expr} {_sql_dir}{_nulls_clause}, request_id
                 LIMIT ${p} OFFSET ${p + 1}
             """
             if session_grouping

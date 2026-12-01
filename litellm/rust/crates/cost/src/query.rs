@@ -75,7 +75,7 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 pub struct Header {
-    /// Model names to price under, in the order main tries them
+    /// Model names to price under, in the order Python tries them
     pub candidates: Vec<Candidate>,
     pub source: PriceSource,
     pub basis: Basis,
@@ -93,7 +93,7 @@ pub struct Candidate {
     pub provider: Provider,
 }
 
-/// The provider whose pricing rules apply, `custom_llm_provider` as main passes it to `cost_per_token`
+/// The provider whose pricing rules apply, `custom_llm_provider` as Python passes it to `cost_per_token`
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, strum::EnumString, strum::Display)]
 #[cfg_attr(feature = "serde", derive(serde_with::DeserializeFromStr))]
 pub enum Provider {
@@ -122,7 +122,7 @@ pub enum PriceSource {
     /// The first candidate the catalog has a row for
     Catalog,
     /// One row the caller resolved, priced under the first candidate's provider. `breakdown_by_name` is set for
-    /// `requested_model_info_override`, whose stored breakdown main reads off the row the candidate names instead
+    /// `requested_model_info_override`, whose stored breakdown Python reads off the row the candidate names instead
     Row {
         row: RowRef,
         #[cfg_attr(feature = "serde", serde(default))]
