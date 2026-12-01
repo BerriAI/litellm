@@ -278,6 +278,7 @@ def _conversations_until_the_cache_grows(send: TurnSender, attempts: int) -> tup
     return (turns, *_conversations_until_the_cache_grows(send, attempts - 1))
 
 
+@step("Add a prompt cache growth deployment for {backend.id} that calls {backend.litellm_params.model}")
 def register(proxy: ProxyClient, resources: ResourceManager, backend: Backend) -> str:
     model: Final = f"e2e-prompt-cache-growth-{backend.id}-{unique_marker()}"
     model_id: Final = proxy.create_model(model, backend.litellm_params)
