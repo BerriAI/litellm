@@ -102,13 +102,14 @@ describe('top', () => {
     expect((refused as ApiError).status).toBe(401);
   });
 
-  it('login::license_required', async () => {
+  it('login::no_license_controls', async () => {
     wire();
-    renderApp('/login');
+    const { container } = renderApp('/login');
     const section = await sectionOf('login', 'sso_redirect');
-    // Providers the license does not allow are not listed by the gateway, so none is offered.
+    // The gateway lists only the providers its license allows: the page has no control of its own to withhold.
     await waitFor(() => expect(within(section).queryAllByRole('link').length + within(section).queryAllByText(say('login.noProviders')).length).toBeGreaterThan(0));
-    expect(entryOf('login').gated).toEqual(['saml_sso', 'org_idp']);
+    expect(container.querySelectorAll('[data-gated]')).toHaveLength(0);
+    expect(entryOf('login').gated).toEqual([]);
   });
 
   it('login::axe_has_no_serious_or_critical_violations', async () => {

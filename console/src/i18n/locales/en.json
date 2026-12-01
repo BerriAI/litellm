@@ -346,5 +346,13 @@
   "pages.telemetry.flag_gated_switch_and_report_preview": "Flag gated switch and report preview",
   "pages.playground.chat_compare_agent_builder_compliance_systemone": "Chat compare agent builder compliance systemone",
   "pages.playground.endpoint_matrix_chat_responses_messages_images_audio_embeddings_realtime": "Endpoint matrix chat responses messages images audio embeddings realtime",
-  "pages.playground.attach_mcp_vector_guardrail_policy": "Attach mcp vector guardrail policy"
+  "pages.playground.attach_mcp_vector_guardrail_policy": "Attach mcp vector guardrail policy",
+  "kit.created": "Created.",
+  "kit.refusedField": "The gateway refused the field: {{path}}",
+  "fields.kind": "Kind",
+  "fields.credential_id": "Credential (optional)",
+  "fields.event": "Event",
+  "fields.enabled": "Enabled",
+  "fields.template": "Template",
+  "fields.settings": "Settings (JSON)"
 }

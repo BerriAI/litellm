@@ -68,6 +68,8 @@ export interface SettingPanel {
   method?: 'PUT' | 'PATCH';
   /** The reply field that holds the document. */
   value?: string;
+  /** The reply field that holds the version, sent as `If-Match` when the reply has no ETag. */
+  version?: string;
   needs?: string;
   widens?: string;
 }
@@ -92,7 +94,20 @@ export interface UploadPanel {
   widens?: string;
 }
 
-export type Panel = ListPanel | FormPanel | SettingPanel | UnavailablePanel | NotePanel | UploadPanel;
+/** The destination form of integrations: generated from the schema each kind publishes. */
+export interface IntegrationFormPanel {
+  kind: 'integration_form';
+  needs?: string;
+}
+
+export type Panel =
+  | ListPanel
+  | FormPanel
+  | SettingPanel
+  | UnavailablePanel
+  | NotePanel
+  | UploadPanel
+  | IntegrationFormPanel;
 
 export type PageSpec = Readonly<Record<string, Panel | readonly Panel[]>>;
 

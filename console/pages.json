@@ -5,10 +5,7 @@
       "path": "/login",
       "group": "top",
       "requires": [],
-      "gated": [
-        "saml_sso",
-        "org_idp"
-      ],
+      "gated": [],
       "functions": [
         "local_login",
         "sso_redirect",
@@ -264,10 +261,7 @@
       "requires": [
         "keys:read"
       ],
-      "gated": [
-        "scoped_guardrails",
-        "scoped_callbacks"
-      ],
+      "gated": [],
       "functions": [
         "list_filter_search",
         "create_incl_service_account_and_agent_key",
@@ -346,9 +340,7 @@
       "requires": [
         "projects:read"
       ],
-      "gated": [
-        "projects"
-      ],
+      "gated": [],
       "functions": [
         "crud",
         "project_keys",
@@ -381,9 +373,7 @@
       "requires": [
         "teams:read"
       ],
-      "gated": [
-        "scoped_callbacks"
-      ],
+      "gated": [],
       "functions": [
         "crud",
         "members_incl_bulk",
@@ -435,7 +425,6 @@
         "identity_providers:read"
       ],
       "gated": [
-        "saml_sso",
         "org_idp",
         "scoped_ip_allowlist",
         "scim",
@@ -637,12 +626,6 @@
       ],
       "gated": [
         "scoped_callbacks",
-        "callback.gcs_bucket",
-        "callback.azure_blob",
-        "callback.gcs_pubsub",
-        "alert.pagerduty",
-        "alert.email_sendgrid",
-        "alert.email_resend",
         "email_branding"
       ],
       "functions": [

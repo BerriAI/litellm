@@ -12,7 +12,10 @@ async fn admin_panel_vitest_suite_passes_against_a_real_gateway() {
         "console_pages::admin_panel",
         "src/pages/adminPanel.test.tsx",
         &["admin-panel"],
-        &[],
+        &[
+            "pages_admin_panel::secret_values_never_render_in_any_tab",
+            "pages_admin_panel::scim_token_plaintext_is_shown_once_and_not_after_reload",
+        ],
     )
     .await;
 }

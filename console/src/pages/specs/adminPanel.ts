@@ -32,11 +32,11 @@ export const adminPanelSpecs: Readonly<Record<string, PageSpec>> = {
       ],
     }),
     platform_ip_allowlist_with_lockout_confirmation: [
-      setting(AUTH, { method: 'PATCH', needs: 'auth_settings:write', widens: 'scoped_ip_allowlist' }),
+      setting(AUTH, { method: 'PATCH', value: 'settings', version: 'version', needs: 'auth_settings:write', widens: 'scoped_ip_allowlist' }),
       unavailable('lockout confirmation: a write that excludes the caller IP needs the confirm round trip'),
     ],
-    login_throttle_and_password_policy: setting(AUTH, { method: 'PATCH', needs: 'auth_settings:write' }),
-    session_limits: setting(AUTH, { method: 'PATCH', needs: 'auth_settings:write' }),
+    login_throttle_and_password_policy: setting(AUTH, { method: 'PATCH', value: 'settings', version: 'version', needs: 'auth_settings:write' }),
+    session_limits: setting(AUTH, { method: 'PATCH', value: 'settings', version: 'version', needs: 'auth_settings:write' }),
     scim_tokens_shown_once: list(`${IDP}/{idp_id}/scim-tokens`, {
       create: {
         method: 'POST',
@@ -78,8 +78,8 @@ export const adminPanelSpecs: Readonly<Record<string, PageSpec>> = {
     default_language: setting('/admin/v1/ui-settings', { value: 'value', needs: 'ui_settings:write', widens: 'ui_customization' }),
     body_mode_retention_redaction: setting('/admin/v1/settings/request-logging', { value: 'value', needs: 'settings:write' }),
     org_and_team_overrides_only_tighten: [
-      setting('/admin/v1/orgs/{org_id}/logging-policy', { needs: 'settings:write' }),
-      setting('/admin/v1/teams/{team_id}/logging-policy', { needs: 'settings:write' }),
+      setting('/admin/v1/orgs/{org_id}/logging-policy', { value: 'policy', needs: 'settings:write' }),
+      setting('/admin/v1/teams/{team_id}/logging-policy', { value: 'policy', needs: 'settings:write' }),
     ],
     read_only_status_and_test: unavailable('/admin/v1/system/secret-backends'),
     plugin_list_and_enable: unavailable('/admin/v1/ui-plugins'),
