@@ -204,7 +204,7 @@ impl AdminRig {
             Authenticator::new(
                 PgPrincipalRepo::new(&base.pools),
                 limiter,
-                snapshot,
+                snapshot.clone(),
                 SystemClock,
                 UlidGen,
                 AuthConfig {
@@ -413,7 +413,12 @@ impl AdminRig {
             )),
             public_edge.clone(),
         );
-        let ops_routes = super::admin_ops::routes(&base, admin_auth.clone(), public_edge.clone());
+        let ops_routes = super::admin_ops::routes(
+            &base,
+            snapshot,
+            admin_auth.clone(),
+            public_edge.clone(),
+        );
         let app = admin_router(state)
             .merge(me_routes)
             .merge(ops_routes)

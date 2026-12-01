@@ -466,6 +466,12 @@ fn self_service_allows(
         },
         Action::Read(AdminResource::UserIdentities | AdminResource::Sessions)
         | Action::Write(AdminResource::Sessions) => own,
+        // Design §8.11.1: `me/provider-connections` is "已登录即可 | 自己": every console session
+        // manages the connections it owns, whatever roles it holds. Keys and external callers never.
+        Action::Read(AdminResource::ProviderConnections)
+        | Action::Write(AdminResource::ProviderConnections) => {
+            own && matches!(caller, Caller::Session { .. })
+        }
         Action::ManageOwnMcpCredential => own,
         Action::Inference
         | Action::Mcp
