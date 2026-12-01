@@ -389,6 +389,20 @@ gateway:
   metricsServer:
     enabled: false
     port: 4001
+    # Probes for the `metrics` sidecar. Set one to null to omit it, e.g.
+    # readinessProbe: null keeps a sidecar failure from taking the pod out of
+    # its Services while the proxy container is still serving. Helm merges
+    # overrides into these maps, so switching a probe to another handler
+    # means nulling the default one, e.g. tcpSocket: null next to httpGet.
+    readinessProbe:
+      tcpSocket:
+        port: metrics
+      periodSeconds: 10
+    livenessProbe:
+      tcpSocket:
+        port: metrics
+      periodSeconds: 15
+      failureThreshold: 6
     resources:
       requests:
         cpu: 50m
