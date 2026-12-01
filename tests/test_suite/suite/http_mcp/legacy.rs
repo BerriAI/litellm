@@ -496,6 +496,33 @@ mod across_instances {
     }
 
     #[tokio::test]
+    async fn holder_refuses_a_forward_resolved_at_another_permission_generation() {
+        let nodes = two_nodes("http_mcp_legacy_holder_checks_generation").await;
+        let (mut stream, _buffer, endpoint) = open(&nodes.a, "good-a").await;
+        let sid = session_of(&endpoint);
+        let record = nodes.sessions.load(&sid).await.unwrap().unwrap();
+        // Owner and principal are the stream's own; only the generation differs. The receiving
+        // side's record check is bypassed, so the holder's own comparison is what refuses.
+        nodes
+            .events
+            .publish_instance(
+                &nodes.a_instance,
+                &InstanceMsg::LegacyMessage {
+                    sid,
+                    sender: LegacySender {
+                        owner: record.owner_fp.clone(),
+                        principal_ref: record.principal_ref.clone(),
+                        generation: record.config_generation + 1,
+                    },
+                    body: rpc_body(1, "tools/list", json!({})),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(stream_ends(&mut stream).await, "the stale session is ended");
+    }
+
+    #[tokio::test]
     async fn message_after_terminate_is_refused_locally_and_remotely() {
         let nodes = two_nodes("http_mcp_legacy_terminated").await;
         let (_stream, _buffer, endpoint) = open(&nodes.a, "good-a").await;
