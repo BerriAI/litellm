@@ -4158,6 +4158,8 @@ dependencies = [
  "litellm-env",
  "litellm-error",
  "litellm-redaction",
+ "litellm-tracing",
+ "parking_lot",
  "rand 0.8.7",
  "regex",
  "rstest",

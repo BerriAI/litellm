@@ -5623,21 +5623,6 @@ source = { editable = "litellm/packaging/litellm-proxy" }
 name = "litellm-proxy-extras"
 version = "0.4.123"
 source = { editable = "litellm/proxy-extras" }
-dependencies = [
-    { name = "cryptography" },
-    { name = "psycopg" },
-    { name = "psycopg-binary" },
-    { name = "pydantic-core", version = "2.46.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
-    { name = "pydantic-core", version = "2.50.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "cryptography", specifier = ">=49.0.0,<51.0" },
-    { name = "psycopg", specifier = ">=3.2,<4.0" },
-    { name = "psycopg-binary", specifier = ">=3.2,<4.0" },
-    { name = "pydantic-core", specifier = ">=2,<3" },
-]
 
 [[package]]
 name = "llm-sandbox"

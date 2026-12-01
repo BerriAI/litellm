@@ -39,6 +39,18 @@ pub trait Connector: Sync {
     ) -> impl Future<Output = Result<Self::Session, DbError>> + Send;
 }
 
+/// A connector that can also reach the server's maintenance databases, to create the one it targets.
+pub trait Maintenance: Connector {
+    /// The database the coordinator and writer connect to.
+    fn database(&self) -> &str;
+
+    /// A session on `database` of the same server, with the same credentials.
+    fn maintenance(
+        &self,
+        database: &str,
+    ) -> impl Future<Output = Result<Self::Session, DbError>> + Send;
+}
+
 /// Startup settings that mark the writer's session. The unique search path lets the engine notice a pooler that
 /// dropped them, and the application name lets the coordinator cancel the writer's statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +99,12 @@ pub enum SqlState {
     FeatureNotSupported,
     #[strum(serialize = "3D000")]
     InvalidCatalogName,
+    #[strum(serialize = "42501")]
+    InsufficientPrivilege,
+    #[strum(serialize = "42P04")]
+    DuplicateDatabase,
+    #[strum(serialize = "23505")]
+    UniqueViolation,
     #[strum(default, transparent)]
     Other(String),
 }

@@ -21,7 +21,6 @@ from urllib.parse import urlsplit, urlunsplit
 import psycopg
 import pytest
 from litellm_proxy_extras import sql_migrations
-from litellm_proxy_extras.sql_migrations import recover
 from litellm_proxy_extras.utils import ProxyExtrasDBManager
 from psycopg import sql
 from psycopg.rows import class_row
@@ -235,8 +234,14 @@ def _leave_the_tool_index_migration_unfinished(database_url: str, checksum: str)
         )
 
 
-def _recover_tool_index_migration(database_url: str) -> bool:
-    return recover(database_url, PACKAGE / "migrations", TOOL_INDEX_MIGRATION, None)
+def _startup(database_url: str, migrations: Path) -> bool:
+    return sql_migrations.setup(
+        database_url,
+        None,
+        migrations,
+        replica_identity=False,
+        build_indexes=False,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -448,33 +453,33 @@ def test_a_failed_call_id_ledger_row_from_a_v1_103_boot_is_rolled_back_and_the_i
     assert rows == [(False, True), (True, False)], rows
 
 
-@requires_db
-@pytest.mark.parametrize(
-    "checksum,use_v2_migration_job,expected",
-    (
-        (hashlib.sha256(ORIGINAL_MIGRATION_SQL[TOOL_INDEX_MIGRATION].encode()).hexdigest(), True, True),
-        (hashlib.sha256(b"unrelated checksum").hexdigest(), False, False),
-    ),
-    ids=("shipped-checksum", "unrelated-checksum"),
-)
-def test_tool_index_recovery_accepts_only_the_shipped_checksum(
-    scratch_database: str, checksum: str, use_v2_migration_job: bool, expected: bool
-) -> None:
-    _leave_the_tool_index_migration_unfinished(scratch_database, checksum)
-
-    recovered: Final = (
-        ProxyExtrasDBManager.run_migration_job()
-        if use_v2_migration_job
-        else _recover_tool_index_migration(scratch_database)
-    )
-
-    assert recovered is expected
-    with psycopg.connect(scratch_database) as conn:
-        row: Final = conn.execute(
+def _tool_index_row(database_url: str) -> tuple[str, bool] | None:
+    with psycopg.connect(database_url) as conn:
+        return conn.execute(
             "SELECT checksum, finished_at IS NOT NULL FROM _prisma_migrations WHERE migration_name = %s",
             (TOOL_INDEX_MIGRATION,),
         ).fetchone()
-    assert row == (checksum, expected)
+
+
+@requires_db
+def test_tool_index_recovery_accepts_the_shipped_checksum(scratch_database: str) -> None:
+    checksum: Final = hashlib.sha256(ORIGINAL_MIGRATION_SQL[TOOL_INDEX_MIGRATION].encode()).hexdigest()
+    _leave_the_tool_index_migration_unfinished(scratch_database, checksum)
+
+    assert ProxyExtrasDBManager.run_migration_job() is True
+
+    assert _tool_index_row(scratch_database) == (checksum, True)
+
+
+@requires_db
+def test_tool_index_recovery_stops_startup_for_an_unrelated_checksum(scratch_database: str) -> None:
+    checksum: Final = hashlib.sha256(b"unrelated checksum").hexdigest()
+    _leave_the_tool_index_migration_unfinished(scratch_database, checksum)
+
+    with pytest.raises(RuntimeError, match="could not be verified"):
+        _startup(scratch_database, PACKAGE / "migrations")
+
+    assert _tool_index_row(scratch_database) == (checksum, False)
 
 
 def _fail_the_tool_index_migration(database_url: str, checksum: str) -> None:
@@ -522,7 +527,8 @@ def test_a_failed_tool_index_run_of_the_shipped_file_is_rolled_back_and_its_inde
 def test_a_failed_tool_index_row_with_an_unknown_checksum_is_left_for_the_operator(scratch_database: str) -> None:
     _fail_the_tool_index_migration(scratch_database, hashlib.sha256(b"unrelated checksum").hexdigest())
 
-    assert not recover(scratch_database, PACKAGE / "migrations", TOOL_INDEX_MIGRATION, None)
+    with pytest.raises(RuntimeError, match="could not be verified"):
+        _startup(scratch_database, PACKAGE / "migrations")
 
     assert _ledger(scratch_database)[TOOL_INDEX_MIGRATION] == (False, False)
 
@@ -536,18 +542,10 @@ def test_a_failed_row_whose_migration_still_runs_sql_in_this_build_is_left_for_t
     still_building.parent.mkdir(parents=True)
     still_building.write_text(ORIGINAL_MIGRATION_SQL[CALL_ID_INDEX_MIGRATION])
 
-    assert not recover(partitioned_database, still_building.parents[1], CALL_ID_INDEX_MIGRATION, None)
+    with pytest.raises(RuntimeError, match="could not be verified"):
+        _startup(partitioned_database, still_building.parents[1])
 
     assert _ledger(partitioned_database)[CALL_ID_INDEX_MIGRATION] == (False, False)
-
-
-@requires_db
-def test_a_migration_without_a_failed_row_is_not_touched(partitioned_database: str) -> None:
-    before: Final = _ledger(partitioned_database)
-
-    recover(partitioned_database, PACKAGE / "migrations", CALL_ID_INDEX_MIGRATION, None)
-
-    assert _ledger(partitioned_database) == before
 
 
 def _ledger_rows(database_url: str, migration: str) -> list[tuple[bool, bool]]:
@@ -951,9 +949,7 @@ def test_inserts_keep_flowing_while_the_partition_indexes_build(partitioned_data
     outcome: Final[list[bool]] = []  # mutable-ok: the builder thread hands its result back through it
     with psycopg.connect(partitioned_database) as writer:
         _insert_spend_log(writer, "LiteLLM_SpendLogs_p2026_08-open", "2026-08-15", table="LiteLLM_SpendLogs_p2026_08")
-        builder_thread: Final = threading.Thread(
-            target=lambda: outcome.append(_build(partitioned_database))
-        )
+        builder_thread: Final = threading.Thread(target=lambda: outcome.append(_build(partitioned_database)))
         builder_thread.start()
         try:
             _wait_until_the_build_is_waiting(partitioned_database)
@@ -996,9 +992,7 @@ def test_inserts_are_never_held_back_while_the_parent_index_waits_for_an_open_wr
     outcome: Final[list[bool]] = []  # mutable-ok: the builder thread hands its result back through it
     with psycopg.connect(partitioned_database) as writer:
         _insert_spend_log(writer, "parent-index-lock-owner", "2026-08-15")
-        builder_thread: Final = threading.Thread(
-            target=lambda: outcome.append(_build(partitioned_database))
-        )
+        builder_thread: Final = threading.Thread(target=lambda: outcome.append(_build(partitioned_database)))
         builder_thread.start()
         try:
             assert _wait_for_blocked_ddl(partitioned_database, "%CREATE INDEX%ON ONLY%")
@@ -1043,9 +1037,7 @@ def test_inserts_are_never_held_back_while_attach_partition_waits_for_a_reader_o
                 (reader_pid, f'"{child_index}"'),
             ).fetchone()
         assert child_lock is not None
-        builder_thread: Final = threading.Thread(
-            target=lambda: outcome.append(_build(partitioned_database))
-        )
+        builder_thread: Final = threading.Thread(target=lambda: outcome.append(_build(partitioned_database)))
         builder_thread.start()
         try:
             assert _wait_for_blocked_ddl(partitioned_database, "%ATTACH PARTITION%")
@@ -1118,9 +1110,7 @@ def test_a_different_partial_predicate_is_not_adopted(scratch_database: str, def
 def test_a_pending_migration_upgrade_keeps_the_partial_workaround_index(
     scratch_database: str,
 ) -> None:
-    original: Final = _create_index(
-        scratch_database, END_USER_INDEX, END_USER_TABLE, END_USER_DEFINITION
-    )
+    original: Final = _create_index(scratch_database, END_USER_INDEX, END_USER_TABLE, END_USER_DEFINITION)
     assert ProxyExtrasDBManager.setup_database() is True
     _assert_no_pending_migrations(scratch_database)
     assert _index_oids(scratch_database, END_USER_TABLE)[END_USER_INDEX] == original
@@ -1144,11 +1134,7 @@ def test_end_user_writes_continue_while_the_partial_index_build_waits(scratch_da
     outcome: Final[queue.Queue[bool]] = queue.Queue()
     with psycopg.connect(scratch_database) as writer:
         writer.execute("INSERT INTO \"LiteLLM_EndUserTable\" (user_id) VALUES ('open-writer')")
-        builder: Final = threading.Thread(
-            target=lambda: outcome.put(
-                _build(scratch_database)
-            )
-        )
+        builder: Final = threading.Thread(target=lambda: outcome.put(_build(scratch_database)))
         builder.start()
         try:
             _wait_until_the_build_is_waiting(scratch_database)
@@ -1427,7 +1413,7 @@ def test_the_dry_run_applies_every_pending_migration_in_order_and_rolls_all_of_i
     finished: Final = {name for name, (done, rolled_back) in ledger_before.items() if done and not rolled_back}
     pending: Final = sorted(p.name for p in (PACKAGE / "migrations").iterdir() if p.is_dir() and p.name not in finished)
 
-    ok, report = sql_migrations.dry_run(scratch_database, PACKAGE / "migrations", 600)
+    ok, report = sql_migrations.dry_run(scratch_database, PACKAGE / "migrations")
 
     assert ok is True, report
     assert len(pending) > 1

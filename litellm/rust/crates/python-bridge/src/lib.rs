@@ -108,8 +108,7 @@ mod _native {
     use crate::migrations::{
         RustMigrationError, migration_apply_replica_identity_full,
         migration_build_request_log_indexes, migration_deploy, migration_dry_run,
-        migration_is_inert, migration_newer_than_build, migration_recover,
-        migration_repair_invalid_indexes, migration_request_log_indexes, migration_resolve,
+        migration_repair_invalid_indexes, migration_request_log_indexes, migration_setup,
     };
     #[pymodule_export]
     use crate::model_cost::{
@@ -400,12 +399,9 @@ mod tests {
                 "migration_build_request_log_indexes",
                 "migration_deploy",
                 "migration_dry_run",
-                "migration_is_inert",
-                "migration_newer_than_build",
-                "migration_recover",
                 "migration_repair_invalid_indexes",
                 "migration_request_log_indexes",
-                "migration_resolve",
+                "migration_setup",
             ];
             #[cfg(feature = "huggingface")]
             expected.push("HuggingFaceEncoding");

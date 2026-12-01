@@ -235,7 +235,6 @@ def create_migration(
         _check_branch_freshness(root_dir, base_branch)
 
     import testing.postgresql
-    from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout
     from litellm_proxy_extras.sql_migrations import deploy
 
     try:
@@ -246,7 +245,7 @@ def create_migration(
         with testing.postgresql.Postgresql() as postgresql:
             db_url = postgresql.url()
 
-            deploy(db_url, migrations_dir, prisma_migrate_deploy_timeout())
+            deploy(db_url, migrations_dir)
 
             # Generate diff between current database and schema
             result = subprocess.run(

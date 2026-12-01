@@ -54,32 +54,26 @@ def migration_deploy(
     database_url: str,
     direct_url: str | None,
     migrations_dir: str,
-    timeout: float,
-    lock_timeout: float,
     client_identity: NativeClientIdentity | None = None,
 ) -> int: ...
-def migration_resolve(
+def migration_setup(
     database_url: str,
     direct_url: str | None,
     migrations_dir: str,
-    name: str,
-    applied: bool,
-    attempt: str | None,
-    lock_timeout: float,
+    replica_identity: bool,
+    build_indexes: bool,
     client_identity: NativeClientIdentity | None = None,
-) -> None: ...
+) -> bool: ...
 def migration_dry_run(
     database_url: str,
     direct_url: str | None,
     migrations_dir: str,
-    timeout: float,
     client_identity: NativeClientIdentity | None = None,
 ) -> tuple[bool, str]: ...
 def migration_request_log_indexes() -> list[tuple[str, str, str, bool]]: ...
 def migration_build_request_log_indexes(
     database_url: str,
     direct_url: str | None,
-    data_check_timeout: float,
     client_identity: NativeClientIdentity | None = None,
 ) -> bool: ...
 def migration_repair_invalid_indexes(
@@ -91,18 +85,6 @@ def migration_repair_invalid_indexes(
 def migration_apply_replica_identity_full(
     database_url: str,
     direct_url: str | None,
-    timeout: float,
-    client_identity: NativeClientIdentity | None = None,
-) -> bool: ...
-def migration_newer_than_build(bundled: Sequence[str], finished: Sequence[str]) -> list[str]: ...
-def migration_is_inert(sql: str) -> bool: ...
-def migration_recover(
-    database_url: str,
-    direct_url: str | None,
-    migrations_dir: str,
-    name: str,
-    started_at: str | None,
-    lock_timeout: float,
     client_identity: NativeClientIdentity | None = None,
 ) -> bool: ...
 
@@ -2969,12 +2951,9 @@ __all__ = [
     "migration_build_request_log_indexes",
     "migration_deploy",
     "migration_dry_run",
-    "migration_is_inert",
-    "migration_newer_than_build",
-    "migration_recover",
     "migration_repair_invalid_indexes",
     "migration_request_log_indexes",
-    "migration_resolve",
+    "migration_setup",
     "native_redis_breaker_states",
     "ocr",
     "ocr_health_check_document",

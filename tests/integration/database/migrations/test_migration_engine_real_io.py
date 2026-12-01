@@ -14,7 +14,6 @@ from tests.integration._support.database import read_rows
 from tests.integration._support.timing import assert_enforced_within
 from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
-TIMEOUT: Final = 60.0
 CANCEL_SLACK_SECONDS: Final = 15.0
 FAILURE: Final = TypeAdapter(tuple[str, str, str | None, str | None, str | None, str | None, str | None])
 
@@ -24,8 +23,8 @@ def write(directory: Path, name: str, sql: str) -> None:
     (directory / name / "migration.sql").write_text(sql)
 
 
-def deploy(directory: Path, *, timeout: float = TIMEOUT, url: str | None = None) -> int:
-    return _native.migration_deploy(url or os.environ["DATABASE_URL"], None, str(directory), timeout, TIMEOUT)
+def deploy(directory: Path, *, url: str | None = None) -> int:
+    return _native.migration_deploy(url or os.environ["DATABASE_URL"], None, str(directory))
 
 
 def test_applies_migrations_once_and_records_the_prisma_history(tmp_path: Path) -> None:
@@ -80,7 +79,7 @@ def test_refuses_a_setting_the_connection_cannot_enforce_before_connecting(tmp_p
     assert read_rows("SELECT to_regclass('_prisma_migrations')::text AS ledger", ()) == [{"ledger": None}]
 
 
-def test_the_deadline_cancels_a_statement_on_the_server(tmp_path: Path) -> None:
+def test_the_deadline_cancels_a_statement_on_the_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     write(tmp_path, "010_t", "CREATE TABLE t (c int);")
     deploy(tmp_path)
     write(tmp_path, "020_t_c_idx", "CREATE INDEX CONCURRENTLY t_c_idx ON t (c);")
@@ -88,8 +87,9 @@ def test_the_deadline_cancels_a_statement_on_the_server(tmp_path: Path) -> None:
     with psycopg.connect(os.environ["DATABASE_URL"]) as holder:
         holder.execute("LOCK TABLE t IN SHARE UPDATE EXCLUSIVE MODE")
         started: Final = time.monotonic()
+        monkeypatch.setenv("LITELLM_PRISMA_MIGRATE_DEPLOY_TIMEOUT", "3")
         with pytest.raises(_native.RustMigrationError) as failure:
-            deploy(tmp_path, timeout=3)
+            deploy(tmp_path)
         elapsed: Final = time.monotonic() - started
 
     kind, _, migration, sqlstate, _, _, _ = FAILURE.validate_python(failure.value.args)
@@ -109,7 +109,7 @@ def test_migrating_leaves_the_process_free_to_fork_its_workers(tmp_path: Path) -
     script: Final = (
         "from litellm.rust_bridge import _native\n"
         "_native.reserve_process_for_forking()\n"
-        f"applied = _native.migration_deploy({os.environ['DATABASE_URL']!r}, None, {str(tmp_path)!r}, 60, 60)\n"
+        f"applied = _native.migration_deploy({os.environ['DATABASE_URL']!r}, None, {str(tmp_path)!r})\n"
         "print(applied, _native.process_state_started())\n"
     )
 

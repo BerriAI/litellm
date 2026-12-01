@@ -1,13 +1,13 @@
-//! Runs the PostgreSQL migration engine for the proxy and its migration job. Rust resolves the URLs and connects
-//! with SQLx itself, so Python passes settings, never a connection. The engine runs on a runtime that lives only
+//! Runs the PostgreSQL migration engine for the proxy and its migration job. Rust resolves the URLs, reads the
+//! timeouts from the environment and connects with SQLx itself, so Python passes settings, never a connection. The engine runs on a runtime that lives only
 //! for the call, so the proxy can still fork its workers after migrating at startup.
 
 use std::{future::Future, path::PathBuf, time::Duration};
 
 use litellm_db::ClientIdentity;
 use litellm_db_migrate::{
-    BuildSettings, Error, PrismaFolder, REQUEST_LOG_INDEXES, Resolution, SqlxConnector, Target,
-    policy,
+    BuildSettings, Error, PrismaFolder, REQUEST_LOG_INDEXES, SqlxConnector, Startup, Target,
+    Timeouts,
 };
 use litellm_db_resolve::{Limits, Overlay, Rule, WRITER_URL};
 use litellm_env::ProcessEnvironment;
@@ -50,6 +50,8 @@ enum Kind {
     MigrationFailed,
     #[strum(serialize = "history")]
     History,
+    #[strum(serialize = "startup")]
+    Startup,
 }
 
 /// Facts Python reads from a failure: the migration, its SQLSTATE, and the start time and logs of an unfinished attempt.
@@ -100,6 +102,12 @@ fn migration_failure(error: Error, database: Option<String>) -> PyErr {
             ),
         ),
         Error::MissingIndex { .. } | Error::Ledger(_) | Error::Query(_) => (Kind::History, none()),
+        Error::BaselineRequired { .. }
+        | Error::UnverifiedCompletion { .. }
+        | Error::PermissionDenied { .. }
+        | Error::Unrecoverable { .. }
+        | Error::NoProgress { .. }
+        | Error::CreateDatabase { .. } => (Kind::Startup, none()),
     };
     let kind: &'static str = kind.into();
     let (migration, sqlstate, started_at, logs) = facts;
@@ -211,19 +219,17 @@ where
 
 /// Applies the migrations in `migrations_dir` that history does not record as finished, returning how many ran.
 #[pyfunction]
-#[pyo3(signature = (database_url, direct_url, migrations_dir, timeout, lock_timeout, client_identity=None))]
+#[pyo3(signature = (database_url, direct_url, migrations_dir, client_identity=None))]
 pub(crate) fn migration_deploy(
     py: Python<'_>,
     database_url: String,
     direct_url: Option<String>,
     migrations_dir: PathBuf,
-    timeout: f64,
-    lock_timeout: f64,
     #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
         ClientIdentity,
     >,
 ) -> PyResult<usize> {
-    let (timeout, lock_timeout) = (seconds(timeout)?, seconds(lock_timeout)?);
+    let timeouts = Timeouts::from_env(&ProcessEnvironment);
     let database = Database {
         url: database_url,
         direct_url,
@@ -233,115 +239,75 @@ pub(crate) fn migration_deploy(
         let (connector, schema, database_name) = database.connect().await?;
         let target = Target {
             schema: &schema,
-            lock_timeout,
+            lock_timeout: timeouts.lock,
         };
-        litellm_db_migrate::deploy(&connector, &PrismaFolder(&migrations_dir), &target, timeout)
+        litellm_db_migrate::deploy(
+            &connector,
+            &PrismaFolder(&migrations_dir),
+            &target,
+            timeouts.deploy,
+        )
+        .await
+        .map_err(|error| Failure::Engine(error, Some(database_name)))
+    })
+}
+
+/// The whole startup migration: warns about a newer build, creates a missing database, deploys with retries and
+/// recovery, repairs invalid indexes, then sets REPLICA IDENTITY FULL when `replica_identity` is set and builds the
+/// request-log indexes when `build_indexes` is set. Whether the post-deploy steps all succeeded.
+#[pyfunction]
+#[pyo3(signature = (
+    database_url, direct_url, migrations_dir, replica_identity, build_indexes, client_identity=None,
+))]
+pub(crate) fn migration_setup(
+    py: Python<'_>,
+    database_url: String,
+    direct_url: Option<String>,
+    migrations_dir: PathBuf,
+    replica_identity: bool,
+    build_indexes: bool,
+    #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
+        ClientIdentity,
+    >,
+) -> PyResult<bool> {
+    let timeouts = Timeouts::from_env(&ProcessEnvironment);
+    let database = Database {
+        url: database_url,
+        direct_url,
+        client_identity,
+    };
+    run(py, async move {
+        let (connector, schema, database_name) = database.connect().await?;
+        let startup = Startup {
+            replica_identity_timeout: replica_identity.then_some(timeouts.replica_identity),
+            index_build: build_indexes.then(|| BuildSettings::new(timeouts.data_check)),
+            ..Startup::new(
+                Target {
+                    schema: &schema,
+                    lock_timeout: timeouts.lock,
+                },
+                timeouts.deploy,
+            )
+        };
+        litellm_db_migrate::run_startup(&connector, &PrismaFolder(&migrations_dir), &startup)
             .await
             .map_err(|error| Failure::Engine(error, Some(database_name)))
     })
 }
 
-/// Records an operator's resolution of an unfinished migration.
-#[pyfunction]
-#[pyo3(signature = (database_url, direct_url, migrations_dir, name, applied, attempt, lock_timeout, client_identity=None))]
-#[expect(clippy::too_many_arguments, reason = "one Python argument each")]
-pub(crate) fn migration_resolve(
-    py: Python<'_>,
-    database_url: String,
-    direct_url: Option<String>,
-    migrations_dir: PathBuf,
-    name: String,
-    applied: bool,
-    attempt: Option<String>,
-    lock_timeout: f64,
-    #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
-        ClientIdentity,
-    >,
-) -> PyResult<()> {
-    let lock_timeout = seconds(lock_timeout)?;
-    let database = Database {
-        url: database_url,
-        direct_url,
-        client_identity,
-    };
-    let resolution = if applied {
-        Resolution::Applied
-    } else {
-        Resolution::RolledBack
-    };
-    run(py, async move {
-        let (connector, schema, database_name) = database.connect().await?;
-        let target = Target {
-            schema: &schema,
-            lock_timeout,
-        };
-        litellm_db_migrate::resolve(
-            &connector,
-            &PrismaFolder(&migrations_dir),
-            &target,
-            &name,
-            resolution,
-            attempt.as_deref(),
-        )
-        .await
-        .map_err(|error| Failure::Engine(error, Some(database_name)))
-    })
-}
-
-/// Whether the attempt of `name` that started at `started_at` completed or is now safe to retry.
-#[pyfunction]
-#[pyo3(signature = (database_url, direct_url, migrations_dir, name, started_at, lock_timeout, client_identity=None))]
-#[expect(clippy::too_many_arguments, reason = "one Python argument each")]
-pub(crate) fn migration_recover(
-    py: Python<'_>,
-    database_url: String,
-    direct_url: Option<String>,
-    migrations_dir: PathBuf,
-    name: String,
-    started_at: Option<String>,
-    lock_timeout: f64,
-    #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
-        ClientIdentity,
-    >,
-) -> PyResult<bool> {
-    let lock_timeout = seconds(lock_timeout)?;
-    let database = Database {
-        url: database_url,
-        direct_url,
-        client_identity,
-    };
-    run(py, async move {
-        let (connector, schema, database_name) = database.connect().await?;
-        let target = Target {
-            schema: &schema,
-            lock_timeout,
-        };
-        litellm_db_migrate::recover(
-            &connector,
-            &PrismaFolder(&migrations_dir),
-            &target,
-            &name,
-            started_at.as_deref(),
-        )
-        .await
-        .map_err(|error| Failure::Engine(error, Some(database_name)))
-    })
-}
-
 /// Runs each pending migration in a transaction that always rolls back: whether every one applied, and the report.
 #[pyfunction]
-#[pyo3(signature = (database_url, direct_url, migrations_dir, timeout, client_identity=None))]
+#[pyo3(signature = (database_url, direct_url, migrations_dir, client_identity=None))]
 pub(crate) fn migration_dry_run(
     py: Python<'_>,
     database_url: String,
     direct_url: Option<String>,
     migrations_dir: PathBuf,
-    timeout: f64,
     #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
         ClientIdentity,
     >,
 ) -> PyResult<(bool, String)> {
-    let timeout = seconds(timeout)?;
+    let timeout = Timeouts::from_env(&ProcessEnvironment).deploy;
     let database = Database {
         url: database_url,
         direct_url,
@@ -376,17 +342,16 @@ pub(crate) fn migration_request_log_indexes() -> Vec<(&'static str, &'static str
 /// Builds the request-log indexes that are missing or invalid. Logs each failure instead of raising: whether every
 /// index is in place.
 #[pyfunction]
-#[pyo3(signature = (database_url, direct_url, data_check_timeout, client_identity=None))]
+#[pyo3(signature = (database_url, direct_url, client_identity=None))]
 pub(crate) fn migration_build_request_log_indexes(
     py: Python<'_>,
     database_url: String,
     direct_url: Option<String>,
-    data_check_timeout: f64,
     #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
         ClientIdentity,
     >,
 ) -> PyResult<bool> {
-    let settings = BuildSettings::new(seconds(data_check_timeout)?);
+    let settings = BuildSettings::new(Timeouts::from_env(&ProcessEnvironment).data_check);
     let database = Database {
         url: database_url,
         direct_url,
@@ -425,17 +390,16 @@ pub(crate) fn migration_repair_invalid_indexes(
 
 /// Sets REPLICA IDENTITY FULL on the LiteLLM tables. Logs a failure instead of raising: whether it applied.
 #[pyfunction]
-#[pyo3(signature = (database_url, direct_url, timeout, client_identity=None))]
+#[pyo3(signature = (database_url, direct_url, client_identity=None))]
 pub(crate) fn migration_apply_replica_identity_full(
     py: Python<'_>,
     database_url: String,
     direct_url: Option<String>,
-    timeout: f64,
     #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
         ClientIdentity,
     >,
 ) -> PyResult<bool> {
-    let timeout = seconds(timeout)?;
+    let timeout = Timeouts::from_env(&ProcessEnvironment).replica_identity;
     let database = Database {
         url: database_url,
         direct_url,
@@ -445,21 +409,6 @@ pub(crate) fn migration_apply_replica_identity_full(
         let (connector, schema, _) = database.connect().await?;
         Ok(litellm_db_migrate::apply_replica_identity_full(&connector, &schema, timeout).await)
     })
-}
-
-/// Finished migrations a newer build than this one applied.
-#[pyfunction]
-pub(crate) fn migration_newer_than_build(
-    bundled: Vec<String>,
-    finished: Vec<String>,
-) -> Vec<String> {
-    policy::newer_than_build(&bundled, &finished)
-}
-
-/// Whether a migration holds nothing but `SELECT 1` placeholders.
-#[pyfunction]
-pub(crate) fn migration_is_inert(sql: &str) -> bool {
-    litellm_db_migrate::is_inert_migration(sql)
 }
 
 #[cfg(test)]
@@ -559,6 +508,7 @@ mod tests {
     #[case::unpinned(Error::UnpinnedSchema { schema: "tenant".into() }, "writer_route")]
     #[case::existing(Error::ExistingSchema { schema: "public".into() }, "existing_schema")]
     #[case::checksum(Error::UnrecognizedChecksum { name: "010_a".into(), recorded: "a".into(), actual: "b".into() }, "unrecognized_checksum")]
+    #[case::no_progress(Error::NoProgress { attempts: 4 }, "startup")]
     fn classifies_each_failure_python_handles(#[case] error: Error, #[case] kind: &str) {
         assert_eq!(args(error).0, kind);
     }
