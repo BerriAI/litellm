@@ -53,12 +53,13 @@ from litellm.integrations.otel.model.payloads import (
     is_mcp_list_tools,
     is_mcp_tool_call,
 )
-from litellm.integrations.otel.model.semconv import Error
+from litellm.integrations.otel.model.semconv import Error, LiteLLMError
 from litellm.integrations.otel.model.spans import SpanRole, span_role_for_service
 from litellm.integrations.otel.model.utils import as_str_mapping, to_ns
 from litellm.integrations.otel.plumbing.context import (
     active_phase,
     active_phase_span,
+    failure_record_kept,
     inbound_user_id,
     is_recordable_span,
     mcp_message_transport_span,
@@ -902,8 +903,12 @@ class OpenTelemetryV2(CustomLogger):
         this span already — ``async_post_call_failure_hook`` and the ``auth`` phase
         span record their own, and a second event would duplicate it — while the
         attributes are always restamped so ``error.code`` stays pinned to the real
-        response status."""
+        response status. A span whose error a failure hook marked final only gets
+        ``error.code`` repinned."""
         if span is None or not is_recordable_span(span):
+            return
+        if failure_record_kept(span):
+            span.set_attribute(LiteLLMError.CODE, str(status_code))
             return
         already_stamped: Final = Error.TYPE in (getattr(span, "attributes", None) or ())
         stamp_error(
@@ -932,7 +937,7 @@ class OpenTelemetryV2(CustomLogger):
         call aimed its error at the ``initialize`` request's finished span and the
         SDK dropped it, leaving the POST that actually failed unmarked."""
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
-        if span is None or not is_recordable_span(span):
+        if span is None or not is_recordable_span(span) or failure_record_kept(span):
             return
         stamp_error(span, _span_error_from_exception(original_exception, traceback_str=traceback_str))
         return

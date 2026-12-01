@@ -1,6 +1,7 @@
 """Trace-context + Baggage helpers."""
 
 import os
+import weakref
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -80,6 +81,19 @@ def request_root_span() -> "Span | None":
     """The anchored request root span, or ``None`` outside a proxy request."""
     span: Final = _request_root_span.get()
     return span if is_recordable_span(span) else None
+
+
+_kept_failure_records: Final["weakref.WeakSet[Span]"] = weakref.WeakSet()
+
+
+def keep_failure_record(span: Span) -> None:
+    """Mark the error stamped on a server span its failure hook left open as final."""
+    _kept_failure_records.add(span)
+
+
+def failure_record_kept(span: Span) -> bool:
+    """Whether the error on ``span`` was marked final by a failure hook that left the span open."""
+    return span in _kept_failure_records
 
 
 def request_root_http_route() -> str | None:

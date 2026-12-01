@@ -1127,8 +1127,16 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 parent_span=parent_otel_span,
             )
 
-            # End Parent OTEL Sspan
-            parent_otel_span.end(end_time=self._to_ns(datetime.now()))
+            if self._leaves_server_span_open_on_failure():
+                from litellm.integrations.otel.plumbing.context import keep_failure_record
+
+                keep_failure_record(parent_otel_span)
+            else:
+                parent_otel_span.end(end_time=self._to_ns(datetime.now()))
+
+    def _leaves_server_span_open_on_failure(self) -> bool:
+        """Whether the proxy failure hook leaves the server span for its owner to end."""
+        return False
 
     def _emit_guardrail_spans_from_request_data(
         self,

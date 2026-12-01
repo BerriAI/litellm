@@ -55,6 +55,7 @@ from litellm.integrations.otel.model.spans import (  # noqa: E402
 from litellm.integrations.otel.model.utils import to_ns, to_seconds  # noqa: E402
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.context import (  # noqa: E402
+    keep_failure_record,
     reset_mcp_message_trace_carrier,
     reset_mcp_message_transport_span,
     set_mcp_message_trace_carrier,
@@ -1644,6 +1645,28 @@ def test_record_error_attributes_on_span_does_not_duplicate_an_already_stamped_e
     assert [e.name for e in span.events] == ["exception"]
     assert span.attributes["litellm.provider.error.code"] == "400"
     assert span.status.status_code is StatusCode.ERROR
+
+
+def test_a_failure_record_marked_final_keeps_its_error_and_only_gets_the_status_repinned():
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    logger, exporter = _logger()
+    server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    server.set_attributes({"error.type": "ValueError", "error.message": "boom"})
+    keep_failure_record(server)
+    asyncio.run(
+        logger.async_post_call_failure_hook(
+            request_data={}, original_exception=_proxy_exc("wrapped", 500), user_api_key_dict=UserAPIKeyAuth()
+        )
+    )
+    logger.record_error_attributes_on_span(server, _proxy_exc("wrapped", 500), 500)
+    server.end()
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["error.type"] == "ValueError"
+    assert span.attributes["error.message"] == "boom"
+    assert span.attributes["litellm.provider.error.code"] == "500"
+    assert span.events == ()
 
 
 def test_record_error_attributes_on_span_ignores_below_400_and_missing_span():

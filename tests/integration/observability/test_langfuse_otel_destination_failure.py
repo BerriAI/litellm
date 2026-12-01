@@ -1,6 +1,7 @@
 """The operator's collector records a failed request the same way whether or not the key or team has its own
 ``langfuse_otel`` destination, and that destination's server span carries the same error stamps, when ``otel`` and
-``langfuse_otel`` are both listed and the operator has no Langfuse keys"""
+``langfuse_otel`` are both listed and the operator has no Langfuse keys. The server span of a request whose destination
+gets the whole trace also carries the response status, which is stamped when the response goes out"""
 
 from __future__ import annotations
 
@@ -40,6 +41,7 @@ from pydantic import JsonValue
 SERVER_SPAN_KIND: Final = 2
 FAILURE_SPAN: Final = "Failed Proxy Server Request"
 STACK_TRACE: Final = "error.stack_trace"
+RESPONSE_STATUS: Final = "http.status_code"
 ERROR_ATTRIBUTES: Final = ("error.type", "error.code", "http.response.status_code", "metadata.user_api_key_team_id")
 FAILURE_STATUS: Final = {"upstream_500": 500, "unknown_model": 400}
 ENDPOINTS: Final = ("/v1/chat/completions", "/v1/messages", "/v1/responses")
@@ -173,12 +175,14 @@ def _error_stamps(server: Span) -> dict[str, JsonValue]:
     }
 
 
-def _operator_record(sinks: SpanSinks, since: int, trace_id: str) -> tuple[Mapping[str, JsonValue], tuple[str, ...]]:
+def _operator_record(
+    sinks: SpanSinks, since: int, trace_id: str
+) -> tuple[Mapping[str, JsonValue], tuple[str, ...], JsonValue]:
     held(lambda: _trace(sinks.operator, since, trace_id), _has_failure_record, holding=3, seconds=40)
     spans: Final = _trace(sinks.operator, since, trace_id)
     server: Final = next(span for span in spans if span["kind"] == SERVER_SPAN_KIND)
     failures: Final = tuple(str(span["name"]) for span in spans if span["name"] == FAILURE_SPAN)
-    return _error_stamps(server), failures
+    return _error_stamps(server), failures, server["attributes"].get(RESPONSE_STATUS)
 
 
 def _has_failed_call(spans: tuple[Span, ...]) -> bool:
@@ -187,7 +191,7 @@ def _has_failed_call(spans: tuple[Span, ...]) -> bool:
 
 def _assert_operator_reads_like_plain(
     sinks: SpanSinks, since: int, traces: tuple[str, str], teams: tuple[str, str], failure: Failure
-) -> Mapping[str, JsonValue]:
+) -> tuple[Mapping[str, JsonValue], tuple[str, ...], JsonValue]:
     plain: Final = _operator_record(sinks, since, traces[0])
     destination: Final = _operator_record(sinks, since, traces[1])
 
@@ -201,7 +205,7 @@ def _assert_operator_reads_like_plain(
         "metadata.user_api_key_team_id": None,
     }, (destination[0], plain[0])
     assert destination[0]["metadata.user_api_key_team_id"] == teams[1], destination[0]
-    return destination[0]
+    return destination
 
 
 def _assert_destination_reads_like_plain(
@@ -216,8 +220,9 @@ def _assert_destination_reads_like_plain(
     tenant: Final = _trace(sinks.tenant, since[1], traces[1])
     server: Final = next(span for span in tenant if span["kind"] == SERVER_SPAN_KIND)
 
+    assert str(operator[2]) == str(FAILURE_STATUS[failure]), operator
     assert FAILURE_SPAN not in {span["name"] for span in tenant}, [span["name"] for span in tenant]
-    assert _error_stamps(server) == operator, (server["attributes"], operator)
+    assert _error_stamps(server) == operator[0], (server["attributes"], operator[0])
 
 
 @pytest.mark.parametrize("failure", ["upstream_500", "unknown_model"])
@@ -279,7 +284,7 @@ def test_a_failure_only_destination_gets_the_failed_call_and_the_operator_record
 
     assert FAILURE_SPAN not in {span["name"] for span in tenant}, [span["name"] for span in tenant]
     assert {str(span["attributes"]["error.type"]) for span in tenant if "error.type" in span["attributes"]} == {
-        str(destination["error.type"])
+        str(destination[0]["error.type"])
     }, tenant
 
 

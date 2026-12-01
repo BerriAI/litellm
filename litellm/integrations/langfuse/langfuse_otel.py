@@ -746,6 +746,11 @@ class LangfuseOtelLogger(OpenTelemetry):
         """Whether to emit this span: once per request, and never for a call a Langfuse destination records."""
         return not _a_destination_records_the_call(kwargs) and super()._emit_once(kwargs, *scope)  # pyright: ignore[reportUnknownMemberType]  # the v1 hook takes a bare dict
 
+    def _leaves_server_span_open_on_failure(self) -> bool:
+        """Whether the proxy failure hook leaves the server span for OTel v2 to end, which it does when a destination
+        carries the trace."""
+        return _a_destination_carries_the_trace()
+
     async def async_service_success_hook(self, *args: object, **kwargs: object):
         """
         Langfuse should not receive service success logs.

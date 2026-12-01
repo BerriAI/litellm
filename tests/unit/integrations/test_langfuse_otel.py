@@ -1740,14 +1740,15 @@ _PROVIDER_CALL: Final[Mapping[str, object]] = MappingProxyType(
 )
 
 
-_PROXY_FAILURE: Final = ("Failed Proxy Server Request", "POST /v1/chat/completions")
+_FAILURE_SPAN: Final = "Failed Proxy Server Request"
+_PROXY_FAILURE: Final = (_FAILURE_SPAN, "POST /v1/chat/completions")
 
 
 @pytest.mark.parametrize("call", [_HOOK_CALL, _PROVIDER_CALL], ids=["hook", "provider-call"])
-def test_a_request_with_a_langfuse_destination_exports_only_the_proxy_failure_through_the_legacy_logger(
+def test_a_request_with_a_langfuse_destination_exports_only_the_failure_span_through_the_legacy_logger(
     call: Mapping[str, object],
 ) -> None:
-    assert _spans_the_legacy_logger_exports((_LANGFUSE_DESTINATION,), call) == _PROXY_FAILURE
+    assert _spans_the_legacy_logger_exports((_LANGFUSE_DESTINATION,), call) == (_FAILURE_SPAN,)
 
 
 def test_a_call_rejected_before_any_provider_still_exports_through_the_legacy_logger() -> None:
@@ -1757,13 +1758,13 @@ def test_a_call_rejected_before_any_provider_still_exports_through_the_legacy_lo
         "litellm_request",
         "raw_gen_ai_request",
         "litellm_request",
-        *_PROXY_FAILURE,
+        _FAILURE_SPAN,
     )
 
 
 def _proxy_failure_record(
     destinations: tuple[OtelDestination, ...],
-) -> tuple[tuple[str, ...], Mapping[str, object]]:
+) -> tuple[tuple[str, ...], bool, Mapping[str, object]]:
     exporter: Final = InMemorySpanExporter()
     provider: Final = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -1780,7 +1781,11 @@ def _proxy_failure_record(
 
     try:
         contextvars.copy_context().run(asyncio.run, fail())
-        return tuple(span.name for span in exporter.get_finished_spans()), dict(server_span.attributes or {})
+        finished: Final = tuple(span.name for span in exporter.get_finished_spans())
+        left_open: Final = server_span.is_recording()
+        attributes: Final = dict(server_span.attributes or {})
+        server_span.end()
+        return finished, left_open, attributes
     finally:
         provider.shutdown()
 
@@ -1793,14 +1798,14 @@ def _proxy_failure_record(
     ],
     ids=["langfuse", "langfuse-and-arize"],
 )
-def test_a_langfuse_destination_leaves_the_proxy_failure_record_unchanged(
+def test_a_langfuse_destination_keeps_the_proxy_failure_record_and_leaves_the_server_span_open(
     destinations: tuple[OtelDestination, ...],
 ) -> None:
     without_destination: Final = _proxy_failure_record(())
 
-    assert without_destination[0] == _PROXY_FAILURE
-    assert {"error.type", "error.code", "metadata.user_api_key_team_id"} <= without_destination[1].keys()
-    assert _proxy_failure_record(destinations) == without_destination
+    assert without_destination[:2] == (_PROXY_FAILURE, False)
+    assert {"error.type", "error.code", "metadata.user_api_key_team_id"} <= without_destination[2].keys()
+    assert _proxy_failure_record(destinations) == ((_FAILURE_SPAN,), True, without_destination[2])
 
 
 def test_a_request_without_a_langfuse_destination_still_exports_through_the_legacy_logger() -> None:
