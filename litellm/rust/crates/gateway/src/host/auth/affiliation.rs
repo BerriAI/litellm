@@ -1016,7 +1016,7 @@ mod tests {
                 .as_ref()
                 .err()
                 .copied()
-                .or_else(|| result.ok().and_then(|read| unserved(&read.team.row))),
+                .or_else(|| result.ok().and_then(|read| unserved_team(&read.team.row))),
             decline,
         );
     }
@@ -1105,7 +1105,7 @@ mod tests {
         let debug = format!("{metadata:?}");
         assert!(!debug.contains("test-only"));
         assert!(debug.contains("[REDACTED]"));
-        assert_eq!(unserved(&team.row), Some("metadata"));
+        assert_eq!(unserved_team(&team.row), Some("metadata"));
     }
 
     #[rstest]
@@ -1126,7 +1126,7 @@ mod tests {
         let debug = format!("{metadata:?}");
         assert!(!debug.contains("legacy-test-only"));
         assert!(debug.contains("[REDACTED]"));
-        assert_eq!(unserved(&team.row), Some("metadata"));
+        assert_eq!(unserved_team(&team.row), Some("metadata"));
     }
 
     #[rstest]

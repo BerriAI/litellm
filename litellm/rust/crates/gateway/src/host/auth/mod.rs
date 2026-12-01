@@ -2323,7 +2323,7 @@ general_settings:
             Some(Arc::new(JwtIo::new(litellm_http::Client::for_test()))),
             true,
             &environment,
-            Some(crate::boot::unhosted(&config)),
+            Some(crate::boot::router_without_host(&config)),
         );
         let token = jwt::issue(claims.as_object().unwrap(), 3600);
         let bearer = format!("Bearer {token}");
@@ -2344,7 +2344,7 @@ general_settings:
     async fn jwt_team_reads_with_default_member_budgets_are_left_to_python(#[case] claims: Value) {
         let result = jwt_team_with_default_member_budget(claims).await;
 
-        assert!(matches!(result, Err(Rejected::NotNative)), "{result:?}");
+        assert!(matches!(result, Err(Rejected::NeedsPython)), "{result:?}");
     }
 
     /// The team the core picks for a JWT that lists every one of `teams`, an object of each

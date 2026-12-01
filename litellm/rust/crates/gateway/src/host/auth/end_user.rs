@@ -219,7 +219,7 @@ mod tests {
     ) {
         let end_user = record(&stored(columns)).unwrap();
         assert_eq!(
-            (end_user.allowed_model_region, unserved(&end_user)),
+            (end_user.allowed_model_region, unserved_end_user(&end_user)),
             (region, field)
         );
     }
@@ -232,7 +232,7 @@ mod tests {
             row.budget_extras.model_max_budget["claude"],
             litellm_gateway_auth_core::record::ModelBudget::Amount(1.0),
         );
-        assert_eq!(unserved(&row), Some("model_max_budget"));
+        assert_eq!(unserved_end_user(&row), Some("model_max_budget"));
     }
 
     #[rstest]
@@ -251,7 +251,8 @@ mod tests {
     ) {
         let row = record(&stored(columns));
         assert_eq!(
-            row.as_ref().map_or_else(|field| Some(*field), unserved),
+            row.as_ref()
+                .map_or_else(|field| Some(*field), unserved_end_user),
             Some(field)
         );
     }

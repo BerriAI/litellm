@@ -41,7 +41,7 @@ use litellm_repositories::{
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use super::{NativeRows, customer};
+use super::{RustRows, customer};
 
 const ORG_CACHE_TTL: Duration = Duration::from_secs(5);
 
@@ -466,7 +466,7 @@ impl AuthStore {
                 None => {
                     let lease = self.cache.lease(&object).await;
                     let row = self
-                        .bounded(
+                        .bounded_db_lookup(
                             "customer_org_alias",
                             self.customers.organization_alias(alias, at),
                         )
@@ -499,7 +499,7 @@ impl AuthStore {
                 None => {
                     let lease = self.cache.lease(&object).await;
                     let member = self
-                        .bounded("customer_member", self.customers.member(id, at))
+                        .bounded_db_lookup("customer_member", self.customers.member(id, at))
                         .await
                         .ok_or(CustomerReadError::Unread)?
                         .ok_or(CustomerReadError::MemberMissing)?;
@@ -535,9 +535,9 @@ impl AuthStore {
 
     pub async fn with_customer_hierarchy(
         &self,
-        mut caller: Caller<NativeRows>,
+        mut caller: Caller<RustRows>,
         identity: &CustomerIdentity,
-    ) -> Result<Caller<NativeRows>, CustomerReadError> {
+    ) -> Result<Caller<RustRows>, CustomerReadError> {
         caller.customer_hierarchy = Box::pin(self.customer_hierarchy(identity)).await?;
         Ok(caller)
     }
