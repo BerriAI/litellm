@@ -79,6 +79,23 @@ const fullFeatureSettings = `litellm_settings:
           x-caller-team: "{key.team_alias}"
 `
 
+// nativeFeatureSettings are full's callbacks without the request hooks and their Python stand-ins,
+// which main's Rust gateway does not serve.
+const nativeFeatureSettings = `litellm_settings:
+  require_auth_for_metrics_endpoint: false
+  callbacks:
+    - dynamic_rate_limiter_v3
+    - prometheus
+    - s3_v2
+  s3_callback_params:
+    s3_bucket_name: os.environ/LOADTEST_S3_BUCKET
+    s3_region_name: us-east-1
+    s3_endpoint_url: os.environ/LOADTEST_S3_ENDPOINT
+    s3_path: os.environ/LOADTEST_S3_PATH
+    s3_aws_access_key_id: os.environ/LOADTEST_S3_ACCESS_KEY_ID
+    s3_aws_secret_access_key: os.environ/LOADTEST_S3_SECRET_ACCESS_KEY
+`
+
 // setPrefix names a key set's keys, users, teams and budgets, so sets never collide in one
 // database.
 func setPrefix(set string) string {
@@ -123,8 +140,8 @@ ON CONFLICT (budget_id) DO NOTHING;
 }
 
 // writeKeys writes one key set: raw keys to kw, hashed rows to sw, with owners and limits in
-// full mode.
-func writeKeys(kw, sw *bufio.Writer, set string, keys int, keySeed string, full bool) {
+// full mode and the key's own limits and budget alone in native mode.
+func writeKeys(kw, sw *bufio.Writer, set string, keys int, keySeed string, full, limited bool) {
 	prefix := setPrefix(set)
 	if full && keys > 0 {
 		writeOwners(sw, prefix)
@@ -154,6 +171,8 @@ func writeKeys(kw, sw *bufio.Writer, set string, keys int, keySeed string, full 
 			}
 			if full {
 				sw.WriteString(`INSERT INTO "LiteLLM_VerificationToken" (token, key_alias, models, user_id, team_id, rpm_limit, tpm_limit, max_parallel_requests, max_budget, metadata) VALUES` + "\n")
+			} else if limited {
+				sw.WriteString(`INSERT INTO "LiteLLM_VerificationToken" (token, key_alias, models, rpm_limit, tpm_limit, max_parallel_requests, max_budget) VALUES` + "\n")
 			} else {
 				sw.WriteString(`INSERT INTO "LiteLLM_VerificationToken" (token, key_alias, models) VALUES` + "\n")
 			}
@@ -164,6 +183,9 @@ func writeKeys(kw, sw *bufio.Writer, set string, keys int, keySeed string, full 
 			u := i % fullUsers
 			fmt.Fprintf(sw, `  ('%s', '%s-%d', ARRAY[]::text[], '%s-user-%d', '%s-team-%d', %d, %d, %d, %d, '{"cost_center": "key-%d"}')`,
 				hex.EncodeToString(sum[:]), prefix, i, prefix, u, prefix, u%fullTeams, fullRPM, fullTPM, fullParallel, fullBudget, i)
+		} else if limited {
+			fmt.Fprintf(sw, "  ('%s', '%s-%d', ARRAY[]::text[], %d, %d, %d, %d)",
+				hex.EncodeToString(sum[:]), prefix, i, fullRPM, fullTPM, fullParallel, fullBudget)
 		} else {
 			fmt.Fprintf(sw, "  ('%s', '%s-%d', ARRAY[]::text[])", hex.EncodeToString(sum[:]), prefix, i)
 		}

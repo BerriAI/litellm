@@ -47,20 +47,24 @@ func main() {
 	keySeed := flag.String("key-seed", "", "derive keys from this seed so every machine generates the same set (default: random keys)")
 	masterKey := flag.String("master-key", "sk-loadtest-master", "gateway master key")
 	outDir := flag.String("out", ".", "output directory")
-	features := flag.String("features", "basic", "basic (virtual keys only) or full (limits, budgets, callbacks and hooks)")
+	features := flag.String("features", "basic", "basic (virtual keys only), full (limits, budgets, callbacks and hooks) or native (the part of full main's Rust gateway serves itself: keys with their own limits and budget, deployment capacity, dynamic_rate_limiter_v3, prometheus and s3_v2; no users, teams, members, key metadata or hooks)")
 	keySets := flag.String("key-sets", "", "comma-separated key set names, each written to keys-<name>.txt with its own users and teams (default: one set in keys.txt); the set named bifrost becomes bifrost-config.json, the set named portkey portkey-headers.json")
 	bifrostConcurrency := flag.Int("bifrost-concurrency", 500, "Bifrost workers per deployment (each deployment is a provider with its own worker pool)")
 	bifrostBuffer := flag.Int("bifrost-buffer", 5000, "Bifrost queue length per deployment, and its client pool size")
 	bifrostBedrock := flag.String("bifrost-bedrock-tls", "127.0.0.1:9443", "host:port of mockllm -tls-addr, where Bifrost's Bedrock deployments go")
 	bifrostPricing := flag.String("bifrost-pricing-file", "/config/bifrost-pricing.json", "where the Bifrost gateway finds bifrost-pricing.json")
 	flag.Parse()
-	var full bool
+	// limited: deployments, keys and callbacks carry limits (full and native); full: the owners,
+	// key metadata, request hooks and their Python stand-ins on top.
+	var full, limited bool
 	switch *features {
 	case "basic":
 	case "full":
-		full = true
+		full, limited = true, true
+	case "native":
+		limited = true
 	default:
-		log.Fatalf("-features must be basic or full, got %q", *features)
+		log.Fatalf("-features must be basic, full or native, got %q", *features)
 	}
 
 	if err := os.MkdirAll(*outDir, 0o755); err != nil {
@@ -77,7 +81,7 @@ func main() {
 			base: strings.TrimSuffix(apiBase, "/v1")})
 		fmt.Fprintf(&cfg, "  - model_name: %s\n    litellm_params:\n      model: %s\n      api_base: %s\n      api_key: sk-mock\n",
 			group, model, apiBase)
-		if full {
+		if limited {
 			cfg.WriteString(deploymentCapacity)
 		}
 		n++
@@ -90,7 +94,7 @@ func main() {
 		fmt.Fprintf(&cfg, "  - model_name: %s\n    litellm_params:\n      model: %s\n      api_base: %s\n"+
 			"      aws_access_key_id: mock-loadtest-access-key\n      aws_secret_access_key: mock-loadtest-secret\n      aws_region_name: us-east-1\n",
 			group, model, apiBase)
-		if full {
+		if limited {
 			cfg.WriteString(deploymentCapacity)
 		}
 		n++
@@ -124,9 +128,15 @@ func main() {
 general_settings:
   master_key: %s
 `, *masterKey)
+	if limited && !full {
+		// Main's Rust gateway serves a key's own budget itself only with the reservation off.
+		cfg.WriteString("  disable_budget_reservation: true\n")
+	}
 	if full {
 		cfg.WriteString(fullFeatureSettings)
 		write(filepath.Join(*outDir, "custom_callbacks.py"), customCallbacks)
+	} else if limited {
+		cfg.WriteString(nativeFeatureSettings)
 	}
 	write(filepath.Join(*outDir, "config.yaml"), cfg.String())
 
@@ -161,7 +171,7 @@ general_settings:
 			log.Fatal(err)
 		}
 		kw := bufio.NewWriter(kf)
-		writeKeys(kw, sw, set, *keys, *keySeed, full)
+		writeKeys(kw, sw, set, *keys, *keySeed, full, limited)
 		if full {
 			headers := "headers.txt"
 			if set != "" {
