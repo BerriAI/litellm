@@ -1201,3 +1201,7 @@ gigachat 来自仓库当前 Python 实现（gigachat/chat/transformation.py、au
 ## 95. P10 控制台脚手架（2026-11-30）
 
 欠账：(1) `playground::key_obeys_budgets_and_rate_limits`（超预算 402、限流）需要带上游的数据面，未写；(2) Playwright 端到端（Task 45）未做，浏览器安装未获确认；(3) `console/openapi/admin.json` 与生成的 `schema.d.ts` 待 Task 7；(4) 生产嵌入（rust-embed）待获准下载该 crate，当前由 `[console] dist_dir` 目录提供；(5) `/ui/v1/logo`、`/ui/v1/favicon` 待 Task 33；(6) `/admin/v1/me` 的 `permissions` 与 `features` 待 Task 3 与 14，Aria 许可路径在测试里补丁 `/me`；(7) 数据面角色下 `/ui` 为 404 未用数据面进程验证；(8) `npm audit` 需要 `LITELLM_TEST_NETWORK=1`。
+
+## (number at merge) request log chain (P10 Tasks 27 to 32)
+
+欠账（实时或需要凭据）：(1) 请求日志写入器、PolicyCache 刷新与四个后台任务尚未接入 server 启动（需要 `[request_log]` 配置节与 `[postgres.pools] logging`），接入后需要一次带真实 PG 与 Redis 的端到端运行，核对 `request_logs` 行、rollup 精确计数与 `litellm_request_log_dropped_total`；(2) 正文加密只用可逆掩码替身测过，需要真实 `TeamSealer`（KEK 与 team DEK）读写的一次验收；(3) 流式请求的 served group、usage 与 cost、MCP、passthrough、A2A、WebSocket 关闭的请求日志钩子未接；(4) guardrail 决定与掩码正文没有调用方，正文在此之前不会保存；(5) 旧 `/spend/logs*`、`/gateway/*`、`/global/activity*`、`/model-insights*`、`/tag/*` 的对等 fixture 与 g33 行未写。
