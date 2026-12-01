@@ -1,5 +1,5 @@
 //! Contracts of the MCP access management resources (design §8.10.7, §8.10.23, §8.11.5; plan P7
-//! Task 31): access groups, grants, permission rows, tool prices and the tool registry with its
+//! Task 31): grants, permission rows, tool prices and the tool registry with its
 //! policies. Every write bumps the revision of the owner scope and writes its audit entry in the
 //! same transaction.
 
@@ -37,57 +37,6 @@ pub enum CatalogRepoError {
     Duplicate,
     #[error("database error: {0}")]
     Db(String),
-}
-
-/// An access group of `mcp_server` members (design D5). A group may carry members of other
-/// kinds (model groups, agents) that other resources manage; this view shows server members only
-/// and leaves the others untouched.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccessGroupRow {
-    pub id: AccessGroupId,
-    pub owner_org: Option<OrgId>,
-    pub name: String,
-    pub description: Option<String>,
-    pub servers: BTreeSet<McpServerId>,
-    pub version: u64,
-}
-
-pub trait AccessGroupRepo: Send + Sync {
-    fn get(
-        &self,
-        id: AccessGroupId,
-    ) -> impl Future<Output = Result<Option<AccessGroupRow>, CatalogRepoError>> + Send;
-
-    fn list(
-        &self,
-        owner: Option<OrgId>,
-    ) -> impl Future<Output = Result<Vec<AccessGroupRow>, CatalogRepoError>> + Send;
-
-    fn create(
-        &self,
-        audit: &AuditEntry,
-        id: AccessGroupId,
-        owner: Option<OrgId>,
-        name: &str,
-        description: Option<&str>,
-        servers: &BTreeSet<McpServerId>,
-    ) -> impl Future<Output = Result<(), CatalogRepoError>> + Send;
-
-    /// Replaces the description and the server members.
-    fn replace(
-        &self,
-        audit: &AuditEntry,
-        id: AccessGroupId,
-        expected_version: u64,
-        description: Option<&str>,
-        servers: &BTreeSet<McpServerId>,
-    ) -> impl Future<Output = Result<AccessGroupRow, CatalogRepoError>> + Send;
-
-    fn delete(
-        &self,
-        audit: &AuditEntry,
-        id: AccessGroupId,
-    ) -> impl Future<Output = Result<(), CatalogRepoError>> + Send;
 }
 
 /// What a grant names: exactly one of these (the `grants` resource columns).

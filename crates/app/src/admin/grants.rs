@@ -8,11 +8,11 @@ use std::collections::BTreeSet;
 
 use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
-use litellm_domain::ids::{AccessGroupId, GrantId, ModelGroupId, OrgId};
+use litellm_domain::ids::{AccessGroupId, GrantId, McpServerId, ModelGroupId, OrgId};
 use litellm_ports::clock::IdGen;
 use litellm_ports::tenancy::{
     AccessGroupMember, AccessGroupRow, Actor, GrantAdminRepo, GrantFilter, GrantRow, LimitTarget,
-    NewGrant, TenancyError, TenancyRepo,
+    MemberSet, NewGrant, TenancyError, TenancyRepo,
 };
 
 use super::tenancy::{Tenancy, hide_missing, permit, require_name};
@@ -58,13 +58,21 @@ where
             .load_target(LimitTarget::from(row.grantee))
             .await
             .map_err(|_| TenancyError::NotFound)?;
-        match authorize(&actor.subject, &Action::Read(AdminResource::Grants), &target) {
+        match authorize(
+            &actor.subject,
+            &Action::Read(AdminResource::Grants),
+            &target,
+        ) {
             Decision::Allow => Ok(row),
             Decision::Deny(_) => Err(TenancyError::NotFound),
         }
     }
 
-    pub async fn create_grant(&self, actor: &Actor, grant: NewGrant) -> Result<GrantId, TenancyError> {
+    pub async fn create_grant(
+        &self,
+        actor: &Actor,
+        grant: NewGrant,
+    ) -> Result<GrantId, TenancyError> {
         self.tenancy.grant(actor, grant).await
     }
 
@@ -134,7 +142,9 @@ where
                     &Self::owner_target(row.owner_org),
                 ) == Decision::Allow
             }
-            None => visible_scope(&actor.subject, AdminResource::AccessGroups) != VisibleScope::Nothing,
+            None => {
+                visible_scope(&actor.subject, AdminResource::AccessGroups) != VisibleScope::Nothing
+            }
         };
         if readable {
             Ok(row)
@@ -215,16 +225,49 @@ where
         self.admin.access_group_members(id).await
     }
 
-    /// Replaces the model group members. A global group holds global model groups only; an
-    /// organization's holds its own private ones and the global ones granted to the organization.
-    pub async fn set_model_group_members(
+    /// Replaces the members of each kind named in `members` (a kind left `None` stays as it is).
+    /// A global group holds global model groups only; an organization's holds its own private
+    /// ones and the global ones granted to the organization. A global group holds global MCP
+    /// servers only; an organization's holds global ones and its own. A server must be live and
+    /// approved.
+    pub async fn set_members(
         &self,
         actor: &Actor,
         id: AccessGroupId,
         expected_version: u64,
-        members: Vec<ModelGroupId>,
+        members: MemberSet,
     ) -> Result<u64, TenancyError> {
         let group = self.group_for_write(actor, id).await?;
+        let MemberSet {
+            model_groups,
+            mcp_servers,
+        } = members;
+        let model_groups = match model_groups {
+            Some(list) => Some(self.checked_model_groups(&group, list).await?),
+            None => None,
+        };
+        let mcp_servers = match mcp_servers {
+            Some(list) => Some(self.checked_mcp_servers(&group, list).await?),
+            None => None,
+        };
+        self.admin
+            .set_members(
+                &self.tenancy.audit(actor),
+                id,
+                expected_version,
+                &MemberSet {
+                    model_groups,
+                    mcp_servers,
+                },
+            )
+            .await
+    }
+
+    async fn checked_model_groups(
+        &self,
+        group: &AccessGroupRow,
+        members: Vec<ModelGroupId>,
+    ) -> Result<Vec<ModelGroupId>, TenancyError> {
         let members: Vec<ModelGroupId> = members
             .into_iter()
             .collect::<BTreeSet<_>>()
@@ -263,9 +306,31 @@ where
                 ));
             }
         }
-        self.admin
-            .set_model_group_members(&self.tenancy.audit(actor), id, expected_version, &members)
-            .await
+        Ok(members)
+    }
+
+    async fn checked_mcp_servers(
+        &self,
+        group: &AccessGroupRow,
+        servers: Vec<McpServerId>,
+    ) -> Result<Vec<McpServerId>, TenancyError> {
+        let servers: Vec<McpServerId> = servers
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let owners = self.admin.mcp_server_owners(&servers).await?;
+        let reachable = |server: &McpServerId| {
+            owners.iter().any(|(found, owner)| {
+                found == server && (owner.is_none() || *owner == group.owner_org)
+            })
+        };
+        if !servers.iter().all(reachable) {
+            return Err(TenancyError::Validation(
+                "an MCP server is not one this access group may hold".to_owned(),
+            ));
+        }
+        Ok(servers)
     }
 }
 
@@ -284,6 +349,6 @@ flows! {
         fn update_access_group(&self, actor: &Actor, id: AccessGroupId, expected_version: u64, name: Option<String>, description: Option<Option<String>>) -> Result<u64, TenancyError>;
         fn delete_access_group(&self, actor: &Actor, id: AccessGroupId) -> Result<(), TenancyError>;
         fn access_group_members(&self, actor: &Actor, id: AccessGroupId) -> Result<Vec<AccessGroupMember>, TenancyError>;
-        fn set_model_group_members(&self, actor: &Actor, id: AccessGroupId, expected_version: u64, members: Vec<ModelGroupId>) -> Result<u64, TenancyError>;
+        fn set_members(&self, actor: &Actor, id: AccessGroupId, expected_version: u64, members: MemberSet) -> Result<u64, TenancyError>;
     }
 }

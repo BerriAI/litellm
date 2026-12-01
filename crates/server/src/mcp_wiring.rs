@@ -55,9 +55,7 @@ pub(crate) fn redis_config(cfg: &McpSection) -> McpRedisConfig {
     }
 }
 
-/// The MCP management routes. `/admin/v1/access-groups` is not among them: the tenancy router owns
-/// that path (one router per route), and `mcp_catalog::access_groups_router` stays unmounted until
-/// the two access group surfaces are merged (integration notes, semantic conflict 1).
+/// The MCP management routes. Access groups (with MCP server members) are the tenancy router's.
 pub(crate) fn admin_routes(parts: McpAdminParts<'_>) -> Router {
     let McpAdminParts {
         cfg,

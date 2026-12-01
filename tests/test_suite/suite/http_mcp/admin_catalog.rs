@@ -20,7 +20,7 @@ use litellm_api_http::client_ip::{TrustedProxies, request_context};
 use litellm_api_http::session::{CookieConfig, PublicEdge};
 use litellm_app::UlidGen;
 use litellm_app::admin::Actor;
-use litellm_app::mcp::access::{AccessGroupService, GrantService};
+use litellm_app::mcp::access::GrantService;
 use litellm_app::mcp::permissions::{PermissionService, ToolPriceService};
 use litellm_app::mcp::servers::ServerService;
 use litellm_app::mcp::tool_registry::ToolRegistryService;
@@ -217,11 +217,6 @@ async fn world(case: &str) -> World {
         Arc::new(ToolsetService::new(PgMcpToolsetRepo::new(&pools), UlidGen)),
         edge.clone(),
     ))
-    .merge(mcp_catalog::access_groups_router(
-        auth.clone(),
-        Arc::new(AccessGroupService::new(repo(), UlidGen)),
-        edge.clone(),
-    ))
     .merge(mcp_catalog::grants_router(
         auth.clone(),
         Arc::new(GrantService::new(repo(), UlidGen)),
@@ -334,6 +329,33 @@ impl World {
         body["id"].as_str().unwrap().to_owned()
     }
 
+    /// An access group holding `servers`; groups are managed with the tenancy objects, so the
+    /// grant routes under test meet them as rows.
+    async fn group(&self, owner: Option<OrgId>, name: &str, servers: &[&str]) -> String {
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO access_groups (id, owner_org, name) VALUES ($1, $2, $3)",
+            to_uuid(id),
+            owner.map(|org| to_uuid(org.ulid())),
+            name
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        for server in servers {
+            sqlx::query!(
+                "INSERT INTO access_group_members (id, access_group_id, mcp_server_id)
+                 VALUES (gen_random_uuid(), $1, $2)",
+                to_uuid(id),
+                to_uuid(server.parse::<Ulid>().unwrap())
+            )
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        }
+        id.to_string()
+    }
+
     async fn seen_tool(&self, server: &str, name: &str) -> Ulid {
         let id = Ulid::new();
         sqlx::query!(
@@ -420,40 +442,8 @@ async fn access_group_mcp_members_grant_server_access_to_team() {
     let global = w.server("global_one", None).await;
     let private = w.server("alpha_private", Some(w.org_a)).await;
 
-    // A global group is the platform's; an organization's own group is its administrators'.
-    let (status, _) = w
-        .call(
-            "POST",
-            "/admin/v1/access-groups",
-            &w.org_admin(w.org_a),
-            Some(json!({"name": "shared", "servers": [global]})),
-        )
-        .await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "an org admin cannot create a global group"
-    );
-    let (status, group) = w
-        .call(
-            "POST",
-            "/admin/v1/access-groups",
-            "platform",
-            Some(json!({"name": "shared", "servers": [global]})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{group}");
-    let group_id = group["id"].as_str().unwrap().to_owned();
-    let (status, own) = w
-        .call(
-            "POST",
-            "/admin/v1/access-groups",
-            &w.org_admin(w.org_a),
-            Some(json!({"owner_org": w.org_a.to_string(), "name": "own", "servers": [private]})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{own}");
-    let own_id = own["id"].as_str().unwrap().to_owned();
+    let group_id = w.group(None, "shared", &[&global]).await;
+    let own_id = w.group(Some(w.org_a), "own", &[&private]).await;
 
     // Granting the global group to a team gives that team the group's servers in the snapshot.
     let (status, _) = w
@@ -518,27 +508,6 @@ async fn access_group_mcp_members_grant_server_access_to_team() {
     );
     assert!(snapshot.orgs[&w.org_b].mcp.grants.is_empty());
 
-    // A group that is granted cannot be deleted; its members are replaced at the version read.
-    let (status, _) = w
-        .call(
-            "DELETE",
-            &format!("/admin/v1/access-groups/{group_id}"),
-            "platform",
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let (status, replaced) = w
-        .req(
-            "PUT",
-            &format!("/admin/v1/access-groups/{group_id}"),
-            "platform",
-            Some(group["version"].as_u64().unwrap()),
-            Some(json!({"servers": []})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{replaced}");
-    assert_eq!(replaced["servers"], json!([]));
     w.close().await;
 }
 
@@ -546,18 +515,10 @@ async fn access_group_mcp_members_grant_server_access_to_team() {
 async fn grant_resource_columns_exactly_one_target() {
     let w = world("http_mcp_catalog_grant_shape").await;
     let global = w.server("global_one", None).await;
-    let (status, group) = w
-        .call(
-            "POST",
-            "/admin/v1/access-groups",
-            "platform",
-            Some(json!({"name": "g"})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let group = w.group(None, "g", &[]).await;
     let team = w.team_a1.to_string();
     let two_resources = json!({
-        "mcp_server_id": global, "access_group_id": group["id"], "team_id": team,
+        "mcp_server_id": global, "access_group_id": group, "team_id": team,
     });
     let no_resource = json!({"team_id": team});
     let two_grantees = json!({
@@ -1377,29 +1338,6 @@ async fn toolset_legacy_route_parity() {
             "platform",
             Some(created["version"].as_u64().unwrap()),
             Some(json!({"tools": {}})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    // `/v1/mcp/access_groups`: a group of the server, listed and read.
-    let (status, group) = w
-        .call(
-            "POST",
-            "/admin/v1/access-groups",
-            "platform",
-            Some(json!({"name": "g", "servers": [global.clone()]})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{group}");
-    let (_, groups) = w
-        .call("GET", "/admin/v1/access-groups", "platform", None)
-        .await;
-    assert_eq!(groups["items"][0]["servers"], json!([global]));
-    let (status, _) = w
-        .call(
-            "GET",
-            &format!("/admin/v1/access-groups/{}", group["id"].as_str().unwrap()),
-            "platform",
-            None,
         )
         .await;
     assert_eq!(status, StatusCode::OK);

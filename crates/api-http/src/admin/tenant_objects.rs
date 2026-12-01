@@ -11,11 +11,11 @@ use axum::routing::{get, put};
 use litellm_app::admin::grants::GrantFlows;
 use litellm_app::admin::limits::LimitTemplateFlows;
 use litellm_app::admin::types::{
-    AccessGroupRow, GrantFilter, GrantRow, Grantee, NewGrant, TemplateRow,
+    AccessGroupRow, GrantFilter, GrantRow, Grantee, MemberSet, NewGrant, TemplateRow,
 };
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{
-    AccessGroupId, GrantId, LimitTemplateId, ModelGroupId, OrgId, ProjectId, TeamId,
+    AccessGroupId, GrantId, LimitTemplateId, McpServerId, ModelGroupId, OrgId, ProjectId, TeamId,
 };
 use litellm_domain::limits::LimitPolicy;
 use serde::Deserialize;
@@ -46,12 +46,7 @@ impl<T, G> Clone for TenantObjects<T, G> {
 
 type St<Au, T, G> = State<Group<Au, TenantObjects<T, G>>>;
 
-pub fn router<Au, T, G>(
-    auth: Au,
-    templates: Arc<T>,
-    grants: Arc<G>,
-    edge: PublicEdge,
-) -> Router
+pub fn router<Au, T, G>(auth: Au, templates: Arc<T>, grants: Arc<G>, edge: PublicEdge) -> Router
 where
     Au: AdminAuthority,
     T: LimitTemplateFlows,
@@ -346,11 +341,21 @@ async fn read_group<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
     if let Value::Object(map) = &mut view {
         map.insert(
             "model_group_ids".to_owned(),
-            json!(members.iter().filter_map(|m| m.model_group).collect::<Vec<_>>()),
+            json!(
+                members
+                    .iter()
+                    .filter_map(|m| m.model_group)
+                    .collect::<Vec<_>>()
+            ),
         );
         map.insert(
             "mcp_server_ids".to_owned(),
-            json!(members.iter().filter_map(|m| m.mcp_server).collect::<Vec<_>>()),
+            json!(
+                members
+                    .iter()
+                    .filter_map(|m| m.mcp_server)
+                    .collect::<Vec<_>>()
+            ),
         );
         map.insert(
             "agent_ids".to_owned(),
@@ -409,7 +414,8 @@ async fn delete_group<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MembersBody {
-    model_group_ids: Vec<String>,
+    model_group_ids: Option<Vec<String>>,
+    mcp_server_ids: Option<Vec<String>>,
 }
 
 async fn set_members<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
@@ -422,15 +428,38 @@ async fn set_members<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
     let version = if_match.require()?;
     let (parts, body) = req.into_parts();
     let body: MembersBody = json_body(&parts.headers, body).await?;
-    let members = body
-        .model_group_ids
-        .iter()
-        .map(|m| parsed::<ModelGroupId>(m, "model_group_ids"))
-        .collect::<Result<Vec<_>, _>>()?;
+    if body.model_group_ids.is_none() && body.mcp_server_ids.is_none() {
+        return Err(AdminError::bad_request(
+            "name model_group_ids, mcp_server_ids or both",
+        ));
+    }
+    let members = MemberSet {
+        model_groups: body
+            .model_group_ids
+            .map(|ids| {
+                ids.iter()
+                    .map(|m| parsed::<ModelGroupId>(m, "model_group_ids"))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?,
+        mcp_servers: body
+            .mcp_server_ids
+            .map(|ids| {
+                ids.iter()
+                    .map(|m| parsed::<McpServerId>(m, "mcp_server_ids"))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?,
+    };
     let new_version = st
         .service
         .grants
-        .set_model_group_members(&caller.actor, path_id::<AccessGroupId>(&id)?, version, members)
+        .set_members(
+            &caller.actor,
+            path_id::<AccessGroupId>(&id)?,
+            version,
+            members,
+        )
         .await
         .map_err(tenancy_error)?;
     Ok(with_etag(ok(&json!({"version": new_version})), new_version))
