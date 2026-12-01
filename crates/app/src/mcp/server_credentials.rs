@@ -748,15 +748,13 @@ where
     Sub: ExchangeSubjects,
     Dir: CredentialUsers,
 {
-    fn resolve(
+    async fn resolve(
         &self,
         principal: &McpPrincipal,
         server: &McpServerRow,
-    ) -> impl Future<Output = Result<ServerAccess, AccessIssue>> + Send {
-        async move {
-            let caller = Caller::of(principal);
-            self.access(&caller, server).await
-        }
+    ) -> Result<ServerAccess, AccessIssue> {
+        let caller = Caller::of(principal);
+        self.access(&caller, server).await
     }
 }
 

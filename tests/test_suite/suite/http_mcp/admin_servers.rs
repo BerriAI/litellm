@@ -134,8 +134,10 @@ impl DraftStore for RecordingDrafts {
     }
 }
 
+type MigratedToken = (UserId, OrgId, McpServerId, String);
+
 #[derive(Clone, Default)]
-struct FakeTokens(Arc<Mutex<Vec<(UserId, OrgId, McpServerId, String)>>>);
+struct FakeTokens(Arc<Mutex<Vec<MigratedToken>>>);
 
 impl DraftTokens for FakeTokens {
     fn migrate<'a>(

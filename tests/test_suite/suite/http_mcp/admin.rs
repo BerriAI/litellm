@@ -173,13 +173,13 @@ mod sessions {
     use crate::infra_redis::limiter::connect;
     use crate::infra_redis::mcp::{cfg, now_ms, record, sid};
 
+    type Listed = std::sync::Mutex<litellm_ports::mcp::HeldRoles>;
+
     /// The roles of session owners: a user not listed holds a member role in `home` only.
     #[derive(Clone)]
     struct Roles {
         home: OrgId,
-        listed: Arc<
-            std::sync::Mutex<std::collections::BTreeMap<UserId, Vec<(RoleGrant, Option<OrgId>)>>>,
-        >,
+        listed: Arc<Listed>,
     }
 
     fn member(org: OrgId) -> (RoleGrant, Option<OrgId>) {

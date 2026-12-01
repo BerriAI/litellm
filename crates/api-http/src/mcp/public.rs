@@ -120,12 +120,14 @@ impl<S: Send + Sync + 'static> FromRequestParts<PublicState<S>> for Admitted {
     }
 }
 
-async fn document<S: PublicRegistryFlows>(service: &S) -> Result<Value, Response> {
-    service.registry().await.map_err(|error| match error {
-        RegistryError::Disabled => error_reply(StatusCode::NOT_FOUND, "not_found"),
-        RegistryError::Unavailable => {
-            error_reply(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")
-        }
+async fn document<S: PublicRegistryFlows>(service: &S) -> Result<Value, Box<Response>> {
+    service.registry().await.map_err(|error| {
+        Box::new(match error {
+            RegistryError::Disabled => error_reply(StatusCode::NOT_FOUND, "not_found"),
+            RegistryError::Unavailable => {
+                error_reply(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")
+            }
+        })
     })
 }
 
@@ -135,7 +137,7 @@ async fn registry<S: PublicRegistryFlows>(
 ) -> Response {
     match document(st.service.as_ref()).await {
         Ok(body) => json_reply(StatusCode::OK, &body),
-        Err(reply) => reply,
+        Err(reply) => *reply,
     }
 }
 
@@ -145,18 +147,23 @@ async fn hub<S: PublicRegistryFlows>(
 ) -> Response {
     let body = match document(st.service.as_ref()).await {
         Ok(body) => body,
-        Err(reply) => return reply,
+        Err(reply) => return *reply,
     };
-    let items: Vec<Value> = body["servers"]
-        .as_array()
+    let field = |server: &Value, name: &str| server.get(name).cloned().unwrap_or(Value::Null);
+    let items: Vec<Value> = body
+        .get("servers")
+        .and_then(Value::as_array)
         .map(|servers| {
             servers
                 .iter()
                 .map(|server| {
                     json!({
-                        "name": server["name"],
-                        "description": server["description"],
-                        "url": server["remotes"][0]["url"],
+                        "name": field(server, "name"),
+                        "description": field(server, "description"),
+                        "url": server
+                            .pointer("/remotes/0/url")
+                            .cloned()
+                            .unwrap_or(Value::Null),
                     })
                 })
                 .collect()

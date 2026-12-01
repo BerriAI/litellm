@@ -10,7 +10,6 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::response::Response;
 use axum::routing::{any, get};
-use bytes::Bytes;
 use http::header::{CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE};
 use http::request::Parts;
 use http::{HeaderName, HeaderValue, Method, Request, StatusCode};
@@ -279,7 +278,7 @@ async fn serve<F: McpFlows>(
         SessionMode::Stateless => &st.stateless,
     };
     let response = backend
-        .call(Request::from_parts(parts, Full::new(Bytes::from(body))))
+        .call(Request::from_parts(parts, Full::new(body)))
         .await;
     response.map(Body::new)
 }

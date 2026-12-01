@@ -217,13 +217,7 @@ pub(super) fn idempotent(
 /// headers reduced to their names.
 pub(super) fn request_digest(request: &Value) -> [u8; 32] {
     let mut canonical = request.clone();
-    if let Some(Value::Object(headers)) = canonical
-        .as_object_mut()
-        .and_then(|map| map.get_mut("static_headers"))
-    {
-        let names: Vec<Value> = headers.keys().cloned().map(Value::String).collect();
-        canonical["static_headers"] = Value::Array(names);
-    }
+    super::mcp_server_ops::reduce_header_values(&mut canonical);
     Sha256::digest(canonical.to_string().as_bytes()).into()
 }
 

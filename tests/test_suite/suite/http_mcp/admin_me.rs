@@ -246,8 +246,10 @@ impl CredentialUsers for Users {
     }
 }
 
+type RoleRows = HashMap<UserId, Vec<(RoleGrant, Option<OrgId>)>>;
+
 #[derive(Clone)]
-struct Roles(Arc<HashMap<UserId, Vec<(RoleGrant, Option<OrgId>)>>>);
+struct Roles(Arc<RoleRows>);
 
 impl UserRoles for Roles {
     async fn held(
@@ -897,8 +899,10 @@ async fn user_credential_listing_is_metadata_only() {
 
 // ---------------------------------------------------------------- settings sections
 
+type StoredSettings = HashMap<Option<OrgId>, (Value, u64)>;
+
 #[derive(Clone, Default)]
-struct MemSettings(Arc<Mutex<HashMap<Option<OrgId>, (Value, u64)>>>);
+struct MemSettings(Arc<Mutex<StoredSettings>>);
 
 impl McpSettingsRepo for MemSettings {
     async fn get(

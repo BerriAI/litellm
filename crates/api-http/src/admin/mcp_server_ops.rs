@@ -384,7 +384,9 @@ async fn patch_server<Au: AdminAuthority, S: ServerOpsFlows>(
         .set_public_listing(&caller.actor, id, body.public_listing, version)
         .await?;
     let mut reply = row_json(&row)?;
-    reply["public_listing"] = json!(body.public_listing);
+    if let Some(map) = reply.as_object_mut() {
+        map.insert("public_listing".to_owned(), json!(body.public_listing));
+    }
     Ok(ok(&reply))
 }
 
@@ -404,16 +406,24 @@ async fn create_draft<Au: AdminAuthority, S: ServerOpsFlows>(
     ))
 }
 
+/// Replaces the `static_headers` object of a body with the list of its names.
+pub(super) fn reduce_header_values(body: &mut Value) {
+    let Some(map) = body.as_object_mut() else {
+        return;
+    };
+    let names: Option<Vec<Value>> = match map.get("static_headers") {
+        Some(Value::Object(headers)) => Some(headers.keys().cloned().map(Value::String).collect()),
+        _ => None,
+    };
+    if let Some(names) = names {
+        map.insert("static_headers".to_owned(), Value::Array(names));
+    }
+}
+
 /// The body of a draft with its header values reduced to names.
 fn redacted(body: &Value) -> Value {
     let mut shown = body.clone();
-    if let Some(Value::Object(headers)) = shown
-        .as_object_mut()
-        .and_then(|map| map.get_mut("static_headers"))
-    {
-        let names: Vec<Value> = headers.keys().cloned().map(Value::String).collect();
-        shown["static_headers"] = Value::Array(names);
-    }
+    reduce_header_values(&mut shown);
     shown
 }
 
