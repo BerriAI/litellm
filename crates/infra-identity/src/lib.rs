@@ -5,6 +5,7 @@
 //! authorization code flow with its id-token verification (§8.21.4); the SAML 2.0 service
 //! provider (§8.21.4, adr_034); and API JWT verification and OAuth2 introspection (§8.21.8).
 
+mod gateway_tokens;
 mod hibp;
 mod http_bridge;
 mod introspection;
@@ -15,6 +16,7 @@ mod password;
 pub mod saml;
 mod webhook;
 
+pub use gateway_tokens::{GatewayKeys, GatewayTokenSigner, GatewayTokenVerifier, KeyRingError};
 pub use hibp::HibpClient;
 pub use introspection::{HttpIntrospector, IntrospectionSettings};
 pub use jwt::{JwtSettings, JwtVerifier};

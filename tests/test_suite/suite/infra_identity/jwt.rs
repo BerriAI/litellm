@@ -822,3 +822,209 @@ fn jws_implementation_lives_only_in_util() {
         }
     }
 }
+
+mod gateway_tokens {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use litellm_app::OsSecretRng;
+    use litellm_domain::ids::{OAuthGrantId, TeamId, UserId};
+    use litellm_domain::oauth::scope::OAuthScope;
+    use litellm_infra_identity::{
+        GatewayKeys, GatewayTokenSigner, GatewayTokenVerifier, KeyRingError,
+    };
+    use litellm_ports::clock::Clock;
+    use litellm_ports::oauth::{
+        AccessClaims, AccessTokenSigner, AccessTokenVerifier, VerifyError,
+    };
+    use litellm_util::jws::{SigningKey, sign_compact};
+    use litellm_util::secret::SecretValue;
+    use serde_json::{Map, Value, json};
+    use ulid::Ulid;
+    use url::Url;
+
+    use super::*;
+
+    const ISSUER: &str = "https://gateway.example.test";
+
+    struct FixedClock(Timestamp);
+
+    impl Clock for FixedClock {
+        fn now(&self) -> Timestamp {
+            self.0
+        }
+    }
+
+    fn ed(seed: u8) -> SigningKey {
+        SigningKey::Ed25519(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+    }
+
+    fn claims() -> AccessClaims {
+        AccessClaims {
+            sub: UserId::new(Ulid::new()),
+            client_id: "client-1".to_owned(),
+            team_id: TeamId::new(Ulid::new()),
+            grant_id: OAuthGrantId::new(Ulid::new()),
+            aud: Url::parse("https://gateway.example.test/mcp").unwrap(),
+            scopes: BTreeSet::from([OAuthScope::Mcp]),
+            ttl: Duration::from_secs(3_600),
+        }
+    }
+
+    fn signer(keys: &Arc<GatewayKeys>, issued_at: Timestamp) -> GatewayTokenSigner {
+        GatewayTokenSigner::new(
+            Arc::clone(keys),
+            ISSUER.to_owned(),
+            Arc::new(FixedClock(issued_at)),
+            Arc::new(OsSecretRng),
+        )
+    }
+
+    fn ring(keys: Vec<(&str, SigningKey)>) -> Arc<GatewayKeys> {
+        Arc::new(
+            GatewayKeys::new(keys.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()).unwrap(),
+        )
+    }
+
+    fn verifier(keys: &Arc<GatewayKeys>) -> GatewayTokenVerifier {
+        GatewayTokenVerifier::new(Arc::clone(keys), ISSUER.to_owned())
+    }
+
+    #[test]
+    fn gateway_token_roundtrip_claims_and_expiry() {
+        let keys = ring(vec![("k1", ed(1))]);
+        let issued = at(0);
+        let given = claims();
+        let token = signer(&keys, issued).sign(&given).unwrap();
+        let verified = verifier(&keys).verify(&token, at(10)).unwrap();
+        assert_eq!(verified.sub, given.sub);
+        assert_eq!(verified.team_id, given.team_id);
+        assert_eq!(verified.grant_id, given.grant_id);
+        assert_eq!(verified.aud, given.aud);
+        assert_eq!(verified.client_id, "client-1");
+        assert_eq!(verified.scopes, given.scopes);
+        assert!(!verified.jti.is_empty());
+        assert_eq!(
+            verifier(&keys).verify(&token, at(3_601)).unwrap_err(),
+            VerifyError::Expired
+        );
+        // Two tokens never share a jti.
+        let other = signer(&keys, issued).sign(&given).unwrap();
+        assert_ne!(
+            verifier(&keys).verify(&other, at(10)).unwrap().jti,
+            verified.jti
+        );
+    }
+
+    fn forged(header: Value) -> SecretValue {
+        let body = json!({
+            "iss": ISSUER, "aud": "https://gateway.example.test/mcp",
+            "sub": Ulid::new().to_string(), "client_id": "c", "team_id": Ulid::new().to_string(),
+            "grant_id": Ulid::new().to_string(), "scope": "mcp", "jti": "j",
+            "iat": now_s(), "exp": now_s() + 600,
+        });
+        let head = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).unwrap());
+        SecretValue::new(format!("{head}.{payload}.{}", URL_SAFE_NO_PAD.encode(b"x")))
+    }
+
+    #[test]
+    fn gateway_token_rejects_none_hs256_and_unknown_kid() {
+        let keys = ring(vec![("k1", ed(1))]);
+        let verifier = verifier(&keys);
+        for alg in ["none", "HS256", "HS512"] {
+            let token = forged(json!({"alg": alg, "kid": "k1", "typ": "JWT"}));
+            assert_eq!(
+                verifier.verify(&token, at(0)).unwrap_err(),
+                VerifyError::AlgNotAllowed,
+                "{alg}"
+            );
+        }
+        // A token signed by a key the ring does not hold, under a kid the ring does not hold.
+        let mut body = Map::new();
+        body.insert("iss".to_owned(), json!(ISSUER));
+        body.insert("exp".to_owned(), json!(now_s() + 600));
+        let stranger = sign_compact(&ed(9), Some("unknown"), &body).unwrap();
+        assert_eq!(
+            verifier
+                .verify(&SecretValue::new(stranger), at(0))
+                .unwrap_err(),
+            VerifyError::BadSignature
+        );
+        // The right kid with someone else's signature.
+        let impostor = sign_compact(&ed(9), Some("k1"), &body).unwrap();
+        assert_eq!(
+            verifier
+                .verify(&SecretValue::new(impostor), at(0))
+                .unwrap_err(),
+            VerifyError::BadSignature
+        );
+    }
+
+    #[test]
+    fn gateway_token_checks_issuer_and_requires_a_key_id() {
+        let keys = ring(vec![("k1", ed(1))]);
+        let wrong = GatewayTokenSigner::new(
+            Arc::clone(&keys),
+            "https://elsewhere.example.test".to_owned(),
+            Arc::new(FixedClock(at(0))),
+            Arc::new(OsSecretRng),
+        )
+        .sign(&claims())
+        .unwrap();
+        assert_eq!(
+            verifier(&keys).verify(&wrong, at(1)).unwrap_err(),
+            VerifyError::WrongIssuer
+        );
+        let mut body = Map::new();
+        body.insert("iss".to_owned(), json!(ISSUER));
+        let no_kid = sign_compact(&ed(1), None, &body).unwrap();
+        assert_eq!(
+            verifier(&keys)
+                .verify(&SecretValue::new(no_kid), at(0))
+                .unwrap_err(),
+            VerifyError::Malformed
+        );
+    }
+
+    #[test]
+    fn signing_key_rotation_old_kid_verifies_new_kid_signs() {
+        let old = ring(vec![("k1", ed(1))]);
+        let rotated = ring(vec![("k1", ed(1)), ("k2", ed(2))]);
+        let old_token = signer(&old, at(0)).sign(&claims()).unwrap();
+        let new_token = signer(&rotated, at(0)).sign(&claims()).unwrap();
+        // The rotated ring verifies both; the old ring does not know the new key.
+        assert!(verifier(&rotated).verify(&old_token, at(1)).is_ok());
+        assert!(verifier(&rotated).verify(&new_token, at(1)).is_ok());
+        assert!(verifier(&old).verify(&new_token, at(1)).is_err());
+        let header = new_token.expose().split('.').next().unwrap();
+        let header: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).unwrap()).unwrap();
+        assert_eq!(header["kid"], "k2");
+        assert_eq!(header["alg"], "EdDSA");
+    }
+
+    #[test]
+    fn jwks_publishes_only_public_keys_and_the_ring_refuses_bad_input() {
+        let keys = ring(vec![("k1", ed(1)), ("k2", ed(2))]);
+        let document = keys.jwks().to_string();
+        assert!(!document.contains("\"d\""), "{document}");
+        assert_eq!(keys.jwks()["keys"].as_array().unwrap().len(), 2);
+        assert_eq!(keys.jwks()["keys"][0]["kid"], "k1");
+        assert_eq!(
+            GatewayKeys::new(Vec::new()).unwrap_err(),
+            KeyRingError::Empty
+        );
+        assert_eq!(
+            GatewayKeys::new(vec![("k".to_owned(), ed(1)), ("k".to_owned(), ed(2))]).unwrap_err(),
+            KeyRingError::BadKeyId
+        );
+        let p256 = SigningKey::P256(p256::ecdsa::SigningKey::from_bytes(&[3; 32].into()).unwrap());
+        assert_eq!(
+            GatewayKeys::new(vec![("p".to_owned(), p256)]).unwrap_err(),
+            KeyRingError::NotEd25519(0)
+        );
+    }
+}
