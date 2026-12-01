@@ -108,6 +108,19 @@ pub struct ImportedOperation {
     pub evidence: Option<serde_json::Value>,
 }
 
+impl ImportedOperation {
+    /// The sha256 of the canonical record: its JSON with the extra scopes sorted. A repeat of an
+    /// import is the same record only when this digest is equal, `extra_scopes` included.
+    pub fn digest(&self) -> Result<[u8; 32], serde_json::Error> {
+        use sha2::Digest;
+        let mut canonical = self.clone();
+        canonical
+            .extra_scopes
+            .sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
+        Ok(sha2::Sha256::digest(serde_json::to_vec(&canonical)?).into())
+    }
+}
+
 /// What importing one record did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportOutcome {

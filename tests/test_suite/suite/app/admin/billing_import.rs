@@ -808,3 +808,38 @@ async fn a_charged_scope_that_does_not_exist_or_is_not_allowed_is_refused() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_repeat_with_different_extra_scopes_is_a_conflict_and_writes_nothing() {
+    bounded(async {
+        let rig = Rig::open("billing_import_scope_digest", true).await;
+        let l = &rig.l;
+        l.deployment().await;
+        let mut first = record(l, Timestamp::now(), 1000);
+        first.extra_scopes = vec![ImportedScope {
+            kind: "model_group".to_owned(),
+            id: l.group.to_string(),
+        }];
+        assert_eq!(
+            rig.statuses(&[first.clone()]).await,
+            vec![ImportItemStatus::Imported]
+        );
+        let rollups_after_first = rollups(l).await;
+
+        let mut without_scopes = first.clone();
+        without_scopes.extra_scopes = Vec::new();
+        // The identical record is a repeat; the one without its scopes is another record.
+        assert_eq!(
+            rig.statuses(&[first.clone(), without_scopes]).await,
+            vec![
+                ImportItemStatus::AlreadyImported,
+                ImportItemStatus::Conflict("operation_content_differs"),
+            ]
+        );
+        assert_eq!(operations(l).await, 1);
+        assert_eq!(l.count(Table::SpendEvents).await, 1);
+        assert_eq!(rollups(l).await, rollups_after_first);
+        rig.close().await;
+    })
+    .await;
+}
