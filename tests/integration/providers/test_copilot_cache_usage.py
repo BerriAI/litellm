@@ -1,5 +1,4 @@
 import json
-import math
 from collections.abc import Iterator
 from typing import Final
 
@@ -34,6 +33,8 @@ def _provider(request: Request) -> Reply:
         usage: Final = (
             {**_NATIVE_USAGE, "total_tokens": sum(_NATIVE_USAGE.values())}
             if shape == "Native reply with uncached total"
+            else {**_NATIVE_USAGE, "cache_read_input_tokens": 70, "cache_creation_input_tokens": 15}
+            if shape == "Native reply with standard cache counts"
             else _NATIVE_USAGE
         )
         return Reply(
@@ -130,6 +131,7 @@ def copilot_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gatewa
         ("/v1/chat/completions", "Native reply", False),
         ("/v1/chat/completions", "Native reply with uncached total", False),
         ("/v1/messages", "Native reply", False),
+        ("/v1/messages", "Native reply with standard cache counts", False),
         ("/v1/responses", "Chat reply", False),
     ],
     ids=(
@@ -139,6 +141,7 @@ def copilot_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gatewa
         "chat-native-reply",
         "chat-native-uncached-total",
         "messages",
+        "messages-standard-cache-counts",
         "responses",
     ),
 )
@@ -158,7 +161,10 @@ def test_copilot_cache_token_details_are_included_in_usage(
             "stream": stream,
             **({"stream_options": {"include_usage": True}} if stream else {}),
         },
-        headers={"anthropic-version": "2023-06-01"},
+        headers={
+            "anthropic-version": "2023-06-01",
+            **({"x-litellm-include-cost-in-streaming-usage": "true"} if stream else {}),
+        },
     )
     assert response.status_code == 200, response.text
     assert "OK" in response.text
@@ -170,16 +176,15 @@ def test_copilot_cache_token_details_are_included_in_usage(
     usage: Final = next(
         _JSON.validate_python(payload["usage"]) for payload in reversed(payloads) if payload.get("usage")
     )
+    read, write = (70, 15) if prompt == "Native reply with standard cache counts" else (80, 20)
+    cost: Final = usage["cost"] if stream else float(response.headers["x-litellm-response-cost"])
+    assert cost == pytest.approx(10 * 0.001 + read * 0.0001 + write * 0.003 + 5 * 0.002), (usage, response.headers)
     if endpoint == "/v1/responses":
         assert (usage["input_tokens"], usage["total_tokens"]) == (110, 115), usage
         details: Final = _JSON.validate_python(usage["input_tokens_details"] or {})
         assert (details.get("cached_tokens"), details.get("cache_write_tokens")) == (80, 20), usage
         return
-    assert (usage.get("cache_read_input_tokens"), usage.get("cache_creation_input_tokens")) == (80, 20), usage
+    assert (usage.get("cache_read_input_tokens"), usage.get("cache_creation_input_tokens")) == (read, write), usage
     if endpoint == "/v1/chat/completions":
         assert (usage["prompt_tokens"], usage["total_tokens"]) == (110, 115), usage
         assert _JSON.validate_python(usage["prompt_tokens_details"])["cached_tokens"] == 80, usage
-        if not stream:
-            assert math.isclose(
-                float(response.headers["x-litellm-response-cost"]), 10 * 0.001 + 80 * 0.0001 + 20 * 0.003 + 5 * 0.002
-            ), response.headers

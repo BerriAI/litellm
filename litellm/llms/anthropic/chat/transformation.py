@@ -91,6 +91,7 @@ from litellm.llms.base_llm.base_utils import (
     unwrap_response_format_envelope,
 )
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig, BaseLLMException
+from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.types.llms.anthropic import (
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
@@ -133,6 +134,7 @@ from litellm.types.responses.main import (
 )
 from litellm.types.utils import (
     CacheCreationTokenDetails,
+    CallTypes,
     CompletionTokensDetailsWrapper,
     PromptTokensDetailsWrapper,
     ServerToolUse,
@@ -3741,8 +3743,20 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         response_format_schema: Final = (
             JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode else None
         )
+        body: Final = response_body(completion_response)
+        call_type: Final[object] = getattr(logging_obj, "call_type", None)
+        call_details: Final = as_str_mapping(getattr(logging_obj, "model_call_details", None)) or {}
+        usage: Final = (
+            as_str_mapping(body.get("usage"))
+            if call_type == CallTypes.anthropic_messages.value
+            and call_details.get("custom_llm_provider") == "github_copilot"
+            else None
+        )
+        normalized_usage: Final = (
+            chat_usage_with_copilot_cache(usage, body.get("copilot_usage")) if usage is not None else None
+        )
         model_response = self.transform_parsed_response(
-            completion_response=response_body(completion_response),
+            completion_response=body if normalized_usage is usage else {**body, "usage": normalized_usage},
             raw_response=raw_response,
             model_response=model_response,
             json_mode=json_mode,
