@@ -157,6 +157,12 @@ async fn grants_access_groups_and_meta_roles() {
     assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
     let (status, _) = call(&rig, &root, Method::PUT, &format!("/admin/v1/access-groups/{group}/members"), Some(read["version"].as_u64().unwrap()), json!({"model_group_ids": []})).await;
     assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&rig, &root, Method::PUT, &format!("/admin/v1/access-groups/{group}/members"), Some(2), json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a write names at least one kind of member");
+    let (status, _) = call(&rig, &root, Method::PUT, &format!("/admin/v1/access-groups/{group}/members"), Some(2), json!({"mcp_server_ids": ["not-an-id"]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&rig, &root, Method::PUT, &format!("/admin/v1/access-groups/{group}/members"), Some(2), json!({"mcp_server_ids": []})).await;
+    assert_eq!(status, StatusCode::OK);
     let (status, _) = call(&rig, &root, Method::POST, "/admin/v1/grants", None, json!({"model_group_id": "x", "grantee_kind": "team", "grantee_id": "y"})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, roles) = get(&rig, &root, "/admin/v1/meta/roles").await;
