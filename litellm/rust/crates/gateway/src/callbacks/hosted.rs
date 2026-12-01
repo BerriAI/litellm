@@ -64,9 +64,9 @@ mod tests {
     }
 
     /// Asks its host for a key's spend twice and publishes the sum as response headers.
-    struct Asking(Manifest);
+    struct SpendSumming(Manifest);
 
-    impl Callback for Asking {
+    impl Callback for SpendSumming {
         type State = ();
 
         fn manifest(&self) -> &Manifest {
@@ -132,9 +132,9 @@ mod tests {
         }
     }
 
-    fn asking() -> Arc<dyn ErasedCallback> {
-        Arc::new(Asking(Manifest {
-            selection: Selection::named("asking"),
+    fn spend_summing() -> Arc<dyn ErasedCallback> {
+        Arc::new(SpendSumming(Manifest {
+            selection: Selection::named("spend_summing"),
             subscriptions: vec![Subscription::on(Hook::AttemptEnded)],
             has_request_state: false,
         }))
@@ -143,7 +143,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn each_host_call_is_answered_before_the_callback_goes_on() {
-        let verdict = turn(asking(), input(), None, &ByKey).await.unwrap();
+        let verdict = turn(spend_summing(), input(), None, &ByKey).await.unwrap();
         assert_eq!(
             verdict,
             Some(Verdict::Patch(
@@ -155,7 +155,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn a_host_call_the_gateway_does_not_answer_fails_the_callback() {
-        let failed = turn(asking(), input(), None, &Refusing).await;
+        let failed = turn(spend_summing(), input(), None, &Refusing).await;
         assert!(matches!(failed, Err(CallbackError::Host(_))), "{failed:?}");
     }
 }

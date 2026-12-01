@@ -239,7 +239,7 @@ mod tests {
         Countable::of(&Prompt::Messages(body.as_object().unwrap()))?.tokens()
     }
 
-    fn asking(content: Value) -> Value {
+    fn message_with(content: Value) -> Value {
         json!({"messages": [{"role": "user", "content": content}]})
     }
 
@@ -248,8 +248,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::text(asking(json!("word ".repeat(100))), 108)]
-    #[case::text_in_blocks(asking(json!([{"type": "text", "text": "hello there"}])), 9)]
+    #[case::text(message_with(json!("word ".repeat(100))), 108)]
+    #[case::text_in_blocks(message_with(json!([{"type": "text", "text": "hello there"}])), 9)]
     #[case::thinking(
         json!({"messages": [{"role": "assistant", "content": [
             {"type": "thinking", "thinking": "hmm let me think", "signature": "abc"},
@@ -278,9 +278,9 @@ mod tests {
     #[rstest]
     fn a_block_the_counter_does_not_read_is_counted_as_its_json() {
         let call = json!({"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}});
-        let as_text = asking(json!([{"type": "text", "text": call.to_string()}]));
+        let as_text = message_with(json!([{"type": "text", "text": call.to_string()}]));
 
-        assert_eq!(estimate(asking(json!([call]))), estimate(as_text));
+        assert_eq!(estimate(message_with(json!([call]))), estimate(as_text));
     }
 
     #[rstest]
@@ -291,15 +291,15 @@ mod tests {
         let (without, _) = without_media(&content);
 
         assert_eq!(
-            estimate(asking(content)),
-            estimate(asking(without)).map(|text| text + 250)
+            estimate(message_with(content)),
+            estimate(message_with(without)).map(|text| text + 250)
         );
     }
 
     #[rstest]
     fn a_document_that_carries_text_is_counted_as_text() {
         let document = |data: &str| {
-            asking(
+            message_with(
                 json!([{"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": data}}]),
             )
         };
@@ -342,7 +342,7 @@ mod tests {
         json!([{"type": "text", "text": r#"{"text":"hi"}"#}])
     )]
     fn a_block_is_read_only_as_the_counter_reads_it(#[case] sent: Value, #[case] read: Value) {
-        assert_eq!(estimate(asking(sent)), estimate(asking(read)));
+        assert_eq!(estimate(message_with(sent)), estimate(message_with(read)));
     }
 
     #[rstest]
@@ -350,7 +350,7 @@ mod tests {
     #[case::a_url_that_is_no_text(json!({"type": "url", "url": 7}))]
     #[case::a_file(json!({"type": "file", "file_id": "file_1"}))]
     fn a_source_of_a_media_kind_is_media_whatever_else_it_holds(#[case] source: Value) {
-        let with = |source: Value| asking(json!([{"type": "image", "source": source}]));
+        let with = |source: Value| message_with(json!([{"type": "image", "source": source}]));
 
         assert_eq!(
             estimate(with(source)),
