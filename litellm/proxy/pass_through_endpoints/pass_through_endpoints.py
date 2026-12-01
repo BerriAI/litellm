@@ -1736,7 +1736,11 @@ async def pass_through_request(
     # the dict post-call guardrails wrote their logging info into; the failure
     # handler reuses it so a guardrail block still surfaces its span/logs
     post_call_guardrail_data: dict[str, object] | None = None
-    post_call_evaluations: Final = list[StandardLoggingGuardrailInformation]()
+    post_call_evaluations: tuple[StandardLoggingGuardrailInformation, ...] = ()  # rebind-ok: retain copied verdicts
+
+    def record_post_call_evaluation(evaluation: StandardLoggingGuardrailInformation) -> None:
+        nonlocal post_call_evaluations
+        post_call_evaluations += (evaluation,)  # rebind-ok: each guardrail verdict is counted
 
     #########################################################
     try:
@@ -2393,9 +2397,9 @@ async def pass_through_request(
                 "guardrails": guardrails_to_run,
             }
             post_call_guardrail_data = hook_data
-            post_call_evaluations.extend(recorded_guardrail_information(hook_data))
-            with observe_guardrail_evaluations(post_call_evaluations.append):
-                response_body = await proxy_logging_obj.post_call_success_hook(
+            post_call_evaluations = tuple(recorded_guardrail_information(hook_data))  # rebind-ok: seed before hooks
+            with observe_guardrail_evaluations(record_post_call_evaluation):
+                response_body = await proxy_logging_obj.post_call_success_hook(  # rebind-ok: hook can replace body
                     data=hook_data,
                     user_api_key_dict=user_api_key_dict,
                     response=response_body,
@@ -2627,6 +2631,13 @@ async def pass_through_request(
             request_data=request_payload,
             traceback_str=traceback.format_exc(
                 limit=MAXIMUM_TRACEBACK_LINES_TO_LOG,
+            ),
+            guardrail_evaluations=(
+                merge_guardrail_evaluation_copies(
+                    post_call_evaluations, recorded_guardrail_information(request_payload)
+                )
+                if post_call_evaluations
+                else None
             ),
         )
 

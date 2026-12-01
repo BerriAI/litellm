@@ -62,9 +62,11 @@ def test_config_pass_through_endpoint_failure_writes_a_spend_row(gateway: Gatewa
     [
         ("post-call", 1),
         ("copied-post-call", 1),
+        ("copied-http-post-call", 1),
         ("split-post-call", 2),
         ("raw-pre-call", 1),
         ("copied-raw-pre-call", 1),
+        ("split-raw-pre-call", 2),
         ("repeated-copied-raw-pre-call", 2),
         ("rewritten-pre-call", 1),
     ],
@@ -75,6 +77,8 @@ def test_passthrough_guardrail_block_counts_with_failure_logs_disabled(
     (tmp_path / "blocking_guardrail.py").write_text(
         """
 from copy import deepcopy
+
+from fastapi import HTTPException
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 
@@ -88,6 +92,10 @@ class BlockingGuardrail(CustomGuardrail):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         if data["search"] == "rewritten-pre-call":
             assert data["metadata"]["rewritten"]
+        if data["search"] == "split-raw-pre-call":
+            copy = {**data, "metadata": deepcopy(data["metadata"])}
+            self.record_block(data)
+            data = copy
         self.block(data)
 
     async def async_post_call_success_hook(self, data, user_api_key_dict, response):
@@ -95,6 +103,9 @@ class BlockingGuardrail(CustomGuardrail):
             return response
         if data["search"] == "copied-post-call":
             data = {**data, "metadata": deepcopy(data["metadata"])}
+        if data["search"] == "copied-http-post-call":
+            self.record_block({**data, "metadata": deepcopy(data["metadata"])})
+            raise HTTPException(status_code=400, detail="Response blocked by policy.")
         if data["search"] == "split-post-call":
             copy = {**data, "metadata": deepcopy(data["metadata"])}
             self.record_block(data)
@@ -163,8 +174,8 @@ class BlockingGuardrail(CustomGuardrail):
         )
         with owned_proxy(gateway, tmp_path, {}, config=config, state=OwnedState.PRIVATE) as candidate:
             response: Final = candidate.request("POST", "/moderated-search", {"search": scenario})
-            assert response.status_code == 200, response.text
-            assert response.json().get("error", {}).get("guardrail_name") == "search-review", response.text
+            assert response.status_code == (400 if scenario == "copied-http-post-call" else 200), response.text
+            assert "Response blocked by policy." in response.text, response.text
             today: Final = datetime.now(timezone.utc).date()
             window: Final = {
                 "start_date": (today - timedelta(days=1)).isoformat(),

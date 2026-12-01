@@ -143,7 +143,12 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.responses.main import DeleteResponseResult
 from litellm.types.token_count import TokenCountSourceFields
-from litellm.types.utils import ADDRESSED_RESPONSE_ID_FIELD, CallTypes, TokenCountResponse
+from litellm.types.utils import (
+    ADDRESSED_RESPONSE_ID_FIELD,
+    CallTypes,
+    StandardLoggingGuardrailInformation,
+    TokenCountResponse,
+)
 from litellm.utils import get_base_model_from_metadata
 
 if TYPE_CHECKING:
@@ -2328,7 +2333,10 @@ class _GuardrailWalk(Protocol):
         data: dict[str, object],  # mutable-ok: ProxyLogging.pre_call_hook hands the guardrails a dict they edit
         call_type: Literal["aresponses"],
         guardrails_only: bool,
-        on_guardrail_rejection: Callable[[Mapping[str, object]], None] | None = None,
+        on_guardrail_evaluations: Callable[
+            [Mapping[str, object], tuple[StandardLoggingGuardrailInformation, ...]], None
+        ]
+        | None = None,
     ) -> dict[str, object]: ...  # mutable-ok: ProxyLogging.pre_call_hook returns the guardrails' own dict
 
     async def during_call_hook(
@@ -2407,6 +2415,7 @@ def _responses_ws_frame_guard(
     async def bill_refusal(
         turn: Mapping[str, object],
         guardrail_information: tuple[Mapping[str, object], ...],
+        raw_evaluations: tuple[StandardLoggingGuardrailInformation, ...],
         started_at: datetime,
         refusal: Exception,
     ) -> None:
@@ -2418,6 +2427,7 @@ def _responses_ws_frame_guard(
                     rejected_frame_auth,
                     refusal,
                     {**failure_row(turn, started_at), "proxy_server_request": _turn_stored_request(metadata_key, turn)},
+                    raw_evaluations=raw_evaluations,
                 ),
                 task_name="Responses WebSocket refused turn row",
             )
@@ -2428,8 +2438,11 @@ def _responses_ws_frame_guard(
         data: dict[str, object],  # mutable-ok: billed
         *,
         monitor_request: Mapping[str, object] | None = None,
+        raw_evaluations: tuple[StandardLoggingGuardrailInformation, ...] = (),
     ) -> ResponsesWsFrameRejection:
-        await _bill_rejected_frame(rejected_frame_auth, exception, data, monitor_request=monitor_request)
+        await _bill_rejected_frame(
+            rejected_frame_auth, exception, data, monitor_request=monitor_request, raw_evaluations=raw_evaluations
+        )
         proxy_exception: Final = proxy_exception_from_route_error(exception)
         # a passthrough block is a 200 on HTTP, and an error frame must never invite a retry of the blocked turn
         status_code: Final = (
@@ -2470,10 +2483,14 @@ def _responses_ws_frame_guard(
             raise await rejection(e, failure_row(turn_data, started_at)) from e
 
         monitor_request: Mapping[str, object] = frame_data  # rebind-ok: guardrails can replace the frame data
+        raw_evaluations: tuple[StandardLoggingGuardrailInformation, ...] = ()  # rebind-ok: pre-call captures verdicts
 
-        def capture_monitor_request(latest: Mapping[str, object]) -> None:
-            nonlocal monitor_request
+        def capture_monitor_evaluations(
+            latest: Mapping[str, object], evaluations: tuple[StandardLoggingGuardrailInformation, ...]
+        ) -> None:
+            nonlocal monitor_request, raw_evaluations
             monitor_request = latest  # rebind-ok: keep the request at the failed hook
+            raw_evaluations = evaluations  # rebind-ok: keep raw verdicts from the pre-call walk
 
         try:
             guarded_data: Final = await proxy_logging_obj.pre_call_hook(
@@ -2481,7 +2498,7 @@ def _responses_ws_frame_guard(
                 data=frame_data,
                 call_type="aresponses",
                 guardrails_only=True,
-                on_guardrail_rejection=capture_monitor_request,
+                on_guardrail_evaluations=capture_monitor_evaluations,
             )
             monitor_request = guarded_data  # rebind-ok: during-call guardrails use the pre-call result
             # a guardrail may delete a field (the Responses translation pops ``instructions``), so start without them
@@ -2493,14 +2510,20 @@ def _responses_ws_frame_guard(
                 data=guarded_data, user_api_key_dict=user_api_key_dict, call_type="aresponses", guardrails_only=True
             )
         except Exception as e:
-            raise await rejection(e, failure_row(frame_data, started_at), monitor_request=monitor_request) from e
+            raise await rejection(
+                e, failure_row(frame_data, started_at), monitor_request=monitor_request, raw_evaluations=raw_evaluations
+            ) from e
         if guarded_data.get("model") != model:
             rerouted: Final = ValueError(
                 f"a guardrail rerouted this turn to {guarded_data.get('model')!r}; an open Responses WebSocket"
                 f" is bound to {model!r}, send this turn over HTTP /v1/responses"
             )
             await _bill_rejected_frame(
-                rejected_frame_auth, rerouted, failure_row(frame_data, started_at), monitor_request=guarded_data
+                rejected_frame_auth,
+                rerouted,
+                failure_row(frame_data, started_at),
+                monitor_request=guarded_data,
+                raw_evaluations=raw_evaluations,
             )
             raise rerouted
         rewritten: Final = (
@@ -2513,7 +2536,7 @@ def _responses_ws_frame_guard(
             frame=json.dumps(rewritten),
             guardrail_information=guardrail_information,
             pii_tokens=pii_tokens,
-            bill_refusal=partial(bill_refusal, guarded_data, guardrail_information, started_at),
+            bill_refusal=partial(bill_refusal, guarded_data, guardrail_information, raw_evaluations, started_at),
         )
 
     return guard
@@ -2766,6 +2789,7 @@ async def _bill_rejected_frame(
     frame_data: dict[str, object],  # mutable-ok: the spend logger stamps the failure row on the request dict
     *,
     monitor_request: Mapping[str, object] | None = None,
+    raw_evaluations: tuple[StandardLoggingGuardrailInformation, ...] = (),
 ) -> None:
     """Only the spend logger sees a rejected frame; the other failure hooks (the rate limiter's release of the
     connection's slot and TPM reservation, alerting) belong to the live connection, which stays open. Billing never
@@ -2776,7 +2800,14 @@ async def _bill_rejected_frame(
             frame_data,
             start_time,
             exception,
-            request_evaluations=None if monitor_request is None else recorded_guardrail_information(monitor_request),
+            request_evaluations=(
+                (
+                    *recorded_guardrail_information(monitor_request if monitor_request is not None else frame_data),
+                    *raw_evaluations,
+                )
+                if monitor_request is not None or raw_evaluations
+                else None
+            ),
         )
     for callback in litellm.callbacks:
         if isinstance(callback, ProxyDBLogger):

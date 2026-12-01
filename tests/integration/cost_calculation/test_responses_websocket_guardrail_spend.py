@@ -53,6 +53,9 @@ class TurnGuardrail(CustomGuardrail):
                 block["text"] = block["text"] + {_MARKER!r}
         return data
 
+    async def async_moderation_hook(self, data, user_api_key_dict, call_type):
+        return await self.async_pre_call_hook(user_api_key_dict, None, data, call_type)
+
 
 class PassingTurnGuardrail(TurnGuardrail):
     can_block = False
@@ -72,7 +75,12 @@ class _Rig:
 
 
 def _config(
-    directory: Path, *, peer_url: str | None = None, scan_raw_request: bool = False, rewrite_request: bool = False
+    directory: Path,
+    *,
+    peer_url: str | None = None,
+    scan_raw_request: bool = False,
+    rewrite_request: bool = False,
+    block_during_call: bool = False,
 ) -> Path:
     (directory / "turn_guardrail.py").write_text(_GUARDRAIL_MODULE)
     configuration: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
@@ -122,9 +130,9 @@ def _config(
             "guardrail_name": "turn-guardrail",
             "litellm_params": {
                 "guardrail": "turn_guardrail.TurnGuardrail",
-                "mode": "pre_call",
+                "mode": "during_call" if block_during_call else "pre_call",
                 "default_on": True,
-                "scan_raw_request": scan_raw_request,
+                "scan_raw_request": scan_raw_request and not block_during_call,
             },
         },
     ]
@@ -231,12 +239,12 @@ def test_every_turn_runs_the_pre_call_guardrail_and_bills_only_its_own_guardrail
 
 
 @pytest.mark.parametrize(
-    ("scan_raw_request", "rewrite_request"),
-    [(False, False), (True, False), (False, True)],
-    ids=["normal-input", "raw-input", "rewritten-input"],
+    ("scan_raw_request", "rewrite_request", "block_during_call"),
+    [(False, False, False), (True, False, False), (False, True, False), (True, False, True)],
+    ids=["normal-input", "raw-input", "rewritten-input", "during-call-block-after-raw-pass"],
 )
 def test_rejected_turn_updates_guardrail_metrics_with_error_logs_disabled(
-    tmp_path: Path, scan_raw_request: bool, rewrite_request: bool
+    tmp_path: Path, scan_raw_request: bool, rewrite_request: bool, block_during_call: bool
 ) -> None:
     cert: Final = write_self_signed_cert(tmp_path)
     today: Final = datetime.now(timezone.utc).date()
@@ -253,7 +261,11 @@ def test_rejected_turn_updates_guardrail_metrics_with_error_logs_disabled(
             tmp_path,
             {"SSL_CERT_FILE": str(cert[0]), "DATABASE_URL": database_url},
             config=_config(
-                tmp_path, peer_url=peer.url, scan_raw_request=scan_raw_request, rewrite_request=rewrite_request
+                tmp_path,
+                peer_url=peer.url,
+                scan_raw_request=scan_raw_request,
+                rewrite_request=rewrite_request,
+                block_during_call=block_during_call,
             ),
         ) as proxy,
     ):

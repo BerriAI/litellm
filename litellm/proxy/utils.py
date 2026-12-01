@@ -162,6 +162,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
     merged_guardrail_entries,
+    observe_guardrail_evaluations,
 )
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.call import CallFacts
@@ -2416,7 +2417,11 @@ class _PreCallRun:
     )
 
     def capture_raw_guardrail_evaluations(
-        self, snapshot: Mapping[str, object], live_request: Mapping[str, object], failure: BaseException | None
+        self,
+        snapshot: Mapping[str, object],
+        live_request: Mapping[str, object],
+        failure: BaseException | None,
+        evaluations: Sequence[StandardLoggingGuardrailInformation],
     ) -> None:
         if self.raw_request_snapshot is None or snapshot is live_request:
             return
@@ -2425,9 +2430,11 @@ class _PreCallRun:
         if isinstance(failure, ModifyResponseException) and self.call_type == CallTypes.pass_through.value:
             carried: Final = recorded_guardrail_information(_as_str_mapping(failure.request_data))[prior:]
             failure.raw_scan_live_evaluations = tuple(recorded_guardrail_information(live_request))
-            self.raw_guardrail_evaluations += merge_guardrail_evaluation_copies(observed, carried)
+            self.raw_guardrail_evaluations += merge_guardrail_evaluation_copies(
+                evaluations, merge_guardrail_evaluation_copies(observed, carried)
+            )
         else:
-            self.raw_guardrail_evaluations += tuple(observed)
+            self.raw_guardrail_evaluations += merge_guardrail_evaluation_copies(evaluations, observed)
 
     def settle_parallel(self) -> None:
         data: Final = self.latest
@@ -3529,23 +3536,13 @@ class ProxyLogging:
         )
         if expected_if_unmutated is not None:
             callback.mark_pre_call_hook_ran(expected_if_unmutated)
-        failure: Exception | None = None  # rebind-ok: keep the exception for its raw evaluation metadata
         try:
-            result: Final = await self._process_guardrail_callback(
-                callback=callback,
-                data=input_data,
-                user_api_key_dict=run.user_api_key_dict,
-                call_type=run.call_type,
-                event_type=GuardrailEventHooks.pre_call,
-            )
+            result: Final = await self._run_pre_call_guardrail(run, callback, input_data, data)
         except SensitiveDataRouteException:
             raise
-        except Exception as error:
-            failure = error  # rebind-ok: the finally block needs the failure from this guardrail
+        except Exception:
             _record_raising_guardrail(data, callback)
             raise
-        finally:
-            run.capture_raw_guardrail_evaluations(input_data, data, failure)
         if (
             scans_raw_request
             and expected_if_unmutated is not None
@@ -3883,7 +3880,10 @@ class ProxyLogging:
         skip_guardrails: bool = False,
         endpoint_type: EndpointType = EndpointType.GENERIC,
         *,
-        on_guardrail_rejection: Callable[[Mapping[str, object]], None] | None = None,
+        on_guardrail_evaluations: Callable[
+            [Mapping[str, object], tuple[StandardLoggingGuardrailInformation, ...]], None
+        ]
+        | None = None,
     ) -> None:
         pass
 
@@ -3897,7 +3897,10 @@ class ProxyLogging:
         skip_guardrails: bool = False,
         endpoint_type: EndpointType = EndpointType.GENERIC,
         *,
-        on_guardrail_rejection: Callable[[Mapping[str, object]], None] | None = None,
+        on_guardrail_evaluations: Callable[
+            [Mapping[str, object], tuple[StandardLoggingGuardrailInformation, ...]], None
+        ]
+        | None = None,
     ) -> dict:
         pass
 
@@ -3910,7 +3913,10 @@ class ProxyLogging:
         skip_guardrails: bool = False,
         endpoint_type: EndpointType = EndpointType.GENERIC,
         *,
-        on_guardrail_rejection: Callable[[Mapping[str, object]], None] | None = None,
+        on_guardrail_evaluations: Callable[
+            [Mapping[str, object], tuple[StandardLoggingGuardrailInformation, ...]], None
+        ]
+        | None = None,
     ) -> dict | None:
         """
         Allows users to modify/reject the incoming request to the proxy, without having to deal with parsing Request body.
@@ -4007,8 +4013,8 @@ class ProxyLogging:
         try:
             return await self._dispatch_pre_call(run)
         except Exception as error:
-            if on_guardrail_rejection is not None and run.latest is not None:
-                on_guardrail_rejection(run.latest)
+            if on_guardrail_evaluations is not None:
+                raise
             if (
                 not isinstance(litellm_logging_obj, Logging)
                 and run.raw_guardrail_evaluations
@@ -4020,7 +4026,9 @@ class ProxyLogging:
                     await _queue_guardrail_evaluations(run.raw_guardrail_evaluations, run.started_at)
             raise
         finally:
-            if isinstance(litellm_logging_obj, Logging) and run.raw_guardrail_evaluations:
+            if on_guardrail_evaluations is not None and run.latest is not None:
+                on_guardrail_evaluations(run.latest, run.raw_guardrail_evaluations)
+            elif isinstance(litellm_logging_obj, Logging) and run.raw_guardrail_evaluations:
                 litellm_logging_obj.raw_guardrail_evaluations += run.raw_guardrail_evaluations
 
     async def _dispatch_pre_call(self, run: "_PreCallRun") -> dict[str, object] | None:  # mutable-ok: request dict
@@ -4179,24 +4187,44 @@ class ProxyLogging:
         slot: list[object],  # mutable-ok: see _pre_call_start_parallel
         live_request: Mapping[str, object],
     ) -> None:
-        failure: BaseException | None = None  # rebind-ok: keep the exception for its raw evaluation metadata
         try:
-            result: Final = await self._process_guardrail_callback(
-                callback=callback,
-                data=data,
-                user_api_key_dict=run.user_api_key_dict,
-                call_type=run.call_type,
-                event_type=GuardrailEventHooks.pre_call,
-            )
+            result: Final = await self._run_pre_call_guardrail(run, callback, data, live_request)
         except BaseException as e:
-            failure = e  # rebind-ok: the finally block needs the failure from this guardrail
             slot.append(e)
             if _exception_changes_request_flow(e):
                 return
             raise
-        finally:
-            run.capture_raw_guardrail_evaluations(data, live_request, failure)
         slot.append(result)
+
+    async def _run_pre_call_guardrail(
+        self,
+        run: _PreCallRun,
+        callback: CustomGuardrail,
+        data: dict[str, object],  # mutable-ok: the guardrail can write verdicts to this request
+        live_request: Mapping[str, object],
+    ) -> dict[str, object] | None:  # mutable-ok: returns the guardrail's request dict when the hook runs
+        evaluations: tuple[StandardLoggingGuardrailInformation, ...] = ()  # rebind-ok: retain copied verdicts
+
+        def record(evaluation: StandardLoggingGuardrailInformation) -> None:
+            nonlocal evaluations
+            evaluations += (evaluation,)  # rebind-ok: each guardrail verdict is counted
+
+        observe: Final = run.call_type == CallTypes.pass_through.value and data is not live_request
+        failure: BaseException | None = None  # rebind-ok: the finally block needs the failure's request data
+        try:
+            with observe_guardrail_evaluations(record) if observe else contextlib.nullcontext():
+                return await self._process_guardrail_callback(
+                    callback=callback,
+                    data=data,
+                    user_api_key_dict=run.user_api_key_dict,
+                    call_type=run.call_type,
+                    event_type=GuardrailEventHooks.pre_call,
+                )
+        except BaseException as error:
+            failure = error  # rebind-ok: capture request data carried by the failure
+            raise
+        finally:
+            run.capture_raw_guardrail_evaluations(data, live_request, failure, evaluations)
 
     async def _handle_sensitive_data_route_exception(
         self,
@@ -4766,6 +4794,7 @@ class ProxyLogging:
         dispatched_call_type: str | None = None,
         reply_logs_success: bool = False,
         record_guardrail_metrics: bool = True,
+        guardrail_evaluations: Sequence[StandardLoggingGuardrailInformation] | None = None,
     ) -> HTTPException | None:
         """
         Allows users to raise custom exceptions/log when a call fails, without having to deal with parsing Request body.
@@ -4857,6 +4886,7 @@ class ProxyLogging:
                 cast(Mapping[str, object], request_data),  # cast-ok: proxy request bodies have string keys
                 logging_obj.start_time,
                 original_exception,
+                request_evaluations=guardrail_evaluations,
             )
 
         # Remove before callbacks iterate — not serialisable
