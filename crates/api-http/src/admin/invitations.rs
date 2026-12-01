@@ -82,10 +82,12 @@ async fn list<Au: AdminAuthority, In: InvitationAdminFlows>(
     Ok(page.reply(rows, |row| row.id.to_string(), invitation_json))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct InviteBody {
+pub(crate) struct InviteBody {
+    #[schema(value_type = String)]
     org_id: OrgId,
+    #[schema(value_type = Option<String>)]
     team_id: Option<TeamId>,
     email: String,
     role: String,
@@ -115,9 +117,10 @@ async fn create<Au: AdminAuthority, In: InvitationAdminFlows>(
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct UpdateBody {
+pub(crate) struct UpdateBody {
+    #[schema(value_type = String, format = DateTime)]
     expires_at: Timestamp,
     role: String,
 }
@@ -146,4 +149,30 @@ async fn revoke<Au: AdminAuthority, In: InvitationAdminFlows>(
     let id: InvitationId = path_id(&id)?;
     st.service.revoke(&caller.actor, id).await?;
     Ok(no_content())
+}
+
+/// An invitation as listed: no token and no link.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct InvitationView {
+    pub id: String,
+    pub org_id: String,
+    pub team_id: Option<String>,
+    pub email: String,
+    pub role: String,
+    pub expires_at: String,
+    pub accepted_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+/// An invitation created by this call.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct InvitationCreated {
+    pub id: String,
+    pub org_id: String,
+    pub team_id: Option<String>,
+    pub role: String,
+    pub email: String,
+    pub expires_at: String,
 }

@@ -217,19 +217,24 @@ fn price_of(
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateProfileBody {
+#[schema(as = SandboxProfileCreateBody)]
+pub(crate) struct CreateProfileBody {
     name: String,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     owner_org_id: Option<OrgId>,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     parent_profile_id: Option<SandboxProfileId>,
     #[serde(default)]
     backend: Option<String>,
     #[serde(default)]
     image: Option<String>,
+    /// A decimal, as a number or a string.
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     cpu: Option<Value>,
     #[serde(default)]
     memory_mib: Option<u64>,
@@ -242,22 +247,29 @@ struct CreateProfileBody {
     #[serde(default)]
     max_turn_seconds: Option<u32>,
     #[serde(default)]
+    #[schema(value_type = Option<SandboxEgressPolicy>)]
     egress_policy: Option<Value>,
     #[serde(default)]
     allowed_harnesses: Option<Vec<String>>,
+    /// A decimal, as a number or a string.
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     price_per_second: Option<Value>,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     price_per_session: Option<Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PutProfileBody {
+#[schema(as = SandboxProfilePutBody)]
+pub(crate) struct PutProfileBody {
     backend: String,
     #[serde(default)]
     image: Option<String>,
+    /// A decimal, as a number or a string.
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     cpu: Option<Value>,
     #[serde(default)]
     memory_mib: Option<u64>,
@@ -268,12 +280,16 @@ struct PutProfileBody {
     max_session_seconds: u32,
     max_turn_seconds: u32,
     #[serde(default)]
+    #[schema(value_type = Option<SandboxEgressPolicy>)]
     egress_policy: Option<Value>,
     #[serde(default)]
     allowed_harnesses: Vec<String>,
+    /// A decimal, as a number or a string.
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     price_per_second: Option<Value>,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     price_per_session: Option<Value>,
 }
 
@@ -515,15 +531,19 @@ async fn revoke<Au: AdminAuthority, S: SandboxProfileFlows>(
     Ok(no_content())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateToolBody {
+#[schema(as = SandboxToolCreateBody)]
+pub(crate) struct CreateToolBody {
     name: String,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     owner_org_id: Option<OrgId>,
     backend: String,
+    #[schema(value_type = String)]
     profile_id: SandboxProfileId,
     #[serde(default)]
+    #[schema(value_type = Object)]
     config: Map<String, Value>,
     #[serde(default = "enabled_by_default")]
     enabled: bool,
@@ -533,10 +553,12 @@ fn enabled_by_default() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PutToolBody {
+#[schema(as = SandboxToolPutBody)]
+pub(crate) struct PutToolBody {
     #[serde(default)]
+    #[schema(value_type = Object)]
     config: Map<String, Value>,
     enabled: bool,
 }
@@ -610,4 +632,59 @@ async fn remove_tool<Au: AdminAuthority, S: SandboxProfileFlows>(
     let id: SandboxToolId = path_id(&id)?;
     st.service.delete_tool(&caller.actor, id).await?;
     Ok(no_content())
+}
+
+/// One egress target of an allowlist: a `host` with its `port`, or a `cidr`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SandboxEgressTarget {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub cidr: Option<String>,
+}
+
+/// What a sandbox may reach: `mode` is `deny_all_except_gateway` or `allowlist` (with `targets`).
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SandboxEgressPolicy {
+    pub mode: String,
+    pub targets: Option<Vec<SandboxEgressTarget>>,
+}
+
+/// A sandbox profile; decimals (`cpu` and the prices) are strings.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SandboxProfileView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub parent_profile_id: Option<String>,
+    pub name: String,
+    pub backend: String,
+    pub image: Option<String>,
+    pub cpu: Option<String>,
+    pub memory_mib: Option<u64>,
+    pub disk_mib: Option<u64>,
+    pub pids: Option<u32>,
+    pub max_session_seconds: u32,
+    pub max_turn_seconds: u32,
+    pub egress_policy: SandboxEgressPolicy,
+    pub allowed_harnesses: Vec<String>,
+    pub price_per_second: Option<String>,
+    pub price_per_session: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub version: u64,
+}
+
+/// A `code_interpreter` tool: its plain settings only.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SandboxToolView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub name: String,
+    pub backend: String,
+    pub profile_id: String,
+    #[schema(value_type = Object)]
+    pub config: Value,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub version: u64,
 }

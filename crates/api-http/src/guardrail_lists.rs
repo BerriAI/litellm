@@ -117,18 +117,20 @@ fn validation_json(verdict: &ListValidation) -> Value {
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = ContentFilterListCreateBody)]
+pub(crate) struct CreateBody {
     owner_org: Option<String>,
     kind: String,
     name: String,
     content: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ValidateBody {
+#[schema(as = ContentFilterListValidateBody)]
+pub(crate) struct ValidateBody {
     kind: String,
     #[serde(default)]
     name: String,
@@ -638,4 +640,93 @@ where
         .route(&p("/guardrail-usage/logs"), get(usage_logs::<A, L, U>))
         .route(&p("/guardrail-usage/{id}"), get(usage_detail::<A, L, U>))
         .with_state(Arc::new(api))
+}
+
+/// A content filter list without its content.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterListMeta {
+    pub id: String,
+    pub owner_org: Option<String>,
+    pub kind: String,
+    pub name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+/// A content filter list with its content.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterListFull {
+    pub id: String,
+    pub owner_org: Option<String>,
+    pub kind: String,
+    pub name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub content: String,
+}
+
+/// What validating a list found: `valid` is true when `errors` is empty; `count` is the number of
+/// entries.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterValidationReply {
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub count: u64,
+}
+
+/// The names of the built-in categories or templates.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterNamesReply {
+    pub data: Vec<String>,
+}
+
+/// A built-in file: its `content` is a JSON document in text form.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterFileReply {
+    pub name: String,
+    pub file_type: String,
+    pub content: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailUsageTotals {
+    pub count: u64,
+    pub duration_ms_sum: u64,
+    pub score_sum: f64,
+}
+
+/// Totals of one guardrail over the window, per decision.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailUsageBucketView {
+    pub guardrail_id: String,
+    pub decision: String,
+    pub totals: GuardrailUsageTotals,
+}
+
+/// Totals of one day, per decision.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailUsageDayView {
+    pub day: String,
+    pub decision: String,
+    pub totals: GuardrailUsageTotals,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailUsageDetailReply {
+    pub guardrail_id: String,
+    pub data: Vec<GuardrailUsageDayView>,
+}
+
+/// One guardrail result of one request; `cost` is a decimal string.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailResultLogView {
+    pub created_micros: i64,
+    pub request_id: String,
+    pub guardrail_id: String,
+    pub mode: String,
+    pub status: String,
+    pub duration_ms: u32,
+    pub cost: String,
+    pub org_id: String,
+    pub team_id: Option<String>,
 }

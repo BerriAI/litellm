@@ -126,3 +126,41 @@ async fn write_org<Au: AdminAuthority, S: SettingsFlows>(
         .await?;
     Ok(ok(&org_json(&saved)))
 }
+
+/// The platform document of semantic tool discovery (`SemanticFilterSettings`); this is also the
+/// body of the platform `PUT`.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct SemanticFilterSettingsBody {
+    pub enabled: bool,
+    pub embedding_model_group: Option<String>,
+    pub top_k: u32,
+    pub similarity_threshold: f32,
+    pub min_tools: u32,
+}
+
+/// What an organization overrides (`SemanticFilterOverride`); the embedding model group is not
+/// overridable. This is the body of the organization `PUT`.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct SemanticFilterOverrideBody {
+    pub enabled: Option<bool>,
+    pub top_k: Option<u32>,
+    pub similarity_threshold: Option<f32>,
+    pub min_tools: Option<u32>,
+}
+
+/// The platform settings and the version a later write sends in `If-Match` (null before the first
+/// write).
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PlatformSemanticReply {
+    pub settings: SemanticFilterSettingsBody,
+    pub version: Option<u64>,
+}
+
+/// An organization's override, the settings that result from it and the override's version.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct OrgSemanticReply {
+    #[serde(rename = "override")]
+    pub over: SemanticFilterOverrideBody,
+    pub effective: SemanticFilterSettingsBody,
+    pub version: Option<u64>,
+}

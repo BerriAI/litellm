@@ -351,33 +351,49 @@ fn empty_config() -> Value {
     json!({})
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ChannelBody {
+#[schema(as = AlertChannelBody)]
+pub(crate) struct ChannelBody {
     kind: String,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     owner_org: Option<OrgId>,
     #[serde(default = "empty_config")]
+    #[schema(value_type = Object)]
     config: Value,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<CredentialId>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ChannelPatchBody {
+#[schema(as = AlertChannelPatchBody)]
+pub(crate) struct ChannelPatchBody {
+    #[schema(value_type = Option<Object>)]
     config: Option<Value>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<Option<CredentialId>>,
     active: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum ScopeBody {
+#[schema(as = AlertScopeBody)]
+pub(crate) enum ScopeBody {
     Global,
-    Org { org_id: OrgId },
-    Team { org_id: OrgId, team_id: TeamId },
+    Org {
+        #[schema(value_type = String)]
+        org_id: OrgId,
+    },
+    Team {
+        #[schema(value_type = String)]
+        org_id: OrgId,
+        #[schema(value_type = String)]
+        team_id: TeamId,
+    },
 }
 
 impl From<ScopeBody> for RouteScope {
@@ -415,13 +431,15 @@ fn enabled_by_default() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct RouteBody {
+#[schema(as = AlertRouteBody)]
+pub(crate) struct RouteBody {
     alert_type: String,
     scope: ScopeBody,
     #[serde(default)]
     min_level: Option<String>,
+    #[schema(value_type = String)]
     channel_id: ChannelId,
     #[serde(default)]
     filter: Option<String>,
@@ -431,31 +449,39 @@ struct RouteBody {
     digest_interval_s: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct SilenceBody {
+#[schema(as = AlertSilenceBody)]
+pub(crate) struct SilenceBody {
     alert_type: String,
     scope: ScopeBody,
     #[serde(default)]
     filter: Option<String>,
+    #[schema(value_type = String, format = DateTime)]
     starts_at: Timestamp,
+    #[schema(value_type = String, format = DateTime)]
     ends_at: Timestamp,
     #[serde(default)]
     reason: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct DetectorBody {
+#[schema(as = AlertDetectorBody)]
+pub(crate) struct DetectorBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
+    #[schema(value_type = Object)]
     settings: Value,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct EmailEventBody {
+#[schema(as = EmailEventSettingBody)]
+pub(crate) struct EmailEventBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
     event: String,
     enabled: bool,
@@ -463,10 +489,12 @@ struct EmailEventBody {
     template: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ResetBody {
+#[schema(as = EmailEventResetBody)]
+pub(crate) struct ResetBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
 }
 
@@ -860,4 +888,84 @@ where
             post(reset_email_events::<A>),
         )
         .with_state(Arc::new(api))
+}
+
+/// Where a route or silence applies: `type` is `global`, `org` or `team`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertScopeView {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub org_id: Option<String>,
+    pub team_id: Option<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertChannelView {
+    pub id: String,
+    pub kind: String,
+    pub owner_org: Option<String>,
+    #[schema(value_type = Object)]
+    pub config: Value,
+    pub credential_id: Option<String>,
+    pub active: bool,
+}
+
+/// `delivered` is true when the test message reached the channel; `result` is the outcome code.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertChannelTestReply {
+    pub delivered: bool,
+    pub result: String,
+}
+
+/// A route of an alert type (`*` for any) to a channel; `min_level` is `low`, `medium` or `high`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertRouteView {
+    pub id: String,
+    pub alert_type: String,
+    pub scope: AlertScopeView,
+    pub min_level: String,
+    pub channel_id: String,
+    pub filter: Option<String>,
+    pub enabled: bool,
+    pub digest_interval_s: Option<u64>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertSilenceView {
+    pub id: String,
+    pub alert_type: String,
+    pub scope: AlertScopeView,
+    pub filter: Option<String>,
+    pub starts_at: String,
+    pub ends_at: String,
+    pub created_by: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// One delivery attempt of an alert; `count` is how many alerts the attempt carried.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertHistoryView {
+    pub alert_type: String,
+    pub dedup_key: String,
+    pub channel_id: String,
+    pub template: String,
+    pub result: String,
+    pub attempted_at: String,
+    pub count: u64,
+}
+
+/// The settings of an alert detector, platform-wide or of one organization.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertDetectorView {
+    pub detector: String,
+    pub org_id: Option<String>,
+    #[schema(value_type = Object)]
+    pub settings: Value,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct EmailEventSettingView {
+    pub event: String,
+    pub enabled: bool,
+    pub template: Option<String>,
 }

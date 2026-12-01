@@ -418,13 +418,23 @@ fn export_cursor_text(cursor: ExportCursor) -> String {
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum ScopeBody {
+#[schema(as = IntegrationScopeBody)]
+pub(crate) enum ScopeBody {
     Global,
-    Org { org_id: OrgId },
-    Team { team_id: TeamId },
-    Key { key_id: ApiKeyId },
+    Org {
+        #[schema(value_type = String)]
+        org_id: OrgId,
+    },
+    Team {
+        #[schema(value_type = String)]
+        team_id: TeamId,
+    },
+    Key {
+        #[schema(value_type = String)]
+        key_id: ApiKeyId,
+    },
 }
 
 impl From<ScopeBody> for ScopeRef {
@@ -442,21 +452,26 @@ fn empty_config() -> Value {
     json!({})
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = IntegrationCreateBody)]
+pub(crate) struct CreateBody {
     scope: ScopeBody,
     kind: String,
     name: String,
     #[serde(default = "empty_config")]
+    #[schema(value_type = Object)]
     config: Value,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<CredentialId>,
     #[serde(default)]
     event_kinds: Vec<String>,
     #[serde(default)]
     suppress_inherited: bool,
+    /// `none`, `redacted` or `full`.
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     content: ContentMode,
 }
 
@@ -468,27 +483,34 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PatchBody {
+#[schema(as = IntegrationPatchBody)]
+pub(crate) struct PatchBody {
     name: Option<String>,
+    #[schema(value_type = Option<Object>)]
     config: Option<Value>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<Option<CredentialId>>,
     event_kinds: Option<Vec<String>>,
     suppress_inherited: Option<bool>,
+    /// `none`, `redacted` or `full`.
+    #[schema(value_type = Option<String>)]
     content: Option<ContentMode>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct RewindBody {
+pub(crate) struct RewindBody {
     to_seq: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ConsentBody {
+#[schema(as = PluginConsentBody)]
+pub(crate) struct ConsentBody {
+    #[schema(value_type = String)]
     org_id: OrgId,
     target_kind: String,
     target_id: String,
@@ -1116,4 +1138,162 @@ where
             axum::routing::delete(delete_consent::<A, S>),
         )
         .with_state(Arc::new(api))
+}
+
+/// Where an integration applies: `type` is `global`, `org`, `team` or `key`, with the ids of the
+/// levels down to it.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IntegrationScopeView {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub org_id: Option<String>,
+    pub team_id: Option<String>,
+    pub key_id: Option<String>,
+}
+
+/// An integration destination; the response also carries its version as `ETag`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IntegrationView {
+    pub id: String,
+    pub kind: String,
+    pub scope: IntegrationScopeView,
+    pub name: String,
+    pub enabled: bool,
+    #[schema(value_type = Object)]
+    pub config: Value,
+    pub credential_id: Option<String>,
+    pub event_kinds: Vec<String>,
+    pub suppress_inherited: bool,
+    pub content: String,
+    pub version: u64,
+    pub created_by: Option<String>,
+}
+
+/// The result of sending a test event; `phase` names where a failed delivery stopped.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IntegrationTestReply {
+    pub delivered: bool,
+    pub phase: Option<String>,
+    pub status: Option<u16>,
+    pub elapsed_ms: u64,
+    pub body: String,
+}
+
+/// Delivery state of an integration; `state` is `active`, `stalled`, `misconfigured` or
+/// `deferred_unlicensed` and `breaker` is `closed`, `open` or `half_open`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IntegrationStatusView {
+    pub enabled: bool,
+    pub state: String,
+    pub cursor_seq: u64,
+    pub watermark: u64,
+    pub lag: u64,
+    pub consecutive_failures: u32,
+    pub breaker: String,
+    pub next_attempt_at: String,
+    pub last_error: Option<String>,
+    pub dlq_depth: u64,
+    pub gaps: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IntegrationRewindReply {
+    pub cursor_seq: u64,
+}
+
+/// An event parked in the dead-letter queue.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DeadLetterEntryView {
+    pub seq: u64,
+    pub event_id: String,
+    pub kind: String,
+    pub reason: String,
+    pub attempts: u32,
+    pub parked_at: String,
+    pub had_content: bool,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DeadLetterReplayReply {
+    pub replayed: bool,
+    pub content_expired: bool,
+}
+
+/// A destination kind the gateway can deliver to, with the JSON schema of its `config`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IntegrationKindView {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub family: String,
+    pub delivery: String,
+    pub license_feature: Option<String>,
+    #[schema(value_type = Option<Object>)]
+    pub schema: Option<Value>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ExportRunView {
+    pub integration_id: String,
+    pub window_start: String,
+    pub window_end: String,
+    pub status: String,
+    pub rows: u64,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+/// A redaction rule of a logging policy: `type` is `secrets`, `pii` (with `entities`) or `cel`
+/// (with `expr`).
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RedactionRuleBody {
+    Secrets,
+    Pii { entities: Vec<String> },
+    Cel { expr: String },
+}
+
+/// A logging policy as sent: every member defaults. `PUT` with `null` removes the policy.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct LoggingPolicyBody {
+    /// `none`, `redacted` or `full`.
+    pub content: Option<String>,
+    pub redaction: Option<Vec<RedactionRuleBody>>,
+    pub max_content_bytes: Option<u32>,
+    pub retention_days: Option<u16>,
+    pub exclude_fields: Option<Vec<String>>,
+    pub redact_identity: Option<bool>,
+    pub header_allowlist: Option<Vec<String>>,
+    pub allow_request_override: Option<bool>,
+    pub allow_request_disable: Option<bool>,
+}
+
+/// A logging policy as stored.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LoggingPolicyView {
+    pub content: String,
+    pub redaction: Vec<RedactionRuleBody>,
+    pub max_content_bytes: u32,
+    pub retention_days: u16,
+    pub exclude_fields: Vec<String>,
+    pub redact_identity: bool,
+    pub header_allowlist: Vec<String>,
+    pub allow_request_override: bool,
+    pub allow_request_disable: bool,
+}
+
+/// The policy an organization, team or key sets itself; `policy` is null when it sets none.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LoggingPolicyReply {
+    pub policy: Option<LoggingPolicyView>,
+}
+
+/// An organization's consent to share data categories with a plugin target.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PluginConsentView {
+    pub org_id: String,
+    pub target_kind: String,
+    pub target_id: String,
+    pub data_categories: Vec<String>,
+    pub consented_at: String,
+    pub consented_by: String,
 }

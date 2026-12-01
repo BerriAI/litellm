@@ -153,10 +153,12 @@ fn version_json(version: &PromptVersion) -> Value {
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = PromptCreateBody)]
+pub(crate) struct CreateBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     owner_org_id: Option<OrgId>,
     name: String,
     #[serde(default)]
@@ -166,25 +168,29 @@ struct CreateBody {
     #[serde(default)]
     environment: Option<String>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     template: Option<Value>,
     #[serde(default)]
     dotprompt: Option<String>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     source_config: Option<Value>,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<CredentialId>,
     #[serde(default)]
     tracked_refs: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct VersionBody {
+pub(crate) struct VersionBody {
     #[serde(default)]
     environment: Option<String>,
     #[serde(default)]
     version: Option<u32>,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     template: Option<Value>,
     #[serde(default)]
     dotprompt: Option<String>,
@@ -413,15 +419,19 @@ async fn remove<Au: AdminAuthority, S: PromptFlows>(
     Ok(no_content())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct TestBody {
+#[schema(as = PromptTestBody)]
+pub(crate) struct TestBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
     dotprompt: String,
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     prompt_variables: Option<Value>,
     #[serde(default)]
+    #[schema(value_type = Vec<Object>)]
     conversation_history: Vec<Value>,
 }
 
@@ -452,9 +462,9 @@ async fn test<Au: AdminAuthority, S: PromptFlows>(
     Ok(ok(&test_json(&request)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ConvertBody {
+pub(crate) struct ConvertBody {
     dotprompt: String,
 }
 
@@ -467,4 +477,56 @@ async fn convert<Au: AdminAuthority, S: PromptFlows>(
     let body: ConvertBody = json_body(&parts.headers, body).await?;
     let template = st.service.convert_dotprompt(&body.dotprompt)?;
     Ok(ok(&json!({"template": template.to_value()})))
+}
+
+/// A prompt of the registry; `managed_by` is `seed` for one the seed import owns.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PromptView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub name: String,
+    pub source_kind: String,
+    pub description: Option<String>,
+    pub managed_by: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub version: u64,
+}
+
+/// One version of a prompt; `template` is left out for a caller who may not read the content.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PromptVersionView {
+    pub id: String,
+    pub prompt_id: String,
+    pub environment: String,
+    pub version: u32,
+    #[schema(value_type = Option<Object>)]
+    pub template: Option<Value>,
+    pub content_hash: String,
+    pub origin: String,
+    pub created_by: Option<String>,
+    pub created_at: String,
+}
+
+/// A created prompt with its first version, which is null for a prompt with an external source.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PromptCreatedReply {
+    pub prompt: PromptView,
+    pub version: Option<PromptVersionView>,
+}
+
+/// The chat request that a prompt test renders.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PromptTestReply {
+    pub model: String,
+    #[schema(value_type = Vec<Object>)]
+    pub messages: Vec<Value>,
+    #[schema(value_type = Object)]
+    pub params: Value,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PromptConvertReply {
+    #[schema(value_type = Object)]
+    pub template: Value,
 }

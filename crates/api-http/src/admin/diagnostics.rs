@@ -154,3 +154,21 @@ async fn debug_callback<Au: AdminAuthority, Dg: DiagnosticsFlows>(
         Err(error) => internal_error(&error),
     }
 }
+
+/// One diagnostic check: `status` is `ok` or `error:<kind>`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IdentityCheckView {
+    pub name: String,
+    pub status: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IdentityChecksReply {
+    pub checks: Vec<IdentityCheckView>,
+}
+
+/// Where a debug login starts; the binding cookie rides on the same response.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DebugLoginReply {
+    pub authorize_url: String,
+}

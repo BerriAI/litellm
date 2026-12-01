@@ -28,10 +28,11 @@ pub fn router<B: BootstrapFlows>(service: Arc<B>, edge: PublicEdge) -> Router {
         .with_state(Surface { service, edge })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct BootstrapBody {
+pub(crate) struct BootstrapBody {
     email: String,
+    #[schema(value_type = String)]
     password: SecretValue,
 }
 
@@ -51,4 +52,10 @@ async fn bootstrap<B: BootstrapFlows>(
         .bootstrap(master.token(), &body.email, &body.password, ctx.client_ip)
         .await?;
     Ok(created(&json!({"user_id": user})))
+}
+
+/// The first platform administrator that the call created.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct BootstrapReply {
+    pub user_id: String,
 }

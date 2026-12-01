@@ -100,30 +100,39 @@ fn tool_json(tool: &StoredSearchTool) -> Value {
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = SearchToolCreateBody)]
+pub(crate) struct CreateBody {
     name: String,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     owner_org_id: Option<OrgId>,
     provider: String,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<CredentialId>,
     #[serde(default)]
+    #[schema(value_type = Object)]
     params: Map<String, Value>,
     #[serde(default)]
+    #[schema(value_type = Object)]
     info: Map<String, Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PutBody {
+#[schema(as = SearchToolPutBody)]
+pub(crate) struct PutBody {
     provider: String,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<CredentialId>,
     #[serde(default)]
+    #[schema(value_type = Object)]
     params: Map<String, Value>,
     #[serde(default)]
+    #[schema(value_type = Object)]
     info: Map<String, Value>,
 }
 
@@ -307,15 +316,17 @@ impl From<AllowanceError> for AdminError {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct AllowanceBody {
+#[schema(as = SearchToolAllowanceBody)]
+pub(crate) struct AllowanceBody {
     search_tools: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct DenyBody {
+#[schema(as = SearchToolDenyBody)]
+pub(crate) struct DenyBody {
     deny_by_default: bool,
 }
 
@@ -481,4 +492,48 @@ async fn test_connection<Au: AdminAuthority, P: SearchToolProbes>(
         ProbeReport::Failed { check } => json!({"ok": false, "failed_check": check.name()}),
     };
     Ok(ok(&body))
+}
+
+/// A search tool: its provider, its plain settings and the id of its credential.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SearchToolView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub name: String,
+    pub provider: String,
+    pub credential_id: Option<String>,
+    #[schema(value_type = Object)]
+    pub params: Value,
+    #[schema(value_type = Object)]
+    pub info: Value,
+    pub created_at: String,
+    pub updated_at: String,
+    pub version: u64,
+}
+
+/// The providers a search tool can name.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SearchToolProvidersReply {
+    pub items: Vec<String>,
+}
+
+/// The tool names a team, a project or a user lists.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SearchAllowanceReply {
+    pub search_tools: Vec<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SearchDenyByDefaultReply {
+    pub deny_by_default: bool,
+}
+
+/// Whether a tool could serve a query: `provider` and `base_host` when `ok`, `failed_check` when
+/// not.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SearchProbeReply {
+    pub ok: bool,
+    pub provider: Option<String>,
+    pub base_host: Option<String>,
+    pub failed_check: Option<String>,
 }

@@ -223,3 +223,106 @@ async fn recycle_instance<Au: AdminAuthority, S: SandboxInstanceFlows>(
     st.service.recycle(&caller.actor, id).await?;
     Ok(no_content())
 }
+
+/// What a stdio server runs: `kind` is `image` (with `reference`) or `package` (with `ecosystem`,
+/// `package`, `exact_version` and `integrity`).
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StdioRuntimeBody {
+    Image {
+        reference: String,
+    },
+    Package {
+        ecosystem: String,
+        package: String,
+        exact_version: String,
+        integrity: String,
+    },
+}
+
+/// One environment entry of a stdio server: `kind` is `literal` (`value`), `credential_ref`
+/// (`credential`), `variable` (`variable`) or `request_header` (`header`).
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StdioEnvBody {
+    Literal { name: String, value: String },
+    CredentialRef { name: String, credential: String },
+    Variable { name: String, variable: String },
+    RequestHeader { name: String, header: String },
+}
+
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct StdioResourcesBody {
+    pub cpu_millis: u32,
+    pub memory_mib: u32,
+    pub pids: u32,
+    pub tmp_disk_mib: u32,
+    pub max_lifetime_secs: u64,
+    pub idle_ttl_secs: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct StdioEgressBody {
+    pub host: String,
+    pub port: u16,
+}
+
+/// The body of `POST /admin/v1/mcp-stdio-specs`: a spec without `version`, which is assigned.
+/// `isolation` is `per_user`, `per_session` or `shared`; `variables` maps a variable name to its
+/// scope.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct StdioSpecBody {
+    pub name: String,
+    pub runtime: StdioRuntimeBody,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<StdioEnvBody>,
+    pub variables: std::collections::BTreeMap<String, String>,
+    pub isolation: String,
+    pub resources: StdioResourcesBody,
+    pub egress: Vec<StdioEgressBody>,
+}
+
+/// A stored spec's content: the body of its creation plus the assigned `version`.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct StdioSpecContent {
+    pub name: String,
+    pub version: u32,
+    pub runtime: StdioRuntimeBody,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<StdioEnvBody>,
+    pub variables: std::collections::BTreeMap<String, String>,
+    pub isolation: String,
+    pub resources: StdioResourcesBody,
+    pub egress: Vec<StdioEgressBody>,
+}
+
+/// One immutable version of a stdio server spec.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct StdioSpecView {
+    pub id: String,
+    pub name: String,
+    pub version: u32,
+    pub spec: StdioSpecContent,
+    pub created_by: String,
+    pub created_at: String,
+    pub deprecated_at: Option<String>,
+}
+
+/// A runner instance behind a spec; `isolation` is the scope of its key and `state` its life
+/// cycle state.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SandboxInstanceView {
+    pub id: String,
+    pub server_id: String,
+    pub org_id: Option<String>,
+    pub user_id: Option<String>,
+    pub spec_version: u32,
+    pub isolation: String,
+    pub state: String,
+    pub backend: String,
+    pub created_at: String,
+    pub last_used_at: String,
+    pub expires_at: String,
+}
