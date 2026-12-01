@@ -1229,33 +1229,47 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("enable_error_logs", "add_guardrail_id"),
+    ("enable_error_logs", "original_id", "callback", "expected_counts"),
     [
-        pytest.param(True, False, id="enable-error-logs"),
-        pytest.param(True, True, id="enable-error-logs-and-set-guardrail-id"),
-        pytest.param(False, False, id="clear-verdicts"),
+        pytest.param(True, None, "keep", [("local-block", 2, 2)], id="enable-error-logs"),
+        pytest.param(True, None, "enrich", [("canonical-block", 2, 2)], id="enable-error-logs-and-set-guardrail-id"),
+        pytest.param(True, "old-id", "enrich", [("canonical-block", 2, 2)], id="replace-guardrail-id"),
+        pytest.param(
+            True,
+            "local-block",
+            "replace",
+            [("canonical-block", 1, 1), ("local-block", 2, 2)],
+            id="independent-evaluator-with-same-name",
+        ),
+        pytest.param(False, None, "clear", [("local-block", 2, 2)], id="clear-verdicts"),
     ],
 )
 async def test_failure_callback_preserves_monitor_blocks(
-    proxy_logging, make_user_api_key_auth, monkeypatch, enable_error_logs, add_guardrail_id
+    proxy_logging, make_user_api_key_auth, monkeypatch, enable_error_logs, original_id, callback, expected_counts
 ):
     from litellm.proxy import proxy_server
     from litellm.proxy.guardrails import usage_tracking
     from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
     from litellm.proxy.utils import dequeue_spend_logs
 
-    block_count = 2 if add_guardrail_id else 1
-
     class UpdateFailure(CustomLogger):
         async def async_post_call_failure_hook(self, request_data, **kwargs):
             evaluations = request_data["metadata"]["standard_logging_guardrail_information"]
-            if add_guardrail_id:
+            if callback == "enrich":
                 for evaluation in evaluations:
                     evaluation["guardrail_id"] = "canonical-block"
+            elif callback == "replace":
+                evaluations[:] = [
+                    {
+                        "guardrail_name": "local-block",
+                        "guardrail_status": "guardrail_intervened",
+                        "guardrail_id": "canonical-block",
+                    }
+                ]
+            elif callback == "clear":
+                evaluations.clear()
             if enable_error_logs:
                 proxy_server.general_settings["disable_error_logs"] = False
-            else:
-                evaluations.clear()
 
     monkeypatch.setattr(proxy_server, "general_settings", {"disable_error_logs": True, "use_spend_logs_ledger": False})
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
@@ -1279,8 +1293,12 @@ async def test_failure_callback_preserves_monitor_blocks(
         litellm_call_id="blocked-during-error-log-reload",
         metadata={
             "standard_logging_guardrail_information": [
-                {"guardrail_name": "local-block", "guardrail_status": "guardrail_intervened"}
-                for _ in range(block_count)
+                {
+                    "guardrail_name": "local-block",
+                    "guardrail_status": "guardrail_intervened",
+                    **({"guardrail_id": original_id} if original_id else {}),
+                }
+                for _ in range(2)
             ]
         },
     )
@@ -1300,7 +1318,7 @@ async def test_failure_callback_preserves_monitor_blocks(
         for call in prisma.db.litellm_dailyguardrailmetrics.upsert.call_args_list
         for create in (call.kwargs["data"]["create"],)
     ]
-    assert counts == [("canonical-block" if add_guardrail_id else "local-block", block_count, block_count)]
+    assert sorted(counts) == expected_counts
 
 
 @pytest.mark.asyncio

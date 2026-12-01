@@ -346,7 +346,7 @@ logger = EnableErrorLogs()
             assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (3, 2, 33.3), overview
             if error_log_reload is not None:
                 canonical: Final = read_rows(
-                    'SELECT sum(blocked_count) AS blocked FROM "LiteLLM_DailyGuardrailMetrics" WHERE guardrail_id = %s',
+                    'SELECT blocked_count AS blocked FROM "LiteLLM_DailyGuardrailMetrics" WHERE guardrail_id = %s',
                     ("canonical-input-filter",),
                     database_url=database_url,
                 )

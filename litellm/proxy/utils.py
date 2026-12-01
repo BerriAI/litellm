@@ -410,7 +410,7 @@ if TYPE_CHECKING:
     from litellm.proxy.db.baseline_accounting import BaselineAccountingRecord
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
     from litellm.proxy.db.spend_log_tool_index import ToolUsageTransaction
-    from litellm.proxy.guardrails.usage_tracking import GuardrailMetricEvaluation
+    from litellm.proxy.guardrails.usage_tracking import GuardrailMetricSnapshot
     from litellm.repositories.prisma_protocols import TableActions
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
@@ -2103,11 +2103,11 @@ def _record_suppressed_guardrail_metrics() -> bool:
     )
 
 
-def _snapshot_guardrail_evaluations(entries: object) -> tuple["GuardrailMetricEvaluation", ...]:
-    from litellm.proxy.guardrails.usage_tracking import guardrail_metric_evaluations
+def _snapshot_guardrail_actions(entries: object) -> tuple[tuple[str, str], ...]:
+    from litellm.proxy.guardrails.usage_tracking import guardrail_metric_actions
 
     try:
-        return guardrail_metric_evaluations(entries)
+        return guardrail_metric_actions(entries)
     except (AttributeError, TypeError, ValueError):
         verbose_proxy_logger.warning("Skipped malformed guardrail evaluations for the Guardrails Monitor")
         return ()
@@ -2125,7 +2125,8 @@ async def _queue_guardrail_evaluations(entries: object, start_time: datetime) ->
 @dataclass(slots=True)
 class _KeptFailureGuardrailEvaluations:
     call_id: str
-    evaluations: tuple["GuardrailMetricEvaluation", ...] = ()
+    before: tuple["GuardrailMetricSnapshot", ...]
+    actions: tuple[tuple[str, str], ...] = ()
 
 
 _kept_failure_spend_log: Final[ContextVar[_KeptFailureGuardrailEvaluations | None]] = ContextVar(
@@ -2136,10 +2137,10 @@ _kept_failure_spend_log: Final[ContextVar[_KeptFailureGuardrailEvaluations | Non
 def note_kept_failure_spend_log(request: Mapping[str, object], payload: Mapping[str, object]) -> None:
     kept: Final = _kept_failure_spend_log.get()
     if kept is not None and kept.call_id == (request.get("parent_request_id") or request.get("litellm_call_id")):
-        from litellm.proxy.guardrails.usage_tracking import spend_log_guardrail_evaluations
+        from litellm.proxy.guardrails.usage_tracking import covered_guardrail_actions
 
         try:
-            kept.evaluations += spend_log_guardrail_evaluations(payload)
+            kept.actions += covered_guardrail_actions(payload, kept.before, recorded_guardrail_information(request))
         except (AttributeError, TypeError, ValueError):
             verbose_proxy_logger.warning("Skipped malformed spend-log evaluations for the Guardrails Monitor")
 
@@ -2153,7 +2154,7 @@ async def record_suppressed_failure_guardrail_metrics(
     request_evaluations: Sequence[StandardLoggingGuardrailInformation] | None = None,
 ) -> AsyncGenerator[None]:
     from litellm.proxy.auth.auth_utils import is_authentication_failure
-    from litellm.proxy.guardrails.usage_tracking import queue_guardrail_metric_evaluations
+    from litellm.proxy.guardrails.usage_tracking import guardrail_metric_snapshots, queue_guardrail_metric_actions
 
     if not _record_suppressed_guardrail_metrics():
         yield
@@ -2176,18 +2177,21 @@ async def record_suppressed_failure_guardrail_metrics(
         return
     recorded: Final = recorded_guardrail_information(request) if request_evaluations is None else request_evaluations
     recorded_ids: Final = frozenset(map(id, recorded))
-    evaluations: Final = _snapshot_guardrail_evaluations(entries)
-    raw_evaluations: Final = _snapshot_guardrail_evaluations(
-        tuple(entry for entry in raw if id(entry) not in recorded_ids)
-    )
-    kept: Final = _KeptFailureGuardrailEvaluations(call_id if isinstance(call_id, str) else "")
+    try:
+        before = guardrail_metric_snapshots(recorded)
+    except (AttributeError, TypeError, ValueError):
+        verbose_proxy_logger.warning("Skipped malformed guardrail evaluations for the Guardrails Monitor")
+        before = ()
+    actions: Final = tuple(snapshot.action for snapshot in before) if recorded else _snapshot_guardrail_actions(entries)
+    raw_actions: Final = _snapshot_guardrail_actions(tuple(entry for entry in raw if id(entry) not in recorded_ids))
+    kept: Final = _KeptFailureGuardrailEvaluations(call_id if isinstance(call_id, str) else "", before)
     token: Final = _kept_failure_spend_log.set(kept if kept.call_id else None)
     try:
         yield
     finally:
         _kept_failure_spend_log.reset(token)
-        await queue_guardrail_metric_evaluations(evaluations, start_time, kept_row_evaluations=kept.evaluations)
-        await queue_guardrail_metric_evaluations(raw_evaluations, start_time)
+        await queue_guardrail_metric_actions(actions, start_time, kept_row_evaluations=kept.actions)
+        await queue_guardrail_metric_actions(raw_actions, start_time)
 
 
 def _proxy_only_error_logged_metadata_keys(*, authenticated: bool, past_pre_call: bool) -> frozenset[str]:
