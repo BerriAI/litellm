@@ -119,3 +119,19 @@ def test_logit_bias_is_refused_or_dropped_before_reaching_aws(fake_aws_env: None
     litellm.completion(**request, drop_params=True)
 
     assert "logit_bias" not in json.loads(requests[0].content)
+
+
+@pytest.mark.parametrize("model_id", ["qwen.qwen3-235b-a22b-2507-v1:0", "mistral.devstral-2-123b"])
+def test_logit_bias_reaches_aws_for_models_that_take_it(fake_aws_env: None, model_id: str) -> None:
+    requests: Final[list[httpx.Request]] = []
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id))))
+
+    litellm.completion(
+        model=f"bedrock/invoke/{model_id}",
+        messages=list(MESSAGES),
+        logit_bias={"1": 1},
+        aws_region_name="us-west-2",
+        client=client,
+    )
+
+    assert json.loads(requests[0].content)["logit_bias"] == {"1": 1}
