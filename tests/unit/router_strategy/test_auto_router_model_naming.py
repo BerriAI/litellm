@@ -195,8 +195,8 @@ def _router_loads(config: Mapping[str, object]) -> bool:
         ({"api_key": "literal-key"}, {}, True),
         ({}, {"TYPESAFE_API_KEY": "default-key"}, True),
         ({"deployment_name": "decision-deployment"}, {}, True),
-        ({"provider": "laya", "model": "english"}, {}, True),
-        ({"provider": "bespoke", "model": "nimble-latest"}, {}, True),
+        ({"provider": "laya", "model": "english", "api_base": "https://laya.test"}, {}, True),
+        ({"provider": "bespoke", "model": "nimble-latest", "api_base": "https://bespoke.test"}, {}, True),
     ],
 )
 def test_classifier_key_write_check_agrees_with_router_load(
