@@ -4666,7 +4666,7 @@
     "default_model_placeholder": "zerogpu/gpt-oss-120b"
   },
   {
-    "provider": "ZoomAI",
+    "provider": "ZOOM_AI",
     "provider_display_name": "Zoom AI Services",
     "litellm_provider": "zoom_ai",
     "credential_fields": [
