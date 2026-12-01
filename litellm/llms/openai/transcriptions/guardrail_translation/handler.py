@@ -6,6 +6,7 @@ The handler processes the output transcribed text (input is audio, so no text to
 """
 
 from collections.abc import Iterator, Mapping
+from difflib import SequenceMatcher
 from itertools import chain
 from typing import TYPE_CHECKING, Final
 
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 
 _TRANSCRIPT_ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _ENTRY_TEXT_KEYS: Final = (("segments", "text"), ("words", "word"))
+_ENTRY_SEPARATOR: Final = "\n"
 
 
 def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[Mapping[str, object], ...]:
@@ -33,12 +35,30 @@ def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[
         return ()
 
 
-def _field_texts(response: "TranscriptionResponse", field: str, key: str) -> Iterator[str]:
-    return (text for entry in _transcript_entries(response, field) if isinstance(text := entry.get(key), str))
+def _field_texts(response: "TranscriptionResponse", field: str, key: str) -> tuple[str, ...]:
+    return tuple(text for entry in _transcript_entries(response, field) if isinstance(text := entry.get(key), str))
 
 
-def _entry_texts(response: "TranscriptionResponse") -> Iterator[str]:
-    return chain.from_iterable(_field_texts(response, field, key) for field, key in _ENTRY_TEXT_KEYS)
+def _joined_entry_texts(response: "TranscriptionResponse") -> Iterator[str]:
+    return (
+        _ENTRY_SEPARATOR.join(texts) for field, key in _ENTRY_TEXT_KEYS if (texts := _field_texts(response, field, key))
+    )
+
+
+def _replaced_texts(originals: tuple[str, ...], replacements: tuple[str, ...]) -> tuple[str, ...]:
+    if len(replacements) == len(originals):
+        return replacements
+    merged: Final = " ".join(replacements)
+    return tuple(merged for _ in originals)
+
+
+def _aligned_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
+    if len(guardrailed) == len(originals):
+        return guardrailed
+    opcodes: Final = SequenceMatcher(a=originals, b=guardrailed, autojunk=False).get_opcodes()
+    return tuple(
+        chain.from_iterable(_replaced_texts(originals[i1:i2], guardrailed[j1:j2]) for _, i1, i2, j1, j2 in opcodes)
+    )
 
 
 def _polished_text(response: "TranscriptionResponse") -> tuple[str, ...]:
@@ -54,8 +74,13 @@ def _guardrailed_entry(entry: Mapping[str, object], key: str, guardrailed: Itera
 def _guardrailed_entries(
     response: "TranscriptionResponse", field: str, key: str, guardrailed: Iterator[str]
 ) -> tuple[tuple[str, object], ...]:
+    texts: Final = _field_texts(response, field, key)
+    joined: Final = next(guardrailed, None) if texts else None
+    if joined is None:
+        return ()
+    replacements: Final = iter(_aligned_texts(texts, tuple(joined.split(_ENTRY_SEPARATOR))))
     entries: Final = _transcript_entries(response, field)
-    return ((field, [_guardrailed_entry(entry, key, guardrailed) for entry in entries]),) if entries else ()
+    return ((field, [_guardrailed_entry(entry, key, replacements) for entry in entries]),)
 
 
 def _guardrailed_fields(
@@ -146,7 +171,7 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
                     request_data["litellm_metadata"] = user_metadata
 
             inputs: Final = GenericGuardrailAPIInputs(
-                texts=[original_text, *_polished_text(response), *_entry_texts(response)]
+                texts=[original_text, *_polished_text(response), *_joined_entry_texts(response)]
             )
             # Include model information from the response if available
             if hasattr(response, "model") and response.model:
