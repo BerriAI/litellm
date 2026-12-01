@@ -45473,7 +45473,7 @@
         "max_input_tokens": 32768,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "output_cost_per_token": 4e-07,
+        "output_cost_per_token": 3e-07,
         "source": "https://docs.mistral.ai/models/voxtral-small-25-07",
         "supports_audio_input": true,
         "supports_function_calling": true,
@@ -45487,7 +45487,7 @@
         "max_input_tokens": 32768,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "output_cost_per_token": 4e-07,
+        "output_cost_per_token": 3e-07,
         "source": "https://docs.mistral.ai/models/voxtral-small-25-07",
         "supports_audio_input": true,
         "supports_function_calling": true,
@@ -45623,6 +45623,19 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
+    },
+    "mistral/glm-5-latest": {
+        "cache_read_input_token_cost": 1.4e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://docs.mistral.ai/models/zai-glm-5-3",
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_response_schema": true
     },
     "mistral/glm-5-2": {
         "successor_model": "mistral/zai-glm-5-3",
