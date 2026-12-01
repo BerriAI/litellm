@@ -7,6 +7,7 @@ mod decision_model;
 mod content_filter;
 mod envelope;
 mod generic_api;
+mod legacy_vendors;
 mod local_a;
 mod llm_a;
 mod local_b;
