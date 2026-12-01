@@ -1432,3 +1432,50 @@ async fn the_estimate_picks_the_adjustment_settlement_picks_for_the_served_provi
         .unwrap();
     assert_eq!(estimate.adjustment.unwrap().id, settled.id);
 }
+
+#[tokio::test]
+async fn an_estimate_never_reveals_a_private_group_of_another_organization() {
+    let rig = Rig::new("pricing_estimate_group_visibility", true).await;
+    seed_embedded_catalog(&rig).await;
+    let admin = rig_pricing(&rig);
+    let private_a = rig.group(&rig.admin_a, Some(rig.org_a), "a-ollama").await;
+    let mut draft = deployment_draft(private_a.id, "https://unused.example.com");
+    draft.provider = "ollama".to_owned();
+    draft.upstream_model = "gpt-4o".to_owned();
+    rig.models
+        .create_deployment(&rig.admin_a, draft)
+        .await
+        .unwrap();
+    admin
+        .create_adjustment(&rig.root, adjustment(Some("ollama"), None, "0.5", "0"))
+        .await
+        .unwrap();
+    let ask = |actor: Actor, group: ModelGroupId| {
+        let admin = &admin;
+        async move {
+            admin
+                .estimate(
+                    &actor,
+                    EstimateRequest {
+                        model_group: Some(group),
+                        ..request("gpt-4o", LATEST)
+                    },
+                )
+                .await
+        }
+    };
+    let foreign = ask(rig.admin_b.clone(), private_a.id).await.unwrap_err();
+    let absent = ask(rig.admin_b.clone(), ModelGroupId::new(Ulid::new()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(foreign, AdminFailure::NotFound),
+        "got {foreign:?}"
+    );
+    assert!(matches!(absent, AdminFailure::NotFound), "got {absent:?}");
+    let own = ask(rig.admin_a.clone(), private_a.id).await.unwrap();
+    assert!(
+        own.adjustment.is_some(),
+        "the owner's own estimate resolves the serving provider's adjustment"
+    );
+}
