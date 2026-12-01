@@ -30,7 +30,6 @@ from litellm.proxy.management_helpers.customer_hierarchy import customer_row_res
 from litellm.proxy.spend_tracking.ai_tool_budget import (
     AI_TOOL_COUNTER_PREFIX,
     AI_TOOL_SPEND_KEY,
-    AIToolBudget,
     AIToolBudgetStore,
 )
 from litellm.proxy.spend_tracking.spend_counter_batch import (
@@ -105,7 +104,6 @@ def recorded_window_spend(
 
 
 _CUSTOMER_OVERRIDE_INCLUDE: Final = MappingProxyType({"budget": True, "budget_override": True})
-_EMPTY_AI_TOOL_BUDGET: Final = AIToolBudget(tool_id="", spend=0.0, max_budget=None)
 _CUSTOMER_COUNTER: Final = re.compile(
     r"spend:(customer_org|customer_team|customer_member|app|app_customer_org|app_customer_member|app_group|app_group_customer_org):(.+):"
     r"(lifetime|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?)"
@@ -197,6 +195,10 @@ class SpendCounterReseed:
         if SpendCounterReseed._is_key_or_team_window_counter(counter_key):
             return None
         try:
+            if counter_key.startswith(AI_TOOL_COUNTER_PREFIX):
+                return await bounded_db_lookup(
+                    SpendCounterReseed._ai_tool_spend(prisma_client, counter_key), name="spend_counter"
+                )
             row: Final = await bounded_db_lookup(
                 SpendCounterReseed._counter_row(prisma_client, counter_key), name="spend_counter"
             )
@@ -209,6 +211,13 @@ class SpendCounterReseed:
         if customer is not None and not _customer_counter_period_matches(row, customer.group(3)):
             return None
         return float(getattr(row, "spend", 0.0) or 0.0)
+
+    @staticmethod
+    async def _ai_tool_spend(prisma_client: "PrismaClient", counter_key: str) -> float:
+        team_id, user_id, tool_id = AI_TOOL_SPEND_KEY.validate_json(counter_key.removeprefix(AI_TOOL_COUNTER_PREFIX))
+        async with db_lookup_gate.current():
+            budget: Final = await AIToolBudgetStore(prisma_client).get(team_id, user_id, tool_id)
+        return budget.spend if budget is not None else 0.0
 
     @staticmethod
     async def _group_counter_row(prisma_client: "PrismaClient", family: str, entity_id: str) -> object | None:
@@ -225,14 +234,6 @@ class SpendCounterReseed:
     @staticmethod
     async def _counter_row(prisma_client: "PrismaClient", counter_key: str) -> object | None:
         async with db_lookup_gate.current():
-            if counter_key.startswith(AI_TOOL_COUNTER_PREFIX):
-                tool_team_id, tool_user_id, tool_id = AI_TOOL_SPEND_KEY.validate_json(
-                    counter_key.removeprefix(AI_TOOL_COUNTER_PREFIX)
-                )
-                return (
-                    await AIToolBudgetStore(prisma_client).get(tool_team_id, tool_user_id, tool_id)
-                    or _EMPTY_AI_TOOL_BUDGET
-                )
             customer: Final = _CUSTOMER_COUNTER.fullmatch(counter_key)
             if customer is not None:
                 family, entity_id, _ = customer.groups()
