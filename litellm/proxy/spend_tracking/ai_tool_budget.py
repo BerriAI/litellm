@@ -10,6 +10,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm import BudgetExceededError
+from litellm._internal_context import service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.proxy.common_utils.timezone_utils import compute_budget_reset_at, get_budget_reset_settings
@@ -121,9 +122,10 @@ async def alert_ai_tool_budget(
     key: Final = "budget_alerts:ai_tool:" + json.dumps((team_id, user_id, budget.tool_id, state, str(period)))
     try:
         claims: Final = proxy_logging.internal_usage_cache.dual_cache
-        claim: Final = await claims.async_increment_cache(  # pyright: ignore[reportUnknownMemberType]  # DualCache forwards untyped backend kwargs
-            key=key, value=1, ttl=ttl
-        )
+        with service_target("budget_alerts"):
+            claim: Final = await claims.async_increment_cache(  # pyright: ignore[reportUnknownMemberType]  # DualCache forwards untyped backend kwargs
+                key=key, value=1, ttl=ttl
+            )
         if claim != 1:
             return
         label: Final = _KNOWN.get(budget.tool_id, budget.tool_id.removeprefix(_UNKNOWN_PREFIX))

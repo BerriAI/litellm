@@ -112,6 +112,7 @@ from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.proxy.auth.customer_hierarchy import (
@@ -801,8 +802,8 @@ async def _write_ai_tool_spend(transaction: _SpendTransaction, updates: Mapping[
     charges: Final = tuple(
         (AI_TOOL_SPEND_KEY.validate_json(key), updates[key]) for key in sorted(updates) if _is_lifetime_ai_tool_key(key)
     )
-    team_ids: Final = tuple(dict.fromkeys(team_id for (team_id, _, _), _ in charges))
-    teams: Final = await database.litellm_teamtable.find_many(where={"team_id": {"in": team_ids}}) if team_ids else ()
+    team_ids: Final = (team_id for (team_id, _, _), _ in charges)
+    teams: Final = await find_many_in(database.litellm_teamtable, "team_id", team_ids)
     member_keys: Final = tuple(
         {"team_id": team_id, "user_id": user_id} for (team_id, user_id, _), _ in charges if user_id is not None
     )

@@ -25,8 +25,8 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._service_logger import ServiceTypes
 from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
-from litellm.integrations.customer_budget_webhook import CustomerBudgetWebhook
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.customer_budget_webhook import CustomerBudgetWebhook
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem
@@ -47,8 +47,8 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     build_window_spend_transaction,
 )
 from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
-from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.ai_tool_budget import ai_tool_spend_key, ai_tool_window_key
+from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_event import (
     SpendEvent,
     build_spend_event,
@@ -56,6 +56,7 @@ from litellm.proxy.spend_tracking.spend_event import (
     spend_event_callback_args,
 )
 from litellm.proxy.utils import ProxyLogging
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.caching import RedisPipelineLpopOperation, RedisPipelineRpushOperation
 from litellm.types.utils import ModelResponse
@@ -6736,6 +6737,26 @@ async def test_ai_tool_spend_accumulates_without_replacing_an_existing_budget(
     assert len(table.rows) == 1
     assert table.rows[0]["spend"] == pytest.approx(1.75 if existing_budget else 0.75)
     assert table.rows[0].get("max_budget") == (5.0 if existing_budget else None)
+
+
+@pytest.mark.asyncio
+async def test_ai_tool_spend_chunks_team_lookups() -> None:
+    transaction: Final = _ai_tool_spend_transaction(None)
+    teams: Final = transaction.litellm_teamtable
+    team_ids: Final = tuple(f"team-{i:05}" for i in range(IN_LIST_CHUNK_SIZE + 1))
+    teams.rows = ({"team_id": team_ids[0]}, {"team_id": team_ids[-1]})
+    teams.find_many = AsyncMock(wraps=teams.find_many)
+
+    await _write_ai_tool_spend(transaction, {ai_tool_spend_key(team_id, None, "cursor"): 0.25 for team_id in team_ids})
+
+    assert teams.find_many.await_args_list == [
+        call(where={"team_id": {"in": list(team_ids[:-1])}}),
+        call(where={"team_id": {"in": [team_ids[-1]]}}),
+    ]
+    assert tuple((row["team_id"], row["spend"]) for row in transaction.litellm_teamaitoolspend.rows) == (
+        (team_ids[0], 0.25),
+        (team_ids[-1], 0.25),
+    )
 
 
 @pytest.mark.asyncio
