@@ -9022,6 +9022,36 @@ def test_capture_rate_returns_the_report_for_the_requested_window(client, monkey
     assert seen["openai_project_ids"] == ("p1", "p2")
 
 
+def test_capture_rate_flags_a_rate_over_110_percent_when_no_upper_threshold_is_sent(client, monkeypatch):
+    from litellm.proxy.spend_tracking.spend_capture_rate import compute_capture_rate
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+
+    async def fake_report(prisma_client, **kwargs):
+        return compute_capture_rate(
+            provider=kwargs["provider"],
+            start_date=kwargs["start_date"],
+            end_date=kwargs["end_date"],
+            captured_by_day={"2026-09-17": 12.0},
+            billed_by_day={"2026-09-17": 10.0},
+            threshold=kwargs["threshold"],
+            upper_threshold=kwargs["upper_threshold"],
+        )
+
+    monkeypatch.setattr(spend_management_endpoints, "capture_rate_report", fake_report)
+    app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
+    try:
+        response = client.get(
+            "/spend/capture_rate?start_date=2026-09-17&end_date=2026-09-17",
+            headers={"Authorization": "Bearer sk-test"},
+        )
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["capture_rate"], body["upper_threshold"], body["above_threshold"]) == (1.2, 1.1, True)
+
+
 def test_capture_rate_reports_an_unreadable_bill_as_502(client, monkeypatch):
     from litellm.proxy.spend_tracking.spend_capture_rate import ProviderBillingRequestFailed
 

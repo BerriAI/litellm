@@ -35,7 +35,7 @@ const AZURE_REPORT = {
   ],
 };
 
-const renderPage = (searchParams = "?start=2026-03-01&end=2026-03-02&upper=1.1") =>
+const renderPage = (searchParams = "?start=2026-03-01&end=2026-03-02") =>
   render(
     <QueryClientProvider client={new QueryClient()}>
       <NuqsTestingAdapter searchParams={searchParams} hasMemory>

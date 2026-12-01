@@ -16811,7 +16811,6 @@
       "start": "第一个 UTC 日",
       "threshold": "低于此比率时告警",
       "upper": "高于此比率时告警",
-      "upperPlaceholder": "关闭",
       "window": "范围",
       "customWindow": "自定义",
       "lastDays_other": "最近 {{count}} 天",
