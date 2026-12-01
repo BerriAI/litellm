@@ -169,6 +169,8 @@ async fn allowlist_write_excluding_the_caller_needs_confirmation() {
         .send(&rig.app)
         .await;
     assert_eq!(confirmed.status(), StatusCode::OK);
+    // Only the write that went through on the confirmation is audited as a confirmed lockout.
+    assert_eq!(auth_update_details(&rig).await, [json!({"confirmed_lockout": true})]);
 }
 
 #[tokio::test]
@@ -183,4 +185,30 @@ async fn allowlist_write_that_still_contains_the_caller_needs_no_confirmation() 
         .send(&rig.app)
         .await;
     assert_eq!(still_in.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_confirmation_the_write_did_not_need_is_not_recorded_as_a_lockout() {
+    let rig = AdminRig::new("admin_lockout_unneeded_confirm").await;
+    let who = admin(&rig, "a@example.test").await;
+    let version = settings_version(&rig, &who).await;
+    let still_in = who
+        .write(Method::PATCH, "/admin/v1/platform-settings/auth")
+        .header("if-match", &version.to_string())
+        .header("x-confirm-lockout", "true")
+        .json(&json!({"ip_allowlist": ["203.0.113.0/24"]}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(still_in.status(), StatusCode::OK);
+    assert_eq!(auth_update_details(&rig).await, [json!({})]);
+}
+
+/// The audit details of every update of the platform authentication settings, oldest first.
+async fn auth_update_details(rig: &AdminRig) -> Vec<Value> {
+    sqlx::query_scalar!(
+        "SELECT details FROM audit_log WHERE action = 'platform_settings.auth_update' ORDER BY at, id"
+    )
+    .fetch_all(&rig.base.pool)
+    .await
+    .unwrap()
 }

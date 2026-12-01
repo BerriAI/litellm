@@ -753,7 +753,7 @@ async fn the_login_allowlist_covers_single_sign_on() {
         settings.login_ip_allowlist = Some(vec!["198.51.100.0/24".parse().unwrap()]);
         s.rig
             .repo
-            .update_auth_settings(&super::login::audit(), version, &settings)
+            .update_auth_settings(&super::login::audit(), version, &settings, false)
             .await
             .unwrap();
         s.rig.directory.reload().await.unwrap();
