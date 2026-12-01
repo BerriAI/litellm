@@ -10,6 +10,7 @@
 //! `{"error": {"code", "message", "details"}}`.
 
 pub mod agents;
+pub mod billing_import;
 pub mod bootstrap;
 pub mod budgets;
 pub mod diagnostics;

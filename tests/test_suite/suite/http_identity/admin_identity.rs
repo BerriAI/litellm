@@ -179,6 +179,15 @@ impl AdminRig {
     }
 
     pub(super) async fn with_invitations(case: &str, creation: InvitationCreation) -> AdminRig {
+        AdminRig::build(case, creation, false).await
+    }
+
+    /// A rig whose gateway runs in maintenance mode: ledger imports are accepted.
+    pub(super) async fn in_maintenance(case: &str) -> AdminRig {
+        AdminRig::build(case, InvitationCreation::Mounted, true).await
+    }
+
+    async fn build(case: &str, creation: InvitationCreation, maintenance: bool) -> AdminRig {
         let base = Base::new(case).await;
         let public_edge = edge(&[], true, None);
         let source = PgSnapshotSource::new(
@@ -315,6 +324,24 @@ impl AdminRig {
             budgets,
             public_edge.clone(),
         );
+        let billing_import_routes = litellm_api_http::admin::billing_import::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::billing_import::BillingImport::new(
+                litellm_infra_postgres::billing::PgBillingRepo::new(
+                    &base.pools,
+                    litellm_infra_postgres::billing::BillingConfig {
+                        lease_ttl: Duration::from_secs(600),
+                        accrual_lookback_days: 7,
+                    },
+                    Arc::new(UlidGen),
+                ),
+                PgIdempotencyRepo::new(&base.pools),
+                UlidGen,
+                maintenance,
+                10,
+            )),
+            public_edge.clone(),
+        );
         let settings = Arc::new(litellm_app::admin::settings::SettingsAdmin::new(
             litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
             UlidGen,
@@ -417,6 +444,7 @@ impl AdminRig {
             ))
             .merge(settings_routes)
             .merge(budget_routes)
+            .merge(billing_import_routes)
             .merge(key_view_routes)
             .merge(team_routes)
             .merge(ui_config_routes)

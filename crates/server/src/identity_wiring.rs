@@ -15,6 +15,7 @@ use litellm_api_http::onboarding::{self, OnboardingState};
 use litellm_api_http::scim::{self, ScimState};
 use litellm_api_http::session::PublicEdge;
 use litellm_api_http::ui_config::{FnUiConfig, LoginProviderView, UiConfigView};
+use litellm_app::admin::billing_import::BillingImport;
 use litellm_app::admin::budgets::BudgetAdmin;
 use litellm_app::admin::key_views::KeyViews;
 use litellm_app::admin::keys::{KeyStores, Keys};
@@ -444,6 +445,15 @@ pub(crate) async fn build(
         SystemClock,
     ));
     let budget_routes = admin::budgets::router(admin_auth.clone(), budgets, edge.clone());
+    let billing_imports = Arc::new(BillingImport::new(
+        PgBillingRepo::new(parts.pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
+        PgIdempotencyRepo::new(parts.pools),
+        UlidGen,
+        cfg.billing.maintenance,
+        cfg.billing.import_max_items(),
+    ));
+    let billing_import_routes =
+        admin::billing_import::router(admin_auth.clone(), billing_imports, edge.clone());
     let settings = Arc::new(SettingsAdmin::new(
         PgSettingsRepo::new(parts.pools),
         UlidGen,
@@ -529,6 +539,7 @@ pub(crate) async fn build(
     .merge(playground_routes)
     .merge(settings_routes)
     .merge(budget_routes)
+    .merge(billing_import_routes)
     .merge(key_view_routes)
     .merge(team_routes)
     .merge(ui_config_routes);

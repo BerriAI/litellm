@@ -1,5 +1,6 @@
 //! Management use cases (design §8.11).
 
+pub mod billing_import;
 pub mod budgets;
 pub mod cascade;
 pub mod failure;

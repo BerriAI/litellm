@@ -108,6 +108,20 @@ pub struct AdjustReply {
     pub replayed: Option<bool>,
 }
 
+/// One record of a ledger import: `imported`, `already_imported`, `conflict` or `refused`.
+#[derive(Serialize, ToSchema)]
+pub struct ImportResultView {
+    pub index: u64,
+    pub operation_id: String,
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ImportReply {
+    pub results: Vec<ImportResultView>,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct SettingReply {
     pub namespace: String,
@@ -192,15 +206,16 @@ pub struct MeReply {
         super::me::me,
         super::me::playground_key,
         crate::ui_config::config,
+        super::billing_import::import,
     ),
     components(schemas(
         ErrorEnvelope, ErrorBody, IssuedSecret, PlaygroundKeyReply, KeyView, KeyPage, VersionReply,
         BulkResult, BulkReply, BalanceView, BalancePage, AdjustReply, SettingReply, TeamView,
-        TeamPage, JoinReply, UiConfigReply, MeReply
+        TeamPage, JoinReply, UiConfigReply, MeReply, ImportResultView, ImportReply
     )),
     tags(
         (name = "keys"), (name = "budgets"), (name = "settings"), (name = "teams"),
-        (name = "me"), (name = "console")
+        (name = "me"), (name = "console"), (name = "billing")
     )
 )]
 pub struct AdminApi;

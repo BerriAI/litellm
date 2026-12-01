@@ -3,14 +3,22 @@
 //! `maintenance`, pauses billing recovery, and leaves the instance serving again once the
 //! switch is off.
 
+use std::path::{Path, PathBuf};
+use std::process::Output;
 use std::time::{Duration, Instant};
 
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::ids::{CatalogVersionId, OrgId, TeamId};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_test_suite::billing::StopAfter;
+use litellm_test_suite::dist_dir;
+use litellm_test_suite::server::run;
 use serial_test::serial;
+use ulid::Ulid;
 
 use super::p3_wiring::{Live, Setup};
 use super::{Fixture, STARTUP, is_step, readiness, set, str_field};
+use crate::app::admin::billing_import::contract_record;
 use crate::app::billing::crash::Probe;
 use crate::infra_postgres::billing::Ledger;
 
@@ -161,4 +169,94 @@ async fn leaving_maintenance_resumes_admission() {
         "readiness leaves maintenance with the switch"
     );
     assert!(operation_count(live.pool()).await >= 1);
+}
+
+/// Writes the case's configuration and a one-record import file; their paths.
+fn cli_files(case: &str, config: &toml::Table) -> (PathBuf, PathBuf) {
+    let dir = dist_dir(case).unwrap();
+    let config_path = dir.join("litellm.toml");
+    std::fs::write(&config_path, toml::to_string(config).unwrap()).unwrap();
+    let record = contract_record(
+        OrgId::new(Ulid::new()),
+        TeamId::new(Ulid::new()),
+        PriceVersion {
+            catalog: CatalogVersionId::new(Ulid::new()),
+            overrides: OverridesRevision(0),
+        },
+    );
+    let file = dir.join("import.jsonl");
+    std::fs::write(
+        &file,
+        format!("{}\n", serde_json::to_string(&record).unwrap()),
+    )
+    .unwrap();
+    (config_path, file)
+}
+
+fn run_cli(fx: &Fixture, config: &Path, file: &Path, actor: &str) -> Output {
+    let env = fx.env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    run(
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "billing-import",
+            "--file",
+            file.to_str().unwrap(),
+            "--actor",
+            actor,
+        ],
+        &env,
+    )
+    .unwrap()
+}
+
+fn output_text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn cli_import_is_refused_outside_maintenance_mode() {
+    let fx = Fixture::new("server_p10_import_cli_live");
+    let (config, file) = cli_files("server_p10_import_cli_live", &fx.config());
+    let out = run_cli(&fx, &config, &file, "root@example.test");
+    assert_eq!(out.status.code(), Some(2), "{}", output_text(&out));
+    assert!(
+        output_text(&out).contains("maintenance_required"),
+        "{}",
+        output_text(&out)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn cli_requires_an_active_platform_admin_actor() {
+    let fx = Fixture::new("server_p10_import_cli_actor");
+    let pool = fx.db.pool().await.unwrap();
+    sqlx::query!(
+        "INSERT INTO users (id, email, platform_role) VALUES ($1, 'bill@example.test', 'billing_admin')",
+        to_uuid(Ulid::new())
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut config = fx.config();
+    maintenance_on(&mut config);
+    let (config, file) = cli_files("server_p10_import_cli_actor", &config);
+    for actor in ["nobody@example.test", "bill@example.test"] {
+        let out = run_cli(&fx, &config, &file, actor);
+        assert_eq!(out.status.code(), Some(1), "{actor}: {}", output_text(&out));
+        assert!(
+            output_text(&out).contains("import_refused"),
+            "{actor}: {}",
+            output_text(&out)
+        );
+    }
+    assert_eq!(operation_count(&pool).await, 0);
+    pool.close().await;
 }
