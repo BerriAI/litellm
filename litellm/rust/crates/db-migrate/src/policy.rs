@@ -92,6 +92,18 @@ fn line_ending_variants(source: &[u8]) -> [String; 3] {
     ]
 }
 
+/// Bundled migrations history has not finished, in the order the engine applies them.
+pub fn pending_names(bundled: &[String], finished: &[String]) -> Vec<String> {
+    let finished: BTreeSet<&String> = finished.iter().collect();
+    bundled
+        .iter()
+        .filter(|name| !finished.contains(name))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
 /// Active history entries this build does not ship, other than the legacy baseline.
 pub fn unrecognized_history(bundled: &[String], active: &[String]) -> Vec<String> {
     let bundled: BTreeSet<&String> = bundled.iter().collect();
@@ -213,6 +225,20 @@ mod tests {
         #[case] found: bool,
     ) {
         assert_eq!(replayable_index(name, checksum).is_some(), found);
+    }
+
+    #[rstest]
+    #[case::backport(&["020_a", "020_b", "010_c"], &["020_a", "030_future"], &["010_c", "020_b"])]
+    #[case::up_to_date(&["020_a"], &["020_a"], &[])]
+    fn plans_each_unfinished_full_name_in_order(
+        #[case] bundled: &[&str],
+        #[case] finished: &[&str],
+        #[case] expected: &[&str],
+    ) {
+        assert_eq!(
+            pending_names(&names(bundled), &names(finished)),
+            names(expected)
+        );
     }
 
     #[rstest]

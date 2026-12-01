@@ -17,6 +17,7 @@ mod execution;
 mod http;
 mod logger;
 mod marshal;
+mod migrations;
 mod model_cost;
 mod model_registry;
 mod parallel_request_limiter;
@@ -103,6 +104,12 @@ mod _native {
     use crate::errors::{RustBridgeDeclined, RustDocumentFetchError, RustUpstreamError};
     #[pymodule_export]
     use crate::http::unsupported_tls_settings;
+    #[pymodule_export]
+    use crate::migrations::{
+        RustMigrationError, migration_accepts_checksum, migration_deploy, migration_is_inert,
+        migration_newer_than_build, migration_pending_names, migration_recover, migration_resolve,
+        migration_unrecognized_history,
+    };
     #[pymodule_export]
     use crate::model_cost::{
         CostMapKept, CostMapRefreshStop, CostMapRefreshed, NativeCostMapSource, NativeFetchFailed,
@@ -382,6 +389,15 @@ mod tests {
                 "jwt_is_jwt",
                 "jwt_presents_claims",
                 "jwt_unverified_claims",
+                "RustMigrationError",
+                "migration_accepts_checksum",
+                "migration_deploy",
+                "migration_is_inert",
+                "migration_newer_than_build",
+                "migration_pending_names",
+                "migration_recover",
+                "migration_resolve",
+                "migration_unrecognized_history",
             ];
             #[cfg(feature = "huggingface")]
             expected.push("HuggingFaceEncoding");

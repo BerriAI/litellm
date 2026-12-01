@@ -86,6 +86,14 @@ impl ConfiguredDatabase {
     }
 }
 
+/// The schema Prisma migrates for `url`: its `schema` parameter, or `public`.
+pub fn schema(source: &'static str, url: &str) -> Result<String, Error> {
+    Ok(Location::from_url(source, url)?
+        .params
+        .schema
+        .unwrap_or_else(|| "public".to_owned()))
+}
+
 /// The pool's endpoint for the final url a host connects with, named `source` in errors, under what the host
 /// sets on top. Both hosts share it, and it asks the server about TLS where it has to.
 pub async fn interpret(
@@ -103,4 +111,17 @@ async fn resolved(
     let tls_offered = !endpoint::needs_tls_probe(location)
         || probe::server_offers_tls(&location.host, location.port).await;
     endpoint::endpoint(location, overlay, tls_offered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::named("postgresql://u:p@db/litellm?schema=tenant", "tenant")]
+    #[case::default("postgresql://u:p@db/litellm", "public")]
+    fn the_schema_is_the_url_parameter_or_public(#[case] url: &str, #[case] schema: &str) {
+        assert_eq!(super::schema(WRITER_URL, url).unwrap(), schema);
+    }
 }
