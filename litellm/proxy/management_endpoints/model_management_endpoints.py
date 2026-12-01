@@ -512,17 +512,12 @@ def _strategy_router_write_violation(
         model=effective_model if isinstance(effective_model, str) else "",
         present_fields=present_fields,
     )
-    touches_default: Final = (
-        incoming_params.complexity_router_config is not None
-        or incoming_params.complexity_router_default_model is not None
-    )
-    if (
-        model_violation is not None
-        or not touches_default
-        or not isinstance(effective_model, str)
-        or classify_strategy_router_model(effective_model) != "complexity"
-    ):
+    if model_violation is not None or not isinstance(effective_model, str):
         return model_violation
+    if classify_strategy_router_model(effective_model) != "complexity":
+        return None
+    if incoming_params.complexity_router_config is None and incoming_params.complexity_router_default_model is None:
+        return None
     stored_default_model: Final = None if existing_params is None else existing_params.complexity_router_default_model
     default_model: Final = (
         incoming_params.complexity_router_default_model
