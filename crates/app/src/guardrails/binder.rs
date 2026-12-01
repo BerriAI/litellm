@@ -141,6 +141,11 @@ impl Drop for BoundGuardrails {
 }
 
 impl BoundGuardrails {
+    /// Whether any guardrail is bound for the request.
+    pub fn is_bound(&self) -> bool {
+        !self.plugins.is_empty()
+    }
+
     pub fn none() -> BoundGuardrails {
         BoundGuardrails {
             bindings: Vec::new(),

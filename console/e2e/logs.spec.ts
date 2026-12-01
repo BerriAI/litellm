@@ -38,11 +38,12 @@ async function plantRequest(page: Page, request: APIRequestContext): Promise<str
   });
   expect(key.status()).toBe(201);
   const secret = ((await key.json()) as { secret: string }).secret;
-  const refused = await request.post(`${base}/v1/chat/completions`, {
-    data: { model: 'no-such-model', messages: [{ role: 'user', content: MARKER }] },
-    headers: { authorization: `Bearer ${secret}` },
-  });
-  expect(refused.status()).toBeGreaterThanOrEqual(400);
+  const refuse = () =>
+    request.post(`${base}/v1/chat/completions`, {
+      data: { model: 'no-such-model', messages: [{ role: 'user', content: MARKER }] },
+      headers: { authorization: `Bearer ${secret}` },
+    });
+  expect((await refuse()).status()).toBeGreaterThanOrEqual(400);
   const from = new Date(Date.now() - 24 * 3600_000).toISOString();
   const to = new Date(Date.now() + 3600_000).toISOString();
   let found = '';
@@ -54,6 +55,9 @@ async function plantRequest(page: Page, request: APIRequestContext): Promise<str
         );
         const rows = ((await listed.json()) as { items?: Row[] }).items ?? [];
         found = rows.find((row) => row.body_stored)?.request_id ?? '';
+        // A policy takes effect on the request path at the next refresh of its cache, so a request
+        // made right after the write may predate it: the refused request is made again until one is kept.
+        if (found === '') await refuse();
         return found;
       },
       { timeout: 30_000 },

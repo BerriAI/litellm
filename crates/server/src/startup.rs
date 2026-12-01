@@ -2619,7 +2619,7 @@ async fn http_listen(
         Role::Admin => Plane::Admin,
     };
     let mut inbound_config = cfg.server.inbound.inbound_config();
-    let routes = match inference {
+    let (routes, agents_admin) = match inference {
         Some(Inference {
             services,
             edge,
@@ -2645,19 +2645,23 @@ async fn http_listen(
                 Some(mcp) => mcp.merge(inference),
                 None => inference,
             };
-            apply
-                .merge(surface.attach(match search {
-                    Some(search) => search.merge(inference),
-                    None => inference,
-                }))
-                .merge(agents_admin)
+            let routes = apply.merge(surface.attach(match search {
+                Some(search) => search.merge(inference),
+                None => inference,
+            }));
+            (routes, Some(agents_admin))
         }
-        None => Router::new(),
+        None => (Router::new(), None),
     };
     // `identity` goes first: of two default fallbacks the merge keeps the second, and the one of
-    // `routes` carries the passthrough interception.
+    // `routes` carries the passthrough interception. The agent management routes belong to the
+    // admin side, so they join `identity`, and only on an instance that has both planes.
     let routes = match role {
-        Role::All | Role::Admin => identity
+        Role::All => identity
+            .merge(agents_admin.unwrap_or_default())
+            .merge(console_assets::routes(&cfg.console, &cfg.session.cookies()))
+            .merge(routes),
+        Role::Admin => identity
             .merge(console_assets::routes(&cfg.console, &cfg.session.cookies()))
             .merge(routes),
         Role::DataPlane => routes,

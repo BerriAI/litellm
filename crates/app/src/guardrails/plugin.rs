@@ -388,7 +388,7 @@ impl GuardrailPlugin {
             decision,
             duration_ms: u32::try_from(took.as_millis()).unwrap_or(u32::MAX),
         };
-        RequestLogContext::with_current(|log| log.add_guardrails(vec![entry], false));
+        RequestLogContext::with_current(|log| log.add_guardrails(vec![entry]));
     }
 
     fn verdict(&self, mode: Mode, outcome: &RunOutcome) -> Option<PluginOutcome> {
@@ -444,7 +444,7 @@ impl GuardrailPlugin {
                 None,
             ));
         }
-        RequestLogContext::with_current(|log| log.add_guardrails(Vec::new(), true));
+        RequestLogContext::with_current(|log| log.note_guardrail_edit());
         Ok(PluginOutcome::MODIFY)
     }
 
