@@ -1646,7 +1646,7 @@
 
 | 欠账 | 影响的任务 | 缺少的验证 | 清偿条件 |
 |---|---|---|---|
-| Playwright 浏览器 | Task 36 至 45 的全部 `e2e/*.spec.ts` | 真实 cookie 与 CSRF、CSP 违规、颜色对比与焦点可见、三态页面端到端（设计 §8.25.3 要求 Playwright） | 用户确认后执行 `npx playwright install chromium`，设置 `LITELLM_TEST_BROWSER=1`，在 `release` 模式跑 `console_e2e::` |
+| Playwright 浏览器 | Task 36 至 45 的全部 `e2e/*.spec.ts` | 真实 cookie 与 CSRF、CSP 违规、颜色对比与焦点可见、三态页面端到端（设计 §8.25.3 要求 Playwright） | 用户确认后执行 `npx playwright install chromium`，设置 `LITELLM_TEST_BROWSER=1`，在 `release` 模式跑 `console_e2e::` |；**状态（2026-12-01）**：用户已安装 playwright 1.65.1（Task 45），`LITELLM_TEST_BROWSER=1` 下 `console::e2e` 4/4 通过（shell、真实 cookie 会话流、aria、缺浏览器时的 skip 与 release 失败）；39 个页面的 spec 不存在（页面未合入，pending merge of feature/p10-pages），本行对页面仍是欠账
 | `LITELLM_TEST_NETWORK=1` 与 npm | Task 34 的 `npm audit`、依赖安装、类型生成校验，页面 vitest 的安装 | 前端供应链审计、`npm ci` | 开启开关，本机已有 `node` 与 `npm` |
 | 真实 GitHub 设备授权 | Task 14 `live::provider_connections::github_device_flow` | 真实 `github_copilot` 流程与 `no_copilot_seat` 状态 | 提供测试 GitHub 账号与开关 |
 | 真实上游健康检查 | Task 21 `live::health_admin::manual_check_against_a_real_upstream` | 手动检查产生真实费用并按系统 team 计费 | 凭证到位（同 P3 Part B） |
@@ -1746,7 +1746,15 @@
 
 ## 入口核对结论（Task 0 回写）
 
-尚未执行。Task 0 完成后在此处填入三张表：P6 骨架真实签名、P6 门控与会话、P4 至 P8 落点矩阵，以及基线 SHA。
+Task 0 的三张表（P6 骨架真实签名、P6 门控与会话、P4 至 P8 落点矩阵，以及基线 SHA）没有写入本节：已合入部分按 ledger 与真实符号核对（见设计 §8.11.10），未合入分支的任务各自在合并时补写。基线：合并提交 `98dc110af2`（`feature/p10-console` 合入 main）。
+
+## 实现期回写（Task 47，合入范围，2026-12-01）
+
+唯一的回写落点是设计 §8.11.10（已合入任务的状态表、回写项、对等表摘要、fixture 与设计表偏差、未合入分支的 TODO 单行标记）与附录 A.2 各行状态，本计划不重复。已合入：Tasks 3、5、7、8（部分）、13、13b、33、34、35、36、44、45，授权补丁（TeamAdmin 与 ProjectAdmin 读 prompt、`UpdateOrgProfile`）。设计 ADR-040 已写为 `docs/adrs/adr_046_request_log_best_effort.md`（实现位于 `feature/p10-reqlogs`，待合并后核对）。设计回写的取舍：OD-10（Task 37）、OD-11（Task 23）、OD-19（Task 11）、OD-20（Task 18）的设计回写依赖未合入的任务，随 `feature/p10-pages`、`feature/p10-ops`、`feature/p10-tenancy`、`feature/p10-models` 合入后补，各分支的 TODO 见设计 §8.11.10。
+
+**与计划的偏差（已合入部分，均已在设计 §8.11.10 登记）**：Task 8 的 `team_admin` 不能改 team 字段（用例改名）；OD-17 的 `capabilities` 列不实现（设计 §8.12 全局键是唯一来源）；OD-18 的 `joinable` 已实现；`request_logs:read_body` 只有 platform_admin；`UpdateOrgProfile` 只含名称；TeamAdmin 与 ProjectAdmin 读 prompt；`BillingRepo::adjust_budget` 增加幂等参数；Task 34 的 TypeScript 取 5.9.3；Task 7 的旧管理模块经 `TABLE_ROUTES` 文档化；设置的组织覆盖在 Task 27 前一律拒绝。
+
+**未合入，待补**：Task 0 的入口三表；Tasks 1、2 的 DDL 校验（`feature/p10-spend`）；Task 4a、4b、6、9、9b、10、11、12、14 至 32、37 至 43、46、46b、48 及 Task 47 中依赖它们的回写项，见设计 §8.11.10 的 TODO 行（p10-tenancy、p10-ops、p10-models、p10-spend、p10-reqlogs、p10-pages、p10-pages-data、p10-maintenance）。其中 Task 46b：计划写 billing_admin 可导入，实现与裁定是只有 platform_admin（TODO(pending merge of feature/p10-maintenance)，合并时回写本计划 Task 46b 与设计 §8.7、§13.1）。
 
 ## 匹配性审查与修订记录
 
