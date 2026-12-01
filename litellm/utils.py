@@ -5177,13 +5177,12 @@ def get_optional_params_image_gen(
     optional_params: dict[str, object] = {}
 
     ## raise exception if non-default value passed for non-openai/azure embedding calls
-    def _check_valid_arg(supported_params: Collection[str]):
+    def _check_valid_arg(supported_params: Collection[str], satisfied_params: Collection[str] = ()):
+        can_drop: Final = litellm.drop_params is True or drop_params is True
         if len(non_default_params.keys()) > 0:
             keys: Final = list(non_default_params.keys())
             for k in keys:
-                if (
-                    litellm.drop_params is True or drop_params is True
-                ) and k not in supported_params:  # drop the unsupported non-default values
+                if k in satisfied_params or (can_drop and k not in supported_params):
                     non_default_params.pop(k, None)
                     passed_params.pop(k, None)
                 elif k not in supported_params:
@@ -5195,10 +5194,14 @@ def get_optional_params_image_gen(
 
     if provider_config is not None:
         supported_params = provider_config.get_supported_openai_params(model=model or "")
-        if response_format is not None and response_format == provider_config.get_native_response_format(model or ""):
-            non_default_params.pop("response_format", None)
-            passed_params.pop("response_format", None)
-        _check_valid_arg(supported_params=supported_params)
+        _check_valid_arg(
+            supported_params=supported_params,
+            satisfied_params=(
+                ("response_format",)
+                if response_format == provider_config.get_native_response_format(model or "")
+                else ()
+            ),
+        )
         optional_params = provider_config.map_openai_params(
             non_default_params=non_default_params,
             optional_params=optional_params,
