@@ -716,11 +716,8 @@ resource "google_cloud_run_v2_job" "migrations" {
         image = local.image
         args  = ["migrations"]
 
-        # Prisma's Node + Rust engine plus the v2 migration resolver
-        # routinely peaks above 1 GiB while applying the schema, so 2 GiB
-        # is the floor — 1 GiB OOM-kills mid-migrate. CPU stays at 1 vCPU
-        # (Cloud Run requires >= 1 with concurrency > 1, and `prisma
-        # migrate deploy` is single-threaded so more buys nothing).
+        # CPU stays at 1 vCPU (Cloud Run requires >= 1 with concurrency > 1,
+        # and migrations apply one at a time so more buys nothing).
         resources {
           limits = {
             cpu    = "1000m"

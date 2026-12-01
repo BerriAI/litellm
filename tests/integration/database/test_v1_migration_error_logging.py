@@ -11,6 +11,7 @@ import threading
 import traceback
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -618,3 +619,40 @@ def test_v2_resolver_clean_database_applies_exactly_the_shipped_migrations(
         assert error_lines(output) == (), _safe_output(output)
         assert _applied_migrations(database_url) == SHIPPED_MIGRATIONS, _safe_output(output)
         _assert_no_password_fragments(output)
+
+
+def test_legacy_replicas_create_one_database_and_apply_the_shipped_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admin_url: Final = os.environ["DATABASE_URL"]
+    name: Final = quote(f"missing {uuid.uuid4().hex}")
+    with owned_database(PASSWORD) as role_url, psycopg.connect(admin_url, autocommit=True) as admin:
+        parsed: Final = urlsplit(role_url)
+        assert parsed.username
+        admin.execute(sql.SQL("ALTER ROLE {} CREATEDB").format(sql.Identifier(parsed.username)))
+        monkeypatch.setenv("DATABASE_URL", _database_url(admin_url, parsed.username, PASSWORD, name))
+        monkeypatch.delenv("DIRECT_URL", raising=False)
+        try:
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                boots: Final = tuple(workers.submit(ProxyExtrasDBManager.setup_database, True, False) for _ in range(2))
+                assert all(boot.result() for boot in boots)
+            database_url: Final = _database_url(admin_url, parsed.username, PASSWORD, quote(name))
+            assert _applied_migrations(database_url) == SHIPPED_MIGRATIONS
+            assert _duplicate_migrations(database_url) == ()
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+def test_legacy_resolver_refuses_a_missing_database_without_createdb(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    admin_url: Final = os.environ["DATABASE_URL"]
+    name: Final = f"missing_{uuid.uuid4().hex}"
+    with owned_database(PASSWORD) as role_url, psycopg.connect(admin_url) as admin:
+        parsed: Final = urlsplit(role_url)
+        assert parsed.username
+        monkeypatch.setenv("DATABASE_URL", _database_url(admin_url, parsed.username, PASSWORD, name))
+        monkeypatch.delenv("DIRECT_URL", raising=False)
+        assert not ProxyExtrasDBManager.setup_database(use_migrate=True)
+        assert "permission denied to create database" in caplog.text
+        assert admin.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,)).fetchone() is None

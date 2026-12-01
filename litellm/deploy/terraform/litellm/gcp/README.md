@@ -16,7 +16,7 @@ Deploys the componentized LiteLLM proxy on GCP:
 - **Cloud Run v2** services for `gateway` (port 4000), `backend` (port 4001),
   and `ui` (port 3000). The gateway, backend, and migration job share a
   runtime service account. The UI uses a separate service account.
-- **Cloud Run Job** (`litellm-migrations`) that runs `prisma migrate deploy` through the `migrations` component of the same image
+- **Cloud Run Job** (`litellm-migrations`) that applies SQL migrations through the `migrations` component of the same image
 - **External global HTTP(S) load balancer** with serverless NEGs and a URL
   map mirroring the helm-chart ingress path routing:
   - LLM data-plane prefixes → `gateway`
@@ -128,7 +128,7 @@ Run v2's gcsfuse volume. `CONFIG_FILE_PATH` points at the mount path. A
 hash of the YAML rides along as an env var so an edit to `proxy_config`
 forces a new Cloud Run revision; without it the new file would sit in the
 bucket unread until the next unrelated revision rollover. The migrations
-job doesn't get the config (it only runs `prisma migrate deploy`).
+job doesn't get the config (it only applies SQL migrations).
 
 ```hcl
 proxy_config = {
@@ -433,7 +433,7 @@ per-component image pins) set them on the `module "litellm"` block in
 `examples/default/main.tf`, or call the module from your own config — see
 "Using as a module" below.
 
-That single apply provisions everything, runs the prisma schema migration via
+That single apply provisions everything, runs the schema migration via
 the Cloud Run job (auto-triggered by `bootstrap.tf`), and only then starts the
 gateway/backend services. When it returns, the stack is serving traffic.
 
@@ -676,8 +676,8 @@ and add `REDIS_SSL=true` and `REDIS_SSL_CA_CERTS=<mount path>` to each
 component's `extraEnv`. Setting `redis_transit_encryption = false` removes
 the CA plumbing at the cost of plaintext Redis traffic inside the VPC
 
-The chart's pre-install/pre-upgrade migration hook runs the Prisma
-migration, so nothing replaces the Cloud Run migrations Job in this mode
+The chart's pre-install/pre-upgrade migration hook runs the
+migrations, so nothing replaces the Cloud Run migrations Job in this mode
 
 ## Storage and database retention
 

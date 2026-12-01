@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Final
 
 import psycopg
+from litellm_proxy_extras import sql_migrations
 from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout, run_prisma
 
 MIGRATION: Final = (
@@ -31,7 +32,7 @@ def test_profile_migration_preserves_existing_rows_and_accepts_legacy_inserts(tm
         connection.execute("INSERT INTO \"LiteLLM_ObjectPermissionTable\" (object_permission_id) VALUES ('original')")
 
         shutil.copytree(MIGRATION.parent, previous / MIGRATION.parent.name)
-        run_prisma(deploy, env=os.environ, timeout=prisma_migrate_deploy_timeout())
+        assert sql_migrations.deploy(os.environ["DATABASE_URL"], previous, prisma_migrate_deploy_timeout()) == 1
         connection.execute("INSERT INTO \"LiteLLM_MCPServerTable\" (server_id) VALUES ('later')")
         connection.execute("INSERT INTO \"LiteLLM_ObjectPermissionTable\" (object_permission_id) VALUES ('later')")
 

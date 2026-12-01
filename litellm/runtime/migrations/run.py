@@ -1,8 +1,7 @@
 """Entrypoint for the migrations Job container.
 
-Runs `prisma migrate deploy` against the LiteLLM writer database using the
-recovery logic in `litellm_proxy_extras.ProxyExtrasDBManager.setup_database`
-(P3005 baseline + P3009/P3018 idempotent-error handling, retries, etc.), then
+Applies the bundled SQL migrations to the LiteLLM writer database using the
+recovery logic in `ProxyExtrasDBManager.setup_database`, then
 builds the request-log indexes the migrations leave out
 (`litellm_proxy_extras.request_log_indexes`), waiting for them. The job exits
 non-zero when an index could not be built so that it is rerun. A serving proxy
@@ -14,7 +13,7 @@ Env vars:
                                 startup from the discrete DATABASE_* vars
                                 (password auth) or minted from an IAM token
                                 (`IAM_TOKEN_DB_AUTH=true`)
-  DIRECT_URL                    optional — used by `migrate diff` when the
+  DIRECT_URL                    optional direct connection when the
                                 primary URL is a pooler (e.g. Neon -pooler)
   USE_V2_MIGRATION_RESOLVER     "false" → fall back to the v1 resolver
                                 (legacy diff-and-force recovery). Defaults
@@ -22,7 +21,7 @@ Env vars:
                                 thrashing seen during rolling deploys when
                                 two LiteLLM versions contend for the same DB.
   USE_PRISMA_DB_PUSH            "true" → use `prisma db push` instead of
-                                `migrate deploy`. Default false.
+                                the SQL migrations. Default false.
 """
 
 import os
@@ -42,8 +41,7 @@ def main() -> int:
 
     if not os.getenv("DATABASE_URL"):
         logger.error(
-            "DATABASE_URL is not set and could not be assembled from the "
-            "DATABASE_* env vars — cannot run migrations."
+            "DATABASE_URL is not set and could not be assembled from the DATABASE_* env vars — cannot run migrations."
         )
         return 1
 
@@ -54,7 +52,7 @@ def main() -> int:
     use_db_push = str_to_bool(os.getenv("USE_PRISMA_DB_PUSH"))
 
     logger.info(
-        "Starting prisma migration job (use_migrate=%s, use_v2_resolver=%s)",
+        "Starting database migration job (use_migrate=%s, use_v2_resolver=%s)",
         not use_db_push,
         use_v2,
     )

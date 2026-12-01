@@ -2122,7 +2122,7 @@ def test_log_budget_lookup_failure_dry_run():
         assert "user" in call_msg
         assert "cache will not be populated" in call_msg
         assert "policies" in call_msg or "prisma" in call_msg
-        assert "prisma db push" in call_msg
+        assert "python -m litellm.runtime.migrations.run" in call_msg
 
 
 def test_log_budget_lookup_failure_skips_user_not_found():

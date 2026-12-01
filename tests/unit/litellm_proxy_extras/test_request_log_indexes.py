@@ -5,13 +5,14 @@ from typing import Final, NoReturn
 
 import psycopg
 import pytest
-from litellm_proxy_extras.migration_recovery import is_inert_migration
 from litellm_proxy_extras.request_log_indexes import (
     REQUEST_LOG_INDEXES,
     RequestLogIndex,
     ensure_request_log_indexes,
     filter_request_log_index_diff,
 )
+
+from litellm.rust_bridge._native import migration_is_inert as is_inert_migration
 
 PACKAGE: Final = Path(__file__).resolve().parents[3] / "litellm" / "proxy-extras" / "litellm_proxy_extras"
 SCHEMA: Final = PACKAGE / "schema.prisma"
@@ -85,8 +86,16 @@ class TestIsInertMigration:
             '-- comment\nCREATE INDEX "ix" ON "t" ("a");',
             "/* c */ ALTER TABLE t ADD COLUMN a TEXT",
             'SELECT 1; DROP INDEX "ix";',
+            "-- /*\nINSERT INTO journal VALUES (1);\n-- */\nSELECT 1;",
         ),
-        ids=("select-2", "select-from", "index-after-comment", "alter-after-block-comment", "drop-after-select-1"),
+        ids=(
+            "select-2",
+            "select-from",
+            "index-after-comment",
+            "alter-after-block-comment",
+            "drop-after-select-1",
+            "comment-markers-inside-line-comments",
+        ),
     )
     def test_any_statement_is_not_inert(self, script: str):
         assert is_inert_migration(script) is False

@@ -3,7 +3,7 @@ import os
 import re
 from collections.abc import Callable
 from typing import Final
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, unquote_plus, urlsplit
 
 _REDACTED: Final = "REDACTED"
 _PASSWORD_QUERY_KEYS: Final = frozenset(("password", "sslpassword"))
@@ -25,10 +25,14 @@ def _url_passwords(url: str) -> frozenset[str]:
         return frozenset()
     query_pairs: Final = tuple(pair.partition("=") for pair in parts.query.split("&"))
     raw_query_passwords: Final = tuple(
-        value for key, separator, value in query_pairs if separator and key.lower() in _PASSWORD_QUERY_KEYS
+        value
+        for key, separator, value in query_pairs
+        if separator and unquote_plus(key).lower() in _PASSWORD_QUERY_KEYS
     )
     raw_passwords: Final = ((parts.password,) if parts.password else ()) + raw_query_passwords
-    return frozenset(password for password in raw_passwords + tuple(map(unquote, raw_passwords)) if password)
+    decoded: Final = tuple(map(unquote, raw_passwords)) + tuple(map(unquote_plus, raw_query_passwords))
+    encoded: Final = tuple(quote(password, safe="") for password in decoded)
+    return frozenset(password for password in raw_passwords + decoded + encoded if password)
 
 
 def _configured_database_passwords() -> frozenset[str]:

@@ -1310,7 +1310,7 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     "--use_prisma_db_push",
     is_flag=True,
     default=False,
-    help="Use prisma db push instead of prisma migrate for database schema updates",
+    help="Use prisma db push instead of applying SQL migration files",
 )
 @click.option("--local", is_flag=True, default=False, help="no-op, kept for backwards compatibility")
 @click.option(
@@ -1980,16 +1980,15 @@ def run_server(
             )
             from litellm_proxy_extras.prisma_toolchain import prisma_cli_available
 
-            is_prisma_runnable: Final = prisma_cli_available()
+            from litellm.proxy.db.check_migration import check_prisma_schema_diff
+            from litellm.proxy.db.prisma_client import (
+                PrismaManager,
+                should_update_prisma_schema,
+            )
 
-            if is_prisma_runnable:
-                from litellm.proxy.db.check_migration import check_prisma_schema_diff
-                from litellm.proxy.db.prisma_client import (
-                    PrismaManager,
-                    should_update_prisma_schema,
-                )
-
-                if should_update_prisma_schema(general_settings.get("disable_prisma_schema_update")) is False:
+            update_schema: Final = should_update_prisma_schema(general_settings.get("disable_prisma_schema_update"))
+            if (update_schema and not use_prisma_db_push) or prisma_cli_available():
+                if not update_schema:
                     check_prisma_schema_diff(db_url=None)
                 else:
                     use_v2_resolver: Final = resolve_v2_migration_resolver(

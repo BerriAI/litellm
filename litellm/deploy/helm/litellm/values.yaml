@@ -188,7 +188,7 @@ migrationJob:
   # true` used to hand the Job the created backend account on every upgrade,
   # and now hands it `default` unless you name an account here.
   serviceAccountName: ""
-  # The Job runs `prisma migrate deploy` against Postgres and never calls the
+  # The Job applies SQL migrations to Postgres and never calls the
   # K8s API, so it defaults to no projected ServiceAccount token, the same
   # reasoning the ui SA above uses. Flip to true if your Job genuinely needs
   # one; IAM database auth does not, since EKS Pod Identity injects its own

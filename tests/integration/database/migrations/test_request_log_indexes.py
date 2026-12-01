@@ -20,12 +20,7 @@ from typing import Final
 import psycopg
 import pytest
 from litellm_proxy_extras import migration_data_checks, migration_dry_run, request_log_indexes
-from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY, migration_lock
-from litellm_proxy_extras.migration_recovery import (
-    recover_completed_migration,
-    roll_back_killed_migration,
-    roll_back_replayable_failed_migration,
-)
+from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY
 from litellm_proxy_extras.request_log_indexes import (
     END_USER_RESTRICTED_PREDICATE,
     REQUEST_LOG_INDEXES,
@@ -33,6 +28,7 @@ from litellm_proxy_extras.request_log_indexes import (
     build_index_on_partitioned_table,
     ensure_request_log_indexes,
 )
+from litellm_proxy_extras.sql_migrations import recover
 from litellm_proxy_extras.utils import ProxyExtrasDBManager
 from psycopg import sql
 from psycopg.abc import Params, QueryNoTemplate
@@ -59,14 +55,14 @@ API_KEY_INDEX_MIGRATION: Final = "20260823000000_add_spend_logs_api_key_starttim
 CALL_ID_INDEX_MIGRATION: Final = "20260831120001_spend_logs_litellm_call_id_index"
 TOOL_INDEX_MIGRATION: Final = "20260226120000_add_spend_log_tool_index"
 AGENT_IDENTITY_MIGRATION: Final = "20260921190000_agent_identity"
-KILLED_MIGRATION: Final = "20991231000000_killed_at_the_deploy_time_limit"
 API_KEY_INDEX: Final = "LiteLLM_SpendLogs_api_key_startTime_idx"
 CALL_ID_INDEX: Final = "LiteLLM_SpendLogs_litellm_call_id_idx"
 PARTITIONED_PARENT_ERROR: Final = 'cannot create index on partitioned table "LiteLLM_SpendLogs" concurrently'
 ORIGINAL_MIGRATION_SQL: Final = MappingProxyType(
     {
         "20250510142544_add_session_id_index_spend_logs": (
-            'CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_session_id_idx" ON "LiteLLM_SpendLogs"("session_id");\n'
+            "-- CreateIndex\n"
+            'CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_session_id_idx" ON "LiteLLM_SpendLogs"("session_id");\n\n'
         ),
         TOOL_INDEX_MIGRATION: (
             "-- CreateTable\n"
@@ -82,10 +78,12 @@ ORIGINAL_MIGRATION_SQL: Final = MappingProxyType(
             'ON "LiteLLM_SpendLogToolIndex"("tool_name", "start_time");\n'
         ),
         "20260228100000_add_spend_logs_composite_index": (
+            "-- CreateIndex\n"
             'CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_startTime_request_id_idx" '
             'ON "LiteLLM_SpendLogs"("startTime", "request_id");\n'
         ),
         "20260724000000_add_spend_log_tool_index_start_time_idx": (
+            "-- CreateIndex\n"
             'CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogToolIndex_start_time_idx" '
             'ON "LiteLLM_SpendLogToolIndex"("start_time");\n'
         ),
@@ -94,11 +92,7 @@ ORIGINAL_MIGRATION_SQL: Final = MappingProxyType(
             'CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_api_key_startTime_idx" '
             'ON "LiteLLM_SpendLogs"("api_key", "startTime");\n'
         ),
-        CALL_ID_INDEX_MIGRATION: (
-            "-- CreateIndex\n"
-            'CREATE INDEX CONCURRENTLY IF NOT EXISTS "LiteLLM_SpendLogs_litellm_call_id_idx" '
-            'ON "LiteLLM_SpendLogs"("litellm_call_id");\n'
-        ),
+        CALL_ID_INDEX_MIGRATION: (Path(__file__).with_name("fixtures") / "v1_103_call_id_index.sql").read_text(),
     }
 )
 CALL_ID_INDEX_DEFINITION: Final = next(index for index in REQUEST_LOG_INDEXES if index.name == CALL_ID_INDEX)
@@ -246,9 +240,7 @@ def _leave_the_tool_index_migration_unfinished(database_url: str, checksum: str)
 
 
 def _recover_tool_index_migration(database_url: str) -> bool:
-    migration: Final = PACKAGE / "migrations" / TOOL_INDEX_MIGRATION / "migration.sql"
-    with migration_lock(database_url) as coordinator:
-        return recover_completed_migration(coordinator, "public", migration)
+    return recover(database_url, PACKAGE / "migrations", TOOL_INDEX_MIGRATION, None, legacy=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -538,13 +530,7 @@ def test_a_failed_tool_index_run_of_the_shipped_file_is_rolled_back_and_its_inde
 def test_a_failed_tool_index_row_with_an_unknown_checksum_is_left_for_the_operator(scratch_database: str) -> None:
     _fail_the_tool_index_migration(scratch_database, hashlib.sha256(b"unrelated checksum").hexdigest())
 
-    with migration_lock(scratch_database) as coordinator:
-        assert (
-            roll_back_replayable_failed_migration(
-                coordinator, "public", PACKAGE / "migrations" / TOOL_INDEX_MIGRATION / "migration.sql"
-            )
-            is False
-        )
+    assert not recover(scratch_database, PACKAGE / "migrations", TOOL_INDEX_MIGRATION, None, legacy=False)
 
     assert _ledger(scratch_database)[TOOL_INDEX_MIGRATION] == (False, False)
 
@@ -558,19 +544,16 @@ def test_a_failed_row_whose_migration_still_runs_sql_in_this_build_is_left_for_t
     still_building.parent.mkdir(parents=True)
     still_building.write_text(ORIGINAL_MIGRATION_SQL[CALL_ID_INDEX_MIGRATION])
 
-    with migration_lock(partitioned_database) as coordinator:
-        assert roll_back_replayable_failed_migration(coordinator, "public", still_building) is False
+    assert not recover(partitioned_database, still_building.parents[1], CALL_ID_INDEX_MIGRATION, None, legacy=False)
 
     assert _ledger(partitioned_database)[CALL_ID_INDEX_MIGRATION] == (False, False)
 
 
 @requires_db
 def test_a_migration_without_a_failed_row_is_not_touched(partitioned_database: str) -> None:
-    inert: Final = PACKAGE / "migrations" / CALL_ID_INDEX_MIGRATION / "migration.sql"
     before: Final = _ledger(partitioned_database)
 
-    with migration_lock(partitioned_database) as coordinator:
-        assert roll_back_replayable_failed_migration(coordinator, "public", inert) is False
+    recover(partitioned_database, PACKAGE / "migrations", CALL_ID_INDEX_MIGRATION, None, legacy=False)
 
     assert _ledger(partitioned_database) == before
 
@@ -595,33 +578,12 @@ def _spend_logs_columns(database_url: str) -> frozenset[str]:
     return frozenset(str(row[0]) for row in rows)
 
 
-def _sessions_named(database_url: str, pattern: str) -> list[tuple[str, str | None]]:
-    """(application name, what it waits on) for every session of this database whose name matches."""
-    with psycopg.connect(database_url) as conn:
-        rows: Final = conn.execute(
-            "SELECT application_name, wait_event_type FROM pg_stat_activity "
-            "WHERE datname = current_database() AND application_name LIKE %s",
-            (pattern,),
-        ).fetchall()
-    return [(str(name), None if waits_on is None else str(waits_on)) for name, waits_on in rows]
-
-
 def _wait_until(condition: Callable[[], bool], what: str, seconds: float = 180.0) -> None:
     deadline: Final = time.monotonic() + seconds
     while not condition():
         if time.monotonic() >= deadline:
             pytest.fail(f"timed out after {seconds}s waiting until {what}")
         time.sleep(0.2)
-
-
-def _start_a_ledger_row(
-    connection: "psycopg.Connection[tuple[object, ...]]", logs: str | None, applied_steps: int, age: str
-) -> None:
-    connection.execute(
-        "INSERT INTO _prisma_migrations (id, checksum, migration_name, logs, started_at, applied_steps_count) "
-        "VALUES (%s, 'checksum', %s, %s, current_timestamp - %s::interval, %s)",
-        (str(uuid.uuid4()), KILLED_MIGRATION, logs, age, applied_steps),
-    )
 
 
 @requires_db
@@ -652,77 +614,7 @@ def test_a_migration_killed_at_the_deploy_time_limit_is_rolled_back_and_applied_
     assert finished is True
     assert _ledger_rows(scratch_database, AGENT_IDENTITY_MIGRATION) == [(False, True), (True, False)]
     assert "billing_agent_id" in _spend_logs_columns(scratch_database)
-    assert _sessions_named(scratch_database, "litellm-migrate-%") == []
     _assert_no_pending_migrations(scratch_database)
-
-
-@requires_db
-def test_the_session_a_killed_deploy_left_waiting_on_a_lock_is_ended_before_its_row_is_rolled_back(
-    scratch_database: str,
-) -> None:
-    session_name: Final = f"litellm-migrate-{uuid.uuid4().hex[:16]}"
-    attempt_started: Final = time.monotonic()
-    reader: Final = _pin_a_snapshot_on(scratch_database, "LiteLLM_SpendLogs")
-    left_behind: Final = psycopg.connect(scratch_database, autocommit=True, application_name=session_name)
-    _start_a_ledger_row(left_behind, logs=None, applied_steps=0, age="0 seconds")
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        migration: Final = pool.submit(
-            left_behind.execute,
-            'CREATE TABLE "left_behind" (id INT); ALTER TABLE "LiteLLM_SpendLogs" ADD COLUMN "left_behind" TEXT',
-        )
-        _wait_until(
-            lambda: _sessions_named(scratch_database, session_name) == [(session_name, "Lock")],
-            "the migration waits on the table lock",
-        )
-
-        rolled_back: Final = roll_back_killed_migration(scratch_database, "public", session_name, attempt_started)
-
-        reader.close()
-        with pytest.raises(psycopg.OperationalError):
-            migration.result()
-
-    assert rolled_back == (KILLED_MIGRATION,)
-    assert _sessions_named(scratch_database, session_name) == []
-    assert "left_behind" not in _spend_logs_columns(scratch_database)
-    with psycopg.connect(scratch_database) as conn:
-        assert conn.execute("SELECT to_regclass('left_behind')").fetchone() == (None,)
-    assert _ledger_rows(scratch_database, KILLED_MIGRATION) == [(False, True)]
-
-
-@requires_db
-@pytest.mark.parametrize(
-    ("logs", "applied_steps", "age"),
-    (("ERROR: boom", 0, "0 seconds"), (None, 1, "0 seconds"), (None, 0, "1 hour")),
-    ids=("failed-with-logs", "applied-a-step", "started-before-this-attempt"),
-)
-def test_an_unfinished_row_the_killed_deploy_did_not_leave_is_kept_for_the_operator(
-    scratch_database: str, logs: str | None, applied_steps: int, age: str
-) -> None:
-    session_name: Final = f"litellm-migrate-{uuid.uuid4().hex[:16]}"
-    reader: Final = _pin_a_snapshot_on(scratch_database, "LiteLLM_SpendLogs")
-    left_behind: Final = psycopg.connect(scratch_database, autocommit=True, application_name=session_name)
-    _start_a_ledger_row(left_behind, logs, applied_steps, age)
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        migration: Final = pool.submit(
-            left_behind.execute, 'ALTER TABLE "LiteLLM_SpendLogs" ADD COLUMN "left_behind" TEXT'
-        )
-        _wait_until(
-            lambda: _sessions_named(scratch_database, session_name) == [(session_name, "Lock")],
-            "the migration waits on the table lock",
-        )
-
-        rolled_back: Final = roll_back_killed_migration(
-            scratch_database, "public", session_name, time.monotonic() - 60.0
-        )
-
-        reader.close()
-        with pytest.raises(psycopg.OperationalError):
-            migration.result()
-
-    assert rolled_back == ()
-    assert _ledger_rows(scratch_database, KILLED_MIGRATION) == [(False, False)]
 
 
 def _backend_pid(connection: "psycopg.Connection[tuple[object, ...]]") -> int:

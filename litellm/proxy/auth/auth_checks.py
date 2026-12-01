@@ -517,7 +517,7 @@ def _log_budget_lookup_failure(entity: str, error: Exception) -> None:
     err_str: Final = str(error).lower()
     hint = ""
     if any(x in err_str for x in ("column", "schema", "does not exist", "prisma", "migrate")):
-        hint = " Run `prisma db push` or `prisma migrate deploy` to fix schema mismatches."
+        hint = " Run python -m litellm.runtime.migrations.run to apply pending schema changes."
     verbose_proxy_logger.error(
         "Budget lookup failed for %s; cache will not be populated. Each request will hit the database. Error: %s.%s",
         entity,

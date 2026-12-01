@@ -4,8 +4,8 @@
 #      image with the master password from Secrets Manager. Only relevant to
 #      the Aurora cluster this module creates, so it is skipped when
 #      create_database = false.
-#   2. Run prisma migrate deploy — reuses the existing aws_ecs_task_definition
-#      .migrations task def from migrations.tf. Runs against an existing
+#   2. Apply SQL migrations with the aws_ecs_task_definition.migrations
+#      task from migrations.tf. Runs against an existing
 #      database too, and only disappears when there is no database at all.
 #
 # Both are invoked via `terraform_data` provisioners. Gateway/backend services
@@ -16,7 +16,7 @@
 #   - bootstrap_db re-runs if the Aurora cluster is recreated, or if the
 #     bootstrap task definition (image/SQL) changes.
 #   - migration re-runs if the migration task def revision changes (e.g., new
-#     backend image with new prisma migration files) or if bootstrap re-ran.
+#     backend image with new migration files) or if bootstrap re-ran.
 #
 # Requires `aws` CLI on the machine running terraform. For laptop usage that's
 # fine; for CI/CD the runner image needs `aws`.

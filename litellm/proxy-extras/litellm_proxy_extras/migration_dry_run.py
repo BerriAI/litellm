@@ -13,7 +13,9 @@ from functools import reduce
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
+from litellm_proxy_extras._redaction import _redact_credentials
 from litellm_proxy_extras.migration_data_checks import pending_migrations
+from litellm_proxy_extras.sql_migrations import execute_atomically, schema_needs_baseline
 
 if TYPE_CHECKING:
     import psycopg
@@ -81,9 +83,11 @@ def _attempt(
     started: Final = clock()
     try:
         with connection.transaction(force_rollback=True):
+            if connection.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (schema,)).fetchone() is None:
+                connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
             connection.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(schema)))
             for _, migration_sql in chain:
-                connection.execute(transactional(migration_sql))
+                execute_atomically(connection, transactional(migration_sql))
     except psycopg.Error as exc:
         return clock() - started, exc
     return clock() - started, None
@@ -106,30 +110,15 @@ def _run(
     if error is None:
         return DryRun(done.applied + (Applied(name, seconds),), None, done.baseline)
     if error.sqlstate not in UNDEFINED_SQLSTATES or position == 0:
-        return DryRun(done.applied, Rejected(name, str(error).strip(), seconds), done.baseline)
+        return DryRun(done.applied, Rejected(name, _redact_credentials(str(error)).strip(), seconds), done.baseline)
     earlier: Final = pending[:position]
     chained_seconds, chained_error = _attempt(connection, schema, earlier + (pending[position],), clock)
     if chained_error is None:
         replayed: Final = tuple(earlier_name for earlier_name, _ in earlier)
         return DryRun(done.applied + (Applied(name, chained_seconds, replayed),), None, done.baseline)
-    return DryRun(done.applied, Rejected(name, str(chained_error).strip(), chained_seconds), done.baseline)
-
-
-def _has_ledger(connection: psycopg.Connection[tuple[object, ...]], schema: str) -> bool:
-    from psycopg import sql
-
-    row: Final = connection.execute(
-        "SELECT to_regclass(%s)", (sql.Identifier(schema, "_prisma_migrations").as_string(connection),)
-    ).fetchone()
-    return row is not None and row[0] is not None
-
-
-def _has_litellm_tables(connection: psycopg.Connection[tuple[object, ...]], schema: str) -> bool:
-    row: Final = connection.execute(
-        "SELECT 1 FROM information_schema.tables WHERE table_schema = %s AND table_name LIKE 'LiteLLM\\_%%' LIMIT 1",
-        (schema,),
-    ).fetchone()
-    return row is not None
+    return DryRun(
+        done.applied, Rejected(name, _redact_credentials(str(chained_error)).strip(), chained_seconds), done.baseline
+    )
 
 
 def dry_run(
@@ -143,7 +132,7 @@ def dry_run(
     before the next one starts. The first migration Postgres rejects ends the run with its error.
     `baseline_check` (None when the boot would baseline, otherwise why it refuses) stands in for
     the replay on a database that has tables but no migration history, which the boot baselines."""
-    if baseline_check is not None and not _has_ledger(connection, schema) and _has_litellm_tables(connection, schema):
+    if baseline_check is not None and schema_needs_baseline(connection, schema):
         return DryRun((), None, Baseline(baseline_check()))
     pending: Final = pending_migrations(connection, schema, migrations_dir)
     return reduce(
