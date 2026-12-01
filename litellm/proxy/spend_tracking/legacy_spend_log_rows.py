@@ -944,8 +944,8 @@ def logging_payload(
             else None
         ),
         model_map_information=(
-            standard_logging_payload["model_map_information"]
-            if standard_logging_payload is not None and "model_map_information" in standard_logging_payload
+            standard_logging_payload.get("model_map_information", None)  # pyright: ignore[reportUnknownMemberType]  # StandardLoggingPayload has unparameterized list and dict fields
+            if standard_logging_payload is not None
             else None
         ),
         guardrail_information=(
