@@ -10,8 +10,8 @@ export interface Credentials {
 export interface Seed {
   base_url: string;
   admin: Credentials;
-  member: Credentials & { team_id: string };
-  org_admin: Credentials & { team_id: string; org_id: string };
+  member: Credentials & { team_id: string; user_id: string };
+  org_admin: Credentials & { team_id: string; org_id: string; user_id: string };
   /** A user with no grant at all: holds no permission. */
   bare: Credentials;
 }

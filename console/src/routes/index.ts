@@ -13,6 +13,19 @@ export interface PageEntry {
 
 export const pages: readonly PageEntry[] = registry.pages as PageEntry[];
 
+/** Pages that open without a session (an invited person, the public catalog). */
+export const publicPageIds: ReadonlySet<string> = new Set(['onboarding', 'model_hub', 'model_hub_table']);
+
+const publicPaths: ReadonlySet<string> = new Set(
+  pages.filter((page) => publicPageIds.has(page.id)).map((page) => page.path),
+);
+
+/** Whether `pathname` is a page that opens without a session: a refusal there is shown on the page,
+ * never answered by sending the reader to sign in. */
+export function isPublicPath(pathname: string): boolean {
+  return publicPaths.has(pathname);
+}
+
 /** The dashboard pages the caller may open: every permission a page requires is held. */
 export function visiblePages(can: (permission: string) => boolean): PageEntry[] {
   return pages.filter((page) => page.group === 'dashboard' && page.requires.every(can));

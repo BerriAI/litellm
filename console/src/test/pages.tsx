@@ -27,10 +27,16 @@ export function say(key: string): string {
 }
 
 /** Values a real gateway holds that no page may ever show: a key secret issued now, the admin's
- * password, and the CSRF token of the session. */
+ * password, and the CSRF token of the session. The key is the seeded member's: a key's owner must
+ * be a member of its team, and the administrator holds no membership. */
 export async function plantSecrets(gateway: Seed): Promise<string[]> {
   const made = await request<{ secret: string }>('POST', '/admin/v1/keys', {
-    body: { team_id: gateway.member.team_id, name: 'planted-secret', scopes: ['inference'] },
+    body: {
+      team_id: gateway.member.team_id,
+      name: 'planted-secret',
+      scopes: ['inference'],
+      owner: { user_id: gateway.member.user_id },
+    },
     idempotencyKey: crypto.randomUUID(),
   });
   return [made.data.secret, gateway.admin.password, readCsrfToken() ?? ''].filter((value) => value !== '');
@@ -118,7 +124,7 @@ export async function sectionOf(id: string, fn: string): Promise<HTMLElement> {
 }
 
 export async function settled(scope: HTMLElement): Promise<void> {
-  await waitFor(() => expect(within(scope).queryByText(say('shell.loading'))).toBeNull());
+  await waitFor(() => expect(within(scope).queryAllByText(say('shell.loading'))).toEqual([]));
 }
 
 function offered(
@@ -259,9 +265,11 @@ export function dataCalls(urls: readonly string[]): string[] {
     .filter((path) => path.startsWith('/admin/v1/') && !path.startsWith('/admin/v1/me'));
 }
 
-/** `open` is who sees a public page (the catalog opens without a session). */
-export function definePageCases(id: string, open: 'session' | 'public' = 'session'): void {
-  const reader: Who = open === 'public' ? 'anonymous' : 'admin';
+/** `open` is who sees the page: `session` the administrator, `member` a signed-in member of an
+ * organization (a page of the caller's own credentials, which a user without an organization has
+ * none of), `public` nobody signed in (the catalog opens without a session). */
+export function definePageCases(id: string, open: 'session' | 'member' | 'public' = 'session'): void {
+  const reader: Who = open === 'public' ? 'anonymous' : open === 'member' ? 'member' : 'admin';
   const entry = entryOf(id);
   const spec = specs[id];
   if (spec === undefined) throw new Error(`no spec for ${id}`);
@@ -320,7 +328,12 @@ export function definePageCases(id: string, open: 'session' | 'public' = 'sessio
       const refused = await request('GET', withWindow(probe.path.split('?')[0] ?? probe.path, span)).catch(
         (error: unknown) => error,
       );
-      expect((refused as { status?: number }).status).toBe(403);
+      if (probe.kind === 'list' && !(refused instanceof Error)) {
+        // A list answers a caller who sees nothing with an empty page of its visible scope.
+        expect(visibleRows((refused as { data: unknown }).data)).toEqual([]);
+      } else {
+        expect((refused as { status?: number }).status).toBe(403);
+      }
     }
   });
 
@@ -365,7 +378,9 @@ export function definePageCases(id: string, open: 'session' | 'public' = 'sessio
               ? panel.needs
               : undefined;
       const readable = within(scope).queryAllByRole('alert').length === 0;
-      if ((needs === undefined || holds(again.me)(needs)) && readable) {
+      // A panel over a path with `{name}` offers its controls once the name is given.
+      const reachable = !('path' in panel) || pathParams(panel.path).length === 0;
+      if ((needs === undefined || holds(again.me)(needs)) && readable && reachable) {
         await waitFor(() => expect(controlPresent(scope, panel)).toBe(true));
       }
     }
@@ -391,6 +406,16 @@ export function definePageCases(id: string, open: 'session' | 'public' = 'sessio
     const blocking = result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical');
     expect(blocking.map((v) => v.id)).toEqual([]);
   });
+}
+
+/** The rows of a list reply (an array, or an object holding them under `items` or `data`);
+ * undefined for a reply that is not a list. */
+function visibleRows(data: unknown): unknown[] | undefined {
+  if (Array.isArray(data)) return data;
+  if (typeof data !== 'object' || data === null) return undefined;
+  const held = data as { items?: unknown; data?: unknown };
+  for (const rows of [held.items, held.data]) if (Array.isArray(rows)) return rows;
+  return undefined;
 }
 
 function withWindow(path: string, span: Readonly<Record<string, string>>): string {

@@ -332,7 +332,26 @@ fn collect_specs(node: &Value, out: &mut VitestReport) {
             out.names.push(title);
         } else {
             out.failed += 1;
-            out.failures.push(title);
+            out.failures
+                .push(format!("{title}: {}", first_error_lines(spec)));
         }
     }
+}
+
+/// The first lines of the first error a failed spec reported (Playwright's `error.message`).
+fn first_error_lines(spec: &Value) -> String {
+    spec.get("tests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|test| test.get("results").and_then(Value::as_array))
+        .flatten()
+        .find_map(|result| {
+            result
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+        })
+        .map(|message| message.lines().take(12).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_else(|| "no error message in the report".to_owned())
 }

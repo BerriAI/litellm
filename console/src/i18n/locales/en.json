@@ -412,6 +412,8 @@
   "fields.tag": "Tag",
   "fields.guardrail_id": "Guardrail id",
   "fields.tool": "Tool",
+  "fields.tool_id": "Tool id",
+  "fields.spec_id": "Spec id",
   "fields.min_duration_ms": "Minimum duration (ms)",
   "fields.request_id_prefix": "Request id prefix",
   "fields.trace_id": "Trace id",

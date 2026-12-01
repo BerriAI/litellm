@@ -41,11 +41,13 @@ describe('tenancy', () => {
   for (const id of PAGES) describe(id, () => definePageCases(id));
 
   it('pages_tenancy::keys_page_shows_the_secret_once_and_never_after_reload', async () => {
-    const { gateway } = await openAs('admin', 'api-keys');
+    // A key's owner must be a member of its team: the key is created by an organization administrator
+    // who is one, not by the platform administrator, who holds no membership.
+    const { gateway } = await openAs('org_admin', 'api-keys');
     const section = await sectionOf('api-keys', 'create_incl_service_account_and_agent_key');
     const user = userEvent.setup();
     await user.type(within(section).getByLabelText(say('fields.name')), 'console-secret-once');
-    await user.type(within(section).getByLabelText(say('fields.team_id')), gateway.member.team_id);
+    await user.type(within(section).getByLabelText(say('fields.team_id')), gateway.org_admin.team_id);
     await user.type(within(section).getByLabelText(say('fields.scopes')), 'inference');
     await user.click(within(section).getByRole('button', { name: say('actions.create') }));
     const notice = await within(section).findByRole('status', { name: say('kit.secretTitle') });
@@ -55,7 +57,7 @@ describe('tenancy', () => {
     expect(document.body.textContent).not.toContain(secret);
     // After a reload of the page the secret is nowhere, in the list or in a key read by id.
     cleanup();
-    await openAs('admin', 'api-keys');
+    await openAs('org_admin', 'api-keys');
     await sectionOf('api-keys', 'list_filter_search');
     await waitFor(() => expect(screen.queryAllByText('console-secret-once').length).toBeGreaterThan(0));
     expect(document.body.textContent).not.toContain(secret);
@@ -66,10 +68,10 @@ describe('tenancy', () => {
   });
 
   it('pages_tenancy::rotate_shows_the_new_secret_once', async () => {
-    const { gateway } = await openAs('admin', 'api-keys');
-    const keyId = await createKey(gateway.member.team_id, 'console-rotate');
+    const { gateway } = await openAs('org_admin', 'api-keys');
+    const keyId = await createKey(gateway.org_admin.team_id, 'console-rotate');
     cleanup();
-    await openAs('admin', 'api-keys');
+    await openAs('org_admin', 'api-keys');
     const section = await sectionOf('api-keys', 'rotate_claim_block_unblock_revoke');
     const user = userEvent.setup();
     await user.click(await within(section).findByRole('button', { name: `${say('actions.rotate')} ${keyId}` }));
