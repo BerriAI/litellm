@@ -103,6 +103,10 @@ async def _model_deprecations_enabled() -> bool:
     return prisma_client is None or await ConfigRepository(prisma_client, use_writer=True).model_deprecations_enabled()
 
 
+def _as_utc(moment: datetime.datetime) -> datetime.datetime:
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=datetime.timezone.utc)
+
+
 class SlackAlerting(CustomBatchLogger):
     """
     Class for sending Slack Alerts
@@ -135,7 +139,7 @@ class SlackAlerting(CustomBatchLogger):
         )
         self.alert_to_webhook_url = process_slack_alerting_variables(alert_to_webhook_url=alert_to_webhook_url)
         self.is_running = False
-        self.alerting_args = SlackAlertingArgs(**alerting_args)
+        self.alerting_args = SlackAlertingArgs.model_validate(alerting_args)
         self.default_webhook_url = default_webhook_url
         self.model_deprecations_enabled: Final = model_deprecations_enabled
         self.flush_lock = asyncio.Lock()
@@ -176,7 +180,7 @@ class SlackAlerting(CustomBatchLogger):
         if alert_types is not None:
             self.alert_types = alert_types
         if alerting_args is not None:
-            self.alerting_args = SlackAlertingArgs(**alerting_args)
+            self.alerting_args = SlackAlertingArgs.model_validate(alerting_args)
             self._ensure_periodic_flush_task()
         if alert_type_config is not None:
             for key, val in alert_type_config.items():
@@ -607,16 +611,34 @@ class SlackAlerting(CustomBatchLogger):
         if user_info.max_budget is None and user_info.soft_budget is None:
             return
 
+        thresholds: Final = (
+            user_info.budget_alert_thresholds
+            if user_info.budget_alert_thresholds is not None
+            else self.alerting_args.budget_alert_thresholds
+        )
+
         # check if crossed budget
         event, event_message = self._get_event_and_event_message(
             event=event,
             user_info=user_info,
             event_message=event_message,
+            thresholds=thresholds,
         )
 
         # send alert
         if event is not None and user_info.event_group is not None:
-            _cache_key: Final = f"budget_alerts:{event}:{_id}"
+            crossed_threshold: Final = (
+                self._highest_crossed_threshold(user_info=user_info, thresholds=thresholds)
+                if event == "threshold_crossed" and thresholds is not None
+                else None
+            )
+            _cache_key: Final = (
+                f"budget_alerts:{event}:{_id}"
+                if crossed_threshold is None
+                else self._threshold_alert_cache_key(
+                    threshold=crossed_threshold, entity_id=_id, budget_reset_at=user_info.budget_reset_at
+                )
+            )
             result: Final = await _cache.async_get_cache(key=_cache_key)
             if result is None:
                 webhook_event = WebhookEvent(
@@ -649,17 +671,42 @@ class SlackAlerting(CustomBatchLogger):
                 await _cache.async_set_cache(
                     key=_cache_key,
                     value="SENT",
-                    ttl=self.alerting_args.budget_alert_ttl,
+                    ttl=(
+                        self.alerting_args.budget_alert_ttl
+                        if crossed_threshold is None
+                        else self._threshold_alert_ttl(budget_reset_at=user_info.budget_reset_at)
+                    ),
                 )
 
             return
         return
+
+    def _highest_crossed_threshold(self, user_info: CallInfo, thresholds: tuple[int, ...]) -> int | None:
+        if user_info.max_budget is None or user_info.max_budget <= 0:
+            return None
+        percent_used: Final = user_info.spend / user_info.max_budget * 100
+        return max((threshold for threshold in thresholds if percent_used >= threshold), default=None)
+
+    def _threshold_alert_cache_key(
+        self, threshold: int, entity_id: str, budget_reset_at: datetime.datetime | None
+    ) -> str:
+        period: Final = "none" if budget_reset_at is None else str(int(_as_utc(budget_reset_at).timestamp()))
+        return f"budget_alerts:threshold_crossed:{threshold}:{entity_id}:{period}"
+
+    def _threshold_alert_ttl(self, budget_reset_at: datetime.datetime | None) -> int:
+        if budget_reset_at is None:
+            return self.alerting_args.budget_alert_ttl
+        seconds_until_reset: Final = int(
+            (_as_utc(budget_reset_at) - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+        )
+        return seconds_until_reset if seconds_until_reset > 0 else self.alerting_args.budget_alert_ttl
 
     def _get_event_and_event_message(
         self,
         user_info: CallInfo,
         event: Literal["budget_crossed", "threshold_crossed", "soft_budget_crossed", "projected_limit_exceeded"] | None,
         event_message: str,
+        thresholds: tuple[int, ...] | None = None,
     ) -> tuple[
         Literal["budget_crossed", "threshold_crossed", "soft_budget_crossed", "projected_limit_exceeded"] | None,
         str,
@@ -692,6 +739,11 @@ class SlackAlerting(CustomBatchLogger):
             if user_info.spend >= user_info.max_budget:
                 event = "budget_crossed"
                 event_message += f"Budget Crossed\n Total Budget:`{user_info.max_budget}`"
+            elif thresholds is not None:
+                crossed_threshold: Final = self._highest_crossed_threshold(user_info=user_info, thresholds=thresholds)
+                if crossed_threshold is not None:
+                    event = "threshold_crossed"  # rebind-ok: the branch chain picks one event per call
+                    event_message += f"{crossed_threshold}% or more of budget used"  # rebind-ok: as above
             elif percent_left <= SLACK_ALERTING_THRESHOLD_5_PERCENT:
                 event = "threshold_crossed"
                 event_message += "5% or less of budget remaining"

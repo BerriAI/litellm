@@ -186,6 +186,10 @@ from litellm.router import Router
 from litellm.router_api import RegistryReader
 from litellm.rust_bridge._native import NativeDatabaseFailure, NativeRateCard
 from litellm.secret_managers.main import str_to_bool
+from litellm.types.integrations.slack_alerting import (
+    BUDGET_ALERT_THRESHOLDS_ADAPTER,
+    BUDGET_ALERT_THRESHOLDS_METADATA_KEY,
+)
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
 from litellm.types.router import DeploymentTypedDict
@@ -7110,6 +7114,8 @@ async def virtual_key_max_budget_check(
             user_email=user_email,
             key_alias=valid_token.key_alias,
             event_group=Litellm_EntityType.KEY,
+            budget_alert_thresholds=budget_alert_thresholds_override(valid_token.metadata),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_VerificationToken.metadata is a bare dict
+            budget_reset_at=valid_token.budget_reset_at,
         )
         asyncio.create_task(
             proxy_logging_obj.budget_alerts(
@@ -7479,6 +7485,48 @@ def team_max_budget_alert_check(
 _team_member_max_budget_alert_check: Final = team_member_max_budget_alert_check
 
 
+def budget_alert_thresholds_override(metadata: Mapping[str, object] | None) -> tuple[int, ...] | None:
+    raw: Final = None if metadata is None else metadata.get(BUDGET_ALERT_THRESHOLDS_METADATA_KEY)
+    if raw is None:
+        return None
+    try:
+        return BUDGET_ALERT_THRESHOLDS_ADAPTER.validate_python(raw)
+    except ValidationError:
+        verbose_proxy_logger.warning(
+            "Ignoring metadata.%s=%r, expected a list of whole-number percentages from 1 to 99",
+            BUDGET_ALERT_THRESHOLDS_METADATA_KEY,
+            raw,
+        )
+        return None
+
+
+def team_threshold_alert_check(
+    team_object: LiteLLM_TeamTable,
+    proxy_logging_obj: ProxyLogging,
+    spend: float,
+) -> None:
+    max_budget: Final = team_object.max_budget
+    if max_budget is None or not math.isfinite(max_budget) or spend >= max_budget:
+        return
+    team_thresholds: Final = budget_alert_thresholds_override(team_object.metadata)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_TeamTable.metadata is a bare dict
+    if (
+        team_thresholds is None
+        and proxy_logging_obj.slack_alerting_instance.alerting_args.budget_alert_thresholds is None
+    ):
+        return
+    call_info: Final = CallInfo(
+        spend=spend,
+        max_budget=max_budget,
+        team_id=team_object.team_id,
+        team_alias=team_object.team_alias,
+        organization_id=team_object.organization_id,
+        event_group=Litellm_EntityType.TEAM,
+        budget_alert_thresholds=team_thresholds,
+        budget_reset_at=team_object.budget_reset_at,
+    )
+    _ = asyncio.create_task(proxy_logging_obj.budget_alerts(type="team_budget", user_info=call_info))
+
+
 def _raise_team_member_without_membership(user_id: str, team_id: str) -> None:
     from litellm.proxy.litellm_pre_call_utils import sanitize_for_log
 
@@ -7687,6 +7735,11 @@ async def team_max_budget_check(
                 team_alias=team_object.team_alias,
                 team_metadata=team_object.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_TeamTable.metadata is a bare dict
                 max_budget=team_object.max_budget,
+                proxy_logging_obj=proxy_logging_obj,
+                spend=spend,
+            )
+            team_threshold_alert_check(
+                team_object=team_object,
                 proxy_logging_obj=proxy_logging_obj,
                 spend=spend,
             )
