@@ -19,7 +19,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
-from litellm.integrations.custom_guardrail import guardrail_evaluation_identity
+from litellm.integrations.custom_guardrail import guardrail_evaluation_identity, guardrail_response_matches_annotation
 from litellm.litellm_core_utils.core_helpers import as_object_list, require_attributes
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import billed_guardrail_cost_by_unit
 from litellm.proxy.db.exception_handler import db_write_never_sent, prisma_parser_failed_on_unreachable_database
@@ -85,6 +85,7 @@ class GuardrailMetricSnapshot(NamedTuple):
     entry: Mapping[str, object]
     action: tuple[str, str]
     rebuild_key: tuple[object, ...]
+    response: object
 
 
 _PARKED_METRICS_KEY: Final = "litellm_guardrail_metrics_buffer"
@@ -600,8 +601,8 @@ def guardrail_metric_snapshots(
                 entry.get("guardrail_mode"),
                 entry.get("start_time"),
                 entry.get("end_time"),
-                deepcopy(entry.get("guardrail_response")),
             ),
+            deepcopy(entry.get("guardrail_response")),
         )
         for entry, guardrail_id, action, _ in _guardrail_evaluations(entries)
         if action != "not_run"
@@ -634,8 +635,17 @@ def covered_guardrail_actions(
         if kept[snapshot.action] <= 0:
             continue
         index = min(
-            (i for i, original in originals.items() if original.rebuild_key == snapshot.rebuild_key),
-            key=lambda i: originals[i].action != snapshot.action,
+            (
+                i
+                for i, original in originals.items()
+                if original.rebuild_key == snapshot.rebuild_key
+                and guardrail_response_matches_annotation(original.response, snapshot.response)
+            ),
+            key=lambda i: (
+                originals[i].action[1] != snapshot.action[1],
+                originals[i].response != snapshot.response,
+                originals[i].action[0] != snapshot.action[0],
+            ),
             default=None,
         )
         if index is not None:

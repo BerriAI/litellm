@@ -21,6 +21,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
     guardrail_evaluation_identity,
+    guardrail_response_matches_annotation,
     observe_guardrail_evaluations,
 )
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
@@ -862,7 +863,11 @@ def merge_guardrail_evaluation_copies(
                         candidate == entry
                         or (
                             allow_response_annotation
-                            and isinstance(guardrail_evaluation_identity(candidate), int) != isinstance(identity, int)
+                            and not isinstance(identity, int)
+                            and isinstance(guardrail_evaluation_identity(candidate), int)
+                            and guardrail_response_matches_annotation(
+                                entry.get("guardrail_response"), candidate.get("guardrail_response")
+                            )
                             and {key: value for key, value in candidate.items() if key != "guardrail_response"}
                             == {key: value for key, value in entry.items() if key != "guardrail_response"}
                         )

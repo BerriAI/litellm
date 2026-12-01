@@ -110,6 +110,14 @@ def guardrail_evaluation_identity(entry: Mapping[str, object]) -> str | int:
     return entry.evaluation_id if isinstance(entry, _GuardrailEvaluation) else id(entry)
 
 
+def guardrail_response_matches_annotation(original: object, rebuilt: object) -> bool:
+    if not isinstance(original, dict) or not isinstance(rebuilt, dict):
+        return original == rebuilt
+    previous: Final = cast(Mapping[object, object], original)
+    current: Final = cast(Mapping[object, object], rebuilt)
+    return all(key in current and current[key] == value for key, value in previous.items())
+
+
 @contextlib.contextmanager
 def observe_guardrail_evaluations(observer: Callable[[StandardLoggingGuardrailInformation], None]) -> Generator[None]:
     token: Final = _guardrail_evaluation_observer.set(observer)

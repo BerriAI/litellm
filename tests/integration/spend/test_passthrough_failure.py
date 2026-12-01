@@ -70,6 +70,7 @@ def test_config_pass_through_endpoint_failure_writes_a_spend_row(gateway: Gatewa
         ("reload-tuple-raw-pre-call", 1),
         ("reload-annotated-copied-raw-pre-call", 1),
         ("reload-annotated-rebuilt-raw-pre-call", 1),
+        ("independent-response-raw-pre-call", 2),
         ("copied-http-pre-call", 1),
         ("copied-http-pre-call-tuple", 1),
         ("copied-raw-pre-call", 1),
@@ -135,9 +136,9 @@ class BlockingGuardrail(CustomGuardrail):
             data = copy
         self.block(data)
 
-    def record_block(self, data):
+    def record_block(self, data, response=None):
         self.add_standard_logging_guardrail_information_to_request_data(
-            guardrail_json_response={},
+            guardrail_json_response=response or {},
             request_data=data,
             guardrail_status="guardrail_intervened",
         )
@@ -158,16 +159,22 @@ class BlockingGuardrail(CustomGuardrail):
         raise HTTPException(status_code=400, detail="Response blocked by policy.")
 
     def block(self, data):
+        responses_differ = data["search"] == "independent-response-raw-pre-call"
+        response = {"check": "first"} if responses_differ or "annotated" in data["search"] else {}
         for _ in range(2 if data["search"] == "repeated-copied-raw-pre-call" else 1):
-            self.record_block(data)
+            self.record_block(data, response)
         if "copied-raw" in data["search"]:
             data = {**data, "metadata": deepcopy(data["metadata"])}
         key = "standard_logging_guardrail_information"
         if "rebuilt-raw" in data["search"]:
             data = {**data, "metadata": {**data["metadata"], key: json.loads(json.dumps(data["metadata"][key]))}}
+        if responses_differ:
+            metadata = data["metadata"]
+            second = {**metadata[key][0], "guardrail_response": {"check": "second"}}
+            data = {**data, "metadata": {**metadata, key: [second]}}
         evaluations = data["metadata"][key]
         if "annotated" in data["search"]:
-            evaluations[-1]["guardrail_response"] = {"annotation": "reviewed"}
+            evaluations[-1]["guardrail_response"] = {**evaluations[-1]["guardrail_response"], "annotation": "reviewed"}
         if "tuple-raw" in data["search"]:
             data["metadata"]["standard_logging_guardrail_information"] = tuple(evaluations)
         self.raise_passthrough_exception(

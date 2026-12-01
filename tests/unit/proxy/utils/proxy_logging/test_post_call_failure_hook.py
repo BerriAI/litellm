@@ -1249,6 +1249,14 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
         pytest.param(True, "old-id", "keep-rebuilt-pass", [("old-id", 2, 1)], id="keep-rebuilt-pass"),
         pytest.param(
             True,
+            "old-id",
+            "rename-rebuilt-pass",
+            [("canonical-pass", 1, 0), ("old-id", 1, 1)],
+            id="rename-rebuilt-pass",
+        ),
+        pytest.param(True, "old-id", "annotate-rebuilt", [("canonical-block", 2, 2)], id="annotate-rebuilt"),
+        pytest.param(
+            True,
             "local-block",
             "replace",
             [("canonical-block", 1, 1), ("local-block", 2, 2)],
@@ -1276,10 +1284,12 @@ async def test_failure_callback_preserves_monitor_blocks(
                     evaluation["guardrail_id"] = "canonical-block"
             elif callback == "rebuild":
                 evaluations[:] = [{**evaluation, "guardrail_id": "canonical-block"} for evaluation in evaluations]
-            elif callback == "json":
+            elif callback in {"json", "annotate-rebuilt"}:
                 evaluations[:] = json.loads(json.dumps(evaluations))
                 for evaluation in evaluations:
                     evaluation["guardrail_id"] = "canonical-block"
+                    if callback == "annotate-rebuilt":
+                        evaluation["guardrail_response"]["annotation"] = "reviewed"
             elif callback == "action":
                 evaluations[:] = deepcopy(evaluations)
                 for evaluation in evaluations:
@@ -1292,8 +1302,10 @@ async def test_failure_callback_preserves_monitor_blocks(
                         "guardrail_response": {"source": "independent"},
                     }
                 ]
-            elif callback == "keep-rebuilt-pass":
+            elif callback in {"keep-rebuilt-pass", "rename-rebuilt-pass"}:
                 evaluations[:] = json.loads(json.dumps(evaluations[1:]))
+                if callback == "rename-rebuilt-pass":
+                    evaluations[0]["guardrail_id"] = "canonical-pass"
             elif callback == "replace":
                 evaluations.clear()
                 guardrail.add_standard_logging_guardrail_information_to_request_data(
@@ -1332,9 +1344,11 @@ async def test_failure_callback_preserves_monitor_blocks(
     guardrail = CustomGuardrail(guardrail_name="local-block")
     for index in range(2):
         guardrail.add_standard_logging_guardrail_information_to_request_data(
-            guardrail_json_response={},
+            guardrail_json_response={"source": "guardrail"},
             request_data=request,
-            guardrail_status="success" if callback == "keep-rebuilt-pass" and index == 1 else "guardrail_intervened",
+            guardrail_status="success"
+            if callback in {"keep-rebuilt-pass", "rename-rebuilt-pass"} and index == 1
+            else "guardrail_intervened",
             tracing_detail={"guardrail_id": original_id} if original_id else None,
         )
     request["litellm_logging_obj"] = logging_obj
