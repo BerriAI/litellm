@@ -69,11 +69,12 @@ fn writes_that_must_be_idempotent_declare_the_header_and_no_reply_carries_a_hash
     }
     let text = doc.to_string();
     assert!(!text.contains("key_hash"), "no schema exposes a key hash");
-    // Only the issuing replies carry a secret.
+    // Only the issuing replies carry a secret: a member named `secret` that is a string. The
+    // variable states of an MCP server have a boolean `secret` that says the variable is secret.
     let schemas = doc["components"]["schemas"].as_object().unwrap();
     let with_secret: BTreeSet<&str> = schemas
         .iter()
-        .filter(|(_, schema)| schema["properties"].get("secret").is_some())
+        .filter(|(_, schema)| schema["properties"]["secret"]["type"] == "string")
         .map(|(name, _)| name.as_str())
         .collect();
     assert_eq!(
@@ -393,6 +394,16 @@ const FREE_FORM_BODIES: &[(&str, &str, &str)] = &[
         "put",
         "/admin/v1/model-groups/{id}/routing-policy",
         "the domain `RoutingPolicy` document (twelve nested sections), checked by the domain on write",
+    ),
+    (
+        "put",
+        "/admin/v1/mcp-settings/{section}",
+        "the document of the section (`tool-search`, `client-allowlist` or `public-catalog`), whose members depend on the section",
+    ),
+    (
+        "put",
+        "/admin/v1/organizations/{id}/mcp-settings/{section}",
+        "an organization's override of the section, whose members depend on the section",
     ),
 ];
 
@@ -776,4 +787,525 @@ fn legacy_spend_logs_route_parity() {
 #[test]
 fn legacy_gateway_model_metric_and_tag_route_parity() {
     legacy_rows_are_inventoried_and_land_on_documented_routes("g33-analytics.toml");
+}
+
+#[test]
+fn mcp_admin_routes_name_their_bodies_replies_and_headers() {
+    let doc = document();
+    let reference = |method: &str, path: &str, place: &str| -> Value {
+        let operation = &doc["paths"][path][method];
+        assert!(operation.is_object(), "{method} {path} is not documented");
+        match place {
+            "request" => {
+                operation["requestBody"]["content"]["application/json"]["schema"]["$ref"].clone()
+            }
+            status => {
+                operation["responses"][status]["content"]["application/json"]["schema"]["$ref"]
+                    .clone()
+            }
+        }
+    };
+    let schema = |name: &str| format!("#/components/schemas/{name}");
+    for (method, path, request, status, reply) in [
+        (
+            "post",
+            "/admin/v1/mcp-servers",
+            "McpServerBody",
+            "201",
+            "McpServerView",
+        ),
+        (
+            "put",
+            "/admin/v1/mcp-servers/{id}",
+            "McpServerBody",
+            "200",
+            "McpServerView",
+        ),
+        (
+            "patch",
+            "/admin/v1/mcp-servers/{id}",
+            "McpListingBody",
+            "200",
+            "McpServerView",
+        ),
+        (
+            "post",
+            "/admin/v1/mcp-server-submissions",
+            "McpServerBody",
+            "201",
+            "McpServerSubmitted",
+        ),
+        (
+            "post",
+            "/admin/v1/mcp-servers:test-connection",
+            "McpProbeBody",
+            "200",
+            "McpConnectionTestReply",
+        ),
+        (
+            "post",
+            "/admin/v1/mcp-server-drafts/{id}/oauth/register",
+            "McpDraftClientBody",
+            "201",
+            "McpDraftClientView",
+        ),
+        (
+            "post",
+            "/admin/v1/mcp-server-drafts/{id}/oauth/authorize",
+            "McpDraftAuthorizeBody",
+            "200",
+            "McpDraftAuthorizeReply",
+        ),
+        (
+            "put",
+            "/admin/v1/mcp-toolsets/{id}",
+            "McpToolsetReplaceBody",
+            "200",
+            "McpToolsetView",
+        ),
+        (
+            "post",
+            "/admin/v1/mcp-grants",
+            "McpGrantBody",
+            "201",
+            "McpGrantView",
+        ),
+        (
+            "put",
+            "/admin/v1/tools/{id}/policy",
+            "ToolPolicyBody",
+            "200",
+            "ToolPolicyReply",
+        ),
+    ] {
+        assert_eq!(
+            reference(method, path, "request"),
+            schema(request),
+            "{method} {path} request"
+        );
+        assert_eq!(
+            reference(method, path, status),
+            schema(reply),
+            "{method} {path} {status}"
+        );
+    }
+    // A write that creates the row without a version and replaces it with one answers both.
+    for path in [
+        "/admin/v1/mcp-permissions/{subject_kind}/{subject_id}",
+        "/admin/v1/tools/{id}/policy",
+    ] {
+        assert!(
+            doc["paths"][path]["put"]["responses"]["201"]["content"]["application/json"]["schema"]
+                ["$ref"]
+                .is_string(),
+            "{path} documents the create"
+        );
+    }
+    // An import that did not commit answers its report with 422.
+    assert_eq!(
+        reference("post", "/admin/v1/mcp-servers:import", "422"),
+        schema("McpImportReply")
+    );
+    assert_eq!(
+        reference("post", "/admin/v1/mcp-servers:import", "201"),
+        schema("McpImportReply")
+    );
+    assert!(
+        doc["paths"]["/admin/v1/mcp-servers/{id}/pin"]["delete"]["responses"]["204"].is_object()
+    );
+    let required = |method: &str, path: &str, name: &str| {
+        header_parameter(&doc["paths"][path][method], name).map(|p| p["required"] == true)
+    };
+    for (method, path) in [
+        ("put", "/admin/v1/mcp-servers/{id}"),
+        ("patch", "/admin/v1/mcp-servers/{id}"),
+        ("put", "/admin/v1/mcp-toolsets/{id}"),
+        ("post", "/admin/v1/mcp-openapi-specs/{id}/refresh"),
+    ] {
+        assert_eq!(
+            required(method, path, "If-Match"),
+            Some(true),
+            "{method} {path}"
+        );
+    }
+    for (method, path) in [
+        (
+            "put",
+            "/admin/v1/mcp-permissions/{subject_kind}/{subject_id}",
+        ),
+        ("put", "/admin/v1/tools/{id}/policy"),
+        ("put", "/admin/v1/mcp-settings/{section}"),
+    ] {
+        assert_eq!(
+            required(method, path, "If-Match"),
+            Some(false),
+            "{method} {path}: the first write has no version"
+        );
+    }
+    for (method, path) in [
+        ("post", "/admin/v1/mcp-servers"),
+        ("post", "/admin/v1/mcp-server-submissions"),
+        ("post", "/admin/v1/mcp-server-drafts/{id}/save"),
+    ] {
+        assert_eq!(
+            required(method, path, "Idempotency-Key"),
+            Some(false),
+            "{method} {path}"
+        );
+    }
+}
+
+#[test]
+fn mcp_replies_show_names_and_states_never_header_values_or_credentials() {
+    let doc = document();
+    let members = |component: &str| -> BTreeSet<String> {
+        doc["components"]["schemas"][component]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{component} has no properties"))
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let server = members("McpServerView");
+    assert!(server.contains("static_header_names"));
+    assert!(
+        !server.contains("static_headers"),
+        "a reply shows header names only"
+    );
+    // The body of a write is where the header values are, and the draft's server body is the
+    // write body with them reduced to names (`McpDraftView.server` is an object).
+    assert!(members("McpServerBody").contains("static_headers"));
+    for component in [
+        "McpCredentialInfoView",
+        "McpUserCredentialView",
+        "McpOwnServerView",
+        "McpVisibleServerView",
+        "McpAuthorizationStatus",
+        "McpVariableStateView",
+        "McpDraftClientView",
+        "McpDraftView",
+    ] {
+        let found = members(component);
+        for forbidden in [
+            "key",
+            "api_key",
+            "token",
+            "access_token",
+            "refresh_token",
+            "value",
+            "values",
+            "client_secret",
+        ] {
+            assert!(
+                !found.contains(forbidden),
+                "{component} carries `{forbidden}`"
+            );
+        }
+    }
+    assert_eq!(
+        doc["components"]["schemas"]["McpVariableStateView"]["properties"]["secret"]["type"],
+        "boolean"
+    );
+    // The write-only bodies are bodies only.
+    assert!(members("McpKeyBody").contains("key"));
+    assert!(members("McpVariablesBody").contains("values"));
+}
+
+fn data_plane() -> Value {
+    serde_json::from_str(&data_plane_document().unwrap()).unwrap()
+}
+
+#[test]
+fn every_schema_reference_of_the_data_plane_document_resolves() {
+    let doc = data_plane();
+    let mut refs = BTreeSet::new();
+    collect_refs(&doc, &mut refs);
+    assert!(!refs.is_empty(), "the typed routes refer to components");
+    let schemas = doc["components"]["schemas"].as_object().unwrap();
+    let missing: Vec<&String> = refs
+        .iter()
+        .filter(|target| {
+            target
+                .strip_prefix("#/components/schemas/")
+                .is_none_or(|name| !schemas.contains_key(name))
+        })
+        .collect();
+    assert!(missing.is_empty(), "unresolved references: {missing:#?}");
+}
+
+/// The routes of the MCP transports and of the OAuth server, which the document types: their
+/// bodies and replies have schemas.
+fn is_mcp_or_oauth_route(path: &str) -> bool {
+    path.starts_with("/mcp")
+        || path.starts_with("/toolset/")
+        || path.starts_with("/.well-known/oauth")
+        || path == "/.well-known/jwks.json"
+        || path == "/.well-known/litellm-cli-auth"
+        || path.starts_with("/oauth/")
+        || path == "/register"
+        || path.starts_with("/authorize")
+        || path == "/callback"
+        || path == "/token"
+        || path == "/revoke"
+        || path == "/introspect"
+        || path.starts_with("/v1/mcp/oauth/")
+        || path == "/registry.json"
+        || path == "/public/mcp_hub"
+        || (path.starts_with("/{server}/")
+            && ["mcp", "authorize", "token", "register"]
+                .iter()
+                .any(|tail| path.ends_with(&format!("/{tail}"))))
+}
+
+/// Replies of those routes that are successes without a body by design: `(method, path, why)`.
+const EMPTY_REPLIES: &[(&str, &str, &str)] = &[(
+    "post",
+    "/revoke",
+    "RFC 7009: a revocation answers an empty 200",
+)];
+
+#[test]
+fn mcp_and_oauth_routes_have_typed_bodies_and_replies() {
+    let doc = data_plane();
+    let mut checked = 0;
+    for (method, path, operation) in operations(&doc) {
+        if !is_mcp_or_oauth_route(&path) {
+            continue;
+        }
+        checked += 1;
+        for media in operation["requestBody"]["content"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                media.1["schema"]["$ref"].is_string(),
+                "{method} {path}: the {} request body names no schema",
+                media.0
+            );
+        }
+        for (status, reply) in operation["responses"].as_object().unwrap() {
+            if !status.starts_with('2') || matches!(status.as_str(), "202" | "204") {
+                continue;
+            }
+            let empty_listed = EMPTY_REPLIES
+                .iter()
+                .any(|(m, p, _)| *m == method && *p == path);
+            let content = reply["content"].as_object();
+            assert!(
+                content.is_some() || empty_listed,
+                "{method} {path}: the {status} reply has no body"
+            );
+            for (media, schema) in content.into_iter().flatten() {
+                assert!(
+                    media != "application/json" || !says_nothing(&schema["schema"]),
+                    "{method} {path}: the {status} JSON reply is a generic object"
+                );
+            }
+        }
+    }
+    assert!(
+        checked > 60,
+        "{checked} MCP and OAuth operations: the filter no longer finds them"
+    );
+}
+
+#[test]
+fn oauth_endpoints_document_their_wire_shapes() {
+    let doc = data_plane();
+    let token = &doc["paths"]["/token"]["post"];
+    assert_eq!(
+        token["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"]["$ref"],
+        "#/components/schemas/TokenRequestForm"
+    );
+    assert!(token["requestBody"]["content"]["application/json"].is_null());
+    assert_eq!(
+        token["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/TokenReply"
+    );
+    assert_eq!(
+        token["responses"]["default"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/OAuthErrorBody"
+    );
+    assert_eq!(
+        token["security"],
+        serde_json::json!([]),
+        "the token endpoint takes no gateway key"
+    );
+    let schemas = &doc["components"]["schemas"];
+    let required: BTreeSet<&str> = schemas["TokenReply"]["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        required,
+        BTreeSet::from(["access_token", "expires_in", "token_type"]),
+        "refresh_token, scope and issued_token_type are optional"
+    );
+    assert_eq!(
+        schemas["OAuthErrorBody"]["required"],
+        serde_json::json!(["error"])
+    );
+    assert!(schemas["TokenRequestForm"]["properties"]["grant_type"].is_object());
+    assert!(schemas["JsonWebKey"]["properties"]["use"].is_object());
+    // The registration answers 201 with the registered client.
+    assert_eq!(
+        doc["paths"]["/register"]["post"]["responses"]["201"]["content"]["application/json"]["schema"]
+            ["$ref"],
+        "#/components/schemas/ClientRegistrationReply"
+    );
+    // The browser steps redirect or answer a page.
+    let authorize = &doc["paths"]["/authorize"]["get"];
+    assert!(authorize["responses"]["303"]["headers"]["Location"].is_object());
+    assert!(authorize["responses"]["200"]["content"]["text/html"].is_object());
+    let names: BTreeSet<&str> = authorize["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|parameter| parameter["name"].as_str())
+        .collect();
+    assert!(names.is_superset(&BTreeSet::from([
+        "response_type",
+        "client_id",
+        "code_challenge",
+        "code_challenge_method",
+    ])));
+    // Introspection and the MCP transports need the gateway credential: no override of the
+    // document's bearer requirement.
+    assert!(doc["paths"]["/introspect"]["post"]["security"].is_null());
+    assert!(doc["paths"]["/mcp"]["post"]["security"].is_null());
+    // The public routes say so.
+    for (path, method) in [
+        ("/.well-known/oauth-protected-resource", "get"),
+        ("/.well-known/jwks.json", "get"),
+        ("/registry.json", "get"),
+        ("/revoke", "post"),
+    ] {
+        assert_eq!(
+            doc["paths"][path][method]["security"],
+            serde_json::json!([]),
+            "{method} {path}"
+        );
+    }
+}
+
+#[test]
+fn mcp_transports_document_streams_sessions_and_both_trailing_slashes() {
+    let doc = data_plane();
+    for path in ["/mcp", "/mcp/", "/mcp/{server}", "/toolset/{name}/mcp"] {
+        let post = &doc["paths"][path]["post"];
+        let reply = &post["responses"]["200"]["content"];
+        assert!(reply["application/json"].is_object(), "post {path}");
+        assert!(reply["text/event-stream"].is_object(), "post {path}");
+        assert!(post["responses"]["202"].is_object(), "post {path}");
+        assert_eq!(
+            post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/JsonRpcBody"
+        );
+        assert!(header_parameter(post, "Mcp-Session-Id").is_some());
+        assert!(
+            doc["paths"][path]["get"]["responses"]["200"]["content"]["text/event-stream"]
+                .is_object(),
+            "get {path}"
+        );
+        assert!(doc["paths"][path]["delete"]["responses"]["202"].is_object());
+    }
+    assert_ne!(
+        doc["paths"]["/mcp"]["post"]["operationId"],
+        doc["paths"]["/mcp/"]["post"]["operationId"]
+    );
+    let sse = &doc["paths"]["/mcp/sse"]["get"]["responses"]["200"]["content"];
+    assert!(sse["text/event-stream"].is_object());
+    let message = &doc["paths"]["/mcp/sse/messages"]["post"];
+    assert!(message["responses"]["202"].is_object());
+    let session = message["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "session_id")
+        .expect("the message route names its session");
+    assert_eq!(session["in"], "query");
+    assert_eq!(session["required"], true);
+    // The REST face fails with its own shape or a refusal.
+    assert_eq!(
+        doc["paths"]["/mcp-rest/tools/call"]["post"]["responses"]["default"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/McpRestFailure"
+    );
+    assert_eq!(
+        doc["paths"]["/mcp-rest/tools/call"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/McpRestCallBody"
+    );
+    assert_eq!(
+        doc["paths"]["/mcp-rest/test/connection"]["post"]["responses"]["default"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/ErrorEnvelope",
+        "the connection tests fail with the management API's error"
+    );
+}
+
+#[test]
+fn oauth_and_mcp_replies_serialize_to_the_members_the_document_names() {
+    use litellm_api_http::oauth::{
+        ActiveIntrospection, InactiveIntrospection, IntrospectionReply, TokenReply,
+    };
+    let doc = data_plane();
+    let members = |component: &str| -> BTreeSet<String> {
+        doc["components"]["schemas"][component]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let keys =
+        |value: Value| -> BTreeSet<String> { value.as_object().unwrap().keys().cloned().collect() };
+    let full = TokenReply {
+        access_token: "a".to_owned(),
+        token_type: "Bearer".to_owned(),
+        expires_in: 60,
+        refresh_token: Some("r".to_owned()),
+        scope: Some("mcp".to_owned()),
+        issued_token_type: Some("urn:ietf:params:oauth:token-type:access_token".to_owned()),
+    };
+    assert_eq!(
+        keys(serde_json::to_value(&full).unwrap()),
+        members("TokenReply")
+    );
+    let bare = TokenReply {
+        refresh_token: None,
+        scope: None,
+        issued_token_type: None,
+        ..full
+    };
+    assert_eq!(
+        keys(serde_json::to_value(&bare).unwrap()),
+        BTreeSet::from([
+            "access_token".to_owned(),
+            "expires_in".to_owned(),
+            "token_type".to_owned()
+        ]),
+        "an absent optional member is not sent"
+    );
+    let active = IntrospectionReply::Active(ActiveIntrospection {
+        active: true,
+        token_type: "Bearer".to_owned(),
+        sub: None,
+        client_id: Some("c".to_owned()),
+        scope: None,
+        exp: Some(1),
+    });
+    assert_eq!(
+        keys(serde_json::to_value(&active).unwrap()),
+        members("ActiveIntrospection"),
+        "an active token answers every member, null when unknown"
+    );
+    let inactive = IntrospectionReply::Inactive(InactiveIntrospection { active: false });
+    assert_eq!(
+        serde_json::to_value(&inactive).unwrap(),
+        serde_json::json!({"active": false})
+    );
 }
