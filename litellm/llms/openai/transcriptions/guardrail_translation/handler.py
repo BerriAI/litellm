@@ -5,9 +5,10 @@ This module provides guardrail translation support for OpenAI's audio transcript
 The handler processes the output transcribed text (input is audio, so no text to guardrail).
 """
 
+from collections import Counter
 from collections.abc import Iterator, Mapping
-from difflib import SequenceMatcher
 from itertools import chain
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
@@ -45,19 +46,51 @@ def _joined_entry_texts(response: "TranscriptionResponse") -> Iterator[str]:
     )
 
 
-def _replaced_texts(originals: tuple[str, ...], replacements: tuple[str, ...]) -> tuple[str, ...]:
-    if len(replacements) == len(originals):
-        return replacements
-    merged: Final = " ".join(replacements)
-    return tuple(merged for _ in originals)
+def _common_prefix_length(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> int:
+    return next(
+        (index for index, (original, text) in enumerate(zip(originals, guardrailed)) if original != text),
+        min(len(originals), len(guardrailed)),
+    )
+
+
+def _merged_into_first(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(" ".join(guardrailed) if index == 0 else "" for index in range(len(originals)))
+
+
+def _unique_anchors(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
+    original_counts: Final = Counter(originals)
+    guardrailed_counts: Final = Counter(guardrailed)
+    guardrailed_positions: Final = MappingProxyType(
+        {text: index for index, text in enumerate(guardrailed) if guardrailed_counts[text] == 1}
+    )
+    return tuple(
+        (index, guardrailed_positions[text])
+        for index, text in enumerate(originals)
+        if original_counts[text] == 1 and text in guardrailed_positions
+    )
+
+
+def _anchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
+    anchors: Final = _unique_anchors(originals, guardrailed)
+    if not anchors:
+        return _merged_into_first(originals, guardrailed)
+    original_index, guardrailed_index = anchors[len(anchors) // 2]
+    return (
+        *_aligned_texts(originals[:original_index], guardrailed[:guardrailed_index]),
+        guardrailed[guardrailed_index],
+        *_aligned_texts(originals[original_index + 1 :], guardrailed[guardrailed_index + 1 :]),
+    )
 
 
 def _aligned_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
     if len(guardrailed) == len(originals):
         return guardrailed
-    opcodes: Final = SequenceMatcher(a=originals, b=guardrailed, autojunk=False).get_opcodes()
-    return tuple(
-        chain.from_iterable(_replaced_texts(originals[i1:i2], guardrailed[j1:j2]) for _, i1, i2, j1, j2 in opcodes)
+    prefix: Final = _common_prefix_length(originals, guardrailed)
+    suffix: Final = _common_prefix_length(originals[prefix:][::-1], guardrailed[prefix:][::-1])
+    return (
+        *guardrailed[:prefix],
+        *_anchored_texts(originals[prefix : len(originals) - suffix], guardrailed[prefix : len(guardrailed) - suffix]),
+        *guardrailed[len(guardrailed) - suffix :],
     )
 
 
