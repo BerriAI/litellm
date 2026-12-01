@@ -1257,6 +1257,20 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
         pytest.param(
             True,
             "old-id",
+            "annotate-block-to-match-pass-response",
+            [("old-id", 1, 1), ("old-pass", 1, 0)],
+            id="annotate-block-to-match-pass-response",
+        ),
+        pytest.param(
+            True,
+            "old-id",
+            "rebuild-independent-pass",
+            [("canonical-pass", 1, 0), ("old-id", 2, 2)],
+            id="rebuild-independent-pass",
+        ),
+        pytest.param(
+            True,
+            "old-id",
             "changed-outcome-then-annotated-pass",
             [("canonical-0", 1, 0), ("canonical-1", 1, 0)],
             id="changed-outcome-then-annotated-pass",
@@ -1359,6 +1373,17 @@ async def test_failure_callback_preserves_monitor_blocks(
                 evaluation["guardrail_status"] = "success"
                 if callback == "annotated-outcome-change":
                     evaluation["guardrail_response"]["annotation"] = "reviewed"
+            elif callback == "annotate-block-to-match-pass-response":
+                evaluations[:] = json.loads(json.dumps(evaluations[:1]))
+                evaluations[0]["guardrail_response"]["detail"] = "second verdict"
+            elif callback == "rebuild-independent-pass":
+                CustomGuardrail(guardrail_name="local-block").add_standard_logging_guardrail_information_to_request_data(
+                    guardrail_json_response={"source": "guardrail", "annotation": "new result"},
+                    request_data=request_data,
+                    guardrail_status="success",
+                    tracing_detail={"guardrail_id": "canonical-pass"},
+                )
+                evaluations[:] = json.loads(json.dumps(evaluations[-1:]))
             elif mixed_outcome_rebuild:
                 evaluations[:] = json.loads(json.dumps(evaluations))
                 for index, evaluation in enumerate(evaluations):
@@ -1428,14 +1453,16 @@ async def test_failure_callback_preserves_monitor_blocks(
                 "rename-rebuilt-pass",
                 "reverse-blocks-and-drop-pass",
                 "exact-outcome-change-and-drop-pass",
+                "annotate-block-to-match-pass-response",
             }
         )
         has_detail = (
             ((mixed_outcome_rebuild or callback == "exact-outcome-change-and-drop-pass") and index == 0)
-            or (callback == "reverse-annotated-verdicts" and index == 1)
+            or (callback in {"reverse-annotated-verdicts", "annotate-block-to-match-pass-response"} and index == 1)
             or index == 2
         )
-        guardrail_id = "old-pass" if is_pass and callback == "reverse-blocks-and-drop-pass" else original_id
+        distinct_pass = callback in {"reverse-blocks-and-drop-pass", "annotate-block-to-match-pass-response"}
+        guardrail_id = "old-pass" if is_pass and distinct_pass else original_id
         guardrail.add_standard_logging_guardrail_information_to_request_data(
             guardrail_json_response={
                 "source": "guardrail",

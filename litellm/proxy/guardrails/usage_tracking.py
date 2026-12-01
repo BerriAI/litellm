@@ -624,9 +624,10 @@ def covered_guardrail_actions(
     payload: Mapping[str, object],
     before: Sequence[GuardrailMetricSnapshot],
     current: Sequence[Mapping[str, object]],
+    observed: Sequence[GuardrailMetricSnapshot] = (),
 ) -> tuple[tuple[str, str], ...]:
     kept: Final = Counter(spend_log_guardrail_actions(payload))
-    originals: Final = dict(enumerate(before))
+    originals: Final = dict(enumerate((*before, *observed)))
     current_snapshots: Final = guardrail_metric_snapshots(current)
     replaced: Final[list[tuple[str, str]]] = []  # mutable-ok: collect matched occurrences in one pass
     rebuilt: Final[list[GuardrailMetricSnapshot]] = []  # mutable-ok: match stable identities first
@@ -639,20 +640,21 @@ def covered_guardrail_actions(
         )
         if index is not None:
             kept[snapshot.action] -= 1
-            replaced.append(originals.pop(index).action)
+            original: Final = originals.pop(index)
+            if index < len(before):
+                replaced.append(original.action)
         elif isinstance(identity, int):
             rebuilt.append(snapshot)
     if not rebuilt or not originals:
         return (*kept.elements(), *replaced)
     ranked_candidates: Final = tuple(_rebuilt_guardrail_candidates(originals, snapshot) for snapshot in rebuilt)
     matches: Final = GuardrailEvaluationMatches()
-    # Prefer exact responses to annotations, expanding the graph to recover unmatched evaluations.
-    for max_rank in range(4):
+    for max_rank in range(5):
         candidates = tuple(tuple(i for rank, i in entries if rank <= max_rank) for entries in ranked_candidates)
         for position, snapshot in enumerate(rebuilt):
             if kept[snapshot.action] > 0 and matches.match(position, candidates):
                 kept[snapshot.action] -= 1
-    replaced.extend(originals[i].action for i in matches.matched_originals)
+    replaced.extend(originals[i].action for i in matches.matched_originals if i < len(before))
     return (*kept.elements(), *replaced)
 
 
@@ -676,10 +678,11 @@ def _rebuilt_guardrail_match_rank(original: GuardrailMetricSnapshot, snapshot: G
     if original.rebuild_key != snapshot.rebuild_key:
         return None
     outcome_changed: Final = original.action[1] != snapshot.action[1]
+    same_action: Final = original.action == snapshot.action
     if original.response == snapshot.response:
-        return int(outcome_changed)
+        return 0 if same_action else 1 + int(outcome_changed)
     if guardrail_response_matches_annotation(original.response, snapshot.response):
-        return 2 + int(outcome_changed)
+        return 0 if same_action else 3 + int(outcome_changed)
     return None
 
 

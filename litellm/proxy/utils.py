@@ -2128,7 +2128,13 @@ async def _queue_guardrail_evaluations(entries: object, start_time: datetime) ->
 class _KeptFailureGuardrailEvaluations:
     call_id: str
     before: tuple["GuardrailMetricSnapshot", ...]
+    observed: tuple["GuardrailMetricSnapshot", ...] = ()
     actions: tuple[tuple[str, str], ...] = ()
+
+    def observe(self, entry: StandardLoggingGuardrailInformation) -> None:
+        from litellm.proxy.guardrails.usage_tracking import guardrail_metric_snapshots
+
+        self.observed += guardrail_metric_snapshots((entry,))
 
 
 _kept_failure_spend_log: Final[ContextVar[_KeptFailureGuardrailEvaluations | None]] = ContextVar(
@@ -2143,7 +2149,7 @@ def note_kept_failure_spend_log(request: Mapping[str, object], payload: Mapping[
 
         try:
             kept.actions += covered_guardrail_actions(
-                payload, kept.before, recorded_guardrail_information(request, include_tuples=True)
+                payload, kept.before, recorded_guardrail_information(request, include_tuples=True), kept.observed
             )
         except (AttributeError, TypeError, ValueError):
             verbose_proxy_logger.warning("Skipped malformed spend-log evaluations for the Guardrails Monitor")
@@ -2198,7 +2204,8 @@ async def record_suppressed_failure_guardrail_metrics(
     kept: Final = _KeptFailureGuardrailEvaluations(call_id if isinstance(call_id, str) else "", before)
     token: Final = _kept_failure_spend_log.set(kept if kept.call_id else None)
     try:
-        yield
+        with observe_guardrail_evaluations(kept.observe):
+            yield
     finally:
         _kept_failure_spend_log.reset(token)
         await queue_guardrail_metric_actions(actions, start_time, kept_row_evaluations=kept.actions)
