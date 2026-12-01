@@ -1,18 +1,24 @@
 //! Price overrides, cost adjustments and the cost estimate of the management API (design §8.8,
 //! §8.11.4).
 //!
-//! The price override versions are one document for the whole gateway: an entry changes what every
-//! tenant is billed for the model. Writes of overrides and adjustments are therefore the
-//! platform's (`pricing:write` checked at a global target); an organization administrator reaches
-//! neither. The estimate prices usage under a catalog version and an override revision and writes
-//! nothing; any signed-in caller may ask.
+//! The price override versions are one document for the whole gateway. A gateway-wide entry changes
+//! what every tenant is billed for the model, so writes of those and of cost adjustments are the
+//! platform's (`pricing:write` checked at a global target). An organization administrator writes
+//! entries of its own organization only: they price that organization's private deployments, never
+//! a platform deployment, so an organization cannot lower what it pays on platform models; another
+//! organization's entries do not exist for it. The estimate prices usage under a catalog version
+//! and an override revision, with the cost adjustment that applies, and writes nothing; any
+//! signed-in caller may ask.
 
 use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use litellm_domain::cost::apply::{CostBreakdown, PricingContext, apply};
-use litellm_domain::cost::backfill::parse_model_prices;
+use litellm_domain::cost::backfill::{
+    CostAdjustments, ORG_PRICES_KEY, parse_model_prices, parse_org_prices,
+};
 use litellm_domain::cost::lower::lower_override_entry;
+use litellm_domain::cost::price::Markup;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::{CatalogVersionId, EventId, ModelGroupId};
+use litellm_domain::ids::{CatalogVersionId, EventId, ModelGroupId, OrgId};
 use litellm_domain::usage::Usage;
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind};
 use litellm_ports::clock::{Clock, IdGen};
@@ -67,6 +73,29 @@ pub(super) fn permit_global(actor: &Actor, action: Action) -> Result<(), AdminFa
     match authorize(&actor.subject, &action, &Target::default()) {
         Decision::Allow => Ok(()),
         Decision::Deny(_) => Err(AdminFailure::Forbidden),
+    }
+}
+
+/// The permission to read or write the price overrides of `org`, or the gateway-wide ones when
+/// `None`. An organization the caller cannot read prices of does not exist for it (404 on every
+/// verb); one it can read but not write is refused.
+fn permit_scope(actor: &Actor, action: Action, org: Option<OrgId>) -> Result<(), AdminFailure> {
+    let Some(org) = org else {
+        return permit_global(actor, action);
+    };
+    let target = Target {
+        org: Some(org),
+        ..Target::default()
+    };
+    let allowed =
+        |action: &Action| matches!(authorize(&actor.subject, action, &target), Decision::Allow);
+    if !allowed(&Action::Read(AdminResource::Pricing)) {
+        return Err(AdminFailure::NotFound);
+    }
+    if allowed(&action) {
+        Ok(())
+    } else {
+        Err(AdminFailure::Forbidden)
     }
 }
 
@@ -155,12 +184,19 @@ pub struct EstimateRequest {
     pub usage: Usage,
     pub at: Option<jiff::Timestamp>,
     pub version: RequestedVersion,
+    /// The model group the call would go to; a cost adjustment of the group applies when set.
+    pub model_group: Option<ModelGroupId>,
+    /// Prices a private deployment of this organization, under its own price overrides; the
+    /// caller must be able to read the organization's prices.
+    pub org: Option<OrgId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Estimate {
     pub breakdown: CostBreakdown,
     pub price_version: PriceVersion,
+    /// The cost adjustment the amounts carry, when one applies.
+    pub adjustment: Option<Markup>,
 }
 
 /// Price overrides, cost adjustments and the estimate.
@@ -198,14 +234,20 @@ where
     pub async fn list_overrides(
         &self,
         actor: &Actor,
+        org: Option<OrgId>,
         after: Option<&str>,
         limit: usize,
     ) -> Result<OverridePage, AdminFailure> {
-        permit_global(actor, Action::Read(AdminResource::Pricing))?;
+        permit_scope(actor, Action::Read(AdminResource::Pricing), org)?;
         let document = self.overrides.latest().await.map_err(pricing_failure)?;
-        let mut items: Vec<OverrideEntry> = document
-            .content
-            .get("model_price_overrides")
+        let entries = match org {
+            None => document.content.get("model_price_overrides"),
+            Some(org) => document
+                .content
+                .get(ORG_PRICES_KEY)
+                .and_then(|orgs| orgs.get(org.to_string())),
+        };
+        let mut items: Vec<OverrideEntry> = entries
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
@@ -230,14 +272,17 @@ where
     pub async fn create_override(
         &self,
         actor: &Actor,
+        org: Option<OrgId>,
         key: &str,
         price: Map<String, Value>,
     ) -> Result<u64, AdminFailure> {
-        permit_global(actor, Action::Write(AdminResource::Pricing))?;
+        permit_scope(actor, Action::Write(AdminResource::Pricing), org)?;
         valid_key(key)?;
+        self.check_org_target(org, key).await?;
         self.overrides
             .change_entry(
                 &self.audit(actor),
+                org,
                 key,
                 EntryChange::Create(price),
                 &check_entry,
@@ -250,10 +295,11 @@ where
     pub async fn update_override(
         &self,
         actor: &Actor,
+        org: Option<OrgId>,
         key: &str,
         fields: Map<String, Value>,
     ) -> Result<u64, AdminFailure> {
-        permit_global(actor, Action::Write(AdminResource::Pricing))?;
+        permit_scope(actor, Action::Write(AdminResource::Pricing), org)?;
         valid_key(key)?;
         if fields.is_empty() {
             return Err(field("price", "names no field to change"));
@@ -261,6 +307,7 @@ where
         self.overrides
             .change_entry(
                 &self.audit(actor),
+                org,
                 key,
                 EntryChange::Merge(fields),
                 &check_entry,
@@ -271,13 +318,45 @@ where
 
     /// Removes the entry `key`; returns the revision published. The model is unpriced again unless
     /// the catalog prices it, and an unpriced model is refused at admission.
-    pub async fn delete_override(&self, actor: &Actor, key: &str) -> Result<u64, AdminFailure> {
-        permit_global(actor, Action::Write(AdminResource::Pricing))?;
+    pub async fn delete_override(
+        &self,
+        actor: &Actor,
+        org: Option<OrgId>,
+        key: &str,
+    ) -> Result<u64, AdminFailure> {
+        permit_scope(actor, Action::Write(AdminResource::Pricing), org)?;
         valid_key(key)?;
         self.overrides
-            .change_entry(&self.audit(actor), key, EntryChange::Remove, &check_entry)
+            .change_entry(
+                &self.audit(actor),
+                org,
+                key,
+                EntryChange::Remove,
+                &check_entry,
+            )
             .await
             .map_err(pricing_failure)
+    }
+
+    /// An organization's entry prices the organization's own private deployments only: a model
+    /// none of them serves has nothing the entry could price, and the entry is refused.
+    async fn check_org_target(&self, org: Option<OrgId>, key: &str) -> Result<(), AdminFailure> {
+        let Some(org) = org else {
+            return Ok(());
+        };
+        if self
+            .overrides
+            .org_deployment_priced_by(org, key)
+            .await
+            .map_err(pricing_failure)?
+        {
+            Ok(())
+        } else {
+            Err(field(
+                "key",
+                "the organization has no private deployment of this model",
+            ))
+        }
     }
 
     pub async fn list_adjustments(
@@ -388,9 +467,12 @@ where
     /// nothing. A model neither the catalog nor an override prices is refused, never priced at 0.
     pub async fn estimate(
         &self,
-        _actor: &Actor,
+        actor: &Actor,
         request: EstimateRequest,
     ) -> Result<Estimate, AdminFailure> {
+        if request.org.is_some() {
+            permit_scope(actor, Action::Read(AdminResource::Pricing), request.org)?;
+        }
         let catalog = match request.version.catalog {
             Some(id) => id,
             None => {
@@ -432,7 +514,20 @@ where
             tracing::error!(%error, revision, "a stored price override version is unreadable");
             AdminFailure::Persistence
         })?;
-        let priced = document.with_price_overrides(&overrides.prices);
+        let mut priced = document.with_price_overrides(&overrides.prices);
+        if let Some(org) = request.org {
+            let held = parse_org_prices(&content).map_err(|error| {
+                tracing::error!(%error, revision, "a stored price override version is unreadable");
+                AdminFailure::Persistence
+            })?;
+            if let Some(own) = held.get(&org) {
+                priced = priced.with_price_overrides(&own.prices);
+            }
+        }
+        let adjustments = CostAdjustments::parse(&content).map_err(|error| {
+            tracing::error!(%error, revision, "a stored price override version is unreadable");
+            AdminFailure::Persistence
+        })?;
         let entry = priced
             .entry(&request.model)
             .or_else(|| {
@@ -451,6 +546,16 @@ where
             explicit_cache: false,
             price_version,
         };
+        let provider = request
+            .provider
+            .as_deref()
+            .or(entry.capabilities.provider.as_deref());
+        let adjustment = provider
+            .and_then(|provider| adjustments.resolve(provider, request.model_group, context.at));
+        let entry = match adjustment.clone() {
+            Some(markup) => entry.clone().with_markup(markup),
+            None => entry.clone(),
+        };
         let breakdown = apply(
             &entry.lowered.prices,
             &entry.lowered.adjustments,
@@ -461,6 +566,7 @@ where
         Ok(Estimate {
             breakdown,
             price_version,
+            adjustment,
         })
     }
 }
@@ -475,6 +581,7 @@ pub trait PricingFlows: Send + Sync + 'static {
     fn list_overrides(
         &self,
         actor: &Actor,
+        org: Option<OrgId>,
         after: Option<&str>,
         limit: usize,
     ) -> impl std::future::Future<Output = Result<OverridePage, AdminFailure>> + Send;
@@ -482,6 +589,7 @@ pub trait PricingFlows: Send + Sync + 'static {
     fn create_override(
         &self,
         actor: &Actor,
+        org: Option<OrgId>,
         key: &str,
         price: Map<String, Value>,
     ) -> impl std::future::Future<Output = Result<u64, AdminFailure>> + Send;
@@ -489,6 +597,7 @@ pub trait PricingFlows: Send + Sync + 'static {
     fn update_override(
         &self,
         actor: &Actor,
+        org: Option<OrgId>,
         key: &str,
         fields: Map<String, Value>,
     ) -> impl std::future::Future<Output = Result<u64, AdminFailure>> + Send;
@@ -496,6 +605,7 @@ pub trait PricingFlows: Send + Sync + 'static {
     fn delete_override(
         &self,
         actor: &Actor,
+        org: Option<OrgId>,
         key: &str,
     ) -> impl std::future::Future<Output = Result<u64, AdminFailure>> + Send;
 
@@ -550,32 +660,40 @@ where
     async fn list_overrides(
         &self,
         actor: &Actor,
+        org: Option<OrgId>,
         after: Option<&str>,
         limit: usize,
     ) -> Result<OverridePage, AdminFailure> {
-        PricingAdmin::list_overrides(self, actor, after, limit).await
+        PricingAdmin::list_overrides(self, actor, org, after, limit).await
     }
 
     async fn create_override(
         &self,
         actor: &Actor,
+        org: Option<OrgId>,
         key: &str,
         price: Map<String, Value>,
     ) -> Result<u64, AdminFailure> {
-        PricingAdmin::create_override(self, actor, key, price).await
+        PricingAdmin::create_override(self, actor, org, key, price).await
     }
 
     async fn update_override(
         &self,
         actor: &Actor,
+        org: Option<OrgId>,
         key: &str,
         fields: Map<String, Value>,
     ) -> Result<u64, AdminFailure> {
-        PricingAdmin::update_override(self, actor, key, fields).await
+        PricingAdmin::update_override(self, actor, org, key, fields).await
     }
 
-    async fn delete_override(&self, actor: &Actor, key: &str) -> Result<u64, AdminFailure> {
-        PricingAdmin::delete_override(self, actor, key).await
+    async fn delete_override(
+        &self,
+        actor: &Actor,
+        org: Option<OrgId>,
+        key: &str,
+    ) -> Result<u64, AdminFailure> {
+        PricingAdmin::delete_override(self, actor, org, key).await
     }
 
     async fn list_adjustments(

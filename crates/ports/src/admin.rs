@@ -248,14 +248,27 @@ pub trait CredentialAdminRepo: Send + Sync {
 
 /// Whether the price catalog, with the price overrides laid over it, prices the metered units a
 /// model has on an endpoint family: the admission rule that every extra endpoint of a deployment
-/// is priced reads it.
+/// is priced reads it. `owner` is the organization a private deployment belongs to, whose own
+/// overrides count for it; `None` for a gateway-wide deployment.
 pub trait ModelPrices: Send + Sync {
-    fn priced(&self, provider: &str, model: &str, family: EndpointFamily) -> bool;
+    fn priced(
+        &self,
+        owner: Option<OrgId>,
+        provider: &str,
+        model: &str,
+        family: EndpointFamily,
+    ) -> bool;
 }
 
-impl<F: Fn(&str, &str, EndpointFamily) -> bool + Send + Sync> ModelPrices for F {
-    fn priced(&self, provider: &str, model: &str, family: EndpointFamily) -> bool {
-        self(provider, model, family)
+impl<F: Fn(Option<OrgId>, &str, &str, EndpointFamily) -> bool + Send + Sync> ModelPrices for F {
+    fn priced(
+        &self,
+        owner: Option<OrgId>,
+        provider: &str,
+        model: &str,
+        family: EndpointFamily,
+    ) -> bool {
+        self(owner, provider, model, family)
     }
 }
 
@@ -331,13 +344,14 @@ pub struct ModelInfo {
     pub deprecation_date: Option<String>,
 }
 
-/// The catalog entry of an upstream model, with the price overrides laid over it.
+/// The catalog entry of an upstream model, with the price overrides laid over it: those of the
+/// gateway, and those of `owner` for an organization's private deployment.
 pub trait ModelInfoSource: Send + Sync {
-    fn info(&self, provider: &str, model: &str) -> Option<ModelInfo>;
+    fn info(&self, owner: Option<OrgId>, provider: &str, model: &str) -> Option<ModelInfo>;
 }
 
-impl<F: Fn(&str, &str) -> Option<ModelInfo> + Send + Sync> ModelInfoSource for F {
-    fn info(&self, provider: &str, model: &str) -> Option<ModelInfo> {
-        self(provider, model)
+impl<F: Fn(Option<OrgId>, &str, &str) -> Option<ModelInfo> + Send + Sync> ModelInfoSource for F {
+    fn info(&self, owner: Option<OrgId>, provider: &str, model: &str) -> Option<ModelInfo> {
+        self(owner, provider, model)
     }
 }

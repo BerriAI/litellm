@@ -279,7 +279,7 @@ where
             .map_err(repo_failure)?;
         Ok(first
             .first()
-            .and_then(|d| source.info(&d.provider, &d.upstream_model)))
+            .and_then(|d| source.info(group.owner_org, &d.provider, &d.upstream_model)))
     }
 
     fn audit(&self, actor: &Actor) -> litellm_ports::tenancy::AuditEntry {
@@ -908,7 +908,8 @@ where
         fields.check(
             "params.extra_endpoints",
             check_extra_endpoints(&d.params, &|family| {
-                self.prices.priced(&d.provider, &d.upstream_model, family)
+                self.prices
+                    .priced(d.owner_org, &d.provider, &d.upstream_model, family)
             }),
         );
         if let (Some(batch), Some(adapter)) = (

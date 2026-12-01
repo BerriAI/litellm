@@ -5,7 +5,7 @@
 use std::future::Future;
 
 use litellm_domain::cost::catalog::CatalogDocument;
-use litellm_domain::ids::{CatalogVersionId, ModelGroupId};
+use litellm_domain::ids::{CatalogVersionId, ModelGroupId, OrgId};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 use ulid::Ulid;
@@ -72,16 +72,25 @@ pub trait PriceOverrideRepo: Send + Sync {
         revision: u64,
     ) -> impl Future<Output = Result<Option<Value>, PricingAdminError>> + Send;
 
-    /// Publishes the next revision with `change` applied to the entry `key`, and returns it. The
-    /// merge happens under the lock on the newest content, so two writers of different keys both
-    /// land in the final document.
+    /// Publishes the next revision with `change` applied to the entry `key` of `org` (the
+    /// gateway-wide entries when `None`), and returns it. The merge happens under the lock on the
+    /// newest content, so two writers of different keys both land in the final document.
     fn change_entry(
         &self,
         audit: &AuditEntry,
+        org: Option<OrgId>,
         key: &str,
         change: EntryChange,
         check: EntryCheck<'_>,
     ) -> impl Future<Output = Result<u64, PricingAdminError>> + Send;
+
+    /// Whether `org` has a live private deployment the entry `key` prices: one whose upstream
+    /// model is `key`, or `<provider>/<upstream model>` is.
+    fn org_deployment_priced_by(
+        &self,
+        org: OrgId,
+        key: &str,
+    ) -> impl Future<Output = Result<bool, PricingAdminError>> + Send;
 }
 
 /// What a cost adjustment applies to.

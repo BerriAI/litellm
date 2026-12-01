@@ -109,25 +109,28 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
             UlidGen,
             Arc::new(Directory),
             Arc::new(
-                |_provider: &str,
+                |_owner: Option<litellm_domain::ids::OrgId>,
+                 _provider: &str,
                  _model: &str,
                  _family: litellm_domain::usage::detail::EndpointFamily| false,
             ),
             Arc::new(ReachabilityProbe::new(outbound)),
         )
-        .with_info(Arc::new(|provider: &str, model: &str| {
-            (provider == "openai" && model == "gpt-test").then(|| {
-                litellm_app::admin::models::ModelInfo {
-                    mode: Some("chat".to_owned()),
-                    input_cost_per_token: Some("0.000002".to_owned()),
-                    output_cost_per_token: Some("0.000006".to_owned()),
-                    max_input_tokens: Some(128_000),
-                    max_output_tokens: Some(4096),
-                    supports: vec!["function_calling".to_owned()],
-                    deprecation_date: None,
-                }
-            })
-        })),
+        .with_info(Arc::new(
+            |_owner: Option<litellm_domain::ids::OrgId>, provider: &str, model: &str| {
+                (provider == "openai" && model == "gpt-test").then(|| {
+                    litellm_app::admin::models::ModelInfo {
+                        mode: Some("chat".to_owned()),
+                        input_cost_per_token: Some("0.000002".to_owned()),
+                        output_cost_per_token: Some("0.000006".to_owned()),
+                        max_input_tokens: Some(128_000),
+                        max_output_tokens: Some(4096),
+                        supports: vec!["function_calling".to_owned()],
+                        deprecation_date: None,
+                    }
+                })
+            },
+        )),
     );
     let credentials = Arc::new(CredentialsAdmin::new(
         PgModelAdminRepo::new(&base.pools),
