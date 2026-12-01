@@ -1023,6 +1023,37 @@ async def test_refresh_preserves_refusals_without_replacing_a_new_signin(
     assert same_consent == (interleaving in ("none", "refusal"))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("interleaving", "access_token", "byok_secret"), [("byok", None, "byok-secret"), ("unchanged", "at-1", None)]
+)
+async def test_refresh_whose_save_misses_without_a_newer_grant_gives_up(
+    credentials_prisma: SimpleNamespace, interleaving: str, access_token: str | None, byok_secret: str | None
+) -> None:
+    rows: Final = credentials_prisma.db.litellm_mcpusercredentials
+    await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-1", refresh_token="rt-1")
+    update: Final = rows.update_many
+    attempts: Final[list[Mapping[str, str]]] = []
+
+    async def missed_update(data: Mapping[str, object], where: Mapping[str, str]) -> int:
+        attempts.append(where)
+        if interleaving == "unchanged":
+            return 0
+        await store_user_credential(credentials_prisma, "alice", "srv-1", byok_secret or "")
+        return await update(data=data, where=where)
+
+    rows.update_many = missed_update
+    stored: Final = await store_user_oauth_credential(
+        credentials_prisma, "alice", "srv-1", "at-2", refreshed_from="rt-1"
+    )
+
+    assert stored is False
+    assert len(attempts) == 1
+    saved: Final = await get_user_oauth_credential(credentials_prisma, "alice", "srv-1")
+    assert (saved or {}).get("access_token") == access_token
+    assert byok_secret is None or await get_user_credential(credentials_prisma, "alice", "srv-1") == byok_secret
+
+
 def _row_written_under_previous_salt_key(monkeypatch, payload: str):
     """A row encrypted under a salt key the proxy no longer holds.
 
