@@ -2426,8 +2426,9 @@ fn streamed_run_events_show_only_gateway_ids_and_allowlisted_fields() {
     assert_eq!(unknown.data, json!({ "object": "thread.surprise" }));
 }
 
-/// Publishes a margin of 100% that ended an hour ago, then moves the run's recorded pricing
-/// instant inside its window: the run was priced under the margin, while the margin is gone now.
+/// Publishes a margin of 100% that ended an hour ago and records it as the run's price version with
+/// a pricing instant inside its window (the run was admitted under that version), then publishes a
+/// later revision without any margin: the current prices are not the run's recorded ones.
 async fn priced_under_an_ended_margin(r: &Runs, id: &str) {
     r.w.rig
         .publish_price_content(price_content(
@@ -2440,16 +2441,26 @@ async fn priced_under_an_ended_margin(r: &Runs, id: &str) {
         ))
         .await;
     let operation = r.row(id).await.operation;
+    let revision =
+        sqlx::query_scalar!(r#"SELECT max(revision) AS "revision!" FROM price_override_versions"#)
+            .fetch_one(&r.w.rig.stack.fx.h.pool)
+            .await
+            .unwrap();
     sqlx::query!(
         "UPDATE billing_operations
-            SET priced_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond'
+            SET priced_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond',
+                overrides_revision = $3
           WHERE id = $1",
         to_uuid(operation.ulid()),
-        offset_from_now(2 * 3600).as_microsecond()
+        offset_from_now(2 * 3600).as_microsecond(),
+        revision
     )
     .execute(&r.w.rig.stack.fx.h.pool)
     .await
     .unwrap();
+    r.w.rig
+        .publish_price_content(price_content(None, None))
+        .await;
 }
 
 #[tokio::test]

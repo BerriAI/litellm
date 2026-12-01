@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE billing_operations\n            SET priced_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond',\n                overrides_revision = $3\n          WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b55de0d05eaee0ce46953eec9e8c63d2c19fe5c4704d680c7b84794260a387e5"
+}

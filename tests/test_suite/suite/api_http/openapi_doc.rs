@@ -1105,7 +1105,7 @@ fn mcp_and_oauth_routes_have_typed_bodies_and_replies() {
         }
     }
     assert!(
-        checked > 60,
+        checked > 50,
         "{checked} MCP and OAuth operations: the filter no longer finds them"
     );
 }

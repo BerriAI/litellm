@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (position(convert_to($1, 'UTF8') IN ciphertext) = 0) AS \"absent!\"\n                 FROM user_provider_connections",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "absent!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b0aa8d6adfea56f386d15835f618946465e30bae95390b5540dd4fc27eb639f6"
+}

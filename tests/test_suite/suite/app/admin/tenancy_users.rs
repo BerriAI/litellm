@@ -459,16 +459,29 @@ async fn service_account_writes_stay_inside_the_team_and_the_role_ceiling() {
             .await,
         Err(TenancyError::Validation(_))
     ));
+    // A project-level role does not fit a team-level target (`role_ceiling_allows`), whoever asks;
+    // a team-level role below the actor's own does.
     let project_admin = ServiceAccountPatch {
         role: Some(Role::ProjectAdmin),
         ..ServiceAccountPatch::default()
     };
-    assert!(
+    assert_eq!(
         rig.users
             .update_service_account(&lead, own, version + 1, project_admin)
+            .await,
+        Err(TenancyError::Forbidden),
+        "a project-level role is not a role of a team-level service account"
+    );
+    let viewer = ServiceAccountPatch {
+        role: Some(Role::Viewer),
+        ..ServiceAccountPatch::default()
+    };
+    assert!(
+        rig.users
+            .update_service_account(&lead, own, version + 1, viewer)
             .await
             .is_ok(),
-        "a team admin may give a project-level role inside its own team"
+        "a team admin may give a team-level role inside its own team"
     );
     // A plain member cannot write ServiceAccounts at all.
     let member_user = rig
