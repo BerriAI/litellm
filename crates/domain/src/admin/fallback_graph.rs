@@ -129,3 +129,15 @@ fn walk(
     }
     false
 }
+
+/// The rule of the global routing defaults: every group their fallback chains name is a live
+/// global group (`global` lists them). One function for every route that writes the defaults.
+pub fn check_defaults(
+    chains: &FallbackPolicy,
+    global: &BTreeSet<ModelGroupId>,
+) -> Result<(), FallbackError> {
+    match targets(chains).into_iter().find(|t| !global.contains(t)) {
+        Some(target) => Err(FallbackError::TargetNotAvailable(target)),
+        None => Ok(()),
+    }
+}

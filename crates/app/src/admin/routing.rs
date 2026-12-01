@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use litellm_domain::admin::fallback_graph::{
-    FallbackError, FallbackGraph, GroupOwner, MAX_CHAIN_LEN, check,
+    FallbackError, FallbackGraph, GroupOwner, MAX_CHAIN_LEN, check, check_defaults,
 };
 use litellm_domain::admin::settings::RoutingDefaults;
 use litellm_domain::authz::{Action, AdminResource};
@@ -40,6 +40,17 @@ pub struct FallbackDraft {
     pub generic: Vec<GroupRef>,
     pub context_window: Vec<GroupRef>,
     pub content_policy: Vec<GroupRef>,
+}
+
+/// The one rule of the global routing defaults, shared by every route that writes them: the value
+/// is a routing-defaults document and its fallback chains name live global groups only.
+pub fn check_defaults_value(
+    global: &BTreeSet<ModelGroupId>,
+    value: &Value,
+) -> Result<(), AdminFailure> {
+    let parsed: RoutingDefaults = serde_json::from_value(value.clone())
+        .map_err(|e| field("routing_defaults", &e.to_string()))?;
+    check_defaults(&parsed.fallbacks, global).map_err(graph_failure)
 }
 
 fn graph_failure(error: FallbackError) -> AdminFailure {
@@ -364,25 +375,16 @@ impl<R: ModelAdminRepo, G: IdGen, S: SettingsFlows> RoutingAdmin<R, G, S> {
         if !allowed(actor, Action::Write(AdminResource::Routing), None) {
             return Err(AdminFailure::Forbidden);
         }
-        let parsed: RoutingDefaults = serde_json::from_value(value.clone())
-            .map_err(|e| field("routing_defaults", &e.to_string()))?;
-        let stored = self.repo.fallback_chains().await.map_err(repo_failure)?;
-        let wanted: BTreeSet<ModelGroupId> = parsed
-            .fallbacks
-            .generic
-            .iter()
-            .chain(&parsed.fallbacks.context_window)
-            .chain(&parsed.fallbacks.content_policy)
-            .copied()
+        let global: BTreeSet<ModelGroupId> = self
+            .repo
+            .fallback_chains()
+            .await
+            .map_err(repo_failure)?
+            .into_iter()
+            .filter(|(_, owner, _)| owner.is_none())
+            .map(|(id, _, _)| id)
             .collect();
-        for target in &wanted {
-            let global = stored
-                .iter()
-                .any(|(id, owner, _)| id == target && owner.is_none());
-            if !global {
-                return Err(graph_failure(FallbackError::TargetNotAvailable(*target)));
-            }
-        }
+        check_defaults_value(&global, value)?;
         self.settings
             .put(actor, Namespace::RoutingDefaults, value, expected_version)
             .await

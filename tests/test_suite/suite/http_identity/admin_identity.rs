@@ -320,7 +320,10 @@ impl AdminRig {
             UlidGen,
             gate(),
             30,
-        ));
+        )
+        .with_global_groups(Arc::new(
+            litellm_infra_postgres::admin_models::PgModelAdminRepo::new(&base.pools),
+        )));
         let settings_routes = litellm_api_http::admin::settings::router(
             admin_auth.clone(),
             Arc::clone(&settings),
