@@ -69,6 +69,7 @@ def test_config_pass_through_endpoint_failure_writes_a_spend_row(gateway: Gatewa
         ("reload-split-raw-pre-call", 2),
         ("reload-tuple-raw-pre-call", 1),
         ("reload-annotated-copied-raw-pre-call", 1),
+        ("reload-annotated-rebuilt-raw-pre-call", 1),
         ("copied-http-pre-call", 1),
         ("copied-http-pre-call-tuple", 1),
         ("copied-raw-pre-call", 1),
@@ -82,6 +83,7 @@ def test_passthrough_guardrail_block_counts_with_failure_logs_disabled(
 ) -> None:
     (tmp_path / "blocking_guardrail.py").write_text(
         """
+import json
 from copy import deepcopy
 
 from fastapi import HTTPException
@@ -160,7 +162,10 @@ class BlockingGuardrail(CustomGuardrail):
             self.record_block(data)
         if "copied-raw" in data["search"]:
             data = {**data, "metadata": deepcopy(data["metadata"])}
-        evaluations = data["metadata"]["standard_logging_guardrail_information"]
+        key = "standard_logging_guardrail_information"
+        if "rebuilt-raw" in data["search"]:
+            data = {**data, "metadata": {**data["metadata"], key: json.loads(json.dumps(data["metadata"][key]))}}
+        evaluations = data["metadata"][key]
         if "annotated" in data["search"]:
             evaluations[-1]["guardrail_response"] = {"annotation": "reviewed"}
         if "tuple-raw" in data["search"]:

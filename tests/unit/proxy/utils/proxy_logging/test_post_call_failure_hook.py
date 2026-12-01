@@ -1241,6 +1241,14 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
         pytest.param(True, "old-id", "action", [("old-id", 2, 0)], id="replace-guardrail-action"),
         pytest.param(
             True,
+            "old-id",
+            "replace-with-plain-verdict",
+            [("canonical-block", 1, 1), ("old-id", 2, 2)],
+            id="independent-plain-verdict-with-same-name",
+        ),
+        pytest.param(True, "old-id", "keep-rebuilt-pass", [("old-id", 2, 1)], id="keep-rebuilt-pass"),
+        pytest.param(
+            True,
             "local-block",
             "replace",
             [("canonical-block", 1, 1), ("local-block", 2, 2)],
@@ -1276,6 +1284,16 @@ async def test_failure_callback_preserves_monitor_blocks(
                 evaluations[:] = deepcopy(evaluations)
                 for evaluation in evaluations:
                     evaluation["guardrail_status"] = "success"
+            elif callback == "replace-with-plain-verdict":
+                evaluations[:] = [
+                    {
+                        **evaluations[0],
+                        "guardrail_id": "canonical-block",
+                        "guardrail_response": {"source": "independent"},
+                    }
+                ]
+            elif callback == "keep-rebuilt-pass":
+                evaluations[:] = json.loads(json.dumps(evaluations[1:]))
             elif callback == "replace":
                 evaluations.clear()
                 guardrail.add_standard_logging_guardrail_information_to_request_data(
@@ -1312,11 +1330,11 @@ async def test_failure_callback_preserves_monitor_blocks(
         metadata={},
     )
     guardrail = CustomGuardrail(guardrail_name="local-block")
-    for _ in range(2):
+    for index in range(2):
         guardrail.add_standard_logging_guardrail_information_to_request_data(
             guardrail_json_response={},
             request_data=request,
-            guardrail_status="guardrail_intervened",
+            guardrail_status="success" if callback == "keep-rebuilt-pass" and index == 1 else "guardrail_intervened",
             tracing_detail={"guardrail_id": original_id} if original_id else None,
         )
     request["litellm_logging_obj"] = logging_obj

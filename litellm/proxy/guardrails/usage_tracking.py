@@ -7,6 +7,7 @@ import asyncio
 import json
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
 from itertools import groupby
@@ -593,7 +594,14 @@ def guardrail_metric_snapshots(
         GuardrailMetricSnapshot(
             entry,
             (guardrail_id, action),
-            tuple(entry.get(field) for field in ("guardrail_name", "guardrail_provider", "start_time", "end_time")),
+            (
+                entry.get("guardrail_name"),
+                entry.get("guardrail_provider"),
+                entry.get("guardrail_mode"),
+                entry.get("start_time"),
+                entry.get("end_time"),
+                deepcopy(entry.get("guardrail_response")),
+            ),
         )
         for entry, guardrail_id, action, _ in _guardrail_evaluations(entries)
         if action != "not_run"
@@ -625,7 +633,11 @@ def covered_guardrail_actions(
     for snapshot in rebuilt:
         if kept[snapshot.action] <= 0:
             continue
-        index = next((i for i, original in originals.items() if original.rebuild_key == snapshot.rebuild_key), None)
+        index = min(
+            (i for i, original in originals.items() if original.rebuild_key == snapshot.rebuild_key),
+            key=lambda i: originals[i].action != snapshot.action,
+            default=None,
+        )
         if index is not None:
             kept[snapshot.action] -= 1
             replaced.append(originals.pop(index).action)

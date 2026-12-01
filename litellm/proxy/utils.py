@@ -2488,7 +2488,9 @@ class _PreCallRun:
             ]
             failure.raw_scan_live_evaluations = tuple(recorded_guardrail_information(live_request))
             self.raw_guardrail_evaluations += merge_guardrail_evaluation_copies(
-                carried, merge_guardrail_evaluation_copies(evaluations, observed)
+                carried,
+                merge_guardrail_evaluation_copies(evaluations, observed),
+                allow_response_annotation=True,
             )
         else:
             self.raw_guardrail_evaluations += merge_guardrail_evaluation_copies(evaluations, observed)

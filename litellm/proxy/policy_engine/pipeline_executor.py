@@ -841,6 +841,8 @@ def recorded_guardrail_information(
 def merge_guardrail_evaluation_copies(
     original: Sequence[StandardLoggingGuardrailInformation],
     copy: Sequence[StandardLoggingGuardrailInformation],
+    *,
+    allow_response_annotation: bool = False,
 ) -> tuple[StandardLoggingGuardrailInformation, ...]:
     unmatched: Final = dict(enumerate(original))
     additional: Final[list[StandardLoggingGuardrailInformation]] = []  # mutable-ok: collect unmatched occurrences
@@ -856,7 +858,15 @@ def merge_guardrail_evaluation_copies(
                     i
                     for i, candidate in unmatched.items()
                     if (isinstance(identity, int) or isinstance(guardrail_evaluation_identity(candidate), int))
-                    and candidate == entry
+                    and (
+                        candidate == entry
+                        or (
+                            allow_response_annotation
+                            and isinstance(guardrail_evaluation_identity(candidate), int) != isinstance(identity, int)
+                            and {key: value for key, value in candidate.items() if key != "guardrail_response"}
+                            == {key: value for key, value in entry.items() if key != "guardrail_response"}
+                        )
+                    )
                 ),
                 None,
             )
