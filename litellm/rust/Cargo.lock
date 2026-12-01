@@ -3771,6 +3771,7 @@ dependencies = [
  "litellm-cache-testing",
  "litellm-error",
  "litellm-http",
+ "litellm-python-compat",
  "qdrant-client",
  "reqwest",
  "rstest",
@@ -4471,21 +4472,10 @@ dependencies = [
  "futures-util",
  "http 1.4.2",
  "litellm-host",
- "litellm-host-native",
+ "litellm-host-rust",
  "rstest",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "litellm-host-native"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "litellm-host",
- "rstest",
- "serde_json",
  "tokio",
 ]
 
@@ -4506,6 +4496,17 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "litellm-host-rust"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "litellm-host",
+ "rstest",
+ "serde_json",
  "tokio",
 ]
 
@@ -4581,7 +4582,7 @@ dependencies = [
  "litellm-core-utils",
  "litellm-error",
  "litellm-host",
- "litellm-host-native",
+ "litellm-host-rust",
  "litellm-http",
  "litellm-inference",
  "litellm-inference-testing",
@@ -4620,7 +4621,7 @@ dependencies = [
  "litellm-error",
  "litellm-framer",
  "litellm-host",
- "litellm-host-native",
+ "litellm-host-rust",
  "litellm-http",
  "litellm-inference",
  "litellm-inference-testing",
@@ -4659,7 +4660,7 @@ dependencies = [
  "litellm-core-utils",
  "litellm-error",
  "litellm-host",
- "litellm-host-native",
+ "litellm-host-rust",
  "litellm-http",
  "litellm-inference",
  "litellm-inference-testing",
@@ -4694,7 +4695,7 @@ dependencies = [
  "litellm-core-utils",
  "litellm-error",
  "litellm-host",
- "litellm-host-native",
+ "litellm-host-rust",
  "litellm-http",
  "litellm-inference",
  "litellm-inference-testing",

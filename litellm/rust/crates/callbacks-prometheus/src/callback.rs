@@ -95,7 +95,7 @@ pub struct Stop {
 }
 
 impl Stop {
-    fn raised(step: Step, error: CallbackError) -> Self {
+    fn from_callback_error(step: Step, error: CallbackError) -> Self {
         if let CallbackError::Failed(message) = &error
             && let Some((name, text)) = named_error(message)
             && !matches!(name, "KeyError" | "TypeError" | "ValueError")
@@ -177,7 +177,7 @@ impl Prometheus {
                 if step == Step::SuccessLatency && self.emit_input_sequence_length_label {
                     facts
                         .input_sequence_length()
-                        .map_err(|error| Stop::raised(step, error))?
+                        .map_err(|error| Stop::from_callback_error(step, error))?
                 } else {
                     None
                 };
@@ -187,7 +187,7 @@ impl Prometheus {
             }
             recorded
                 .outcome
-                .map_err(|error| Stop::raised(step, error))?;
+                .map_err(|error| Stop::from_callback_error(step, error))?;
         }
         Ok(())
     }

@@ -991,7 +991,7 @@ mod tests {
     async fn a_failed_token_post_keeps_what_python_reports_from_it(
         #[case] status: StatusCode,
         #[case] retry_after: Option<&'static str>,
-        #[case] answered: Option<u16>,
+        #[case] reported_status: Option<u16>,
     ) {
         let endpoint = Arc::new(FailingTokenEndpoint {
             status,
@@ -1008,7 +1008,7 @@ mod tests {
 
         match (
             litellm_error::find::<crate::EntraTokenFailure>(&error),
-            answered,
+            reported_status,
         ) {
             (Some(crate::EntraTokenFailure::Response(response)), Some(expected)) => {
                 assert_eq!(response.status, expected);

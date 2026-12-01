@@ -10,7 +10,7 @@ pub trait HostCallHandler<P: Protocol>: Send + Sync {
 
     /// Whether this handler answers host calls. A stream is taken whole only by a driver whose
     /// handler answers none, since a taken stream is read with no driver left to answer it.
-    fn answers_calls(&self) -> bool {
+    fn handles_calls(&self) -> bool {
         true
     }
 }
@@ -32,7 +32,7 @@ impl<P: Protocol> HostCallHandler<P> for () {
         Ok(())
     }
 
-    fn answers_calls(&self) -> bool {
+    fn handles_calls(&self) -> bool {
         false
     }
 }

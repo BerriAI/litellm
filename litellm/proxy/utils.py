@@ -199,6 +199,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_or_create_metadata_bucket,
     has_attributes,
     independent_snapshot,
+    int_of,
     is_expected_client_error,
     iter_items,
     json_contains,
@@ -415,10 +416,6 @@ else:
     Span = Any
 
 _T = TypeVar("_T")
-
-
-class _RelTuplesRow(TypedDict):
-    reltuples: ReadOnly[int]
 
 
 class _DualCacheGetKwargs(TypedDict, total=False, extra_items=object):
@@ -6193,7 +6190,7 @@ async def query_raw_within_statement_timeout(
 
     Prisma's HTTP client gives up on a statement after 30s anyway, so without
     this the Admin UI's error is the same but Postgres keeps running the scan.
-    A cancelled read surfaces as a 503 carrying ``hint``.
+    Whichever of the two limits fires first, the read surfaces as a 503 carrying ``hint``.
     """
     try:
         async with prisma_client.read_db.tx(
@@ -6202,7 +6199,7 @@ async def query_raw_within_statement_timeout(
             await transaction.execute_raw(f"SET LOCAL statement_timeout = {int(timeout / timedelta(milliseconds=1))}")
             return await transaction.query_raw(sql, *params)
     except Exception as e:
-        if not PrismaDBExceptionHandler.is_statement_timeout_error(e):
+        if not (PrismaDBExceptionHandler.is_statement_timeout_error(e) or isinstance(e, httpx.ReadTimeout)):
             raise
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -8827,8 +8824,8 @@ class PrismaClient:
             FROM pg_class
             WHERE oid = '"LiteLLM_SpendLogs"'::regclass;
             """
-            result: Final[Sequence[_RelTuplesRow]] = await self.db.query_raw(query=sql_query)
-            return result[0]["reltuples"]
+            result: Final = await self.db.query_raw(query=sql_query)
+            return int_of(result[0]["reltuples"])
 
         try:
             return await _fetch_row_count()

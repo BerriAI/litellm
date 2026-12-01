@@ -5759,6 +5759,12 @@
           "label": "Enable Chat page (page will refresh)",
           "description": "If enabled, shows the Chat page in the UI sidebar, letting users chat with an LLM and connect their own MCP server credentials via OAuth."
         },
+        "enableMoyai": {
+          "ariaLabel": "Enable Moyai",
+          "label": "[BETA] Enable Moyai",
+          "description": "Enables the Moyai page and its connection link in Admin Settings.",
+          "managedByConfig": "Managed by general_settings.enable_moyai_ui in the config file. Change it there."
+        },
         "disableAgents": {
           "label": "Disable agents for internal users"
         },
@@ -5783,6 +5789,7 @@
       "moyai": {
         "connectedTo": "Connected to {{url}}",
         "notConnected": "Not connected",
+        "disabled": "Disabled",
         "disconnect": "Disconnect",
         "connectLink": "Connect from the Moyai page"
       }
