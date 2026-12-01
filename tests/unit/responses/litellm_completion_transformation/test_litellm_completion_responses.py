@@ -7493,6 +7493,15 @@ _SLICED_RESPONSES_INPUT: Final = cast(
                     "image_url": "data:audio/wav;base64,c291bmQ=",
                     "audio_metadata": {"start_offset": "60s", "end_offset": "90s"},
                 },
+                {
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": "c291bmQ=",
+                        "format": "wav",
+                        "audio_metadata": {"start_offset": "60s", "end_offset": "90s"},
+                    },
+                    "audio_metadata": {"start_offset": "10s", "end_offset": "20s"},
+                },
             ],
         }
     ],
@@ -7518,10 +7527,48 @@ def test_responses_bridge_sends_gemini_slice_fields_only_to_gemini_models(
         responses_api_request={},
         custom_llm_provider=custom_llm_provider,
     )
-    file_part, image_part = request["messages"][0]["content"]
+    file_part, image_part, audio_part = request["messages"][0]["content"]
     assert file_part["file"]["file_data"] == "data:application/pdf;base64,JVBERg=="
     assert image_part["image_url"]["url"] == "data:audio/wav;base64,c291bmQ="
-    assert ("document_metadata" in file_part["file"], "audio_metadata" in image_part["image_url"]) == (
-        keeps_slices,
-        keeps_slices,
+    assert audio_part["input_audio"]["data"] == "c291bmQ="
+    assert (
+        "document_metadata" in file_part["file"],
+        "audio_metadata" in image_part["image_url"],
+        "audio_metadata" in audio_part["input_audio"],
+        "audio_metadata" in audio_part,
+    ) == (keeps_slices,) * 4
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [("gemini-4-argon", "gemini"), ("claude-sonnet-5-5", "anthropic")],
+)
+def test_responses_bridge_drops_audio_slice_values_that_are_not_objects(model: str, custom_llm_provider: str) -> None:
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=cast(
+            ResponseInputParam,
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_image",
+                            "image_url": "data:audio/wav;base64,c291bmQ=",
+                            "audio_metadata": ["60s"],
+                        },
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": "60s-90s"},
+                            "audio_metadata": "60s-90s",
+                        },
+                    ],
+                }
+            ],
+        ),
+        responses_api_request={},
+        custom_llm_provider=custom_llm_provider,
     )
+    image_part, audio_part = request["messages"][0]["content"]
+    assert "audio_metadata" not in image_part["image_url"]
+    assert audio_part == {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}}

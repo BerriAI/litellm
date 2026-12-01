@@ -277,9 +277,23 @@ def _is_s3_url(url: object) -> bool:
     return isinstance(url, str) and is_s3_uri(url)
 
 
+def _without_malformed_slices(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: value
+        for key, value in fields.items()
+        if key not in _GEMINI_SLICE_KEYS or as_str_mapping(value) is not None
+    }
+
+
 def _responses_audio_part(item: Mapping[str, object]) -> ChatCompletionAudioObject:
+    audio: Final = as_str_mapping(item.get("input_audio"))
     try:
-        return _AUDIO_PART_ADAPTER.validate_python(item)
+        return _AUDIO_PART_ADAPTER.validate_python(
+            {
+                **_without_malformed_slices(item),
+                **({"input_audio": _without_malformed_slices(audio)} if audio is not None else {}),
+            }
+        )
     except ValidationError as exc:
         raise litellm.BadRequestError(
             message="Invalid Responses input_audio part: send input_audio.data and input_audio.format (wav or mp3).",
@@ -664,17 +678,21 @@ def _chat_config_reads_gemini_slices(chat_config: object) -> bool:
     return isinstance(chat_config, VertexGeminiConfig)
 
 
+def _without_slice_keys(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key not in _GEMINI_SLICE_KEYS}
+
+
 def _media_without_gemini_slices(media: object) -> object:
     fields: Final = as_str_mapping(media)
-    return media if fields is None else {key: value for key, value in fields.items() if key not in _GEMINI_SLICE_KEYS}
+    return media if fields is None else _without_slice_keys(fields)
 
 
 def _part_without_gemini_slices(part: object) -> object:
     fields: Final = as_str_mapping(part)
     media_key: Final = None if fields is None else fields.get("type")
-    if fields is None or media_key not in ("file", "image_url"):
+    if fields is None or media_key not in ("file", "image_url", "input_audio"):
         return part
-    return {**fields, media_key: _media_without_gemini_slices(fields.get(media_key))}
+    return {**_without_slice_keys(fields), media_key: _media_without_gemini_slices(fields.get(media_key))}
 
 
 def _without_gemini_slices(message: _MessageT) -> _MessageT:
