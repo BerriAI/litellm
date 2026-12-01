@@ -16,6 +16,7 @@ import {
   entitySelectionPatch,
   selectedEntitiesFromParams,
   usageHrefForUser,
+  userRecordHref,
   usageTabFromParams,
   usageTabPatch,
   usageUrlParsers,
@@ -263,6 +264,16 @@ describe("cleanUsageUrl", () => {
 });
 
 describe("cross-page links", () => {
+  it("encodes a space in the user detail URL as %20", () => {
+    const href = userRecordHref("John Doe");
+    expect(href).toMatch(/\/users\?user=John%20Doe$/);
+    expect(href).not.toContain("+");
+  });
+
+  it("leaves a user id without special characters unchanged in the user detail URL", () => {
+    expect(userRecordHref("user-1")).toMatch(/\/users\?user=user-1$/);
+  });
+
   it("encodes the user id so it survives the round trip into the usage URL", () => {
     const href = usageHrefForUser("alice+ops@example.com");
     const params: UsageUrlParams = load(href.slice(href.indexOf("?")));

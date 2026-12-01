@@ -248,4 +248,4 @@ export const cleanUsageUrl = (params: UsageUrlParams, access: UsageUrlAccess): U
 
 export const usageHrefForUser = (userId: string): string => uiHref(`usage?${new URLSearchParams({ user: userId })}`);
 
-export const userRecordHref = (userId: string): string => uiHref(`users?${new URLSearchParams({ user: userId })}`);
+export const userRecordHref = (userId: string): string => uiHref(`users?user=${encodeURIComponent(userId)}`);
