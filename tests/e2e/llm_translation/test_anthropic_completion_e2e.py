@@ -16,7 +16,7 @@ from sdk_clients import NO_PROXY_CACHE, SdkClients
 pytestmark = pytest.mark.e2e
 
 ANTHROPIC_BACKEND: Final = "anthropic/claude-sonnet-5-5"
-COMPUTER_20250124_BACKEND: Final = "anthropic/claude-sonnet-4-5-20250929"
+COMPUTER_20250124_BACKEND: Final = "anthropic/claude-haiku-4-5"
 MCP_SERVER_URL: Final = "https://mcp.zapier.com/api/mcp/mcp"
 
 
