@@ -49784,6 +49784,7 @@
     "perplexity/perplexity/deepseek-v4-pro-0813": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 1.32e-06,
         "output_cost_per_token": 3.96e-06,
@@ -76599,6 +76600,7 @@
     "perplexity/openai/gpt-5-nano": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 5e-08,
         "output_cost_per_token": 4e-07,
@@ -76608,6 +76610,7 @@
     "perplexity/openai/gpt-5.3-codex": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 3.5e-06,
         "output_cost_per_token": 2.8e-05,
@@ -76661,6 +76664,7 @@
     "perplexity/google/gemini-4-argon": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 2e-06,
         "output_cost_per_token": 1e-05,
@@ -76670,6 +76674,7 @@
     "perplexity/google/gemini-4-hydrogen": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 1.5e-06,
         "output_cost_per_token": 7.5e-06,
@@ -76679,6 +76684,7 @@
     "perplexity/google/gemini-4-carbon": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 2e-06,
         "output_cost_per_token": 1e-05,
@@ -76817,6 +76823,7 @@
     "perplexity/perplexity/nemotron-3.5-super-120b-a12b": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 2e-07,
         "output_cost_per_token": 5e-07,
@@ -82236,6 +82243,7 @@
     "perplexity/anthropic/claude-fable-5-2": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 8e-06,
         "output_cost_per_token": 4e-05,
@@ -82245,6 +82253,7 @@
     "perplexity/anthropic/claude-fable-5-1": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 1e-05,
         "output_cost_per_token": 5e-05,
@@ -82254,6 +82263,7 @@
     "perplexity/anthropic/claude-opus-5-5": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 4e-06,
         "output_cost_per_token": 2e-05,
@@ -82263,6 +82273,7 @@
     "perplexity/openai/gpt-6.1-terra": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 0.000001,
         "output_cost_per_token": 0.000005,
@@ -82277,6 +82288,7 @@
     "perplexity/openai/gpt-6.2-astra": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 0.000008,
         "output_cost_per_token": 0.00004,
@@ -82291,6 +82303,7 @@
     "perplexity/openai/gpt-6.2-sol": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 0.000002,
         "output_cost_per_token": 0.00001,
@@ -82305,6 +82318,7 @@
     "perplexity/openai/gpt-6.1-sol": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 2e-06,
         "output_cost_per_token": 1e-05,
@@ -82317,6 +82331,7 @@
     "perplexity/openai/gpt-6-sol": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 2e-06,
         "output_cost_per_token": 1e-05,
@@ -82329,6 +82344,7 @@
     "perplexity/openai/gpt-6-astra": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 1e-05,
         "output_cost_per_token": 5e-05,
@@ -82342,6 +82358,7 @@
     "perplexity/openai/gpt-6-luna": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 1e-07,
         "output_cost_per_token": 5e-07,
@@ -82354,6 +82371,7 @@
     "perplexity/google/gemini-3.8-flash": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "supports_sampling_params": false,
         "input_cost_per_token": 7.5e-07,
@@ -82364,6 +82382,8 @@
     "perplexity/google/gemini-4-neon": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_function_calling": true,
+        "supports_web_search": true,
         "input_cost_per_token": 3e-06,
         "output_cost_per_token": 1.5e-05,
         "cache_read_input_token_cost": 1.5e-07,
@@ -82375,6 +82395,7 @@
     "perplexity/xai/grok-4.7": {
         "litellm_provider": "perplexity",
         "mode": "responses",
+        "supports_web_search": true,
         "supports_function_calling": true,
         "input_cost_per_token": 2e-06,
         "output_cost_per_token": 6e-06,
