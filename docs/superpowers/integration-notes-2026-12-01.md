@@ -179,3 +179,35 @@ documents and run `xtask sqlx-prepare` (many branches added `sqlx::query!` calls
    `Principal` carries no list yet. The plan's test text (a team's `capabilities` containing
    `deployment_pin` lets that team's key pin a deployment) cannot be written without the columns; the
    test `app::inference::controls::rbac_capabilities_replace_the_platform_table` pins the table form.
+
+## Price version audit of the later phases of an operation
+
+Ruling: one price version and one pricing anchor per operation, fixed at admission; a later phase
+(bound, settle, true-up, late evidence) is priced under the recorded version, never the current one.
+
+Fixed (read from the versioned store through `PriceBook`, fail closed, no fallback to current):
+- `jobs/runs.rs` `waiting_run`: the later run phases are bounded under the run's recorded version.
+- `jobs/poll.rs` `settlement`: an async job (every kind) settles under `claim.facts.price_version`;
+  a version that cannot be had leaves the job unsettled and retried
+  (`job_price_version_unavailable`). Found because the run-phase settle priced from the current
+  snapshot (0.009 instead of 0.018 after the margin ended).
+
+Single phase or pinned, no change (decided from the code):
+- `jobs/batches.rs:641` `price_group`: admission only; version taken at `:419` and the anchor at
+  `:420` in the same call; the settlement of the batch is `poll.rs`, fixed above.
+- `jobs/probe.rs:551`: one `Snapshot` and one `price_version` are taken per probe run (`:748`,
+  `:832`) and passed to `prepare`, `execute` and `settle`; the settle prices at `dispatch.priced_at`
+  from the same snapshot as the bound.
+- `jobs/async_jobs.rs:942`: the entry only prices the refusal settlement of the same `create` call
+  (`settle_refusal`, `:1205` uses `Usage::default()`), so the cost is zero under any prices and the
+  recorded `price` labels it. The snapshot is re-read after admission, which can only change the
+  entry, not an amount.
+- `resources/misc.rs:2448` and `resources/vector_store_api.rs:280`: one snapshot load, one anchor;
+  the bound and the settlement share the same `prices` and `adjustments` locals of the call.
+- `inference/attempt.rs:1136`: priced from the `Frozen` of the call (`f.snapshot`, `f.price`,
+  `f.frozen.priced_at`), frozen at the start; retries and hedges of the call reuse it.
+- `session/helpers.rs:316`: one call, locals shared by bound and settlement.
+- `session/engine.rs:237`: `open` pins `price`, `prices`, `adjustments` and `priced_at` in `Live`
+  at open; every turn of the long-lived session is bounded and settled from `Live`, and
+  `snapshot.load()` appears only in `open` (`:222`), so a version published during the session is
+  not seen by later turns.
