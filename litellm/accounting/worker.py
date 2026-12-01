@@ -35,7 +35,7 @@ class _AccountingAlerts(Protocol):
 
 _JOB: Final = "accounting_delivery"
 _APPLY_JOB: Final = "accounting_delivery_apply"
-_APPLY_LOCK_TTL_SECONDS: Final = 30
+_APPLY_LOCK_TTL_SECONDS: Final = 60
 
 
 def _filled(result: DeliveryBatchResult, batch_size: int) -> bool:
