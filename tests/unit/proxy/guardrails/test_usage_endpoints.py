@@ -147,21 +147,21 @@ def _patches(prisma: MagicMock, handler: InMemoryGuardrailHandler):
 
 @pytest.mark.asyncio
 async def test_overview_averages_timed_evaluations_across_days_and_preserves_missing_latency():
-    guardrail_metrics = (
+    guardrail_metrics: Final = (
         _metric("yaml-pii", "2026-04-24", latency_total_ms=20, latency_samples=1),
         _metric("yaml-1", "2026-04-25", latency_total_ms=180, latency_samples=3),
         _metric("yaml-pii", "2026-04-26", requests=100),
     )
-    prisma = _prisma(metrics=(*guardrail_metrics, _metric("removed", latency_samples=1), _metric("untimed")))
-    handler = _config_handler(_yaml_guardrail())
-    p1, p2 = _patches(prisma, handler)
-    with p1, p2:
-        overview = await guardrails_usage_overview(start_date=START, end_date=END, user_api_key_dict=ADMIN)
+    prisma: Final = _prisma(metrics=(*guardrail_metrics, _metric("removed", latency_samples=1), _metric("untimed")))
+    handler: Final = _config_handler(_yaml_guardrail())
+    overview_prisma_patch, overview_handler_patch = _patches(prisma, handler)
+    with overview_prisma_patch, overview_handler_patch:
+        overview: Final = await guardrails_usage_overview(start_date=START, end_date=END, user_api_key_dict=ADMIN)
     assert {row.id: row.avgLatency for row in overview.rows} == {"yaml-1": 50, "removed": 0, "untimed": None}
 
-    p1, p2 = _patches(_prisma(metrics=guardrail_metrics), handler)
-    with p1, p2:
-        detail = await guardrails_usage_detail(
+    detail_prisma_patch, detail_handler_patch = _patches(_prisma(metrics=guardrail_metrics), handler)
+    with detail_prisma_patch, detail_handler_patch:
+        detail: Final = await guardrails_usage_detail(
             guardrail_id="yaml-1", start_date=START, end_date=END, user_api_key_dict=ADMIN
         )
     assert detail.avgLatency == 50

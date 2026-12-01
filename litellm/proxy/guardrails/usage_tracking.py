@@ -390,6 +390,13 @@ async def retry_pending_guardrail_usage(
     await _record_guardrail_usage(prisma_client, (), sleep, pending)
 
 
+def _guardrail_latency_ms(entry: Mapping[str, object]) -> float | None:
+    duration: Final = entry.get("duration")
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool) and 0 <= duration <= float_info.max / 1000:
+        return duration * 1000.0
+    return None
+
+
 async def _record_guardrail_usage(
     prisma_client: PrismaClient,
     logs_to_process: Sequence[Mapping[str, object]],
@@ -439,13 +446,8 @@ async def _record_guardrail_usage(
                     daily_guardrail[key]["blocked_count"] += 1
                 else:
                     daily_guardrail[key]["flagged_count"] += 1
-                duration = entry.get("duration")
-                if (
-                    isinstance(duration, (int, float))
-                    and not isinstance(duration, bool)
-                    and 0 <= duration <= float_info.max / 1000
-                ):
-                    daily_guardrail[key]["latency_total_ms"] += duration * 1000.0
+                if (latency_ms := _guardrail_latency_ms(entry)) is not None:
+                    daily_guardrail[key]["latency_total_ms"] += latency_ms
                     daily_guardrail[key]["latency_samples"] += 1
             policy_id = entry.get("policy_id")
             prior = index_rows_by_key.get((request_id, guardrail_id))
