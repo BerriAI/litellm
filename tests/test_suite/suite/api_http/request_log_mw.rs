@@ -597,3 +597,61 @@ async fn the_record_is_enqueued_after_the_ledger_settled_the_call() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stream_response_body_is_kept_whole_within_the_bound_and_never_when_over_it_or_cut() {
+    use litellm_domain::admin::settings::BodyMode;
+    use litellm_domain::request_log::RetentionPolicy;
+    bounded(async {
+        let mut site = Site::open("rl_mw_stream_body", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        let all = |max_body_bytes: u32| RetentionPolicy {
+            body_mode: BodyMode::All,
+            max_body_bytes,
+            ..RetentionPolicy::default()
+        };
+        let sink = Arc::new(Bodies::default());
+        let stream_call = |hook: Arc<RequestLogHook>| {
+            site.app_with_request_log(hook)
+                .oneshot(post_json(CHAT, Some(site.key()), &streamed("alpha")))
+        };
+        // Within the bound: the frames the client was sent are the stored response.
+        let resp = stream_call(hook_with_policy(sink.clone(), all(64 * 1024))).await.unwrap();
+        let sent = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let (_, payload) = wait_one(&sink).await;
+        let payload = payload.expect("the body policy keeps the bodies");
+        assert_eq!(payload.response, sent.to_vec(), "what the client saw is what is kept");
+
+        // Over the bound: no response body, and the request body is still kept.
+        let resp = stream_call(hook_with_policy(sink.clone(), all(16))).await.unwrap();
+        to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let (_, payload) = wait_one(&sink).await;
+        assert!(payload.is_none_or(|p| p.response.is_empty()), "over the bound nothing of the stream is kept");
+
+        // Cut before the verdict: no response body.
+        site.rig.stall_next_stream();
+        let resp = stream_call(hook_with_policy(sink.clone(), all(64 * 1024))).await.unwrap();
+        let mut frames = resp.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(10), futures_util::StreamExt::next(&mut frames))
+            .await
+            .unwrap();
+        assert!(first.is_some());
+        drop(frames);
+        let (record, payload) = wait_one(&sink).await;
+        assert_eq!(record.outcome, Outcome::ClientCancelled);
+        assert!(payload.is_none_or(|p| p.response.is_empty()), "a cut stream stores no response body");
+        site.close().await;
+    })
+    .await;
+}
+
+async fn wait_one(sink: &Bodies) -> (RequestLogRecord, Option<BodyPayload>) {
+    for _ in 0..200 {
+        if let Some(found) = sink.0.lock().unwrap().pop() {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no record arrived");
+}

@@ -6,6 +6,7 @@ rows = [
   ["GET", "/spend/logs/ui", "route", "GET /admin/v1/request-logs"],
   ["GET", "/spend/logs/ui/{request_id}", "route", "GET /admin/v1/request-logs/{request_id}"],
   ["GET", "/spend/logs/session/ui", "route", "GET /admin/v1/sessions/{session_id}/request-logs"],
+  ["GET", "/global/spend/logs", "route", "GET /admin/v1/request-logs"],
   ["GET", "/cost_optimization/prompt_caching/requests", "route", "GET /admin/v1/analytics/prompt-caching"],
   ["GET", "/user/daily/activity/aggregated/cache_leakage_keys", "route", "GET /admin/v1/analytics/prompt-caching/leaky-keys"],
 ]

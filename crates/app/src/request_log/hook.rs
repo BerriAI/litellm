@@ -360,13 +360,15 @@ impl RequestLogContext {
     /// Whether the policy of this request's team keeps any body, so the edge need not hold
     /// the bytes of requests whose bodies are never stored.
     pub fn wants_bodies(&self) -> bool {
-        match self.with(|f| f.principal) {
-            Some(p) => {
-                self.hook.policies.resolve(p.org, p.team).body_mode
-                    != litellm_domain::request_log::retention::BodyMode::None
-            }
-            None => false,
-        }
+        self.body_budget().is_some()
+    }
+
+    /// The largest body the policy of this request keeps, `None` when it keeps none.
+    pub fn body_budget(&self) -> Option<usize> {
+        let p = self.with(|f| f.principal)?;
+        let policy = self.hook.policies.resolve(p.org, p.team);
+        (policy.body_mode != litellm_domain::request_log::retention::BodyMode::None)
+            .then(|| policy.max_body_bytes as usize)
     }
 
     pub fn set_bodies(&self, request: Option<Bytes>, response: Option<Bytes>) {
