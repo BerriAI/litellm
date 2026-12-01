@@ -161,6 +161,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
+from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import Logging, deployment_pricing_model_info
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -312,6 +313,7 @@ if TYPE_CHECKING:
     from litellm.repositories.prisma_protocols import TableActions
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
+    from litellm.types.router import Deployment
 
     Span = _Span | object
 else:
@@ -1348,7 +1350,20 @@ def _priced_input_cost(pricing_model: str, custom_llm_provider: str | None, prom
     except Exception as exc:  # noqa: BLE001  # cost_per_token raises BadRequestError for an unmapped model and the row must still be written
         verbose_proxy_logger.debug("failure spend estimate: could not price %s: %s", pricing_model, exc)
         return None
+    if estimated_input_cost == 0.0 and not _cost_map_knows(pricing_model, custom_llm_provider):
+        return None
     return estimated_input_cost
+
+
+def _cost_map_knows(model: str, custom_llm_provider: str | None) -> bool:
+    """The router registers every deployment model in the cost map with no rates, and ``get_model_info``
+    fills absent rates with 0, so only a raw entry that declares an input rate counts as known."""
+    try:
+        resolved_key: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)["key"]
+    except Exception:  # noqa: BLE001  # get_model_info raises for a model the cost map does not know
+        return False
+    registered: Final = _as_str_mapping(litellm.model_cost.get(resolved_key))
+    return registered.get("input_cost_per_token") is not None
 
 
 def _estimated_input_cost(
@@ -1357,15 +1372,30 @@ def _estimated_input_cost(
     deployment_id: str | None,
     base_model: str | None,
 ) -> float:
+    """Input price for the estimated prompt, at the routed deployment's model or, when the cost map cannot
+    price that, at the logged model."""
+    pricing_details: Final = _routed_deployment_pricing_details(model_call_details, deployment_id)
+    token_costs: Final = (
+        _estimated_token_input_cost(details, prompt_tokens, deployment_id, base_model)
+        for details in (pricing_details, model_call_details)
+    )
+    return next((cost for cost in token_costs if cost is not None), 0.0)
+
+
+def _estimated_token_input_cost(
+    model_call_details: Mapping[str, object],
+    prompt_tokens: int,
+    deployment_id: str | None,
+    base_model: str | None,
+) -> float | None:
     """Input price for the estimated prompt: the deployment's registered rates when it has any (the id
     is ``Logging.get_router_model_id()``, never the flattened ``model_call_details`` copy a request body
     key can overwrite), else the cost map's rate for ``base_model``, else the deployment model, the same
     candidate order ``completion_cost`` walks (an Azure deployment name is not in the cost map, its
     ``base_model`` is; a ``base_model`` the cost map does not know falls through to the deployment
-    model). A model no candidate can price keeps the row at $0 rather than dropping the failure row."""
-    pricing_details: Final = _routed_deployment_pricing_details(model_call_details, deployment_id)
-    model: Final = str(pricing_details.get("model") or "")
-    custom_llm_provider: Final = str(pricing_details.get("custom_llm_provider") or "") or None
+    model). None when no candidate can price the model."""
+    model: Final = str(model_call_details.get("model") or "")
+    custom_llm_provider: Final = str(model_call_details.get("custom_llm_provider") or "") or None
     deployment_pricing: Final = deployment_pricing_model_info(model_id=deployment_id, deployment_model=model)
     if deployment_pricing is not None:
         return _deployment_priced_input_cost(model, custom_llm_provider, prompt_tokens, deployment_pricing)
@@ -1373,15 +1403,15 @@ def _estimated_input_cost(
     candidate_costs: Final = (
         _priced_input_cost(pricing_model, custom_llm_provider, prompt_tokens) for pricing_model in pricing_models_to_try
     )
-    return next((cost for cost in candidate_costs if cost is not None), 0.0)
+    return next((cost for cost in candidate_costs if cost is not None), None)
 
 
 def _routed_deployment_pricing_details(
     model_call_details: Mapping[str, object], deployment_id: str | None
 ) -> Mapping[str, object]:
     """The failure handler logs the model group as the model, so price the deployment the router picked,
-    a wildcard deployment at the model the request named through it, under the provider its params declare.
-    A logged model the deployment already serves (an earlier attempt's own model) is priced as logged."""
+    a wildcard deployment at the model the request's model group names through it, under the provider its
+    params declare. A logged model other than the model group is the attempt's own and is priced as logged."""
     from litellm.proxy.proxy_server import llm_router
 
     deployment: Final = (
@@ -1390,11 +1420,11 @@ def _routed_deployment_pricing_details(
     if deployment is None:
         return model_call_details
     logged_model: Final = model_call_details.get("model")
-    deployment_model: Final = deployment.litellm_params.model
-    if isinstance(logged_model, str) and _serves(deployment_model, logged_model):
+    model_group: Final = _requested_model_group(model_call_details)
+    if model_group is not None and model_group != logged_model:
         return model_call_details
-    routed_model: Final = _model_requested_through(deployment.model_name, deployment_model, logged_model)
-    if "*" in routed_model:
+    routed_model: Final = _model_requested_through(deployment, model_group)
+    if "*" in routed_model or routed_model == logged_model:
         return model_call_details
     return {
         **model_call_details,
@@ -1403,21 +1433,33 @@ def _routed_deployment_pricing_details(
     }
 
 
-def _serves(deployment_model: str, model: str) -> bool:
-    return re.fullmatch(PatternMatchRouter().pattern_to_regex(deployment_model), model) is not None
+def _requested_model_group(model_call_details: Mapping[str, object]) -> str | None:
+    litellm_params: Final = _as_str_mapping(model_call_details.get("litellm_params"))
+    metadata: Final = (_as_str_mapping(litellm_params.get(key)) for key in ("litellm_metadata", "metadata"))
+    groups: Final = (entry.get("model_group") for entry in metadata)
+    return next((group for group in groups if isinstance(group, str)), None)
 
 
-def _model_requested_through(model_name: str, deployment_model: str, requested: object) -> str:
-    """A wildcard deployment's model with its wildcards filled from the requested name, the way
-    ``PatternMatchRouter.route`` serves it; any other deployment's model as declared."""
-    match: Final = (
-        re.match(PatternMatchRouter().pattern_to_regex(model_name), requested)
-        if isinstance(requested, str) and "*" in model_name
-        else None
+def _model_requested_through(deployment: "Deployment", requested: str | None) -> str:
+    """A wildcard deployment's model with its wildcards filled from the requested name, matched against its
+    team public name and then its model name, bare or under its inferred provider, the way
+    ``PatternMatchRouter.get_pattern`` serves them; any other deployment's model as declared."""
+    deployment_model: Final = deployment.litellm_params.model
+    if requested is None:
+        return deployment_model
+    match: Final = _wildcard_match(deployment.model_info.team_public_model_name, requested) or _wildcard_match(
+        deployment.model_name, requested
     )
     if match is None:
         return deployment_model
     return PatternMatchRouter.set_deployment_model_name(match, deployment_model)
+
+
+def _wildcard_match(pattern: str | None, requested: str) -> "re.Match[str] | None":
+    if pattern is None or "*" not in pattern:
+        return None
+    regex: Final = PatternMatchRouter().pattern_to_regex(pattern)
+    return re.match(regex, requested) or re.match(regex, f"{inferred_provider(requested)}/{requested}")
 
 
 _EMPTY_LIFT: Final[Mapping[str, object]] = MappingProxyType({})
