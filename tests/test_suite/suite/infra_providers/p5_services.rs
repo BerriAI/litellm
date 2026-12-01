@@ -278,6 +278,7 @@ fn a_native_implementation_is_for_built_in_specs_only() {
 
 pub(crate) fn frozen(body: FrozenBody) -> FrozenRequest {
     FrozenRequest {
+ priced_at: jiff::Timestamp::UNIX_EPOCH,
         body,
         raw: Bytes::new(),
         input_tokens: Some(10),

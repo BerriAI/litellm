@@ -199,6 +199,7 @@ fn guardrail() -> ResourceRef {
 
 fn main_op(price: PriceVersion) -> PlannedOp {
     PlannedOp {
+ priced_at: jiff::Timestamp::UNIX_EPOCH,
         key: OperationKey {
             request_id: RequestId::from_ulid(Ulid::new()),
             attempt_index: 3,

@@ -735,7 +735,7 @@ impl AsyncJobPoller {
         let entry = snapshot.priced_entry(
             &open.deployment,
             &open.deployment.upstream_model,
-            claim.facts.priced_at.unwrap_or(claim.facts.event_at),
+            claim.row.priced_at.unwrap_or(claim.facts.event_at),
         );
         let owned = OwnedPricing::new(
             entry.as_ref(),

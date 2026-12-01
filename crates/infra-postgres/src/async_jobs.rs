@@ -115,6 +115,7 @@ struct RawJob {
     cancel_requested_us: Option<i64>,
     last_error: Option<String>,
     created_us: i64,
+    priced_us: Option<i64>,
     finalized_us: Option<i64>,
 }
 
@@ -122,6 +123,7 @@ impl RawJob {
     fn into_row(self) -> Result<AsyncJobRow, JobStoreError> {
         Ok(AsyncJobRow {
             job: ManagedId::parse(&self.job_id).map_err(|_| corrupt("job_id"))?,
+            priced_at: self.priced_us.map(ts).transpose()?,
             internal_id: from_uuid(self.internal_id),
             kind: self.kind.parse::<JobKind>().map_err(|_| corrupt("kind"))?,
             operation: OperationId::new(from_uuid(self.operation_id)),
@@ -161,7 +163,6 @@ impl RawJob {
 struct RawClaim {
     job: RawJob,
     event_us: i64,
-    priced_us: Option<i64>,
     catalog_version_id: Uuid,
     overrides_revision: i64,
     provider: Option<String>,
@@ -175,7 +176,6 @@ impl RawClaim {
             facts: OperationFacts {
                 operation: row.operation,
                 event_at: ts(self.event_us)?,
-                priced_at: self.priced_us.map(ts).transpose()?,
                 price_version: PriceVersion {
                     catalog: CatalogVersionId::new(from_uuid(self.catalog_version_id)),
                     overrides: OverridesRevision(
@@ -435,9 +435,11 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                           (extract(epoch from j.cancel_requested_at) * 1000000)::bigint
                               AS "cancel_requested_us",
                           (extract(epoch from j.created_at) * 1000000)::bigint AS "created_us!",
-                          (extract(epoch from j.finalized_at) * 1000000)::bigint AS "finalized_us"
+                          (extract(epoch from j.finalized_at) * 1000000)::bigint AS "finalized_us",
+                          (extract(epoch from o.priced_at) * 1000000)::bigint AS "priced_us"
                      FROM async_jobs j
                      JOIN teams t ON t.id = j.team_id
+                     LEFT JOIN billing_operations o ON o.id = j.operation_id
                      JOIN managed_resources r ON r.id = j.job_id
                     WHERE j.job_id = $1"#,
                 id.as_str()
@@ -535,9 +537,9 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                             last_error: r.last_error,
                             created_us: r.created_us,
                             finalized_us: r.finalized_us,
+                            priced_us: r.priced_us,
                         },
                         event_us: r.event_us,
-                        priced_us: r.priced_us,
                         catalog_version_id: r.catalog_version_id,
                         overrides_revision: r.overrides_revision,
                         provider: r.provider,

@@ -237,6 +237,7 @@ impl SessionBilling for Billing {
             .unwrap_or_else(PoisonError::into_inner)
             .push(session);
         Ok(SessionBillingState {
+ priced_at: None,
             op: OperationId::new(Ulid::new()),
             event_at: jiff::Timestamp::now(),
             price_version: PriceVersion {
@@ -948,6 +949,7 @@ fn report(turn: u32, seconds: u64) -> TurnReport {
 
 fn armed() -> SessionBillingState {
     SessionBillingState {
+ priced_at: None,
         op: OperationId::new(Ulid::new()),
         event_at: jiff::Timestamp::now(),
         price_version: PriceVersion {

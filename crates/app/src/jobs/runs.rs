@@ -1225,7 +1225,9 @@ impl AssistantsRunsService {
             &snapshot,
             &open.deployment,
             max_completion,
-            (version, self.clock.now()),
+            // A later phase of the run is bounded under the run operation's own anchor, the one its
+            // settlement resolves at, never at the time of this call (§8.8).
+            (version, row.priced_at.unwrap_or(row.created_at)),
         );
         Ok(Waiting {
             row,

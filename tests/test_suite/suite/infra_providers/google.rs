@@ -1961,6 +1961,7 @@ fn capabilities_follow_the_publisher_and_the_model() {
 
 fn frozen_chat(body: Value, images: bool, n: u32) -> FrozenRequest {
     FrozenRequest {
+ priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Chat(serde_json::from_value(body).unwrap()),
         raw: bytes::Bytes::new(),
         input_tokens: None,
@@ -2069,6 +2070,7 @@ fn the_vertex_claude_bound_counts_input_with_the_margin_and_caps_output() {
     let adapter = VertexAdapter::new(deps());
     let target = Target::vertex("http://127.0.0.1:1", CLAUDE_MODEL, &[]);
     let request = |input_tokens: Option<u64>, images: bool| FrozenRequest {
+ priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Messages(messages_request(false)),
         raw: bytes::Bytes::new(),
         input_tokens,
@@ -2114,6 +2116,7 @@ fn the_embeddings_bound_is_the_window_per_input() {
     let adapter = VertexAdapter::new(deps());
     let target = Target::vertex("http://127.0.0.1:1", EMBED_MODEL, &[]);
     let request = |input: Value| FrozenRequest {
+ priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Embeddings(
             serde_json::from_value(json!({ "model": EMBED_MODEL, "input": input })).unwrap(),
         ),
@@ -2142,6 +2145,7 @@ fn a_protocol_the_adapter_does_not_serve_is_unboundable() {
     let adapter = GeminiAdapter::new(deps());
     let target = Target::gemini("http://127.0.0.1:1");
     let request = FrozenRequest {
+ priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Messages(messages_request(false)),
         raw: bytes::Bytes::new(),
         input_tokens: None,
