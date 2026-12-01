@@ -151,11 +151,12 @@ pub(crate) async fn seed(fx: &Fixture, server: &ServerProcess) -> String {
         "admin": {"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD},
         "member": {
             "email": "console-member@example.test", "password": USER_PASSWORD,
-            "team_id": team.to_string(),
+            "team_id": team.to_string(), "user_id": member.to_string(),
         },
         "org_admin": {
             "email": "console-org-admin@example.test", "password": USER_PASSWORD,
             "team_id": team.to_string(), "org_id": org.to_string(),
+            "user_id": org_admin.to_string(),
         },
         "bare": {"email": "console-bare@example.test", "password": USER_PASSWORD},
     });
