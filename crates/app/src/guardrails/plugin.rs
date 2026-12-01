@@ -15,6 +15,7 @@ use litellm_domain::guardrails::input::{Direction, ScanScope};
 use litellm_domain::guardrails::mounts::{FrozenGuardrailSet, FrozenMember};
 use litellm_domain::guardrails::verdict::{AppliedEdits, BlockPresentation, Verdict};
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
+use litellm_domain::request_log::record::GuardrailDecision;
 use litellm_ports::plugin::{
     CallContextView, HookSet, Plugin, PluginAction, PluginOutcome, PluginResult, PluginSettlement,
     RejectDetail, ResponseView, UnavailableDetail, VendorCall,
@@ -26,6 +27,7 @@ use super::runner::{GuardrailInstance, GuardrailResult, GuardrailRunner, RunCtx,
 use super::view::{GuardrailProtocolUnsupported, GuardrailView, require_view};
 use crate::inference::AttachedReject;
 use crate::plugins::{DuringScope, FailureMode, PluginBinding, PluginMode};
+use crate::request_log::RequestLogContext;
 
 /// The id the chain knows the plugin of `guardrail` by.
 pub fn plugin_id(guardrail: GuardrailId) -> String {
@@ -339,11 +341,30 @@ impl GuardrailPlugin {
                 },
             )
             .await;
+        self.note_decision(&outcome);
         self.results
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(outcome.results.iter().cloned().map(|result| (mode, result)));
         outcome
+    }
+
+    /// Tells the request log what this run decided. A run that edited the text is a mask; the log
+    /// keeps bodies only in the version the edit produced (see `write_back`).
+    fn note_decision(&self, outcome: &RunOutcome) {
+        let decision = match (&outcome.verdict, &outcome.edits) {
+            (Err(_) | Ok(Verdict::Block(_)), _) => "block",
+            (_, Some(_)) => "mask",
+            (Ok(Verdict::Flag(_)), None) => "flag",
+            (Ok(_), None) => "allow",
+        };
+        let took: Duration = outcome.results.iter().map(|result| result.took).sum();
+        let entry = GuardrailDecision {
+            guardrail_id: self.guardrail,
+            decision,
+            duration_ms: u32::try_from(took.as_millis()).unwrap_or(u32::MAX),
+        };
+        RequestLogContext::with_current(|log| log.add_guardrails(vec![entry], false));
     }
 
     fn verdict(&self, mode: Mode, outcome: &RunOutcome) -> Option<PluginOutcome> {
@@ -399,6 +420,7 @@ impl GuardrailPlugin {
                 None,
             ));
         }
+        RequestLogContext::with_current(|log| log.add_guardrails(Vec::new(), true));
         Ok(PluginOutcome::MODIFY)
     }
 
