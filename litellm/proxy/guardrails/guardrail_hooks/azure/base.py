@@ -1,4 +1,5 @@
 import asyncio
+import os
 import re
 from collections.abc import Callable, Mapping
 from functools import cache
@@ -70,11 +71,15 @@ def _assert_entra_destination_is_azure(api_base: str) -> None:
     )
 
 
+def _entra_scope() -> str:
+    return os.environ.get("AZURE_SCOPE") or AZURE_CONTENT_SAFETY_ENTRA_SCOPE
+
+
 @cache
-def _default_entra_token_provider() -> Callable[[], str]:
-    """Entra token provider for the Content Safety data plane, one credential per process."""
+def _default_entra_token_provider(scope: str) -> Callable[[], str]:
+    """Entra token provider for the Content Safety data plane, one credential per process and scope."""
     try:
-        return get_azure_ad_token_provider(azure_scope=AZURE_CONTENT_SAFETY_ENTRA_SCOPE)
+        return get_azure_ad_token_provider(azure_scope=scope)
     except ImportError as e:
         raise ValueError(
             "Azure Content Safety: api_key is not set and azure-identity is not installed. "
@@ -111,9 +116,9 @@ class AzureGuardrailBase:
         self.api_version: str | None = kwargs.get("api_version")
         if not api_key:
             _assert_entra_destination_is_azure(api_base)
-        self._entra_token_provider: Final = entra_token_provider or (
-            None if api_key else _default_entra_token_provider()
-        )
+            if entra_token_provider is None:
+                _default_entra_token_provider(_entra_scope())
+        self._entra_token_provider: Final = entra_token_provider
 
     async def _auth_header(self) -> tuple[str, str]:
         """Credential header name and value for a single request.
@@ -125,7 +130,7 @@ class AzureGuardrailBase:
             return ("Ocp-Apim-Subscription-Key", self.api_key)
 
         _assert_entra_destination_is_azure(self.api_base)
-        minter: Final = self._entra_token_provider or _default_entra_token_provider()
+        minter: Final = self._entra_token_provider or _default_entra_token_provider(_entra_scope())
         try:
             token: Final = await asyncio.to_thread(minter)
         except Exception as e:

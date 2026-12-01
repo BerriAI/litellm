@@ -148,7 +148,7 @@ async def test_token_is_minted_off_the_event_loop_thread(api_base, capturing_han
     assert minting_threads[0] != threading.get_ident()
 
 
-def test_default_credential_is_built_once_per_process(monkeypatch):
+def test_default_credential_is_built_once_per_process(api_base, monkeypatch):
     """Rebuilding it per request costs a fresh credential and token round trip on every scan."""
     builds: Final[list[str]] = []  # mutable-ok: callee-filled scope log
 
@@ -157,9 +157,31 @@ def test_default_credential_is_built_once_per_process(monkeypatch):
         return lambda: "entra-token"
 
     monkeypatch.setattr(base, "get_azure_ad_token_provider", _build)
+    monkeypatch.delenv("AZURE_SCOPE", raising=False)
 
-    assert base._default_entra_token_provider() is base._default_entra_token_provider()
-    assert builds == [base.AZURE_CONTENT_SAFETY_ENTRA_SCOPE]
+    first: Final = AzureContentSafetyPromptShieldGuardrail(guardrail_name="azure-guard", api_base=api_base)
+    second: Final = AzureContentSafetyTextModerationGuardrail(guardrail_name="azure-guard-2", api_base=api_base)
+
+    assert first.api_key is None
+    assert second.api_key is None
+    assert builds == ["https://cognitiveservices.azure.com/.default"]
+
+
+@pytest.mark.asyncio
+async def test_azure_scope_env_sets_the_token_audience_for_sovereign_clouds(capturing_handler, monkeypatch):
+    handler, sent = capturing_handler
+    monkeypatch.setenv("AZURE_SCOPE", "https://cognitiveservices.azure.us/.default")
+    monkeypatch.setattr(base, "get_azure_ad_token_provider", lambda azure_scope: lambda: f"token-for:{azure_scope}")
+
+    guardrail: Final = AzureContentSafetyTextModerationGuardrail(
+        guardrail_name="azure-guard", api_base="https://contoso.cognitiveservices.azure.us"
+    )
+    guardrail.async_handler = handler
+
+    await guardrail.apply_guardrail(inputs={"texts": ["hello"]}, request_data={}, input_type="request")
+
+    assert sent[0].url.host == "contoso.cognitiveservices.azure.us"
+    assert sent[0].headers["Authorization"] == "Bearer token-for:https://cognitiveservices.azure.us/.default"
 
 
 @pytest.mark.parametrize("guardrail_class", GUARDRAIL_CLASSES)
