@@ -352,6 +352,7 @@ _IMAGE_URL_ADAPTER: Final = TypeAdapter(S3MediaImageUrlObject)
 _FILE_ADAPTER: Final = TypeAdapter(_ResponsesFile)
 _GEMINI_SLICE_KEYS: Final = frozenset({"document_metadata", "spreadsheet_metadata", "audio_metadata"})
 _RESPONSES_FILE_KEYS: Final = ("file_data", "filename", "detail", "video_metadata", *sorted(_GEMINI_SLICE_KEYS))
+_INNER_FIRST_FILE_KEYS: Final = frozenset({"video_metadata", *_GEMINI_SLICE_KEYS})
 _MessageT = TypeVar("_MessageT")
 _MediaT = TypeVar("_MediaT")
 _InputItemT = TypeVar("_InputItemT")
@@ -387,6 +388,14 @@ def _validate_responses_media(adapter: TypeAdapter[_MediaT], value: object) -> _
         ) from exc
 
 
+def _without_malformed_slices(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: value
+        for key, value in fields.items()
+        if key not in _GEMINI_SLICE_KEYS or as_str_mapping(value) is not None
+    }
+
+
 def _s3_bucket_owner_field(url: object, bucket_owner: object) -> Mapping[str, object]:
     is_s3_url: Final = isinstance(url, str) and is_s3_uri(url)
     return {"bucket_owner": bucket_owner} if is_s3_url and bucket_owner is not None else {}
@@ -405,7 +414,7 @@ def _responses_image_part(item: Mapping[str, object]) -> _ResponsesImagePart:
     )
     detail: Final = fields.get("detail") or item.get("detail")
     video_metadata: Final = fields.get("video_metadata") or item.get("video_metadata")
-    audio_metadata: Final = fields.get("audio_metadata") or item.get("audio_metadata")
+    audio_metadata: Final = as_str_mapping(fields.get("audio_metadata") or item.get("audio_metadata"))
     url: Final = (fields.get("url") if isinstance(source, Mapping) else source) or ""
     image_url: Final = _validate_responses_media(
         _IMAGE_URL_ADAPTER,
@@ -427,7 +436,13 @@ def _responses_image_part(item: Mapping[str, object]) -> _ResponsesImagePart:
 
 def _responses_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
     nested: Final = _validate_responses_media(_STR_KEY_DICT_ADAPTER, item["file"]) if "file" in item else {}
-    fields: Final = {**nested, **{key: value for key, value in item.items() if key != "file" and value is not None}}
+    fields: Final = _without_malformed_slices(
+        {
+            **nested,
+            **{key: value for key, value in item.items() if key != "file" and value is not None},
+            **{key: value for key, value in nested.items() if key in _INNER_FIRST_FILE_KEYS},
+        }
+    )
     file_id: Final = fields.get("file_id") or fields.get("file_url")
     media_format: Final = fields.get("format") or fields.get("mime_type") or fields.get("content_type")
     file: Final = _validate_responses_media(
@@ -446,6 +461,17 @@ def _responses_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
     )
 
 
+def _responses_audio_part(item: Mapping[str, object]) -> ChatCompletionAudioObject:
+    audio: Final = as_str_mapping(item.get("input_audio"))
+    return _validate_responses_media(
+        _AUDIO_PART_ADAPTER,
+        {
+            **_without_malformed_slices(item),
+            **({"input_audio": _without_malformed_slices(audio)} if audio is not None else {}),
+        },
+    )
+
+
 def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | None:
     kind: Final = item.get("type")
     if kind in ("input_image", "image_url", "computer_screenshot") and any(key in item for key in ("image_url", "url")):
@@ -453,7 +479,7 @@ def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | 
         image_url: Final = image["image_url"]
         return image if (image_url if isinstance(image_url, str) else image_url["url"]) else None
     if kind == "input_audio" and "input_audio" in item:
-        return _validate_responses_media(_AUDIO_PART_ADAPTER, item)
+        return _responses_audio_part(item)
     if kind in ("input_file", "file"):
         nested: Final = item.get("file")
         declared: Final = any(
@@ -1187,17 +1213,21 @@ def _chat_config_reads_gemini_slices(chat_config: object) -> bool:
     return isinstance(chat_config, VertexGeminiConfig)
 
 
+def _without_slice_keys(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key not in _GEMINI_SLICE_KEYS}
+
+
 def _media_without_gemini_slices(media: object) -> object:
     fields: Final = as_str_mapping(media)
-    return media if fields is None else {key: value for key, value in fields.items() if key not in _GEMINI_SLICE_KEYS}
+    return media if fields is None else _without_slice_keys(fields)
 
 
 def _part_without_gemini_slices(part: object) -> object:
     fields: Final = as_str_mapping(part)
     media_key: Final = None if fields is None else fields.get("type")
-    if fields is None or media_key not in ("file", "image_url"):
+    if fields is None or media_key not in ("file", "image_url", "input_audio"):
         return part
-    return {**fields, media_key: _media_without_gemini_slices(fields.get(media_key))}
+    return {**_without_slice_keys(fields), media_key: _media_without_gemini_slices(fields.get(media_key))}
 
 
 def _without_gemini_slices(message: _MessageT) -> _MessageT:
@@ -3287,7 +3317,7 @@ class LiteLLMCompletionResponsesConfig:
         if part_type == "input_file":
             return dict(_responses_file_part(fields))
         if part_type == "input_audio":
-            return dict(_validate_responses_media(_AUDIO_PART_ADAPTER, fields))
+            return dict(_responses_audio_part(fields))
         if part_type == "refusal":
             refusal: Final = fields.get("refusal")
             return dict(OpenAIChatCompletionTextObject(type="text", text=refusal)) if isinstance(refusal, str) else None
