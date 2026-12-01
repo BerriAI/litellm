@@ -3430,7 +3430,12 @@ def rerank_cost(
         )
 
         try:
-            model_info: ModelInfo | None = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+            model_info: ModelInfo | None = ModelInfo(
+                **cached_get_model_info_helper(
+                    model=model, custom_llm_provider=custom_llm_provider, preserve_unset_costs=True
+                ),
+                supported_openai_params=None,
+            )
         except Exception:
             model_info = None
 
