@@ -54,8 +54,11 @@ from litellm.types.integrations.datadog_llm_obs import *
 from litellm.types.logged_response import (
     LoggedChatResponse,
     LoggedChoice,
+    LoggedEmbeddingResponse,
+    LoggedImageResponse,
     LoggedItemsResponse,
     LoggedOtherResponse,
+    LoggedRerankResponse,
     LoggedTextResponse,
     parse_logged_response,
 )
@@ -867,6 +870,9 @@ class DataDogLLMObsLogger(CustomBatchLogger):
                         return _to_dd_messages([extra["message"]]) if "message" in extra else ()
                     case (
                         LoggedChatResponse()
+                        | LoggedEmbeddingResponse()
+                        | LoggedImageResponse()
+                        | LoggedRerankResponse()
                         | LoggedTextResponse()
                         | LoggedItemsResponse()
                         | LoggedOtherResponse()
