@@ -10,6 +10,7 @@ from models import (
     PromptTokensDetails,
     Usage,
     default_token_charge,
+    served_snapshot_key,
     uncached_token_charge,
 )
 
@@ -96,3 +97,26 @@ class TestDefaultTokenCharge:
     def test_a_row_without_an_output_price_is_refused(self) -> None:
         with pytest.raises(AssertionError, match="no token rates"):
             default_token_charge(REASONING_USAGE, CostMapEntry(input_cost_per_token=INPUT_RATE))
+
+
+class TestServedSnapshotKey:
+    @pytest.mark.parametrize(
+        ("model_map_key", "expected"),
+        [
+            ("azure/gpt-5.4-nano", "azure/gpt-5.4-nano"),
+            ("azure/gpt-5.4-nano-2026-03-17", "azure/gpt-5.4-nano-2026-03-17"),
+            ("gpt-5.4-nano-2026-03-17", "azure/gpt-5.4-nano-2026-03-17"),
+            ("gpt-5.4-nano", "azure/gpt-5.4-nano"),
+        ],
+        ids=["deployment-model", "dated-snapshot", "unprefixed-snapshot", "unprefixed-model"],
+    )
+    def test_names_the_deployment_model_or_its_dated_snapshot(self, model_map_key: str, expected: str) -> None:
+        assert served_snapshot_key(model_map_key, "azure/gpt-5.4-nano") == expected
+
+    @pytest.mark.parametrize(
+        "model_map_key",
+        ["azure/gpt-5.4-nano-pro", "azure/us/gpt-5.4-nano", "azure/gpt-5.4", "azure/gpt-5.4-nano-2026-03", None, ""],
+        ids=["sibling-model", "data-zone-row", "other-model", "partial-date", "missing", "empty"],
+    )
+    def test_any_other_row_is_refused(self, model_map_key: str | None) -> None:
+        assert served_snapshot_key(model_map_key, "azure/gpt-5.4-nano") is None

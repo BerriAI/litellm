@@ -6,6 +6,7 @@ response validates without mirroring every proxy field. No untyped dicts.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Final, Literal
@@ -1356,6 +1357,23 @@ def default_token_charge(usage: Usage, rates: CostMapEntry) -> TokenCharge:
     )
 
 
+SNAPSHOT_DATE_SUFFIX: Final = re.compile(r"-\d{4}-\d{2}-\d{2}")
+
+
+def served_snapshot_key(model_map_key: str | None, deployment_model: str) -> str | None:
+    """The cost map key a bill names for a deployment whose provider answers with a dated snapshot of the model
+    (Azure OpenAI): the deployment's own model or a dated snapshot of it, with the provider prefix the bill may
+    leave off restored. None for any other row, which would mean the bill picked another model's price."""
+    if not model_map_key:
+        return None
+    provider: Final = deployment_model.partition("/")[0]
+    key: Final = model_map_key if model_map_key.startswith(f"{provider}/") else f"{provider}/{model_map_key}"
+    if not key.startswith(deployment_model):
+        return None
+    suffix: Final = key.removeprefix(deployment_model)
+    return key if not suffix or SNAPSHOT_DATE_SUFFIX.fullmatch(suffix) else None
+
+
 class BedrockGuardrailParams(BaseModel):
     guardrail: Literal["bedrock"] = "bedrock"
     mode: Literal["pre_call"] = "pre_call"
@@ -1510,7 +1528,6 @@ class ModelInfoBody(BaseModel):
     allowed_fails: int | None = None
     allowed_fails_policy: dict[str, int] | None = None
     token_count_model: TokenCountModelBody | None = None
-    base_model: str | None = None
 
 
 class ModelNewBody(BaseModel):

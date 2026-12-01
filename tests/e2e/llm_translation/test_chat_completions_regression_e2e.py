@@ -27,6 +27,7 @@ from pydantic import BaseModel
 from e2e_config import unique_marker
 from e2e_http import StreamingResponse, unwrap
 from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
+from exact_billing import assert_billed_at_catalog_rate, poll_billed_row
 from lifecycle import ResourceManager
 from models import (
     ChatBody,
@@ -39,6 +40,7 @@ from models import (
     LiteLLMParamsBody,
     TextContentPart,
     ThinkingParam,
+    served_snapshot_key,
 )
 from passthrough_client import PassthroughClient
 
@@ -53,6 +55,7 @@ AZURE_FOUNDRY_BACKEND: Final = "azure_ai/claude-haiku-4-5"
 OPENAI_BACKEND = "openai/gpt-5.6"
 ANTHROPIC_BACKEND = "anthropic/claude-haiku-4-5-20251001"
 BEDROCK_CONVERSE_BACKEND = "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0"
+BEDROCK_CONVERSE_CATALOG_KEY: Final = BEDROCK_CONVERSE_BACKEND.removeprefix("bedrock/")
 BEDROCK_NOVA_BACKEND: Final = "bedrock/us.amazon.nova-2-lite-v1:0"
 VERTEX_MISTRAL_BACKEND: Final = "vertex_ai/mistral-small-2503"
 VERTEX_GPT_OSS_BACKEND: Final = "vertex_ai/openai/gpt-oss-120b-maas"
@@ -472,6 +475,7 @@ class TestVertexChatCompletions:
     ) -> None:
         model = self._register(client, resources, "e2e-vertex-chat")
         key = resources.key()
+        catalog: Final = client.proxy.pinned_cost_catalog()
 
         response = unwrap(
             client.proxy.chat(
@@ -491,6 +495,8 @@ class TestVertexChatCompletions:
         assert response.choices, f"vertex chat returned no choices: {response}"
         content = response.choices[0].message.content if response.choices[0].message else None
         assert content and content.strip(), f"vertex chat returned empty content: {response}"
+        row: Final = poll_billed_row(client.proxy, key, response.id)
+        assert_billed_at_catalog_rate(row, response.usage, catalog, VERTEX_BACKEND)
 
     @pytest.mark.covers(
         "llm.chat_completions.vertex.tool_use.nonstream.works",
@@ -627,6 +633,7 @@ class TestAzureOpenAIChatCompletions:
     ) -> None:
         model = self._register(client, resources, "e2e-azure-openai-chat")
         key = resources.key()
+        catalog: Final = client.proxy.pinned_cost_catalog()
 
         response = unwrap(
             client.proxy.chat(
@@ -646,6 +653,10 @@ class TestAzureOpenAIChatCompletions:
         assert response.choices, f"azure openai chat returned no choices: {response}"
         content = response.choices[0].message.content if response.choices[0].message else None
         assert content and content.strip(), f"azure openai chat returned empty content: {response}"
+        row: Final = poll_billed_row(client.proxy, key, response.id)
+        priced_key: Final = served_snapshot_key(row.model_map_key, AZURE_OPENAI_BACKEND)
+        assert priced_key, f"the bill names row {row.model_map_key!r}, not {AZURE_OPENAI_BACKEND} or its dated snapshot"
+        assert_billed_at_catalog_rate(row, response.usage, catalog, priced_key)
 
     @pytest.mark.covers(
         "llm.chat_completions.azure_openai.tool_use.nonstream.works",
@@ -1126,6 +1137,7 @@ class TestBedrockConverseChatCompletions:
     ) -> None:
         model = self._register(client, resources, "e2e-bedrock-chat")
         key = resources.key()
+        catalog: Final = client.proxy.pinned_cost_catalog()
 
         response = unwrap(
             client.proxy.chat(
@@ -1140,6 +1152,8 @@ class TestBedrockConverseChatCompletions:
         assert response.choices, f"bedrock converse chat returned no choices: {response}"
         content = response.choices[0].message.content if response.choices[0].message else None
         assert content and content.strip(), f"bedrock converse returned empty content: {response}"
+        row: Final = poll_billed_row(client.proxy, key, response.id)
+        assert_billed_at_catalog_rate(row, response.usage, catalog, BEDROCK_CONVERSE_CATALOG_KEY)
 
     @pytest.mark.covers(
         "llm.chat_completions.bedrock_converse.basic.stream.works",
