@@ -8,7 +8,7 @@ from litellm._internal_context import pinned_billing_time
 from litellm.cost_calculator import cost_per_token
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
-from litellm.litellm_core_utils.model_cost_table import changed_in_place, priced_now, publish, write
+from litellm.litellm_core_utils.model_cost_table import VersionCached, changed_in_place, priced_now, publish, write
 from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
 from litellm.types.utils import Usage
 
@@ -218,32 +218,53 @@ def test_a_row_without_a_schedule_is_handed_back_as_it_is() -> None:
     assert priced_now(row) is row
 
 
-def test_a_scheduled_row_is_resolved_once_a_minute() -> None:
+def test_a_scheduled_row_is_resolved_once_an_hour() -> None:
     row: Final = _scheduled_row()
-    minute: Final = _SWITCH - timedelta(days=1)
-    with pinned_billing_time(minute):
+    hour: Final = _SWITCH - timedelta(days=1)
+    with pinned_billing_time(hour):
         before: Final = priced_now(row)
-    with pinned_billing_time(minute + timedelta(seconds=59)):
+    with pinned_billing_time(hour + timedelta(minutes=59, seconds=59)):
         assert priced_now(row) is before
-    with pinned_billing_time(minute + timedelta(seconds=60)):
+    with pinned_billing_time(hour + timedelta(hours=1)):
         assert priced_now(row) is not before
 
     with pinned_billing_time(_SWITCH):
         assert priced_now(row)["input_cost_per_token"] == _REGULAR
 
 
-def test_a_switch_inside_a_minute_is_read_by_the_next_minute() -> None:
+def test_a_switch_inside_an_hour_is_read_by_the_next_hour() -> None:
     row: Final = {
         **_row(_PROMO),
-        "scheduled_pricing": [{"effective_at": "2026-12-01T00:00:30Z", "input_cost_per_token": _REGULAR}],
+        "scheduled_pricing": [{"effective_at": "2026-12-01T00:30:00Z", "input_cost_per_token": _REGULAR}],
     }
 
-    with pinned_billing_time(_SWITCH + timedelta(seconds=10)):
+    with pinned_billing_time(_SWITCH + timedelta(minutes=10)):
         assert priced_now(row)["input_cost_per_token"] == _PROMO
-    with pinned_billing_time(_SWITCH + timedelta(seconds=45)):
+    with pinned_billing_time(_SWITCH + timedelta(minutes=45)):
         assert priced_now(row)["input_cost_per_token"] == _PROMO
-    with pinned_billing_time(_SWITCH + timedelta(seconds=60)):
+    with pinned_billing_time(_SWITCH + timedelta(hours=1)):
         assert priced_now(row)["input_cost_per_token"] == _REGULAR
+
+
+def test_only_a_lookup_that_read_a_scheduled_row_is_computed_again_the_next_hour() -> None:
+    rows: Final = {"scheduled": _scheduled_row(), "plain": _row(1.0)}
+    computed: Final[list[str]] = []  # mutable-ok: records each computation the cache lets through
+
+    @VersionCached
+    def price(name: str) -> object:
+        computed.append(name)
+        return priced_now(rows[name])["input_cost_per_token"]
+
+    hour: Final = _SWITCH - timedelta(hours=1)
+    with pinned_billing_time(hour):
+        first: Final = (price("scheduled"), price("plain"))
+    with pinned_billing_time(hour + timedelta(minutes=59)):
+        same_hour: Final = (price("scheduled"), price("plain"))
+    with pinned_billing_time(_SWITCH):
+        next_hour: Final = (price("scheduled"), price("plain"))
+
+    assert (first, same_hour, next_hour) == ((_PROMO, 1.0), (_PROMO, 1.0), (_REGULAR, 1.0))
+    assert computed == ["scheduled", "plain", "scheduled"]
 
 
 def test_a_null_in_the_schedule_withdraws_only_the_price_it_names() -> None:

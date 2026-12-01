@@ -123,18 +123,18 @@ impl LoweredRows {
 }
 
 /// How long a row with `scheduled_pricing` is reused before its schedule is read again
-const SCHEDULED_ROW_SECONDS: i64 = 60;
+const SCHEDULED_ROW_SECONDS: i64 = 3600;
 
 /// Rows with `scheduled_pricing` as they price now, by row key. One is reused while the row reads exactly the fields
-/// and registered keys it was resolved from and the call falls in the minute it was resolved in, so a price switches
-/// at most `SCHEDULED_ROW_SECONDS` after its `effective_at`, and on it when that is a whole minute
+/// and registered keys it was resolved from and the call falls in the hour it was resolved in, so a price switches
+/// at most `SCHEDULED_ROW_SECONDS` after its `effective_at`, and on it when that is a whole hour in UTC
 #[derive(Default)]
 struct ScheduledRows(Mutex<HashMap<String, ScheduledRow>>);
 
 struct ScheduledRow {
     written: Arc<Fields>,
     registered: BTreeSet<String>,
-    minute: i64,
+    hour: i64,
     priced: Arc<Fields>,
 }
 
@@ -146,9 +146,9 @@ impl ScheduledRows {
         registered: BTreeSet<String>,
         at: Timestamp,
     ) -> Arc<Fields> {
-        let minute = at.as_second().div_euclid(SCHEDULED_ROW_SECONDS);
+        let hour = at.as_second().div_euclid(SCHEDULED_ROW_SECONDS);
         if let Some(kept) = lock(&self.0).get(key).filter(|kept| {
-            kept.minute == minute && kept.registered == registered && kept.written == written
+            kept.hour == hour && kept.registered == registered && kept.written == written
         }) {
             return Arc::clone(&kept.priced);
         }
@@ -162,7 +162,7 @@ impl ScheduledRows {
             ScheduledRow {
                 written,
                 registered,
-                minute,
+                hour,
                 priced: Arc::clone(&priced),
             },
         );

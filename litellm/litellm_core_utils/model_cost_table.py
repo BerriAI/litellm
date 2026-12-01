@@ -6,8 +6,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import Final, Generic, ParamSpec, TypeVar
+from typing import Final, Generic, NamedTuple, ParamSpec, TypeVar
 
 from litellm._internal_context import current_billing_time
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
@@ -73,14 +72,29 @@ def write(rows: dict[str, object], written: Mapping[str, object]) -> None:
     _WRITES.record()
 
 
-SCHEDULED_PRICE_SECONDS: Final = 60
+SCHEDULED_PRICE_SECONDS: Final = 3600
 
 
 def pricing_epoch() -> int:
-    """The ``SCHEDULED_PRICE_SECONDS`` window the current billing time falls in. Anything derived from a row's
-    prices is cached under it beside the table version, so it is read again at most that long after a
-    ``scheduled_pricing`` entry takes effect, and on the entry's moment when that is a whole minute."""
+    """The ``SCHEDULED_PRICE_SECONDS`` window the current billing time falls in. Anything derived from a row with
+    ``scheduled_pricing`` is kept for the window it was read in, so it is read again at most that long after an
+    entry takes effect, and on the entry's moment when that is a whole hour in UTC."""
     return int(current_billing_time().timestamp() // SCHEDULED_PRICE_SECONDS)
+
+
+class _ScheduledReads:
+    """Counts reads of rows with ``scheduled_pricing``, so ``VersionCached`` can tell which results came from one."""
+
+    __slots__ = ("count",)
+
+    def __init__(self) -> None:
+        self.count: int = 0
+
+    def record(self) -> None:
+        self.count += 1
+
+
+_SCHEDULED_READS: Final = _ScheduledReads()
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +119,7 @@ def priced_now(row: RowT) -> RowT:
     A row with no schedule is returned as is, and a row with one is kept for the ``pricing_epoch`` it was read in."""
     if row is None or SCHEDULED_PRICING not in row:
         return row
+    _SCHEDULED_READS.record()
     version: Final = model_cost_version()
     epoch: Final = pricing_epoch()
     kept: Final = _PRICED.get(id(row))
@@ -147,55 +162,83 @@ class _Failure(Generic[R]):
     failed_at: float
 
 
+@dataclass(frozen=True, slots=True)
+class _Kept(Generic[R]):
+    value: R
+    epoch: int | None
+
+
+class _Hits:
+    __slots__ = ("hits", "misses")
+
+    def __init__(self) -> None:
+        self.hits: int = 0
+        self.misses: int = 0
+
+
+class CacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    maxsize: int
+    currsize: int
+
+
 class VersionCached(Generic[P, R]):
-    """Decorates ``function`` with an ``lru_cache`` keyed on the ``litellm.model_cost`` version each call read, and
-    exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
-    unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned."""
+    """Keeps each result of ``function`` under the ``litellm.model_cost`` version the call read, and exposes
+    ``cache_clear`` and ``cache_info``. A result that read a row with ``scheduled_pricing`` is kept only for the
+    ``pricing_epoch`` it was computed in. A result ``function`` wraps in ``FailedLookup`` is returned unwrapped and
+    kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned."""
 
     __slots__ = ("_call", "cache_clear", "cache_info")
 
     def __init__(self, function: Callable[P, R | FailedLookup[R]]) -> None:
-        class Failed(Exception):
-            def __init__(self, value: R) -> None:
-                super().__init__()
-                self.value: Final = value
-
-        def at(
-            _version: ModelCostVersion,
-            _pricing_epoch: int,
-            *args: P.args,
-            **kwargs: P.kwargs,  # kwargs-ok: forwards a ParamSpec unchanged
-        ) -> R:
-            result: Final = function(*args, **kwargs)
-            if isinstance(result, FailedLookup):
-                raise Failed(result.value)
-            return result
-
-        lasting: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(at)
+        lasting: Final = OrderedDict[Hashable, _Kept[R]]()
         failures: Final = OrderedDict[Hashable, _Failure[R]]()
+        counts: Final = _Hits()
 
         def call(*args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
-            version: Final = model_cost_version()
-            key: Final = (version, pricing_epoch(), args, tuple(sorted(kwargs.items())))
+            key: Final = (model_cost_version(), args, tuple(sorted(kwargs.items())))
+            kept: Final = lasting.get(key)
+            if kept is not None and kept.epoch is None:
+                counts.hits += 1
+                lasting.move_to_end(key)
+                return kept.value
+            if kept is not None and kept.epoch == pricing_epoch():
+                counts.hits += 1
+                lasting.move_to_end(key)
+                _SCHEDULED_READS.record()
+                return kept.value
             recent: Final = failures.get(key)
             if recent is not None and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS:
                 return recent.value
-            try:
-                return lasting(version, key[1], *args, **kwargs)
-            except Failed as failed:
+            counts.misses += 1
+            epoch: Final = pricing_epoch()
+            reads_before: Final = _SCHEDULED_READS.count
+            result: Final = function(*args, **kwargs)
+            if isinstance(result, FailedLookup):
+                failure: Final[_Failure[R]] = _Failure(result.value, time.monotonic())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # isinstance loses the FailedLookup parameter
                 failures.pop(key, None)
-                failures[key] = _Failure(failed.value, time.monotonic())
+                failures[key] = failure
                 if len(failures) > DEFAULT_MAX_LRU_CACHE_SIZE:
                     failures.popitem(last=False)
-                return failed.value
+                return failure.value
+            lasting.pop(key, None)
+            lasting[key] = _Kept(result, epoch if _SCHEDULED_READS.count != reads_before else None)
+            if len(lasting) > DEFAULT_MAX_LRU_CACHE_SIZE:
+                lasting.popitem(last=False)
+            return result
 
         def cache_clear() -> None:
-            lasting.cache_clear()
+            lasting.clear()
             failures.clear()
+            counts.hits = counts.misses = 0
+
+        def cache_info() -> CacheInfo:
+            return CacheInfo(counts.hits, counts.misses, DEFAULT_MAX_LRU_CACHE_SIZE, len(lasting))
 
         self._call: Final = call
         self.cache_clear: Final = cache_clear
-        self.cache_info: Final = lasting.cache_info
+        self.cache_info: Final = cache_info
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
         return self._call(*args, **kwargs)
