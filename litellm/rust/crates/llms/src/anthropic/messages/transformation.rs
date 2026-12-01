@@ -18,7 +18,7 @@ use litellm_secret_value::SecretValue;
 use serde_json::{Map, Value, json};
 
 use super::{
-    handler::shape_anthropic_messages_request,
+    handler::{shape_anthropic_messages_request_keeping_tool_use_ids, with_sanitized_tool_use_ids},
     thinking::{drop_unsupported_effort, translate_thinking},
 };
 use crate::anthropic::{
@@ -34,13 +34,14 @@ use crate::{
         ANTHROPIC_API_BASE_ENV, ANTHROPIC_API_KEY_ENV, ANTHROPIC_AUTH_TOKEN_ENV,
         ANTHROPIC_BASE_URL_ENV, OauthHandling, OauthToken,
         anthropic_request_errors_on_thinking_binding_mismatch, complete_anthropic_url,
-        drop_advisor_blocks, drop_non_string_system_texts, drop_non_string_user_texts,
-        drop_raw_advisor_blocks, drop_raw_non_string_user_texts, existing_betas, get_api_key,
-        get_auth_header, has_advisor_tool, has_anthropic_credential,
-        is_anthropic_invalid_thinking_block_error, is_anthropic_thinking_binding_mismatch_error,
+        drop_non_string_system_texts, drop_non_string_user_texts, drop_raw_non_string_user_texts,
+        drop_unpaired_advisor_blocks, existing_betas, get_api_key, get_auth_header,
+        has_advisor_tool, has_anthropic_credential, is_anthropic_invalid_thinking_block_error,
+        is_anthropic_thinking_binding_mismatch_error, is_anthropic_tool_use_id_pattern_error,
         is_claude_strict_tools_rejection, is_tool_search_used, map_messages,
-        map_messages_rejecting_emptied, merge_beta_headers, minted_oauth_environment,
-        optionally_handle_anthropic_oauth, requires_native_compaction_beta, strip_advisor_blocks,
+        map_messages_rejecting_emptied, merge_beta_headers, messages_with_renamed_tool_use_ids,
+        minted_oauth_environment, optionally_handle_anthropic_oauth,
+        requires_native_compaction_beta, strip_advisor_blocks,
         strip_encrypted_reasoning_blocks_restoring_redacted_data, strip_raw_advisor_blocks,
         strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
         strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
@@ -144,7 +145,7 @@ impl MessagesDialect for AnthropicMessagesConfig {
         request: MessagesRequest,
         options: MessagesShapeOptions,
     ) -> Result<MessagesRequest, Error> {
-        shape_anthropic_messages_request(request, options)
+        shape_anthropic_messages_request_keeping_tool_use_ids(request, options)
     }
 
     fn tool_custom_field(&self, model: &str) -> ToolCustomField {
@@ -171,7 +172,11 @@ impl MessagesDialect for AnthropicMessagesConfig {
         if !serves_anthropic_api_versions(url) {
             return Ok(request);
         }
-        drop_sampling_params_removed_by_requested_version(request, headers, drop_params)
+        drop_sampling_params_removed_by_requested_version(
+            with_sanitized_tool_use_ids(request),
+            headers,
+            drop_params,
+        )
     }
 
     fn default_headers(&self) -> &'static [(&'static str, &'static str)] {
@@ -277,16 +282,24 @@ pub fn should_retry_anthropic_messages_on_http_error(
     if status != 400 {
         return false;
     }
+    if is_anthropic_tool_use_id_pattern_error(error_text)
+        && messages_with_renamed_tool_use_ids(request_body).is_some()
+    {
+        return true;
+    }
     let drops_rejected_strict_tools = context.drops_unsupported_params
         && is_claude_strict_tools_rejection(status, error_text)
         && tools_without_strict(request_body.get("tools")).is_some();
     if drops_rejected_strict_tools {
         return true;
     }
-    let caller_asked_for_this_error =
+    let caller_requested_this_error =
         anthropic_request_errors_on_thinking_binding_mismatch(request_body)
             && is_anthropic_thinking_binding_mismatch_error(error_text);
-    !caller_asked_for_this_error && is_anthropic_invalid_thinking_block_error(error_text)
+    !caller_requested_this_error
+        && is_anthropic_invalid_thinking_block_error(error_text)
+        && strip_thinking_blocks_from_anthropic_messages_request(request_body.clone())
+            != *request_body
 }
 
 pub fn transform_anthropic_messages_request_on_http_error(
@@ -301,6 +314,12 @@ pub fn transform_anthropic_messages_request_on_http_error(
     } else {
         request_body
     };
+    let renamed_messages = (status == 400 && is_anthropic_tool_use_id_pattern_error(error_text))
+        .then(|| messages_with_renamed_tool_use_ids(&body))
+        .flatten();
+    if let (Some(renamed_messages), Value::Object(fields)) = (renamed_messages, &mut body) {
+        fields.insert("messages".to_owned(), Value::Array(renamed_messages));
+    }
     let without_strict = if is_claude_strict_tools_rejection(status, error_text) {
         tools_without_strict(body.get("tools"))
     } else {
@@ -416,7 +435,7 @@ pub(crate) fn transform_messages_request(
     {
         messages
     } else if context.drops_unsupported_params {
-        map_messages(messages, drop_advisor_blocks, drop_raw_advisor_blocks)
+        drop_unpaired_advisor_blocks(messages, &request.model)
     } else {
         map_messages(messages, strip_advisor_blocks, strip_raw_advisor_blocks)
     };
@@ -560,9 +579,9 @@ fn context_management_betas(
     context_management: Option<&Recognized<ContextManagement>>,
 ) -> impl Iterator<Item = AnthropicBeta> {
     let edits = context_management
-        .and_then(Recognized::known)
+        .and_then(Recognized::as_known)
         .and_then(|context_management| context_management.edits.as_ref())
-        .and_then(Recognized::known)
+        .and_then(Recognized::as_known)
         .map(Vec::as_slice)
         .unwrap_or_default();
     let compact = edits.iter().any(is_compact_edit);
@@ -578,7 +597,7 @@ fn uses_structured_output(params: &MessagesOptionalParams) -> bool {
         || params
             .output_config
             .as_ref()
-            .and_then(Recognized::known)
+            .and_then(Recognized::as_known)
             .is_some_and(|config| {
                 config
                     .format
@@ -602,12 +621,12 @@ fn messages_carry_output_config(messages: &[Recognized<Message>]) -> bool {
 }
 
 fn uses_thinking_display_updates(params: &MessagesOptionalParams) -> bool {
-    let display = match params.thinking.as_ref().and_then(Recognized::known) {
+    let display = match params.thinking.as_ref().and_then(Recognized::as_known) {
         Some(ThinkingConfig::Enabled(thinking)) => thinking.display.as_ref(),
         Some(ThinkingConfig::Adaptive(thinking)) => thinking.display.as_ref(),
         _ => None,
     };
-    display.and_then(Recognized::known) == Some(&ThinkingDisplay::Updates)
+    display.and_then(Recognized::as_known) == Some(&ThinkingDisplay::Updates)
 }
 
 /// `AnthropicModelInfo.thinking_betas`: any thinking object carrying `block_binding`.
@@ -1326,6 +1345,55 @@ mod tests {
     }
 
     #[rstest]
+    #[case::other_model_on_a_custom_host_keeps(
+        "kimi-k2",
+        "http://127.0.0.1:8000/v1/messages",
+        "functions.Bash:0"
+    )]
+    #[case::claude_named_model_on_a_custom_host_keeps(
+        "claude-sonnet-4-5",
+        "http://127.0.0.1:8000/v1/messages",
+        "functions.Bash:0"
+    )]
+    #[case::other_model_on_anthropics_api_rewrites("kimi-k2", ANTHROPIC_URL, "functions_Bash_0")]
+    #[case::other_model_on_foundry_rewrites(
+        "my-sonnet",
+        "https://example.services.ai.azure.com/anthropic/v1/messages",
+        "functions_Bash_0"
+    )]
+    fn tool_use_ids_are_rewritten_only_for_upstreams_that_enforce_anthropics_id_pattern(
+        #[case] model: &str,
+        #[case] url: &str,
+        #[case] id: &str,
+    ) {
+        let shaped = ANTHROPIC_MESSAGES_CONFIG
+            .shape_request(
+                request(json!({"model": model, "messages": [
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "functions.Bash:0", "name": "Bash", "input": {}}]},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": "Note.", "id": 5},
+                        {"type": "tool_result", "tool_use_id": "functions.Bash:0", "content": "ok"}
+                    ]}
+                ]})),
+                MessagesShapeOptions::default(),
+            )
+            .unwrap();
+        let sent = ANTHROPIC_MESSAGES_CONFIG
+            .request_body(shaped, &headers(&[]), url, false)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(sent).unwrap()["messages"],
+            json!([
+                {"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Note.", "id": 5},
+                    {"type": "tool_result", "tool_use_id": id, "content": "ok"}
+                ]}
+            ])
+        );
+    }
+
+    #[rstest]
     #[case::sdk_1(&[("anthropic-version", "2023-06-01")])]
     #[case::default_version(&[])]
     #[case::day_before(&[("anthropic-version", "2026-10-20")])]
@@ -1560,31 +1628,57 @@ mod tests {
         json!({"type": "server_tool_use", "id": "srvtoolu_ws", "name": "web_search", "input": {"query": "pools"}})
     }
 
+    #[derive(Clone, Default)]
+    struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl litellm_tracing::Sink for Warnings {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+            *metadata.level() == litellm_tracing::Level::WARN
+        }
+
+        fn emit(&self, record: &litellm_tracing::Record) {
+            self.0.lock().unwrap().push(record.message.clone());
+        }
+    }
+
+    const DROPPED_ONE_ADVISOR_BLOCK: &str = "Dropping 1 advisor block(s) from the message history for model=claude (drop_params=True): their id is not a non-empty string or matches no other advisor block, so the provider would reject them.";
+
     #[rstest]
     #[case::list_id_kept_without_drop_params(
         json!([{"type": "advisor_tool_result", "tool_use_id": ["srvtoolu_1"], "content": "Advice."}]),
         false,
-        json!([{"type": "advisor_tool_result", "tool_use_id": ["srvtoolu_1"], "content": "Advice."}])
+        json!([{"type": "advisor_tool_result", "tool_use_id": ["srvtoolu_1"], "content": "Advice."}]),
+        &[]
     )]
     #[case::list_id_dropped_under_drop_params(
         json!([{"type": "advisor_tool_result", "tool_use_id": ["srvtoolu_1"], "content": "Advice."}]),
         true,
-        json!([])
+        json!([]),
+        &[DROPPED_ONE_ADVISOR_BLOCK]
     )]
     #[case::unmatched_result_kept_without_drop_params(
         json!([{"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2", "content": "Advice."}]),
         false,
-        json!([{"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2", "content": "Advice."}])
+        json!([{"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2", "content": "Advice."}]),
+        &[]
     )]
     #[case::unmatched_result_dropped_under_drop_params(
         json!([{"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2", "content": "Advice."}]),
         true,
-        json!([])
+        json!([]),
+        &[DROPPED_ONE_ADVISOR_BLOCK]
+    )]
+    #[case::paired_result_stripped_without_a_warning_under_drop_params(
+        json!([{"type": "advisor_tool_result", "tool_use_id": "srvtoolu_1", "content": "Advice."}]),
+        true,
+        json!([]),
+        &[]
     )]
     fn advisor_history_left_unpaired_is_dropped_only_under_drop_params(
         #[case] unpaired: Value,
         #[case] drops_unsupported_params: bool,
         #[case] kept: Value,
+        #[case] warned: &[&str],
         unmapped: MessagesModelCapabilities,
     ) {
         let context = MessagesTransformContext {
@@ -1601,8 +1695,14 @@ mod tests {
             {"role": "user", "content": "Build a worker pool."},
             {"role": "assistant", "content": content}
         ]);
-        let transformed = ANTHROPIC_MESSAGES_CONFIG
-            .transform_anthropic_messages_request(request(json!({"messages": history})), &context)
+        let warnings = Warnings::default();
+        let transformed = litellm_tracing::Logger::new(warnings.clone())
+            .scope(|| {
+                ANTHROPIC_MESSAGES_CONFIG.transform_anthropic_messages_request(
+                    request(json!({"messages": history})),
+                    &context,
+                )
+            })
             .unwrap();
         assert_eq!(
             serde_json::to_value(transformed).unwrap()["messages"][1]["content"],
@@ -1614,6 +1714,7 @@ mod tests {
                 .concat()
             )
         );
+        assert_eq!(*warnings.0.lock().unwrap(), warned);
     }
 
     #[rstest]

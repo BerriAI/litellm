@@ -45,7 +45,7 @@ pub(crate) async fn resolve_user<H: AuthHost>(
         email_verified,
     };
     let read = host.resolve_user_identity(&lookup, team_id).await?;
-    let Some(user) = read.user.found() else {
+    let Some(user) = read.user.into_user() else {
         return Err(JwtDenial::UserNotFound {
             user_id: user_id.to_owned(),
         }
@@ -208,7 +208,7 @@ pub(crate) async fn admin_user<H: AuthHost>(
                 upsert: false,
                 email_verified: claims::email_verified(claims),
             };
-            Ok(host.user(&lookup).await?.found())
+            Ok(host.find_user(&lookup).await?.into_user())
         }
     }
 }

@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+    decoded_json,
     extract_reasoning_content,
     handle_invalid_parallel_tool_calls,
     should_convert_tool_call_to_json_mode,
@@ -921,7 +922,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
         ## RESPONSE OBJECT
         try:
-            completion_response: Final[dict[str, object]] = raw_response.json()
+            completion_response: Final = decoded_json(raw_response)
         except Exception as e:
             response_headers: Final = getattr(raw_response, "headers", None)
             raise OpenAIError(
@@ -1078,6 +1079,21 @@ class OpenAIUnknownModelConfig(OpenAIGPTConfig):
 
 
 class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
+    passthrough_top_level_fields: tuple[str, ...] = ()
+
+    def __init__(
+        self,
+        streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse | None,
+        sync_stream: bool,
+        json_mode: bool | None = False,
+        *,
+        passthrough_top_level_fields: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(  # pyright: ignore[reportUnknownMemberType]  # base iterator leaves streaming_response untyped
+            streaming_response=streaming_response, sync_stream=sync_stream, json_mode=json_mode
+        )
+        self.passthrough_top_level_fields = passthrough_top_level_fields
+
     def _map_reasoning_to_reasoning_content(self, choices: list) -> list:
         """
         Map 'reasoning' field to 'reasoning_content' field in delta.
@@ -1138,6 +1154,11 @@ class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
                 "created": chunk.get("created"),
                 "model": chunk.get("model"),
                 "choices": choices,
+                **{
+                    field: chunk[field]
+                    for field in self.passthrough_top_level_fields
+                    if field in chunk and chunk[field] is not None
+                },
             }
             if "usage" in chunk and chunk["usage"] is not None:
                 kwargs["usage"] = chunk["usage"]
