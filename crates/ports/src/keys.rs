@@ -399,6 +399,7 @@ pub struct KeyListFilter {
     /// Shows the deleted keys only.
     pub deleted: bool,
     pub project: Option<ProjectId>,
+    pub team: Option<TeamId>,
     pub owner: Option<UserId>,
 }
 

@@ -512,7 +512,7 @@ async fn list_is_keyset_ordered_and_filtered_in_sql() {
     loop {
         let page = rig
             .admin
-            .list_teams(&boss, false, None, after.clone(), 2)
+            .list_teams(&boss, false, None, None, after.clone(), 2)
             .await
             .unwrap();
         if page.is_empty() {
@@ -561,12 +561,12 @@ async fn list_teams_state_deleted_shows_only_soft_deleted_in_scope() {
         .await
         .unwrap();
     let boss = org_admin(user(&rig, "a@example.test").await, rig.org_a);
-    let deleted = rig.admin.list_teams(&boss, true, None, None, 50).await.unwrap();
+    let deleted = rig.admin.list_teams(&boss, true, None, None, None, 50).await.unwrap();
     assert_eq!(
         deleted.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
         ["doomed"]
     );
-    let live = rig.admin.list_teams(&boss, false, None, None, 50).await.unwrap();
+    let live = rig.admin.list_teams(&boss, false, None, None, None, 50).await.unwrap();
     assert!(live.iter().all(|r| r.name != "doomed"));
     let none = rig
         .admin
@@ -579,11 +579,36 @@ async fn list_teams_state_deleted_shows_only_soft_deleted_in_scope() {
             false,
             None,
             None,
+            None,
             50,
         )
         .await
         .unwrap();
     assert!(none.is_empty(), "a member lists no teams");
+}
+
+#[tokio::test]
+async fn list_teams_org_filter_narrows_within_the_visible_scope() {
+    let rig = rig("tenancy_teams_org_filter").await;
+    let all = rig
+        .admin
+        .list_teams(&rig.root, false, None, None, None, 50)
+        .await
+        .unwrap();
+    let of_a = rig
+        .admin
+        .list_teams(&rig.root, false, None, Some(rig.org_a), None, 50)
+        .await
+        .unwrap();
+    assert!(!of_a.is_empty() && of_a.len() < all.len(), "the filter narrows the platform view");
+    assert!(of_a.iter().all(|t| t.org == rig.org_a));
+    let boss = org_admin(user(&rig, "a@example.test").await, rig.org_a);
+    let foreign = rig
+        .admin
+        .list_teams(&boss, false, None, Some(rig.org_b), None, 50)
+        .await
+        .unwrap();
+    assert!(foreign.is_empty(), "an organization filter never widens the caller's scope");
 }
 
 #[tokio::test]
@@ -832,7 +857,7 @@ async fn a_project_admin_lists_its_project_and_not_the_teams_other_projects() {
     );
     assert!(
         rig.admin
-            .list_teams(&lead, false, None, None, 50)
+            .list_teams(&lead, false, None, None, None, 50)
             .await
             .unwrap()
             .is_empty()
@@ -876,13 +901,13 @@ async fn team_list_filters_by_name_substring_inside_the_visible_scope() {
     };
     let ops = rig
         .admin
-        .list_teams(&rig.root, false, Some("OPS".into()), None, 50)
+        .list_teams(&rig.root, false, Some("OPS".into()), None, None, 50)
         .await
         .unwrap();
     assert_eq!(names(ops), ["Alpha Ops", "beta-ops"], "case-insensitive substring");
     let none = rig
         .admin
-        .list_teams(&rig.root, false, Some("zzz".into()), None, 50)
+        .list_teams(&rig.root, false, Some("zzz".into()), None, None, 50)
         .await
         .unwrap();
     assert!(none.is_empty());
