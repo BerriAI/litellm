@@ -1490,7 +1490,7 @@ async fn a_failed_attempt_on_a_billed_answer_counts_its_tokens_with_its_request(
     .unwrap();
     let mut failure = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
     failure.uncounted_request = uncounted_request;
-    failure.answered_tokens = 1110;
+    failure.billed_response_tokens = 1110;
     let host = Arc::new(ScriptedHost::failing("primary", vec![failure]));
     let router = router(config, json!({"num_retries": 0}), host.clone());
     let _ = router.call(Op::from("aimage_generation"), request()).await;
