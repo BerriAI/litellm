@@ -214,5 +214,9 @@ Single phase or pinned, no change (decided from the code):
 - `session/realtime.rs:500` (`live_wire`): reads the snapshot only to pick the realtime wire of a
   group from its deployments' providers; it prices nothing.
 - `session/ws_responses.rs:214` (`fix_model`): resolves the model and admits the session permit
-  with `session_plan` (no bound); it prices nothing. Each turn of that socket is its own call
-  through the inference pipeline, which freezes its own snapshot, version and anchor at the turn.
+  with `session_plan` (no bound); it prices nothing.
+- ws_responses turns, read from the code: every turn is `CallPipeline::run` (`ws_responses.rs:362-376`),
+  which freezes the snapshot at `inference/pipeline.rs:530`, the version at `:612` and the anchor at
+  `:632`, bounds under them (`:650`) and settles from the same `Frozen` (`attempt.rs:1136`, anchor
+  `f.frozen.priced_at`). A turn is one admission and one settlement; no turn reads a later snapshot,
+  and the permit release at `ws_responses.rs:477-494` settles with no items, so nothing is priced.
