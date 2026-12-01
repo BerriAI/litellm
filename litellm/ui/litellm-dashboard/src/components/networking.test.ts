@@ -1265,6 +1265,26 @@ describe("uploadClaudeCodeSkill", () => {
   });
 });
 
+describe("applyGuardrail", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("sends the attached image with the text to the guardrail endpoint", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json({ response_text: "" }));
+    vi.stubGlobal("fetch", fetch);
+    const image = "data:image/png;base64,Y2F0";
+
+    await Networking.applyGuardrail("token", "bedrock-image-guardrail", "Is this safe?", null, null, null, [image]);
+
+    const [url, init] = fetch.mock.calls[0];
+    expect(String(url)).toMatch(/\/guardrails\/apply_guardrail$/);
+    expect(JSON.parse(init?.body as string)).toEqual({
+      guardrail_name: "bedrock-image-guardrail",
+      text: "Is this safe?",
+      images: [image],
+    });
+  });
+});
+
 describe("modelPatchUpdateCall", () => {
   const originalFetch = global.fetch;
 

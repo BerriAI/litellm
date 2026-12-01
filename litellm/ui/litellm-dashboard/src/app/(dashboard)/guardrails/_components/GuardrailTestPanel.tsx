@@ -39,6 +39,7 @@ export function GuardrailTestPanel({
   const [metadataError, setMetadataError] = useState<string | null>(null);
   const [image, setImage] = useState<{ name: string; dataUri: string } | null>(null);
   const [imageError, setImageError] = useState<string | null>(null);
+  const [isReadingImage, setIsReadingImage] = useState(false);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const imageInputId = useId();
 
@@ -63,6 +64,7 @@ export function GuardrailTestPanel({
     if (!file) {
       return;
     }
+    setImage(null);
     const problem = guardrailTestImageProblem(file);
     if (problem) {
       setImageError(
@@ -72,16 +74,24 @@ export function GuardrailTestPanel({
       );
       return;
     }
+    setIsReadingImage(true);
     try {
       setImage({ name: file.name, dataUri: await convertImageToBase64(file) });
       setImageError(null);
     } catch {
       setImageError(t("guardrails.testPanel.errors.imageUnreadable"));
+    } finally {
+      setIsReadingImage(false);
     }
   };
 
+  const hasInput = inputText.trim() !== "" || image !== null;
+
   const handleSubmit = () => {
-    if (!inputText.trim() && !image) {
+    if (isReadingImage) {
+      return;
+    }
+    if (!hasInput) {
       toast.fromError(t("guardrails.testPanel.toast.emptyText"));
       return;
     }
@@ -262,7 +272,13 @@ export function GuardrailTestPanel({
                 </Button>
               </div>
             ) : (
-              <Button type="button" size="sm" variant="secondary" onClick={() => imageInputRef.current?.click()}>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                onClick={() => imageInputRef.current?.click()}
+                disabled={isReadingImage}
+              >
                 <ImagePlus />
                 {t("guardrails.testPanel.attachImage")}
               </Button>
@@ -303,7 +319,7 @@ export function GuardrailTestPanel({
           <div className="pt-2">
             <Button
               onClick={handleSubmit}
-              disabled={(!inputText.trim() && !image) || isLoading}
+              disabled={!hasInput || isReadingImage || isLoading}
               aria-busy={isLoading}
               className="w-full"
             >
