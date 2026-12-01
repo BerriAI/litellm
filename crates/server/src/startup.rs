@@ -333,6 +333,9 @@ async fn run_billing_import(
         };
         fail(POSTGRES, exit, kind)(error)
     })?;
+    // The partitions of this month and the coming ones, so no record lands in the DEFAULT
+    // partition; a record of an earlier month needs the partition the restored database has.
+    ensure_partitions(&pools, cfg.billing.partition_lock_timeout).await?;
     let import = BillingImport::new(
         PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
         PgIdempotencyRepo::new(&pools),

@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{CatalogVersionId, OrgId, TeamId};
-use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::ids::{from_uuid, to_uuid};
 use litellm_test_suite::billing::StopAfter;
 use litellm_test_suite::dist_dir;
 use litellm_test_suite::server::run;
+use litellm_test_suite::tenant::TenantFixture;
 use serial_test::serial;
 use ulid::Ulid;
 
@@ -20,7 +21,7 @@ use super::p3_wiring::{Live, Setup};
 use super::{Fixture, STARTUP, is_step, readiness, set, str_field};
 use crate::app::admin::billing_import::contract_record;
 use crate::app::billing::crash::Probe;
-use crate::infra_postgres::billing::Ledger;
+use crate::infra_postgres::billing::{Ledger, activate_embedded_catalog};
 
 fn maintenance_on(config: &mut toml::Table) {
     set(config, "billing.maintenance", toml::Value::Boolean(true));
@@ -171,19 +172,27 @@ async fn leaving_maintenance_resumes_admission() {
     assert!(operation_count(live.pool()).await >= 1);
 }
 
-/// Writes the case's configuration and a one-record import file; their paths.
-fn cli_files(case: &str, config: &toml::Table) -> (PathBuf, PathBuf) {
+/// Writes the case's configuration and a one-record import file; their paths. The record is of
+/// `tenant` under `price` when given, otherwise of rows this database does not have.
+fn cli_files(
+    case: &str,
+    config: &toml::Table,
+    tenant: Option<(OrgId, TeamId, PriceVersion)>,
+) -> (PathBuf, PathBuf) {
     let dir = dist_dir(case).unwrap();
     let config_path = dir.join("litellm.toml");
     std::fs::write(&config_path, toml::to_string(config).unwrap()).unwrap();
-    let record = contract_record(
-        OrgId::new(Ulid::new()),
-        TeamId::new(Ulid::new()),
-        PriceVersion {
-            catalog: CatalogVersionId::new(Ulid::new()),
-            overrides: OverridesRevision(0),
-        },
-    );
+    let (org, team, price) = tenant.unwrap_or_else(|| {
+        (
+            OrgId::new(Ulid::new()),
+            TeamId::new(Ulid::new()),
+            PriceVersion {
+                catalog: CatalogVersionId::new(Ulid::new()),
+                overrides: OverridesRevision(0),
+            },
+        )
+    });
+    let record = contract_record(org, team, price);
     let file = dir.join("import.jsonl");
     std::fs::write(
         &file,
@@ -223,7 +232,7 @@ fn output_text(out: &Output) -> String {
 #[serial(pg_heavy)]
 async fn cli_import_is_refused_outside_maintenance_mode() {
     let fx = Fixture::new("server_p10_import_cli_live");
-    let (config, file) = cli_files("server_p10_import_cli_live", &fx.config());
+    let (config, file) = cli_files("server_p10_import_cli_live", &fx.config(), None);
     let out = run_cli(&fx, &config, &file, "root@example.test");
     assert_eq!(out.status.code(), Some(2), "{}", output_text(&out));
     assert!(
@@ -247,7 +256,7 @@ async fn cli_requires_an_active_platform_admin_actor() {
     .unwrap();
     let mut config = fx.config();
     maintenance_on(&mut config);
-    let (config, file) = cli_files("server_p10_import_cli_actor", &config);
+    let (config, file) = cli_files("server_p10_import_cli_actor", &config, None);
     for actor in ["nobody@example.test", "bill@example.test"] {
         let out = run_cli(&fx, &config, &file, actor);
         assert_eq!(out.status.code(), Some(1), "{actor}: {}", output_text(&out));
@@ -258,5 +267,83 @@ async fn cli_requires_an_active_platform_admin_actor() {
         );
     }
     assert_eq!(operation_count(&pool).await, 0);
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn cli_imports_a_file_in_maintenance_and_a_second_run_changes_nothing() {
+    let case = "server_p10_import_cli_twice";
+    let fx = Fixture::new(case);
+    let catalog = activate_embedded_catalog(&fx.db).await;
+    let pool = fx.db.pool().await.unwrap();
+    let tenant = TenantFixture::insert_org_team_key(&pool).await.unwrap();
+    sqlx::query!(
+        "INSERT INTO users (id, email, platform_role) VALUES ($1, 'root@example.test', 'platform_admin')",
+        to_uuid(Ulid::new())
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut config = fx.config();
+    maintenance_on(&mut config);
+    let price = PriceVersion {
+        catalog: CatalogVersionId::new(from_uuid(catalog)),
+        overrides: OverridesRevision(0),
+    };
+    let (config, file) = cli_files(
+        case,
+        &config,
+        Some((OrgId::new(tenant.org), TeamId::new(tenant.team), price)),
+    );
+
+    let first = run_cli(&fx, &config, &file, "root@example.test");
+    assert_eq!(first.status.code(), Some(0), "{}", output_text(&first));
+    assert!(
+        String::from_utf8_lossy(&first.stdout).contains(r#""status":"imported""#),
+        "{}",
+        output_text(&first)
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    let spend = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM spend_events"#)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let outbox =
+        sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM event_outbox WHERE kind = 'usage'"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let rollup_cost =
+        sqlx::query_scalar!(r#"SELECT COALESCE(sum(cost), 0) AS "c!" FROM spend_rollups"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((spend, outbox), (1, 1));
+
+    let second = run_cli(&fx, &config, &file, "root@example.test");
+    assert_eq!(second.status.code(), Some(0), "{}", output_text(&second));
+    assert!(
+        String::from_utf8_lossy(&second.stdout).contains(r#""status":"already_imported""#),
+        "{}",
+        output_text(&second)
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    let spend_after = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM spend_events"#)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let outbox_after =
+        sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM event_outbox WHERE kind = 'usage'"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let rollup_after =
+        sqlx::query_scalar!(r#"SELECT COALESCE(sum(cost), 0) AS "c!" FROM spend_rollups"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((spend_after, outbox_after), (1, 1));
+    assert_eq!(rollup_after, rollup_cost);
     pool.close().await;
 }
