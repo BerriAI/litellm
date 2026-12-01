@@ -2606,7 +2606,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         native_finish_reason: Final = candidate.get("finishReason")
         choice: Final = StreamingChoices(
             finish_reason=VertexGeminiConfig._check_finish_reason(chat_completion_message, native_finish_reason)
-            if native_finish_reason
+            if _names_its_finish(candidate)
             else None,
             index=candidate.get("index", idx),
             delta=Delta(

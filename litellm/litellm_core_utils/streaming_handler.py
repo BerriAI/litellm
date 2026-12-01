@@ -24,6 +24,7 @@ from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_param
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_items
 from litellm.litellm_core_utils.model_response_utils import (
     is_model_response_stream_empty,
 )
@@ -111,6 +112,19 @@ def _upstream_first_choice(upstream_chunk: object) -> BaseModel | None:
             return first_choice
         case _:
             return None
+
+
+def _choice_index(choice: object) -> int | None:
+    index: Final[object] = getattr(choice, "index", None)
+    return index if isinstance(index, int) else None
+
+
+def _names_a_finish(choice: object) -> bool:
+    return getattr(choice, "finish_reason", None) is not None
+
+
+def _choice_indices(choices: Iterable[object]) -> frozenset[int]:
+    return frozenset(index for index in map(_choice_index, choices) if index is not None)
 
 
 def _response_choice_index(response_obj: Mapping[str, object]) -> int:
@@ -332,7 +346,8 @@ class CustomStreamWrapper:
         self._provider_response_model: str | None = None
         self.received_finish_reason: str | None = None
         self.intermittent_finish_reason: str | None = None  # finish reasons that show up mid-stream
-        self.received_any_finish_reason: bool = False
+        self.streamed_choice_indices: frozenset[int] = frozenset()
+        self.finished_choice_indices: frozenset[int] = frozenset()
         self.special_tokens = [
             "<|assistant|>",
             "<|system|>",
@@ -1535,7 +1550,7 @@ class CustomStreamWrapper:
                 return _ProviderChunkEarlyReturn(None)
             completion_obj["content"] = response_obj["text"]
             self.intermittent_finish_reason = response_obj.get("finish_reason", None)
-            self.received_any_finish_reason |= response_obj["finish_reason"] is not None
+            self._record_streamed_choices(chunk)
             if response_obj["is_finished"]:
                 if response_obj["finish_reason"] == "error":
                     raise Exception(
@@ -2038,7 +2053,7 @@ class CustomStreamWrapper:
                 ):
                     chunk = self.completion_stream
                 else:
-                    chunk = next(self.completion_stream)
+                    chunk = self._next_sync_chunk()
                 if chunk is not None and chunk != b"":
                     print_verbose(
                         f"PROCESSED CHUNK PRE CHUNK CREATOR: {chunk.decode('utf-8', errors='replace') if isinstance(chunk, bytes) else chunk}; custom_llm_provider: {self.custom_llm_provider}"
@@ -2365,7 +2380,7 @@ class CustomStreamWrapper:
             await self.aclose()
             self._handle_stream_fallback_error(e)
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
-            if self.received_finish_reason is None and not self.received_any_finish_reason:
+            if not self._upstream_finished_every_choice():
                 await self.aclose()
                 self._log_stream_failure_and_raise(e)
             return await self._finalize_completed_stream(cache_hit=cache_hit)
@@ -2482,6 +2497,24 @@ class CustomStreamWrapper:
             # cleaned up on the next __anext__() call; one that stops here
             # relies on aclose() or the best-effort __del__ guard.
             return processed_chunk
+
+    def _record_streamed_choices(self, upstream_chunk: object) -> None:
+        choices: Final = object_items(getattr(upstream_chunk, "choices", None))
+        self.streamed_choice_indices = self.streamed_choice_indices | _choice_indices(choices)
+        self.finished_choice_indices = self.finished_choice_indices | _choice_indices(filter(_names_a_finish, choices))
+
+    def _upstream_finished_every_choice(self) -> bool:
+        return self.received_finish_reason is not None or (
+            bool(self.finished_choice_indices) and self.streamed_choice_indices.issubset(self.finished_choice_indices)
+        )
+
+    def _next_sync_chunk(self) -> object:
+        try:
+            return next(self.completion_stream)
+        except (httpx.ReadError, httpx.RemoteProtocolError) as e:
+            if not self._upstream_finished_every_choice():
+                raise
+            raise StopIteration from e
 
     def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
         surfaced_error: Final = self._surfaced_error(e)

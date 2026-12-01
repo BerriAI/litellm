@@ -5829,22 +5829,69 @@ _GEMINI_FINISH_EVENT: Final = {
     "candidates": [{"content": {"parts": [{"text": "\n3"}], "role": "model"}, "finishReason": "STOP", "index": 0}],
     "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 5, "totalTokenCount": 14},
 }
+_GEMINI_UNSPECIFIED_FINISH_EVENT: Final = {
+    "candidates": [
+        {
+            "content": {"parts": [{"text": "\n3"}], "role": "model"},
+            "finishReason": "FINISH_REASON_UNSPECIFIED",
+            "index": 0,
+        }
+    ]
+}
+
+_GEMINI_STREAM_REQUEST: Final = httpx.Request(
+    "POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent"
+)
+
+
+def _gemini_candidate(index: int, text: str, finish_reason: str | None) -> Mapping[str, object]:
+    return {
+        "content": {"parts": [{"text": text}], "role": "model"},
+        "index": index,
+        **({"finishReason": finish_reason} if finish_reason is not None else {}),
+    }
+
+
+_GEMINI_TWO_CANDIDATES_TEXT_EVENT: Final = {
+    "candidates": [_gemini_candidate(0, "A1", None), _gemini_candidate(1, "B1", None)]
+}
+_GEMINI_FIRST_OF_TWO_CANDIDATES_FINISH_EVENT: Final = {
+    "candidates": [_gemini_candidate(0, "A2", "STOP"), _gemini_candidate(1, "B2", None)]
+}
+_GEMINI_ONLY_FIRST_CANDIDATE_FINISH_EVENT: Final = {"candidates": [_gemini_candidate(0, "A2", "STOP")]}
+_GEMINI_ONLY_SECOND_CANDIDATE_FINISH_EVENT: Final = {"candidates": [_gemini_candidate(1, "B3", "STOP")]}
+_GEMINI_BOTH_OF_TWO_CANDIDATES_FINISH_EVENT: Final = {
+    "candidates": [_gemini_candidate(0, "A2", "STOP"), _gemini_candidate(1, "B2", "STOP")]
+}
 
 
 async def _sse_lines_then_connection_reset(events: Sequence[Mapping[str, object]]) -> AsyncIterator[str]:
     for event in events:
         yield f"data: {json.dumps(event)}"
-    raise httpx.ReadError("Response payload is not completed")
+    raise httpx.ReadError("Response payload is not completed", request=_GEMINI_STREAM_REQUEST)
 
 
-def _gemini_stream_cut_after(events: Sequence[Mapping[str, object]], logging_obj: Logging) -> CustomStreamWrapper:
+def _sse_lines_then_peer_closed(events: Sequence[Mapping[str, object]]) -> Iterator[str]:
+    for event in events:
+        yield f"data: {json.dumps(event)}"
+    raise httpx.RemoteProtocolError(
+        "peer closed connection without sending complete message body", request=_GEMINI_STREAM_REQUEST
+    )
+
+
+def _gemini_stream_cut_after(
+    events: Sequence[Mapping[str, object]], logging_obj: Logging, sync_stream: bool = False
+) -> CustomStreamWrapper:
     logging_obj.update_environment_variables(
         model="gemini-3.8-flash", user=None, optional_params={}, litellm_params={"litellm_call_id": "gemini-cut"}
     )
+    iterator: Final = GeminiModelResponseIterator(
+        streaming_response=_sse_lines_then_peer_closed(events) if sync_stream else _sse_lines_then_connection_reset(events),
+        sync_stream=sync_stream,
+        logging_obj=logging_obj,
+    )
     return CustomStreamWrapper(
-        completion_stream=GeminiModelResponseIterator(
-            streaming_response=_sse_lines_then_connection_reset(events), sync_stream=False, logging_obj=logging_obj
-        ),
+        completion_stream=iter(iterator) if sync_stream else iterator,
         model="gemini-3.8-flash",
         custom_llm_provider="gemini",
         logging_obj=logging_obj,
@@ -5859,11 +5906,81 @@ async def test_gemini_stream_reset_after_its_finish_reason_event_ends_with_stop(
     assert [c.choices[0].finish_reason for c in received if c.choices and c.choices[0].finish_reason] == ["stop"]
 
 
+def test_sync_gemini_stream_closed_after_its_finish_reason_event_ends_with_stop(logging_obj: Logging) -> None:
+    wrapper: Final = _gemini_stream_cut_after((_GEMINI_TEXT_EVENT, _GEMINI_FINISH_EVENT), logging_obj, sync_stream=True)
+
+    received: Final = list(wrapper)
+
+    assert "".join(c.choices[0].delta.content or "" for c in received if c.choices) == "1\n2\n3"
+    assert [c.choices[0].finish_reason for c in received if c.choices and c.choices[0].finish_reason] == ["stop"]
+
+
+_UNFINISHED_GEMINI_STREAMS: Final = (
+    pytest.param((), id="before-any-event"),
+    pytest.param((_GEMINI_TEXT_EVENT,), id="before-any-finish"),
+    pytest.param((_GEMINI_TEXT_EVENT, _GEMINI_UNSPECIFIED_FINISH_EVENT), id="unspecified-finish"),
+    pytest.param(
+        (_GEMINI_TWO_CANDIDATES_TEXT_EVENT, _GEMINI_FIRST_OF_TWO_CANDIDATES_FINISH_EVENT),
+        id="second-candidate-unfinished",
+    ),
+    pytest.param(
+        (_GEMINI_TWO_CANDIDATES_TEXT_EVENT, _GEMINI_ONLY_FIRST_CANDIDATE_FINISH_EVENT),
+        id="second-candidate-silent-at-cut",
+    ),
+)
+
+
 @pytest.mark.asyncio
-async def test_gemini_stream_reset_before_its_finish_reason_event_still_fails(logging_obj: Logging) -> None:
-    wrapper: Final = _gemini_stream_cut_after((_GEMINI_TEXT_EVENT,), logging_obj)
-    with pytest.raises(MidStreamFallbackError):
+@pytest.mark.parametrize("events", _UNFINISHED_GEMINI_STREAMS)
+async def test_gemini_stream_reset_before_every_candidate_finishes_still_fails(
+    events: Sequence[Mapping[str, object]], logging_obj: Logging
+) -> None:
+    wrapper: Final = _gemini_stream_cut_after(events, logging_obj)
+
+    with pytest.raises(MidStreamFallbackError, match="Response payload is not completed"):
         _ = [chunk async for chunk in wrapper]
+
+
+@pytest.mark.parametrize("events", _UNFINISHED_GEMINI_STREAMS)
+def test_sync_gemini_stream_closed_before_every_candidate_finishes_still_fails(
+    events: Sequence[Mapping[str, object]], logging_obj: Logging
+) -> None:
+    wrapper: Final = _gemini_stream_cut_after(events, logging_obj, sync_stream=True)
+
+    with pytest.raises(MidStreamFallbackError, match="peer closed connection"):
+        _ = list(wrapper)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("events", "contents"),
+    (
+        pytest.param(
+            (_GEMINI_TWO_CANDIDATES_TEXT_EVENT, _GEMINI_BOTH_OF_TWO_CANDIDATES_FINISH_EVENT),
+            {0: "A1A2", 1: "B1B2"},
+            id="same-event",
+        ),
+        pytest.param(
+            (
+                _GEMINI_TWO_CANDIDATES_TEXT_EVENT,
+                _GEMINI_FIRST_OF_TWO_CANDIDATES_FINISH_EVENT,
+                _GEMINI_ONLY_SECOND_CANDIDATE_FINISH_EVENT,
+            ),
+            {0: "A1A2", 1: "B1B2B3"},
+            id="separate-events",
+        ),
+    ),
+)
+async def test_gemini_stream_reset_after_both_candidates_finish_ends_cleanly(
+    events: Sequence[Mapping[str, object]], contents: Mapping[int, str], logging_obj: Logging
+) -> None:
+    wrapper: Final = _gemini_stream_cut_after(events, logging_obj)
+
+    received: Final = [chunk async for chunk in wrapper]
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in received))
+    assert {index: "".join(c.delta.content or "" for c in choices if c.index == index) for index in (0, 1)} == contents
+    assert received[-1].choices[0].finish_reason == "stop"
 
 
 def test_openai_custom_tool_call_stream_deltas_survive_conversion(logging_obj: Logging):
