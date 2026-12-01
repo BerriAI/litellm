@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
-use super::{created, no_content, ok, path_id};
+use super::{created, no_content, ok, path_id, shape};
 use crate::session::PublicEdge;
 
 fn unprocessable(code: &'static str, message: &str) -> AdminError {
@@ -89,48 +89,55 @@ fn license_required(feature: FeatureId) -> AdminError {
     AdminError::license_required(feature)
 }
 
-fn policy_json(record: &PolicyRecord) -> Value {
+fn policy_view(record: &PolicyRecord) -> PolicyView {
     let row = &record.row;
-    json!({
-        "id": row.id,
-        "owner_org_id": row.owner_org,
-        "name": row.name,
-        "version_no": row.version_no,
-        "status": row.status.as_str(),
-        "parent_version_id": record.parent_version,
-        "inherit": row.inherit,
-        "description": record.description,
-        "guardrails_add": row.add,
-        "guardrails_remove": row.remove,
-        "condition": record.condition,
-        "pipeline": record.pipeline,
-        "created_at": record.created_at.to_string(),
-        "updated_at": record.updated_at.to_string(),
-        "version": row.version,
-    })
+    PolicyView {
+        id: row.id.to_string(),
+        owner_org_id: row.owner_org.map(|org| org.to_string()),
+        name: row.name.clone(),
+        version_no: row.version_no,
+        status: row.status.as_str().to_owned(),
+        parent_version_id: record.parent_version.map(|parent| parent.to_string()),
+        inherit: row.inherit.clone(),
+        description: record.description.clone(),
+        guardrails_add: row.add.clone(),
+        guardrails_remove: row.remove.clone(),
+        condition: record.condition.clone(),
+        pipeline: record.pipeline.clone(),
+        created_at: record.created_at.to_string(),
+        updated_at: record.updated_at.to_string(),
+        version: row.version,
+    }
+}
+
+fn policy_json(record: &PolicyRecord) -> Value {
+    shape(&policy_view(record))
 }
 
 fn saved_json(saved: &Saved) -> Value {
-    json!({"policy": policy_json(&saved.record), "warnings": saved.warnings})
+    shape(&PolicySavedReply {
+        policy: policy_view(&saved.record),
+        warnings: saved.warnings.clone(),
+    })
 }
 
 fn attachment_json(record: &AttachmentRecord) -> Value {
     let row = &record.row;
-    json!({
-        "id": record.id,
-        "owner_org_id": row.owner_org,
-        "policy": row.policy,
-        "scope": row.global.then_some("*"),
-        "teams": row.teams,
-        "keys": row.keys,
-        "models": row.models,
-        "tags": row.tags,
-        "priority": row.priority,
-        "is_default": row.is_default,
-        "scope_org_ids": row.scope_orgs,
-        "created_at": record.created_at.to_string(),
-        "updated_at": record.updated_at.to_string(),
-        "version": record.version,
+    shape(&PolicyAttachmentView {
+        id: record.id.to_string(),
+        owner_org_id: row.owner_org.map(|org| org.to_string()),
+        policy: row.policy.clone(),
+        scope: row.global.then_some("*".to_owned()),
+        teams: row.teams.clone(),
+        keys: row.keys.clone(),
+        models: row.models.clone(),
+        tags: row.tags.clone(),
+        priority: row.priority,
+        is_default: row.is_default,
+        scope_org_ids: row.scope_orgs.iter().map(ToString::to_string).collect(),
+        created_at: record.created_at.to_string(),
+        updated_at: record.updated_at.to_string(),
+        version: record.version,
     })
 }
 
@@ -537,10 +544,10 @@ where
             body.days.unwrap_or(7),
         )
         .await?;
-    Ok(ok(&json!({
-        "affected_requests": impact.requests,
-        "affected_shapes": impact.shapes,
-        "truncated": impact.truncated,
+    Ok(ok(&shape(&AttachmentImpactReply {
+        affected_requests: impact.requests,
+        affected_shapes: impact.shapes,
+        truncated: impact.truncated,
     })))
 }
 
@@ -613,7 +620,7 @@ where
 {
     let id: H = path_id(&id)?;
     let names = st.service.get(&caller.actor, id.holder()).await?;
-    Ok(ok(&json!({"policies": names})))
+    Ok(ok(&shape(&PolicyBindingReply { policies: names })))
 }
 
 async fn set_binding<Au, B, H>(
@@ -660,10 +667,14 @@ where
 }
 
 fn comparison_json(comparison: &Comparison) -> Value {
-    json!({
-        "a": policy_json(&comparison.left),
-        "b": policy_json(&comparison.right),
-        "changed_fields": comparison.changed,
+    shape(&PolicyComparisonReply {
+        a: policy_view(&comparison.left),
+        b: policy_view(&comparison.right),
+        changed_fields: comparison
+            .changed
+            .iter()
+            .map(|field| (*field).to_owned())
+            .collect(),
     })
 }
 
@@ -682,9 +693,9 @@ where
 }
 
 fn resolved_json(resolved: &ResolvedVersion) -> Value {
-    json!({
-        "resolved_guardrails": resolved.guardrails,
-        "inheritance_chain": resolved.chain,
+    shape(&PolicyResolvedReply {
+        resolved_guardrails: resolved.guardrails.clone(),
+        inheritance_chain: resolved.chain.clone(),
     })
 }
 
@@ -701,19 +712,19 @@ where
 }
 
 fn overview_json(overview: &Overview) -> Value {
-    json!({
-        "versions": {
-            "draft": overview.versions.draft,
-            "published": overview.versions.published,
-            "production": overview.versions.production,
+    shape(&PolicyOverviewReply {
+        versions: PolicyStatusCounts {
+            draft: overview.versions.draft,
+            published: overview.versions.published,
+            production: overview.versions.production,
         },
-        "attachments": overview.attachments,
-        "global_attachments": overview.global_attachments,
-        "direct_attachments": {
-            "keys": overview.direct.keys,
-            "teams": overview.direct.teams,
-            "projects": overview.direct.projects,
-            "users": overview.direct.users,
+        attachments: overview.attachments,
+        global_attachments: overview.global_attachments,
+        direct_attachments: PolicyDirectAttachments {
+            keys: overview.direct.keys,
+            teams: overview.direct.teams,
+            projects: overview.direct.projects,
+            users: overview.direct.users,
         },
     })
 }
@@ -771,17 +782,17 @@ where
 }
 
 fn preview_json(preview: &Preview) -> Value {
-    json!({
-        "matching_policies": preview
+    shape(&PolicyPreviewReply {
+        matching_policies: preview
             .policies
             .iter()
-            .map(|policy| json!({
-                "policy": policy.name,
-                "matched_via": policy.via,
-                "guardrails": policy.guardrails,
-            }))
-            .collect::<Vec<_>>(),
-        "resolved_guardrails": preview.guardrails,
+            .map(|policy| MatchingPolicyView {
+                policy: policy.name.clone(),
+                matched_via: policy.via.clone(),
+                guardrails: policy.guardrails.clone(),
+            })
+            .collect(),
+        resolved_guardrails: preview.guardrails.clone(),
     })
 }
 
@@ -810,14 +821,17 @@ async fn resolve<Au: AdminAuthority, S: PolicyPreviewFlows>(
 }
 
 fn dry_run_json(run: &DryRun) -> Value {
-    json!({
-        "terminal_action": run.terminal,
-        "message": run.message,
-        "step_results": run
+    shape(&PipelineDryRunReply {
+        terminal_action: run.terminal.to_owned(),
+        message: run.message.clone(),
+        step_results: run
             .steps
             .iter()
-            .map(|step| json!({"step": step.step, "result": step.result.name()}))
-            .collect::<Vec<_>>(),
+            .map(|step| PipelineStepView {
+                step: step.step.clone(),
+                result: step.result.name().to_owned(),
+            })
+            .collect(),
     })
 }
 

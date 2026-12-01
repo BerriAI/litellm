@@ -24,7 +24,7 @@ use super::error::AdminError;
 use super::extract::{
     AdminAuthority, AdminCaller, Group, IdempotencyKey, IfMatch, Page, json_body,
 };
-use super::{created, no_content, ok, path_id};
+use super::{created, no_content, ok, path_id, shape};
 use crate::session::PublicEdge;
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
@@ -125,32 +125,40 @@ impl From<PromptError> for AdminError {
     }
 }
 
+fn prompt_view(prompt: &Prompt) -> PromptView {
+    PromptView {
+        id: prompt.id.to_string(),
+        owner_org_id: prompt.owner_org.map(|org| org.to_string()),
+        name: prompt.name.clone(),
+        source_kind: prompt.source_kind.as_str().to_owned(),
+        description: prompt.description.clone(),
+        managed_by: prompt.managed_by_seed.then_some("seed".to_owned()),
+        created_at: prompt.created_at.to_string(),
+        updated_at: prompt.updated_at.to_string(),
+        version: prompt.version,
+    }
+}
+
 fn prompt_json(prompt: &Prompt) -> Value {
-    json!({
-        "id": prompt.id,
-        "owner_org_id": prompt.owner_org,
-        "name": prompt.name,
-        "source_kind": prompt.source_kind.as_str(),
-        "description": prompt.description,
-        "managed_by": prompt.managed_by_seed.then_some("seed"),
-        "created_at": prompt.created_at.to_string(),
-        "updated_at": prompt.updated_at.to_string(),
-        "version": prompt.version,
-    })
+    shape(&prompt_view(prompt))
+}
+
+fn version_view(version: &PromptVersion) -> PromptVersionView {
+    PromptVersionView {
+        id: version.id.to_string(),
+        prompt_id: version.prompt.to_string(),
+        environment: shape(&version.environment),
+        version: version.version_no,
+        template: Some(version.template.to_value()),
+        content_hash: shape(&version.content_hash),
+        origin: version.origin.as_str().to_owned(),
+        created_by: shape(&version.created_by),
+        created_at: version.created_at.to_string(),
+    }
 }
 
 fn version_json(version: &PromptVersion) -> Value {
-    json!({
-        "id": version.id,
-        "prompt_id": version.prompt,
-        "environment": version.environment,
-        "version": version.version_no,
-        "template": version.template.to_value(),
-        "content_hash": version.content_hash,
-        "origin": version.origin.as_str(),
-        "created_by": version.created_by,
-        "created_at": version.created_at.to_string(),
-    })
+    shape(&version_view(version))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -262,9 +270,9 @@ async fn create<Au: AdminAuthority, S: PromptFlows>(
         request_sha256: digest,
     });
     let outcome = st.service.create(&caller.actor, request, key).await?;
-    let reply = json!({
-        "prompt": prompt_json(&outcome.prompt),
-        "version": version_json(&outcome.version),
+    let reply = shape(&PromptCreatedReply {
+        prompt: prompt_view(&outcome.prompt),
+        version: Some(version_view(&outcome.version)),
     });
     if outcome.replayed {
         Ok(ok(&reply))
@@ -310,9 +318,10 @@ async fn create_sourced<Au: AdminAuthority, S: PromptFlows>(
             },
         )
         .await?;
-    Ok(created(
-        &json!({"prompt": prompt_json(&prompt), "version": Value::Null}),
-    ))
+    Ok(created(&shape(&PromptCreatedReply {
+        prompt: prompt_view(&prompt),
+        version: None,
+    })))
 }
 
 async fn read<Au: AdminAuthority, S: PromptFlows>(
@@ -436,10 +445,10 @@ pub(crate) struct TestBody {
 }
 
 fn test_json(request: &TestRequest) -> Value {
-    json!({
-        "model": request.model,
-        "messages": request.messages,
-        "params": request.params,
+    shape(&PromptTestReply {
+        model: shape(&request.model),
+        messages: shape(&request.messages),
+        params: shape(&request.params),
     })
 }
 
@@ -476,7 +485,9 @@ async fn convert<Au: AdminAuthority, S: PromptFlows>(
     let (parts, body) = req.into_parts();
     let body: ConvertBody = json_body(&parts.headers, body).await?;
     let template = st.service.convert_dotprompt(&body.dotprompt)?;
-    Ok(ok(&json!({"template": template.to_value()})))
+    Ok(ok(&shape(&PromptConvertReply {
+        template: template.to_value(),
+    })))
 }
 
 /// A prompt of the registry; `managed_by` is `seed` for one the seed import owns.
@@ -498,13 +509,16 @@ pub struct PromptView {
 pub struct PromptVersionView {
     pub id: String,
     pub prompt_id: String,
-    pub environment: String,
+    #[schema(value_type = String)]
+    pub environment: Value,
     pub version: u32,
     #[schema(value_type = Option<Object>)]
     pub template: Option<Value>,
-    pub content_hash: String,
+    #[schema(value_type = String)]
+    pub content_hash: Value,
     pub origin: String,
-    pub created_by: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub created_by: Value,
     pub created_at: String,
 }
 
@@ -518,9 +532,10 @@ pub struct PromptCreatedReply {
 /// The chat request that a prompt test renders.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct PromptTestReply {
-    pub model: String,
+    #[schema(value_type = String)]
+    pub model: Value,
     #[schema(value_type = Vec<Object>)]
-    pub messages: Vec<Value>,
+    pub messages: Value,
     #[schema(value_type = Object)]
     pub params: Value,
 }

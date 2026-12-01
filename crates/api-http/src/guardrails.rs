@@ -30,6 +30,7 @@ use litellm_domain::ids::{
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
+use crate::admin::{data_page_reply, shape};
 use crate::auth::credentials;
 use crate::client_ip::{TrustedProxies, request_context};
 use crate::error::ErrorProtocol;
@@ -280,28 +281,28 @@ impl ListQuery {
 }
 
 fn row_json(row: &GuardrailConfigRow) -> Value {
-    json!({
-        "id": row.id.to_string(),
-        "name": row.name,
-        "driver": row.driver,
-        "group_name": row.group_name,
-        "modes": row.modes.iter().map(|m| m.name()).collect::<Vec<_>>(),
-        "params": row.params,
-        "credential_id": row.credential_id.map(|c| c.to_string()),
-        "default_on": row.default_on,
-        "enforced": row.enforced,
-        "priority": row.priority,
-        "weight": row.weight,
-        "run_in_parallel": row.run_in_parallel,
-        "scan_raw_request": row.scan_raw_request,
-        "stream_policy": row.stream_policy,
-        "on_unreachable": row.on_unreachable.map(|f| f.as_str()),
-        "on_error": row.on_error.map(|f| f.as_str()),
-        "timeout_ms": row.timeout_ms,
-        "num_retries": row.num_retries,
-        "owner_org": row.owner_org.map(|o| o.to_string()),
-        "status": row.status.as_str(),
-        "version": row.version,
+    shape(&GuardrailView {
+        id: row.id.to_string(),
+        name: row.name.clone(),
+        driver: row.driver.clone(),
+        group_name: row.group_name.clone(),
+        modes: row.modes.iter().map(|m| m.name().to_owned()).collect(),
+        params: row.params.clone(),
+        credential_id: row.credential_id.map(|c| c.to_string()),
+        default_on: row.default_on,
+        enforced: row.enforced,
+        priority: row.priority,
+        weight: row.weight,
+        run_in_parallel: row.run_in_parallel,
+        scan_raw_request: row.scan_raw_request,
+        stream_policy: row.stream_policy.clone(),
+        on_unreachable: row.on_unreachable.map(|f| f.as_str().to_owned()),
+        on_error: row.on_error.map(|f| f.as_str().to_owned()),
+        timeout_ms: row.timeout_ms,
+        num_retries: row.num_retries,
+        owner_org: row.owner_org.map(|o| o.to_string()),
+        status: row.status.as_str().to_owned(),
+        version: row.version,
     })
 }
 
@@ -313,7 +314,7 @@ fn row_response(status: StatusCode, row: &GuardrailConfigRow) -> Response {
     response
 }
 
-fn mount_json(scope: &MountScope) -> Value {
+fn mount_view(scope: &MountScope) -> GuardrailMountView {
     let (kind, id) = match scope {
         MountScope::Org(id) => ("org", id.to_string()),
         MountScope::Team(id) => ("team", id.to_string()),
@@ -322,30 +323,41 @@ fn mount_json(scope: &MountScope) -> Value {
         MountScope::ModelGroup(id) => ("model_group", id.to_string()),
         MountScope::Deployment(id) => ("deployment", id.to_string()),
     };
-    json!({ "type": kind, "id": id })
+    GuardrailMountView {
+        kind: kind.to_owned(),
+        id,
+    }
 }
 
-fn driver_json(info: &DriverInfo) -> Value {
-    json!({
-        "name": info.name,
-        "registered": info.registered,
-        "modes": info.modes,
-        "license_feature": info.license_feature,
-        "data_categories": info.data_categories,
-        "request_overridable": info.request_overridable,
-        "default_api_base": info.default_api_base,
-    })
+fn driver_view(info: &DriverInfo) -> GuardrailDriverView {
+    GuardrailDriverView {
+        name: info.name.to_owned(),
+        registered: info.registered,
+        modes: info.modes.iter().map(|m| (*m).to_owned()).collect(),
+        license_feature: info.license_feature.map(str::to_owned),
+        data_categories: info
+            .data_categories
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect(),
+        request_overridable: info
+            .request_overridable
+            .iter()
+            .map(|f| (*f).to_owned())
+            .collect(),
+        default_api_base: info.default_api_base.map(str::to_owned),
+    }
 }
 
 fn trial_json(outcome: &TrialOutcome) -> Value {
-    json!({
-        "verdict": outcome.verdict,
-        "reason": outcome.reason,
-        "texts": outcome.texts,
-        "detection": outcome.detection.as_ref().map(|d| json!({
-            "categories": d.categories.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-        })),
-        "took_ms": u64::try_from(outcome.took.as_millis()).unwrap_or(u64::MAX),
+    shape(&GuardrailTrialReply {
+        verdict: outcome.verdict.to_owned(),
+        reason: outcome.reason.clone(),
+        texts: outcome.texts.clone(),
+        detection: outcome.detection.as_ref().map(|d| GuardrailDetectionView {
+            categories: d.categories.iter().map(|c| c.as_str().to_owned()).collect(),
+        }),
+        took_ms: u64::try_from(outcome.took.as_millis()).unwrap_or(u64::MAX),
     })
 }
 
@@ -545,7 +557,9 @@ impl MountItem {
 fn mounts_response(scopes: &[MountScope]) -> Response {
     json_response(
         StatusCode::OK,
-        &json!({ "scopes": scopes.iter().map(mount_json).collect::<Vec<_>>() }),
+        &shape(&GuardrailMountsReply {
+            scopes: scopes.iter().map(mount_view).collect(),
+        }),
     )
 }
 
@@ -567,10 +581,10 @@ where
         let page = call.admin.list(&call.actor, after, query.limit).await?;
         Ok(json_response(
             StatusCode::OK,
-            &json!({
-                "data": page.items.iter().map(row_json).collect::<Vec<_>>(),
-                "next_cursor": page.next.map(|id| id.to_string()),
-            }),
+            &data_page_reply(
+                page.items.iter().map(row_json).collect(),
+                page.next.map(|id| id.to_string()),
+            ),
         ))
     })
     .await
@@ -807,9 +821,9 @@ where
         |call| async move {
             Ok(json_response(
                 StatusCode::OK,
-                &json!({
-                    "data": call.admin.drivers().iter().map(driver_json).collect::<Vec<_>>(),
-                    "decision_model_providers": Vec::<String>::new(),
+                &shape(&GuardrailDriversReply {
+                    data: call.admin.drivers().iter().map(driver_view).collect(),
+                    decision_model_providers: Vec::new(),
                 }),
             ))
         },

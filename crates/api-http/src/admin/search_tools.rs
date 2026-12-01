@@ -16,11 +16,12 @@ use litellm_app::inference::search::{
 };
 use litellm_domain::ids::{CredentialId, GrantId, OrgId, ProjectId, SearchToolId, TeamId, UserId};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
-use super::{created, no_content, ok, path_id};
+use super::openapi::{GrantList, GrantView, GranteeView};
+use super::{created, no_content, ok, path_id, shape};
 use crate::session::PublicEdge;
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
@@ -86,17 +87,17 @@ impl From<SearchToolError> for AdminError {
 }
 
 fn tool_json(tool: &StoredSearchTool) -> Value {
-    json!({
-        "id": tool.id,
-        "owner_org_id": tool.owner_org,
-        "name": tool.name,
-        "provider": tool.provider,
-        "credential_id": tool.credential,
-        "params": tool.params,
-        "info": tool.info,
-        "created_at": tool.created_at.to_string(),
-        "updated_at": tool.updated_at.to_string(),
-        "version": tool.version,
+    shape(&SearchToolView {
+        id: tool.id.to_string(),
+        owner_org_id: tool.owner_org.map(|org| org.to_string()),
+        name: tool.name.clone(),
+        provider: tool.provider.clone(),
+        credential_id: tool.credential.map(|credential| credential.to_string()),
+        params: Value::Object(tool.params.clone()),
+        info: Value::Object(tool.info.clone()),
+        created_at: tool.created_at.to_string(),
+        updated_at: tool.updated_at.to_string(),
+        version: tool.version,
     })
 }
 
@@ -149,7 +150,9 @@ async fn providers<Au: AdminAuthority, S: SearchToolFlows>(
     State(st): State<Group<Au, S>>,
     _caller: AdminCaller,
 ) -> Result<Response, AdminError> {
-    Ok(ok(&json!({"items": st.service.providers()})))
+    Ok(ok(&shape(&SearchToolProvidersReply {
+        items: st.service.providers(),
+    })))
 }
 
 async fn create_tool<Au: AdminAuthority, S: SearchToolFlows>(
@@ -253,11 +256,15 @@ fn grantee_of(body: &GrantBody) -> Result<Grantee, AdminError> {
     }
 }
 
-fn grantee_json(grantee: Grantee) -> Value {
-    match grantee {
-        Grantee::Org(id) => json!({"kind": "org", "id": id}),
-        Grantee::Team(id) => json!({"kind": "team", "id": id}),
-        Grantee::Project(id) => json!({"kind": "project", "id": id}),
+fn grantee_view(grantee: Grantee) -> GranteeView {
+    let (kind, id) = match grantee {
+        Grantee::Org(id) => ("org", id.to_string()),
+        Grantee::Team(id) => ("team", id.to_string()),
+        Grantee::Project(id) => ("project", id.to_string()),
+    };
+    GranteeView {
+        kind: kind.to_owned(),
+        id,
     }
 }
 
@@ -268,11 +275,14 @@ async fn grants<Au: AdminAuthority, S: SearchToolFlows>(
 ) -> Result<Response, AdminError> {
     let id: SearchToolId = path_id(&id)?;
     let grants = st.service.grants(&caller.actor, id).await?;
-    let items: Vec<Value> = grants
+    let items: Vec<GrantView> = grants
         .iter()
-        .map(|grant| json!({"id": grant.id, "grantee": grantee_json(grant.grantee)}))
+        .map(|grant| GrantView {
+            id: grant.id.to_string(),
+            grantee: grantee_view(grant.grantee),
+        })
         .collect();
-    Ok(ok(&json!({"items": items})))
+    Ok(ok(&shape(&GrantList { items })))
 }
 
 async fn grant<Au: AdminAuthority, S: SearchToolFlows>(
@@ -286,9 +296,10 @@ async fn grant<Au: AdminAuthority, S: SearchToolFlows>(
     let body: GrantBody = json_body(&parts.headers, body).await?;
     let grantee = grantee_of(&body)?;
     let grant = st.service.grant(&caller.actor, id, grantee).await?;
-    Ok(created(
-        &json!({"id": grant, "grantee": grantee_json(grantee)}),
-    ))
+    Ok(created(&shape(&GrantView {
+        id: grant.to_string(),
+        grantee: grantee_view(grantee),
+    })))
 }
 
 async fn revoke<Au: AdminAuthority, S: SearchToolFlows>(
@@ -395,7 +406,9 @@ where
 {
     let id: H = path_id(&id)?;
     let names = st.service.get(&caller.actor, id.holder()).await?;
-    Ok(ok(&json!({"search_tools": names})))
+    Ok(ok(&shape(&SearchAllowanceReply {
+        search_tools: names,
+    })))
 }
 
 async fn set_allowance<Au, S, H>(
@@ -425,7 +438,9 @@ async fn read_deny<Au: AdminAuthority, S: SearchAllowanceFlows>(
 ) -> Result<Response, AdminError> {
     let org: OrgId = path_id(&id)?;
     let value = st.service.deny_by_default(&caller.actor, org).await?;
-    Ok(ok(&json!({"deny_by_default": value})))
+    Ok(ok(&shape(&SearchDenyByDefaultReply {
+        deny_by_default: value,
+    })))
 }
 
 async fn set_deny<Au: AdminAuthority, S: SearchAllowanceFlows>(
@@ -484,14 +499,24 @@ async fn test_connection<Au: AdminAuthority, P: SearchToolProbes>(
     Path(id): Path<String>,
 ) -> Result<Response, AdminError> {
     let id: SearchToolId = path_id(&id)?;
-    let body = match st.service.probe(&caller.actor, id).await? {
+    let reply = match st.service.probe(&caller.actor, id).await? {
         ProbeReport::Ready {
             provider,
             base_host,
-        } => json!({"ok": true, "provider": provider, "base_host": base_host}),
-        ProbeReport::Failed { check } => json!({"ok": false, "failed_check": check.name()}),
+        } => SearchProbeReply {
+            ok: true,
+            provider: Some(provider),
+            base_host: Some(base_host),
+            failed_check: None,
+        },
+        ProbeReport::Failed { check } => SearchProbeReply {
+            ok: false,
+            provider: None,
+            base_host: None,
+            failed_check: Some(check.name().to_owned()),
+        },
     };
-    Ok(ok(&body))
+    Ok(ok(&shape(&reply)))
 }
 
 /// A search tool: its provider, its plain settings and the id of its credential.
@@ -533,7 +558,10 @@ pub struct SearchDenyByDefaultReply {
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct SearchProbeReply {
     pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub failed_check: Option<String>,
 }

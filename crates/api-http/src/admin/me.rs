@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, json_body};
 use super::identity::own_user;
-use super::{created, ok, parsed};
+use super::{created, ok, parsed, shape};
 use crate::session::{PublicEdge, set_session_cookies};
 
 pub fn router<Au, Lo>(auth: Au, service: Arc<Lo>, edge: PublicEdge) -> Router
@@ -99,7 +99,9 @@ async fn change_password<Au: AdminAuthority, Lo: LocalFlows>(
             &caller.ctx,
         )
         .await?;
-    let mut resp = ok(&json!({"expires_at": issued.absolute_expires_at.to_string()}));
+    let mut resp = ok(&shape(&PasswordChangeReply {
+        expires_at: issued.absolute_expires_at.to_string(),
+    }));
     set_session_cookies(&mut resp, &issued, &st.edge.cookies)
         .map_err(|error| AdminError::internal(&error))?;
     Ok(resp)

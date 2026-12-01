@@ -14,12 +14,13 @@ use http::StatusCode;
 use litellm_app::policy::templates::{
     EnrichRequest, PolicyTemplateFlows, SuggestRequest, TemplateError,
 };
+use litellm_domain::platform::policy::templates::Template;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, json_body};
-use super::ok;
+use super::{ok, shape};
 use crate::session::PublicEdge;
 
 impl From<TemplateError> for AdminError {
@@ -71,7 +72,9 @@ async fn list<Au: AdminAuthority, S: PolicyTemplateFlows>(
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     let templates = st.service.list(&caller.actor)?;
-    Ok(ok(&json!(templates)))
+    Ok(ok(&shape(&PolicyTemplateList(
+        templates.iter().map(template_view).collect(),
+    ))))
 }
 
 async fn read<Au: AdminAuthority, S: PolicyTemplateFlows>(
@@ -80,7 +83,7 @@ async fn read<Au: AdminAuthority, S: PolicyTemplateFlows>(
     Path(id): Path<String>,
 ) -> Result<Response, AdminError> {
     let template = st.service.get(&caller.actor, &id)?;
-    Ok(ok(&json!(template)))
+    Ok(ok(&shape(&template_view(template))))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -117,11 +120,11 @@ async fn enrich<Au: AdminAuthority, S: PolicyTemplateFlows>(
             },
         )
         .await?;
-    Ok(ok(&json!({
-        "guardrailDefinitions": enriched.definitions,
-        "competitors": enriched.competitors,
-        "competitor_variations": enriched.variations,
-        "warnings": enriched.warnings,
+    Ok(ok(&shape(&PolicyTemplateEnrichReply {
+        guardrail_definitions: enriched.definitions,
+        competitors: enriched.competitors,
+        competitor_variations: enriched.variations,
+        warnings: enriched.warnings,
     })))
 }
 
@@ -154,13 +157,16 @@ async fn suggest<Au: AdminAuthority, S: PolicyTemplateFlows>(
             },
         )
         .await?;
-    Ok(ok(&json!({
-        "selected_templates": suggestion
+    Ok(ok(&shape(&PolicyTemplateSuggestReply {
+        selected_templates: suggestion
             .selected_templates
             .iter()
-            .map(|s| json!({"template_id": s.template_id, "reason": s.reason}))
-            .collect::<Vec<_>>(),
-        "explanation": suggestion.explanation,
+            .map(|s| SelectedTemplateView {
+                template_id: s.template_id.clone(),
+                reason: s.reason.clone(),
+            })
+            .collect(),
+        explanation: suggestion.explanation,
     })))
 }
 
@@ -184,18 +190,18 @@ async fn test<Au: AdminAuthority, S: PolicyTemplateFlows>(
         .service
         .test(&caller.actor, &body.guardrail_definitions, &body.text)
         .await?;
-    Ok(ok(&json!({
-        "overall_action": outcome.overall.as_str(),
-        "results": outcome
+    Ok(ok(&shape(&PolicyTemplateTestReply {
+        overall_action: outcome.overall.as_str().to_owned(),
+        results: outcome
             .results
             .iter()
-            .map(|r| json!({
-                "guardrail_name": r.guardrail,
-                "action": r.action.as_str(),
-                "output_text": r.output,
-                "details": r.details,
-            }))
-            .collect::<Vec<_>>(),
+            .map(|r| TemplateTestEntry {
+                guardrail_name: r.guardrail.clone(),
+                action: r.action.as_str().to_owned(),
+                output_text: r.output.clone(),
+                details: r.details.clone(),
+            })
+            .collect(),
     })))
 }
 
@@ -217,6 +223,7 @@ pub struct PolicyTemplateView {
     #[schema(value_type = Vec<Object>)]
     pub parameters: Vec<Value>,
     #[schema(value_type = Option<Object>)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub llm_enrichment: Option<Value>,
     #[serde(rename = "guardrailDefinitions")]
     #[schema(value_type = Vec<Object>)]
@@ -262,4 +269,21 @@ pub struct TemplateTestEntry {
 pub struct PolicyTemplateTestReply {
     pub overall_action: String,
     pub results: Vec<TemplateTestEntry>,
+}
+
+fn template_view(template: &Template) -> PolicyTemplateView {
+    PolicyTemplateView {
+        id: template.id.clone(),
+        title: template.title.clone(),
+        description: template.description.clone(),
+        example_sentences: template.example_sentences.clone(),
+        icon: template.icon.clone(),
+        icon_color: template.icon_color.clone(),
+        icon_bg: template.icon_bg.clone(),
+        guardrails: template.guardrails.clone(),
+        complexity: template.complexity.clone(),
+        parameters: template.parameters.clone(),
+        llm_enrichment: template.llm_enrichment.as_ref().map(shape),
+        guardrail_definitions: template.guardrail_definitions.clone(),
+    }
 }

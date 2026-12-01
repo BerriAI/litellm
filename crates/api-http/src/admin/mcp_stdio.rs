@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, Page, json_body};
-use super::{created, no_content, ok, path_id, query_param};
+use super::{created, no_content, ok, path_id, query_param, shape};
 
 pub fn specs_router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
 where
@@ -120,31 +120,31 @@ impl From<SandboxInstanceError> for AdminError {
 
 fn spec_json(stored: &StoredStdioSpec) -> Result<Value, AdminError> {
     let spec = serde_json::to_value(&stored.spec).map_err(|e| AdminError::internal(&e))?;
-    Ok(json!({
-        "id": stored.id.to_string(),
-        "name": stored.spec.name,
-        "version": stored.version,
-        "spec": spec,
-        "created_by": stored.created_by.to_string(),
-        "created_at": stored.created_at.to_string(),
-        "deprecated_at": stored.deprecated_at.map(|at| at.to_string()),
+    Ok(shape(&StdioSpecView {
+        id: stored.id.to_string(),
+        name: stored.spec.name.clone(),
+        version: stored.version,
+        spec,
+        created_by: stored.created_by.to_string(),
+        created_at: stored.created_at.to_string(),
+        deprecated_at: stored.deprecated_at.map(|at| at.to_string()),
     }))
 }
 
 fn instance_json(row: &InstanceViewRow) -> Value {
     let isolation = row.isolation_key.split(':').next().unwrap_or_default();
-    json!({
-        "id": row.instance_id.to_string(),
-        "server_id": row.server.to_string(),
-        "org_id": row.org.map(|org| org.to_string()),
-        "user_id": row.user.map(|user| user.to_string()),
-        "spec_version": row.spec_version,
-        "isolation": isolation,
-        "state": row.state.name(),
-        "backend": row.backend,
-        "created_at": row.created_at.to_string(),
-        "last_used_at": row.last_used_at.to_string(),
-        "expires_at": row.expires_at.to_string(),
+    shape(&SandboxInstanceView {
+        id: row.instance_id.to_string(),
+        server_id: row.server.to_string(),
+        org_id: row.org.map(|org| org.to_string()),
+        user_id: row.user.map(|user| user.to_string()),
+        spec_version: row.spec_version,
+        isolation: isolation.to_owned(),
+        state: row.state.name().to_owned(),
+        backend: row.backend.clone(),
+        created_at: row.created_at.to_string(),
+        last_used_at: row.last_used_at.to_string(),
+        expires_at: row.expires_at.to_string(),
     })
 }
 
@@ -304,7 +304,8 @@ pub struct StdioSpecView {
     pub id: String,
     pub name: String,
     pub version: u32,
-    pub spec: StdioSpecContent,
+    #[schema(value_type = StdioSpecContent)]
+    pub spec: Value,
     pub created_by: String,
     pub created_at: String,
     pub deprecated_at: Option<String>,

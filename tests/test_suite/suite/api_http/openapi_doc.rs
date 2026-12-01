@@ -568,3 +568,102 @@ fn table_routes_name_their_request_body_and_their_reply() {
         .collect();
     assert_eq!(required, BTreeSet::from(["items", "next_cursor"]));
 }
+
+fn header_parameter<'a>(operation: &'a Value, name: &str) -> Option<&'a Value> {
+    operation["parameters"]
+        .as_array()?
+        .iter()
+        .find(|parameter| parameter["name"] == name && parameter["in"] == "header")
+}
+
+#[test]
+fn table_routes_document_the_headers_their_handlers_read_and_write() {
+    let doc = document();
+    let operation = |method: &str, path: &str| doc["paths"][path][method].clone();
+    let required = |parameter: Option<&Value>| parameter.map(|p| p["required"] == true);
+    // A version-checked update must carry If-Match; a create may carry an idempotency key, the
+    // import of licenses must.
+    for (method, path) in [
+        ("put", "/admin/v1/agents/{id}"),
+        ("post", "/admin/v1/agents/{id}/make-public"),
+        ("patch", "/admin/v1/policies/{id}"),
+        ("patch", "/admin/v1/integrations/{id}"),
+        ("patch", "/admin/v1/guardrails/{id}"),
+    ] {
+        assert_eq!(
+            required(header_parameter(&operation(method, path), "If-Match")),
+            Some(true),
+            "{method} {path}"
+        );
+    }
+    assert_eq!(
+        required(header_parameter(
+            &operation("put", "/admin/v1/mcp-settings/semantic-filter"),
+            "If-Match"
+        )),
+        Some(false),
+        "the first write has no version"
+    );
+    assert_eq!(
+        required(header_parameter(
+            &operation("post", "/admin/v1/licenses"),
+            "Idempotency-Key"
+        )),
+        Some(true)
+    );
+    assert_eq!(
+        required(header_parameter(
+            &operation("post", "/admin/v1/agents"),
+            "Idempotency-Key"
+        )),
+        Some(false)
+    );
+    assert!(
+        header_parameter(&operation("delete", "/admin/v1/agents/{id}"), "If-Match").is_none(),
+        "a delete carries no version"
+    );
+    assert!(
+        header_parameter(&operation("get", "/admin/v1/agents"), "Idempotency-Key").is_none(),
+        "a read carries no idempotency key"
+    );
+    // The replies that carry the version as ETag.
+    for (method, path, status) in [
+        ("get", "/admin/v1/integrations/{id}", "200"),
+        ("post", "/admin/v1/integrations", "201"),
+        ("post", "/admin/v1/guardrails", "201"),
+        ("get", "/admin/v1/ui-settings", "200"),
+    ] {
+        assert!(
+            operation(method, path)["responses"][status]["headers"]["ETag"].is_object(),
+            "{method} {path} {status} documents ETag"
+        );
+    }
+    assert!(
+        operation("get", "/admin/v1/agents/{id}")["responses"]["200"]["headers"].is_null(),
+        "a reply without a version header documents none"
+    );
+}
+
+#[test]
+fn the_list_wrappers_the_code_builds_have_the_members_of_the_generated_components() {
+    use litellm_api_http::admin::{data_page_reply, data_reply};
+    let doc = document();
+    let members = |component: &str| -> BTreeSet<String> {
+        doc["components"]["schemas"][component]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let built =
+        |value: Value| -> BTreeSet<String> { value.as_object().unwrap().keys().cloned().collect() };
+    assert_eq!(
+        built(data_reply(Vec::new())),
+        members("AlertChannelViewData")
+    );
+    assert_eq!(
+        built(data_page_reply(Vec::new(), None)),
+        members("IntegrationViewDataPage")
+    );
+}
