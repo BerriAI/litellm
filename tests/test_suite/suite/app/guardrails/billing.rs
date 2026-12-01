@@ -45,7 +45,9 @@ use ulid::Ulid;
 use super::binder::{publish_all, wire};
 use crate::app::admission::e2e::{Setup, policy};
 use crate::app::inference::attached::{call, events, key_account, ops};
-use crate::app::inference::rig::{Rig, STUB, Scripted, closed_base, default_script, delta};
+use crate::app::inference::rig::{
+    Rig, STUB, Scripted, closed_base, default_script, delta, offset_from_now, price_content,
+};
 use crate::app::inference::success::{PRICED_MODEL, expected_cost};
 use crate::infra_postgres::billing::monthly;
 use crate::support::bounded;
@@ -1188,6 +1190,41 @@ async fn a_guardrail_scoped_to_plain_calls_does_not_check_a_stream() {
             "{frames:?}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0, "the stream is not checked");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_provider_margin_prices_the_guardrail_bound_and_its_settlement() {
+    bounded(async {
+        let (rig, _calls, _guardrail) =
+            prepare("gr_bill_margin", Case::new(Answer::Units(2))).await;
+        rig.publish_price_content(price_content(
+            Some(("bedrock", "1", (offset_from_now(3600), None))),
+            None,
+        ))
+        .await;
+        let (request, outcome) = call(&rig, input()).await;
+        outcome.as_ref().unwrap();
+        let rows = ops(&rig, request).await;
+        let check = &rows[1];
+        let settled = amount(check.10);
+        assert_eq!(
+            settled,
+            guardrail_cost(&rig, 2).amount() * Decimal::TWO,
+            "the check settles at the catalog price with the provider's margin"
+        );
+        assert_eq!(
+            check.11,
+            guardrail_cost(&rig, BOUND_UNITS).amount() * Decimal::TWO,
+            "the bound carries the same margin"
+        );
+        assert!(
+            settled <= check.11,
+            "the settlement never exceeds the bound"
+        );
         rig.close().await;
     })
     .await;
