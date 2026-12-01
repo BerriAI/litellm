@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO ui_assets (kind, content_type, bytes, etag, updated_by) VALUES ($1, $2, $3, 'e', 'u')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "14045f3679e36a85855f78ae0978503cc2659c84b7b8c29ac5dfc9bc21b0bf98"
+}

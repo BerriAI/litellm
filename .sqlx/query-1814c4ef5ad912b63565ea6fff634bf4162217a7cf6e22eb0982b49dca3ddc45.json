@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO memberships (id, user_id, org_id, team_id, role)\n         SELECT $1, u.id, $2, $3, 'member' FROM users u WHERE u.email = 'alice@example.test' RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1814c4ef5ad912b63565ea6fff634bf4162217a7cf6e22eb0982b49dca3ddc45"
+}

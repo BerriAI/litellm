@@ -11,6 +11,7 @@ use crate::infra_identity::webhook::loopback_policy;
 use axum::Router;
 use http::{Method, StatusCode};
 use litellm_api_http::admin::extract::AdminAuth;
+use litellm_api_http::admin::me::playground_router;
 use litellm_api_http::admin::{AdminState, InvitationCreation, router as admin_router};
 use litellm_api_http::auth_v1::{AuthV1State, router as auth_router};
 use litellm_app::admin::keys::{KeyRequest, KeyStores, Keys, OwnerRef};
@@ -243,13 +244,17 @@ impl AdminRig {
             BASE_URL,
         ));
         let (invitations, delivery) = build_onboarding(&base);
+        let admin_auth = AdminAuth::new(
+            Arc::new(ApiAuthenticator::new(Arc::clone(&authenticator))),
+            Arc::clone(&base.sessions),
+            public_edge.clone(),
+        );
         let state = AdminState {
-            auth: AdminAuth::new(
-                Arc::new(ApiAuthenticator::new(Arc::clone(&authenticator))),
-                Arc::clone(&base.sessions),
-                public_edge.clone(),
-            ),
-            bootstrap: Arc::new(Bootstrapper::new(authenticator, Argon2Hasher::new())),
+            auth: admin_auth.clone(),
+            bootstrap: Arc::new(Bootstrapper::new(
+                Arc::clone(&authenticator),
+                Argon2Hasher::new(),
+            )),
             license: Arc::new(LicenseApi::new(
                 Arc::clone(&base.service),
                 Arc::clone(&providers),
@@ -277,9 +282,145 @@ impl AdminRig {
             sso: base.sso(),
             local: base.local_login(),
             sessions: Arc::clone(&base.sessions),
-            edge: public_edge,
+            edge: public_edge.clone(),
         });
-        let app = admin_router(state).merge(public);
+        let admin_auth_for_keys = admin_auth.clone();
+        let playground_keys = Arc::new(Keys::new(
+            KeyStores {
+                repo: PgKeyRepo::new(&base.pools),
+                idempotency: PgIdempotencyRepo::new(&base.pools),
+                tenancy: PgTenancyRepo::new(&base.pools),
+            },
+            OsSecretRng,
+            SystemClock,
+            UlidGen,
+            RotationPolicy::default(),
+            gate(),
+        ));
+        let budgets = Arc::new(litellm_app::admin::budgets::BudgetAdmin::new(
+            litellm_infra_postgres::billing::PgBillingRepo::new(
+                &base.pools,
+                litellm_infra_postgres::billing::BillingConfig {
+                    lease_ttl: Duration::from_secs(600),
+                    accrual_lookback_days: 7,
+                },
+                Arc::new(UlidGen),
+            ),
+            litellm_infra_postgres::budgets::PgBudgetReadRepo::new(&base.pools),
+            PgTenancyRepo::new(&base.pools),
+            SystemClock,
+        ));
+        let budget_routes = litellm_api_http::admin::budgets::router(
+            admin_auth.clone(),
+            budgets,
+            public_edge.clone(),
+        );
+        let settings = Arc::new(litellm_app::admin::settings::SettingsAdmin::new(
+            litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
+            UlidGen,
+            gate(),
+            30,
+        ));
+        let settings_routes = litellm_api_http::admin::settings::router(
+            admin_auth.clone(),
+            Arc::clone(&settings),
+            public_edge.clone(),
+        )
+        .merge(litellm_api_http::admin::settings::public_router(settings));
+        let key_views = Arc::new(litellm_app::admin::key_views::KeyViews::new(
+            litellm_infra_postgres::admin_keys::PgKeyAdminRepo::new(&base.pools),
+            PgIdempotencyRepo::new(&base.pools),
+            PgKeyRepo::new(&base.pools),
+            PgTenancyRepo::new(&base.pools),
+            SystemClock,
+            UlidGen,
+            gate(),
+        ));
+        let key_view_routes = litellm_api_http::admin::keys::views_router(
+            admin_auth.clone(),
+            key_views,
+            public_edge.clone(),
+        );
+        let ui_config_routes = {
+            let sso = base.sso();
+            let auth = Arc::clone(&authenticator);
+            let settings = litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools);
+            litellm_api_http::ui_config::router(Arc::new(litellm_api_http::ui_config::FnUiConfig(
+                move || {
+                    let sso = Arc::clone(&sso);
+                    let auth = Arc::clone(&auth);
+                    let settings = settings.clone();
+                    Box::pin(async move {
+                        use litellm_ports::settings::{AssetKind, SettingsRepo};
+                        let ui = settings
+                            .get("ui-settings", None, None)
+                            .await
+                            .map_err(|_| ())?
+                            .and_then(|row| {
+                                serde_json::from_value::<
+                                        litellm_domain::admin::settings::UiSettings,
+                                    >(row.value)
+                                    .ok()
+                            });
+                        Ok(litellm_api_http::ui_config::UiConfigView {
+                            theme: ui.as_ref().and_then(|u| u.theme.clone()),
+                            banner: ui.as_ref().and_then(|u| u.banner.clone()),
+                            has_logo: settings
+                                .asset(AssetKind::Logo)
+                                .await
+                                .map_err(|_| ())?
+                                .is_some(),
+                            has_favicon: false,
+                            default_language: "en".to_owned(),
+                            providers: sso
+                                .login_providers()
+                                .into_iter()
+                                .map(|p| litellm_api_http::ui_config::LoginProviderView {
+                                    id: p.id.to_string(),
+                                    name: p.name,
+                                    kind: p.kind.name().to_owned(),
+                                })
+                                .collect(),
+                            bootstrap_initialized: auth.bootstrap_state().await.map_err(|_| ())?
+                                == litellm_ports::auth::BootstrapState::Initialized,
+                            public_catalog: false,
+                            data_plane_base_url: String::new(),
+                        })
+                    })
+                        as futures_util::future::BoxFuture<'static, Result<_, ()>>
+                },
+            )))
+        };
+        let team_routes = litellm_api_http::admin::teams::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::tenancy::TenancyAdmin::new(
+                litellm_app::admin::tenancy::Tenancy::new(
+                    PgTenancyRepo::new(&base.pools),
+                    UlidGen,
+                    base.license.clone(),
+                ),
+                litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo::new(&base.pools),
+                gate(),
+            )),
+            public_edge.clone(),
+        );
+        let app = admin_router(state)
+            .merge(playground_router(
+                admin_auth,
+                Arc::clone(&playground_keys),
+                public_edge.clone(),
+            ))
+            .merge(litellm_api_http::admin::keys::router(
+                admin_auth_for_keys,
+                Arc::clone(&playground_keys),
+                public_edge.clone(),
+            ))
+            .merge(settings_routes)
+            .merge(budget_routes)
+            .merge(key_view_routes)
+            .merge(team_routes)
+            .merge(ui_config_routes)
+            .merge(public);
         AdminRig {
             base,
             app,

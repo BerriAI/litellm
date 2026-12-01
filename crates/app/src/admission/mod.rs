@@ -551,6 +551,7 @@ impl From<BillingError> for AdmissionFailure {
             | BillingError::InvalidTransition { .. }
             | BillingError::InvalidBatch(_)
             | BillingError::AccountNotFound(_)
+            | BillingError::IdempotencyMismatch
             | BillingError::Fenced(_) => defect,
             BillingError::Forbidden => AdmissionFailure::Forbidden,
             BillingError::Conflict | BillingError::Persistence(_) => {

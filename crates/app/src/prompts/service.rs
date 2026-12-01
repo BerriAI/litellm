@@ -11,7 +11,7 @@ use litellm_domain::authz::{
     Action, AdminResource, Caller, Decision, Role, RoleScope, Subject, Target, authorize,
 };
 use litellm_domain::ids::{
-    CredentialId, EventId, OrgId, PromptId, PromptVersionId, TeamId, UserId,
+    CredentialId, EventId, OrgId, ProjectId, PromptId, PromptVersionId, TeamId, UserId,
 };
 use litellm_domain::platform::prompt::dotprompt::{split_roles, variables_forge_roles};
 use litellm_domain::platform::prompt::merge::Params;
@@ -186,6 +186,7 @@ fn allowed_in(actor: &Actor, action: Action, scope: &ReadScope) -> bool {
     let target = Target {
         org: Some(scope.org),
         team: scope.team,
+        project: scope.project,
         ..Target::default()
     };
     matches!(authorize(&actor.subject, &action, &target), Decision::Allow)
@@ -215,6 +216,8 @@ fn acting_user(actor: &Actor) -> Option<UserId> {
 struct ReadScope {
     org: OrgId,
     team: Option<TeamId>,
+    /// Set when the role is held through a project (a project administrator).
+    project: Option<ProjectId>,
 }
 
 impl ReadScope {
@@ -222,7 +225,7 @@ impl ReadScope {
         AgentScope {
             org: self.org,
             team: self.team,
-            project: None,
+            project: self.project,
         }
     }
 }
@@ -279,12 +282,28 @@ where
     async fn read_scopes(&self, actor: &Actor) -> Result<Vec<ReadScope>, PromptError> {
         let mut scopes: Vec<ReadScope> = Vec::new();
         let mut teams: Vec<TeamId> = Vec::new();
+        let mut projects: Vec<ProjectId> = Vec::new();
         for grant in &actor.subject.grants {
             match grant.scope {
-                RoleScope::Org(org) => scopes.push(ReadScope { org, team: None }),
+                RoleScope::Org(org) => scopes.push(ReadScope {
+                    org,
+                    team: None,
+                    project: None,
+                }),
                 RoleScope::Team(team) => teams.push(team),
-                RoleScope::Platform | RoleScope::Project(_) => {}
+                RoleScope::Project(project) => projects.push(project),
+                RoleScope::Platform => {}
             }
+        }
+        if !projects.is_empty() {
+            let found = self.repo.project_scopes(&projects).await?;
+            scopes.extend(projects.into_iter().filter_map(|project| {
+                found.get(&project).map(|(org, team)| ReadScope {
+                    org: *org,
+                    team: Some(*team),
+                    project: Some(project),
+                })
+            }));
         }
         if !teams.is_empty() {
             let orgs = self.repo.team_orgs(&teams).await?;
@@ -292,6 +311,7 @@ where
                 orgs.get(&team).map(|org| ReadScope {
                     org: *org,
                     team: Some(team),
+                    project: None,
                 })
             }));
         }

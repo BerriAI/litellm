@@ -69,3 +69,51 @@ pub fn principal_id(actor: &Actor) -> String {
         Caller::MasterKey => "master_key".to_owned(),
     }
 }
+
+/// What claiming the slot of a request found (plan P10 Task 5).
+#[derive(Debug, Clone, PartialEq)]
+pub enum IdemOutcome {
+    /// The slot is now this transaction's: run the write, then finish the record.
+    Fresh,
+    /// The same request already completed: answer with what it answered. A response that carried
+    /// a secret was stored without its body (`body = None`) and is never replayed.
+    Replay {
+        resource_id: Option<String>,
+        status: u16,
+        body: Option<serde_json::Value>,
+    },
+    /// The key was used with a different request (422).
+    Mismatch,
+}
+
+/// Whether a route must carry `Idempotency-Key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequiredPolicy {
+    Required,
+    Optional,
+}
+
+/// A failed idempotency claim or finish; the text is for the log, never the response.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("idempotency persistence failed: {0}")]
+pub struct IdemError(pub String);
+
+/// Record keeping for a request that does its work in several transactions of its own (a bulk
+/// edit), where the claim cannot ride inside one business transaction. The record is claimed and
+/// committed first and completed afterwards; a request that did nothing hands the key back with
+/// `abandon`. A same-key request that finds the record unfinished (`status` 0) is still running.
+pub trait IdempotencyLedger: Send + Sync {
+    fn begin(
+        &self,
+        k: &IdempotencyKey,
+    ) -> impl Future<Output = Result<IdemOutcome, IdemError>> + Send;
+
+    fn complete(
+        &self,
+        k: &IdempotencyKey,
+        status: u16,
+        body: &serde_json::Value,
+    ) -> impl Future<Output = Result<(), IdemError>> + Send;
+
+    fn abandon(&self, k: &IdempotencyKey) -> impl Future<Output = Result<(), IdemError>> + Send;
+}

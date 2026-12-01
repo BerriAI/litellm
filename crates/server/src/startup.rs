@@ -162,6 +162,7 @@ use crate::config::{
     ServerSection, UrlKind, check_drain_token, check_master_key, check_metrics_token,
     redis_node_key,
 };
+use crate::console_assets;
 use crate::hot_reload::ConfigWatcher;
 use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
@@ -2284,7 +2285,9 @@ async fn http_listen(
     // `identity` goes first: of two default fallbacks the merge keeps the second, and the one of
     // `routes` carries the passthrough interception.
     let routes = match role {
-        Role::All | Role::Admin => identity.merge(routes),
+        Role::All | Role::Admin => identity
+            .merge(console_assets::routes(&cfg.console, &cfg.session.cookies()))
+            .merge(routes),
         Role::DataPlane => routes,
     };
     let router = inbound::apply(routes, ops::router(readiness), &inbound_config, plane);

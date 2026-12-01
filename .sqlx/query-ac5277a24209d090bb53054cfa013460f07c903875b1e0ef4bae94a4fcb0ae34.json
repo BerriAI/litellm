@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO ui_assets (kind, content_type, bytes, etag, updated_by)\n             VALUES ($1, $2, $3, $4, $5)\n             ON CONFLICT (kind) DO UPDATE\n                SET content_type = EXCLUDED.content_type, bytes = EXCLUDED.bytes,\n                    etag = EXCLUDED.etag, updated_by = EXCLUDED.updated_by, updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bytea",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ac5277a24209d090bb53054cfa013460f07c903875b1e0ef4bae94a4fcb0ae34"
+}

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE idempotency_keys SET completed = true, resource_id = $3, response = $4\n          WHERE principal_id = $1 AND key = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7dea07f4541d7c5ea45b541d2f1b04a3c2ad679d9a87fcab00f73bfa5d9f9f1d"
+}

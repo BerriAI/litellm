@@ -309,7 +309,10 @@ fn admin_resource_variants_do_not_widen_any_existing_role_mapping() {
         ] {
             for action in [Action::Read(resource), Action::Write(resource)] {
                 let prompts_read = resource == AdminResource::Prompts
-                    && matches!(role, Role::Member | Role::Viewer)
+                    && matches!(
+                        role,
+                        Role::Member | Role::Viewer | Role::TeamAdmin | Role::ProjectAdmin
+                    )
                     && action == Action::Read(resource);
                 assert_eq!(
                     allowed(authorize(&subject(role), &action, &in_org(1))),
@@ -386,7 +389,7 @@ fn admin_resource_variants_do_not_widen_any_existing_role_mapping() {
 }
 
 #[test]
-fn prompts_are_read_by_members_and_viewers_through_their_team_and_written_by_neither() {
+fn prompts_are_read_by_team_roles_through_their_own_scope_and_written_by_none_of_them() {
     let read = Action::Read(AdminResource::Prompts);
     let write = Action::Write(AdminResource::Prompts);
     let test = Action::Test(AdminResource::Prompts);
@@ -409,6 +412,8 @@ fn prompts_are_read_by_members_and_viewers_through_their_team_and_written_by_nei
                 | Role::OrgAdmin
                 | Role::Member
                 | Role::Viewer
+                | Role::TeamAdmin
+                | Role::ProjectAdmin
         );
         assert_eq!(
             allowed(authorize(&subject(role), &read, &in_org(1))),
@@ -427,7 +432,7 @@ fn prompts_are_read_by_members_and_viewers_through_their_team_and_written_by_nei
             "{role:?}: only the platform admin holds Test on prompts, nobody gains it"
         );
     }
-    for role in [Role::Member, Role::Viewer] {
+    for role in [Role::Member, Role::Viewer, Role::TeamAdmin] {
         assert!(
             !allowed(authorize(&subject(role), &read, &other_team)),
             "{role:?}: a role held through one team never reaches another team's target"
@@ -441,6 +446,23 @@ fn prompts_are_read_by_members_and_viewers_through_their_team_and_written_by_nei
             "{role:?}: a global prompt is not reached by a team role"
         );
     }
+    // A project administrator reaches its own project only: not another project of the same
+    // team, not the team-level or organization-level target, not a global one.
+    let project_admin = subject(Role::ProjectAdmin);
+    let other_project = Target {
+        project: Some(litellm_domain::ids::ProjectId::new(Ulid::from_parts(
+            1_793_491_200_000,
+            10,
+        ))),
+        ..in_org(1)
+    };
+    for target in [other_project, org_only, Target::default()] {
+        assert!(
+            !allowed(authorize(&project_admin, &read, &target)),
+            "a project role never reaches {target:?}"
+        );
+    }
+    assert!(allowed(authorize(&project_admin, &read, &in_org(1))));
 }
 
 #[test]

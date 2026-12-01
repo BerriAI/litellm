@@ -212,6 +212,11 @@ pub enum TenancyError {
     CascadeConflict { kind: ConflictKind, count: u64 },
     #[error("invalid input: {0}")]
     Validation(String),
+    /// The write uses a feature the license does not grant (403 `license_required`).
+    #[error("feature `{}` requires a license", feature.id())]
+    LicenseRequired {
+        feature: litellm_domain::license::feature::FeatureId,
+    },
     /// A hard-limit write that would exceed a license limit (§8.17.9); nothing was written.
     #[error("license limit exceeded: {} would be {}, the limit is {}", .0.counter, .0.value, .0.limit)]
     LicenseLimit(LimitRejected),
@@ -427,4 +432,232 @@ pub trait TenancyRepo: Send + Sync {
         &self,
         id: CredentialId,
     ) -> impl Future<Output = Result<Option<OrgId>, TenancyError>> + Send;
+}
+
+/// Fields of an organization an administrator may change; `None` leaves a field as it is, and
+/// `end_user_default_policy` is `Some(None)` to clear the policy.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OrgPatch {
+    pub name: Option<String>,
+    pub allowed_models: Option<Vec<String>>,
+    pub end_user_auto_create: Option<bool>,
+    pub end_user_cap: Option<i32>,
+    pub end_user_default_policy: Option<Option<LimitPolicy>>,
+}
+
+/// Fields of a team an administrator may change; `priority_class` is `Some(None)` to clear it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TeamPatch {
+    pub name: Option<String>,
+    pub allowed_models: Option<Vec<String>>,
+    pub model_aliases: Option<std::collections::BTreeMap<String, String>>,
+    pub blocked: Option<bool>,
+    pub allowed_tags: Option<Vec<String>>,
+    pub default_tags: Option<Vec<String>>,
+    pub end_user_sources: Option<Vec<String>>,
+    pub priority_class: Option<Option<String>>,
+    /// `Some(None)` clears the share; a share is above 0 and at most 1.
+    pub ptu_share: Option<Option<rust_decimal::Decimal>>,
+    /// `Some(None)` clears the policy (the default: honor with 30 days).
+    pub store_policy: Option<Option<litellm_domain::responses::StorePolicy>>,
+    pub joinable: Option<bool>,
+    /// The object-permission lists; an empty list of prompts means none may be referenced.
+    pub policies: Option<Vec<String>>,
+    pub allowed_prompts: Option<Vec<String>>,
+    pub allowed_plugins: Option<Vec<String>>,
+    pub allowed_search_tools: Option<Vec<String>>,
+    pub allowed_harnesses: Option<Vec<String>>,
+}
+
+/// Fields of a project an administrator may change.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProjectPatch {
+    pub name: Option<String>,
+    pub allowed_models: Option<Vec<String>>,
+    pub priority_class: Option<Option<String>>,
+    pub policies: Option<Vec<String>>,
+    pub allowed_prompts: Option<Vec<String>>,
+    pub allowed_plugins: Option<Vec<String>>,
+    pub allowed_search_tools: Option<Vec<String>>,
+    pub allowed_harnesses: Option<Vec<String>>,
+}
+
+/// Updates of tenancy rows by version, in the shape the management API needs (plan P10 Task 8).
+/// Each is one transaction: version check, update, audit row and the organization revision bump;
+/// a stale `expected_version` is `Conflict`, a missing or deleted row `NotFound`. Returns the new
+/// version.
+pub trait TenancyAdminRepo: Send + Sync {
+    fn update_org(
+        &self,
+        audit: &AuditEntry,
+        id: OrgId,
+        expected_version: u64,
+        patch: &OrgPatch,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    fn update_team(
+        &self,
+        audit: &AuditEntry,
+        id: TeamId,
+        expected_version: u64,
+        patch: &TeamPatch,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    fn update_project(
+        &self,
+        audit: &AuditEntry,
+        id: ProjectId,
+        expected_version: u64,
+        patch: &ProjectPatch,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    fn update_membership_role(
+        &self,
+        audit: &AuditEntry,
+        id: MembershipId,
+        expected_version: u64,
+        role: Role,
+    ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    /// The model groups an organization may name in a team alias: global ones and its own
+    /// private ones, by name.
+    fn visible_model_group_names(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<BTreeSet<String>, TenancyError>> + Send;
+
+    /// The live teams (`deleted = false`) or the soft-deleted ones (`deleted = true`) the scope
+    /// can see, ordered by `(name, id)`, the page after `after`; the visibility predicate is part
+    /// of the query.
+    fn list_teams(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        deleted: bool,
+        after: Option<(String, TeamId)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<TeamRow>, TenancyError>> + Send;
+}
+
+/// A team as the list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamRow {
+    pub id: TeamId,
+    pub org: OrgId,
+    pub name: String,
+    pub version: u64,
+    pub blocked: bool,
+    pub deleted: bool,
+}
+
+/// An organization as the API reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgRow {
+    pub id: OrgId,
+    pub name: String,
+    pub version: u64,
+    pub allowed_models: Vec<String>,
+    pub end_user_auto_create: bool,
+    pub end_user_cap: i32,
+}
+
+/// A team in full, as `GET /teams/{id}` shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeamDetail {
+    pub row: TeamRow,
+    pub allowed_models: Vec<String>,
+    pub model_aliases: serde_json::Value,
+    pub allowed_tags: Vec<String>,
+    pub default_tags: Vec<String>,
+    pub end_user_sources: Vec<String>,
+    pub priority_class: Option<String>,
+    pub ptu_share: Option<String>,
+    pub store_policy: Option<serde_json::Value>,
+    pub joinable: bool,
+    pub policies: Vec<String>,
+    pub allowed_prompts: Vec<String>,
+    pub allowed_plugins: Vec<String>,
+    pub allowed_search_tools: Vec<String>,
+    pub allowed_harnesses: Vec<String>,
+}
+
+/// A project as the API reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRow {
+    pub id: ProjectId,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub name: String,
+    pub version: u64,
+    pub allowed_models: Vec<String>,
+    pub priority_class: Option<String>,
+    pub policies: Vec<String>,
+    pub allowed_prompts: Vec<String>,
+    pub allowed_plugins: Vec<String>,
+    pub allowed_search_tools: Vec<String>,
+    pub allowed_harnesses: Vec<String>,
+}
+
+/// A membership as the API lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberRow {
+    pub id: MembershipId,
+    pub user: UserId,
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+    pub project: Option<ProjectId>,
+    pub role: Role,
+    pub version: u64,
+}
+
+/// Reads of single tenancy rows and scoped lists beyond teams.
+pub trait TenancyReadRepo: Send + Sync {
+    fn get_org(&self, id: OrgId) -> impl Future<Output = Result<OrgRow, TenancyError>> + Send;
+    fn get_team(&self, id: TeamId)
+    -> impl Future<Output = Result<TeamDetail, TenancyError>> + Send;
+    fn get_project(
+        &self,
+        id: ProjectId,
+    ) -> impl Future<Output = Result<ProjectRow, TenancyError>> + Send;
+
+    /// The live projects the scope can see, by id after `after`.
+    fn list_projects(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        after: Option<ProjectId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<ProjectRow>, TenancyError>> + Send;
+
+    /// The memberships the scope can see (`team` narrows to one team), by id after `after`.
+    fn list_members(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        team: Option<TeamId>,
+        after: Option<MembershipId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<MemberRow>, TenancyError>> + Send;
+}
+
+/// Joining a team that opted in (design §8.11.2 `?joinable=true`, `join`).
+pub trait TeamJoinRepo: Send + Sync {
+    /// The live, non-system teams marked joinable, in organizations where `user` already holds a
+    /// membership and that `user` is not yet in, ordered by `(name, id)` after `after`. Teams of
+    /// other organizations are never listed.
+    fn list_joinable_teams(
+        &self,
+        user: UserId,
+        after: Option<(String, TeamId)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<TeamRow>, TenancyError>> + Send;
+
+    /// Makes `user` a `member` of `team`, in one transaction that re-checks that the team is live,
+    /// joinable and not a system team and that `user` holds a membership in its organization.
+    /// Anything else is `Forbidden`, a missing team too (D3). Joining twice returns the existing
+    /// membership.
+    fn join_team(
+        &self,
+        audit: &AuditEntry,
+        team: TeamId,
+        user: UserId,
+        id: MembershipId,
+    ) -> impl Future<Output = Result<MembershipId, TenancyError>> + Send;
 }

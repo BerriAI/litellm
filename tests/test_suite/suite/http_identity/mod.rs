@@ -3,16 +3,21 @@
 //! and Redis, driven in process through `tower::ServiceExt::oneshot`.
 
 mod admin_agents;
+mod admin_budgets;
 mod admin_diagnostics;
 mod admin_identity;
 mod admin_invitations;
+mod admin_keys;
 mod admin_mcp_stdio;
+mod admin_playground;
 pub(crate) mod admin_license;
 mod admin_policies;
+mod admin_settings;
 mod admin_prompts;
 mod admin_sandbox;
 mod admin_search_tools;
 mod admin_scim;
+mod admin_teams;
 mod auth_v1;
 mod extract;
 mod onboarding;

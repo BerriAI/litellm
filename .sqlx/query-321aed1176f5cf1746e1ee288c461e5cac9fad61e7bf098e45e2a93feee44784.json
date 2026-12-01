@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE teams SET joinable = true WHERE is_system",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "321aed1176f5cf1746e1ee288c461e5cac9fad61e7bf098e45e2a93feee44784"
+}

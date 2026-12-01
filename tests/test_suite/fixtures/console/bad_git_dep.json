@@ -1,0 +1,1 @@
+{"name": "fixture", "dependencies": {"react": "git+https://example.invalid/react.git"}}

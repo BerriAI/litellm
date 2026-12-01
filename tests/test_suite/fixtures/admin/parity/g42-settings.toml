@@ -1,0 +1,13 @@
+# Legacy settings and config routes (appendix A.2 g42) and where they went (plan P10 Task 33).
+# disposition: route (new route), not_applicable (reason), other_phase (phase).
+rows = [
+  ["GET", "/get/ui_settings", "route", "GET /admin/v1/ui-settings"],
+  ["POST", "/update/ui_settings", "route", "PUT /admin/v1/ui-settings"],
+  ["POST", "/upload/logo", "route", "PUT /admin/v1/ui-settings/logo"],
+  ["GET", "/settings", "route", "GET /admin/v1/settings/{namespace}"],
+  ["POST", "/config/update", "not_applicable", "replaced by typed resources or bootstrap configuration (design 8.11.9)"],
+  ["GET", "/config/field/info", "not_applicable", "replaced by typed resources or bootstrap configuration (design 8.11.9)"],
+  ["GET", "/config/yaml", "not_applicable", "replaced by typed resources or bootstrap configuration (design 8.11.9)"],
+  ["GET", "/config/list", "not_applicable", "replaced by typed resources or bootstrap configuration (design 8.11.9)"],
+  ["POST", "/config_overrides/hashicorp_vault", "not_applicable", "infrastructure connection, read-only status only (design 8.11.9)"],
+]

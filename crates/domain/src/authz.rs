@@ -193,6 +193,29 @@ pub enum AdminResource {
     Skills,
     SubscriptionAccounts,
     UiPlugins,
+    /// Management resources of P10 (§8.11). Organization admins reach the tenancy ones in their
+    /// own organization; the platform-wide ones (settings of the console, catalog, routing,
+    /// pricing, passthrough, health, system, cache, job runs, provider specs) stay platform-only.
+    Projects,
+    Analytics,
+    Settings,
+    UiSettings,
+    Health,
+    System,
+    Catalog,
+    Routing,
+    Pricing,
+    Passthrough,
+    EndUsers,
+    ServiceAccounts,
+    AccessGroups,
+    Grants,
+    TenantDefaults,
+    ProviderSpecs,
+    Cache,
+    JobRuns,
+    /// A user's own connections to upstream providers; self-service only.
+    ProviderConnections,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -225,6 +248,18 @@ pub enum Action {
     Test(AdminResource),
     /// Publishes a global resource (an agent's `make-public`, §8.23.7): platform_admin only.
     MakePublic(AdminResource),
+    /// Imports billing records (`billing:import`): platform_admin only (design §8.11.8).
+    ImportBilling,
+    /// Credits a budget account (`billing:adjust`).
+    AdjustBudget,
+    /// Erases request logs (`request_logs:erase`): P and O, design §8.11.8.
+    EraseRequestLogs,
+    /// Runs a health check on demand (`health:run`): P and O, design §8.11.4.
+    RunHealthCheck,
+    /// Updates the profile of the actor's own organization (its name; design §8.11.2 gives O the
+    /// update of its own organization): org_admin of that organization and platform_admin. Every
+    /// other field of an organization is a platform setting and stays on `Write(Organizations)`.
+    UpdateOrgProfile,
 }
 
 /// `org = None` denotes a global resource.
@@ -335,6 +370,29 @@ pub fn authorize(subject: &Subject, action: &Action, target: &Target) -> Decisio
     }
 }
 
+/// Writing a service account (design §8.11.2: `service_accounts:write`, P;O;T): `granted` is the role
+/// the service account is given at `at`. The role ceiling applies to everyone, and a team admin
+/// is only allowed through here, never through [`authorize`]: for a target in its own team (no
+/// project level), a team-scoped role no higher than `TeamAdmin`.
+pub fn authorize_service_account_write(subject: &Subject, granted: Role, at: &Target) -> Decision {
+    let action = Action::Write(AdminResource::ServiceAccounts);
+    if let Some(denied @ Decision::Deny(_)) = caller_gate(&subject.caller, &action, at) {
+        return denied;
+    }
+    let me = caller_user(&subject.caller);
+    let team_level = at.team.is_some() && at.project.is_none();
+    let permitted = subject.grants.iter().any(|grant| {
+        grant_reaches(grant, at)
+            && (role_allows(grant.role, me, &action, at)
+                || (grant.role == Role::TeamAdmin && team_level))
+    });
+    if permitted && role_ceiling_allows(&subject.grants, granted, at) {
+        Decision::Allow
+    } else {
+        Decision::Deny(DenyReason::NotPermitted)
+    }
+}
+
 /// Merging two users (§8.21.12, ruling E-T4-1 ②): platform_admin, or an org admin of the
 /// organization both `from` and `into` are in when both users hold roles only there.
 /// Each party is a Target with `org` = the org the merge happens in, `owner_user` = that user and
@@ -430,7 +488,12 @@ fn self_service_allows(
         | Action::McpSubmit
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
-        | Action::McpRevokeUserCredential => false,
+        | Action::McpRevokeUserCredential
+        | Action::ImportBilling
+        | Action::AdjustBudget
+        | Action::EraseRequestLogs
+        | Action::RunHealthCheck
+        | Action::UpdateOrgProfile => false,
     }
 }
 
@@ -458,7 +521,12 @@ fn required_scope(action: &Action) -> KeyScope {
         | Action::McpSubmit
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
-        | Action::McpRevokeUserCredential => KeyScope::AdminWrite,
+        | Action::McpRevokeUserCredential
+        | Action::ImportBilling
+        | Action::AdjustBudget
+        | Action::EraseRequestLogs
+        | Action::RunHealthCheck
+        | Action::UpdateOrgProfile => KeyScope::AdminWrite,
         Action::ReviewGuardrail => KeyScope::GuardrailsReview,
     }
 }
@@ -492,7 +560,12 @@ fn key_gate(
     .then_some(Decision::Allow)
 }
 
-fn grant_allows(grant: &RoleGrant, me: Option<UserId>, action: &Action, target: &Target) -> bool {
+pub(crate) fn grant_allows(
+    grant: &RoleGrant,
+    me: Option<UserId>,
+    action: &Action,
+    target: &Target,
+) -> bool {
     grant_reaches(grant, target) && role_allows(grant.role, me, action, target)
 }
 
@@ -543,7 +616,13 @@ fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target)
         Role::BillingAdmin => matches!(
             action,
             Action::ResolveBilling
-                | Action::Read(AdminResource::BillingOperations | AdminResource::Spend)
+                | Action::AdjustBudget
+                | Action::Read(
+                    AdminResource::BillingOperations
+                        | AdminResource::Spend
+                        | AdminResource::Analytics
+                        | AdminResource::RequestLogs
+                )
         ),
         Role::OrgAdmin => {
             (org_admin_allows(action) || org_admin_provider_allows(action, target))
@@ -601,7 +680,18 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::SearchTools
         | AdminResource::ShadowEvals
         | AdminResource::Skills
-        | AdminResource::SubscriptionAccounts => true,
+        | AdminResource::SubscriptionAccounts
+        | AdminResource::Projects
+        | AdminResource::Settings
+        | AdminResource::EndUsers
+        | AdminResource::ServiceAccounts
+        | AdminResource::AccessGroups
+        | AdminResource::Grants
+        | AdminResource::TenantDefaults
+        | AdminResource::Health
+        | AdminResource::Pricing
+        | AdminResource::Routing
+        | AdminResource::Passthrough => true,
         AdminResource::EmailDomains
         | AdminResource::AuthPolicy
         | AdminResource::Sessions
@@ -621,7 +711,15 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::Tools
         | AdminResource::OauthClients
         | AdminResource::SandboxInstances
-        | AdminResource::UiPlugins => false,
+        | AdminResource::UiPlugins
+        | AdminResource::Analytics
+        | AdminResource::UiSettings
+        | AdminResource::System
+        | AdminResource::Catalog
+        | AdminResource::ProviderSpecs
+        | AdminResource::Cache
+        | AdminResource::JobRuns
+        | AdminResource::ProviderConnections => false,
         // Provider-bound: decided by `org_admin_provider_allows`.
         AdminResource::IdentityProviders
         | AdminResource::RoleMappings
@@ -677,6 +775,11 @@ fn within_owner_ceiling(action: &Action, target: &Target) -> bool {
         | Action::MakePublic(_)
         | Action::McpSubmit
         | Action::McpReviewSubmission
+        | Action::ImportBilling
+        | Action::AdjustBudget
+        | Action::EraseRequestLogs
+        | Action::RunHealthCheck
+        | Action::UpdateOrgProfile
         | Action::ManageOwnMcpCredential => true,
     }
 }
@@ -711,7 +814,7 @@ fn org_admin_provider_allows(action: &Action, target: &Target) -> bool {
             | Action::ConfirmPlatformRoleMapping
             | Action::ReadEntitlements
             | Action::DebugLogin
-        | Action::ReviewGuardrail
+            | Action::ReviewGuardrail
             | Action::McpPin
             | Action::McpMakePublic
             | Action::Test(_)
@@ -720,6 +823,11 @@ fn org_admin_provider_allows(action: &Action, target: &Target) -> bool {
             | Action::McpReviewSubmission
             | Action::McpTerminateSession
             | Action::McpRevokeUserCredential
+            | Action::ImportBilling
+            | Action::AdjustBudget
+            | Action::EraseRequestLogs
+            | Action::RunHealthCheck
+            | Action::UpdateOrgProfile
             | Action::ManageOwnMcpCredential => false,
         }
 }
@@ -731,6 +839,7 @@ fn org_admin_allows(action: &Action) -> bool {
                 || matches!(
                     r,
                     AdminResource::Spend
+                        | AdminResource::Analytics
                         | AdminResource::AuditLogs
                         | AdminResource::RequestLogs
                         | AdminResource::Organizations
@@ -743,6 +852,10 @@ fn org_admin_allows(action: &Action) -> bool {
         // Claiming issues a key, so it follows `keys:write` (ruling D27-a).
         Action::ClaimKey => org_manages(AdminResource::Keys),
         Action::RotateKey
+        | Action::AdjustBudget
+        | Action::EraseRequestLogs
+        | Action::RunHealthCheck
+        | Action::UpdateOrgProfile
         | Action::McpPin
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
@@ -762,6 +875,7 @@ fn org_admin_allows(action: &Action) -> bool {
         | Action::Test(_)
         | Action::MakePublic(_)
         | Action::McpSubmit
+        | Action::ImportBilling
         | Action::ManageOwnMcpCredential => false,
     }
 }
@@ -775,12 +889,19 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::Teams
                 | AdminResource::Spend
                 | AdminResource::Limits
+                | AdminResource::Projects
+                | AdminResource::ServiceAccounts
+                | AdminResource::RequestLogs
+                | AdminResource::Analytics
+                // Its own team's prompts, content included (the user ruled this on 2026-12-01).
+                | AdminResource::Prompts
                 | AdminResource::Invitations
                 | AdminResource::Integrations
         ),
         Action::Write(r) => matches!(
             r,
-            AdminResource::Memberships
+            AdminResource::Projects
+                | AdminResource::Memberships
                 | AdminResource::Keys
                 | AdminResource::Invitations
                 | AdminResource::Integrations
@@ -804,15 +925,26 @@ fn team_admin_allows(action: &Action) -> bool {
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential
+        | Action::ImportBilling
+        | Action::AdjustBudget
+        | Action::EraseRequestLogs
+        | Action::RunHealthCheck
+        | Action::UpdateOrgProfile
         | Action::ManageOwnMcpCredential => false,
     }
 }
 
 fn project_admin_allows(action: &Action) -> bool {
     match action {
-        Action::Read(r) | Action::Write(r) => {
-            matches!(r, AdminResource::Keys | AdminResource::Limits)
-        }
+        Action::Read(r) => matches!(
+            r,
+            AdminResource::Keys
+                | AdminResource::Limits
+                | AdminResource::Projects
+                // Its own project's prompts, content included (ruled 2026-12-01).
+                | AdminResource::Prompts
+        ),
+        Action::Write(r) => matches!(r, AdminResource::Keys | AdminResource::Limits),
         Action::RotateKey | Action::ClaimKey => true,
         Action::Inference
         | Action::Mcp
@@ -833,6 +965,11 @@ fn project_admin_allows(action: &Action) -> bool {
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential
+        | Action::ImportBilling
+        | Action::AdjustBudget
+        | Action::EraseRequestLogs
+        | Action::RunHealthCheck
+        | Action::UpdateOrgProfile
         | Action::ManageOwnMcpCredential => false,
     }
 }
@@ -841,9 +978,13 @@ fn member_allows(action: &Action) -> bool {
     match action {
         Action::Read(r) => matches!(
             r,
-            AdminResource::Keys | AdminResource::Spend | AdminResource::Prompts
+            AdminResource::Keys
+                | AdminResource::Spend
+                | AdminResource::RequestLogs
+                | AdminResource::ProviderConnections
+                | AdminResource::Prompts
         ),
-        Action::Write(r) => matches!(r, AdminResource::Keys),
+        Action::Write(r) => matches!(r, AdminResource::Keys | AdminResource::ProviderConnections),
         // Only on the member's own keys (`role_allows` checks the owner): the owner claims (D27-a).
         Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
         Action::Inference
@@ -864,6 +1005,11 @@ fn member_allows(action: &Action) -> bool {
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential
+        | Action::ImportBilling
+        | Action::AdjustBudget
+        | Action::EraseRequestLogs
+        | Action::RunHealthCheck
+        | Action::UpdateOrgProfile
         | Action::ManageOwnMcpCredential => false,
     }
 }
@@ -877,6 +1023,7 @@ fn viewer_allows(action: &Action) -> bool {
                 | AdminResource::Keys
                 | AdminResource::Spend
                 | AdminResource::Limits
+                | AdminResource::Projects
                 // Metadata only: the use case withholds the template from a viewer.
                 | AdminResource::Prompts
         ),
@@ -902,6 +1049,11 @@ fn viewer_allows(action: &Action) -> bool {
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential
+        | Action::ImportBilling
+        | Action::AdjustBudget
+        | Action::EraseRequestLogs
+        | Action::RunHealthCheck
+        | Action::UpdateOrgProfile
         | Action::ManageOwnMcpCredential => false,
     }
 }
@@ -1045,4 +1197,9 @@ pub fn gateway_token_key_scopes(scopes: &BTreeSet<OAuthScope>) -> BTreeSet<KeySc
             OAuthScope::UpstreamIncremental(..) => None,
         })
         .collect()
+}
+
+impl AdminResource {
+    /// Every management resource (the one table is in `permissions`).
+    pub const ALL: &'static [AdminResource] = crate::permissions::ALL_RESOURCES;
 }

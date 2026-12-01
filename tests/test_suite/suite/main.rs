@@ -25,6 +25,8 @@ mod deploy;
 
 mod client;
 
+mod console;
+
 mod infra_postgres;
 
 mod api_http;

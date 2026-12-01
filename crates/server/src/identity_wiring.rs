@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use axum::Router;
+use futures_util::future::BoxFuture;
 use litellm_api_http::admin::extract::AdminAuth;
 use litellm_api_http::admin::{self, AdminState, InvitationCreation};
 use litellm_api_http::auth_v1::{self, AuthV1State};
@@ -13,6 +14,12 @@ use litellm_api_http::inference::AuthHeaderNames;
 use litellm_api_http::onboarding::{self, OnboardingState};
 use litellm_api_http::scim::{self, ScimState};
 use litellm_api_http::session::PublicEdge;
+use litellm_api_http::ui_config::{FnUiConfig, LoginProviderView, UiConfigView};
+use litellm_app::admin::budgets::BudgetAdmin;
+use litellm_app::admin::key_views::KeyViews;
+use litellm_app::admin::keys::{KeyStores, Keys};
+use litellm_app::admin::settings::SettingsAdmin;
+use litellm_app::admin::tenancy::{Tenancy, TenancyAdmin};
 use litellm_app::auth::bootstrap::Bootstrapper;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::identity::api_auth::{ApiAuthenticator, IdentityAuth, ProviderSecrets};
@@ -34,6 +41,7 @@ use litellm_app::license::{
 };
 use litellm_app::secrets::CredentialService;
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
+use litellm_domain::admin::settings::{HubSettings, UiSettings};
 use litellm_infra_http::{HttpClients, TxtResolver, UrlPolicy};
 use litellm_infra_identity::saml::BergshamraSamlVerifier;
 use litellm_infra_identity::{
@@ -41,23 +49,32 @@ use litellm_infra_identity::{
     JwtSettings, JwtVerifier, OidcSettings, OpenIdClient,
 };
 use litellm_infra_license::{Ed25519Verifier, TrustedKeys};
+use litellm_infra_postgres::admin_keys::PgKeyAdminRepo;
+use litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
+use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::budgets::PgBudgetReadRepo;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::identity::{PgDomainRepo, PgIdentityRepo, PgUserIdentityRepo};
 use litellm_infra_postgres::invitations::PgInvitationRepo;
 use litellm_infra_postgres::kek::PgKekStore;
+use litellm_infra_postgres::keys::PgKeyRepo;
 use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::logins::PgLoginRepo;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::scim::PgScimRepo;
+use litellm_infra_postgres::settings::PgSettingsRepo;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_redis::{
     KeySpace, RedisClient, RedisFlowStore, RedisLimiter, RedisLoginThrottle, RedisSessionStore,
 };
 use litellm_infra_secrets::{KeyRing, KeyRingSubkeys, Resolver};
+use litellm_ports::auth::BootstrapState;
 use litellm_ports::identity::SamlVerifier;
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::secrets::{KekStore, SecretResolver};
+use litellm_ports::settings::{AssetKind, SettingsRepo};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -378,9 +395,122 @@ pub(crate) async fn build(
         invitation_creation: InvitationCreation::Mounted,
         edge: edge.clone(),
     };
+    let playground = Arc::new(Keys::new(
+        KeyStores {
+            repo: PgKeyRepo::new(parts.pools),
+            idempotency: PgIdempotencyRepo::new(parts.pools),
+            tenancy: PgTenancyRepo::new(parts.pools),
+        },
+        OsSecretRng,
+        SystemClock,
+        UlidGen,
+        cfg.keys.rotation_policy(),
+        gate.clone(),
+    ));
+    let key_views = Arc::new(KeyViews::new(
+        PgKeyAdminRepo::new(parts.pools),
+        PgIdempotencyRepo::new(parts.pools),
+        PgKeyRepo::new(parts.pools),
+        PgTenancyRepo::new(parts.pools),
+        SystemClock,
+        UlidGen,
+        gate.clone(),
+    ));
+    let key_view_routes = admin::keys::views_router(admin_auth.clone(), key_views, edge.clone());
+    let playground_routes =
+        admin::me::playground_router(admin_auth.clone(), Arc::clone(&playground), edge.clone())
+            .merge(admin::keys::router(
+                admin_auth.clone(),
+                playground,
+                edge.clone(),
+            ));
+    let team_routes = admin::teams::router(
+        admin_auth.clone(),
+        Arc::new(TenancyAdmin::new(
+            Tenancy::new(
+                PgTenancyRepo::new(parts.pools),
+                UlidGen,
+                parts.license.clone(),
+            ),
+            PgTenancyAdminRepo::new(parts.pools),
+            gate.clone(),
+        )),
+        edge.clone(),
+    );
+    let budgets = Arc::new(BudgetAdmin::new(
+        PgBillingRepo::new(parts.pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
+        PgBudgetReadRepo::new(parts.pools),
+        PgTenancyRepo::new(parts.pools),
+        SystemClock,
+    ));
+    let budget_routes = admin::budgets::router(admin_auth.clone(), budgets, edge.clone());
+    let settings = Arc::new(SettingsAdmin::new(
+        PgSettingsRepo::new(parts.pools),
+        UlidGen,
+        gate.clone(),
+        cfg.retention.body_retention_cap_days,
+    ));
+    let settings_routes =
+        admin::settings::router(admin_auth.clone(), Arc::clone(&settings), edge.clone())
+            .merge(admin::settings::public_router(settings));
+    let sso = Arc::new(sso);
+    let ui_config = {
+        let sso = Arc::clone(&sso);
+        let auth = Arc::clone(parts.authenticator);
+        let settings = PgSettingsRepo::new(parts.pools);
+        let data_plane_url = cfg.console.data_plane_url.clone();
+        Arc::new(FnUiConfig(move || {
+            let sso = Arc::clone(&sso);
+            let auth = Arc::clone(&auth);
+            let settings = settings.clone();
+            let data_plane_url = data_plane_url.clone();
+            Box::pin(async move {
+                let ui = settings
+                    .get("ui-settings", None, None)
+                    .await
+                    .map_err(|_| ())?
+                    .and_then(|row| serde_json::from_value::<UiSettings>(row.value).ok());
+                let hub = settings
+                    .get("hub", None, None)
+                    .await
+                    .map_err(|_| ())?
+                    .and_then(|row| serde_json::from_value::<HubSettings>(row.value).ok());
+                let initialized =
+                    auth.bootstrap_state().await.map_err(|_| ())? == BootstrapState::Initialized;
+                Ok(UiConfigView {
+                    theme: ui.as_ref().and_then(|u| u.theme.clone()),
+                    banner: ui.as_ref().and_then(|u| u.banner.clone()),
+                    has_logo: settings
+                        .asset(AssetKind::Logo)
+                        .await
+                        .map_err(|_| ())?
+                        .is_some(),
+                    has_favicon: settings
+                        .asset(AssetKind::Favicon)
+                        .await
+                        .map_err(|_| ())?
+                        .is_some(),
+                    default_language: ui.map_or_else(|| "en".to_owned(), |u| u.default_language),
+                    providers: sso
+                        .login_providers()
+                        .into_iter()
+                        .map(|p| LoginProviderView {
+                            id: p.id.to_string(),
+                            name: p.name,
+                            kind: p.kind.name().to_owned(),
+                        })
+                        .collect(),
+                    bootstrap_initialized: initialized,
+                    public_catalog: hub.is_some_and(|h| h.public_catalog),
+                    data_plane_base_url: data_plane_url,
+                })
+            }) as BoxFuture<'static, Result<UiConfigView, ()>>
+        }))
+    };
+    let ui_config_routes = litellm_api_http::ui_config::router(ui_config);
     let public_edge = edge.clone();
     let surfaces = auth_v1::router(AuthV1State {
-        sso: Arc::new(sso),
+        sso,
         local,
         sessions,
         edge: edge.clone(),
@@ -395,7 +525,13 @@ pub(crate) async fn build(
         throttle,
         edge,
     }))
-    .merge(admin::router(admin));
+    .merge(admin::router(admin))
+    .merge(playground_routes)
+    .merge(settings_routes)
+    .merge(budget_routes)
+    .merge(key_view_routes)
+    .merge(team_routes)
+    .merge(ui_config_routes);
     Ok(Identity {
         api,
         gate,

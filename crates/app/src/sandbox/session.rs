@@ -22,7 +22,7 @@ use litellm_domain::sandbox::session::{
 use litellm_domain::sandbox::wire::{WireEgress, WireResources};
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
-use litellm_ports::keys::{KeyKind, KeyOwner, KeyWrite, NewKey};
+use litellm_ports::keys::{KeyKind, KeyOrigin, KeyOwner, KeyWrite, NewKey};
 use litellm_ports::platform::{
     AgentScope, HarnessRepoError, HarnessSessionRepo, NewHarnessSession, SandboxProfileRepo,
     StoredHarnessSession,
@@ -398,6 +398,7 @@ where
             allowed_cidrs: None,
             allowed_routes: Some(vec![SESSION_ROUTES.to_owned()]),
             kind: KeyKind::SandboxSession,
+            origin: KeyOrigin::Manual,
         };
         let session = NewHarnessSession {
             id,

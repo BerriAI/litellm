@@ -325,6 +325,15 @@ pub struct Dispatched {
     pub lease_until: jiff::Timestamp,
 }
 
+/// What an adjustment did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdjustOutcome {
+    /// The credit was written; `adjustment_id` is the `budget_adjustments` row.
+    Applied { adjustment_id: String },
+    /// The same request already ran: nothing was written now.
+    Replayed { adjustment_id: Option<String> },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BillingError {
     #[error("operation {0} not found")]
@@ -347,6 +356,9 @@ pub enum BillingError {
     /// accrual of one key); retrying reads its result.
     #[error("the operation is being created concurrently")]
     Conflict,
+    /// The idempotency key was used with a different request.
+    #[error("the idempotency key was used with a different request")]
+    IdempotencyMismatch,
     /// No `budget_accounts` row has this natural key (an adjustment never creates one).
     #[error("budget account {0} not found")]
     AccountNotFound(String),
@@ -701,13 +713,19 @@ pub trait BillingRepo: Send + Sync {
 
     /// Raises an existing account's `adjustments` by `amount` (> 0) under its lock, with a
     /// `budget_adjustments` row and the audit record; the limit copies and their version stay.
+    ///
+    /// With `idem` the claim of the caller's idempotency key is taken in the same transaction as
+    /// the ledger write: a retry of the same request credits nothing and answers
+    /// [`AdjustOutcome::Replayed`], the same key with another request is
+    /// `BillingError::IdempotencyMismatch`, and a rolled-back write leaves no record.
     fn adjust_budget(
         &self,
         account: AccountKey,
         amount: Money,
         reason: String,
         actor: UserId,
-    ) -> impl Future<Output = Result<(), BillingError>> + Send;
+        idem: Option<&crate::idempotency::IdempotencyKey>,
+    ) -> impl Future<Output = Result<AdjustOutcome, BillingError>> + Send;
 
     /// Deployments whose hard-budget admission is paused by a contract overage (R8).
     fn contract_pauses(
