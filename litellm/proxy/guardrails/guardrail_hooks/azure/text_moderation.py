@@ -60,10 +60,9 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
 
     def __init__(
         self,
-        *,
         guardrail_name: str,
-        api_base: str,
         api_key: str | None = None,
+        api_base: str | None = None,
         severity_threshold: int | None = None,
         severity_threshold_by_category: dict[str, int] | None = None,
         **kwargs,
@@ -77,8 +76,8 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
         # AzureGuardrailBase.__init__ stores api_key, api_base, api_version,
         # async_handler and forwards the rest to CustomGuardrail.
         super().__init__(
-            api_base=api_base,
             api_key=api_key,
+            api_base=api_base,
             guardrail_name=guardrail_name,
             **kwargs,
         )

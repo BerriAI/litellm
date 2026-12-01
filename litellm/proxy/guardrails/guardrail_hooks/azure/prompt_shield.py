@@ -134,18 +134,17 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
 
     def __init__(
         self,
-        *,
         guardrail_name: str,
-        api_base: str,
         api_key: str | None = None,
+        api_base: str | None = None,
         **kwargs: object,
     ):
         """Initialize Azure Prompt Shield guardrail handler."""
         # AzureGuardrailBase.__init__ stores api_key, api_base, api_version,
         # async_handler and forwards the rest to CustomGuardrail.
         super().__init__(
-            api_base=api_base,
             api_key=api_key,
+            api_base=api_base,
             guardrail_name=guardrail_name,
             supported_event_hooks=list(self.get_supported_event_hooks()),
             **kwargs,

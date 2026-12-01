@@ -260,3 +260,25 @@ async def test_clearing_api_key_cannot_send_a_token_to_a_non_azure_destination(c
         await guardrail.apply_guardrail(inputs={"texts": ["hello"]}, request_data={}, input_type="request")
 
     assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guardrail_class", GUARDRAIL_CLASSES)
+async def test_positional_name_key_and_endpoint_still_authenticate_with_the_key(
+    guardrail_class, api_base, capturing_handler
+):
+    handler, sent = capturing_handler
+
+    guardrail: Final = guardrail_class("azure-guard", "secret-key", api_base)
+    guardrail.async_handler = handler
+
+    await guardrail.apply_guardrail(inputs={"texts": ["hello"]}, request_data={}, input_type="request")
+
+    assert sent[0].url.host == "contoso.cognitiveservices.azure.com"
+    assert sent[0].headers["Ocp-Apim-Subscription-Key"] == "secret-key"
+
+
+@pytest.mark.parametrize("guardrail_class", GUARDRAIL_CLASSES)
+def test_guardrail_without_an_endpoint_is_refused(guardrail_class):
+    with pytest.raises(ValueError, match="api_base is required"):
+        guardrail_class(guardrail_name="azure-guard", api_key="secret-key")

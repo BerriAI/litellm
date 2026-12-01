@@ -44,6 +44,7 @@ def resolve_content_safety_api_version(configured: str | None) -> str:
         return AZURE_CONTENT_SAFETY_DEFAULT_API_VERSION
     return configured
 
+
 AZURE_CONTENT_SAFETY_ENTRA_SCOPE: Final = "https://cognitiveservices.azure.com/.default"
 
 AZURE_CONTENT_SAFETY_ENTRA_HOST_SUFFIXES: Final = (
@@ -92,12 +93,13 @@ class AzureGuardrailBase:
 
     def __init__(
         self,
-        *,
-        api_base: str,
         api_key: str | None = None,
+        api_base: str | None = None,
         entra_token_provider: Callable[[], str] | None = None,
         **kwargs: Any,
     ):
+        if not api_base:
+            raise ValueError("Azure Content Safety: api_base is required")
         # Forward remaining kwargs to the next class in the MRO
         # (typically CustomGuardrail).
         super().__init__(**kwargs)
