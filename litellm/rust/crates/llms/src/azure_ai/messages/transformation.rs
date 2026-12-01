@@ -12,6 +12,7 @@ use litellm_router_types::LitellmParams;
 use litellm_secret_value::SecretValue;
 use serde_json::Value;
 
+use crate::anthropic::messages::handler::shape_anthropic_messages_request;
 use crate::{
     Error,
     anthropic::{
@@ -73,7 +74,7 @@ impl MessagesAuth for AzureAiMessagesConfig {
     /// no exact caller `api-key` and no `azure_ad_token` param, and `AZURE_API_BASE`, which it
     /// reads only when the call's base is empty
     /// (`api_base or get_secret_str("AZURE_API_BASE")`). Without a Python host the call never
-    /// reaches Entra ID auth, so the token is not read, as on main.
+    /// reaches Entra ID auth, so the token is not read, as in Python.
     fn deferred_secret_names(
         &self,
         python_host: bool,
@@ -105,7 +106,7 @@ impl MessagesAuth for AzureAiMessagesConfig {
     /// `api-key` stops it, otherwise the Azure key is added as `api-key` or, without one, an
     /// Entra ID token as `Authorization`, beside or over the caller's headers as that dict would
     /// hold them. `api-key` is then renamed to `x-api-key` unless `x-api-key` is already there, and
-    /// the client joins names that differ only in case. Without a key or a Python host, main's
+    /// the client joins names that differ only in case. Without a key or a Python host, Python's
     /// key-only check stands: a caller `x-api-key` or bearer is forwarded, else the key is missing.
     fn validate_environment(
         &self,
@@ -166,7 +167,7 @@ impl MessagesDialect for AzureAiMessagesConfig {
         request: MessagesRequest,
         options: MessagesShapeOptions,
     ) -> Result<MessagesRequest, Error> {
-        ANTHROPIC_MESSAGES_CONFIG.shape_request(request, options)
+        shape_anthropic_messages_request(request, options)
     }
 
     fn tool_custom_field(&self, model: &str) -> ToolCustomField {

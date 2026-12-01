@@ -22,6 +22,8 @@ from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from tests.unit import conftest as unit_harness
 
 CANARY_MODEL = "conftest-isolation-canary-model"
+KNOWN_LOGGERS: Final = litellm._known_custom_logger_compatible_callbacks
+KNOWN_LOGGER_ENTRIES: Final = tuple(KNOWN_LOGGERS)
 
 
 @dataclass(slots=True)
@@ -128,6 +130,17 @@ def test_live_router_membership_is_scoped_to_this_test():
 def test_live_router_membership_was_rolled_back():
     assert _CanaryRouterHolder.router is not None
     assert _CanaryRouterHolder.router._core._hosted not in unit_harness.live_router_registries
+
+
+def test_known_logger_wipe_is_scoped_to_this_test():
+    litellm._known_custom_logger_compatible_callbacks.clear()
+    litellm._known_custom_logger_compatible_callbacks = []
+    assert not KNOWN_LOGGERS
+
+
+def test_known_logger_wipe_was_rolled_back():
+    assert litellm._known_custom_logger_compatible_callbacks is KNOWN_LOGGERS
+    assert tuple(KNOWN_LOGGERS) == KNOWN_LOGGER_ENTRIES
 
 
 def test_aws_cache_reset_sees_new_handlers_and_replaced_caches(monkeypatch: pytest.MonkeyPatch) -> None:

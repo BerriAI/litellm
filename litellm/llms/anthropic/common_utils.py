@@ -19,6 +19,7 @@ from pydantic import BeforeValidator, ConfigDict, Field, JsonValue, StrictBool, 
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
+from litellm._internal_context import in_unsent_transform
 from litellm.constants import (
     ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
     ANTHROPIC_MAX_USER_ID_LENGTH,
@@ -96,6 +97,7 @@ from litellm.types.responses.main import (
     with_hosted_web_tool_arguments,
 )
 from litellm.types.utils import (
+    OPENAI_RESPONSE_HEADERS,
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
     Delta,
@@ -119,6 +121,10 @@ DROP_SERVER_SIDE_FALLBACK_BETA_WARNING: Final = (
     "Dropping the %s beta for model=%s (drop_params=True): neither its model_info nor the model cost map lists "
     "server-side fallback support for it. Set model_info.supports_server_side_fallback: true on a deployment whose "
     "model supports it."
+)
+DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING: Final = (
+    "Dropping %d advisor block(s) from the message history for model=%s (drop_params=True): their id is not a "
+    "non-empty string or matches no other advisor block, so the provider would reject them."
 )
 
 # Anthropic error `type` (both the JSON error body and SSE `event: error`
@@ -462,8 +468,9 @@ def tools_marked_for_a_tool_config_point(tools: object, points: object) -> tuple
     """Put the ``tool_config`` point's breakpoint on the last tool Anthropic caches.
 
     Anthropic caches tools as one prefix ending at the marked tool, so the last one carries
-    the mark, skipping tool-search tools whose transform drops cache markers. A client that
-    already marked a tool keeps its own breakpoint. Returns ``None`` when nothing is marked.
+    the mark, skipping tool-search tools whose transform drops cache markers and deferred tools,
+    which Anthropic refuses to mark. A client that already marked a tool keeps its own breakpoint.
+    Returns ``None`` when nothing is marked.
     """
     control: Final = _tool_config_point_control(points)
     tool_list: Final = validated_object_list(tools) or ()
@@ -473,7 +480,9 @@ def tools_marked_for_a_tool_config_point(tools: object, points: object) -> tuple
     cacheable: Final = tuple(
         (position, fields)
         for position, fields in enumerate(tool_fields)
-        if fields is not None and fields.get("type") not in ANTHROPIC_TOOL_SEARCH_TOOL_TYPES
+        if fields is not None
+        and fields.get("type") not in ANTHROPIC_TOOL_SEARCH_TOOL_TYPES
+        and fields.get("defer_loading") is not True
     )
     if not cacheable:
         return None
@@ -1997,7 +2006,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
 
 
 def strip_advisor_blocks_from_messages(
-    messages: list[_MessageT], replace_with_text: bool = False, drop_params: object = None
+    messages: list[_MessageT], replace_with_text: bool = False, drop_params: object = None, *, model: str
 ) -> list[_MessageT]:
     """
     Remove (or replace) server_tool_use (name='advisor') and advisor_tool_result blocks
@@ -2016,50 +2025,73 @@ def strip_advisor_blocks_from_messages(
         drop_params: The request's drop_params. When it is on, advisor blocks left without
             their pair (a non-string or unmatched id) are dropped too, otherwise they reach
             the provider as sent.
+        model: The request's model, named in the warning a drop logs.
     """
     drops_unpaired: Final = drops_unsupported_params(drop_params)
-    return [_message_without_advisor_blocks(message, replace_with_text, drops_unpaired) for message in messages]
+    stripped: Final = [
+        _message_without_advisor_blocks(message, replace_with_text, drops_unpaired) for message in messages
+    ]
+    dropped: Final = sum(unpaired for _, unpaired in stripped)
+    if dropped and not in_unsent_transform():
+        litellm.verbose_logger.warning(DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING, dropped, model)
+    return [message for message, _ in stripped]
 
 
-def _message_without_advisor_blocks(message: _MessageT, replace_with_text: bool, drops_unpaired: bool) -> _MessageT:
+def _message_without_advisor_blocks(
+    message: _MessageT, replace_with_text: bool, drops_unpaired: bool
+) -> tuple[_MessageT, int]:
     fields: Final = as_str_mapping(message)
     content: Final = as_object_list(fields.get("content")) if fields and fields.get("role") == "assistant" else None
-    new_content: Final = (
-        None if content is None else _without_advisor_blocks(content, replace_with_text, drops_unpaired)
-    )
-    if new_content is None:
-        return message
-    stripped: Final = copy.copy(message)
-    if isinstance(stripped, dict):
-        stripped["content"] = new_content
-    return stripped
-
-
-def _without_advisor_blocks(
-    blocks: Sequence[object], replace_with_text: bool, drops_unpaired: bool
-) -> Sequence[object] | None:
-    paired: Final = _without_advisor_exchanges(blocks, replace_with_text)
-    if not drops_unpaired:
-        return paired
-    return list(filterfalse(_is_advisor_block, blocks if paired is None else paired))
-
-
-def _without_advisor_exchanges(blocks: Sequence[object], replace_with_text: bool) -> list[object] | None:
-    advisor_ids: Final = frozenset(filter(None, map(_advisor_use_id, blocks)))
-    if not advisor_ids:
-        return None
+    if not content:
+        return message, 0
+    positions: Final = [
+        position
+        for position, block in enumerate(content)
+        if not isinstance(block, dict) or ("type" in block and block["type"] in _ADVISOR_BLOCK_TYPES)
+    ]
+    if not positions:
+        return message, 0
+    advisor_blocks: Final = [content[position] for position in positions]
+    advisor_ids: Final = frozenset(filter(None, map(_advisor_use_id, advisor_blocks)))
+    if not advisor_ids and not drops_unpaired:
+        return message, 0
     advice_by_id: Final[Mapping[str, str]] = (
         MappingProxyType(
             {
                 result_id: _advisor_result_text(block)
-                for block in blocks
+                for block in advisor_blocks
                 if (result_id := _advisor_result_id(block)) in advisor_ids
             }
         )
         if replace_with_text
         else MappingProxyType({})
     )
-    return list(chain.from_iterable(_without_advisor_exchange(block, advisor_ids, advice_by_id) for block in blocks))
+    outputs: Final = MappingProxyType(
+        {
+            position: _advisor_block_output(block, advisor_ids, advice_by_id, drops_unpaired)
+            for position, block in zip(positions, advisor_blocks)
+        }
+    )
+    kept: Final = list(
+        chain.from_iterable(
+            [outputs[position][0] if position in outputs else (block,) for position, block in enumerate(content)]
+        )
+    )
+    stripped: Final = copy.copy(message)
+    if isinstance(stripped, dict):
+        stripped["content"] = kept
+    return stripped, sum(unpaired for _, unpaired in outputs.values())
+
+
+_ADVISOR_BLOCK_TYPES: Final = ("server_tool_use", "advisor_tool_result")
+
+
+def _advisor_block_output(
+    block: object, advisor_ids: frozenset[str], advice_by_id: Mapping[str, str], drops_unpaired: bool
+) -> tuple[tuple[object, ...], int]:
+    paired: Final = _without_advisor_exchange(block, advisor_ids, advice_by_id)
+    kept: Final = tuple(filterfalse(_is_advisor_block, paired)) if drops_unpaired else paired
+    return kept, len(paired) - len(kept)
 
 
 def _is_advisor_block(block: object) -> bool:
@@ -2076,14 +2108,16 @@ def _advisor_use_id(block: object) -> str | None:
     mapping: Final = as_str_mapping(block)
     if mapping is None or mapping.get("type") != "server_tool_use" or mapping.get("name") != "advisor":
         return None
-    return string_field(mapping, "id")
+    use_id: Final = mapping.get("id")
+    return use_id if isinstance(use_id, str) else None
 
 
 def _advisor_result_id(block: object) -> str | None:
     mapping: Final = as_str_mapping(block)
     if mapping is None or mapping.get("type") != "advisor_tool_result":
         return None
-    return string_field(mapping, "tool_use_id")
+    result_id: Final = mapping.get("tool_use_id")
+    return result_id if isinstance(result_id, str) else None
 
 
 def _advisor_result_text(block: object) -> str:
@@ -2232,6 +2266,24 @@ def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     if "signature" in lower and ("invalid" in lower or "valid string" in lower):
         return True
     return "must contain thinking" in lower
+
+
+_ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: Final = re.compile(
+    r"(?:tool_use\.id|tool_result\.tool_use_id): String should match pattern"
+)
+
+
+def is_anthropic_tool_use_id_pattern_error(error_text: str) -> bool:
+    """messages.N.content.M.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'"""
+    return _ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR.search(error_text) is not None
+
+
+def messages_with_renamed_tool_use_ids(messages: object) -> Sequence[object] | None:
+    listed: Final = as_object_list(messages)
+    if listed is None:
+        return None
+    renamed: Final = sanitize_tool_use_ids_in_anthropic_messages(listed)
+    return None if renamed == listed else renamed
 
 
 _ADAPTIVE_THINKING_KEYS: Final = (
@@ -2455,6 +2507,13 @@ def strip_thinking_blocks_from_anthropic_messages_request_dict(
     data.pop("thinking", None)
 
 
+def strips_thinking_from_anthropic_messages_request(request_body: Mapping[object, object]) -> bool:
+    messages: Final = as_object_list(request_body.get("messages"))
+    return "thinking" in request_body or (
+        messages is not None and strip_thinking_blocks_from_anthropic_messages(messages) != messages
+    )
+
+
 _DROP_ANTHROPIC_MESSAGE: Final = object()
 
 
@@ -2571,29 +2630,35 @@ def normalize_anthropic_tool_use_id(raw_id: str) -> str:
     """
     base_id = raw_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0] if THOUGHT_SIGNATURE_SEPARATOR in raw_id else raw_id
     sanitized: Final = re.sub(r"[^a-zA-Z0-9_-]", "_", base_id)
-    return sanitized or "tool_use_id"
+    return fill_empty_tool_use_id(sanitized)
 
 
-def _sanitize_tool_use_id_content_block(block: object) -> object:
+def fill_empty_tool_use_id(raw_id: str) -> str:
+    return raw_id or "tool_use_id"
+
+
+def _sanitize_tool_use_id_content_block(block: object, rename: Callable[[str], str]) -> object:
     if not isinstance(block, dict):
         return block
     block_type: Final = block.get("type")
     if block_type in ("tool_use", "server_tool_use"):
         raw_id = block.get("id")
         if isinstance(raw_id, str):
-            normalized = normalize_anthropic_tool_use_id(raw_id)
+            normalized = rename(raw_id)
             if normalized != raw_id:
                 return {**block, "id": normalized}
     elif block_type == "tool_result":
         raw_id = block.get("tool_use_id")
         if isinstance(raw_id, str):
-            normalized = normalize_anthropic_tool_use_id(raw_id)
+            normalized = rename(raw_id)
             if normalized != raw_id:
                 return {**block, "tool_use_id": normalized}
     return block
 
 
-def sanitize_tool_use_ids_in_anthropic_messages(messages: Sequence[object]) -> Sequence[object]:
+def sanitize_tool_use_ids_in_anthropic_messages(
+    messages: Sequence[object], rename: Callable[[str], str] = normalize_anthropic_tool_use_id
+) -> Sequence[object]:
     """
     Return a new message list with ``tool_use`` / ``server_tool_use`` ``id`` and
     ``tool_result`` ``tool_use_id`` values rewritten to satisfy Anthropic's
@@ -2604,14 +2669,14 @@ def sanitize_tool_use_ids_in_anthropic_messages(messages: Sequence[object]) -> S
     and ``:`` — valid on the upstream provider but rejected by Anthropic when
     the session is switched to a native Anthropic deployment.
     """
-    return [_sanitize_tool_use_ids_in_message(message) for message in messages]
+    return [_sanitize_tool_use_ids_in_message(message, rename) for message in messages]
 
 
-def _sanitize_tool_use_ids_in_message(message: object) -> object:
+def _sanitize_tool_use_ids_in_message(message: object, rename: Callable[[str], str]) -> object:
     if not isinstance(message, dict) or not isinstance(message.get("content"), list):
         return message
     content: Final = message["content"]
-    new_content: Final = [_sanitize_tool_use_id_content_block(block) for block in content]
+    new_content: Final = [_sanitize_tool_use_id_content_block(block, rename) for block in content]
     return message if new_content == content else {**message, "content": new_content}
 
 
@@ -3147,21 +3212,25 @@ def normalize_cache_control_in_anthropic_payload(
     return {key: _with_portable_cache_control_in_scoped_value(key, value) for key, value in portable.items()}
 
 
+_ANTHROPIC_RATELIMIT_TO_OPENAI_HEADERS: Final = MappingProxyType(
+    {
+        "anthropic-ratelimit-requests-limit": "x-ratelimit-limit-requests",
+        "anthropic-ratelimit-requests-remaining": "x-ratelimit-remaining-requests",
+        "anthropic-ratelimit-tokens-limit": "x-ratelimit-limit-tokens",
+        "anthropic-ratelimit-tokens-remaining": "x-ratelimit-remaining-tokens",
+    }
+)
+
+
 def process_anthropic_headers(headers: httpx.Headers | Mapping[str, str]) -> dict[str, str]:
-    openai_headers: Final[dict[str, str]] = {}
-    if "anthropic-ratelimit-requests-limit" in headers:
-        openai_headers["x-ratelimit-limit-requests"] = headers["anthropic-ratelimit-requests-limit"]
-    if "anthropic-ratelimit-requests-remaining" in headers:
-        openai_headers["x-ratelimit-remaining-requests"] = headers["anthropic-ratelimit-requests-remaining"]
-    if "anthropic-ratelimit-tokens-limit" in headers:
-        openai_headers["x-ratelimit-limit-tokens"] = headers["anthropic-ratelimit-tokens-limit"]
-    if "anthropic-ratelimit-tokens-remaining" in headers:
-        openai_headers["x-ratelimit-remaining-tokens"] = headers["anthropic-ratelimit-tokens-remaining"]
-
-    llm_response_headers: Final = {"{}-{}".format("llm_provider", k): v for k, v in headers.items()}
-
-    additional_headers: Final = {**llm_response_headers, **openai_headers}
-    return additional_headers
+    llm_response_headers: Final = {f"llm_provider-{name}": value for name, value in headers.items()}
+    provider_openai_headers: Final = {name: value for name, value in headers.items() if name in OPENAI_RESPONSE_HEADERS}
+    mapped_openai_headers: Final = {
+        openai_name: headers[anthropic_name]
+        for anthropic_name, openai_name in _ANTHROPIC_RATELIMIT_TO_OPENAI_HEADERS.items()
+        if anthropic_name in headers
+    }
+    return {**llm_response_headers, **provider_openai_headers, **mapped_openai_headers}
 
 
 def _anthropic_model_entry(
