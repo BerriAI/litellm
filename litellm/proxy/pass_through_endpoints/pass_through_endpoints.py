@@ -2593,7 +2593,7 @@ async def pass_through_request(
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
-                headers=custom_headers,
+                headers={**(getattr(e, "headers", None) or {}), **custom_headers},
             )
         else:
             error_msg: Final = f"{e}"
