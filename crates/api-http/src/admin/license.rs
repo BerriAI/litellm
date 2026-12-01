@@ -13,11 +13,11 @@ use litellm_app::license::{
 use litellm_domain::ids::{LicenseId, OrgId};
 use litellm_domain::license::select::CandidateStatus;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IdempotencyKey, Page, json_body};
-use super::{created, no_content, ok, path_id, query_param};
+use super::{created, no_content, ok, path_id, query_param, shape};
 use crate::session::PublicEdge;
 
 const MAX_ENVELOPES: usize = 16;
@@ -57,10 +57,6 @@ where
         })
 }
 
-fn timestamp(at: Option<jiff::Timestamp>) -> Value {
-    at.map_or(Value::Null, |at| json!(at.to_string()))
-}
-
 fn candidate_status(status: CandidateStatus) -> &'static str {
     match status {
         CandidateStatus::Effective => "effective",
@@ -73,46 +69,63 @@ fn candidate_status(status: CandidateStatus) -> &'static str {
     }
 }
 
+fn summary_view(license: &LicenseSummary) -> LicenseSummaryView {
+    LicenseSummaryView {
+        id: license.id.to_string(),
+        licensee_name: license.licensee_name.clone(),
+        issued_at: license.issued_at.to_string(),
+        not_before: license.not_before.to_string(),
+        expires_at: license.expires_at.to_string(),
+        features: license
+            .features
+            .iter()
+            .map(|feature| (*feature).to_owned())
+            .collect(),
+        status: candidate_status(license.status).to_owned(),
+    }
+}
+
 fn summary_json(license: &LicenseSummary) -> Value {
-    json!({
-        "id": license.id,
-        "licensee_name": license.licensee_name,
-        "issued_at": license.issued_at.to_string(),
-        "not_before": license.not_before.to_string(),
-        "expires_at": license.expires_at.to_string(),
-        "features": license.features,
-        "status": candidate_status(license.status),
-    })
+    shape(&summary_view(license))
 }
 
 fn view_json(view: &LicenseView) -> Value {
-    json!({
-        "state": view.state.name(),
-        "effective": view.effective.as_ref().map(summary_json),
-        "features": view.features.iter().map(|feature| feature.id()).collect::<Vec<_>>(),
-        "limits": {
-            "max_users": view.limits.max_users,
-            "max_orgs": view.limits.max_orgs,
-            "max_teams": view.limits.max_teams,
-            "max_idp_users": view.limits.max_idp_users,
+    let counts = |map: &std::collections::BTreeMap<&'static str, u64>| {
+        map.iter()
+            .map(|(feature, count)| ((*feature).to_owned(), *count))
+            .collect()
+    };
+    shape(&LicenseStateView {
+        state: view.state.name().to_owned(),
+        effective: view.effective.as_ref().map(summary_view),
+        features: view
+            .features
+            .iter()
+            .map(|feature| feature.id().to_owned())
+            .collect(),
+        limits: LicenseLimitsView {
+            max_users: view.limits.max_users.map(u64::from),
+            max_orgs: view.limits.max_orgs.map(u64::from),
+            max_teams: view.limits.max_teams.map(u64::from),
+            max_idp_users: view.limits.max_idp_users.map(u64::from),
         },
-        "usage": view.usage,
-        "t_eval": view.t_eval.to_string(),
-        "expires_at": timestamp(view.expires_at),
-        "grace_until": timestamp(view.grace_until),
-        "rollback_detected_at": timestamp(view.rollback_detected_at),
-        "blocked_by_feature": view.blocked_by_feature,
-        "skipped_by_feature": view.skipped_by_feature,
+        usage: view.usage.clone(),
+        t_eval: view.t_eval.to_string(),
+        expires_at: view.expires_at.map(|at| at.to_string()),
+        grace_until: view.grace_until.map(|at| at.to_string()),
+        rollback_detected_at: view.rollback_detected_at.map(|at| at.to_string()),
+        blocked_by_feature: counts(&view.blocked_by_feature),
+        skipped_by_feature: counts(&view.skipped_by_feature),
     })
 }
 
 fn gated_json(entry: &GatedConfigEntry) -> Value {
-    json!({
-        "feature_id": entry.feature.id(),
-        "owner_org": entry.owner_org,
-        "object_kind": entry.object_kind,
-        "object_id": entry.object_id,
-        "summary": entry.summary,
+    shape(&GatedConfigView {
+        feature_id: entry.feature.id().to_owned(),
+        owner_org: entry.owner_org.map(|org| org.to_string()),
+        object_kind: entry.object_kind.to_string(),
+        object_id: entry.object_id.to_string(),
+        summary: entry.summary.to_string(),
     })
 }
 
@@ -129,7 +142,12 @@ async fn entitlements<Au: AdminAuthority, L: LicenseAdminFlows>(
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     let entitlements = st.service.entitlements(&caller.actor)?;
-    Ok(ok(&json!(entitlements)))
+    Ok(ok(&shape(&LicenseEntitlementsReply(
+        entitlements
+            .into_iter()
+            .map(|(feature, granted)| (feature.to_owned(), granted))
+            .collect(),
+    ))))
 }
 
 async fn gated_configs<Au: AdminAuthority, L: LicenseAdminFlows>(
@@ -177,9 +195,10 @@ async fn get_license<Au: AdminAuthority, L: LicenseAdminFlows>(
     Ok(ok(&summary_json(license)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ImportBody {
+#[schema(as = LicenseImportBody)]
+pub(crate) struct ImportBody {
     envelopes: Vec<String>,
 }
 
@@ -207,12 +226,18 @@ async fn import_licenses<Au: AdminAuthority, L: LicenseAdminFlows>(
     }
     let envelopes: Vec<Vec<u8>> = body.envelopes.into_iter().map(String::into_bytes).collect();
     let report = st.service.import(&caller.actor, &envelopes, &idem).await?;
-    let licenses: Vec<Value> = report
+    let licenses: Vec<LicenseImportItem> = report
         .licenses
         .iter()
-        .map(|(id, status)| json!({"id": id, "status": import_status(*status)}))
+        .map(|(id, status)| LicenseImportItem {
+            id: id.to_string(),
+            status: import_status(*status).to_owned(),
+        })
         .collect();
-    Ok(created(&json!({"licenses": licenses, "srl": report.srl})))
+    Ok(created(&shape(&LicenseImportReply {
+        licenses,
+        srl: report.srl,
+    })))
 }
 
 async fn remove_license<Au: AdminAuthority, L: LicenseAdminFlows>(
@@ -230,24 +255,26 @@ async fn revocations<Au: AdminAuthority, L: LicenseAdminFlows>(
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     let srl = st.service.revocations(&caller.actor).await?;
-    let body = srl.map(|srl| {
-        json!({
-            "srl_id": srl.srl_id,
-            "sequence": srl.sequence,
-            "issued_at": srl.issued_at.to_string(),
-            "revoked": srl.revoked.iter().map(|r| json!({
-                "license_id": r.license_id,
-                "revoked_at": r.revoked_at.to_string(),
-                "reason": r.reason,
-            })).collect::<Vec<_>>(),
-        })
+    let srl = srl.map(|srl| RevocationListView {
+        srl_id: shape(&srl.srl_id),
+        sequence: srl.sequence,
+        issued_at: srl.issued_at.to_string(),
+        revoked: srl
+            .revoked
+            .iter()
+            .map(|r| RevokedLicenseView {
+                license_id: r.license_id.to_string(),
+                revoked_at: r.revoked_at.to_string(),
+                reason: shape(&r.reason),
+            })
+            .collect(),
     });
-    Ok(ok(&json!({"srl": body})))
+    Ok(ok(&shape(&RevocationsReply { srl })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct RevocationBody {
+pub(crate) struct RevocationBody {
     envelope: String,
 }
 
@@ -262,7 +289,7 @@ async fn import_revocation<Au: AdminAuthority, L: LicenseAdminFlows>(
         .service
         .import_srl(&caller.actor, body.envelope.as_bytes())
         .await?;
-    Ok(created(&json!({"sequence": sequence})))
+    Ok(created(&shape(&RevocationImportReply { sequence })))
 }
 
 async fn deployment_identity<Au: AdminAuthority, L: LicenseAdminFlows>(
@@ -270,5 +297,104 @@ async fn deployment_identity<Au: AdminAuthority, L: LicenseAdminFlows>(
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     let install_id = st.service.install_id(&caller.actor).await?;
-    Ok(ok(&json!({"install_id": install_id.to_string()})))
+    Ok(ok(&shape(&DeploymentIdentityReply {
+        install_id: install_id.to_string(),
+    })))
+}
+
+/// A license as listed; `status` is `effective`, `superseded`, `pending_srl`, `not_yet_valid`,
+/// `install_mismatch`, `revoked` or `invalid`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LicenseSummaryView {
+    pub id: String,
+    pub licensee_name: String,
+    pub issued_at: String,
+    pub not_before: String,
+    pub expires_at: String,
+    pub features: Vec<String>,
+    pub status: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LicenseLimitsView {
+    pub max_users: Option<u64>,
+    pub max_orgs: Option<u64>,
+    pub max_teams: Option<u64>,
+    pub max_idp_users: Option<u64>,
+}
+
+/// `GET /admin/v1/license`: the license state, its limits and the usage counted against them.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LicenseStateView {
+    pub state: String,
+    pub effective: Option<LicenseSummaryView>,
+    pub features: Vec<String>,
+    pub limits: LicenseLimitsView,
+    pub usage: std::collections::BTreeMap<String, u64>,
+    pub t_eval: String,
+    pub expires_at: Option<String>,
+    pub grace_until: Option<String>,
+    pub rollback_detected_at: Option<String>,
+    pub blocked_by_feature: std::collections::BTreeMap<String, u64>,
+    pub skipped_by_feature: std::collections::BTreeMap<String, u64>,
+}
+
+/// Each feature id and whether the license grants it.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LicenseEntitlementsReply(pub std::collections::BTreeMap<String, bool>);
+
+/// A configured object that a missing license feature blocks.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GatedConfigView {
+    pub feature_id: String,
+    pub owner_org: Option<String>,
+    pub object_kind: String,
+    pub object_id: String,
+    pub summary: String,
+}
+
+/// One envelope of an import and what became of it: `status` is `inserted`, `restored` or
+/// `already_imported`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LicenseImportItem {
+    pub id: String,
+    pub status: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LicenseImportReply {
+    pub licenses: Vec<LicenseImportItem>,
+    pub srl: Option<u64>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RevokedLicenseView {
+    pub license_id: String,
+    pub revoked_at: String,
+    pub reason: Option<String>,
+}
+
+/// The signed revocation list that is in force.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RevocationListView {
+    pub srl_id: String,
+    pub sequence: u64,
+    pub issued_at: String,
+    pub revoked: Vec<RevokedLicenseView>,
+}
+
+/// `srl` is null while no list has been imported.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RevocationsReply {
+    pub srl: Option<RevocationListView>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RevocationImportReply {
+    pub sequence: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DeploymentIdentityReply {
+    pub install_id: String,
 }

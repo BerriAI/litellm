@@ -159,7 +159,11 @@ impl RequestLogMaintenance for PgRequestLogMaintenance {
                 let subject = match (r.user_id, r.end_user_id) {
                     (Some(user), None) => ErasureSubject::User(from_uuid(user)),
                     (None, Some(end_user)) => ErasureSubject::EndUser(from_uuid(end_user)),
-                    _ => return Err(JobError::Job("an erasure request has no single subject".to_owned())),
+                    _ => {
+                        return Err(JobError::Job(
+                            "an erasure request has no single subject".to_owned(),
+                        ));
+                    }
                 };
                 Ok(ErasureWork {
                     id: from_uuid(r.id),

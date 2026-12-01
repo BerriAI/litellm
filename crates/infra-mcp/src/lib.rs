@@ -24,8 +24,8 @@ pub use auth::{
 };
 pub use connector::{ConnectorConfig, McpUpstreamConnector, credential_fingerprint};
 pub use events::{EventStoreFault, GatewayEventStore, SessionScope};
-pub use handoff::{ClientResponseSink, InstanceChannel, spawn_listener};
 pub use failure::FailureClass;
+pub use handoff::{ClientResponseSink, InstanceChannel, spawn_listener};
 pub use http::{BackendCredential, BackendError, BackendLimits, GatewayHttpBackend};
 pub use manager::{GatewaySessionConfig, GatewaySessionManager, ManagerError, ResponseRoute};
 pub use ownership::{OwnershipConfig, OwnershipLayer, OwnershipService, SessionOrigin};

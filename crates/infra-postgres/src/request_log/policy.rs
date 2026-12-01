@@ -33,8 +33,9 @@ impl RequestLogPolicyRepo for PgRequestLogPolicyRepo {
         .map_err(|e| RequestLogError::Storage(e.to_string()))?;
         let mut out = PolicyRows::default();
         for row in rows {
-            let policy: RetentionPolicy = serde_json::from_value(row.value)
-                .map_err(|e| RequestLogError::Storage(format!("unreadable request-logging row: {e}")))?;
+            let policy: RetentionPolicy = serde_json::from_value(row.value).map_err(|e| {
+                RequestLogError::Storage(format!("unreadable request-logging row: {e}"))
+            })?;
             match (row.owner_org, row.owner_team) {
                 (None, None) => out.platform = Some(policy),
                 (Some(org), None) => out.orgs.push((OrgId::new(from_uuid(org)), policy)),

@@ -24,6 +24,7 @@ use litellm_api_http::inference::{self as inference_http, AuthHeaderNames, Edge}
 use litellm_api_http::metrics as metrics_http;
 use litellm_api_http::ops::{self, DrainState};
 use litellm_app::admin::billing_import::{BillingImport, ImportItemStatus, ImportedOperation};
+use litellm_app::admin::exports::{SpendExportCleanup, SpendExportJob};
 use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
@@ -46,9 +47,6 @@ use litellm_app::inference::{
 use litellm_app::integrations::{
     ContentRecorder, PayloadStore, PolicyEventControls, SnapshotPolicies,
 };
-use litellm_app::admin::exports::{SpendExportCleanup, SpendExportJob};
-use litellm_infra_integrations_finops::spend_export::SpendExportEncoders;
-use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_app::jobs::{
     ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, DynJob,
     IdempotencyCleanup, JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery,
@@ -89,16 +87,17 @@ use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::k8s::K8sObserver;
 use litellm_infra_http::ws::HttpSocketDialer;
 use litellm_infra_http::{Egress, HttpClients, SystemResolver};
+use litellm_infra_integrations_finops::spend_export::SpendExportEncoders;
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
-use litellm_infra_postgres::health_checks::PgHealthChecks;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::credentials::{PgCredentialRepo, PgOauthCredentialRepo};
 use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::error::PoolError;
 use litellm_infra_postgres::event_log::PgEventPayloads;
+use litellm_infra_postgres::health_checks::PgHealthChecks;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo};
@@ -114,6 +113,7 @@ use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
+use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_providers_anthropic::SkillsDeps;
 use litellm_infra_providers_compat::adapter::CompatDeps;
@@ -350,8 +350,13 @@ async fn run_billing_import(
         true,
         cfg.admin.limits.bulk_max_items,
     );
-    let outcome =
-        import_in_chunks(&import, actor_email, &batch, cfg.admin.limits.bulk_max_items).await;
+    let outcome = import_in_chunks(
+        &import,
+        actor_email,
+        &batch,
+        cfg.admin.limits.bulk_max_items,
+    )
+    .await;
     if let Err(error) = pools.close().await {
         tracing::warn!(%error, "postgres_pools_close_failed");
     }
@@ -1467,7 +1472,9 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let tasks = TaskTracker::new();
     let sessions = Arc::new(SessionSummaries::new(
         Arc::new(RedisSessionSummaries::new(redis.clone(), keys.clone())),
-        Arc::new(litellm_infra_postgres::request_log::PgSessionFallback::new(pools)),
+        Arc::new(litellm_infra_postgres::request_log::PgSessionFallback::new(
+            pools,
+        )),
         Arc::clone(&service_metrics),
         tasks.clone(),
     ));
@@ -2282,18 +2289,19 @@ fn scheduler(
         credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
         repo: PgDiscoveryRepo::new(pools),
     }));
-    jobs.register(Box::new(ActiveProbe::new(ProbeServices {
-        snapshot,
-        providers: Arc::clone(&providers.registry),
-        credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
-        health,
-        billing: billing.clone(),
-        teams: billing.clone(),
-        clock: Arc::new(SystemClock),
-        ids: Arc::new(UlidGen),
-        instance,
-    })
-    .with_health_log(Arc::new(PgHealthChecks::new(pools))),
+    jobs.register(Box::new(
+        ActiveProbe::new(ProbeServices {
+            snapshot,
+            providers: Arc::clone(&providers.registry),
+            credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
+            health,
+            billing: billing.clone(),
+            teams: billing.clone(),
+            clock: Arc::new(SystemClock),
+            ids: Arc::new(UlidGen),
+            instance,
+        })
+        .with_health_log(Arc::new(PgHealthChecks::new(pools))),
     ));
     Ok(jobs)
 }

@@ -174,4 +174,3 @@ impl Default for PublicCatalogSettings {
         PublicCatalogSettings { enabled: true }
     }
 }
-

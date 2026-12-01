@@ -220,7 +220,10 @@ pub enum AuthFailureScope {
     SkillsIp(IpAddr),
     /// The management API calls of one principal in one class (`principal` is the first 16 bytes of
     /// the sha256 of its audit identity).
-    AdminPrincipal { principal: [u8; 16], class: AdminCallClass },
+    AdminPrincipal {
+        principal: [u8; 16],
+        class: AdminCallClass,
+    },
 }
 
 pub trait RateLimiter: Send + Sync {

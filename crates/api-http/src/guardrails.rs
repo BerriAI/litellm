@@ -30,6 +30,7 @@ use litellm_domain::ids::{
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
+use crate::admin::{data_page_reply, shape};
 use crate::auth::credentials;
 use crate::client_ip::{TrustedProxies, request_context};
 use crate::error::ErrorProtocol;
@@ -280,28 +281,28 @@ impl ListQuery {
 }
 
 fn row_json(row: &GuardrailConfigRow) -> Value {
-    json!({
-        "id": row.id.to_string(),
-        "name": row.name,
-        "driver": row.driver,
-        "group_name": row.group_name,
-        "modes": row.modes.iter().map(|m| m.name()).collect::<Vec<_>>(),
-        "params": row.params,
-        "credential_id": row.credential_id.map(|c| c.to_string()),
-        "default_on": row.default_on,
-        "enforced": row.enforced,
-        "priority": row.priority,
-        "weight": row.weight,
-        "run_in_parallel": row.run_in_parallel,
-        "scan_raw_request": row.scan_raw_request,
-        "stream_policy": row.stream_policy,
-        "on_unreachable": row.on_unreachable.map(|f| f.as_str()),
-        "on_error": row.on_error.map(|f| f.as_str()),
-        "timeout_ms": row.timeout_ms,
-        "num_retries": row.num_retries,
-        "owner_org": row.owner_org.map(|o| o.to_string()),
-        "status": row.status.as_str(),
-        "version": row.version,
+    shape(&GuardrailView {
+        id: row.id.to_string(),
+        name: row.name.clone(),
+        driver: row.driver.clone(),
+        group_name: row.group_name.clone(),
+        modes: row.modes.iter().map(|m| m.name().to_owned()).collect(),
+        params: row.params.clone(),
+        credential_id: row.credential_id.map(|c| c.to_string()),
+        default_on: row.default_on,
+        enforced: row.enforced,
+        priority: row.priority,
+        weight: row.weight,
+        run_in_parallel: row.run_in_parallel,
+        scan_raw_request: row.scan_raw_request,
+        stream_policy: row.stream_policy.clone(),
+        on_unreachable: row.on_unreachable.map(|f| f.as_str().to_owned()),
+        on_error: row.on_error.map(|f| f.as_str().to_owned()),
+        timeout_ms: row.timeout_ms,
+        num_retries: row.num_retries,
+        owner_org: row.owner_org.map(|o| o.to_string()),
+        status: row.status.as_str().to_owned(),
+        version: row.version,
     })
 }
 
@@ -313,7 +314,7 @@ fn row_response(status: StatusCode, row: &GuardrailConfigRow) -> Response {
     response
 }
 
-fn mount_json(scope: &MountScope) -> Value {
+fn mount_view(scope: &MountScope) -> GuardrailMountView {
     let (kind, id) = match scope {
         MountScope::Org(id) => ("org", id.to_string()),
         MountScope::Team(id) => ("team", id.to_string()),
@@ -322,30 +323,41 @@ fn mount_json(scope: &MountScope) -> Value {
         MountScope::ModelGroup(id) => ("model_group", id.to_string()),
         MountScope::Deployment(id) => ("deployment", id.to_string()),
     };
-    json!({ "type": kind, "id": id })
+    GuardrailMountView {
+        kind: kind.to_owned(),
+        id,
+    }
 }
 
-fn driver_json(info: &DriverInfo) -> Value {
-    json!({
-        "name": info.name,
-        "registered": info.registered,
-        "modes": info.modes,
-        "license_feature": info.license_feature,
-        "data_categories": info.data_categories,
-        "request_overridable": info.request_overridable,
-        "default_api_base": info.default_api_base,
-    })
+fn driver_view(info: &DriverInfo) -> GuardrailDriverView {
+    GuardrailDriverView {
+        name: info.name.to_owned(),
+        registered: info.registered,
+        modes: info.modes.iter().map(|m| (*m).to_owned()).collect(),
+        license_feature: info.license_feature.map(str::to_owned),
+        data_categories: info
+            .data_categories
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect(),
+        request_overridable: info
+            .request_overridable
+            .iter()
+            .map(|f| (*f).to_owned())
+            .collect(),
+        default_api_base: info.default_api_base.map(str::to_owned),
+    }
 }
 
 fn trial_json(outcome: &TrialOutcome) -> Value {
-    json!({
-        "verdict": outcome.verdict,
-        "reason": outcome.reason,
-        "texts": outcome.texts,
-        "detection": outcome.detection.as_ref().map(|d| json!({
-            "categories": d.categories.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-        })),
-        "took_ms": u64::try_from(outcome.took.as_millis()).unwrap_or(u64::MAX),
+    shape(&GuardrailTrialReply {
+        verdict: outcome.verdict.to_owned(),
+        reason: outcome.reason.clone(),
+        texts: outcome.texts.clone(),
+        detection: outcome.detection.as_ref().map(|d| GuardrailDetectionView {
+            categories: d.categories.iter().map(|c| c.as_str().to_owned()).collect(),
+        }),
+        took_ms: u64::try_from(outcome.took.as_millis()).unwrap_or(u64::MAX),
     })
 }
 
@@ -357,15 +369,17 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = GuardrailCreateBody)]
+pub(crate) struct CreateBody {
     owner_org: Option<String>,
     name: String,
     driver: String,
     group_name: Option<String>,
     modes: Vec<String>,
     #[serde(default = "empty_params")]
+    #[schema(value_type = Object)]
     params: Value,
     credential_id: Option<String>,
     #[serde(default)]
@@ -426,16 +440,20 @@ impl CreateBody {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PatchBody {
+#[schema(as = GuardrailPatchBody)]
+pub(crate) struct PatchBody {
     name: Option<String>,
     driver: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     group_name: Option<Option<String>>,
     modes: Option<Vec<String>>,
+    #[schema(value_type = Option<Object>)]
     params: Option<Value>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<Option<String>>,
     default_on: Option<bool>,
     enforced: Option<bool>,
@@ -444,14 +462,19 @@ struct PatchBody {
     run_in_parallel: Option<bool>,
     scan_raw_request: Option<bool>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     stream_policy: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     on_unreachable: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     on_error: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<u32>)]
     timeout_ms: Option<Option<u32>>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<u8>)]
     num_retries: Option<Option<u8>>,
 }
 
@@ -486,23 +509,27 @@ impl PatchBody {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct TrialBody {
+#[schema(as = GuardrailTrialBody)]
+pub(crate) struct TrialBody {
     draft: CreateBody,
     mode: String,
     texts: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct MountBody {
+#[schema(as = GuardrailMountBody)]
+pub(crate) struct MountBody {
     scopes: Vec<MountItem>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct MountItem {
+#[schema(as = GuardrailMountItem)]
+pub(crate) struct MountItem {
+    /// `org`, `team`, `project`, `key`, `model_group` or `deployment`.
     #[serde(rename = "type")]
     kind: String,
     id: String,
@@ -530,7 +557,9 @@ impl MountItem {
 fn mounts_response(scopes: &[MountScope]) -> Response {
     json_response(
         StatusCode::OK,
-        &json!({ "scopes": scopes.iter().map(mount_json).collect::<Vec<_>>() }),
+        &shape(&GuardrailMountsReply {
+            scopes: scopes.iter().map(mount_view).collect(),
+        }),
     )
 }
 
@@ -552,10 +581,10 @@ where
         let page = call.admin.list(&call.actor, after, query.limit).await?;
         Ok(json_response(
             StatusCode::OK,
-            &json!({
-                "data": page.items.iter().map(row_json).collect::<Vec<_>>(),
-                "next_cursor": page.next.map(|id| id.to_string()),
-            }),
+            &data_page_reply(
+                page.items.iter().map(row_json).collect(),
+                page.next.map(|id| id.to_string()),
+            ),
         ))
     })
     .await
@@ -792,9 +821,9 @@ where
         |call| async move {
             Ok(json_response(
                 StatusCode::OK,
-                &json!({
-                    "data": call.admin.drivers().iter().map(driver_json).collect::<Vec<_>>(),
-                    "decision_model_providers": Vec::<String>::new(),
+                &shape(&GuardrailDriversReply {
+                    data: call.admin.drivers().iter().map(driver_view).collect(),
+                    decision_model_providers: Vec::new(),
                 }),
             ))
         },
@@ -834,4 +863,78 @@ where
         )
         .route(&p("/guardrail-drivers"), get(list_drivers::<A, S>))
         .with_state(Arc::new(api))
+}
+
+/// A guardrail instance; the response also carries its version as `ETag`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailView {
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    pub group_name: Option<String>,
+    pub modes: Vec<String>,
+    #[schema(value_type = Object)]
+    pub params: Value,
+    pub credential_id: Option<String>,
+    pub default_on: bool,
+    pub enforced: bool,
+    pub priority: i32,
+    pub weight: u32,
+    pub run_in_parallel: bool,
+    pub scan_raw_request: bool,
+    pub stream_policy: Option<String>,
+    pub on_unreachable: Option<String>,
+    pub on_error: Option<String>,
+    pub timeout_ms: Option<u32>,
+    pub num_retries: Option<u8>,
+    pub owner_org: Option<String>,
+    pub status: String,
+    pub version: u64,
+}
+
+/// A scope a guardrail is mounted on; `type` is `org`, `team`, `project`, `key`, `model_group` or
+/// `deployment`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailMountView {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailMountsReply {
+    pub scopes: Vec<GuardrailMountView>,
+}
+
+/// What a detection found: the categories of data.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailDetectionView {
+    pub categories: Vec<String>,
+}
+
+/// The outcome of a trial run of a draft guardrail over texts.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailTrialReply {
+    pub verdict: String,
+    pub reason: Option<String>,
+    pub texts: Vec<String>,
+    pub detection: Option<GuardrailDetectionView>,
+    pub took_ms: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailDriverView {
+    pub name: String,
+    pub registered: bool,
+    pub modes: Vec<String>,
+    pub license_feature: Option<String>,
+    pub data_categories: Vec<String>,
+    pub request_overridable: Vec<String>,
+    pub default_api_base: Option<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailDriversReply {
+    pub data: Vec<GuardrailDriverView>,
+    pub decision_model_providers: Vec<String>,
 }

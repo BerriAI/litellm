@@ -144,9 +144,12 @@ where
             }
         };
         if let Some(gate) = &self.throttle {
-            gate.check(&principal_id(&actor), call_class(&parts.method, parts.uri.path()))
-                .await
-                .map_err(AdminError::from)?;
+            gate.check(
+                &principal_id(&actor),
+                call_class(&parts.method, parts.uri.path()),
+            )
+            .await
+            .map_err(AdminError::from)?;
         }
         Ok(AdminCaller { actor, ctx })
     }

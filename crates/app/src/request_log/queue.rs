@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use litellm_domain::request_log::{RequestLogRecord, RollupAccumulator};
 use futures_util::future::BoxFuture;
+use litellm_domain::request_log::{RequestLogRecord, RollupAccumulator};
 use litellm_ports::request_log::{
     BodyPayload, DropReason, Queued, RecordSource, RequestLogMetrics, RequestLogSink,
 };

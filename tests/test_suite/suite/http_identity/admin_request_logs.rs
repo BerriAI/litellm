@@ -14,8 +14,12 @@ use super::{PASSWORD, body_json, header};
 
 fn window() -> String {
     let now = jiff::Timestamp::now();
-    let from = now.checked_sub(jiff::SignedDuration::from_hours(24)).unwrap();
-    let to = now.checked_add(jiff::SignedDuration::from_hours(24)).unwrap();
+    let from = now
+        .checked_sub(jiff::SignedDuration::from_hours(24))
+        .unwrap();
+    let to = now
+        .checked_add(jiff::SignedDuration::from_hours(24))
+        .unwrap();
     format!("from={from}&to={to}")
 }
 
@@ -63,11 +67,26 @@ async fn seed(rig: &AdminRig, s: Seed) -> String {
     id
 }
 
-async fn member_of(rig: &AdminRig, email: &str, role: Role, org: OrgId, team: Option<TeamId>) -> (UserId, Browser) {
+async fn member_of(
+    rig: &AdminRig,
+    email: &str,
+    role: Role,
+    org: OrgId,
+    team: Option<TeamId>,
+) -> (UserId, Browser) {
     let base = &rig.base;
     let user = base.user_with_password(email, PASSWORD).await;
     base.tenancy
-        .add_membership(&base.root, NewMembership { user, org, team, project: None, role })
+        .add_membership(
+            &base.root,
+            NewMembership {
+                user,
+                org,
+                team,
+                project: None,
+                role,
+            },
+        )
         .await
         .unwrap();
     (user, rig.login(email, PASSWORD).await)
@@ -88,17 +107,31 @@ async fn list_needs_a_window_of_at_most_31_days_and_a_selective_filter_beyond_7(
     rig.bootstrap().await;
     let admin = rig.admin_browser().await;
     let now = jiff::Timestamp::now();
-    let ago = |days: i64| now.checked_sub(jiff::SignedDuration::from_hours(24 * days)).unwrap();
+    let ago = |days: i64| {
+        now.checked_sub(jiff::SignedDuration::from_hours(24 * days))
+            .unwrap()
+    };
     let get = |q: String| admin.get(&format!("/admin/v1/request-logs?{q}"));
-    assert_eq!(get(String::new()).send(&rig.app).await.status(), StatusCode::BAD_REQUEST);
-    let over_month = get(format!("from={}&to={now}", ago(32))).send(&rig.app).await;
+    assert_eq!(
+        get(String::new()).send(&rig.app).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let over_month = get(format!("from={}&to={now}", ago(32)))
+        .send(&rig.app)
+        .await;
     assert_eq!(over_month.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let wide = get(format!("from={}&to={now}", ago(10))).send(&rig.app).await;
+    let wide = get(format!("from={}&to={now}", ago(10)))
+        .send(&rig.app)
+        .await;
     assert_eq!(wide.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(code(&body_json(wide).await), "validation_failed");
-    let selective = get(format!("from={}&to={now}&session_id=s1", ago(10))).send(&rig.app).await;
+    let selective = get(format!("from={}&to={now}&session_id=s1", ago(10)))
+        .send(&rig.app)
+        .await;
     assert_eq!(selective.status(), StatusCode::OK);
-    let narrow = get(format!("from={}&to={now}", ago(6))).send(&rig.app).await;
+    let narrow = get(format!("from={}&to={now}", ago(6)))
+        .send(&rig.app)
+        .await;
     assert_eq!(narrow.status(), StatusCode::OK);
 }
 
@@ -107,18 +140,84 @@ async fn scopes_member_own_rows_org_admin_own_org_auth_failures_platform_only() 
     let rig = AdminRig::new("rl_http_scopes").await;
     rig.bootstrap().await;
     let base = &rig.base;
-    let other = base.tenancy.create_org(&base.root, NewOrg { name: "other".into() }).await.unwrap();
-    let other_team = base
+    let other = base
         .tenancy
-        .create_team(&base.root, NewTeam { org: other, name: "t".into() })
+        .create_org(
+            &base.root,
+            NewOrg {
+                name: "other".into(),
+            },
+        )
         .await
         .unwrap();
-    let (me, member) = member_of(&rig, "m@example.test", Role::Member, base.org, Some(base.team)).await;
+    let other_team = base
+        .tenancy
+        .create_team(
+            &base.root,
+            NewTeam {
+                org: other,
+                name: "t".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let (me, member) = member_of(
+        &rig,
+        "m@example.test",
+        Role::Member,
+        base.org,
+        Some(base.team),
+    )
+    .await;
     let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
-    let own = seed(&rig, Seed { org: Some(base.org), team: Some(base.team), user: Some(me), outcome: "success", status: 200, body: None }).await;
-    let colleague = seed(&rig, Seed { org: Some(base.org), team: Some(base.team), user: None, outcome: "success", status: 200, body: None }).await;
-    let foreign = seed(&rig, Seed { org: Some(other), team: Some(other_team), user: None, outcome: "success", status: 200, body: None }).await;
-    let anonymous = seed(&rig, Seed { org: None, team: None, user: None, outcome: "rejected_auth", status: 401, body: None }).await;
+    let own = seed(
+        &rig,
+        Seed {
+            org: Some(base.org),
+            team: Some(base.team),
+            user: Some(me),
+            outcome: "success",
+            status: 200,
+            body: None,
+        },
+    )
+    .await;
+    let colleague = seed(
+        &rig,
+        Seed {
+            org: Some(base.org),
+            team: Some(base.team),
+            user: None,
+            outcome: "success",
+            status: 200,
+            body: None,
+        },
+    )
+    .await;
+    let foreign = seed(
+        &rig,
+        Seed {
+            org: Some(other),
+            team: Some(other_team),
+            user: None,
+            outcome: "success",
+            status: 200,
+            body: None,
+        },
+    )
+    .await;
+    let anonymous = seed(
+        &rig,
+        Seed {
+            org: None,
+            team: None,
+            user: None,
+            outcome: "rejected_auth",
+            status: 401,
+            body: None,
+        },
+    )
+    .await;
     let list = |who: &Browser| {
         let uri = format!("/admin/v1/request-logs?{}", window());
         who.get(&uri).send(&rig.app)
@@ -129,20 +228,36 @@ async fn scopes_member_own_rows_org_admin_own_org_auth_failures_platform_only() 
         assert!(all.contains(id));
     }
     let member_sees = ids(&body_json(list(&member).await).await);
-    assert_eq!(member_sees, vec![own.clone()], "a member sees only its own rows");
+    assert_eq!(
+        member_sees,
+        vec![own.clone()],
+        "a member sees only its own rows"
+    );
     let admin_sees = ids(&body_json(list(&org_admin).await).await);
     assert!(admin_sees.contains(&own) && admin_sees.contains(&colleague));
     assert!(!admin_sees.contains(&foreign) && !admin_sees.contains(&anonymous));
     // A row outside the scope is not found, like one that does not exist.
-    let hidden = member.get(&format!("/admin/v1/request-logs/{colleague}")).send(&rig.app).await;
+    let hidden = member
+        .get(&format!("/admin/v1/request-logs/{colleague}"))
+        .send(&rig.app)
+        .await;
     assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
     let missing = member
         .get(&format!("/admin/v1/request-logs/req_{}", Ulid::new()))
         .send(&rig.app)
         .await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-    let detail = body_json(admin.get(&format!("/admin/v1/request-logs/{own}")).send(&rig.app).await).await;
-    assert_eq!(detail["cost_display"], "999", "the detail carries the display cost, the list does not");
+    let detail = body_json(
+        admin
+            .get(&format!("/admin/v1/request-logs/{own}"))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(
+        detail["cost_display"], "999",
+        "the detail carries the display cost, the list does not"
+    );
     let listed = body_json(list(&admin).await).await;
     assert!(listed["items"][0].get("cost_display").is_none());
 }
@@ -153,33 +268,75 @@ async fn body_read_is_platform_only_audited_and_served_as_json_with_nosniff() {
     rig.bootstrap().await;
     let base = &rig.base;
     let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
-    let stored = seed(&rig, Seed { org: Some(base.org), team: Some(base.team), user: None, outcome: "success", status: 200, body: Some("hello") }).await;
-    let unstored = seed(&rig, Seed { org: Some(base.org), team: Some(base.team), user: None, outcome: "success", status: 200, body: None }).await;
+    let stored = seed(
+        &rig,
+        Seed {
+            org: Some(base.org),
+            team: Some(base.team),
+            user: None,
+            outcome: "success",
+            status: 200,
+            body: Some("hello"),
+        },
+    )
+    .await;
+    let unstored = seed(
+        &rig,
+        Seed {
+            org: Some(base.org),
+            team: Some(base.team),
+            user: None,
+            outcome: "success",
+            status: 200,
+            body: None,
+        },
+    )
+    .await;
     let admin = rig.admin_browser().await;
     let uri = |id: &str| format!("/admin/v1/request-logs/{id}/body");
     let denied = org_admin.get(&uri(&stored)).send(&rig.app).await;
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN, "pinned rule oa_body");
+    assert_eq!(
+        denied.status(),
+        StatusCode::FORBIDDEN,
+        "pinned rule oa_body"
+    );
     let audits = || async {
-        sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'request_logs.read_body'"#)
-            .fetch_one(&base.pool)
-            .await
-            .unwrap()
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'request_logs.read_body'"#
+        )
+        .fetch_one(&base.pool)
+        .await
+        .unwrap()
     };
     assert_eq!(audits().await, 0, "a refused read writes no audit row");
     let resp = admin.get(&uri(&stored)).send(&rig.app).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(header(&resp, "content-type").as_deref(), Some("application/json"));
-    assert_eq!(header(&resp, "x-content-type-options").as_deref(), Some("nosniff"));
+    assert_eq!(
+        header(&resp, "content-type").as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(
+        header(&resp, "x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
     assert_eq!(header(&resp, "cache-control").as_deref(), Some("no-store"));
     let body = body_json(resp).await;
-    assert_eq!((body["request"].as_str(), body["response"].as_str()), (Some("hello"), Some("hello")));
+    assert_eq!(
+        (body["request"].as_str(), body["response"].as_str()),
+        (Some("hello"), Some("hello"))
+    );
     assert_eq!(audits().await, 1);
-    let audit = sqlx::query!("SELECT target_id, details FROM audit_log WHERE action = 'request_logs.read_body'")
-        .fetch_one(&base.pool)
-        .await
-        .unwrap();
+    let audit = sqlx::query!(
+        "SELECT target_id, details FROM audit_log WHERE action = 'request_logs.read_body'"
+    )
+    .fetch_one(&base.pool)
+    .await
+    .unwrap();
     assert_eq!(audit.target_id, stored);
-    assert!(!audit.details.to_string().contains("hello"), "the audit row has no content");
+    assert!(
+        !audit.details.to_string().contains("hello"),
+        "the audit row has no content"
+    );
     let none = admin.get(&uri(&unstored)).send(&rig.app).await;
     assert_eq!(none.status(), StatusCode::NOT_FOUND);
 }
@@ -189,24 +346,48 @@ async fn erasure_needs_an_idempotency_key_one_subject_and_an_org_admin_names_its
     let rig = AdminRig::new("rl_http_erasure").await;
     rig.bootstrap().await;
     let base = &rig.base;
-    let other = base.tenancy.create_org(&base.root, NewOrg { name: "other".into() }).await.unwrap();
-    let (user, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
+    let other = base
+        .tenancy
+        .create_org(
+            &base.root,
+            NewOrg {
+                name: "other".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let (user, org_admin) =
+        member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
     let post = |who: &Browser, key: Option<&str>, body: Value| {
-        let mut req = who.write(Method::POST, "/admin/v1/request-logs/erasure").json(&body);
+        let mut req = who
+            .write(Method::POST, "/admin/v1/request-logs/erasure")
+            .json(&body);
         if let Some(key) = key {
             req = req.header("idempotency-key", key);
         }
         req.send(&rig.app)
     };
     let subject = json!({"user_id": user.to_string(), "org_id": base.org.to_string()});
-    assert_eq!(post(&org_admin, None, subject.clone()).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        post(&org_admin, None, subject.clone()).await.status(),
+        StatusCode::BAD_REQUEST
+    );
     let two = json!({"user_id": user.to_string(), "end_user_id": Ulid::new().to_string(), "org_id": base.org.to_string()});
-    assert_eq!(post(&org_admin, Some("k1"), two).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        post(&org_admin, Some("k1"), two).await.status(),
+        StatusCode::BAD_REQUEST
+    );
     // An organization admin that names another organization is refused, as is one that names none.
     let foreign = json!({"user_id": user.to_string(), "org_id": other.to_string()});
-    assert_eq!(post(&org_admin, Some("k2"), foreign).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        post(&org_admin, Some("k2"), foreign).await.status(),
+        StatusCode::FORBIDDEN
+    );
     let unscoped = json!({"user_id": user.to_string()});
-    assert_eq!(post(&org_admin, Some("k3"), unscoped).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        post(&org_admin, Some("k3"), unscoped).await.status(),
+        StatusCode::FORBIDDEN
+    );
     let accepted = post(&org_admin, Some("k4"), subject.clone()).await;
     assert_eq!(accepted.status(), StatusCode::ACCEPTED);
     let id = body_json(accepted).await["id"].as_str().unwrap().to_owned();
@@ -215,11 +396,23 @@ async fn erasure_needs_an_idempotency_key_one_subject_and_an_org_admin_names_its
     assert_eq!(body_json(again).await["id"], id);
     let other_user = base.user_with_password("x@example.test", PASSWORD).await;
     base.tenancy
-        .add_membership(&base.root, NewMembership { user: other_user, org: base.org, team: Some(base.team), project: None, role: Role::Member })
+        .add_membership(
+            &base.root,
+            NewMembership {
+                user: other_user,
+                org: base.org,
+                team: Some(base.team),
+                project: None,
+                role: Role::Member,
+            },
+        )
         .await
         .unwrap();
     let changed = json!({"user_id": other_user.to_string(), "org_id": base.org.to_string()});
-    assert_eq!(post(&org_admin, Some("k4"), changed).await.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        post(&org_admin, Some("k4"), changed).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     let rows = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM request_log_erasures"#)
         .fetch_one(&base.pool)
         .await
@@ -255,26 +448,66 @@ async fn analytics_money_comes_from_the_ledger_and_windows_are_bounded() {
     .await
     .unwrap();
     // A request log row with a very different display cost must not reach the report.
-    seed(&rig, Seed { org: Some(base.org), team: Some(base.team), user: None, outcome: "success", status: 200, body: None }).await;
+    seed(
+        &rig,
+        Seed {
+            org: Some(base.org),
+            team: Some(base.team),
+            user: None,
+            outcome: "success",
+            status: 200,
+            body: None,
+        },
+    )
+    .await;
     let admin = rig.admin_browser().await;
-    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+    let today = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date();
     let q = format!("from={today}&to={today}");
-    let insights = body_json(admin.get(&format!("/admin/v1/analytics/model-insights?{q}")).send(&rig.app).await).await;
+    let insights = body_json(
+        admin
+            .get(&format!("/admin/v1/analytics/model-insights?{q}"))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
     let row = &insights["items"][0];
-    assert_eq!((row["requests"].as_i64(), row["failed_requests"].as_i64()), (Some(4), Some(1)));
+    assert_eq!(
+        (row["requests"].as_i64(), row["failed_requests"].as_i64()),
+        (Some(4), Some(1))
+    );
     assert_eq!(row["spend"], "5");
-    assert_eq!((row["prompt_tokens"].as_i64(), row["completion_tokens"].as_i64()), (Some(10), Some(20)));
+    assert_eq!(
+        (
+            row["prompt_tokens"].as_i64(),
+            row["completion_tokens"].as_i64()
+        ),
+        (Some(10), Some(20))
+    );
     let wide = admin
-        .get(&format!("/admin/v1/analytics/requests?from={}&to={today}", today.checked_sub(jiff::Span::new().days(400)).unwrap()))
+        .get(&format!(
+            "/admin/v1/analytics/requests?from={}&to={today}",
+            today.checked_sub(jiff::Span::new().days(400)).unwrap()
+        ))
         .send(&rig.app)
         .await;
     assert_eq!(wide.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let leaky = admin
-        .get(&format!("/admin/v1/analytics/prompt-caching/leaky-keys?from={}&to={today}", today.checked_sub(jiff::Span::new().days(40)).unwrap()))
+        .get(&format!(
+            "/admin/v1/analytics/prompt-caching/leaky-keys?from={}&to={today}",
+            today.checked_sub(jiff::Span::new().days(40)).unwrap()
+        ))
         .send(&rig.app)
         .await;
     assert_eq!(leaky.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let requests = body_json(admin.get(&format!("/admin/v1/analytics/requests?{q}")).send(&rig.app).await).await;
+    let requests = body_json(
+        admin
+            .get(&format!("/admin/v1/analytics/requests?{q}"))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
     assert_eq!(requests["items"][0]["requests"], 4);
 }
 
@@ -286,40 +519,140 @@ async fn each_documented_list_filter_selects_exactly_the_rows_that_match() {
     let admin = rig.admin_browser().await;
     let uuid = || uuid::Uuid::new_v4();
     let (org, team) = (to_uuid(base.org.ulid()), to_uuid(base.team.ulid()));
-    let (project, key, user, end_user, agent, group, deployment, guardrail, server) =
-        (uuid(), uuid(), uuid(), uuid(), uuid(), uuid(), uuid(), uuid(), uuid());
+    let (project, key, user, end_user, agent, group, deployment, guardrail, server) = (
+        uuid(),
+        uuid(),
+        uuid(),
+        uuid(),
+        uuid(),
+        uuid(),
+        uuid(),
+        uuid(),
+        uuid(),
+    );
     // (query parameter, value, the assignment that makes a row match it)
     let cases: Vec<(&str, String, String)> = vec![
-        ("org_id", from_uuid(org).to_string(), format!("org_id = '{org}'")),
-        ("team_id", from_uuid(team).to_string(), format!("team_id = '{team}'")),
-        ("project_id", from_uuid(project).to_string(), format!("project_id = '{project}'")),
-        ("key_id", from_uuid(key).to_string(), format!("key_id = '{key}'")),
-        ("user_id", from_uuid(user).to_string(), format!("user_id = '{user}'")),
-        ("end_user_id", from_uuid(end_user).to_string(), format!("end_user_id = '{end_user}'")),
-        ("agent_id", from_uuid(agent).to_string(), format!("agent_id = '{agent}'")),
-        ("model_group_id", from_uuid(group).to_string(), format!("served_group_id = '{group}'")),
-        ("deployment_id", from_uuid(deployment).to_string(), format!("deployment_id = '{deployment}'")),
-        ("provider", "anthropic".to_owned(), "provider = 'anthropic'".to_owned()),
-        ("route_family", "messages".to_owned(), "route_family = 'messages'".to_owned()),
-        ("outcome", "upstream_error".to_owned(), "outcome = 'upstream_error'".to_owned()),
-        ("http_status", "502".to_owned(), "http_status = 502".to_owned()),
-        ("session_id", "session-xyz".to_owned(), "session_id = 'session-xyz'".to_owned()),
-        ("tag", "blue".to_owned(), "tags = ARRAY['blue','green']".to_owned()),
-        ("guardrail_id", from_uuid(guardrail).to_string(), format!("guardrail_ids = ARRAY['{guardrail}']::uuid[]")),
-        ("mcp_server_id", from_uuid(server).to_string(), format!("mcp_server_id = '{server}'")),
-        ("tool", "search_docs".to_owned(), "tool_name = 'search_docs'".to_owned()),
-        ("min_duration_ms", "500".to_owned(), "duration_ms = 900".to_owned()),
-        ("request_id_prefix", "req_AAAA".to_owned(), "duration_ms = 20".to_owned()),
-        ("trace_id", "0af7651916cd43dd8448eb211c80319c".to_owned(), "trace_id = '0af7651916cd43dd8448eb211c80319c'".to_owned()),
+        (
+            "org_id",
+            from_uuid(org).to_string(),
+            format!("org_id = '{org}'"),
+        ),
+        (
+            "team_id",
+            from_uuid(team).to_string(),
+            format!("team_id = '{team}'"),
+        ),
+        (
+            "project_id",
+            from_uuid(project).to_string(),
+            format!("project_id = '{project}'"),
+        ),
+        (
+            "key_id",
+            from_uuid(key).to_string(),
+            format!("key_id = '{key}'"),
+        ),
+        (
+            "user_id",
+            from_uuid(user).to_string(),
+            format!("user_id = '{user}'"),
+        ),
+        (
+            "end_user_id",
+            from_uuid(end_user).to_string(),
+            format!("end_user_id = '{end_user}'"),
+        ),
+        (
+            "agent_id",
+            from_uuid(agent).to_string(),
+            format!("agent_id = '{agent}'"),
+        ),
+        (
+            "model_group_id",
+            from_uuid(group).to_string(),
+            format!("served_group_id = '{group}'"),
+        ),
+        (
+            "deployment_id",
+            from_uuid(deployment).to_string(),
+            format!("deployment_id = '{deployment}'"),
+        ),
+        (
+            "provider",
+            "anthropic".to_owned(),
+            "provider = 'anthropic'".to_owned(),
+        ),
+        (
+            "route_family",
+            "messages".to_owned(),
+            "route_family = 'messages'".to_owned(),
+        ),
+        (
+            "outcome",
+            "upstream_error".to_owned(),
+            "outcome = 'upstream_error'".to_owned(),
+        ),
+        (
+            "http_status",
+            "502".to_owned(),
+            "http_status = 502".to_owned(),
+        ),
+        (
+            "session_id",
+            "session-xyz".to_owned(),
+            "session_id = 'session-xyz'".to_owned(),
+        ),
+        (
+            "tag",
+            "blue".to_owned(),
+            "tags = ARRAY['blue','green']".to_owned(),
+        ),
+        (
+            "guardrail_id",
+            from_uuid(guardrail).to_string(),
+            format!("guardrail_ids = ARRAY['{guardrail}']::uuid[]"),
+        ),
+        (
+            "mcp_server_id",
+            from_uuid(server).to_string(),
+            format!("mcp_server_id = '{server}'"),
+        ),
+        (
+            "tool",
+            "search_docs".to_owned(),
+            "tool_name = 'search_docs'".to_owned(),
+        ),
+        (
+            "min_duration_ms",
+            "500".to_owned(),
+            "duration_ms = 900".to_owned(),
+        ),
+        (
+            "request_id_prefix",
+            "req_AAAA".to_owned(),
+            "duration_ms = 20".to_owned(),
+        ),
+        (
+            "trace_id",
+            "0af7651916cd43dd8448eb211c80319c".to_owned(),
+            "trace_id = '0af7651916cd43dd8448eb211c80319c'".to_owned(),
+        ),
     ];
-    assert_eq!(cases.len(), 21, "the 20 documented filters and the trace id");
+    assert_eq!(
+        cases.len(),
+        21,
+        "the 20 documented filters and the trace id"
+    );
     for (param, value, assignment) in &cases {
         let target = if *param == "request_id_prefix" {
             format!("req_AAAA{}", Ulid::new())
         } else {
             format!("req_{}", Ulid::new())
         };
-        for (id, set) in [(&target, assignment.as_str()), (&format!("req_{}", Ulid::new()), "duration_ms = 10")] {
+        for (id, set) in [
+            (&target, assignment.as_str()),
+            (&format!("req_{}", Ulid::new()), "duration_ms = 10"),
+        ] {
             sqlx::query(
                 "INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome) \
                  VALUES ($1, now(), 'inference', 'chat', 'success')",
@@ -328,15 +661,20 @@ async fn each_documented_list_filter_selects_exactly_the_rows_that_match() {
             .execute(&base.pool)
             .await
             .unwrap();
-            sqlx::query(&format!("UPDATE request_logs SET {set} WHERE request_id = $1"))
-                .bind(id)
-                .execute(&base.pool)
-                .await
-                .unwrap();
+            sqlx::query(&format!(
+                "UPDATE request_logs SET {set} WHERE request_id = $1"
+            ))
+            .bind(id)
+            .execute(&base.pool)
+            .await
+            .unwrap();
         }
         let page = body_json(
             admin
-                .get(&format!("/admin/v1/request-logs?{}&{param}={value}", window()))
+                .get(&format!(
+                    "/admin/v1/request-logs?{}&{param}={value}",
+                    window()
+                ))
                 .send(&rig.app)
                 .await,
         )
@@ -345,7 +683,13 @@ async fn each_documented_list_filter_selects_exactly_the_rows_that_match() {
     }
 }
 
-async fn rollup_row(rig: &AdminRig, org: Option<OrgId>, team: Option<TeamId>, status: i16, requests: i64) {
+async fn rollup_row(
+    rig: &AdminRig,
+    org: Option<OrgId>,
+    team: Option<TeamId>,
+    status: i16,
+    requests: i64,
+) {
     sqlx::query!(
         r#"INSERT INTO request_rollups (day, org_id, team_id, route_family, http_status, cache_hit, client_kind, requests, errors)
            VALUES (current_date, $1, $2, 'chat', $3, false, 'curl', $4, 0)"#,
@@ -360,7 +704,12 @@ async fn rollup_row(rig: &AdminRig, org: Option<OrgId>, team: Option<TeamId>, st
 }
 
 fn total(report: &Value) -> i64 {
-    report["items"].as_array().unwrap().iter().map(|i| i["requests"].as_i64().unwrap()).sum()
+    report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["requests"].as_i64().unwrap())
+        .sum()
 }
 
 #[tokio::test]
@@ -368,10 +717,25 @@ async fn analytics_follow_the_scope_of_each_role_and_the_tenantless_bucket_is_pl
     let rig = AdminRig::new("rl_http_analytics_scope").await;
     rig.bootstrap().await;
     let base = &rig.base;
-    let other = base.tenancy.create_org(&base.root, NewOrg { name: "other".into() }).await.unwrap();
+    let other = base
+        .tenancy
+        .create_org(
+            &base.root,
+            NewOrg {
+                name: "other".into(),
+            },
+        )
+        .await
+        .unwrap();
     let other_team = base
         .tenancy
-        .create_team(&base.root, NewTeam { org: other, name: "t".into() })
+        .create_team(
+            &base.root,
+            NewTeam {
+                org: other,
+                name: "t".into(),
+            },
+        )
         .await
         .unwrap();
     rollup_row(&rig, Some(base.org), Some(base.team), 200, 4).await;
@@ -379,15 +743,47 @@ async fn analytics_follow_the_scope_of_each_role_and_the_tenantless_bucket_is_pl
     // An authentication failure belongs to no tenant.
     rollup_row(&rig, None, None, 401, 3).await;
     let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
-    let (_, team_admin) = member_of(&rig, "ta@example.test", Role::TeamAdmin, base.org, Some(base.team)).await;
-    let (_, member) = member_of(&rig, "m@example.test", Role::Member, base.org, Some(base.team)).await;
-    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+    let (_, team_admin) = member_of(
+        &rig,
+        "ta@example.test",
+        Role::TeamAdmin,
+        base.org,
+        Some(base.team),
+    )
+    .await;
+    let (_, member) = member_of(
+        &rig,
+        "m@example.test",
+        Role::Member,
+        base.org,
+        Some(base.team),
+    )
+    .await;
+    let today = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date();
     let uri = format!("/admin/v1/analytics/requests?from={today}&to={today}");
     let admin = rig.admin_browser().await;
-    assert_eq!(total(&body_json(admin.get(&uri).send(&rig.app).await).await), 12, "the platform sees everything, tenantless included");
-    assert_eq!(total(&body_json(org_admin.get(&uri).send(&rig.app).await).await), 4, "an organization admin sees its organization");
-    assert_eq!(total(&body_json(team_admin.get(&uri).send(&rig.app).await).await), 4, "a team admin sees its team");
-    assert_eq!(member.get(&uri).send(&rig.app).await.status(), StatusCode::FORBIDDEN, "a member has no analytics");
+    assert_eq!(
+        total(&body_json(admin.get(&uri).send(&rig.app).await).await),
+        12,
+        "the platform sees everything, tenantless included"
+    );
+    assert_eq!(
+        total(&body_json(org_admin.get(&uri).send(&rig.app).await).await),
+        4,
+        "an organization admin sees its organization"
+    );
+    assert_eq!(
+        total(&body_json(team_admin.get(&uri).send(&rig.app).await).await),
+        4,
+        "a team admin sees its team"
+    );
+    assert_eq!(
+        member.get(&uri).send(&rig.app).await.status(),
+        StatusCode::FORBIDDEN,
+        "a member has no analytics"
+    );
 }
 
 #[tokio::test]
@@ -413,16 +809,35 @@ async fn prompt_caching_reports_cache_tokens_per_day_weighted_by_the_sample() {
             .unwrap();
         }
     };
-    row(1, "0 seconds", json!({"input_uncached": 10, "cache_read": 100, "cache_write_5m": 50})).await;
+    row(
+        1,
+        "0 seconds",
+        json!({"input_uncached": 10, "cache_read": 100, "cache_write_5m": 50}),
+    )
+    .await;
     // A sampled success stands for three requests.
-    row(3, "1 second", json!({"input_uncached": 1, "cache_read": 0, "cache_write_1h": 7})).await;
+    row(
+        3,
+        "1 second",
+        json!({"input_uncached": 1, "cache_read": 0, "cache_write_1h": 7}),
+    )
+    .await;
     // Outside the window of the request.
-    row(1, "5 days", json!({"input_uncached": 999, "cache_read": 999})).await;
+    row(
+        1,
+        "5 days",
+        json!({"input_uncached": 999, "cache_read": 999}),
+    )
+    .await;
     let admin = rig.admin_browser().await;
-    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+    let today = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date();
     let report = body_json(
         admin
-            .get(&format!("/admin/v1/analytics/prompt-caching?from={today}&to={today}"))
+            .get(&format!(
+                "/admin/v1/analytics/prompt-caching?from={today}&to={today}"
+            ))
             .send(&rig.app)
             .await,
     )
@@ -436,10 +851,17 @@ async fn prompt_caching_reports_cache_tokens_per_day_weighted_by_the_sample() {
     assert_eq!(day["cache_read_tokens"], 100);
     assert_eq!(day["cache_write_tokens"], 71, "50 + 3 x 7");
     let wide = admin
-        .get(&format!("/admin/v1/analytics/prompt-caching?from={}&to={today}", today.checked_sub(jiff::Span::new().days(40)).unwrap()))
+        .get(&format!(
+            "/admin/v1/analytics/prompt-caching?from={}&to={today}",
+            today.checked_sub(jiff::Span::new().days(40)).unwrap()
+        ))
         .send(&rig.app)
         .await;
-    assert_eq!(wide.status(), StatusCode::UNPROCESSABLE_ENTITY, "the report reads detail rows, so the window is 31 days");
+    assert_eq!(
+        wide.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "the report reads detail rows, so the window is 31 days"
+    );
 }
 
 #[tokio::test]
@@ -463,10 +885,14 @@ async fn the_errors_report_ranks_deployments_by_their_failures() {
         .unwrap();
     }
     let admin = rig.admin_browser().await;
-    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+    let today = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date();
     let report = body_json(
         admin
-            .get(&format!("/admin/v1/analytics/errors?from={today}&to={today}"))
+            .get(&format!(
+                "/admin/v1/analytics/errors?from={today}&to={today}"
+            ))
             .send(&rig.app)
             .await,
     )
@@ -475,11 +901,19 @@ async fn the_errors_report_ranks_deployments_by_their_failures() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|d| (d["id"].as_str().unwrap().to_owned(), d["errors"].as_i64().unwrap()))
+        .map(|d| {
+            (
+                d["id"].as_str().unwrap().to_owned(),
+                d["errors"].as_i64().unwrap(),
+            )
+        })
         .collect();
     assert_eq!(
         ranked,
-        vec![(from_uuid(busy).to_string(), 3), (from_uuid(quiet).to_string(), 1)],
+        vec![
+            (from_uuid(busy).to_string(), 3),
+            (from_uuid(quiet).to_string(), 1)
+        ],
         "most failures first, each deployment's own count"
     );
 }
@@ -489,7 +923,16 @@ async fn tag_activity_comes_from_the_rollups_and_follows_the_organization_scope(
     let rig = AdminRig::new("rl_http_tag_activity").await;
     rig.bootstrap().await;
     let base = &rig.base;
-    let other = base.tenancy.create_org(&base.root, NewOrg { name: "other".into() }).await.unwrap();
+    let other = base
+        .tenancy
+        .create_org(
+            &base.root,
+            NewOrg {
+                name: "other".into(),
+            },
+        )
+        .await
+        .unwrap();
     let tag_of = |org: OrgId, name: &'static str, cost: i64| {
         let pool = base.pool.clone();
         async move {
@@ -519,8 +962,17 @@ async fn tag_activity_comes_from_the_rollups_and_follows_the_organization_scope(
     tag_of(base.org, "blue", 5).await;
     tag_of(other, "green", 7).await;
     let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
-    let (_, team_admin) = member_of(&rig, "ta@example.test", Role::TeamAdmin, base.org, Some(base.team)).await;
-    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+    let (_, team_admin) = member_of(
+        &rig,
+        "ta@example.test",
+        Role::TeamAdmin,
+        base.org,
+        Some(base.team),
+    )
+    .await;
+    let today = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date();
     let uri = format!("/admin/v1/analytics/tags?from={today}&to={today}");
     let names = |page: &Value| -> Vec<String> {
         let mut names: Vec<String> = page["items"]
@@ -535,13 +987,25 @@ async fn tag_activity_comes_from_the_rollups_and_follows_the_organization_scope(
     let admin = rig.admin_browser().await;
     let all = body_json(admin.get(&uri).send(&rig.app).await).await;
     assert_eq!(names(&all), vec!["blue".to_owned(), "green".to_owned()]);
-    let blue = all["items"].as_array().unwrap().iter().find(|i| i["tag_name"] == "blue").unwrap();
+    let blue = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["tag_name"] == "blue")
+        .unwrap();
     assert_eq!(blue["spend"], "5", "money comes from the ledger's rollup");
     assert_eq!(
-        (blue["requests"].as_i64(), blue["prompt_tokens"].as_i64(), blue["completion_tokens"].as_i64()),
+        (
+            blue["requests"].as_i64(),
+            blue["prompt_tokens"].as_i64(),
+            blue["completion_tokens"].as_i64()
+        ),
         (Some(4), Some(10), Some(20))
     );
-    assert_eq!(names(&body_json(org_admin.get(&uri).send(&rig.app).await).await), vec!["blue".to_owned()]);
+    assert_eq!(
+        names(&body_json(org_admin.get(&uri).send(&rig.app).await).await),
+        vec!["blue".to_owned()]
+    );
     assert!(
         names(&body_json(team_admin.get(&uri).send(&rig.app).await).await).is_empty(),
         "tags belong to an organization, so a team scope sees none"

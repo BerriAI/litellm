@@ -1,8 +1,8 @@
 //! The request log writer over real PostgreSQL (plan P10 Task 28; design §8.26.3).
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -59,13 +59,23 @@ impl OpsAlertWriter for Alerts {
 struct Mask;
 
 impl ChunkSealer for Mask {
-    fn seal<'a>(&'a self, _: TeamId, aad: &'a [u8], plain: &'a [u8]) -> BoxFuture<'a, Result<Vec<u8>, SealFailure>> {
+    fn seal<'a>(
+        &'a self,
+        _: TeamId,
+        aad: &'a [u8],
+        plain: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, SealFailure>> {
         let mut out = aad.len().to_be_bytes().to_vec();
         out.extend(plain.iter().map(|b| b ^ 0x5a));
         Box::pin(std::future::ready(Ok(out)))
     }
 
-    fn open<'a>(&'a self, _: TeamId, _: &'a [u8], sealed: &'a [u8]) -> BoxFuture<'a, Result<Vec<u8>, SealFailure>> {
+    fn open<'a>(
+        &'a self,
+        _: TeamId,
+        _: &'a [u8],
+        sealed: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, SealFailure>> {
         let plain = sealed[8..].iter().map(|b| b ^ 0x5a).collect();
         Box::pin(std::future::ready(Ok(plain)))
     }
@@ -110,7 +120,15 @@ async fn rig(case: &str, capacity: usize, cfg: WriterConfig) -> Rig {
     );
     let stop = CancellationToken::new();
     let task = tokio::spawn(writer.run(rx, cfg, stop.clone()));
-    Rig { _db: db, pool, metrics, alerts, sink, stop, task }
+    Rig {
+        _db: db,
+        pool,
+        metrics,
+        alerts,
+        sink,
+        stop,
+        task,
+    }
 }
 
 fn record(outcome: Outcome, status: u16) -> RequestLogRecord {
@@ -118,7 +136,9 @@ fn record(outcome: Outcome, status: u16) -> RequestLogRecord {
     RequestLogRecord {
         request_id: litellm_domain::ids::RequestId::from_ulid(Ulid::new()),
         started_at: now,
-        ended_at: now.checked_add(jiff::SignedDuration::from_millis(12)).unwrap(),
+        ended_at: now
+            .checked_add(jiff::SignedDuration::from_millis(12))
+            .unwrap(),
         ttft_ms: Some(3),
         instance_id: Some(uuid::Uuid::from_u128(7)),
         surface: litellm_domain::request_log::Surface::Inference,
@@ -151,7 +171,9 @@ fn record(outcome: Outcome, status: u16) -> RequestLogRecord {
         cache_hit: false,
         stream: true,
         usage_summary: None,
-        cost_display: Some(litellm_domain::money::Money::new(rust_decimal::Decimal::new(125, 2))),
+        cost_display: Some(litellm_domain::money::Money::new(
+            rust_decimal::Decimal::new(125, 2),
+        )),
         trace_id: Some("0af7651916cd43dd8448eb211c80319c".to_owned()),
         mcp_server_id: None,
         tool_name: None,
@@ -172,7 +194,10 @@ async fn wait_for<F: std::future::Future<Output = bool>>(mut check: impl FnMut()
 }
 
 async fn rows(pool: &PgPool) -> i64 {
-    sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM request_logs"#).fetch_one(pool).await.unwrap()
+    sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM request_logs"#)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -196,16 +221,32 @@ async fn batches_by_interval_or_rows_and_inserts_every_column() {
     .await
     .unwrap();
     assert_eq!(
-        (row.surface.as_str(), row.route_family.as_str(), row.http_status, row.outcome.as_str()),
+        (
+            row.surface.as_str(),
+            row.route_family.as_str(),
+            row.http_status,
+            row.outcome.as_str()
+        ),
         ("inference", "chat", Some(502), "upstream_error")
     );
     assert_eq!(row.error_code.as_deref(), Some("upstream_failed"));
     assert_eq!(row.upstream_status, Some(502));
     assert_eq!(row.ip.as_deref(), Some("10.2.3.4"));
     assert_eq!(row.tags, Some(vec!["a".to_owned(), "b".to_owned()]));
-    assert_eq!((row.attempts, row.fallback_used, row.stream), (Some(2), Some(true), Some(true)));
+    assert_eq!(
+        (row.attempts, row.fallback_used, row.stream),
+        (Some(2), Some(true), Some(true))
+    );
     assert_eq!(row.cost_display, Some(rust_decimal::Decimal::new(125, 2)));
-    assert_eq!((row.duration_ms, row.ttft_ms, row.sample_weight, row.body_stored), (Some(12), Some(3), 1, false));
+    assert_eq!(
+        (
+            row.duration_ms,
+            row.ttft_ms,
+            row.sample_weight,
+            row.body_stored
+        ),
+        (Some(12), Some(3), 1, false)
+    );
     assert_eq!(row.instance_id, Some(uuid::Uuid::from_u128(7)));
     assert_eq!(r.metrics.written.load(Ordering::SeqCst), 5);
     r.stop.cancel();
@@ -239,7 +280,10 @@ async fn bodies_are_sealed_before_they_are_stored() {
     .await
     .unwrap();
     assert_eq!(body.team_id, to_uuid(team.ulid()));
-    assert_ne!(body.request_body.as_deref(), Some(b"the question".as_slice()));
+    assert_ne!(
+        body.request_body.as_deref(),
+        Some(b"the question".as_slice())
+    );
     let plain = Mask
         .open(team, b"", body.request_body.as_deref().unwrap())
         .await
@@ -259,10 +303,12 @@ async fn rollups_flush_on_a_timer_and_stay_exact_when_details_are_dropped() {
         r.sink.try_record(record(Outcome::Success, 200), None);
     }
     wait_for(|| async {
-        sqlx::query_scalar!(r#"SELECT COALESCE(sum(requests), 0)::bigint AS "n!" FROM request_rollups"#)
-            .fetch_one(&r.pool)
-            .await
-            .unwrap()
+        sqlx::query_scalar!(
+            r#"SELECT COALESCE(sum(requests), 0)::bigint AS "n!" FROM request_rollups"#
+        )
+        .fetch_one(&r.pool)
+        .await
+        .unwrap()
             == 20
     })
     .await;
@@ -322,8 +368,15 @@ async fn a_locked_table_retries_then_drops_counts_and_alerts_once_per_window() {
     }
     let alerts = r.alerts.0.lock().unwrap().clone();
     assert!(!alerts.is_empty());
-    assert!(alerts.iter().all(|a| a.alert_type == AlertType::RequestLogWriteFailing));
-    assert!(alerts.len() <= 3, "at most one per 150 ms window over about 700 ms");
+    assert!(
+        alerts
+            .iter()
+            .all(|a| a.alert_type == AlertType::RequestLogWriteFailing)
+    );
+    assert!(
+        alerts.len() <= 3,
+        "at most one per 150 ms window over about 700 ms"
+    );
     blocker.rollback().await.unwrap();
     r.stop.cancel();
     r.task.await.unwrap();
@@ -343,10 +396,12 @@ async fn shutdown_flushes_rollups_then_details() {
     r.stop.cancel();
     r.task.await.unwrap();
     assert_eq!(rows(&r.pool).await, 4);
-    let n = sqlx::query_scalar!(r#"SELECT COALESCE(sum(requests), 0)::bigint AS "n!" FROM request_rollups"#)
-        .fetch_one(&r.pool)
-        .await
-        .unwrap();
+    let n = sqlx::query_scalar!(
+        r#"SELECT COALESCE(sum(requests), 0)::bigint AS "n!" FROM request_rollups"#
+    )
+    .fetch_one(&r.pool)
+    .await
+    .unwrap();
     assert_eq!(n, 4);
     assert_eq!(r.metrics.shutdown.load(Ordering::SeqCst), 0);
 }
@@ -372,10 +427,11 @@ async fn writer_transactions_run_with_synchronous_commit_off() {
         r.sink.try_record(record(Outcome::Success, 200), None);
     }
     wait_for(|| async {
-        let sources = sqlx::query_scalar::<_, String>("SELECT DISTINCT source FROM commit_seen ORDER BY 1")
-            .fetch_all(&r.pool)
-            .await
-            .unwrap();
+        let sources =
+            sqlx::query_scalar::<_, String>("SELECT DISTINCT source FROM commit_seen ORDER BY 1")
+                .fetch_all(&r.pool)
+                .await
+                .unwrap();
         sources.len() == 2
     })
     .await;
@@ -383,8 +439,15 @@ async fn writer_transactions_run_with_synchronous_commit_off() {
         .fetch_all(&r.pool)
         .await
         .unwrap();
-    assert_eq!(settings, vec!["off".to_owned()], "details and rollups commit asynchronously");
-    assert_ne!(session, "off", "the session default is not what made them fast");
+    assert_eq!(
+        settings,
+        vec!["off".to_owned()],
+        "details and rollups commit asynchronously"
+    );
+    assert_ne!(
+        session, "off",
+        "the session default is not what made them fast"
+    );
     r.stop.cancel();
     r.task.await.unwrap();
 }
@@ -419,7 +482,10 @@ async fn the_logging_pool_is_separate_from_the_admission_pool() {
         "a second writer connection waits and times out"
     );
     // ...and admission statements are not affected.
-    let one = sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(pools.admission()).await.unwrap();
+    let one = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(pools.admission())
+        .await
+        .unwrap();
     assert_eq!(one, 1);
     drop(held);
     pools.close().await.unwrap();
@@ -455,17 +521,25 @@ async fn analytics_and_log_queries_read_the_replica_when_one_is_configured() {
         application_name: "litellm-test-replica".to_owned(),
         close_timeout: Duration::from_secs(30),
     };
-    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+    let today = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date();
     let window = DayWindow {
         from: today,
         to: today.tomorrow().unwrap(),
     };
-    let with_replica = PgPools::connect(&config(Some(SecretValue::new(replica.url())))).await.unwrap();
+    let with_replica = PgPools::connect(&config(Some(SecretValue::new(replica.url()))))
+        .await
+        .unwrap();
     let rows = PgAnalytics::new(&with_replica, Duration::from_secs(5))
         .requests(&VisibleScope::Platform, window, RequestGrouping::None)
         .await
         .unwrap();
-    assert_eq!(rows.iter().map(|r| r.requests).sum::<i64>(), 9, "the configured replica answered");
+    assert_eq!(
+        rows.iter().map(|r| r.requests).sum::<i64>(),
+        9,
+        "the configured replica answered"
+    );
     let without = PgPools::connect(&config(None)).await.unwrap();
     let rows = PgAnalytics::new(&without, Duration::from_secs(5))
         .requests(&VisibleScope::Platform, window, RequestGrouping::None)

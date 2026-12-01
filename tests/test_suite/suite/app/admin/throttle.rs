@@ -81,7 +81,10 @@ fn config(read: u64, write: u64, expensive: u64) -> AdminThrottleConfig {
 async fn writes_over_the_window_are_rate_limited_with_a_retry_hint() {
     let throttle = AdminThrottle::new(counting(false), config(100, 2, 100));
     for _ in 0..2 {
-        throttle.check("user:a", AdminCallClass::Write).await.unwrap();
+        throttle
+            .check("user:a", AdminCallClass::Write)
+            .await
+            .unwrap();
     }
     assert_eq!(
         throttle.check("user:a", AdminCallClass::Write).await,
@@ -93,12 +96,28 @@ async fn writes_over_the_window_are_rate_limited_with_a_retry_hint() {
 #[tokio::test]
 async fn reads_writes_and_expensive_calls_have_separate_counters() {
     let throttle = AdminThrottle::new(counting(false), config(3, 1, 1));
-    throttle.check("user:a", AdminCallClass::Write).await.unwrap();
-    assert!(throttle.check("user:a", AdminCallClass::Write).await.is_err());
+    throttle
+        .check("user:a", AdminCallClass::Write)
+        .await
+        .unwrap();
+    assert!(
+        throttle
+            .check("user:a", AdminCallClass::Write)
+            .await
+            .is_err()
+    );
     for _ in 0..3 {
-        throttle.check("user:a", AdminCallClass::Read).await.unwrap();
+        throttle
+            .check("user:a", AdminCallClass::Read)
+            .await
+            .unwrap();
     }
-    assert!(throttle.check("user:a", AdminCallClass::Read).await.is_err());
+    assert!(
+        throttle
+            .check("user:a", AdminCallClass::Read)
+            .await
+            .is_err()
+    );
     throttle
         .check("user:a", AdminCallClass::Expensive)
         .await
@@ -114,9 +133,20 @@ async fn reads_writes_and_expensive_calls_have_separate_counters() {
 #[tokio::test]
 async fn counters_are_per_principal() {
     let throttle = AdminThrottle::new(counting(false), config(100, 1, 100));
-    throttle.check("user:a", AdminCallClass::Write).await.unwrap();
-    assert!(throttle.check("user:a", AdminCallClass::Write).await.is_err());
-    throttle.check("user:b", AdminCallClass::Write).await.unwrap();
+    throttle
+        .check("user:a", AdminCallClass::Write)
+        .await
+        .unwrap();
+    assert!(
+        throttle
+            .check("user:a", AdminCallClass::Write)
+            .await
+            .is_err()
+    );
+    throttle
+        .check("user:b", AdminCallClass::Write)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

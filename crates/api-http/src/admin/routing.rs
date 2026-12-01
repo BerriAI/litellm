@@ -14,12 +14,13 @@ use litellm_domain::ids::ModelGroupId;
 use litellm_domain::router::fallback::FallbackPolicy;
 use litellm_domain::router::policy::RoutingPolicy;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, json_body};
 use super::models::with_etag;
-use super::{ok, path_id};
+use super::openapi::SettingReply;
+use super::{count, ok, path_id, shape};
 use crate::session::PublicEdge;
 
 pub fn router<Au, R>(auth: Au, service: Arc<R>, edge: PublicEdge) -> Router
@@ -54,27 +55,34 @@ where
 
 fn fallbacks_json(chains: &FallbackPolicy, version: u64) -> Response {
     with_etag(
-        ok(&json!({
-            "general": chains.generic,
-            "context_window": chains.context_window,
-            "content_policy": chains.content_policy,
-            "version": version,
+        ok(&shape(&FallbacksReply {
+            general: shape(&chains.generic),
+            context_window: shape(&chains.context_window),
+            content_policy: shape(&chains.content_policy),
+            version,
         })),
         version,
     )
 }
 
-fn policy_json(
-    name: &str,
-    value: &impl serde::Serialize,
-    version: u64,
-) -> Result<Response, AdminError> {
-    let value = serde_json::to_value(value)
-        .map_err(|_| AdminError::internal(&"a policy did not serialize"))?;
-    let mut body = serde_json::Map::new();
-    body.insert(name.to_owned(), value);
-    body.insert("version".to_owned(), json!(version));
-    Ok(with_etag(ok(&Value::Object(body)), version))
+fn routing_policy_reply(policy: &impl serde::Serialize, version: u64) -> Response {
+    with_etag(
+        ok(&shape(&RoutingPolicyReply {
+            routing_policy: shape(policy),
+            version,
+        })),
+        version,
+    )
+}
+
+fn cache_policy_reply(policy: &impl serde::Serialize, version: u64) -> Response {
+    with_etag(
+        ok(&shape(&CachePolicyReply {
+            cache_policy: shape(policy),
+            version,
+        })),
+        version,
+    )
 }
 
 async fn read_fallbacks<Au: AdminAuthority, R: RoutingFlows>(
@@ -92,9 +100,10 @@ fn reference(raw: String) -> GroupRef {
         .map_or(GroupRef::Name(raw), GroupRef::Id)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct FallbackBody {
+#[schema(as = FallbackChainsBody)]
+pub(crate) struct FallbackBody {
     #[serde(default)]
     general: Vec<String>,
     #[serde(default)]
@@ -134,7 +143,7 @@ async fn read_routing<Au: AdminAuthority, R: RoutingFlows>(
         .service
         .routing_policy(&caller.actor, path_id(&id)?)
         .await?;
-    policy_json("routing_policy", &policy, version)
+    Ok(routing_policy_reply(&policy, version))
 }
 
 async fn write_routing<Au: AdminAuthority, R: RoutingFlows>(
@@ -151,7 +160,7 @@ async fn write_routing<Au: AdminAuthority, R: RoutingFlows>(
         .service
         .put_routing_policy(&caller.actor, path_id(&id)?, version, &value)
         .await?;
-    policy_json("routing_policy", &policy, new_version)
+    Ok(routing_policy_reply(&policy, new_version))
 }
 
 async fn read_cache<Au: AdminAuthority, R: RoutingFlows>(
@@ -163,7 +172,7 @@ async fn read_cache<Au: AdminAuthority, R: RoutingFlows>(
         .service
         .cache_policy(&caller.actor, path_id(&id)?)
         .await?;
-    policy_json("cache_policy", &policy, version)
+    Ok(cache_policy_reply(&policy, version))
 }
 
 async fn write_cache<Au: AdminAuthority, R: RoutingFlows>(
@@ -180,15 +189,15 @@ async fn write_cache<Au: AdminAuthority, R: RoutingFlows>(
         .service
         .put_cache_policy(&caller.actor, path_id(&id)?, version, &value)
         .await?;
-    policy_json("cache_policy", &policy, new_version)
+    Ok(cache_policy_reply(&policy, new_version))
 }
 
 fn defaults_view(setting: &litellm_app::admin::settings::SettingView) -> Response {
     with_etag(
-        ok(&json!({
-            "namespace": "routing-defaults",
-            "value": setting.value,
-            "version": setting.version,
+        ok(&shape(&SettingReply {
+            namespace: "routing-defaults".to_owned(),
+            value: setting.value.clone(),
+            version: setting.version,
         })),
         setting.version,
     )
@@ -226,13 +235,72 @@ async fn fields<Au: AdminAuthority, R: RoutingFlows>(
         .map_err(|_| AdminError::internal(&"the routing defaults did not serialize"))?;
     let cache = serde_json::to_value(CachePolicy::default())
         .map_err(|_| AdminError::internal(&"the cache defaults did not serialize"))?;
-    Ok(ok(&json!({
-        "routing_policy": {"defaults": routing},
-        "cache_policy": {"defaults": cache},
-        "fallbacks": {
-            "chains": ["general", "context_window", "content_policy"],
-            "max_chain_len": litellm_domain::admin::fallback_graph::MAX_CHAIN_LEN,
-            "target": "a model group id or name",
+    Ok(ok(&shape(&RoutingFieldsReply {
+        routing_policy: PolicyDefaults { defaults: routing },
+        cache_policy: PolicyDefaults { defaults: cache },
+        fallbacks: FallbackFields {
+            chains: ["general", "context_window", "content_policy"]
+                .map(str::to_owned)
+                .to_vec(),
+            max_chain_len: count(litellm_domain::admin::fallback_graph::MAX_CHAIN_LEN),
+            target: "a model group id or name".to_owned(),
         },
     })))
+}
+
+/// The fallback chains of a model group, by group id or name; the response carries the version
+/// as `ETag`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct FallbacksReply {
+    #[schema(value_type = Vec<String>)]
+    pub general: Value,
+    #[schema(value_type = Vec<String>)]
+    pub context_window: Value,
+    #[schema(value_type = Vec<String>)]
+    pub content_policy: Value,
+    pub version: u64,
+}
+
+/// The router settings of a model group (the domain's `RoutingPolicy` document).
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RoutingPolicyReply {
+    #[schema(value_type = Object)]
+    pub routing_policy: Value,
+    pub version: u64,
+}
+
+/// The cache settings of a model group: whether it caches and for how long.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct CachePolicyBody {
+    pub enabled: bool,
+    pub ttl_s: u32,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct CachePolicyReply {
+    #[schema(value_type = CachePolicyBody)]
+    pub cache_policy: Value,
+    pub version: u64,
+}
+
+/// What a document holds when nothing is set.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PolicyDefaults {
+    #[schema(value_type = Object)]
+    pub defaults: Value,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct FallbackFields {
+    pub chains: Vec<String>,
+    pub max_chain_len: u64,
+    pub target: String,
+}
+
+/// The shape of the routing settings, taken from the domain types.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RoutingFieldsReply {
+    pub routing_policy: PolicyDefaults,
+    pub cache_policy: PolicyDefaults,
+    pub fallbacks: FallbackFields,
 }

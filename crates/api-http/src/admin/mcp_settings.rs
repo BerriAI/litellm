@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, json_body};
-use super::{ok, path_id};
+use super::{ok, path_id, shape};
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
 where
@@ -77,11 +77,18 @@ impl From<SettingsError> for AdminError {
 }
 
 fn platform_json(view: &PlatformSemanticSettings) -> Value {
-    json!({"settings": view.settings, "version": view.version})
+    shape(&PlatformSemanticReply {
+        settings: shape(&view.settings),
+        version: view.version,
+    })
 }
 
 fn org_json(view: &OrgSemanticSettings) -> Value {
-    json!({"override": view.over, "effective": view.effective, "version": view.version})
+    shape(&OrgSemanticReply {
+        over: shape(&view.over),
+        effective: shape(&view.effective),
+        version: view.version,
+    })
 }
 
 async fn read_platform<Au: AdminAuthority, S: SettingsFlows>(
@@ -132,6 +139,47 @@ async fn write_org<Au: AdminAuthority, S: SettingsFlows>(
         .put_org(&caller.actor, org, over, if_match.0)
         .await?;
     Ok(ok(&org_json(&saved)))
+}
+
+/// The platform document of semantic tool discovery (`SemanticFilterSettings`); this is also the
+/// body of the platform `PUT`.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct SemanticFilterSettingsBody {
+    pub enabled: bool,
+    pub embedding_model_group: Option<String>,
+    pub top_k: u32,
+    pub similarity_threshold: f32,
+    pub min_tools: u32,
+}
+
+/// What an organization overrides (`SemanticFilterOverride`); the embedding model group is not
+/// overridable. This is the body of the organization `PUT`.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct SemanticFilterOverrideBody {
+    pub enabled: Option<bool>,
+    pub top_k: Option<u32>,
+    pub similarity_threshold: Option<f32>,
+    pub min_tools: Option<u32>,
+}
+
+/// The platform settings and the version a later write sends in `If-Match` (null before the first
+/// write).
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PlatformSemanticReply {
+    #[schema(value_type = SemanticFilterSettingsBody)]
+    pub settings: Value,
+    pub version: Option<u64>,
+}
+
+/// An organization's override, the settings that result from it and the override's version.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct OrgSemanticReply {
+    #[serde(rename = "override")]
+    #[schema(value_type = SemanticFilterOverrideBody)]
+    pub over: Value,
+    #[schema(value_type = SemanticFilterSettingsBody)]
+    pub effective: Value,
+    pub version: Option<u64>,
 }
 
 /// The other sections of the settings document: tool search, the client allowlist and the public

@@ -30,7 +30,8 @@ async fn org_admin_grants_global_model_group_to_own_team_but_not_to_other_orgs()
     let rig = rig("grants_authz").await;
     let global = model_group(&rig, None, "global-chat").await;
     let boss = actor(
-        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None).await,
+        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None)
+            .await,
         Role::OrgAdmin,
         RoleScope::Org(rig.org_a),
     );
@@ -121,7 +122,8 @@ async fn duplicate_grant_is_conflict_and_list_is_scope_filtered_in_sql() {
         .await
         .unwrap();
     let boss_a = actor(
-        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None).await,
+        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None)
+            .await,
         Role::OrgAdmin,
         RoleScope::Org(rig.org_a),
     );
@@ -163,7 +165,10 @@ async fn duplicate_grant_is_conflict_and_list_is_scope_filtered_in_sql() {
     );
     // Revoking removes it.
     rig.grants.revoke_grant(&rig.root, id).await.unwrap();
-    assert_eq!(rig.grants.get_grant(&rig.root, id).await, Err(TenancyError::NotFound));
+    assert_eq!(
+        rig.grants.get_grant(&rig.root, id).await,
+        Err(TenancyError::NotFound)
+    );
 }
 
 #[tokio::test]
@@ -179,7 +184,12 @@ async fn member_rules_for_global_and_private_groups() {
         .create_access_group(&rig.root, None, "everyone".into(), None)
         .await
         .unwrap();
-    let version = rig.grants.get_access_group(&rig.root, platform_group).await.unwrap().version;
+    let version = rig
+        .grants
+        .get_access_group(&rig.root, platform_group)
+        .await
+        .unwrap()
+        .version;
     assert!(matches!(
         rig.grants
             .set_members(&rig.root, platform_group, version, MemberSet { model_groups: Some(vec![global_a, private_a]), ..MemberSet::default() })
@@ -191,21 +201,36 @@ async fn member_rules_for_global_and_private_groups() {
         .set_members(&rig.root, platform_group, version, MemberSet { model_groups: Some(vec![global_a, global_b, global_a]), ..MemberSet::default() })
         .await
         .unwrap();
-    let members = rig.grants.access_group_members(&rig.root, platform_group).await.unwrap();
+    let members = rig
+        .grants
+        .access_group_members(&rig.root, platform_group)
+        .await
+        .unwrap();
     assert_eq!(members.len(), 2, "a duplicate is one member");
     assert_eq!(version, 2);
     // An organization's group holds its own private groups and the global ones granted to it.
     let boss = actor(
-        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None).await,
+        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None)
+            .await,
         Role::OrgAdmin,
         RoleScope::Org(rig.org_a),
     );
     let group = rig
         .grants
-        .create_access_group(&boss, Some(rig.org_a), "team-a-models".into(), Some("d".into()))
+        .create_access_group(
+            &boss,
+            Some(rig.org_a),
+            "team-a-models".into(),
+            Some("d".into()),
+        )
         .await
         .unwrap();
-    let v = rig.grants.get_access_group(&boss, group).await.unwrap().version;
+    let v = rig
+        .grants
+        .get_access_group(&boss, group)
+        .await
+        .unwrap()
+        .version;
     assert!(matches!(
         rig.grants
             .set_members(&boss, group, v, MemberSet { model_groups: Some(vec![private_b]), ..MemberSet::default() })
@@ -233,7 +258,14 @@ async fn member_rules_for_global_and_private_groups() {
         .set_members(&boss, group, v, MemberSet { model_groups: Some(vec![global_a, private_a]), ..MemberSet::default() })
         .await
         .unwrap();
-    assert_eq!(rig.grants.access_group_members(&boss, group).await.unwrap().len(), 2);
+    assert_eq!(
+        rig.grants
+            .access_group_members(&boss, group)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
     // The organization administrator cannot change the global group.
     assert_eq!(
         rig.grants
@@ -289,11 +321,17 @@ async fn access_group_referenced_by_a_grant_cannot_be_deleted() {
         .await
         .unwrap();
     assert_eq!(listed.len(), 1);
-    sqlx::query!("DELETE FROM grants WHERE access_group_id = $1", to_uuid(group.ulid()))
-        .execute(&rig.pool)
+    sqlx::query!(
+        "DELETE FROM grants WHERE access_group_id = $1",
+        to_uuid(group.ulid())
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    rig.grants
+        .delete_access_group(&rig.root, group)
         .await
         .unwrap();
-    rig.grants.delete_access_group(&rig.root, group).await.unwrap();
 }
 
 async fn mcp_server(rig: &Rig, owner: Option<OrgId>, name: &str, status: &str) -> McpServerId {

@@ -97,7 +97,9 @@ where
                 RoleScope::Org(org) => self.tenancy.load_target(LimitTarget::Org(org)).await,
                 RoleScope::Team(team) => self.tenancy.load_target(LimitTarget::Team(team)).await,
                 RoleScope::Project(project) => {
-                    self.tenancy.load_target(LimitTarget::Project(project)).await
+                    self.tenancy
+                        .load_target(LimitTarget::Project(project))
+                        .await
                 }
             };
             match loaded {

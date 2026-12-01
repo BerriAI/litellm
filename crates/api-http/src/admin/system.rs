@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, Page, json_body};
-use super::ok;
+use super::{ok, shape};
 use crate::session::PublicEdge;
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
@@ -45,7 +45,10 @@ where
             post(secret_backends_test::<Au, S>),
         )
         .route("/admin/v1/system/egress-ips", get(egress_ips::<Au, S>))
-        .route("/admin/v1/system/kek", get(kek::<Au, S>).post(rotate_kek::<Au, S>))
+        .route(
+            "/admin/v1/system/kek",
+            get(kek::<Au, S>).post(rotate_kek::<Au, S>),
+        )
         .route("/admin/v1/job-runs", get(job_runs::<Au, S>))
         .with_state(Group {
             auth,
@@ -64,17 +67,22 @@ async fn warnings<Au: AdminAuthority, S: SystemFlows>(
         items,
         |w| w.id.clone(),
         |w| {
-            json!({
-                "id": w.id, "kind": w.kind, "severity": w.severity.name(), "message": w.message,
+            shape(&SystemWarningView {
+                id: w.id.clone(),
+                kind: shape(&w.kind),
+                severity: w.severity.name().to_owned(),
+                message: shape(&w.message),
             })
         },
     ))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct AckBody {
+pub(crate) struct AckBody {
+    /// `ignore` or `snooze`.
     action: String,
+    #[schema(value_type = String, format = DateTime)]
     until: Timestamp,
 }
 
@@ -107,57 +115,77 @@ async fn instances<Au: AdminAuthority, S: SystemFlows>(
         items,
         |hb| hb.instance.to_string(),
         |hb| {
-            json!({
-                "instance_id": hb.instance, "role": hb.role.name(),
-                "binary_version": hb.binary_version, "schema_sha256": hb.schema_sha256,
-                "kek_ids": hb.kek_ids.iter().map(|k| k.0.clone()).collect::<Vec<_>>(),
-                "ready": hb.ready, "started_at": hb.started_at.to_string(),
-                "last_seen_at": hb.last_seen_at.to_string(),
+            shape(&SystemInstanceView {
+                instance_id: hb.instance.to_string(),
+                role: hb.role.name().to_owned(),
+                binary_version: shape(&hb.binary_version),
+                schema_sha256: shape(&hb.schema_sha256),
+                kek_ids: hb.kek_ids.iter().map(|k| k.0.clone()).collect(),
+                ready: hb.ready,
+                started_at: hb.started_at.to_string(),
+                last_seen_at: hb.last_seen_at.to_string(),
             })
         },
     ))
 }
 
 fn statuses(items: &[DependencyStatus]) -> Value {
-    json!({"items": items.iter().map(|d| json!({
-        "name": d.name, "configured": d.configured, "reachable": d.reachable,
-        "latency_ms": d.latency_ms,
-    })).collect::<Vec<_>>()})
+    shape(&DependencyStatusReply {
+        items: items
+            .iter()
+            .map(|d| DependencyStatusView {
+                name: shape(&d.name),
+                configured: d.configured,
+                reachable: shape(&d.reachable),
+                latency_ms: shape(&d.latency_ms),
+            })
+            .collect(),
+    })
 }
 
 async fn dependencies<Au: AdminAuthority, S: SystemFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
-    Ok(ok(&statuses(&st.service.dependencies(&caller.actor, false).await?)))
+    Ok(ok(&statuses(
+        &st.service.dependencies(&caller.actor, false).await?,
+    )))
 }
 
 async fn dependencies_test<Au: AdminAuthority, S: SystemFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
-    Ok(ok(&statuses(&st.service.dependencies(&caller.actor, true).await?)))
+    Ok(ok(&statuses(
+        &st.service.dependencies(&caller.actor, true).await?,
+    )))
 }
 
 async fn secret_backends<Au: AdminAuthority, S: SystemFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
-    Ok(ok(&statuses(&st.service.secret_backends(&caller.actor, false).await?)))
+    Ok(ok(&statuses(
+        &st.service.secret_backends(&caller.actor, false).await?,
+    )))
 }
 
 async fn secret_backends_test<Au: AdminAuthority, S: SystemFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
-    Ok(ok(&statuses(&st.service.secret_backends(&caller.actor, true).await?)))
+    Ok(ok(&statuses(
+        &st.service.secret_backends(&caller.actor, true).await?,
+    )))
 }
 
 async fn egress_ips<Au: AdminAuthority, S: SystemFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
-    Ok(ok(&json!({"items": st.service.egress_ips(&caller.actor)})))
+    Ok(ok(&shape(&EgressIpsReply {
+        items: shape(&st.service.egress_ips(&caller.actor)),
+    })))
 }
 
 async fn kek<Au: AdminAuthority, S: SystemFlows>(
@@ -165,20 +193,24 @@ async fn kek<Au: AdminAuthority, S: SystemFlows>(
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     let view = st.service.kek(&caller.actor).await?;
-    Ok(ok(&json!({
-        "active": view.state.active.0,
-        "target": view.state.target.map(|k| k.0),
-        "phase": view.state.phase.name(),
-        "instances": view.instances.iter().map(|(id, keks)| json!({
-            "instance_id": id,
-            "kek_ids": keks.iter().map(|k| k.0.clone()).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>(),
+    Ok(ok(&shape(&KekView {
+        active: view.state.active.0.clone(),
+        target: view.state.target.map(|k| k.0),
+        phase: view.state.phase.name().to_owned(),
+        instances: view
+            .instances
+            .iter()
+            .map(|(id, keks)| KekInstanceView {
+                instance_id: shape(id),
+                kek_ids: keks.iter().map(|k| k.0.clone()).collect(),
+            })
+            .collect(),
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct KekBody {
+pub(crate) struct KekBody {
     target_kek_id: String,
 }
 
@@ -193,10 +225,10 @@ async fn rotate_kek<Au: AdminAuthority, S: SystemFlows>(
         .service
         .rotate_kek(&caller.actor, KekId(body.target_kek_id))
         .await?;
-    Ok(ok(&json!({
-        "active": state.active.0,
-        "target": state.target.map(|k| k.0),
-        "phase": state.phase.name(),
+    Ok(ok(&shape(&KekRotationView {
+        active: state.active.0.clone(),
+        target: state.target.map(|k| k.0),
+        phase: state.phase.name().to_owned(),
     })))
 }
 
@@ -212,14 +244,109 @@ async fn job_runs<Au: AdminAuthority, S: SystemFlows>(
         items,
         |r| r.job_name.clone(),
         |r| {
-            json!({
-                "job_name": r.job_name, "leader_epoch": r.leader_epoch,
-                "leader_instance_id": r.leader_instance,
-                "elected_at": stamp(r.elected_at), "last_started_at": stamp(r.last_started_at),
-                "last_success_at": stamp(r.last_success_at), "last_error": r.last_error,
-                "consecutive_failures": r.consecutive_failures,
-                "total_failures": r.total_failures,
+            shape(&JobRunView {
+                job_name: r.job_name.clone(),
+                leader_epoch: shape(&r.leader_epoch),
+                leader_instance_id: shape(&r.leader_instance),
+                elected_at: stamp(r.elected_at),
+                last_started_at: stamp(r.last_started_at),
+                last_success_at: stamp(r.last_success_at),
+                last_error: shape(&r.last_error),
+                consecutive_failures: shape(&r.consecutive_failures),
+                total_failures: shape(&r.total_failures),
             })
         },
     ))
+}
+
+/// A standing warning of the deployment; `severity` is the level the warning carries.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SystemWarningView {
+    pub id: String,
+    #[schema(value_type = String)]
+    pub kind: Value,
+    pub severity: String,
+    #[schema(value_type = String)]
+    pub message: Value,
+}
+
+/// A running gateway instance and the keys it holds.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct SystemInstanceView {
+    pub instance_id: String,
+    pub role: String,
+    #[schema(value_type = String)]
+    pub binary_version: Value,
+    #[schema(value_type = String)]
+    pub schema_sha256: Value,
+    pub kek_ids: Vec<String>,
+    pub ready: bool,
+    pub started_at: String,
+    pub last_seen_at: String,
+}
+
+/// The state of one dependency or secret backend; a test call also fills `reachable` and
+/// `latency_ms`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DependencyStatusView {
+    #[schema(value_type = String)]
+    pub name: Value,
+    pub configured: bool,
+    #[schema(value_type = Option<bool>)]
+    pub reachable: Value,
+    #[schema(value_type = Option<u64>)]
+    pub latency_ms: Value,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct DependencyStatusReply {
+    pub items: Vec<DependencyStatusView>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct EgressIpsReply {
+    #[schema(value_type = Vec<String>)]
+    pub items: Value,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct KekInstanceView {
+    #[schema(value_type = String)]
+    pub instance_id: Value,
+    pub kek_ids: Vec<String>,
+}
+
+/// The key-encryption-key state: the active key, the target of a rotation and the phase.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct KekView {
+    pub active: String,
+    pub target: Option<String>,
+    pub phase: String,
+    pub instances: Vec<KekInstanceView>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct KekRotationView {
+    pub active: String,
+    pub target: Option<String>,
+    pub phase: String,
+}
+
+/// The last runs of a background job.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct JobRunView {
+    pub job_name: String,
+    #[schema(value_type = u64)]
+    pub leader_epoch: Value,
+    #[schema(value_type = Option<String>)]
+    pub leader_instance_id: Value,
+    pub elected_at: Option<String>,
+    pub last_started_at: Option<String>,
+    pub last_success_at: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub last_error: Value,
+    #[schema(value_type = u64)]
+    pub consecutive_failures: Value,
+    #[schema(value_type = u64)]
+    pub total_failures: Value,
 }

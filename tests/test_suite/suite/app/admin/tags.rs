@@ -165,18 +165,25 @@ async fn only_the_organization_administrator_writes_its_tags() {
         .await
         .unwrap();
     let boss_a = actor(
-        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None).await,
+        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None)
+            .await,
         Role::OrgAdmin,
         RoleScope::Org(rig.org_a),
     );
     let boss_b = actor(
-        rig.member("b@example.test", Role::OrgAdmin, rig.org_b, None).await,
+        rig.member("b@example.test", Role::OrgAdmin, rig.org_b, None)
+            .await,
         Role::OrgAdmin,
         RoleScope::Org(rig.org_b),
     );
     let lead = actor(
-        rig.member("lead@example.test", Role::TeamAdmin, rig.org_a, Some(rig.team_a))
-            .await,
+        rig.member(
+            "lead@example.test",
+            Role::TeamAdmin,
+            rig.org_a,
+            Some(rig.team_a),
+        )
+        .await,
         Role::TeamAdmin,
         RoleScope::Team(rig.team_a),
     );
@@ -190,9 +197,18 @@ async fn only_the_organization_administrator_writes_its_tags() {
         Err(TenancyError::Forbidden),
         "a team administrator"
     );
-    assert_eq!(rig.users.get_tag(&boss_b, tag).await, Err(TenancyError::NotFound));
+    assert_eq!(
+        rig.users.get_tag(&boss_b, tag).await,
+        Err(TenancyError::NotFound)
+    );
     let listed = rig.users.list_tags(&boss_a, None, 10).await.unwrap();
     assert_eq!(listed.len(), 1);
-    assert!(rig.users.list_tags(&boss_b, None, 10).await.unwrap().is_empty());
+    assert!(
+        rig.users
+            .list_tags(&boss_b, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     rig.users.delete_tag(&boss_a, tag).await.unwrap();
 }

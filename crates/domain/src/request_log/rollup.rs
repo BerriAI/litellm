@@ -57,8 +57,9 @@ impl RollupCounts {
             input_tokens: usage.map_or(0, |u| clamp(u.input_uncached)),
             output_tokens: usage.map_or(0, |u| sum(&[u.output_text, u.output_reasoning])),
             cache_read_tokens: usage.map_or(0, |u| clamp(u.cache_read)),
-            cache_write_tokens: usage
-                .map_or(0, |u| sum(&[u.cache_write_5m, u.cache_write_1h, u.cache_write_12h])),
+            cache_write_tokens: usage.map_or(0, |u| {
+                sum(&[u.cache_write_5m, u.cache_write_1h, u.cache_write_12h])
+            }),
         }
     }
 }

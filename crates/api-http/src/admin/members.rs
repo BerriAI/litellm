@@ -22,7 +22,10 @@ use super::extract::{
     AdminAuthority, AdminCaller, Group, IdempotencyKey, IfMatch, Page, json_body,
 };
 use super::paging::{decode_cursor, encode_cursor, paged};
-use super::{created, ok, parsed, path_id, query_param, tenancy_error};
+use super::{
+    count, created, id_reply, ok, page_reply, parsed, path_id, query_param, shape, tenancy_error,
+    version_reply,
+};
 use crate::session::PublicEdge;
 
 pub fn router<Au, T>(auth: Au, service: Arc<T>, edge: PublicEdge) -> Router
@@ -60,14 +63,14 @@ where
 }
 
 fn member_json(row: &MemberRow) -> Value {
-    json!({
-        "id": row.id,
-        "user_id": row.user,
-        "org_id": row.org,
-        "team_id": row.team,
-        "project_id": row.project,
-        "role": row.role.name(),
-        "version": row.version,
+    shape(&MemberView {
+        id: row.id.to_string(),
+        user_id: row.user.to_string(),
+        org_id: row.org.to_string(),
+        team_id: row.team.map(|team| team.to_string()),
+        project_id: row.project.map(|project| project.to_string()),
+        role: row.role.name().to_owned(),
+        version: row.version,
     })
 }
 
@@ -92,10 +95,10 @@ async fn list_scoped<Au: AdminAuthority, T: TenancyFlows>(
         .await
         .map_err(tenancy_error)?;
     let (rows, next_cursor) = paged(rows, page.limit, |m| encode_cursor(&(), &m.id.to_string()));
-    Ok(ok(&json!({
-        "items": rows.iter().map(member_json).collect::<Vec<_>>(),
-        "next_cursor": next_cursor,
-    })))
+    Ok(ok(&page_reply(
+        rows.iter().map(member_json).collect(),
+        next_cursor,
+    )))
 }
 
 async fn list_all<Au: AdminAuthority, T: TenancyFlows>(
@@ -127,9 +130,10 @@ async fn list_team<Au: AdminAuthority, T: TenancyFlows>(
     list_scoped(&st, &caller, &page, None, Some(path_id(&team)?)).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct AddBody {
+#[schema(as = MemberAddBody)]
+pub(crate) struct AddBody {
     user_id: String,
     role: String,
 }
@@ -155,7 +159,7 @@ async fn add_org<Au: AdminAuthority, T: TenancyFlows>(
         .add_membership(&caller.actor, membership)
         .await
         .map_err(tenancy_error)?;
-    Ok(created(&json!({"id": id})))
+    Ok(created(&id_reply(&id)))
 }
 
 async fn add_team<Au: AdminAuthority, T: TenancyFlows>(
@@ -187,12 +191,13 @@ async fn add_team<Au: AdminAuthority, T: TenancyFlows>(
         .add_membership(&caller.actor, membership)
         .await
         .map_err(tenancy_error)?;
-    Ok(created(&json!({"id": id})))
+    Ok(created(&id_reply(&id)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct BulkBody {
+#[schema(as = MemberBulkBody)]
+pub(crate) struct BulkBody {
     members: Vec<AddBody>,
 }
 
@@ -230,9 +235,10 @@ async fn bulk_add_team<Au: AdminAuthority, T: TenancyFlows>(
     Ok(created(&reply))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct RoleBody {
+#[schema(as = MemberRoleBody)]
+pub(crate) struct RoleBody {
     role: String,
 }
 
@@ -257,7 +263,7 @@ async fn update<Au: AdminAuthority, T: TenancyFlows>(
         )
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
 }
 
 async fn remove<Au: AdminAuthority, T: TenancyFlows>(
@@ -271,8 +277,34 @@ async fn remove<Au: AdminAuthority, T: TenancyFlows>(
         .remove_member(&caller.actor, membership)
         .await
         .map_err(tenancy_error)?;
-    Ok(ok(&json!({
-        "revoked_keys": effects.revoked_keys,
-        "revoked_pending": effects.revoked_pending,
+    Ok(ok(&shape(&MemberRemoveEffects {
+        revoked_keys: count(effects.revoked_keys),
+        revoked_pending: count(effects.revoked_pending),
     })))
+}
+
+/// A membership of an organization (and of a team or project, when it has one).
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct MemberView {
+    pub id: String,
+    pub user_id: String,
+    pub org_id: String,
+    pub team_id: Option<String>,
+    pub project_id: Option<String>,
+    pub role: String,
+    pub version: u64,
+}
+
+/// What removing a member revoked.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct MemberRemoveEffects {
+    pub revoked_keys: u64,
+    pub revoked_pending: u64,
+}
+
+/// The ids of the memberships a bulk add created (built by the use case, which stores it as the
+/// replay of the idempotency record).
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct MemberBulkReply {
+    pub ids: Vec<String>,
 }

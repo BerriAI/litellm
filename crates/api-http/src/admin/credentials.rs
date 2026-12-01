@@ -13,12 +13,12 @@ use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{CredentialId, OrgId};
 use litellm_util::secret::SecretValue;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
 use super::models::with_etag;
-use super::{created, no_content, ok, parsed, path_id};
+use super::{created, no_content, ok, page_reply, parsed, path_id, shape, version_reply};
 use crate::session::PublicEdge;
 
 pub fn router<Au, C>(auth: Au, service: Arc<C>, edge: PublicEdge) -> Router
@@ -46,16 +46,16 @@ where
 }
 
 pub(crate) fn credential_json(c: &CredentialMeta) -> Value {
-    json!({
-        "id": c.id,
-        "owner_org_id": c.owner_org,
-        "name": c.name,
-        "kind": c.kind.name(),
-        "allowed_provider": c.allowed_provider,
-        "allowed_origins": c.allowed_origins,
-        "version": c.version,
-        "created_at": c.created_at.to_string(),
-        "updated_at": c.updated_at.to_string(),
+    shape(&CredentialView {
+        id: c.id.to_string(),
+        owner_org_id: c.owner_org.map(|org| org.to_string()),
+        name: c.name.clone(),
+        kind: c.kind.name().to_owned(),
+        allowed_provider: c.allowed_provider.clone(),
+        allowed_origins: c.allowed_origins.clone(),
+        version: c.version,
+        created_at: c.created_at.to_string(),
+        updated_at: c.updated_at.to_string(),
     })
 }
 
@@ -78,10 +78,10 @@ async fn list<Au: AdminAuthority, C: CredentialsFlows>(
     } else {
         None
     };
-    Ok(ok(&json!({
-        "items": rows.iter().map(credential_json).collect::<Vec<_>>(),
-        "next_cursor": next_cursor,
-    })))
+    Ok(ok(&page_reply(
+        rows.iter().map(credential_json).collect(),
+        next_cursor,
+    )))
 }
 
 async fn read<Au: AdminAuthority, C: CredentialsFlows>(
@@ -93,14 +93,16 @@ async fn read<Au: AdminAuthority, C: CredentialsFlows>(
     Ok(with_etag(ok(&credential_json(&meta)), meta.version))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = CredentialCreateBody)]
+pub(crate) struct CreateBody {
     /// Absent: a platform credential.
     owner_org_id: Option<String>,
     name: String,
     kind: String,
     /// The JSON document of the kind; accepted here and never returned.
+    #[schema(value_type = Object)]
     payload: Value,
     allowed_provider: Option<String>,
     #[serde(default)]
@@ -132,11 +134,13 @@ async fn create<Au: AdminAuthority, C: CredentialsFlows>(
     Ok(with_etag(created(&credential_json(&meta)), meta.version))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PatchBody {
+#[schema(as = CredentialPatchBody)]
+pub(crate) struct PatchBody {
     name: Option<String>,
     /// Replaces the payload; write-only.
+    #[schema(value_type = Option<Object>)]
     payload: Option<Value>,
 }
 
@@ -171,7 +175,7 @@ async fn update<Au: AdminAuthority, C: CredentialsFlows>(
             ));
         }
     };
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
 }
 
 async fn remove<Au: AdminAuthority, C: CredentialsFlows>(
@@ -189,14 +193,41 @@ async fn usage<Au: AdminAuthority, C: CredentialsFlows>(
     Path(id): Path<String>,
 ) -> Result<Response, AdminError> {
     let refs = st.service.usage(&caller.actor, path_id(&id)?).await?;
-    Ok(ok(&json!({
-        "items": refs
+    Ok(ok(&shape(&CredentialUsageReply {
+        items: refs
             .iter()
-            .map(|r| json!({
-                "deployment_id": r.deployment,
-                "model_group_id": r.group,
-                "owner_org_id": r.owner_org,
-            }))
-            .collect::<Vec<_>>(),
+            .map(|r| CredentialUsageView {
+                deployment_id: r.deployment.to_string(),
+                model_group_id: r.group.to_string(),
+                owner_org_id: r.owner_org.map(|org| org.to_string()),
+            })
+            .collect(),
     })))
+}
+
+/// Credential metadata; a reply never carries the payload.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct CredentialView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub allowed_provider: Option<String>,
+    pub allowed_origins: Vec<String>,
+    pub version: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// A deployment that uses a credential.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct CredentialUsageView {
+    pub deployment_id: String,
+    pub model_group_id: String,
+    pub owner_org_id: Option<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct CredentialUsageReply {
+    pub items: Vec<CredentialUsageView>,
 }

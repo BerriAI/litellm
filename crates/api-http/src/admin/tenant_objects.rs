@@ -19,14 +19,18 @@ use litellm_domain::ids::{
 };
 use litellm_domain::limits::LimitPolicy;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::etag::with_etag;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
 use super::identity::present;
+use super::openapi::GranteeView;
 use super::paging::{decode_cursor, encode_cursor, paged};
-use super::{created, no_content, ok, parsed, path_id, query_param, tenancy_error};
+use super::{
+    created, id_reply, no_content, ok, parsed, path_id, query_param, shape, tenancy_error,
+    version_reply,
+};
 use crate::session::PublicEdge;
 
 /// The state of these routes: templates, grants with access groups.
@@ -121,11 +125,14 @@ async fn roles<Au: AdminAuthority>(
         Role::Member,
         Role::Viewer,
     ];
-    Ok(ok(&json!({
-        "roles": all.iter().map(|role| json!({
-            "name": role.name(),
-            "permissions": litellm_domain::permissions::role_permissions(*role),
-        })).collect::<Vec<_>>(),
+    Ok(ok(&shape(&RolesReply {
+        roles: all
+            .iter()
+            .map(|role| RoleView {
+                name: role.name().to_owned(),
+                permissions: shape(&litellm_domain::permissions::role_permissions(*role)),
+            })
+            .collect(),
     })))
 }
 
@@ -146,7 +153,10 @@ fn page_reply<T>(
     render: impl Fn(&T) -> Value,
 ) -> Response {
     let (rows, next_cursor) = paged(rows, page.limit, |row| encode_cursor(&(), &id(row)));
-    ok(&json!({"items": rows.iter().map(render).collect::<Vec<_>>(), "next_cursor": next_cursor}))
+    ok(&super::page_reply(
+        rows.iter().map(render).collect(),
+        next_cursor,
+    ))
 }
 
 fn fetch_limit(page: &Page) -> u32 {
@@ -154,12 +164,12 @@ fn fetch_limit(page: &Page) -> u32 {
 }
 
 fn template_json(row: &TemplateRow) -> Value {
-    json!({
-        "id": row.id,
-        "owner_org_id": row.owner_org,
-        "name": row.name,
-        "policy": row.policy,
-        "version": row.version,
+    shape(&LimitTemplateView {
+        id: row.id.to_string(),
+        owner_org_id: row.owner_org.map(|org| org.to_string()),
+        name: row.name.clone(),
+        policy: shape(&row.policy),
+        version: row.version,
     })
 }
 
@@ -177,12 +187,14 @@ async fn list_templates<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows
     Ok(page_reply(rows, &page, |t| t.id.to_string(), template_json))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct NewTemplateBody {
+#[schema(as = LimitTemplateCreateBody)]
+pub(crate) struct NewTemplateBody {
     #[serde(default)]
     owner_org_id: Option<String>,
     name: String,
+    #[schema(value_type = Object)]
     policy: LimitPolicy,
 }
 
@@ -203,7 +215,7 @@ async fn create_template<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlow
         .create_template(&caller.actor, owner, body.name, body.policy)
         .await
         .map_err(tenancy_error)?;
-    Ok(created(&json!({"id": id})))
+    Ok(created(&id_reply(&id)))
 }
 
 async fn read_template<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
@@ -220,10 +232,12 @@ async fn read_template<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>
     Ok(with_etag(ok(&template_json(&row)), row.version))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct TemplatePatchBody {
+#[schema(as = LimitTemplatePatchBody)]
+pub(crate) struct TemplatePatchBody {
     name: Option<String>,
+    #[schema(value_type = Option<Object>)]
     policy: Option<LimitPolicy>,
 }
 
@@ -249,7 +263,7 @@ async fn update_template<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlow
         )
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
 }
 
 async fn delete_template<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
@@ -265,14 +279,18 @@ async fn delete_template<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlow
     Ok(no_content())
 }
 
+fn group_view(row: &AccessGroupRow) -> AccessGroupView {
+    AccessGroupView {
+        id: row.id.to_string(),
+        owner_org_id: row.owner_org.map(|org| org.to_string()),
+        name: row.name.clone(),
+        description: row.description.clone(),
+        version: row.version,
+    }
+}
+
 fn group_json(row: &AccessGroupRow) -> Value {
-    json!({
-        "id": row.id,
-        "owner_org_id": row.owner_org,
-        "name": row.name,
-        "description": row.description,
-        "version": row.version,
-    })
+    shape(&group_view(row))
 }
 
 async fn list_groups<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
@@ -289,9 +307,10 @@ async fn list_groups<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
     Ok(page_reply(rows, &page, |g| g.id.to_string(), group_json))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct NewGroupBody {
+#[schema(as = AccessGroupCreateBody)]
+pub(crate) struct NewGroupBody {
     #[serde(default)]
     owner_org_id: Option<String>,
     name: String,
@@ -316,7 +335,7 @@ async fn create_group<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
         .create_access_group(&caller.actor, owner, body.name, body.description)
         .await
         .map_err(tenancy_error)?;
-    Ok(created(&json!({"id": id})))
+    Ok(created(&id_reply(&id)))
 }
 
 async fn read_group<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
@@ -337,39 +356,34 @@ async fn read_group<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
         .access_group_members(&caller.actor, id)
         .await
         .map_err(tenancy_error)?;
-    let mut view = group_json(&row);
-    if let Value::Object(map) = &mut view {
-        map.insert(
-            "model_group_ids".to_owned(),
-            json!(
-                members
-                    .iter()
-                    .filter_map(|m| m.model_group)
-                    .collect::<Vec<_>>()
-            ),
-        );
-        map.insert(
-            "mcp_server_ids".to_owned(),
-            json!(
-                members
-                    .iter()
-                    .filter_map(|m| m.mcp_server)
-                    .collect::<Vec<_>>()
-            ),
-        );
-        map.insert(
-            "agent_ids".to_owned(),
-            json!(members.iter().filter_map(|m| m.agent).collect::<Vec<_>>()),
-        );
-    }
-    Ok(with_etag(ok(&view), row.version))
+    let view = AccessGroupDetailView {
+        group: group_view(&row),
+        model_group_ids: members
+            .iter()
+            .filter_map(|m| m.model_group)
+            .map(|id| id.to_string())
+            .collect(),
+        mcp_server_ids: members
+            .iter()
+            .filter_map(|m| m.mcp_server)
+            .map(|id| id.to_string())
+            .collect(),
+        agent_ids: members
+            .iter()
+            .filter_map(|m| m.agent)
+            .map(|id| id.to_string())
+            .collect(),
+    };
+    Ok(with_etag(ok(&shape(&view)), row.version))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct GroupPatchBody {
+#[schema(as = AccessGroupPatchBody)]
+pub(crate) struct GroupPatchBody {
     name: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
     description: Option<Option<String>>,
 }
 
@@ -395,7 +409,7 @@ async fn update_group<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
         )
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
 }
 
 async fn delete_group<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
@@ -411,9 +425,10 @@ async fn delete_group<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
     Ok(no_content())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct MembersBody {
+#[schema(as = AccessGroupMembersBody)]
+pub(crate) struct MembersBody {
     model_group_ids: Option<Vec<String>>,
     mcp_server_ids: Option<Vec<String>>,
 }
@@ -462,7 +477,7 @@ async fn set_members<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
         )
         .await
         .map_err(tenancy_error)?;
-    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
+    Ok(with_etag(ok(&version_reply(new_version)), new_version))
 }
 
 fn grant_json(row: &GrantRow) -> Value {
@@ -471,12 +486,15 @@ fn grant_json(row: &GrantRow) -> Value {
         Grantee::Team(id) => ("team", id.to_string()),
         Grantee::Project(id) => ("project", id.to_string()),
     };
-    json!({
-        "id": row.id,
-        "resource_kind": row.resource_kind,
-        "resource_id": row.resource_id,
-        "grantee": {"kind": kind, "id": id},
-        "created_by_user_id": row.created_by,
+    shape(&ModelGrantView {
+        id: row.id.to_string(),
+        resource_kind: shape(&row.resource_kind),
+        resource_id: shape(&row.resource_id),
+        grantee: GranteeView {
+            kind: kind.to_owned(),
+            id,
+        },
+        created_by_user_id: shape(&row.created_by),
     })
 }
 
@@ -501,9 +519,10 @@ async fn list_grants<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
     Ok(page_reply(rows, &page, |g| g.id.to_string(), grant_json))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct NewGrantBody {
+#[schema(as = ModelGrantCreateBody)]
+pub(crate) struct NewGrantBody {
     model_group_id: String,
     grantee_kind: String,
     grantee_id: String,
@@ -538,7 +557,7 @@ async fn create_grant<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
         )
         .await
         .map_err(tenancy_error)?;
-    Ok(created(&json!({"id": id})))
+    Ok(created(&id_reply(&id)))
 }
 
 async fn read_grant<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
@@ -566,4 +585,60 @@ async fn revoke_grant<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
         .await
         .map_err(tenancy_error)?;
     Ok(no_content())
+}
+
+/// A role and the permission names it holds.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RoleView {
+    pub name: String,
+    #[schema(value_type = Vec<String>)]
+    pub permissions: Value,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RolesReply {
+    pub roles: Vec<RoleView>,
+}
+
+/// A named limit policy that others refer to; the single read carries its version as `ETag`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LimitTemplateView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub name: String,
+    #[schema(value_type = Object)]
+    pub policy: Value,
+    pub version: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AccessGroupView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+    pub version: u64,
+}
+
+/// An access group with its members; the response carries its version as `ETag`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AccessGroupDetailView {
+    #[serde(flatten)]
+    pub group: AccessGroupView,
+    pub model_group_ids: Vec<String>,
+    pub mcp_server_ids: Vec<String>,
+    pub agent_ids: Vec<String>,
+}
+
+/// A grant of a model group (or another resource) to an organization, team or project.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ModelGrantView {
+    pub id: String,
+    #[schema(value_type = String)]
+    pub resource_kind: Value,
+    #[schema(value_type = String)]
+    pub resource_id: Value,
+    pub grantee: GranteeView,
+    #[schema(value_type = Option<String>)]
+    pub created_by_user_id: Value,
 }

@@ -697,7 +697,11 @@ async fn project_and_member_lists_are_scoped_in_sql() {
             .await
             .unwrap();
     }
-    let members = rig.admin.list_members(&boss, None, None, None, 50).await.unwrap();
+    let members = rig
+        .admin
+        .list_members(&boss, None, None, None, 50)
+        .await
+        .unwrap();
     assert_eq!(members.iter().map(|m| m.user).collect::<Vec<_>>(), [a]);
     let plain = actor(
         user(&rig, "plain@example.test").await,
@@ -904,7 +908,11 @@ async fn team_list_filters_by_name_substring_inside_the_visible_scope() {
         .list_teams(&rig.root, false, Some("OPS".into()), None, None, 50)
         .await
         .unwrap();
-    assert_eq!(names(ops), ["Alpha Ops", "beta-ops"], "case-insensitive substring");
+    assert_eq!(
+        names(ops),
+        ["Alpha Ops", "beta-ops"],
+        "case-insensitive substring"
+    );
     let none = rig
         .admin
         .list_teams(&rig.root, false, Some("zzz".into()), None, None, 50)

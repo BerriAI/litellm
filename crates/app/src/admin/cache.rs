@@ -34,8 +34,7 @@ impl FlushReply {
 }
 
 pub trait CacheFlows: Send + Sync + 'static {
-    fn ping(&self, actor: &Actor)
-    -> impl Future<Output = Result<u64, AdminFailure>> + Send;
+    fn ping(&self, actor: &Actor) -> impl Future<Output = Result<u64, AdminFailure>> + Send;
 
     fn info(&self, actor: &Actor) -> impl Future<Output = Result<CacheInfo, AdminFailure>> + Send;
 
@@ -162,11 +161,7 @@ where
         let record = IdempotencyKey {
             principal_id: principal_id(actor),
             key,
-            request_sha256: request_digest(
-                "cache-flush",
-                None,
-                &json!({"namespace": namespace}),
-            ),
+            request_sha256: request_digest("cache-flush", None, &json!({"namespace": namespace})),
         };
         match self.idempotency.begin(&record).await {
             Err(error) => {
@@ -186,7 +181,11 @@ where
             Ok(IdemOutcome::Replay { body: None, .. }) => return Err(AdminFailure::Persistence),
             Ok(IdemOutcome::Fresh) => {}
         }
-        let removed = match self.cache.retire_namespace(&CacheNamespace(namespace)).await {
+        let removed = match self
+            .cache
+            .retire_namespace(&CacheNamespace(namespace))
+            .await
+        {
             Ok(removed) => removed,
             Err(error) => {
                 if let Err(release) = self.idempotency.abandon(&record).await {
@@ -225,7 +224,9 @@ pub fn parse_cache_key(text: &str) -> Result<CacheKey, AdminFailure> {
     let (team, digest) = text
         .split_once(':')
         .ok_or_else(|| invalid("must be `<team id>:<digest>`"))?;
-    let team: TeamId = team.parse().map_err(|_| invalid("the team id is not valid"))?;
+    let team: TeamId = team
+        .parse()
+        .map_err(|_| invalid("the team id is not valid"))?;
     let bytes = hex::decode(digest).map_err(|_| invalid("the digest is not hexadecimal"))?;
     let digest = <[u8; 32]>::try_from(bytes.as_slice())
         .map_err(|_| invalid("the digest must be 32 bytes"))?;

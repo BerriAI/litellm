@@ -425,12 +425,20 @@ async fn request_logging_org_override_can_only_tighten() {
             .json(&widened)
             .send(&rig.app)
             .await;
-        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY, "{field}");
+        assert_eq!(
+            refused.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{field}"
+        );
         let body = body_json(refused).await;
         assert_eq!(body["error"]["details"]["fields"][0]["path"], field);
     }
     let missing = admin.get(&path).send(&rig.app).await;
-    assert_eq!(missing.status(), StatusCode::NOT_FOUND, "no override was stored");
+    assert_eq!(
+        missing.status(),
+        StatusCode::NOT_FOUND,
+        "no override was stored"
+    );
     // A tighter one is stored and read back; the platform row is untouched.
     let tighter = admin
         .write(Method::PUT, &path)
@@ -472,23 +480,34 @@ async fn team_override_is_bounded_by_the_organization_override_and_needs_its_own
         "/admin/v1/settings/request-logging?org_id={}&team_id={}",
         base.org, base.team
     );
-    let set = |path: &str, p: serde_json::Value| {
-        admin.write(Method::PUT, path).json(&p).send(&rig.app)
-    };
-    assert_eq!(set(&org_path, policy("errors_only", 5, 500, 0.5)).await.status(), StatusCode::OK);
+    let set =
+        |path: &str, p: serde_json::Value| admin.write(Method::PUT, path).json(&p).send(&rig.app);
+    assert_eq!(
+        set(&org_path, policy("errors_only", 5, 500, 0.5))
+            .await
+            .status(),
+        StatusCode::OK
+    );
     // The team may not exceed what its organization allows, though the platform default would.
     assert_eq!(
         set(&team_path, policy("all", 5, 500, 0.5)).await.status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
-        set(&team_path, policy("errors_only", 4, 500, 0.5)).await.status(),
+        set(&team_path, policy("errors_only", 4, 500, 0.5))
+            .await
+            .status(),
         StatusCode::OK
     );
     // A team named with another organization's id is not found.
     let other = base
         .tenancy
-        .create_org(&base.root, NewOrg { name: "elsewhere".into() })
+        .create_org(
+            &base.root,
+            NewOrg {
+                name: "elsewhere".into(),
+            },
+        )
         .await
         .unwrap();
     let crossed = format!(
@@ -500,7 +519,10 @@ async fn team_override_is_bounded_by_the_organization_override_and_needs_its_own
         StatusCode::NOT_FOUND
     );
     let lonely = "/admin/v1/settings/request-logging?team_id=01ARZ3NDEKTSV4RRFFQ69G5FAV";
-    assert_eq!(set(lonely, policy("none", 1, 1, 0.0)).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        set(lonely, policy("none", 1, 1, 0.0)).await.status(),
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
@@ -512,7 +534,12 @@ async fn org_admin_overrides_only_its_own_organization_and_a_member_cannot() {
     let base = &rig.base;
     let other = base
         .tenancy
-        .create_org(&base.root, NewOrg { name: "second-org".into() })
+        .create_org(
+            &base.root,
+            NewOrg {
+                name: "second-org".into(),
+            },
+        )
         .await
         .unwrap();
     for (email, role, org, team) in [
@@ -523,7 +550,13 @@ async fn org_admin_overrides_only_its_own_organization_and_a_member_cannot() {
         base.tenancy
             .add_membership(
                 &base.root,
-                NewMembership { user, org, team, project: None, role },
+                NewMembership {
+                    user,
+                    org,
+                    team,
+                    project: None,
+                    role,
+                },
             )
             .await
             .unwrap();

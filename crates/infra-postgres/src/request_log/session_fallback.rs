@@ -50,7 +50,10 @@ impl PgSessionFallback {
         if rows.is_empty() {
             return Ok(None);
         }
-        let last_model = rows.iter().find_map(|r| r.model.clone()).unwrap_or_default();
+        let last_model = rows
+            .iter()
+            .find_map(|r| r.model.clone())
+            .unwrap_or_default();
         let requests = u64::try_from(rows.len()).unwrap_or(u64::MAX);
         let ids: Vec<uuid::Uuid> = rows
             .iter()
@@ -64,10 +67,11 @@ impl PgSessionFallback {
         )
         .fetch_one(&self.pool)
         .await?;
-        let units = (cost * rust_decimal::Decimal::from(10_u64.pow(litellm_ports::session_summary::COST_SCALE)))
-            .round()
-            .try_into()
-            .unwrap_or(i64::MAX);
+        let units = (cost
+            * rust_decimal::Decimal::from(10_u64.pow(litellm_ports::session_summary::COST_SCALE)))
+        .round()
+        .try_into()
+        .unwrap_or(i64::MAX);
         Ok(Some(SessionSummary::from_tally(
             k.session_id(),
             requests,

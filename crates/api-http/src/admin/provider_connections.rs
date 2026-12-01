@@ -11,11 +11,10 @@ use axum::routing::{get, post};
 use litellm_app::admin::provider_connections::ProviderConnectionFlows;
 use litellm_util::secret::SecretValue;
 use serde::Deserialize;
-use serde_json::json;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, json_body};
-use super::{no_content, ok};
+use super::{count, no_content, ok, shape};
 use crate::session::PublicEdge;
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
@@ -49,13 +48,18 @@ async fn list<Au: AdminAuthority, S: ProviderConnectionFlows>(
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     let items = st.service.list(&caller.actor).await?;
-    Ok(ok(&json!({"items": items.iter().map(|c| json!({
-        "credential_name": c.credential_name,
-        "provider": c.provider,
-        "connected": c.connected,
-        "github_login": c.github_login,
-        "connected_at": c.connected_at.map(|at| at.to_string()),
-    })).collect::<Vec<_>>()})))
+    Ok(ok(&shape(&ProviderConnectionsReply {
+        items: items
+            .iter()
+            .map(|c| ProviderConnectionView {
+                credential_name: c.credential_name.clone(),
+                provider: c.provider.clone(),
+                connected: c.connected,
+                github_login: c.github_login.clone(),
+                connected_at: c.connected_at.map(|at| at.to_string()),
+            })
+            .collect(),
+    })))
 }
 
 async fn start<Au: AdminAuthority, S: ProviderConnectionFlows>(
@@ -64,18 +68,19 @@ async fn start<Au: AdminAuthority, S: ProviderConnectionFlows>(
     Path(name): Path<String>,
 ) -> Result<Response, AdminError> {
     let reply = st.service.start(&caller.actor, &name).await?;
-    Ok(ok(&json!({
-        "user_code": reply.user_code,
-        "verification_uri": reply.verification_uri,
-        "expires_in": reply.expires_in,
-        "interval": reply.interval,
-        "flow_handle": reply.flow_handle.expose(),
+    Ok(ok(&shape(&ProviderConnectionStart {
+        user_code: reply.user_code.clone(),
+        verification_uri: reply.verification_uri.clone(),
+        expires_in: count(reply.expires_in),
+        interval: count(reply.interval),
+        flow_handle: reply.flow_handle.expose().to_owned(),
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PollBody {
+pub(crate) struct PollBody {
+    #[schema(value_type = String)]
     flow_handle: SecretValue,
 }
 
@@ -91,7 +96,9 @@ async fn poll<Au: AdminAuthority, S: ProviderConnectionFlows>(
         .service
         .poll(&caller.actor, &name, &body.flow_handle)
         .await?;
-    Ok(ok(&json!({"status": state.name()})))
+    Ok(ok(&shape(&ProviderConnectionPoll {
+        status: state.name().to_owned(),
+    })))
 }
 
 async fn remove<Au: AdminAuthority, S: ProviderConnectionFlows>(
@@ -101,4 +108,35 @@ async fn remove<Au: AdminAuthority, S: ProviderConnectionFlows>(
 ) -> Result<Response, AdminError> {
     st.service.delete(&caller.actor, &name).await?;
     Ok(no_content())
+}
+
+/// The caller's connection to a provider that signs in per user.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ProviderConnectionView {
+    pub credential_name: String,
+    pub provider: String,
+    pub connected: bool,
+    pub github_login: Option<String>,
+    pub connected_at: Option<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ProviderConnectionsReply {
+    pub items: Vec<ProviderConnectionView>,
+}
+
+/// The device-flow start: what the user enters at `verification_uri`, and the handle that `poll`
+/// takes back.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ProviderConnectionStart {
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+    pub flow_handle: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ProviderConnectionPoll {
+    pub status: String,
 }

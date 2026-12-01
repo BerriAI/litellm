@@ -230,7 +230,10 @@ impl<M: RequestLogMaintenance, G: IdGen> Job for RequestLogErasure<M, G> {
         for work in self.repo.open_erasures().await? {
             let mut batches = 0u32;
             loop {
-                let step = self.repo.erase_batch(lease, &work, DELETE_BATCH_ROWS).await?;
+                let step = self
+                    .repo
+                    .erase_batch(lease, &work, DELETE_BATCH_ROWS)
+                    .await?;
                 if step.rows == 0 {
                     let audit = AuditEntry {
                         id: EventId::new(self.ids.ulid()),

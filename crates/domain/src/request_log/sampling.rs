@@ -53,9 +53,8 @@ impl AuthFailureDetailLimiter {
             return false;
         }
         if !self.by_ip.contains_key(&ip) && self.by_ip.len() >= MAX_TRACKED_IPS {
-            self.by_ip.retain(|_, hits| {
-                hits.back().is_some_and(|t| *t > at - MINUTE_MS)
-            });
+            self.by_ip
+                .retain(|_, hits| hits.back().is_some_and(|t| *t > at - MINUTE_MS));
             if self.by_ip.len() >= MAX_TRACKED_IPS {
                 return false;
             }
@@ -93,8 +92,12 @@ pub fn decide_sample(
             }
             let share = draw as f64 / u64::MAX as f64;
             if share < success_sample_rate {
-                let weight = (1.0 / success_sample_rate).round().clamp(1.0, f64::from(u32::MAX));
-                SampleDecision::Keep { weight: weight as u32 }
+                let weight = (1.0 / success_sample_rate)
+                    .round()
+                    .clamp(1.0, f64::from(u32::MAX));
+                SampleDecision::Keep {
+                    weight: weight as u32,
+                }
             } else {
                 SampleDecision::RollupOnly
             }

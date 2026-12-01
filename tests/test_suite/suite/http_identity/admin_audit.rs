@@ -129,7 +129,11 @@ async fn window_is_required_forward_and_at_most_31_days() {
     };
     for (query, expected, label) in [
         (span(40, 1), StatusCode::UNPROCESSABLE_ENTITY, "40 days"),
-        (span(1, 2), StatusCode::UNPROCESSABLE_ENTITY, "to before from"),
+        (
+            span(1, 2),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "to before from",
+        ),
         (span(31, 1), StatusCode::OK, "30 days"),
     ] {
         let resp = viewer
@@ -138,10 +142,7 @@ async fn window_is_required_forward_and_at_most_31_days() {
             .await;
         assert_eq!(resp.status(), expected, "{label}");
     }
-    let missing = viewer
-        .get("/admin/v1/audit-logs")
-        .send(&rig.app)
-        .await;
+    let missing = viewer.get("/admin/v1/audit-logs").send(&rig.app).await;
     assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -199,7 +200,11 @@ async fn no_route_can_modify_audit_rows() {
                 .json(&serde_json::json!({}))
                 .send(&rig.app)
                 .await;
-            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method} {uri}");
+            assert_eq!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {uri}"
+            );
         }
     }
 }

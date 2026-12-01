@@ -25,9 +25,13 @@ impl CheckSource {
     }
 
     pub fn parse(name: &str) -> Option<CheckSource> {
-        [CheckSource::Probe, CheckSource::Manual, CheckSource::Circuit]
-            .into_iter()
-            .find(|source| source.name() == name)
+        [
+            CheckSource::Probe,
+            CheckSource::Manual,
+            CheckSource::Circuit,
+        ]
+        .into_iter()
+        .find(|source| source.name() == name)
     }
 }
 

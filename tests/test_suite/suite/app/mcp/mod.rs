@@ -1,4 +1,5 @@
 mod authz;
+mod bridge;
 mod call;
 mod catalog;
 mod continuation;
@@ -8,5 +9,7 @@ mod server_credentials;
 mod stdio_inputs;
 mod bridge;
 pub(crate) mod features;
-mod settings;
 mod round;
+mod server_credentials;
+mod settings;
+mod stdio_inputs;

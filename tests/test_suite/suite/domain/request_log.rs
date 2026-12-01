@@ -3,14 +3,14 @@ use std::net::IpAddr;
 use jiff::Timestamp;
 use litellm_domain::admin::settings::BodyMode;
 use litellm_domain::ids::{OrgId, RequestId, TeamId};
+use litellm_domain::request_log::PatternLimits;
 use litellm_domain::request_log::redaction::{BodyRedactor, redact_error_message};
 use litellm_domain::request_log::retention::{check_patterns, stricter_mode};
-use litellm_domain::request_log::PatternLimits;
 use litellm_domain::request_log::{
     AuthFailureDetailLimiter, BodyDecision, ClientKind, GuardrailEffect, Outcome, OutcomeInput,
     RequestLogRecord, RetentionPolicy, RollupKey, RouteFamily, SampleDecision, Stage, Surface,
-    body_decision, classify_client, classify_outcome, decide_sample, stored_headers,
-    truncate_body, truncate_text,
+    body_decision, classify_client, classify_outcome, decide_sample, stored_headers, truncate_body,
+    truncate_text,
 };
 use litellm_util::redaction::SecretRedactor;
 use ulid::Ulid;
@@ -26,7 +26,12 @@ fn input(status: u16, code: Option<&str>, cancelled: bool, stage: Stage) -> Outc
 
 #[test]
 fn classify_outcome_table() {
-    let stages = [Stage::Auth, Stage::Admission, Stage::Dispatch, Stage::Settlement];
+    let stages = [
+        Stage::Auth,
+        Stage::Admission,
+        Stage::Dispatch,
+        Stage::Settlement,
+    ];
     let table: [(u16, Outcome); 12] = [
         (200, Outcome::Success),
         (401, Outcome::RejectedAuth),
@@ -43,7 +48,11 @@ fn classify_outcome_table() {
     ];
     for stage in stages {
         for (status, want) in table {
-            assert_eq!(classify_outcome(&input(status, None, false, stage)), want, "{status}");
+            assert_eq!(
+                classify_outcome(&input(status, None, false, stage)),
+                want,
+                "{status}"
+            );
             assert_eq!(
                 classify_outcome(&input(status, None, true, stage)),
                 Outcome::ClientCancelled,
@@ -51,10 +60,21 @@ fn classify_outcome_table() {
             );
         }
     }
-    assert_eq!(classify_outcome(&input(500, None, false, Stage::Admission)), Outcome::GatewayError);
-    assert_eq!(classify_outcome(&input(500, None, false, Stage::Dispatch)), Outcome::UpstreamError);
     assert_eq!(
-        classify_outcome(&input(500, Some("upstream_failed"), false, Stage::Settlement)),
+        classify_outcome(&input(500, None, false, Stage::Admission)),
+        Outcome::GatewayError
+    );
+    assert_eq!(
+        classify_outcome(&input(500, None, false, Stage::Dispatch)),
+        Outcome::UpstreamError
+    );
+    assert_eq!(
+        classify_outcome(&input(
+            500,
+            Some("upstream_failed"),
+            false,
+            Stage::Settlement
+        )),
         Outcome::UpstreamError
     );
     assert_eq!(
@@ -93,7 +113,12 @@ fn policy(mode: BodyMode) -> RetentionPolicy {
 fn auth_failure_never_stores_a_body() {
     for mode in [BodyMode::None, BodyMode::ErrorsOnly, BodyMode::All] {
         assert_eq!(
-            body_decision(&policy(mode), Outcome::RejectedAuth, true, GuardrailEffect::None),
+            body_decision(
+                &policy(mode),
+                Outcome::RejectedAuth,
+                true,
+                GuardrailEffect::None
+            ),
             BodyDecision::None
         );
     }
@@ -102,7 +127,12 @@ fn auth_failure_never_stores_a_body() {
 #[test]
 fn no_principal_never_stores_a_body() {
     assert_eq!(
-        body_decision(&policy(BodyMode::All), Outcome::Success, false, GuardrailEffect::None),
+        body_decision(
+            &policy(BodyMode::All),
+            Outcome::Success,
+            false,
+            GuardrailEffect::None
+        ),
         BodyDecision::None
     );
 }
@@ -110,29 +140,58 @@ fn no_principal_never_stores_a_body() {
 #[test]
 fn guardrail_masked_stores_only_the_masked_version_and_blocked_output_never() {
     assert_eq!(
-        body_decision(&policy(BodyMode::All), Outcome::Success, true, GuardrailEffect::Masked),
-        BodyDecision::Store { masked_only: true, include_upstream: false }
+        body_decision(
+            &policy(BodyMode::All),
+            Outcome::Success,
+            true,
+            GuardrailEffect::Masked
+        ),
+        BodyDecision::Store {
+            masked_only: true,
+            include_upstream: false
+        }
     );
     assert_eq!(
-        body_decision(&policy(BodyMode::All), Outcome::Success, true, GuardrailEffect::Blocked),
+        body_decision(
+            &policy(BodyMode::All),
+            Outcome::Success,
+            true,
+            GuardrailEffect::Blocked
+        ),
         BodyDecision::None
     );
     assert_eq!(
-        body_decision(&policy(BodyMode::All), Outcome::Success, true, GuardrailEffect::None),
-        BodyDecision::Store { masked_only: false, include_upstream: false }
+        body_decision(
+            &policy(BodyMode::All),
+            Outcome::Success,
+            true,
+            GuardrailEffect::None
+        ),
+        BodyDecision::Store {
+            masked_only: false,
+            include_upstream: false
+        }
     );
 }
 
 #[test]
 fn errors_only_mode_skips_successful_bodies() {
     let p = policy(BodyMode::ErrorsOnly);
-    assert_eq!(body_decision(&p, Outcome::Success, true, GuardrailEffect::None), BodyDecision::None);
+    assert_eq!(
+        body_decision(&p, Outcome::Success, true, GuardrailEffect::None),
+        BodyDecision::None
+    );
     assert!(matches!(
         body_decision(&p, Outcome::UpstreamError, true, GuardrailEffect::None),
         BodyDecision::Store { .. }
     ));
     assert_eq!(
-        body_decision(&policy(BodyMode::None), Outcome::UpstreamError, true, GuardrailEffect::None),
+        body_decision(
+            &policy(BodyMode::None),
+            Outcome::UpstreamError,
+            true,
+            GuardrailEffect::None
+        ),
         BodyDecision::None
     );
 }
@@ -152,7 +211,15 @@ fn stored_headers_are_a_whitelist_and_strip_credentials() {
         h("x-custom"),
     ]);
     let names: Vec<&str> = kept.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["content-type", "user-agent", "anthropic-beta", "openai-beta"]);
+    assert_eq!(
+        names,
+        [
+            "content-type",
+            "user-agent",
+            "anthropic-beta",
+            "openai-beta"
+        ]
+    );
 }
 
 #[test]
@@ -186,7 +253,10 @@ fn tighten_never_loosens() {
     assert_eq!(effective.body_retention_days, 3);
     assert_eq!(effective.max_body_bytes, 100);
     assert!((effective.success_sample_rate - 0.1).abs() < f64::EPSILON);
-    assert_eq!(stricter_mode(BodyMode::All, BodyMode::ErrorsOnly), BodyMode::ErrorsOnly);
+    assert_eq!(
+        stricter_mode(BodyMode::All, BodyMode::ErrorsOnly),
+        BodyMode::ErrorsOnly
+    );
     assert_eq!(wider.loosens(&platform), Some("body_mode"));
     assert_eq!(narrower.loosens(&platform), None);
     let mut upstream = narrower.clone();
@@ -212,7 +282,10 @@ fn extra_patterns_over_count_length_or_compile_size_are_rejected() {
     assert!(check_patterns(&vec!["a".to_owned(); 51], &PatternLimits::default()).is_err());
     assert!(check_patterns(&["a".repeat(501)], &PatternLimits::default()).is_err());
     assert!(check_patterns(&["(".to_owned()], &PatternLimits::default()).is_err());
-    assert!(check_patterns(&["(a{1000}){1000}".to_owned()], &PatternLimits::default()).is_err(), "over the compile size limit");
+    assert!(
+        check_patterns(&["(a{1000}){1000}".to_owned()], &PatternLimits::default()).is_err(),
+        "over the compile size limit"
+    );
     let mut p = RetentionPolicy::default();
     p.redaction.extra_patterns = vec!["(a{1000}){1000}".to_owned()];
     assert!(p.validate(30, &PatternLimits::default()).is_err());
@@ -270,7 +343,11 @@ fn auth_failure_detail_limiter_is_50_per_second_per_instance_and_20_per_minute_p
     }
     assert_eq!(count, 20);
     assert_eq!(kept(&mut limiter, 1, 59_000), SampleDecision::RollupOnly);
-    assert_eq!(kept(&mut limiter, 1, 61_000), SampleDecision::Keep { weight: 1 }, "the window slides");
+    assert_eq!(
+        kept(&mut limiter, 1, 61_000),
+        SampleDecision::Keep { weight: 1 },
+        "the window slides"
+    );
     // Many IPs: 50 rows a second per instance.
     let mut limiter = AuthFailureDetailLimiter::new(50, 20);
     let mut count = 0;
@@ -280,7 +357,10 @@ fn auth_failure_detail_limiter_is_50_per_second_per_instance_and_20_per_minute_p
         }
     }
     assert_eq!(count, 50);
-    assert_eq!(kept(&mut limiter, 200, 1_000), SampleDecision::Keep { weight: 1 });
+    assert_eq!(
+        kept(&mut limiter, 200, 1_000),
+        SampleDecision::Keep { weight: 1 }
+    );
 }
 
 #[test]
@@ -381,7 +461,9 @@ fn rollup_key_for_auth_failure_has_no_tenant_dimension_and_no_ip() {
     assert_eq!(ok.client_kind, ClientKind::ClaudeCode);
     let failed = RollupKey::from_record(&record(Outcome::RejectedAuth));
     assert!(failed.org_id.is_none() && failed.team_id.is_none() && failed.provider.is_none());
-    assert!(failed.key_id.is_none() && failed.user_id.is_none() && failed.served_group_id.is_none());
+    assert!(
+        failed.key_id.is_none() && failed.user_id.is_none() && failed.served_group_id.is_none()
+    );
     assert_eq!(record(Outcome::Success).duration_ms(), 15);
 }
 
@@ -407,7 +489,9 @@ fn client_kind_table() {
 }
 
 fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -442,7 +526,10 @@ fn cost_display_is_never_aggregated() {
             || path.contains("/infra-redis/src/session_summary")
             || path.contains("/api-http/src/session_summary")
             || path.contains("/app/src/inference/");
-        assert!(allowed, "{path} mentions cost_display outside the request log modules");
+        assert!(
+            allowed,
+            "{path} mentions cost_display outside the request log modules"
+        );
         for line in text.lines().filter(|l| l.contains("cost_display")) {
             let upper = line.to_ascii_uppercase();
             assert!(
@@ -461,11 +548,25 @@ fn retention_days_use_the_retention_cap_minimum() {
     };
     let (platform, org, team) = (layer(30), layer(14), layer(60));
     let effective = RetentionPolicy::tighten(&platform, Some(&org), Some(&team));
-    assert_eq!(effective.body_retention_days, 14, "the smallest layer wins, a team cannot widen");
-    assert_eq!(RetentionPolicy::tighten(&platform, None, Some(&team)).body_retention_days, 30);
+    assert_eq!(
+        effective.body_retention_days, 14,
+        "the smallest layer wins, a team cannot widen"
+    );
+    assert_eq!(
+        RetentionPolicy::tighten(&platform, None, Some(&team)).body_retention_days,
+        30
+    );
     let limits = PatternLimits::default();
-    assert!(layer(14).validate(14, &limits).is_ok(), "the cap itself is allowed");
-    let above = layer(15).validate(14, &limits).expect_err("one day above the cap");
+    assert!(
+        layer(14).validate(14, &limits).is_ok(),
+        "the cap itself is allowed"
+    );
+    let above = layer(15)
+        .validate(14, &limits)
+        .expect_err("one day above the cap");
     assert_eq!(above.path, "body_retention_days");
-    assert!(layer(0).validate(14, &limits).is_err(), "zero days is no retention, not unlimited");
+    assert!(
+        layer(0).validate(14, &limits).is_err(),
+        "zero days is no retention, not unlimited"
+    );
 }

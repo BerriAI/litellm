@@ -238,7 +238,14 @@ fn team_defaults_stay_inside_the_organization_and_user_defaults_are_never_admini
         .role()
     };
     assert_eq!(role("platform_viewer"), Ok(Some(Role::PlatformViewer)));
-    for refused in ["platform_admin", "billing_admin", "org_admin", "member", "root", ""] {
+    for refused in [
+        "platform_admin",
+        "billing_admin",
+        "org_admin",
+        "member",
+        "root",
+        "",
+    ] {
         assert!(role(refused).is_err(), "{refused}");
     }
     assert_eq!(TenantDefaultsUser::default().role(), Ok(None));

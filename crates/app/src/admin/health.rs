@@ -21,8 +21,8 @@ use litellm_ports::billing::BillingRepo;
 use litellm_ports::health::{HealthKey, HealthStore};
 pub use litellm_ports::health_log::{CheckSource, HealthCheckEntry, StoredHealthCheck};
 use litellm_ports::health_log::{
-    DeploymentFacts, DeploymentProbe, HealthCheckReads, ManualCheckGate, HealthHistoryQuery, HealthLogError,
-    MAX_ERROR_MESSAGE_BYTES, ManualCheckError,
+    DeploymentFacts, DeploymentProbe, HealthCheckReads, HealthHistoryQuery, HealthLogError,
+    MAX_ERROR_MESSAGE_BYTES, ManualCheckError, ManualCheckGate,
 };
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey, IdempotencyLedger, RequiredPolicy};
 use litellm_ports::tenancy::Actor;

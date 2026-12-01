@@ -39,7 +39,10 @@ async fn writes_over_the_window_are_429_with_retry_after() {
     let rig = AdminRig::with_throttle("admin_throttle_write", limits(1000, 2, 1000)).await;
     let who = admin(&rig, "a@example.test").await;
     for _ in 0..2 {
-        assert_ne!(counted_write(&rig, &who).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_ne!(
+            counted_write(&rig, &who).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
     let resp = who
         .write(
@@ -66,7 +69,10 @@ async fn writes_over_the_window_are_429_with_retry_after() {
 async fn reads_and_writes_have_separate_counters() {
     let rig = AdminRig::with_throttle("admin_throttle_classes", limits(3, 1, 1000)).await;
     let who = admin(&rig, "a@example.test").await;
-    assert_ne!(counted_write(&rig, &who).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(
+        counted_write(&rig, &who).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
     assert_eq!(
         counted_write(&rig, &who).await,
         StatusCode::TOO_MANY_REQUESTS
@@ -96,7 +102,10 @@ async fn expensive_routes_use_the_stricter_counter() {
         "the second bulk call in the minute"
     );
     // An ordinary write is counted in its own class and still passes.
-    assert_ne!(counted_write(&rig, &who).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(
+        counted_write(&rig, &who).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
 }
 
 #[tokio::test]
@@ -118,7 +127,10 @@ async fn invitation_resend_uses_the_stricter_counter() {
         "the second resend in the minute"
     );
     // An ordinary write is counted in its own class and still passes.
-    assert_ne!(counted_write(&rig, &who).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(
+        counted_write(&rig, &who).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
 }
 
 #[tokio::test]
@@ -126,7 +138,10 @@ async fn counters_are_per_principal() {
     let rig = AdminRig::with_throttle("admin_throttle_principal", limits(1000, 1, 1000)).await;
     let first = admin(&rig, "a@example.test").await;
     let second = admin(&rig, "b@example.test").await;
-    assert_ne!(counted_write(&rig, &first).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(
+        counted_write(&rig, &first).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
     assert_eq!(
         counted_write(&rig, &first).await,
         StatusCode::TOO_MANY_REQUESTS
@@ -192,7 +207,10 @@ async fn allowlist_write_excluding_the_caller_needs_confirmation() {
         .await;
     assert_eq!(confirmed.status(), StatusCode::OK);
     // Only the write that went through on the confirmation is audited as a confirmed lockout.
-    assert_eq!(auth_update_details(&rig).await, [json!({"confirmed_lockout": true})]);
+    assert_eq!(
+        auth_update_details(&rig).await,
+        [json!({"confirmed_lockout": true})]
+    );
 }
 
 #[tokio::test]

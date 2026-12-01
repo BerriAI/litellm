@@ -10,12 +10,12 @@ use axum::routing::get;
 use jiff::Timestamp;
 use litellm_app::admin::audit::{AuditFlows, AuditListQuery, AuditRow};
 use litellm_domain::ids::{EventId, OrgId};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, Page};
 use super::paging::{decode_cursor, encode_cursor, paged};
-use super::{ok, parsed, path_id, query_param};
+use super::{ok, page_reply, parsed, path_id, query_param, shape};
 use crate::session::PublicEdge;
 
 pub fn router<Au, A>(auth: Au, service: Arc<A>, edge: PublicEdge) -> Router
@@ -34,16 +34,16 @@ where
 }
 
 fn row_json(row: &AuditRow) -> Value {
-    json!({
-        "id": row.id,
-        "at": row.at.to_string(),
-        "actor_kind": row.actor_kind,
-        "actor_id": row.actor_id,
-        "action": row.action,
-        "target_kind": row.target_kind,
-        "target_id": row.target_id,
-        "org_id": row.org,
-        "details": row.details,
+    shape(&AuditLogView {
+        id: row.id.to_string(),
+        at: row.at.to_string(),
+        actor_kind: row.actor_kind.clone(),
+        actor_id: row.actor_id.clone(),
+        action: row.action.clone(),
+        target_kind: row.target_kind.clone(),
+        target_id: row.target_id.clone(),
+        org_id: row.org.map(|org| org.to_string()),
+        details: row.details.clone(),
     })
 }
 
@@ -80,10 +80,10 @@ async fn list<Au: AdminAuthority, A: AuditFlows>(
     let (rows, next_cursor) = paged(rows, page.limit, |row| {
         encode_cursor(&row.at.as_microsecond(), &row.id.to_string())
     });
-    Ok(ok(&json!({
-        "items": rows.iter().map(row_json).collect::<Vec<_>>(),
-        "next_cursor": next_cursor,
-    })))
+    Ok(ok(&page_reply(
+        rows.iter().map(row_json).collect(),
+        next_cursor,
+    )))
 }
 
 async fn read<Au: AdminAuthority, A: AuditFlows>(
@@ -93,4 +93,19 @@ async fn read<Au: AdminAuthority, A: AuditFlows>(
 ) -> Result<Response, AdminError> {
     let row = st.service.get(&caller.actor, path_id(&id)?).await?;
     Ok(ok(&row_json(&row)))
+}
+
+/// One audit record; `details` is the action's own JSON document.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AuditLogView {
+    pub id: String,
+    pub at: String,
+    pub actor_kind: String,
+    pub actor_id: String,
+    pub action: String,
+    pub target_kind: String,
+    pub target_id: String,
+    pub org_id: Option<String>,
+    #[schema(value_type = Object)]
+    pub details: Value,
 }

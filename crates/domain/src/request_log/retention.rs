@@ -65,16 +65,15 @@ pub fn compile_pattern(pattern: &str) -> Result<regex::Regex, RetentionError> {
 }
 
 /// Checks the extra patterns of a policy: count, length and compilation.
-pub fn check_patterns(
-    patterns: &[String],
-    limits: &PatternLimits,
-) -> Result<(), RetentionError> {
+pub fn check_patterns(patterns: &[String], limits: &PatternLimits) -> Result<(), RetentionError> {
     if patterns.len() > limits.max_patterns {
         return Err(RetentionError::Pattern("too many patterns"));
     }
     patterns.iter().try_for_each(|p| {
         if p.is_empty() || p.chars().count() > limits.max_pattern_chars {
-            return Err(RetentionError::Pattern("a pattern is too short or too long"));
+            return Err(RetentionError::Pattern(
+                "a pattern is too short or too long",
+            ));
         }
         compile_pattern(p).map(|_| ())
     })
@@ -129,7 +128,12 @@ impl RequestLoggingSettings {
             return Some("redaction.use_guardrail_mask");
         }
         let mine: BTreeSet<&String> = self.redaction.extra_patterns.iter().collect();
-        if above.redaction.extra_patterns.iter().any(|p| !mine.contains(p)) {
+        if above
+            .redaction
+            .extra_patterns
+            .iter()
+            .any(|p| !mine.contains(p))
+        {
             return Some("redaction.extra_patterns");
         }
         None

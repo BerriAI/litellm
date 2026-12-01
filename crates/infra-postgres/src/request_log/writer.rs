@@ -108,7 +108,8 @@ impl RequestLogWriter {
                 }
             }
         }
-        self.drain_on_shutdown(&mut rx, batch, &cfg, &mut health).await;
+        self.drain_on_shutdown(&mut rx, batch, &cfg, &mut health)
+            .await;
     }
 
     /// Collects more records until the batch is full, its interval has passed or the shutdown
@@ -277,7 +278,10 @@ impl RequestLogWriter {
             } else {
                 record.body_stored = false;
             }
-            out.push(Sealed { record, body: sealed });
+            out.push(Sealed {
+                record,
+                body: sealed,
+            });
         }
         out
     }
@@ -351,10 +355,19 @@ async fn insert_details(conn: &mut PgConnection, rows: &[Sealed]) -> Result<(), 
         rows.iter().map(|s| f(&s.record)).collect()
     };
     let request_id = col(&|r| r.request_id.to_string());
-    let started = rows.iter().map(|s| micros(s.record.started_at)).collect::<Vec<i64>>();
-    let ended = rows.iter().map(|s| micros(s.record.ended_at)).collect::<Vec<i64>>();
+    let started = rows
+        .iter()
+        .map(|s| micros(s.record.started_at))
+        .collect::<Vec<i64>>();
+    let ended = rows
+        .iter()
+        .map(|s| micros(s.record.ended_at))
+        .collect::<Vec<i64>>();
     let duration = num(&|r| i32::try_from(r.duration_ms()).unwrap_or(i32::MAX));
-    let ttft = num(&|r| r.ttft_ms.map_or(-1, |t| i32::try_from(t).unwrap_or(i32::MAX)));
+    let ttft = num(&|r| {
+        r.ttft_ms
+            .map_or(-1, |t| i32::try_from(t).unwrap_or(i32::MAX))
+    });
     let instance = col(&|r| opt(r.instance_id));
     let surface = col(&|r| r.surface.name().to_owned());
     let family = col(&|r| r.route_family.as_str().to_owned());
@@ -391,7 +404,11 @@ async fn insert_details(conn: &mut PgConnection, rows: &[Sealed]) -> Result<(), 
             .and_then(|u| serde_json::to_string(u).ok())
             .unwrap_or_default()
     });
-    let cost = col(&|r| r.cost_display.map(|c| c.amount().to_string()).unwrap_or_default());
+    let cost = col(&|r| {
+        r.cost_display
+            .map(|c| c.amount().to_string())
+            .unwrap_or_default()
+    });
     let trace_id = col(&|r| r.trace_id.clone().unwrap_or_default());
     let mcp_server = uuid_of!(rows, mcp_server_id);
     let tool_name = col(&|r| r.tool_name.clone().unwrap_or_default());
@@ -521,13 +538,22 @@ async fn insert_bodies(conn: &mut PgConnection, rows: &[Sealed]) -> Result<(), s
         .iter()
         .map(|(_, b)| b.team.clone())
         .collect::<Vec<String>>();
-    let request = with_body.iter().map(|(_, b)| b.request.clone()).collect::<Vec<Vec<u8>>>();
-    let response = with_body.iter().map(|(_, b)| b.response.clone()).collect::<Vec<Vec<u8>>>();
+    let request = with_body
+        .iter()
+        .map(|(_, b)| b.request.clone())
+        .collect::<Vec<Vec<u8>>>();
+    let response = with_body
+        .iter()
+        .map(|(_, b)| b.response.clone())
+        .collect::<Vec<Vec<u8>>>();
     let upstream = with_body
         .iter()
         .map(|(_, b)| b.upstream.clone().unwrap_or_default())
         .collect::<Vec<Vec<u8>>>();
-    let truncated = with_body.iter().map(|(_, b)| b.truncated).collect::<Vec<bool>>();
+    let truncated = with_body
+        .iter()
+        .map(|(_, b)| b.truncated)
+        .collect::<Vec<bool>>();
     let redactions = with_body
         .iter()
         .map(|(_, b)| b.redactions.clone())
@@ -566,6 +592,10 @@ async fn insert_bodies(conn: &mut PgConnection, rows: &[Sealed]) -> Result<(), s
 }
 
 /// For tests and the server: the rollups drained by hand.
-pub async fn flush_now(pool: &PgPool, drained: &Drained, timeout: Duration) -> Result<(), sqlx::Error> {
+pub async fn flush_now(
+    pool: &PgPool,
+    drained: &Drained,
+    timeout: Duration,
+) -> Result<(), sqlx::Error> {
     flush_rollups(pool, drained, timeout).await
 }

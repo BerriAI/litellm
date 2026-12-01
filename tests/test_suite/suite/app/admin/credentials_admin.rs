@@ -453,11 +453,23 @@ async fn deleting_a_group_releases_the_credentials_of_its_deployments() {
     let group = rig.group(&rig.admin_a, Some(rig.org_a), "group").await;
     let mut draft = deployment_draft(group.id, "https://api.example.com");
     draft.credential = Some(credential);
-    rig.models.create_deployment(&rig.admin_a, draft).await.unwrap();
+    rig.models
+        .create_deployment(&rig.admin_a, draft)
+        .await
+        .unwrap();
     assert!(matches!(
-        rig.credentials.delete(&rig.admin_a, credential).await.unwrap_err(),
+        rig.credentials
+            .delete(&rig.admin_a, credential)
+            .await
+            .unwrap_err(),
         AdminFailure::CascadeConflict { .. }
     ));
-    rig.models.delete_group(&rig.admin_a, group.id).await.unwrap();
-    rig.credentials.delete(&rig.admin_a, credential).await.unwrap();
+    rig.models
+        .delete_group(&rig.admin_a, group.id)
+        .await
+        .unwrap();
+    rig.credentials
+        .delete(&rig.admin_a, credential)
+        .await
+        .unwrap();
 }

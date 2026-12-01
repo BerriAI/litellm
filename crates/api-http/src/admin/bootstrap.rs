@@ -12,11 +12,10 @@ use litellm_app::auth::AuthError;
 use litellm_app::auth::bootstrap::BootstrapFlows;
 use litellm_util::secret::SecretValue;
 use serde::Deserialize;
-use serde_json::json;
 
-use super::created;
 use super::error::AdminError;
 use super::extract::json_body;
+use super::{created, shape};
 use crate::auth::credentials;
 use crate::session::{PublicEdge, Surface, public_context};
 
@@ -28,10 +27,11 @@ pub fn router<B: BootstrapFlows>(service: Arc<B>, edge: PublicEdge) -> Router {
         .with_state(Surface { service, edge })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct BootstrapBody {
+pub(crate) struct BootstrapBody {
     email: String,
+    #[schema(value_type = String)]
     password: SecretValue,
 }
 
@@ -50,5 +50,13 @@ async fn bootstrap<B: BootstrapFlows>(
         .service
         .bootstrap(master.token(), &body.email, &body.password, ctx.client_ip)
         .await?;
-    Ok(created(&json!({"user_id": user})))
+    Ok(created(&shape(&BootstrapReply {
+        user_id: user.to_string(),
+    })))
+}
+
+/// The first platform administrator that the call created.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct BootstrapReply {
+    pub user_id: String,
 }

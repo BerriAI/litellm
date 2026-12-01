@@ -6,8 +6,10 @@ use serde_json::json;
 
 #[test]
 fn diff_redacts_secret_named_fields_at_any_depth() {
-    let before = json!({"name": "a", "auth": {"client_secret": "old-secret", "mode": "x"}, "api_key": "k1"});
-    let after = json!({"name": "a", "auth": {"client_secret": "new-secret", "mode": "y"}, "api_key": "k2"});
+    let before =
+        json!({"name": "a", "auth": {"client_secret": "old-secret", "mode": "x"}, "api_key": "k1"});
+    let after =
+        json!({"name": "a", "auth": {"client_secret": "new-secret", "mode": "y"}, "api_key": "k2"});
     let details = AuditDetails::diff(&before, &after, &[]);
     let text = details.to_string();
     assert!(!text.contains("old-secret") && !text.contains("new-secret"));
@@ -53,7 +55,8 @@ fn diff_records_only_changed_fields_and_added_or_removed_ones() {
 #[test]
 fn scrub_removes_secret_shapes_from_free_text() {
     let redactor = SecretRedactor::new(8).unwrap();
-    let details = json!({"changes": {"note": {"after": "token sk-abcdefghijklmnopqrstuvwxyz0123456789"}}});
+    let details =
+        json!({"changes": {"note": {"after": "token sk-abcdefghijklmnopqrstuvwxyz0123456789"}}});
     let scrubbed = AuditDetails::scrub(&details, &redactor);
     assert!(!scrubbed.to_string().contains("abcdefghijklmnopqrstuvwxyz"));
 }

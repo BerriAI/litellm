@@ -250,12 +250,7 @@ where
             return None;
         }
         let hash = SessionHash(token_hash(session_id).0);
-        let rec = self
-            .store
-            .get(&hash)
-            .await
-            .map_err(store_failed)
-            .ok()??;
+        let rec = self.store.get(&hash).await.map_err(store_failed).ok()??;
         let now = self.clock.now();
         let policy = self.directory.auth_settings().session;
         if now >= rec.absolute_expires_at

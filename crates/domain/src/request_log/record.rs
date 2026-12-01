@@ -186,7 +186,10 @@ impl RollupKey {
             route_family: r.route_family.clone(),
             http_status: r.http_status,
             cache_hit: r.cache_hit,
-            client_kind: r.user_agent.as_deref().map_or(ClientKind::Other, classify_client),
+            client_kind: r
+                .user_agent
+                .as_deref()
+                .map_or(ClientKind::Other, classify_client),
         }
     }
 }

@@ -794,7 +794,9 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
                 "unhealthy",
                 Some(error.class.name().to_owned()),
                 Some(match error.status {
-                    Some(status) => format!("upstream error: {} (status {status})", error.class.name()),
+                    Some(status) => {
+                        format!("upstream error: {} (status {status})", error.class.name())
+                    }
                     None => format!("upstream error: {}", error.class.name()),
                 }),
             ),

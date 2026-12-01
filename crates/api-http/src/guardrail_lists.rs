@@ -27,8 +27,9 @@ use litellm_app::guardrails::usage::{
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_domain::ids::{ContentFilterListId, GuardrailId, OrgId, RequestId};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
+use crate::admin::{data_page_reply, data_reply, shape};
 use crate::client_ip::TrustedProxies;
 use crate::guardrails::{
     AdminEdge, Fault, ListQuery, Reply, authenticate, bad_request, parse_id, read_json,
@@ -88,47 +89,57 @@ where
     }
 }
 
+fn size_of(row: &ContentFilterListRow) -> u64 {
+    u64::try_from(row.content.len()).unwrap_or(u64::MAX)
+}
+
 fn list_meta(row: &ContentFilterListRow) -> Value {
-    json!({
-        "id": row.id.to_string(),
-        "owner_org": row.owner_org.map(|o| o.to_string()),
-        "kind": row.kind,
-        "name": row.name,
-        "sha256": row.sha256,
-        "size_bytes": row.content.len(),
+    shape(&ContentFilterListMeta {
+        id: row.id.to_string(),
+        owner_org: row.owner_org.map(|o| o.to_string()),
+        kind: row.kind.clone(),
+        name: row.name.clone(),
+        sha256: row.sha256.clone(),
+        size_bytes: size_of(row),
     })
 }
 
 fn list_full(row: &ContentFilterListRow) -> Result<Value, Fault> {
     let content = String::from_utf8(row.content.clone())
         .map_err(|_| Fault::from(GuardrailAdminError::Unavailable))?;
-    let mut value = list_meta(row);
-    if let Some(map) = value.as_object_mut() {
-        map.insert("content".to_owned(), Value::String(content));
-    }
-    Ok(value)
+    Ok(shape(&ContentFilterListFull {
+        id: row.id.to_string(),
+        owner_org: row.owner_org.map(|o| o.to_string()),
+        kind: row.kind.clone(),
+        name: row.name.clone(),
+        sha256: row.sha256.clone(),
+        size_bytes: size_of(row),
+        content,
+    }))
 }
 
 fn validation_json(verdict: &ListValidation) -> Value {
-    json!({
-        "valid": verdict.valid(),
-        "errors": verdict.errors,
-        "count": verdict.count,
+    shape(&ContentFilterValidationReply {
+        valid: verdict.valid(),
+        errors: verdict.errors.clone(),
+        count: u64::try_from(verdict.count).unwrap_or(u64::MAX),
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CreateBody {
+#[schema(as = ContentFilterListCreateBody)]
+pub(crate) struct CreateBody {
     owner_org: Option<String>,
     kind: String,
     name: String,
     content: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ValidateBody {
+#[schema(as = ContentFilterListValidateBody)]
+pub(crate) struct ValidateBody {
     kind: String,
     #[serde(default)]
     name: String,
@@ -158,10 +169,10 @@ where
             let page = call.lists.list(&call.actor, after, query.limit).await?;
             Ok(json_response(
                 StatusCode::OK,
-                &json!({
-                    "data": page.items.iter().map(list_meta).collect::<Vec<_>>(),
-                    "next_cursor": page.next.map(|id| id.to_string()),
-                }),
+                &data_page_reply(
+                    page.items.iter().map(list_meta).collect(),
+                    page.next.map(|id| id.to_string()),
+                ),
             ))
         },
     )
@@ -276,13 +287,22 @@ where
 }
 
 fn names_json(names: &[&'static str]) -> Response {
-    json_response(StatusCode::OK, &json!({ "data": names }))
+    json_response(
+        StatusCode::OK,
+        &shape(&ContentFilterNamesReply {
+            data: names.iter().map(|name| (*name).to_owned()).collect(),
+        }),
+    )
 }
 
 fn file_json(name: &str, content: &str) -> Response {
     json_response(
         StatusCode::OK,
-        &json!({ "name": name, "file_type": "json", "content": content }),
+        &shape(&ContentFilterFileReply {
+            name: name.to_owned(),
+            file_type: "json".to_owned(),
+            content: content.to_owned(),
+        }),
     )
 }
 
@@ -439,41 +459,41 @@ impl UsageQuery {
     }
 }
 
-fn totals_json(totals: &UsageTotals) -> Value {
-    json!({
-        "count": totals.count,
-        "duration_ms_sum": totals.duration_ms_sum,
-        "score_sum": totals.score_sum,
-    })
+fn totals_view(totals: &UsageTotals) -> GuardrailUsageTotals {
+    GuardrailUsageTotals {
+        count: totals.count,
+        duration_ms_sum: totals.duration_ms_sum,
+        score_sum: totals.score_sum,
+    }
 }
 
 fn bucket_json(bucket: &UsageBucket) -> Value {
-    json!({
-        "guardrail_id": bucket.guardrail.to_string(),
-        "decision": bucket.decision,
-        "totals": totals_json(&bucket.totals),
+    shape(&GuardrailUsageBucketView {
+        guardrail_id: bucket.guardrail.to_string(),
+        decision: shape(&bucket.decision),
+        totals: totals_view(&bucket.totals),
     })
 }
 
-fn day_json(bucket: &UsageDayBucket) -> Value {
-    json!({
-        "day": bucket.day.to_string(),
-        "decision": bucket.decision,
-        "totals": totals_json(&bucket.totals),
-    })
+fn day_view(bucket: &UsageDayBucket) -> GuardrailUsageDayView {
+    GuardrailUsageDayView {
+        day: bucket.day.to_string(),
+        decision: shape(&bucket.decision),
+        totals: totals_view(&bucket.totals),
+    }
 }
 
 fn result_json(row: &ResultLogRow) -> Value {
-    json!({
-        "created_micros": row.created_micros,
-        "request_id": row.request_id.to_string(),
-        "guardrail_id": row.guardrail.to_string(),
-        "mode": row.mode,
-        "status": row.status,
-        "duration_ms": row.duration_ms,
-        "cost": row.cost,
-        "org_id": row.org.to_string(),
-        "team_id": row.team.map(|t| t.to_string()),
+    shape(&GuardrailResultLogView {
+        created_micros: row.created_micros,
+        request_id: row.request_id.to_string(),
+        guardrail_id: row.guardrail.to_string(),
+        mode: row.mode.clone(),
+        status: row.status.clone(),
+        duration_ms: row.duration_ms,
+        cost: row.cost.clone(),
+        org_id: row.org.to_string(),
+        team_id: row.team.map(|t| t.to_string()),
     })
 }
 
@@ -517,7 +537,7 @@ where
             let buckets = call.usage.overview(&call.actor, window).await?;
             Ok(json_response(
                 StatusCode::OK,
-                &json!({ "data": buckets.iter().map(bucket_json).collect::<Vec<_>>() }),
+                &data_reply(buckets.iter().map(bucket_json).collect()),
             ))
         },
     )
@@ -544,9 +564,9 @@ where
             let days = call.usage.detail(&call.actor, id, window).await?;
             Ok(json_response(
                 StatusCode::OK,
-                &json!({
-                    "guardrail_id": id.to_string(),
-                    "data": days.iter().map(day_json).collect::<Vec<_>>(),
+                &shape(&GuardrailUsageDetailReply {
+                    guardrail_id: id.to_string(),
+                    data: days.iter().map(day_view).collect(),
                 }),
             ))
         },
@@ -581,10 +601,10 @@ where
                 .await?;
             Ok(json_response(
                 StatusCode::OK,
-                &json!({
-                    "data": page.items.iter().map(result_json).collect::<Vec<_>>(),
-                    "next_cursor": page.next.as_ref().map(encode_cursor),
-                }),
+                &data_page_reply(
+                    page.items.iter().map(result_json).collect(),
+                    page.next.as_ref().map(encode_cursor),
+                ),
             ))
         },
     )
@@ -638,4 +658,95 @@ where
         .route(&p("/guardrail-usage/logs"), get(usage_logs::<A, L, U>))
         .route(&p("/guardrail-usage/{id}"), get(usage_detail::<A, L, U>))
         .with_state(Arc::new(api))
+}
+
+/// A content filter list without its content.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterListMeta {
+    pub id: String,
+    pub owner_org: Option<String>,
+    pub kind: String,
+    pub name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+/// A content filter list with its content.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterListFull {
+    pub id: String,
+    pub owner_org: Option<String>,
+    pub kind: String,
+    pub name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub content: String,
+}
+
+/// What validating a list found: `valid` is true when `errors` is empty; `count` is the number of
+/// entries.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterValidationReply {
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub count: u64,
+}
+
+/// The names of the built-in categories or templates.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterNamesReply {
+    pub data: Vec<String>,
+}
+
+/// A built-in file: its `content` is a JSON document in text form.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ContentFilterFileReply {
+    pub name: String,
+    pub file_type: String,
+    pub content: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailUsageTotals {
+    pub count: u64,
+    pub duration_ms_sum: u64,
+    pub score_sum: f64,
+}
+
+/// Totals of one guardrail over the window, per decision.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailUsageBucketView {
+    pub guardrail_id: String,
+    #[schema(value_type = String)]
+    pub decision: Value,
+    pub totals: GuardrailUsageTotals,
+}
+
+/// Totals of one day, per decision.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailUsageDayView {
+    pub day: String,
+    #[schema(value_type = String)]
+    pub decision: Value,
+    pub totals: GuardrailUsageTotals,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailUsageDetailReply {
+    pub guardrail_id: String,
+    pub data: Vec<GuardrailUsageDayView>,
+}
+
+/// One guardrail result of one request; `cost` is a decimal string.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct GuardrailResultLogView {
+    pub created_micros: i64,
+    pub request_id: String,
+    pub guardrail_id: String,
+    pub mode: String,
+    pub status: String,
+    pub duration_ms: u32,
+    pub cost: String,
+    pub org_id: String,
+    pub team_id: Option<String>,
 }

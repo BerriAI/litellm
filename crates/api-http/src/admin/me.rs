@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, json_body};
 use super::identity::own_user;
-use super::{created, ok, parsed};
+use super::{created, ok, parsed, shape};
 use crate::session::{PublicEdge, set_session_cookies};
 
 pub fn router<Au, Lo>(auth: Au, service: Arc<Lo>, edge: PublicEdge) -> Router
@@ -96,10 +96,12 @@ async fn me<Au: AdminAuthority, P: MeFlows>(
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PasswordBody {
+pub(crate) struct PasswordBody {
+    #[schema(value_type = String)]
     current_password: SecretValue,
+    #[schema(value_type = String)]
     new_password: SecretValue,
 }
 
@@ -119,7 +121,9 @@ async fn change_password<Au: AdminAuthority, Lo: LocalFlows>(
             &caller.ctx,
         )
         .await?;
-    let mut resp = ok(&json!({"expires_at": issued.absolute_expires_at.to_string()}));
+    let mut resp = ok(&shape(&PasswordChangeReply {
+        expires_at: issued.absolute_expires_at.to_string(),
+    }));
     set_session_cookies(&mut resp, &issued, &st.edge.cookies)
         .map_err(|error| AdminError::internal(&error))?;
     Ok(resp)
@@ -201,4 +205,10 @@ async fn playground_key<Au: AdminAuthority, P: PlaygroundFlows>(
         "secret": issued.secret.expose(),
         "expires_at": issued.expires_at.to_string(),
     })))
+}
+
+/// The session that replaces the one the password change ended; its cookies ride on the response.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PasswordChangeReply {
+    pub expires_at: String,
 }

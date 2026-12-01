@@ -54,7 +54,9 @@ pub fn failure(error: TenancyError) -> AdminFailure {
         },
         // A stale `If-Match` and a name already taken are both 409; the repositories word a stale
         // version as "... version ...".
-        TenancyError::Conflict(reason) if reason.contains("version") => AdminFailure::VersionConflict,
+        TenancyError::Conflict(reason) if reason.contains("version") => {
+            AdminFailure::VersionConflict
+        }
         TenancyError::Conflict(_) => AdminFailure::Conflict,
         TenancyError::LicenseLimit(rejected) => AdminFailure::LicenseLimit {
             counter: rejected.counter.to_string(),

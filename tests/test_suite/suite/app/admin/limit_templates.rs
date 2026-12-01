@@ -73,7 +73,12 @@ async fn edit_applies_to_every_referrer_after_revision() {
         )
         .await
         .unwrap();
-    let eu_version = rig.ends.get_end_user(&rig.root, end_user).await.unwrap().version;
+    let eu_version = rig
+        .ends
+        .get_end_user(&rig.root, end_user)
+        .await
+        .unwrap()
+        .version;
     rig.templates
         .assign_limit_source(
             &rig.root,
@@ -95,9 +100,17 @@ async fn edit_applies_to_every_referrer_after_revision() {
     let before = (
         rig.org_revision(rig.org_a).await,
         team_version(&rig).await,
-        rig.ends.get_end_user(&rig.root, end_user).await.unwrap().version,
+        rig.ends
+            .get_end_user(&rig.root, end_user)
+            .await
+            .unwrap()
+            .version,
     );
-    let row = rig.templates.get_template(&rig.root, template).await.unwrap();
+    let row = rig
+        .templates
+        .get_template(&rig.root, template)
+        .await
+        .unwrap();
     rig.templates
         .update_template(&rig.root, template, row.version, None, Some(hard("5")))
         .await
@@ -117,7 +130,8 @@ async fn edit_applies_to_every_referrer_after_revision() {
     .await
     .unwrap();
     assert_eq!(limit_version, 3, "assigned once and edited once");
-    let policy: LimitPolicy = serde_json::from_value(effective_team_policy(&rig).await.unwrap()).unwrap();
+    let policy: LimitPolicy =
+        serde_json::from_value(effective_team_policy(&rig).await.unwrap()).unwrap();
     assert_eq!(policy, hard("5"));
 }
 
@@ -152,7 +166,10 @@ async fn referenced_template_cannot_be_deleted() {
         )
         .await
         .unwrap();
-    rig.templates.delete_template(&rig.root, template).await.unwrap();
+    rig.templates
+        .delete_template(&rig.root, template)
+        .await
+        .unwrap();
     assert_eq!(
         rig.templates.get_template(&rig.root, template).await,
         Err(TenancyError::NotFound)
@@ -166,7 +183,12 @@ async fn inline_and_reference_are_exclusive_through_the_use_cases() {
     let target = LimitTarget::Team(rig.team_a);
     let v1 = rig
         .templates
-        .assign_limit_source(&rig.root, target, Some(LimitSource::Template(template)), team_version(&rig).await)
+        .assign_limit_source(
+            &rig.root,
+            target,
+            Some(LimitSource::Template(template)),
+            team_version(&rig).await,
+        )
         .await
         .unwrap();
     // Setting an own policy drops the reference.
@@ -214,7 +236,8 @@ async fn inline_and_reference_are_exclusive_through_the_use_cases() {
 async fn org_template_cannot_be_referenced_from_another_org() {
     let rig = rig("templates_foreign").await;
     let boss = actor(
-        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None).await,
+        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None)
+            .await,
         Role::OrgAdmin,
         RoleScope::Org(rig.org_a),
     );
@@ -255,7 +278,8 @@ async fn org_template_cannot_be_referenced_from_another_org() {
 async fn org_admin_manages_only_own_org_templates_and_global_by_platform_only() {
     let rig = rig("templates_authz").await;
     let boss_a = actor(
-        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None).await,
+        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None)
+            .await,
         Role::OrgAdmin,
         RoleScope::Org(rig.org_a),
     );
@@ -279,7 +303,12 @@ async fn org_admin_manages_only_own_org_templates_and_global_by_platform_only() 
         .unwrap();
     // Global templates are readable and not writable.
     assert!(rig.templates.get_template(&boss_a, global).await.is_ok());
-    let version = rig.templates.get_template(&boss_a, global).await.unwrap().version;
+    let version = rig
+        .templates
+        .get_template(&boss_a, global)
+        .await
+        .unwrap()
+        .version;
     assert_eq!(
         rig.templates
             .update_template(&boss_a, global, version, Some("renamed".into()), None)
@@ -287,13 +316,19 @@ async fn org_admin_manages_only_own_org_templates_and_global_by_platform_only() 
         Err(TenancyError::Forbidden)
     );
     // The organization's own is writable; another organization's administrator cannot see it.
-    let own_version = rig.templates.get_template(&boss_a, own).await.unwrap().version;
+    let own_version = rig
+        .templates
+        .get_template(&boss_a, own)
+        .await
+        .unwrap()
+        .version;
     rig.templates
         .update_template(&boss_a, own, own_version, None, Some(hard("3")))
         .await
         .unwrap();
     let boss_b = actor(
-        rig.member("b@example.test", Role::OrgAdmin, rig.org_b, None).await,
+        rig.member("b@example.test", Role::OrgAdmin, rig.org_b, None)
+            .await,
         Role::OrgAdmin,
         RoleScope::Org(rig.org_b),
     );

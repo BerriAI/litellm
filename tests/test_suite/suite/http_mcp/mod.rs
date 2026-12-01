@@ -36,9 +36,9 @@ use ulid::Ulid;
 use crate::app::mcp::features::mcp_principal;
 
 mod admin;
-mod admin_servers;
 mod admin_catalog;
 mod admin_me;
+mod admin_servers;
 mod downstream;
 mod legacy;
 mod oauth;

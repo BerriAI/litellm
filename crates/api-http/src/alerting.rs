@@ -33,6 +33,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use crate::admin::{data_reply, shape};
 use crate::auth::credentials;
 use crate::client_ip::{TrustedProxies, request_context};
 use crate::error::ErrorProtocol;
@@ -266,77 +267,86 @@ fn pattern_name(pattern: AlertPattern) -> &'static str {
     }
 }
 
-fn scope_json(scope: &RouteScope) -> Value {
+fn scope_view(scope: &RouteScope) -> AlertScopeView {
+    let view = |kind: &str, org: Option<String>, team: Option<String>| AlertScopeView {
+        kind: kind.to_owned(),
+        org_id: org,
+        team_id: team,
+    };
     match scope {
-        RouteScope::Global => json!({ "type": "global" }),
-        RouteScope::Org(org) => json!({ "type": "org", "org_id": org.to_string() }),
+        RouteScope::Global => view("global", None, None),
+        RouteScope::Org(org) => view("org", Some(org.to_string()), None),
         RouteScope::Team { org, team } => {
-            json!({ "type": "team", "org_id": org.to_string(), "team_id": team.to_string() })
+            view("team", Some(org.to_string()), Some(team.to_string()))
         }
     }
 }
 
 fn channel_json(row: &ChannelRow) -> Value {
-    json!({
-        "id": row.id.to_string(),
-        "kind": row.kind.name(),
-        "owner_org": row.owner_org.map(|org| org.to_string()),
-        "config": row.config,
-        "credential_id": row.credential.map(|c| c.to_string()),
-        "active": row.active,
+    shape(&AlertChannelView {
+        id: row.id.to_string(),
+        kind: row.kind.name().to_owned(),
+        owner_org: row.owner_org.map(|org| org.to_string()),
+        config: row.config.clone(),
+        credential_id: row.credential.map(|c| c.to_string()),
+        active: row.active,
     })
 }
 
 fn route_json(stored: &StoredRoute) -> Value {
     let route = &stored.route;
-    json!({
-        "id": stored.id.to_string(),
-        "alert_type": pattern_name(route.pattern),
-        "scope": scope_json(&route.scope),
-        "min_level": level_name(route.min_level),
-        "channel_id": route.channel.to_string(),
-        "filter": route.filter,
-        "enabled": route.enabled,
-        "digest_interval_s": route.digest_interval.map(|d| d.as_secs()),
+    shape(&AlertRouteView {
+        id: stored.id.to_string(),
+        alert_type: pattern_name(route.pattern).to_owned(),
+        scope: scope_view(&route.scope),
+        min_level: level_name(route.min_level).to_owned(),
+        channel_id: route.channel.to_string(),
+        filter: route.filter.clone(),
+        enabled: route.enabled,
+        digest_interval_s: route.digest_interval.map(|d| d.as_secs()),
     })
 }
 
 fn silence_json(stored: &StoredSilence) -> Value {
     let silence = &stored.silence;
-    json!({
-        "id": stored.id.to_string(),
-        "alert_type": pattern_name(silence.pattern),
-        "scope": scope_json(&silence.scope),
-        "filter": silence.filter,
-        "starts_at": timestamp(silence.starts_at),
-        "ends_at": timestamp(silence.ends_at),
-        "created_by": stored.created_by,
-        "reason": stored.reason,
+    shape(&AlertSilenceView {
+        id: stored.id.to_string(),
+        alert_type: pattern_name(silence.pattern).to_owned(),
+        scope: scope_view(&silence.scope),
+        filter: silence.filter.clone(),
+        starts_at: timestamp(silence.starts_at),
+        ends_at: timestamp(silence.ends_at),
+        created_by: stored.created_by.clone(),
+        reason: stored.reason.clone(),
     })
 }
 
 fn history_json(row: &HistoryRow) -> Value {
-    json!({
-        "alert_type": row.alert_type,
-        "dedup_key": row.dedup_key,
-        "channel_id": row.channel.to_string(),
-        "template": row.template,
-        "result": row.result,
-        "attempted_at": timestamp(row.attempted_at),
-        "count": row.count,
+    shape(&AlertHistoryView {
+        alert_type: row.alert_type.clone(),
+        dedup_key: row.dedup_key.clone(),
+        channel_id: row.channel.to_string(),
+        template: row.template.clone(),
+        result: row.result.clone(),
+        attempted_at: timestamp(row.attempted_at),
+        count: row.count,
     })
 }
 
 fn detector_json(setting: &DetectorSetting) -> Value {
-    json!({
-        "detector": setting.detector,
-        "org_id": setting.org.map(|org| org.to_string()),
-        "settings": setting.settings,
+    shape(&AlertDetectorView {
+        detector: setting.detector.clone(),
+        org_id: setting.org.map(|org| org.to_string()),
+        settings: setting.settings.clone(),
     })
 }
 
 fn email_event_json(row: &EmailEventRow) -> Value {
-    json!({ "event": row.event, "enabled": row.enabled, "template": row.template })
+    shape(&EmailEventSettingView {
+        event: row.event.clone(),
+        enabled: row.enabled,
+        template: row.template.clone(),
+    })
 }
 
 fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -351,33 +361,49 @@ fn empty_config() -> Value {
     json!({})
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ChannelBody {
+#[schema(as = AlertChannelBody)]
+pub(crate) struct ChannelBody {
     kind: String,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     owner_org: Option<OrgId>,
     #[serde(default = "empty_config")]
+    #[schema(value_type = Object)]
     config: Value,
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<CredentialId>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ChannelPatchBody {
+#[schema(as = AlertChannelPatchBody)]
+pub(crate) struct ChannelPatchBody {
+    #[schema(value_type = Option<Object>)]
     config: Option<Value>,
     #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
     credential_id: Option<Option<CredentialId>>,
     active: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum ScopeBody {
+#[schema(as = AlertScopeBody)]
+pub(crate) enum ScopeBody {
     Global,
-    Org { org_id: OrgId },
-    Team { org_id: OrgId, team_id: TeamId },
+    Org {
+        #[schema(value_type = String)]
+        org_id: OrgId,
+    },
+    Team {
+        #[schema(value_type = String)]
+        org_id: OrgId,
+        #[schema(value_type = String)]
+        team_id: TeamId,
+    },
 }
 
 impl From<ScopeBody> for RouteScope {
@@ -415,13 +441,15 @@ fn enabled_by_default() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct RouteBody {
+#[schema(as = AlertRouteBody)]
+pub(crate) struct RouteBody {
     alert_type: String,
     scope: ScopeBody,
     #[serde(default)]
     min_level: Option<String>,
+    #[schema(value_type = String)]
     channel_id: ChannelId,
     #[serde(default)]
     filter: Option<String>,
@@ -431,31 +459,39 @@ struct RouteBody {
     digest_interval_s: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct SilenceBody {
+#[schema(as = AlertSilenceBody)]
+pub(crate) struct SilenceBody {
     alert_type: String,
     scope: ScopeBody,
     #[serde(default)]
     filter: Option<String>,
+    #[schema(value_type = String, format = DateTime)]
     starts_at: Timestamp,
+    #[schema(value_type = String, format = DateTime)]
     ends_at: Timestamp,
     #[serde(default)]
     reason: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct DetectorBody {
+#[schema(as = AlertDetectorBody)]
+pub(crate) struct DetectorBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
+    #[schema(value_type = Object)]
     settings: Value,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct EmailEventBody {
+#[schema(as = EmailEventSettingBody)]
+pub(crate) struct EmailEventBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
     event: String,
     enabled: bool,
@@ -463,17 +499,19 @@ struct EmailEventBody {
     template: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ResetBody {
+#[schema(as = EmailEventResetBody)]
+pub(crate) struct ResetBody {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     org_id: Option<OrgId>,
 }
 
 type Api<A> = Arc<AlertingApi<A>>;
 
 fn data(items: Vec<Value>) -> Response {
-    json_response(StatusCode::OK, &json!({ "data": items }))
+    json_response(StatusCode::OK, &data_reply(items))
 }
 
 async fn list_channels<A: ApiAuthentication + 'static>(
@@ -590,9 +628,9 @@ async fn test_channel<A: ApiAuthentication + 'static>(
             let result = call.admin.test_channel(&call.actor, parse_id(&id)?).await?;
             Ok(json_response(
                 StatusCode::OK,
-                &json!({
-                    "delivered": result == TestResult::Delivered,
-                    "result": result.code(),
+                &shape(&AlertChannelTestReply {
+                    delivered: result == TestResult::Delivered,
+                    result: result.code().to_owned(),
                 }),
             ))
         },
@@ -860,4 +898,86 @@ where
             post(reset_email_events::<A>),
         )
         .with_state(Arc::new(api))
+}
+
+/// Where a route or silence applies: `type` is `global`, `org` or `team`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertScopeView {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertChannelView {
+    pub id: String,
+    pub kind: String,
+    pub owner_org: Option<String>,
+    #[schema(value_type = Object)]
+    pub config: Value,
+    pub credential_id: Option<String>,
+    pub active: bool,
+}
+
+/// `delivered` is true when the test message reached the channel; `result` is the outcome code.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertChannelTestReply {
+    pub delivered: bool,
+    pub result: String,
+}
+
+/// A route of an alert type (`*` for any) to a channel; `min_level` is `low`, `medium` or `high`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertRouteView {
+    pub id: String,
+    pub alert_type: String,
+    pub scope: AlertScopeView,
+    pub min_level: String,
+    pub channel_id: String,
+    pub filter: Option<String>,
+    pub enabled: bool,
+    pub digest_interval_s: Option<u64>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertSilenceView {
+    pub id: String,
+    pub alert_type: String,
+    pub scope: AlertScopeView,
+    pub filter: Option<String>,
+    pub starts_at: String,
+    pub ends_at: String,
+    pub created_by: String,
+    pub reason: Option<String>,
+}
+
+/// One delivery attempt of an alert; `count` is how many alerts the attempt carried.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertHistoryView {
+    pub alert_type: String,
+    pub dedup_key: String,
+    pub channel_id: String,
+    pub template: Option<String>,
+    pub result: String,
+    pub attempted_at: String,
+    pub count: i64,
+}
+
+/// The settings of an alert detector, platform-wide or of one organization.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AlertDetectorView {
+    pub detector: String,
+    pub org_id: Option<String>,
+    #[schema(value_type = Object)]
+    pub settings: Value,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct EmailEventSettingView {
+    pub event: String,
+    pub enabled: bool,
+    pub template: Option<String>,
 }
