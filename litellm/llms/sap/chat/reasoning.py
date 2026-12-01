@@ -3,9 +3,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Final, Literal
 
-from pydantic import TypeAdapter, ValidationError
-from litellm.types.llms.base import LiteLLMBaseModel
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 
+from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import ChatCompletionThinkingBlock
 
 _OBJECT: Final = TypeAdapter(dict[str, object])
@@ -13,16 +13,20 @@ _OBJECTS: Final = TypeAdapter(tuple[object, ...])
 
 
 class _SAPThoughtBlock(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     content: str | None = None
     signature: str | None = None
 
 
 class _SAPThoughts(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     reasoning_content: tuple[_SAPThoughtBlock, ...]
 
 
-def _thinking_block(block: _SAPThoughtBlock) -> ChatCompletionThinkingBlock:
-    return ChatCompletionThinkingBlock(type="thinking", thinking=block.content, signature=block.signature)
+def _thinking_block(content: str, signature: str | None) -> ChatCompletionThinkingBlock:
+    return ChatCompletionThinkingBlock(type="thinking", thinking=content, signature=signature)
 
 
 def _as_object(value: object) -> Mapping[str, object] | None:
@@ -52,7 +56,11 @@ def _normalize_body(body: object) -> object:
     if parsed is None or fields is None:
         return body
 
-    blocks: Final = tuple(_thinking_block(block) for block in parsed.reasoning_content if block.content is not None)
+    blocks: Final = tuple(
+        _thinking_block(block.content, block.signature)
+        for block in parsed.reasoning_content
+        if block.content is not None
+    )
     reasoning_text: Final = "\n".join(block.content for block in parsed.reasoning_content if block.content is not None)
 
     return {

@@ -953,7 +953,7 @@ class TestNormalizeReasoningContent:
 
     def test_list_reasoning_content_mapped_to_thinking_blocks(self):
         """List-shaped reasoning_content is converted to thinking_blocks."""
-        raw = {
+        raw: Final = {
             "choices": [{
                 "message": {
                     "role": "assistant",
@@ -965,8 +965,8 @@ class TestNormalizeReasoningContent:
                 }
             }]
         }
-        out = self._normalize_reasoning_blocks(raw, "message")
-        msg = out["choices"][0]["message"]
+        out: Final = self._normalize_reasoning_blocks(raw, "message")
+        msg: Final = out["choices"][0]["message"]
         assert msg["thinking_blocks"] == [
             {"type": "thinking", "thinking": "Romans spoke Latin.", "signature": "sig1"},
             {"type": "thinking", "thinking": "That is well known.", "signature": "sig2"},
@@ -975,42 +975,42 @@ class TestNormalizeReasoningContent:
 
     def test_no_reasoning_content_unchanged(self):
         """A message without reasoning_content is not modified."""
-        raw = {"choices": [{"message": {"role": "assistant", "content": "Hi."}}]}
-        out = self._normalize_reasoning_blocks(raw, "message")
+        raw: Final = {"choices": [{"message": {"role": "assistant", "content": "Hi."}}]}
+        out: Final = self._normalize_reasoning_blocks(raw, "message")
         assert out == raw
 
     def test_empty_list_reasoning_content_sets_none(self):
         """An empty list produces None for reasoning_content and empty thinking_blocks."""
-        raw = {"choices": [{"message": {"reasoning_content": []}}]}
-        out = self._normalize_reasoning_blocks(raw, "message")
-        msg = out["choices"][0]["message"]
+        raw: Final = {"choices": [{"message": {"reasoning_content": []}}]}
+        out: Final = self._normalize_reasoning_blocks(raw, "message")
+        msg: Final = out["choices"][0]["message"]
         assert msg["thinking_blocks"] == []
         assert msg["reasoning_content"] is None
 
     def test_multiple_choices_all_normalized(self):
         """All choices in the response are normalized."""
-        raw = {
+        raw: Final = {
             "choices": [
                 {"message": {"reasoning_content": [{"content": "thought A", "signature": None}]}},
                 {"message": {"reasoning_content": [{"content": "thought B", "signature": "s"}]}},
             ]
         }
-        out = self._normalize_reasoning_blocks(raw, "message")
+        out: Final = self._normalize_reasoning_blocks(raw, "message")
         assert out["choices"][0]["message"]["reasoning_content"] == "thought A"
         assert out["choices"][1]["message"]["reasoning_content"] == "thought B"
 
 
     def test_null_content_in_block_is_dropped(self):
         """Explicit null content value must not leak None into thinking field."""
-        raw = {
+        raw: Final = {
             "choices": [{
                 "message": {
                     "reasoning_content": [{"content": None, "signature": "s"}],
                 }
             }]
         }
-        out = self._normalize_reasoning_blocks(raw, "message")
-        result = out["choices"][0]["message"]
+        out: Final = self._normalize_reasoning_blocks(raw, "message")
+        result: Final = out["choices"][0]["message"]
         assert result["thinking_blocks"] == []
         assert result["reasoning_content"] is None
 
@@ -1025,9 +1025,9 @@ class TestNormalizeReasoningContent:
         from litellm.llms.sap.chat.transformation import GenAIHubOrchestrationConfig
         from litellm.types.utils import ModelResponse
 
-        config = GenAIHubOrchestrationConfig()
+        config: Final = GenAIHubOrchestrationConfig()
 
-        final_result = {
+        final_result: Final = {
             "id": "chatcmpl-test",
             "object": "chat.completion",
             "created": 1700000000,
@@ -1047,11 +1047,11 @@ class TestNormalizeReasoningContent:
             "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
         }
 
-        raw_response = MagicMock()
+        raw_response: Final = MagicMock()
         raw_response.text = json.dumps({"final_result": final_result})
         raw_response.json.return_value = {"final_result": final_result}
 
-        response = config.transform_response(
+        response: Final = config.transform_response(
             model="gemini-test",
             raw_response=raw_response,
             model_response=ModelResponse(id="chatcmpl-test", model="gemini-test"),
@@ -1064,7 +1064,7 @@ class TestNormalizeReasoningContent:
             encoding=None,
         )
 
-        choice = response.choices[0]
+        choice: Final = response.choices[0]
         assert hasattr(choice.message, "thinking_blocks"), "thinking_blocks missing from message"
         assert choice.message.thinking_blocks == [
             {"type": "thinking", "thinking": "Let me think.", "signature": "sig1"},
@@ -1083,41 +1083,41 @@ class TestNormalizeChoice:
     _normalize_reasoning_blocks = staticmethod(normalize_reasoning_blocks)
 
     def test_message_list_reasoning_content_normalized(self):
-        choice = {
+        choice: Final = {
             "index": 0,
             "message": {"role": "assistant", "content": "hi", "reasoning_content": [{"content": "thought", "signature": "s1"}]},
             "finish_reason": "stop",
         }
-        result = self._normalize_choice(choice, "message")
-        msg = result["message"]
+        result: Final = self._normalize_choice(choice, "message")
+        msg: Final = result["message"]
         assert msg["reasoning_content"] == "thought"
         assert msg["thinking_blocks"] == [{"type": "thinking", "thinking": "thought", "signature": "s1"}]
 
     def test_delta_list_reasoning_content_normalized(self):
-        choice = {
+        choice: Final = {
             "index": 0,
             "delta": {"role": "assistant", "reasoning_content": [{"content": "delta thought", "signature": None}]},
             "finish_reason": None,
         }
-        result = self._normalize_choice(choice, "delta")
-        delta = result["delta"]
+        result: Final = self._normalize_choice(choice, "delta")
+        delta: Final = result["delta"]
         assert delta["reasoning_content"] == "delta thought"
         assert delta["thinking_blocks"][0]["thinking"] == "delta thought"
 
     def test_no_reasoning_content_unchanged(self):
-        choice = {"index": 0, "delta": {"content": "hello"}}
+        choice: Final = {"index": 0, "delta": {"content": "hello"}}
         assert self._normalize_choice(choice, "delta") == choice
 
     def test_normalize_reasoning_blocks_covers_delta_path(self):
-        raw = {
+        raw: Final = {
             "id": "c1",
             "object": "chat.completion.chunk",
             "choices": [
                 {"index": 0, "delta": {"reasoning_content": [{"content": "stream thought", "signature": "sig"}]}, "finish_reason": None}
             ],
         }
-        result = self._normalize_reasoning_blocks(raw, "delta")
-        delta = result["choices"][0]["delta"]
+        result: Final = self._normalize_reasoning_blocks(raw, "delta")
+        delta: Final = result["choices"][0]["delta"]
         assert delta["reasoning_content"] == "stream thought"
         assert delta["thinking_blocks"][0]["type"] == "thinking"
 
@@ -1128,7 +1128,7 @@ class TestMessagesToSapTemplateReasoningContent:
     def test_assistant_message_with_reasoning_content_is_preserved(self):
         from litellm.llms.sap.chat.transformation import _messages_to_sap_template
 
-        messages = [
+        messages: Final = [
             {"role": "user", "content": "What is 22?"},
             {
                 "role": "assistant",
@@ -1139,8 +1139,8 @@ class TestMessagesToSapTemplateReasoningContent:
             },
             {"role": "user", "content": "Are you sure?"},
         ]
-        result = _messages_to_sap_template(messages)
-        assistant_msg = result[1]
+        result: Final = _messages_to_sap_template(messages)
+        assistant_msg: Final = result[1]
         assert assistant_msg["reasoning_content"] == (
             {"content": "Simple arithmetic.", "signature": "sig1"},
         )
@@ -1152,8 +1152,8 @@ class TestMessagesToSapTemplateReasoningContent:
         """
         from litellm.llms.sap.chat.transformation import _messages_to_sap_template
 
-        signature = "EtwHCkABGAIqQKNbQn0Uz=="
-        messages = [
+        signature: Final = "EtwHCkABGAIqQKNbQn0Uz=="
+        messages: Final = [
             {"role": "user", "content": "Translate it."},
             {
                 "role": "assistant",
@@ -1166,54 +1166,74 @@ class TestMessagesToSapTemplateReasoningContent:
             {"role": "user", "content": "Summarise it."},
         ]
 
-        result = _messages_to_sap_template(messages)
-        assistant = next(m for m in result if m.get("role") == "assistant")
+        result: Final = _messages_to_sap_template(messages)
+        assistant: Final = next(m for m in result if m.get("role") == "assistant")
 
-        reasoning = assistant.get("reasoning_content")
+        reasoning: Final = assistant.get("reasoning_content")
         assert isinstance(reasoning, (list, tuple))
         assert any(block.get("signature") == signature for block in reasoning)
 
-    def test_streaming_assembled_assistant_message_round_trips_signature(self):
-        """After a streaming SAP call, normalize_reasoning_blocks runs on every chunk.
-        The assembled assistant message has the same LiteLLM-native shape as the
-        non-streaming case. Verify the signature survives the round-trip.
-        """
-        from litellm.llms.sap.chat.reasoning import normalize_reasoning_blocks
+    def test_streamed_thought_signature_survives_assembly_and_replay(self):
+        import time
+
+        import litellm
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+        from litellm.llms.sap.chat.handler import SAPStreamIterator
         from litellm.llms.sap.chat.transformation import _messages_to_sap_template
 
-        signature = "EtwHCkABGAIqQKNbQn0Uz=="
-        thinking_text = "Lorem ipsum is pseudo-Latin..."
-        sap_final_result = {
-            "id": "msg_stream_01",
-            "object": "chat.completion",
-            "model": "gpt-4o",
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": "The text is Lorem Ipsum.",
-                        "reasoning_content": [{"content": thinking_text, "signature": signature}],
-                    },
-                    "finish_reason": "stop",
-                }
-            ],
+        signature: Final = "EtwHCkABGAIqQKNbQn0Uz=="
+        finish_chunk: Final = {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gemini-3.5-flash",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
         }
-        normalized = normalize_reasoning_blocks(sap_final_result, "message")
-        assembled_message = {"role": "assistant", **normalized["choices"][0]["message"]}
-
-        messages = [
-            {"role": "user", "content": "Translate it."},
-            assembled_message,
-            {"role": "user", "content": "Summarize it."},
+        lines: Final = [
+            _stream_event(
+                "final_result",
+                {"role": "assistant", "reasoning_content": [{"content": "Lorem ipsum ", "signature": None}]},
+            ),
+            _stream_event(
+                "final_result", {"reasoning_content": [{"content": "is pseudo-Latin.", "signature": signature}]}
+            ),
+            _stream_event("final_result", {"content": "The text is Lorem Ipsum."}),
+            "data: " + json.dumps({"request_id": "r1", "final_result": finish_chunk}),
+            "data: [DONE]",
         ]
+        logging_obj: Final = Logging(
+            model="gemini-3.5-flash",
+            messages=[{"role": "user", "content": "Translate it."}],
+            stream=True,
+            call_type="completion",
+            start_time=time.time(),
+            litellm_call_id="call-1",
+            function_id="function-1",
+        )
+        chunks: Final = list(
+            CustomStreamWrapper(
+                completion_stream=SAPStreamIterator(response=iter(lines)),
+                model="gemini-3.5-flash",
+                custom_llm_provider="sap",
+                logging_obj=logging_obj,
+            )
+        )
+        assembled: Final = litellm.stream_chunk_builder(chunks).choices[0].message.model_dump(exclude_none=True)
 
-        result = _messages_to_sap_template(messages)
-        assistant = next(m for m in result if m.get("role") == "assistant")
+        template: Final = _messages_to_sap_template(
+            [
+                {"role": "user", "content": "Translate it."},
+                assembled,
+                {"role": "user", "content": "Summarize it."},
+            ]
+        )
 
-        reasoning = assistant.get("reasoning_content")
-        assert isinstance(reasoning, (list, tuple))
-        assert any(block.get("signature") == signature for block in reasoning)
+        assert template[1] == {
+            "role": "assistant",
+            "content": "The text is Lorem Ipsum.",
+            "reasoning_content": ({"content": "Lorem ipsum is pseudo-Latin.", "signature": signature},),
+        }
 
 
 class TestAssistantMessageReasoningCoercion:
@@ -1226,7 +1246,7 @@ class TestAssistantMessageReasoningCoercion:
     _model = SAPAssistantMessage
 
     def test_thinking_blocks_rebuilt_into_sap_reasoning_content(self):
-        result = self._validate({
+        result: Final = self._validate({
             "role": "assistant",
             "content": "hello",
             "thinking_blocks": [{"type": "thinking", "thinking": "step one", "signature": "sig1"}],
@@ -1236,7 +1256,7 @@ class TestAssistantMessageReasoningCoercion:
         assert "thinking_blocks" not in result
 
     def test_string_reasoning_content_is_dropped(self):
-        result = self._validate({
+        result: Final = self._validate({
             "role": "assistant",
             "content": "hello",
             "reasoning_content": "some thought from another provider",
@@ -1245,12 +1265,12 @@ class TestAssistantMessageReasoningCoercion:
         assert "thinking_blocks" not in result
 
     def test_assistant_without_reasoning_fields_validates(self):
-        result = self._validate({"role": "assistant", "content": "hi"}, self._model)
+        result: Final = self._validate({"role": "assistant", "content": "hi"}, self._model)
         assert result["role"] == "assistant"
         assert result.get("reasoning_content") is None
 
     def test_list_reasoning_content_passes_through(self):
-        result = self._validate({
+        result: Final = self._validate({
             "role": "assistant",
             "content": "hi",
             "reasoning_content": [{"content": "thought", "signature": "s1"}],
