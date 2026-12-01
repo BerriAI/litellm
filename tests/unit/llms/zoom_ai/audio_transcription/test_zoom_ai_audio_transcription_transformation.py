@@ -161,7 +161,7 @@ def test_auto_model_bills_a_served_model_without_a_price_at_the_auto_rate(
         ("zoom-scribe-multilingual", {}, ("language_detection",)),
         ("zoom-scribe-multilingual", {"language": "fr"}, ()),
         ("zoom-scribe-multilingual", {"text_polishing": "true"}, ("text_polishing",)),
-        ("whisper", {}, ("language_detection",)),
+        ("whisper", {}, ()),
         ("auto", {}, ("language_detection",)),
         ("auto", {"language": "ko"}, ()),
         ("auto", {"language_detection": "once", "diarization": True}, ("diarization", "language_detection")),
@@ -323,7 +323,7 @@ def test_unsupported_response_format_is_rejected_before_sending(
         ("auto", {}, {"language_detection": {"mode": "once"}}),
         ("auto", {"text_polishing": "true"}, {}),
         ("zoom-scribe-multilingual", {"text_polishing": "true"}, {"model": "zoom-scribe-multilingual"}),
-        ("whisper", {}, {"model": "whisper", "language_detection": {"mode": "continuous"}}),
+        ("whisper", {}, {"model": "whisper"}),
         ("whisper", {"language": "es"}, {"model": "whisper", "language": "es-ES"}),
         (
             "zoom-scribe-multilingual",
