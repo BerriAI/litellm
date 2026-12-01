@@ -24,6 +24,8 @@ pub struct PoolSizes {
     pub admin: u32,
     pub jobs: u32,
     pub analytics: u32,
+    /// The request log writer's pool (`postgres.pools.logging`, design §8.26.3).
+    pub logging: u32,
 }
 
 impl Default for PoolSizes {
@@ -34,6 +36,7 @@ impl Default for PoolSizes {
             admin: 8,
             jobs: 4,
             analytics: 4,
+            logging: 4,
         }
     }
 }
@@ -55,7 +58,7 @@ pub struct PoolsConfig {
     pub close_timeout: Duration,
 }
 
-/// The five isolated pools.
+/// The isolated pools: auth, admission, admin, jobs, analytics and logging.
 #[derive(Debug, Clone)]
 pub struct PgPools {
     close_timeout: Duration,
@@ -64,6 +67,7 @@ pub struct PgPools {
     admin: PgPool,
     jobs: PgPool,
     analytics: PgPool,
+    logging: PgPool,
 }
 
 impl PgPools {
@@ -104,6 +108,7 @@ impl PgPools {
             admin: open(&primary, cfg.sizes.admin).await?,
             jobs: open(&primary, cfg.sizes.jobs).await?,
             analytics: open(&analytics_opts, cfg.sizes.analytics).await?,
+            logging: open(&primary, cfg.sizes.logging).await?,
         })
     }
 
@@ -127,6 +132,11 @@ impl PgPools {
         &self.analytics
     }
 
+    /// The request log writer's pool.
+    pub fn logging(&self) -> &PgPool {
+        &self.logging
+    }
+
     /// Closes every pool, waiting at most `close_timeout` per pool for checked-out connections
     /// to come back (graceful drain, §5.3). A pool that does not drain is logged at WARN and
     /// reported as `PoolError::CloseTimeout`; the other pools are still closed.
@@ -138,6 +148,7 @@ impl PgPools {
             close_pool("admin", &self.admin, t),
             close_pool("jobs", &self.jobs, t),
             close_pool("analytics", &self.analytics, t),
+            close_pool("logging", &self.logging, t),
         );
         results
             .0
@@ -145,6 +156,7 @@ impl PgPools {
             .and(results.2)
             .and(results.3)
             .and(results.4)
+            .and(results.5)
     }
 }
 

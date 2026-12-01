@@ -490,6 +490,7 @@ async fn activate_catalog(direct_url: &str) -> Result<PriceVersion, BenchError> 
         admin: 1,
         jobs: 1,
         analytics: 1,
+        logging: 1,
     };
     let pools =
         PgPools::connect(&pools_config(direct_url, sizes, "bench_hot_account-seed")).await?;
@@ -757,6 +758,7 @@ async fn open_instances(url: &str, s: &Settings) -> Result<Vec<Instance>, BenchE
             admin: 1,
             jobs: 1,
             analytics: 1,
+            logging: 1,
         };
         let name = format!("bench_hot_account-{i}");
         let pools = PgPools::connect(&pools_config(url, sizes, &name)).await?;

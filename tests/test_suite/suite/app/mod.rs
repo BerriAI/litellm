@@ -28,6 +28,7 @@ mod license;
 pub(crate) mod mcp;
 mod models;
 mod p4_ports;
+mod request_log;
 mod retention;
 mod sandbox;
 mod subcall;

@@ -350,6 +350,7 @@ impl AdminRig {
             UlidGen,
             gate(),
             30,
+            Default::default(),
         ));
         let settings_routes = litellm_api_http::admin::settings::router(
             admin_auth.clone(),
@@ -357,6 +358,30 @@ impl AdminRig {
             public_edge.clone(),
         )
         .merge(litellm_api_http::admin::settings::public_router(settings));
+        let request_logs = Arc::new(litellm_app::admin::request_logs::RequestLogAdmin::new(
+            litellm_infra_postgres::request_log::PgRequestLogQuery::new(
+                &base.pools,
+                Duration::from_secs(10),
+            ),
+            Arc::new(RequestLogMask),
+            UlidGen,
+            SystemClock,
+        ));
+        let request_log_routes = litellm_api_http::admin::request_logs::router(
+            admin_auth.clone(),
+            request_logs,
+            public_edge.clone(),
+        )
+        .merge(litellm_api_http::admin::analytics::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::analytics::AnalyticsAdmin::new(
+                litellm_infra_postgres::request_log::PgAnalytics::new(
+                    &base.pools,
+                    Duration::from_secs(10),
+                ),
+            )),
+            public_edge.clone(),
+        ));
         let key_views = Arc::new(litellm_app::admin::key_views::KeyViews::new(
             litellm_infra_postgres::admin_keys::PgKeyAdminRepo::new(&base.pools),
             PgIdempotencyRepo::new(&base.pools),
@@ -561,6 +586,7 @@ impl AdminRig {
                 public_edge.clone(),
             ))
             .merge(settings_routes)
+            .merge(request_log_routes)
             .merge(budget_routes)
             .merge(spend_routes)
             .merge(key_view_routes)
@@ -1657,4 +1683,28 @@ async fn mappings_settings_policy_guard_domains_and_links_are_served_through_the
         assert_eq!(merged.status(), StatusCode::NOT_FOUND);
     })
     .await;
+}
+
+/// Seals request log bodies with a reversible mask, so the tests can read stored bodies back
+/// through the API without a key hierarchy.
+pub(super) struct RequestLogMask;
+
+impl litellm_ports::blob::ChunkSealer for RequestLogMask {
+    fn seal<'a>(
+        &'a self,
+        _: litellm_domain::ids::TeamId,
+        _: &'a [u8],
+        plain: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>> {
+        Box::pin(std::future::ready(Ok(plain.iter().map(|b| b ^ 0x5a).collect())))
+    }
+
+    fn open<'a>(
+        &'a self,
+        _: litellm_domain::ids::TeamId,
+        _: &'a [u8],
+        sealed: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>> {
+        Box::pin(std::future::ready(Ok(sealed.iter().map(|b| b ^ 0x5a).collect())))
+    }
 }

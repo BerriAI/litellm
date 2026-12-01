@@ -2820,7 +2820,7 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 | `request-logs` | list、get、`body`（§8.26.5） | `request_logs:read`、`request_logs:read_body` | P；O；T；M（自己）；B（不含 body） | —（核心：正文保留与脱敏设置在 §8.17.4 表 A 无对应判定点） |
 | `sessions/{id}/request-logs` | list（会话视图，供 `debug` 命令使用） | `request_logs:read` | 同上 | — |
 | `request-logs/erasure` | `POST`（按 user 或 end-user 删除正文、匿名化标识） | `request_logs:erase` | P；O | — |
-| `analytics/*` | `overview`、`requests`、`errors`、`cache`、`model-insights`、`user-agents`、`tools`、`guardrails(/{id})`、`prompt-caching(/leaky-keys)` | `analytics:read` | P；B；O；T（范围内） | — |
+| `analytics/*` | `overview`、`requests`、`errors`、`cache`、`model-insights`、`tags`、`user-agents`、`tools`、`guardrails(/{id})`、`prompt-caching(/leaky-keys)` | `analytics:read` | P；B；O；T（范围内） | — |
 | `audit-logs` | list、get | `audit:read` | P；O | —（核心，§8.17.2 审计日志） |
 | `health/latest`、`deployments/{id}/health-checks` | 见 §8.11.4 | `health:read` | P；O | — |
 | `system/warnings` | list、`ack`（忽略或暂停，最多 30 天） | `system:read/write` | P | — |
@@ -6775,6 +6775,8 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 **数据来源规则（CI 用依赖检查固化）**：任何金额都只能从 `spend_rollups`/`spend_events` 读取。`request_logs.cost_display` 只出现在单条日志的详情中，不参与任何聚合。
 
 **可见范围**：platform 角色可见全部；`org_admin` 可见本组织；`team_admin` 可见本团队；`member` 只能看到 `user_id` 等于自己，或 `key_id` 属于自己的记录；认证失败的记录（没有租户）只有 platform 角色可见。
+
+**实现期回写（P10，reqlogs 跟进）** **[设计方决定]**：（1）流式响应的记录等流结算结束后才成文：流的结算任务持有记录的结束持有（`EndHold`），客户端中途断开或上游中途失败的流仍带上服务组、deployment、用量和费用，结果记为 `client_cancelled` 或 `upstream_error`。（2）WebSocket 以 101 接受，记录在连接关闭时成文，状态取关闭原因对应的值：客户端先关闭为 101 成功，客户端异常断开为 `client_cancelled`，帧过大 413，上游先结束 502，达到会话限额 429，客户端帧被拒 400，网关关停 503，其余失败取该错误本身的状态。（3）passthrough 的家族为 `passthrough`、`passthrough_socket`、`passthrough_provider`，A2A 为 `a2a`，MCP 为 `mcp`，都不记为 `other`。（4）`GET /analytics/prompt-caching` 返回按 UTC 日的缓存读、缓存写与未缓存输入 token（`request_logs.usage_summary`，按 `sample_weight` 加权），窗口与 leaky-keys 同为 31 天。（5）正文只保存护栏阶段放行的版本：请求取 `pre_call` 之后的内容，响应取 `post_call` 之后的内容；被护栏掩码时记录 `mask` 并只保存该版本，被拦截的请求或响应不保存。（6）`GET /analytics/errors` 另带 `top_deployments`（按失败数）；`GET /analytics/tags` 按 UTC 日与 tag 返回请求数、token 与费用（来自 `spend_rollups` 的 tag 作用域，只有 platform 与组织范围可见，tag 属于组织，对等 `/tag/daily/activity*`）；流式响应正文超过正文上限时不保存并计入 `litellm_request_log_stream_body_over_bound_total`。
 
 #### 8.26.6 健康历史与部署告警
 

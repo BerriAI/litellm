@@ -265,6 +265,16 @@ pub trait ServiceMetrics: Send + Sync {
 
     /// A session summary write that failed or was dropped (§8.26.3); the call it followed is not affected.
     fn session_summary_write_failed(&self);
+
+    /// Request log records that were dropped (`litellm_request_log_dropped_total{reason}`, §8.26.3).
+    fn request_log_dropped(&self, _reason: &'static str, _records: u64) {}
+
+    /// Request log rows the writer stored.
+    fn request_log_written(&self, _rows: u64) {}
+
+    /// A streamed response whose body was not kept because it outgrew the policy's bound
+    /// (`litellm_request_log_stream_body_over_bound_total`).
+    fn request_log_stream_body_over_bound(&self) {}
 }
 
 /// Discards every sample: the [`ServiceMetrics`] of a process whose registry does not yet

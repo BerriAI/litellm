@@ -31,6 +31,7 @@ mod prompts;
 mod passthrough;
 mod pools;
 mod request_log_schema;
+mod request_log_writer;
 mod resources;
 mod responses;
 mod revision;

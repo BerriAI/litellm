@@ -64,6 +64,10 @@ impl SessionKey {
         &self.session_id
     }
 
+    pub fn owner(&self) -> SessionOwner {
+        self.owner
+    }
+
     /// Lowercase hex of the first 16 bytes of the SHA-256 over the owner and the session id,
     /// each length-prefixed so that no two pairs share an encoding.
     pub fn digest_hex(&self) -> String {

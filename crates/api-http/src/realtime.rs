@@ -36,6 +36,7 @@ use tokio::task::JoinHandle;
 use crate::auth::{credentials, websocket_credentials};
 use crate::error::{ErrorProtocol, ratelimit_headers};
 use crate::inference::{Entry, Http, detached, fail, read_limited_body, traced};
+use crate::request_log_mw::SocketClosing;
 
 /// The largest WebSocket frame, 15 MiB (design §8.18.2); a larger one closes with 1009.
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 15 * 1024 * 1024;
@@ -220,6 +221,7 @@ async fn upgrade<A: ApiAuthentication + 'static>(
     req: Request,
 ) -> Response {
     let (mut parts, _) = req.into_parts();
+    let hold = crate::request_log_mw::context_of(&parts.extensions).map(|log| log.hold_end());
     let shared = Arc::clone(&http);
     let headers = parts.headers.clone();
     traced(&http, &headers, pattern, |entry| async move {
@@ -259,7 +261,7 @@ async fn upgrade<A: ApiAuthentication + 'static>(
                     drop(in_flight);
                     result
                 });
-                bridge(socket, session, to_session, from_session, limit).await;
+                bridge(socket, session, to_session, from_session, limit, hold).await;
             })
     })
     .await
@@ -275,10 +277,18 @@ async fn handshake<A: ApiAuthentication + 'static>(
     let creds =
         websocket_credentials(&parts.headers)?.ok_or(AppError::Auth(AuthError::Unauthenticated))?;
     let ctx = http.context(parts, pattern)?;
-    http.svc
+    let log = crate::request_log_mw::context_of(&parts.extensions);
+    if let Some(log) = &log {
+        log.set_presented_key(creds.token().expose());
+    }
+    let principal = http
+        .svc
         .auth
         .authenticate_inference(Some(&creds), &ctx)
         .await?;
+    if let Some(log) = &log {
+        log.set_principal(&principal);
+    }
     let query = forwarded_query(parts.uri.query()).ok_or_else(|| AppError::InvalidRequest {
         reason: "the query string is too long".to_owned(),
     })?;
@@ -399,6 +409,7 @@ async fn bridge(
     to_session: mpsc::Sender<Bytes>,
     mut from_session: mpsc::Receiver<Bytes>,
     limit: usize,
+    hold: Option<litellm_app::request_log::EndHold>,
 ) {
     let (mut sink, stream) = socket.split();
     let reader = tokio::spawn(read_loop(stream, to_session, limit));
@@ -417,6 +428,9 @@ async fn bridge(
     let ended = session
         .await
         .unwrap_or(Err(AppError::Internal("the session task failed")));
+    if let Some(hold) = &hold {
+        crate::request_log_mw::note_socket_close(hold, &closing_of(read, &ended));
+    }
     if let Some((code, reason)) = close_for(read, &ended) {
         let frame = CloseFrame {
             code,
@@ -425,6 +439,28 @@ async fn bridge(
         if sink.send(Message::Close(Some(frame))).await.is_err() {
             tracing::debug!(event = "ws_close_frame_not_delivered", code);
         }
+    }
+}
+
+/// How the connection ended for the request log, from the same two ends the close code is.
+fn closing_of(
+    read: Option<ReadEnd>,
+    ended: &Result<SessionSummary, AppError>,
+) -> SocketClosing<'_> {
+    if read == Some(ReadEnd::TooLarge) {
+        return SocketClosing::FrameTooLarge;
+    }
+    match ended {
+        Ok(summary) => match summary.end {
+            SessionEnd::ClientClosed if read == Some(ReadEnd::Failed) => {
+                SocketClosing::ClientFailed
+            }
+            SessionEnd::ClientClosed => SocketClosing::ClientClosed,
+            SessionEnd::UpstreamEnded => SocketClosing::UpstreamEnded,
+            SessionEnd::Limit(_) | SessionEnd::NextTurnRefused => SocketClosing::LimitReached,
+            SessionEnd::Shutdown => SocketClosing::Shutdown,
+        },
+        Err(error) => SocketClosing::Failed(error),
     }
 }
 

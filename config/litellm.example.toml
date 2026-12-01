@@ -344,6 +344,8 @@ expensive_per_min = 10
 [admin.limits]
 # The most items one bulk request of the management API may carry.
 bulk_max_items = 100
+# The most rollup rows one spend export may hold; more ends the export as failed (row_cap_exceeded).
+export_max_rows = 5000000
 
 [telemetry.metrics]
 # The dedicated metrics port: GET /metrics, plus /health/live and /health/ready over the same

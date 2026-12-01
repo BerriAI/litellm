@@ -306,3 +306,47 @@ async fn list_query_prunes_to_requested_days() {
         "only the requested day is scanned, the rest are pruned:\n{analyzed}"
     );
 }
+
+
+
+async fn plan_of(pool: &PgPool, from: &str, to: &str, filter: &str) -> String {
+    let sql = format!(
+        "EXPLAIN (COSTS OFF) SELECT request_id FROM request_logs \
+          WHERE started_at >= '{from} 00:00:00+00'::timestamptz AND started_at < '{to} 00:00:00+00'::timestamptz{filter}"
+    );
+    sqlx::query_scalar::<_, String>(&sql).fetch_all(pool).await.unwrap().join("\n")
+}
+
+async fn day_offset(pool: &PgPool, days: i32) -> (String, String) {
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT to_char(d, 'YYYY-MM-DD'), to_char(d, 'YYYYMMDD') FROM (SELECT (now() AT TIME ZONE 'UTC')::date + $1 AS d) s",
+    )
+    .bind(days)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_day_window_and_a_single_request_lookup_touch_only_the_partitions_of_their_days() {
+    let db = TestDb::fresh("request_log_pruning").unwrap();
+    let pool = db.pool().await.unwrap();
+    sqlx::query("SELECT litellm_ensure_partitions('request_logs'::regclass, 'day', 7)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ((today, today_name), (tomorrow, tomorrow_name), (after, after_name)) =
+        (day_offset(&pool, 0).await, day_offset(&pool, 1).await, day_offset(&pool, 2).await);
+    // The list of one day reads that day's partition and no other.
+    let one_day = plan_of(&pool, &today, &tomorrow, "").await;
+    assert!(one_day.contains(&format!("request_logs_p{today_name}")), "{one_day}");
+    for other in [&tomorrow_name, &after_name] {
+        assert!(!one_day.contains(&format!("request_logs_p{other}")), "{one_day}");
+    }
+    assert!(!one_day.contains("request_logs_default"), "the default partition is pruned: {one_day}");
+    // A lookup by request id reads the day before and after the id's day: the ULID gives the day.
+    let around = plan_of(&pool, &today, &after, " AND request_id = 'req_x'").await;
+    assert!(around.contains(&format!("request_logs_p{today_name}")), "{around}");
+    assert!(around.contains(&format!("request_logs_p{tomorrow_name}")), "{around}");
+    assert!(!around.contains(&format!("request_logs_p{after_name}")), "{around}");
+}

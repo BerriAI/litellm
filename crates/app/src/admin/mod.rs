@@ -20,6 +20,7 @@ macro_rules! flows {
     };
 }
 
+pub mod analytics;
 pub mod audit;
 pub mod billing_ops;
 pub mod budgets;
@@ -43,6 +44,7 @@ pub mod throttle;
 pub mod system;
 pub mod me;
 pub mod provider_connections;
+pub mod request_logs;
 pub mod tenancy;
 pub mod users;
 
