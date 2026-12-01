@@ -93,6 +93,31 @@ def test_team_info_serves_admin_and_team_keys_and_denies_other_keys(gateway: Gat
         assert denied.status_code in {401, 403}, denied.text
 
 
+def test_team_member_ai_tool_limit_is_saved_and_cleared_by_a_team_admin(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        admin, member = scenario.user(), scenario.user()
+        team: Final = scenario.team(
+            members_with_roles=[{"role": "admin", "user_id": admin}, {"role": "user", "user_id": member}]
+        )
+        admin_key: Final = scenario.key(team_id=team, user_id=admin)
+        member_key: Final = scenario.key(team_id=team, user_id=member)
+        path: Final = f"/team/{team}/member/{member}/ai_tool_budgets"
+        limit: Final = 0.125
+        update: Final = {"tool_id": "claude-code", "max_budget": limit}
+
+        denied: Final = gateway.request("PUT", path, update, key=member_key)
+        assert denied.status_code == 403, denied.text
+        saved: Final = gateway.request("PUT", path, update, key=admin_key)
+        assert saved.status_code == 200, saved.text
+        listed: Final = gateway.request("GET", path, key=admin_key)
+        assert listed.status_code == 200, listed.text
+        assert listed.json() == [{"tool_id": "claude-code", "max_budget": limit, "spend": 0.0}]
+
+        cleared: Final = gateway.request("PUT", path, {**update, "max_budget": None}, key=admin_key)
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json() == [{"tool_id": "claude-code", "max_budget": None, "spend": 0.0}]
+
+
 def test_team_alias_update_keeps_every_other_team_field(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         admin: Final = scenario.user()

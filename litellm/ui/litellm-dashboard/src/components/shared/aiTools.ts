@@ -20,7 +20,12 @@ export const AI_TOOLS = [
     match: /^(claude[-_ ]code|claude-user)\b|^claude-cli\/\S+\s+\((?:[^)]*,\s*)?cli\s*[,)]/i,
   },
   { id: "cursor", label: "Cursor", logo: cursor.src, match: /^cursor\b/i },
-  { id: "copilot", label: "GitHub Copilot", logo: copilot.src, match: /^(github[-_ ]?copilot(?:[-_ ]?chat)?|copilot)\b/i },
+  {
+    id: "copilot",
+    label: "GitHub Copilot",
+    logo: copilot.src,
+    match: /^(github[-_ ]?copilot(?:[-_ ]?chat)?|copilot)\b/i,
+  },
   { id: "codex", label: "Codex", logo: codex.src, match: /^codex(?:[ _/-]|$)/i },
   { id: "opencode", label: "OpenCode", logo: opencode.src, match: /^opencode\b/i },
   { id: "antigravity", label: "Antigravity", logo: antigravity.src, match: /^(?:google[-_ ])?antigravity\b/i },

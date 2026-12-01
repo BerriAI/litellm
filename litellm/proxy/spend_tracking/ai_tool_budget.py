@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm import BudgetExceededError
 
@@ -50,6 +50,8 @@ def ai_tool_id(user_agent: str | None) -> str | None:
 
 
 class AIToolBudget(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     tool_id: str
     spend: float
     max_budget: float | None

@@ -1,4 +1,4 @@
-CREATE TABLE "LiteLLM_TeamMemberAIToolSpend" (
+CREATE TABLE IF NOT EXISTS "LiteLLM_TeamMemberAIToolSpend" (
     "team_id" TEXT NOT NULL,
     "user_id" TEXT NOT NULL,
     "tool_id" TEXT NOT NULL,

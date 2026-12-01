@@ -1147,7 +1147,10 @@ class _ProxyDBLogger(CustomLogger):
                     if charged_cost is None:
                         return
 
-                    await record_ai_tool_spend(prisma_client, team_id, user_id, charged_cost, _str_keyed_fields(kwargs))
+                    callback_fields: Final = cast(object, kwargs)  # cast-ok: legacy callback is untyped
+                    await record_ai_tool_spend(
+                        prisma_client, team_id, user_id, charged_cost, _str_keyed_fields(callback_fields)
+                    )
 
                     # update cache (fire-and-forget for backward compat:
                     # cached object fields, soft budget alerts, etc.)

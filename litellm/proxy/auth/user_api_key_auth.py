@@ -2953,10 +2953,14 @@ async def run_centralized_common_checks(
             )
             if not route_skips_budget_checks(route=route):
                 if prisma_client is not None and RouteChecks.runs_inference_checks(route):
+                    tool_headers: Final = cast(  # cast-ok: the header helper returns an unparameterized dict
+                        Mapping[str, object], safe_get_request_headers(request)
+                    )
+                    user_agent: Final = tool_headers.get("user-agent")
                     await AIToolBudgetStore(prisma_client).check(
                         user_api_key_auth_obj.team_id,
                         user_api_key_auth_obj.user_id,
-                        safe_get_request_headers(request).get("user-agent"),
+                        user_agent if isinstance(user_agent, str) else None,
                     )
                 await _check_team_member_model_budget_with_fallback(
                     valid_token=user_api_key_auth_obj,

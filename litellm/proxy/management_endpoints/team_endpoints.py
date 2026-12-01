@@ -4659,6 +4659,8 @@ def _validate_team_member_reset_spend_value(
 
 
 class AIToolBudgetUpdate(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     tool_id: str
     max_budget: float | None = Field(ge=0, allow_inf_nan=False)
 

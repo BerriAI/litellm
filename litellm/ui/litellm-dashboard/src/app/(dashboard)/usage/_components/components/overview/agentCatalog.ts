@@ -71,12 +71,14 @@ const TOOL_DESCRIPTIONS: Record<AIToolId, ParseKeys> = {
  * mark as in the Lens trace view; Claude clients use the bundled Claude brand mark.
  */
 const FAMILIES: readonly AgentFamily[] = [
-  ...AI_TOOLS.map((tool): AgentFamily => ({
-    ...tool,
-    description: TOOL_DESCRIPTIONS[tool.id],
-    kind: "agent",
-    logo: tool.id === "codex" ? openaiLogo.src : tool.logo,
-  })),
+  ...AI_TOOLS.map(
+    (tool): AgentFamily => ({
+      ...tool,
+      description: TOOL_DESCRIPTIONS[tool.id],
+      kind: "agent",
+      logo: tool.id === "codex" ? openaiLogo.src : tool.logo,
+    }),
+  ),
   {
     id: "claude-unspecified",
     label: "Claude (unspecified)",

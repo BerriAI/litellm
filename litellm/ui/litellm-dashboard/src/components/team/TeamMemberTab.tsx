@@ -373,11 +373,13 @@ export default function TeamMemberTab({
           isProxyAdmin || (canEditTeam && !isUserTeamAdmin) || (isUserTeamAdmin && !disableTeamAdminDeleteTeamUser)
         }
         onResetSpend={setMemberToResetSpend}
-        extraActions={(record) => record.user_id && (
-          <Button variant="outline" size="sm" onClick={() => setToolBudgetMember(record)}>
-            {t("teams.aiToolBudgets.title")}
-          </Button>
-        )}
+        extraActions={(record) =>
+          record.user_id && (
+            <Button variant="outline" size="sm" onClick={() => setToolBudgetMember(record)}>
+              {t("teams.aiToolBudgets.title")}
+            </Button>
+          )
+        }
         resetSpendDisabledReason={resetSpendDisabledReason}
       />
       {toolBudgetMember?.user_id && (

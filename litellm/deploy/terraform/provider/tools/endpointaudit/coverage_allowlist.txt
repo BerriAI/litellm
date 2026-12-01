@@ -82,6 +82,10 @@ GET /team/metadata_schema
 GET /team/{team_id}/members/me
 GET /user/available_users
 
+# Known gap: the team membership resource does not manage individual AI tool budgets.
+GET /team/{team_id}/member/{user_id}/ai_tool_budgets
+PUT /team/{team_id}/member/{user_id}/ai_tool_budgets
+
 # Imperative one-shot operations: bulk edits, rotation, health probes, test hooks,
 # migrations, and approval workflows; procedural, not declarative state
 GET /cache/ping
