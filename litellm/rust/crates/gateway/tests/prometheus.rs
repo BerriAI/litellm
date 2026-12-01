@@ -622,7 +622,11 @@ async fn standalone_a_call_forwarded_for_a_client_is_answered_alike_with_the_log
     #[case] callbacks: &str,
 ) {
     let upstream = answering().await;
-    let config = configured(&upstream, callbacks, "");
+    let config = Config::from_yaml(&format!(
+        "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_base: {}\n      api_key: test-key\nlitellm_settings:\n  callbacks: {callbacks}\ngeneral_settings:\n  master_key: {MASTER_KEY}\n",
+        upstream.uri()
+    ))
+    .unwrap();
     let mut request = from_peer(messages_request(), "10.0.0.1");
     request
         .headers_mut()
