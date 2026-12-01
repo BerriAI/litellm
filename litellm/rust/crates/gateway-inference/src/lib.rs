@@ -53,7 +53,7 @@ pub use headers::ExposedHeader;
 pub use hooks::{CallHooks, Charge, Ending, HookError, Refusal, ServedCall};
 pub use litellm_redis_store::RouterTiers;
 pub use litellm_standard_logging::CallType;
-pub use pricing::base_model;
+pub use pricing::{anthropic_tokenizer, base_model};
 pub use rate_limited::{RateLimited, refused_before_body};
 pub use request::{JsonObject, MAX_BODY_BYTES, RequestId};
 pub use route_call_type::call_type;

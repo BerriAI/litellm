@@ -1,6 +1,6 @@
-# With the budget reservation on, Python reserves what a call may cost against a key's budget
-# before the call runs, and the gateway reserves nothing. So a key with any budget still goes to
-# Python, and one without is served.
+# With the budget reservation on, the gateway reserves what a call may cost against a key's budget
+# before the call runs, as Python does (`callbacks/budget_reservation.rs`). So a key with a budget
+# is served, as one without is.
 config:
   model_list:
     - model_name: claude
@@ -26,13 +26,9 @@ requests:
   - name: a key with a max budget
     headers: {authorization: Bearer sk-budget}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: credential
-    over: needs_python
+    expect: rust
 
   - name: a key whose budget resets
     headers: {authorization: Bearer sk-reset}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: credential
-    over: needs_python
+    expect: rust
