@@ -400,7 +400,11 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
         let mut ticket = self
             .p
             .admission
-            .admit(principal, SEARCH_SHAPE, self.plan(&tool, key, (bound, priced_at)))
+            .admit(
+                principal,
+                SEARCH_SHAPE,
+                self.plan(&tool, key, (bound, priced_at)),
+            )
             .await?;
         let op = ticket
             .operations()

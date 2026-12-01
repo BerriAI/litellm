@@ -55,7 +55,7 @@ fn media_bound(
     adapter.bound(
         &target.view(),
         &FrozenRequest {
- priced_at: jiff::Timestamp::UNIX_EPOCH,
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             body: FrozenBody::Media(body),
             raw: bytes::Bytes::new(),
             input_tokens: None,

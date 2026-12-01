@@ -1664,15 +1664,7 @@ impl InteractionsService {
             return (bound, input, cap.unwrap_or(0));
         }
         let bound = match cap {
-            Some(cap) => token_bound(
-                snapshot,
-                deployment,
-                model,
-                input,
-                cap,
-                version,
-                priced_at,
-            ),
+            Some(cap) => token_bound(snapshot, deployment, model, input, cap, version, priced_at),
             None => Err(Unboundable {
                 unit: "output_text",
                 reason: "max_output_tokens_missing",

@@ -554,7 +554,8 @@ impl BatchesService {
                     reason: "unpriced",
                 }));
             }
-            let priced = self.price_group(snapshot, principal, deployment, row, (version, priced_at));
+            let priced =
+                self.price_group(snapshot, principal, deployment, row, (version, priced_at));
             match priced {
                 Ok((bound, tiers)) => {
                     amount = amount

@@ -795,7 +795,14 @@ impl CostBoundProvider for VertexAdapter {
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
         if let FrozenBody::Media(body) = &req.body {
-            return crate::media_bound(&self.sender.deps, &self.id(), d, body, price, req.priced_at);
+            return crate::media_bound(
+                &self.sender.deps,
+                &self.id(),
+                d,
+                body,
+                price,
+                req.priced_at,
+            );
         }
         crate::bound(
             &self.sender.deps,

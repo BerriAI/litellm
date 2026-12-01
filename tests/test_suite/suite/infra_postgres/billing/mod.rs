@@ -43,10 +43,10 @@ use super::bounded;
 mod admit;
 mod async_jobs;
 mod concurrency;
-mod metrics;
-pub(crate) mod payload_txn;
-mod p8_events;
 mod effects;
+mod metrics;
+mod p8_events;
+pub(crate) mod payload_txn;
 mod schema;
 mod settle_and_arm;
 mod transitions;
@@ -215,7 +215,7 @@ impl Ledger {
         charge: ChargePolicy,
     ) -> OperationSpec {
         OperationSpec {
- priced_at: jiff::Timestamp::UNIX_EPOCH,
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             key: OperationKey {
                 request_id: request,
                 attempt_index: attempt,

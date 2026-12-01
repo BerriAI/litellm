@@ -871,7 +871,10 @@ impl PassthroughService {
                         target,
                         &req,
                         reservation(principal, batch.as_ref()),
-                        (self.derived_bound(target, &req, &prepared, priced_at), priced_at),
+                        (
+                            self.derived_bound(target, &req, &prepared, priced_at),
+                            priced_at,
+                        ),
                     )
                     .await?;
                 (Some(ledger), Some(headers))

@@ -223,13 +223,11 @@ impl Held {
             (Some(only), None) | (None, Some(only)) => only.clone(),
             (None, None) => return None,
         };
-        if let Some(markup) =
-            self.adjustments.resolve(
-                provider,
-                candidate.model_group,
-                candidate.priced_at.unwrap_or(candidate.at.event_at),
-            )
-        {
+        if let Some(markup) = self.adjustments.resolve(
+            provider,
+            candidate.model_group,
+            candidate.priced_at.unwrap_or(candidate.at.event_at),
+        ) {
             entry.adjustments = entry.adjustments.with_markup(markup);
         }
         Some(entry)
