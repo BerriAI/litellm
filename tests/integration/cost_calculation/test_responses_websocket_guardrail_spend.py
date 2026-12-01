@@ -34,10 +34,12 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 
 
 class TurnGuardrail(CustomGuardrail):
+    can_block = True
+
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         blocks = [block for item in data.get("input") or [] for block in item.get("content") or []]
         words = sum(len(block["text"].split()) for block in blocks)
-        blocked = any({_BLOCKED_WORD!r} in block["text"] for block in blocks)
+        blocked = self.can_block and any({_BLOCKED_WORD!r} in block["text"] for block in blocks)
         self.add_standard_logging_guardrail_information_to_request_data(
             guardrail_json_response={{"words": words}},
             request_data=data,
@@ -46,9 +48,14 @@ class TurnGuardrail(CustomGuardrail):
         )
         if blocked:
             raise ValueError("turn guardrail blocked the request")
-        for block in blocks:
-            block["text"] = block["text"] + {_MARKER!r}
+        if self.can_block:
+            for block in blocks:
+                block["text"] = block["text"] + {_MARKER!r}
         return data
+
+
+class PassingTurnGuardrail(TurnGuardrail):
+    can_block = False
 """
 
 
@@ -58,7 +65,7 @@ class _Rig:
     cert: tuple[Path, Path]
 
 
-def _config(directory: Path, *, peer_url: str | None = None) -> Path:
+def _config(directory: Path, *, peer_url: str | None = None, scan_raw_request: bool = False) -> Path:
     (directory / "turn_guardrail.py").write_text(_GUARDRAIL_MODULE)
     configuration: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     if peer_url is not None:
@@ -74,10 +81,30 @@ def _config(directory: Path, *, peer_url: str | None = None) -> Path:
             }
         ]
     configuration["guardrails"] = [
+        *(
+            [
+                {
+                    "guardrail_name": "passing-turn-guardrail",
+                    "litellm_params": {
+                        "guardrail": "turn_guardrail.PassingTurnGuardrail",
+                        "mode": "pre_call",
+                        "default_on": True,
+                        "scan_raw_request": True,
+                    },
+                }
+            ]
+            if scan_raw_request
+            else []
+        ),
         {
             "guardrail_name": "turn-guardrail",
-            "litellm_params": {"guardrail": "turn_guardrail.TurnGuardrail", "mode": "pre_call", "default_on": True},
-        }
+            "litellm_params": {
+                "guardrail": "turn_guardrail.TurnGuardrail",
+                "mode": "pre_call",
+                "default_on": True,
+                "scan_raw_request": scan_raw_request,
+            },
+        },
     ]
     path: Final = directory / "responses-ws-guardrail.yaml"
     path.write_text(yaml.safe_dump(configuration))
@@ -181,7 +208,10 @@ def test_every_turn_runs_the_pre_call_guardrail_and_bills_only_its_own_guardrail
         ) == pytest.approx(total)
 
 
-def test_rejected_turn_updates_guardrail_metrics_with_error_logs_disabled(tmp_path: Path) -> None:
+@pytest.mark.parametrize("scan_raw_request", [False, True], ids=["normal-input", "raw-input"])
+def test_rejected_turn_updates_guardrail_metrics_with_error_logs_disabled(
+    tmp_path: Path, scan_raw_request: bool
+) -> None:
     cert: Final = write_self_signed_cert(tmp_path)
     today: Final = datetime.now(timezone.utc).date()
     window: Final = {
@@ -196,17 +226,22 @@ def test_rejected_turn_updates_guardrail_metrics_with_error_logs_disabled(tmp_pa
             gateway,
             tmp_path,
             {"SSL_CERT_FILE": str(cert[0]), "DATABASE_URL": database_url},
-            config=_config(tmp_path, peer_url=peer.url),
+            config=_config(tmp_path, peer_url=peer.url, scan_raw_request=scan_raw_request),
         ) as proxy,
     ):
         (rejected,) = asyncio.run(
             _session(str(proxy.client.base_url), proxy.key, PROVIDER_MODEL, (create(PROVIDER_MODEL, _BLOCKED_WORD),))
         )
         assert rejected[-1]["type"] == "error" and "blocked" in str(rejected[-1]["error"]), rejected
+        expected_requests: Final = 2 if scan_raw_request else 1
         overview: Final = eventually(
             lambda: proxy.get("/guardrails/usage/overview", window),
-            lambda body: body["totalBlocked"] == 1,
+            lambda body: body["totalBlocked"] == 1 and body["totalRequests"] == expected_requests,
             seconds=35,
         )
-        assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (1, 1, 0.0), overview
+        assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (
+            expected_requests,
+            1,
+            50.0 if scan_raw_request else 0.0,
+        ), overview
         assert read_rows('SELECT request_id FROM "LiteLLM_SpendLogs"', (), database_url=database_url) == []

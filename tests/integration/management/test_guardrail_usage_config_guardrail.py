@@ -11,7 +11,7 @@ from pydantic import JsonValue
 
 from tests.integration._support.client import Gateway, eventually, object_value, string_value
 from tests.integration._support.database import read_rows, scratch_database
-from tests.integration._support.process import owned_proxy
+from tests.integration._support.process import OwnedState, owned_proxy
 from tests.integration._support.wire import Reply, Request, wire_server
 
 WINDOW: Final = {"start_date": "2026-01-01", "end_date": "2026-01-07"}
@@ -298,3 +298,155 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
             output_id: Final = string_value(listed_guardrail(proxy, "output-filter")["guardrail_id"])
             indexed: Final = proxy.get("/guardrails/usage/logs", {"guardrail_id": output_id})
             assert indexed["total"] == (0 if disable_error_logs else 1), indexed
+
+
+def test_guardrail_rejections_before_provider_routing_count_without_failure_logs(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    model: Final = "guardrail-route-model"
+    guardrail: Final = "input-filter"
+    prompt: Final = "rejectinput"
+    today: Final = datetime.now(timezone.utc).date()
+    window: Final = {
+        "start_date": (today - timedelta(days=1)).isoformat(),
+        "end_date": (today + timedelta(days=1)).isoformat(),
+    }
+    requests: Final[tuple[tuple[str, dict[str, JsonValue]], ...]] = (
+        ("/apply_guardrail", {"guardrail_name": guardrail, "text": prompt}),
+        ("/v1/chat/completions", {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": True}),
+        ("/v1/responses", {"model": model, "input": prompt}),
+    )
+    with wire_server(lambda _: Reply(status=500)) as upstream:
+        path: Final = tmp_path / "blocked-routes.yaml"
+        settings: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+        settings["general_settings"]["disable_error_logs"] = True
+        settings["model_list"] = [
+            {
+                "model_name": model,
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_base": f"{upstream.url}/v1",
+                    "api_key": "synthetic-model-key",
+                },
+            }
+        ]
+        settings["guardrails"] = [
+            {
+                "guardrail_name": guardrail,
+                "litellm_params": {
+                    "guardrail": "litellm_content_filter",
+                    "mode": "pre_call",
+                    "default_on": True,
+                    "blocked_words": [{"keyword": prompt, "action": "BLOCK"}],
+                },
+            }
+        ]
+        path.write_text(yaml.safe_dump(settings))
+        with owned_proxy(gateway, tmp_path, {}, config=path, state=OwnedState.PRIVATE) as proxy:
+            for count, (route, body) in enumerate(requests, start=1):
+                response: Final = proxy.request("POST", route, body)
+                assert response.status_code == 400 and "Content blocked" in response.text, (route, response.text)
+                overview: Final = eventually(
+                    lambda: proxy.get("/guardrails/usage/overview", window),
+                    lambda data, expected=count: data["totalBlocked"] == expected,
+                    seconds=35,
+                    return_last_on_timeout=True,
+                )
+                assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (
+                    count,
+                    count,
+                    0,
+                ), (route, overview)
+            assert proxy.rows('SELECT request_id FROM "LiteLLM_SpendLogs" WHERE status = %s', ("failure",)) == []
+        assert upstream.drain() == ()
+
+
+@pytest.mark.parametrize("run_in_parallel", [False, True], ids=["sequential", "parallel"])
+def test_raw_request_guardrail_does_not_change_request_spend(
+    gateway: Gateway, tmp_path: Path, run_in_parallel: bool
+) -> None:
+    (tmp_path / "priced_filter.py").write_text(
+        """
+from fastapi import HTTPException
+
+from litellm.integrations.custom_guardrail import CustomGuardrail
+
+
+class PricedFilter(CustomGuardrail):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        blocked = data["messages"][0]["content"] == "hold for review"
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={"review": blocked},
+            request_data=data,
+            guardrail_status="guardrail_intervened" if blocked else "success",
+            tracing_detail={"guardrail_cost": 0.25},
+        )
+        if blocked:
+            raise HTTPException(status_code=400, detail="held for review")
+        return data
+"""
+    )
+    reply: Final = Reply(
+        body=json.dumps(
+            {
+                "id": "chatcmpl-priced-raw-guardrail",
+                "object": "chat.completion",
+                "model": "gpt-5.4-mini",
+                "choices": [
+                    {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ready"}}
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+            }
+        ).encode()
+    )
+    model: Final = "priced-raw-guardrail-model"
+    input_rate: Final = 0.01
+    output_rate: Final = 0.02
+    with wire_server(lambda _: reply) as upstream:
+        config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+        config["general_settings"]["disable_error_logs"] = False
+        config["model_list"] = [
+            {
+                "model_name": model,
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_base": f"{upstream.url}/v1",
+                    "api_key": "synthetic-model-key",
+                    "input_cost_per_token": input_rate,
+                    "output_cost_per_token": output_rate,
+                },
+            }
+        ]
+        config["guardrails"] = [
+            {
+                "guardrail_name": "priced-raw-filter",
+                "litellm_params": {
+                    "guardrail": "priced_filter.PricedFilter",
+                    "mode": "pre_call",
+                    "scan_raw_request": True,
+                    "run_in_parallel": run_in_parallel,
+                    "default_on": True,
+                },
+            }
+        ]
+        path: Final = tmp_path / "priced-raw-filter.yaml"
+        path.write_text(yaml.safe_dump(config))
+        with owned_proxy(gateway, tmp_path, {}, config=path, state=OwnedState.PRIVATE) as proxy:
+            for prompt, expected_status in (("routine request", 200), ("hold for review", 400)):
+                result: Final = proxy.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": model, "messages": [{"role": "user", "content": prompt}]},
+                )
+                assert result.status_code == expected_status, result.text
+            spend_rows: Final = eventually(
+                lambda: proxy.rows(
+                    'SELECT status, spend FROM "LiteLLM_SpendLogs" WHERE model_group = %s ORDER BY status',
+                    (model,),
+                ),
+                lambda rows: len(rows) == 2,
+            )
+            assert spend_rows == [
+                {"status": "failure", "spend": 0.0},
+                {"status": "success", "spend": pytest.approx(5 * input_rate + output_rate)},
+            ], spend_rows

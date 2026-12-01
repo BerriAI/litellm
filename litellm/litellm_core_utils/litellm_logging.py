@@ -267,6 +267,7 @@ from litellm.types.utils import (
     StandardBuiltInToolsParams,
     StandardCallbackDynamicParams,
     StandardLoggingAdditionalHeaders,
+    StandardLoggingGuardrailInformation,
     StandardLoggingHiddenParams,
     StandardLoggingMCPToolCall,
     StandardLoggingMetadata,
@@ -1108,6 +1109,7 @@ class Logging(LiteLLMLoggingBaseClass):
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
     baseline_observation: "CapturedBaselineObservation | None" = None
+    raw_guardrail_evaluations: tuple[StandardLoggingGuardrailInformation, ...] = ()
     _on_failure_payload_built: "Callable[[], None] | None" = None
     _telemetry_failure_logged_attempt: object = None
     _active_failure_handlers: int = 0
