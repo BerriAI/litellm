@@ -774,6 +774,18 @@ def test_duplicate_strategy_router_writes_are_refused_before_they_are_saved(
             canary: Final = create(_complexity_router("ar-tagged", "dup-second", ["canary"]))
             assert canary.status_code == 200, canary.text
             assert len(_stored_rows(database_url, "ar-tagged")) == 3
+
+            adaptive: Final[dict[str, JsonValue]] = {
+                "model_name": "ar-adaptive",
+                "litellm_params": {
+                    "model": "auto_router/adaptive_router",
+                    "adaptive_router_config": {"available_models": ["dup-first", "dup-second"]},
+                },
+            }
+            adaptive_first: Final = create(adaptive)
+            assert adaptive_first.status_code == 200, adaptive_first.text
+            assert_conflict(create(adaptive))
+            assert len(_stored_rows(database_url, "ar-adaptive")) == 1
             until_asserted(lambda: _assert_equal(answer("ar-tagged", ["canary"]), "dup-second"), seconds=30)
 
             plain_first: Final = create(

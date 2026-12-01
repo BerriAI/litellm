@@ -12243,7 +12243,43 @@ _ADAPTIVE: Final = "auto_router/adaptive_router"
             (("first", "ar-dup", _SEMANTIC, None),), "second", "ar-dup", _COMPLEXITY, None, False, id="cross-kind"
         ),
         pytest.param(
-            (("first", "ar-dup", _ADAPTIVE, None),), "second", "ar-dup", _ADAPTIVE, None, False, id="adaptive-tolerated"
+            (("first", "ar-dup", _ADAPTIVE, None),), "second", "ar-dup", _ADAPTIVE, None, True, id="adaptive-duplicate"
+        ),
+        pytest.param(
+            (("first", "ar-dup", _ADAPTIVE, ["prod"]),),
+            "second",
+            "ar-dup",
+            _ADAPTIVE,
+            ["canary"],
+            False,
+            id="adaptive-different-tags",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _ADAPTIVE, None), ("legacy", "ar-dup", _ADAPTIVE, None)),
+            "first",
+            None,
+            _ADAPTIVE,
+            None,
+            False,
+            id="adaptive-self-update-of-legacy-duplicate",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _ADAPTIVE, None), ("other", "ar-other", _ADAPTIVE, None)),
+            "other",
+            "ar-dup",
+            _ADAPTIVE,
+            None,
+            True,
+            id="adaptive-rename-onto-existing",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _ADAPTIVE, None),),
+            "second",
+            "ar-dup",
+            _COMPLEXITY,
+            None,
+            False,
+            id="complexity-beside-adaptive",
         ),
         pytest.param(
             (("first", "ar-dup", "openai/gpt-4o", None),),
@@ -12388,7 +12424,8 @@ async def test_strategy_router_slot_refuses_a_duplicate_of_a_config_router() -> 
 
 
 @pytest.mark.asyncio
-async def test_concurrent_strategy_router_creates_save_exactly_one_row() -> None:
+@pytest.mark.parametrize("router_model", [_COMPLEXITY, _ADAPTIVE])
+async def test_concurrent_strategy_router_creates_save_exactly_one_row(router_model: str) -> None:
     """The second writer must wait on the advisory lock and read the first writer's committed row; reading
     before the lock would let both pass the check and save two rows."""
     from litellm.proxy.management_endpoints.model_management_endpoints import (
@@ -12403,9 +12440,9 @@ async def test_concurrent_strategy_router_creates_save_exactly_one_row() -> None
     async def create(model_id: str, hold: bool) -> None:
         async with _auto_router_capability_slot(
             database,
-            effective_params={"model": _COMPLEXITY},
+            effective_params={"model": router_model},
             model_id=model_id,
-            router_identity=_strategy_router_identity("ar-race", _COMPLEXITY, None),
+            router_identity=_strategy_router_identity("ar-race", router_model, None),
         ) as table:
             if hold:
                 first_checked.set()
@@ -12414,7 +12451,7 @@ async def test_concurrent_strategy_router_creates_save_exactly_one_row() -> None
                 data={
                     "model_id": model_id,
                     "model_name": "ar-race",
-                    "litellm_params": json.dumps({"model": _COMPLEXITY}),
+                    "litellm_params": json.dumps({"model": router_model}),
                 }
             )
 

@@ -761,6 +761,7 @@ _UNIQUE_STRATEGY_ROUTER_LABELS: Final[Mapping[StrategyRouterKind, str]] = Mappin
         "complexity": "Complexity-router",
         "quality": "Quality-router",
         "switchyard": "Switchyard",
+        "adaptive": "Adaptive-router",
     }
 )
 _ROUTER_TAGS: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
@@ -775,7 +776,7 @@ WHERE model_id = $2
 
 @dataclass(frozen=True, slots=True)
 class _StrategyRouterIdentity:
-    """The key the router's pre-routing registry refuses a second router under. ``model_name`` is None
+    """The key the router's pre-routing registry holds only one router under. ``model_name`` is None
     when the write keeps the row's stored name, which is read under the lock."""
 
     model_name: str | None
