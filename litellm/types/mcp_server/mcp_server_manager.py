@@ -28,6 +28,13 @@ _TOOLS_LIST_CACHE_TTL_SECONDS: Final = TypeAdapter[int](
 MCPResourceURIMatch: TypeAlias = Literal["strict", "path_only"]
 
 
+class MCPToolResponseCacheConfig(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ttl: int = Field(strict=True, gt=0)
+    tools: tuple[str, ...] | None = None
+
+
 # MCPInfo now allows arbitrary additional fields for custom metadata
 def _validate_mcp_protocol_metadata(value: dict[str, object]) -> dict[str, object]:
     if "protocol_version" in value:
@@ -38,6 +45,8 @@ def _validate_mcp_protocol_metadata(value: dict[str, object]) -> dict[str, objec
         TypeAdapter[MCPResourceURIMatch](MCPResourceURIMatch).validate_python(value["resource_uri_match"])
     if "tools_list_cache_ttl_seconds" in value:
         _TOOLS_LIST_CACHE_TTL_SECONDS.validate_python(value["tools_list_cache_ttl_seconds"], strict=True)
+    if "tool_response_cache" in value:
+        MCPToolResponseCacheConfig.model_validate(value["tool_response_cache"])
     return value
 
 
@@ -356,6 +365,11 @@ class MCPServer(LiteLLMBaseModel):
     def tools_list_cache_ttl_seconds(self) -> int | None:
         configured: Final[object] = (self.mcp_info or {}).get("tools_list_cache_ttl_seconds")
         return configured if isinstance(configured, int) else None
+
+    @property
+    def tool_response_cache(self) -> MCPToolResponseCacheConfig | None:
+        configured: Final[object] = (self.mcp_info or {}).get("tool_response_cache")
+        return None if configured is None else MCPToolResponseCacheConfig.model_validate(configured)
 
     @model_validator(mode="after")
     def resolve_protocol_version(self) -> Self:

@@ -189,6 +189,7 @@ from litellm.proxy.mcp_server.tool_catalog_guard import (
 from litellm.proxy.mcp_server.tool_catalog_guard import (
     record_mcp_guardrail_evaluations as _record_mcp_guardrail_evaluations,
 )
+from litellm.proxy.mcp_server.tool_response_cache import cache_enabled, cached_tool_response
 from litellm.proxy.mcp_server.upstream import (
     passthrough_token_from_mcp_auth_header,
     prepare_upstream_client,
@@ -6940,6 +6941,7 @@ class MCPServerManager:
         allow_input_required: bool = False,
         input_responses: InputResponses | None = None,
         request_state: str | None = None,
+        litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> CallToolResult | InputRequiredResult:
         """
         Call a regular MCP tool using the MCP client.
@@ -7084,7 +7086,8 @@ class MCPServerManager:
             # OBO / ID-JAG: the exchanged token may have been revoked/rotated upstream since it was
             # cached, so an upstream 401 gets one invalidate + re-mint + retry. Gated to these modes;
             # all others keep the plain single call below.
-            tool_call_coro = self._obo_call_tool_with_retry(
+            invoke_tool = partial(
+                self._obo_call_tool_with_retry,
                 client=client,
                 call_tool_params=call_tool_params,
                 host_progress_callback=host_progress_callback,
@@ -7167,9 +7170,45 @@ class MCPServerManager:
                             server_name=server_label,
                         ) from e
 
-            tool_call_coro = _call_tool_via_client(client, call_tool_params)
+            invoke_tool = partial(_call_tool_via_client, client, call_tool_params)
 
-        tasks.append(asyncio.create_task(tool_call_coro))
+        async def invoke_with_cache() -> CallToolResult | InputRequiredResult:
+            if not cache_enabled(mcp_server, original_tool_name):
+                return await invoke_tool()
+            if any(
+                state is not None
+                for state in (input_responses, request_state, host_progress_callback, persistent_session)
+            ):
+                return await invoke_tool()
+            try:
+                fingerprint: Final = await client.discovery_auth_fingerprint()
+            except Exception:  # noqa: BLE001  # the normal call handles upstream credential errors
+                return await invoke_tool()
+            return await cached_tool_response(
+                invoke_tool,
+                server=mcp_server,
+                tool=original_tool_name,
+                arguments=arguments,
+                auth=user_api_key_auth,
+                credential=(fingerprint, stdio_env, subject_token),
+                caller_specific=bool(
+                    server_auth_header
+                    or subject_token
+                    or mcp_server.extra_headers
+                    or hook_extra_headers
+                    or (
+                        stdio_env
+                        and any(
+                            self._STDIO_ENV_TEMPLATE_PATTERN.fullmatch(value.strip())
+                            for value in (mcp_server.env or {}).values()
+                        )
+                    )
+                    or any(var.get("scope") == "user" for var in mcp_server.env_vars or ())
+                ),
+                logging=litellm_logging_obj,
+            )
+
+        tasks.append(asyncio.create_task(invoke_with_cache()))
 
         _timeout: Final = mcp_server.timeout if mcp_server.timeout is not None else MCP_CLIENT_TIMEOUT
         try:
@@ -7557,8 +7596,22 @@ class MCPServerManager:
                 extra_token: Final = request_extra_headers.set(forwarded_headers)
                 resolved_token: Final = request_resolved_auth_headers.set(resolved_auth_headers)
                 try:
-                    async with self._limit_outbound_concurrency(mcp_server):
-                        return await self._call_openapi_tool_handler(mcp_server, name, arguments, wire_compat)
+
+                    async def invoke() -> CallToolResult:
+                        async with self._limit_outbound_concurrency(mcp_server):
+                            return await self._call_openapi_tool_handler(mcp_server, name, arguments, wire_compat)
+
+                    return await cached_tool_response(
+                        invoke,
+                        server=mcp_server,
+                        tool=name,
+                        arguments=arguments,
+                        auth=user_api_key_auth,
+                        credential=(wire_compat.value, auth_header_value, forwarded_headers, resolved_auth_headers),
+                        caller_specific=bool(auth_header_value or mcp_server.extra_headers),
+                        logging=litellm_logging_obj,
+                        bypass=input_responses is not None or request_state is not None,
+                    )
                 finally:
                     request_auth_header.reset(auth_token)
                     request_extra_headers.reset(extra_token)
@@ -7583,6 +7636,7 @@ class MCPServerManager:
                 allow_input_required=wire_compat is WireCompat.MODERN,
                 input_responses=input_responses,
                 request_state=request_state,
+                litellm_logging_obj=litellm_logging_obj,
             )
 
         return await self._gather_openapi_tool_tasks(tasks, proxy_logging_obj)

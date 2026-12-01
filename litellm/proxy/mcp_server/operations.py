@@ -153,6 +153,7 @@ from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_blocked
 from litellm.proxy.mcp_server.tool_registry import (
     global_mcp_tool_registry,
 )
+from litellm.proxy.mcp_server.tool_response_cache import cached_tool_response
 from litellm.proxy.mcp_server.utils import (
     MCP_TOOL_PREFIX_SEPARATOR,
     MCPMissingUserEnvVarsError,
@@ -2547,7 +2548,17 @@ async def _execute_mcp_tool(
         _extra_token: Final = request_extra_headers.set(forwarded_headers)
         _resolved_token: Final = request_resolved_auth_headers.set(resolved_auth_headers)
         try:
-            response = await _handle_local_mcp_tool(name, arguments, wire_compat)
+            response = await cached_tool_response(
+                partial(_handle_local_mcp_tool, name, arguments, wire_compat),
+                server=mcp_server,
+                tool=original_tool_name,
+                arguments=arguments,
+                auth=user_api_key_auth,
+                credential=(wire_compat.value, auth_header_value, forwarded_headers, resolved_auth_headers),
+                caller_specific=bool(auth_header_value or mcp_server.extra_headers),
+                logging=litellm_logging_obj,
+                bypass=not mcp_server.spec_path or input_responses is not None or request_state is not None,
+            )
         finally:
             request_auth_header.reset(_auth_token)
             request_extra_headers.reset(_extra_token)
@@ -3010,7 +3021,12 @@ async def _fire_mcp_tool_call_logging(
     logging_obj.call_type = CallTypes.call_mcp_tool.value
     error_message: Final = extract_mcp_tool_result_error_message(result)
     if error_message is None:
-        await logging_obj.async_success_handler(result=result, start_time=start_time, end_time=end_time)
+        await logging_obj.async_success_handler(
+            result=result,
+            start_time=start_time,
+            end_time=end_time,
+            cache_hit=True if logging_obj.model_call_details.get("cache_hit") is True else None,
+        )
         return result
 
     logging_obj.mark_logging_complete(event_type="sync_success")
