@@ -36,14 +36,16 @@ export const BUDGET_WINDOW_OPTIONS: readonly { value: string; labelKey: ParseKey
 interface BudgetWindowsEditorProps {
   value: BudgetWindowEntry[];
   onChange: (v: BudgetWindowEntry[]) => void;
+  requireUniqueDurations?: boolean;
 }
 
-export function BudgetWindowsEditor({ value, onChange }: BudgetWindowsEditorProps) {
+export function BudgetWindowsEditor({ value, onChange, requireUniqueDurations }: BudgetWindowsEditorProps) {
   const { t } = useTranslation();
   const windowItems = BUDGET_WINDOW_OPTIONS.map(({ value, labelKey }) => ({ value, label: t(labelKey) }));
-  const addWindow = () => {
-    onChange([...value, { budget_duration: "24h", max_budget: null }]);
-  };
+  const usedDurations = new Set(requireUniqueDurations ? value.map((window) => window.budget_duration) : []);
+  const nextDuration = usedDurations.has("24h")
+    ? windowItems.find((option) => !usedDurations.has(option.value))?.value
+    : "24h";
 
   const removeWindow = (idx: number) => {
     onChange(value.filter((_, i) => i !== idx));
@@ -71,7 +73,11 @@ export function BudgetWindowsEditor({ value, onChange }: BudgetWindowsEditorProp
                 </SelectTrigger>
                 <SelectContent>
                   {windowItems.map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
+                    <SelectItem
+                      key={option.value}
+                      value={option.value}
+                      disabled={option.value !== window.budget_duration && usedDurations.has(option.value)}
+                    >
                       {option.label}
                     </SelectItem>
                   ))}
@@ -115,9 +121,12 @@ export function BudgetWindowsEditor({ value, onChange }: BudgetWindowsEditorProp
       <Button
         variant="outline"
         size="sm"
+        disabled={nextDuration === undefined}
         onClick={(e) => {
           e.preventDefault();
-          addWindow();
+          if (nextDuration !== undefined) {
+            onChange([...value, { budget_duration: nextDuration, max_budget: null }]);
+          }
         }}
       >
         {t("keyTeamHelpers.budgetWindowsEditor.addWindow")}
