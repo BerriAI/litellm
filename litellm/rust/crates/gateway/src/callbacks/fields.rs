@@ -111,7 +111,7 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
         user_id,
         user_email: holder
             .user()
-            .and_then(Named::stored)
+            .and_then(Named::as_stored)
             .and_then(|user| user.record.user_email.clone()),
         team: holder.team().map(Team::label),
         org: org.as_ref().map(Named::label),
@@ -1138,7 +1138,7 @@ mod tests {
         let reset = "2026-11-18T12:00:00+00:00";
         let input = on_a_call(|entries| {
             entries.call_type = Some(CallType::AnthropicMessages);
-            entries.charged = charged(&member());
+            entries.charged = to_charged(&member());
             entries.budget_reservation = Some(litellm_callbacks::BudgetReservation {
                 entries: Some(vec![
                     Some(litellm_callbacks::ReservationEntry::default()),

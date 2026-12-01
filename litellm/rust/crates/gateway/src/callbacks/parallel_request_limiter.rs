@@ -281,11 +281,11 @@ impl Caller {
         };
         let org_metadata = org
             .as_ref()
-            .and_then(Named::stored)
+            .and_then(Named::as_stored)
             .and_then(|row| row.metadata.as_deref());
         let project_metadata = project
             .as_ref()
-            .and_then(Named::stored)
+            .and_then(Named::as_stored)
             .and_then(|row| row.metadata.as_deref());
         let (api_key, user_id, limits) = match credential {
             auth_core::Credential::MasterKey => (

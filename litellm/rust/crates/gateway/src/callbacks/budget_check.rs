@@ -64,7 +64,7 @@ pub(super) struct Reserve {
     pub(super) router: Router,
     pub(super) prices: Arc<ArcSwap<CostMap>>,
     pub(super) budgets: Arc<Budgets>,
-    pub(super) host: Arc<dyn hosted::Answers>,
+    pub(super) host: Arc<dyn hosted::HostCallHandler>,
 }
 
 /// Owns a hold until the spend log finalizes it or the request is dropped.
@@ -699,7 +699,7 @@ impl BudgetCheck {
                     let _ = reserve
                         .budgets
                         .store()
-                        .seed(counter, Number::Float(*spend), LostSeed::Answer)
+                        .seed(counter, Number::Float(*spend), LostSeed::ReturnSeed)
                         .await;
                 }
             }
@@ -833,7 +833,7 @@ mod tests {
     struct WindowSpend(Option<f64>);
 
     impl RowSpend for WindowSpend {
-        fn stored<'a>(&'a self, _: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
+        fn find_spend<'a>(&'a self, _: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
             Box::pin(async { None })
         }
 
@@ -1041,7 +1041,7 @@ mod tests {
             reset_at: None,
             window_start: Some(now),
         };
-        let mut budgets = budgeted(&caller(Holds::default()));
+        let mut budgets = held_budgets(&caller(Holds::default()));
         budgets
             .held
             .push(held_window(windows::Entity::Key, "key", &window, now).unwrap());
@@ -1291,12 +1291,12 @@ mod tests {
             Arc::new(FreeModels::default()),
             Reserve {
                 router: crate::boot::router(&config).await.unwrap(),
-                prices: Arc::new(ArcSwap::from_pointee(CostMap::bundled())),
+                prices: Arc::new(ArcSwap::from_pointee(CostMap::from_bundled())),
                 budgets: Arc::new(Budgets::new(store.clone())),
                 host: Arc::new(crate::host::RustSpendLogHost::new(None, None)),
             },
         );
-        let callbacks = Arc::new(Callbacks::new(vec![check.registered()]).unwrap());
+        let callbacks = Arc::new(Callbacks::new(vec![check.to_registered()]).unwrap());
         let known_spend = 2.0;
         let budget = budget(MAX, known_spend);
         let (caller, counter) = if member {
@@ -1365,11 +1365,12 @@ mod tests {
                             first_event: None,
                         });
                     });
-                    call.succeeded().await;
+                    call.post_call_success().await.unwrap();
+                    call.log_success().await;
                     0.25
                 }
                 Outcome::Failure => {
-                    call.failed().await;
+                    call.log_failure().await;
                     0.0
                 }
                 Outcome::Disconnect => {

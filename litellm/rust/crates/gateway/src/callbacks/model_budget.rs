@@ -25,7 +25,7 @@ use super::{
     fields,
     model_budget_resolution::{Entries, resolved_entries},
 };
-use crate::host::{FreeModels, NativeRows};
+use crate::host::{FreeModels, RustRows};
 
 /// Reads the same windows as the Python limiter, without reserving spend.
 pub(crate) struct ModelBudget {
@@ -53,8 +53,8 @@ impl<'a> Entity<'a> {
     }
 }
 
-pub(crate) fn member_entries(holder: &Holder<NativeRows>) -> Option<&Entries> {
-    holder.user().and_then(Named::stored)?;
+pub(crate) fn member_entries(holder: &Holder<RustRows>) -> Option<&Entries> {
+    holder.user().and_then(Named::as_stored)?;
     let Team::Row(team) = holder.team()? else {
         return None;
     };
@@ -66,7 +66,7 @@ pub(crate) fn member_entries(holder: &Holder<NativeRows>) -> Option<&Entries> {
     (!entries.is_empty()).then_some(entries)
 }
 
-fn entities(identity: &Authenticated<NativeRows>) -> Vec<Entity<'_>> {
+fn entities(identity: &Authenticated<RustRows>) -> Vec<Entity<'_>> {
     let holder = &identity.affiliation.holder;
     let team = holder.team().and_then(|team| match team {
         Team::Row(row) => Some(row),
@@ -78,7 +78,7 @@ fn entities(identity: &Authenticated<NativeRows>) -> Vec<Entity<'_>> {
             .and_then(|hash| Entity::new(Scope::Key, hash.as_str(), key.model_max_budget())),
         Credential::MasterKey | Credential::Jwt { .. } => None,
     };
-    let user = holder.user().and_then(Named::stored);
+    let user = holder.user().and_then(Named::as_stored);
     let member = user.zip(team).and_then(|(user, team)| {
         let entries = member_entries(holder)?;
         Entity::new(
@@ -138,7 +138,7 @@ impl ModelBudget {
     ) -> Arc<Self> {
         Arc::new(Self {
             manifest: Manifest {
-                selection: Selection::named("model_budget"),
+                selection: Selection::with_name("model_budget"),
                 subscriptions: vec![
                     Subscription {
                         reads: FieldSet::of(&[Field::Model]),
@@ -202,7 +202,7 @@ impl ModelBudget {
     pub(crate) async fn allows_fallback(
         &self,
         target: &str,
-        identity: &Authenticated<NativeRows>,
+        identity: &Authenticated<RustRows>,
     ) -> bool {
         if member_entries(&identity.affiliation.holder).is_none() {
             return true;
@@ -224,7 +224,7 @@ impl ModelBudget {
     pub(crate) async fn exceeded(
         &self,
         model: &str,
-        identity: &Authenticated<NativeRows>,
+        identity: &Authenticated<RustRows>,
         only: Option<Scope>,
     ) -> Result<Option<(Scope, bool, Abort)>, CallbackError> {
         if self.free.is_free(model) {
@@ -331,12 +331,12 @@ impl ModelBudget {
             .map_err(failure)
     }
 
-    async fn succeeded(&self, identity: &Authenticated<NativeRows>) -> HookOutput {
+    async fn succeeded(&self, identity: &Authenticated<RustRows>) -> HookOutput {
         let Some((model, cost)) = record::read(|entries| {
             if entries.ended() != Some(record::Ended::Served) {
                 return None;
             }
-            let served = entries.served()?;
+            let served = entries.served_call()?;
             let model = served
                 .deployment
                 .model_info
@@ -384,7 +384,7 @@ impl ModelBudget {
 }
 
 impl Callback for ModelBudget {
-    type State = Authenticated<NativeRows>;
+    type State = Authenticated<RustRows>;
 
     fn manifest(&self) -> &Manifest {
         &self.manifest

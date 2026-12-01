@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use litellm_cost::{
-    bound,
     bound::{
         Bound, BoundModel, BoundQuery, CostShape, DEFAULT_MAX_OUTPUT_TOKENS, FlatSource, GroupRates,
     },
@@ -110,7 +109,7 @@ pub(super) async fn estimate(
         .filter(|tokens| *tokens > 0)
         .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
     Some((
-        bound(
+        litellm_cost::estimate_cost_bound(
             &source,
             &BoundQuery {
                 models: vec![BoundModel {

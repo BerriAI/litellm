@@ -371,7 +371,8 @@ impl RustSpendLogHost {
         let rows = self.rows.as_ref()?;
         match counter {
             StoredCounter::Entity { counter_key } => {
-                rows.find_spend(&SpendCounter::parse(&counter_key).ok()?).await
+                rows.find_spend(&SpendCounter::parse(&counter_key).ok()?)
+                    .await
             }
             StoredCounter::Window {
                 entity_type,

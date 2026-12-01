@@ -64,7 +64,7 @@ impl BudgetResetRepository {
     ) -> Result<Vec<ResetEntity>, Error> {
         self.database
             .run(WRITE, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 Ok(queries::advance_tier(
                     session.executor(),
                     budget,
@@ -86,7 +86,7 @@ impl BudgetResetRepository {
     ) -> Result<Vec<LifetimeBudget>, Error> {
         self.database
             .run(READ, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 Ok(
                     queries::lifetime_page(
                         session.executor(),
@@ -111,7 +111,7 @@ impl BudgetResetRepository {
     ) -> Result<bool, Error> {
         self.database
             .run(WRITE, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 Ok(queries::advance_lifetime(
                     session.executor(),
                     owner,
@@ -133,7 +133,7 @@ impl BudgetResetRepository {
     ) -> Result<Vec<BudgetWindows>, Error> {
         self.database
             .run(READ, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 Ok(queries::page(session.executor(), owner, after, limit).await?)
             })
             .await

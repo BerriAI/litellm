@@ -63,24 +63,30 @@ requests:
   - name: the key owner's membership has a lifetime budget
     headers: {authorization: Bearer sk-capped}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: rust
+    expect: python
+    reason: credential
+    over: team
 
   - name: the key owner's membership budget has a per-model map
     headers: {authorization: Bearer sk-structured}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: rust
+    expect: python
+    reason: credential
+    over: team
 
   - name: a member model budget may rewrite a request through a router fallback
     headers: {authorization: Bearer sk-structured}
     body: {model: claude-with-fallback, max_tokens: 16, messages: []}
-    expect: rust
+    expect: python
+    reason: credential
+    over: team
 
   - name: a member's allowlist names the access group that serves the model
     headers: {authorization: Bearer sk-group-member}
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: model_access_group_budget
+    over: team
 
   - name: the database fails the membership query
     unavailable: membership

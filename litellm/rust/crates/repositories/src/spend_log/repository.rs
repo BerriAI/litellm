@@ -171,7 +171,7 @@ impl SpendLogRepository {
     pub async fn cleanup_accounting_deliveries(&self, days: i32, limit: i32) -> Result<u64, Error> {
         self.database
             .run(CLEANUP_ACCOUNTING, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 queries::cleanup_accounting_deliveries(
                     session.executor(),
                     days.max(1),
@@ -277,7 +277,7 @@ impl SpendLogRepository {
         let updated = self
             .database
             .run(RETRY_ACCOUNTING, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 queries::record_retry(session.executor(), &attempts, error_name, park).await
             })
             .await?;
@@ -312,7 +312,7 @@ impl SpendLogRepository {
     ) -> Result<Option<(DateTime<Utc>, f64)>, Error> {
         self.database
             .run(CURRENT_WINDOW_SPEND, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 Ok(
                     queries::read_model_budget_window(session.executor(), id, duration)
                         .await?
@@ -331,7 +331,7 @@ impl SpendLogRepository {
     ) -> Result<(), Error> {
         self.database
             .run(WRITE_MODEL_BUDGET_WINDOW, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 queries::open_model_budget_window(
                     session.executor(),
                     id,
@@ -353,7 +353,7 @@ impl SpendLogRepository {
     ) -> Result<(), Error> {
         self.database
             .run(WRITE_MODEL_BUDGET_WINDOW, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 queries::apply_window(
                     session.executor(),
                     &accounting::WindowKey {
@@ -386,7 +386,7 @@ impl SpendLogRepository {
             let maintained = self
                 .database
                 .run(CURRENT_WINDOW_SPEND, || async {
-                    let mut session = self.database.session(Side::Read).await?;
+                    let mut session = self.database.open_session(Side::Read).await?;
                     queries::current_window_spend(
                         session.executor(),
                         entity_type,
@@ -407,7 +407,10 @@ impl SpendLogRepository {
             }
         }
         match owner {
-            Some(owner) => self.window_spend(owner, owner_id, since).await.map(Some),
+            Some(owner) => self
+                .find_window_spend(owner, owner_id, since)
+                .await
+                .map(Some),
             None => Ok(None),
         }
     }

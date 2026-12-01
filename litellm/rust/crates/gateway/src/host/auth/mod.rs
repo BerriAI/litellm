@@ -55,7 +55,7 @@ use serde_json::Value;
 
 use affiliation::ReadTeam;
 pub(crate) use affiliation::{
-    unserved, unserved_membership, unserved_org, unserved_project, unserved_team, unserved_user,
+    unserved_membership, unserved_org, unserved_project, unserved_team, unserved_user,
     windows as budget_windows,
 };
 pub(crate) use end_user::{find_end_user, unserved_end_user};
@@ -1398,7 +1398,7 @@ mod tests {
         let Some(Team::Row(team)) = caller.affiliation.holder.team() else {
             panic!("the key holds no team row");
         };
-        assert_eq!(unserved_team(team), Some(column));
+        assert_eq!(unserved_team(team), column.into());
     }
 
     /// The database holding [`VIRTUAL_KEY`], owned by a user whose row has `owner` set on it.

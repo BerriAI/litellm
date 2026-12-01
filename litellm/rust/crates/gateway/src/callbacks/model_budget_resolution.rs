@@ -3,7 +3,8 @@
 use std::{borrow::Cow, cmp::Reverse, collections::BTreeMap};
 
 use litellm_gateway_auth_core::record::ModelBudget;
-use litellm_model_catalog::{Catalog, bedrock_base_model};
+use litellm_llms_types::providers::bedrock::bedrock_base_model;
+use litellm_model_catalog::Catalog;
 use litellm_redis_store::model_budgets::Period;
 use litellm_router_core::{registry::Registry, resolve::model_access_groups};
 
@@ -195,7 +196,7 @@ mod tests {
             "family": {"budget_limit": 1.0, "time_period": "1h"},
         }))
         .unwrap();
-        let prices = CostMap::bundled();
+        let prices = CostMap::from_bundled();
         let budget = resolve(&entries, None, prices.catalog(), &registry, model, None).unwrap();
 
         assert_eq!((budget.model, budget.max), ("family", Some(1.0)));
@@ -207,7 +208,7 @@ mod tests {
     #[case::one_glob(false, true)]
     fn catalog_alias_resolves_each_counter_once(#[case] alias_budget: bool, #[case] glob: bool) {
         let registry = Registry::build(Vec::new(), BTreeMap::new(), Vec::new()).unwrap();
-        let prices = CostMap::bundled();
+        let prices = CostMap::from_bundled();
         let model = "claude-haiku-latest";
         let canonical = prices.catalog().aliases().get(model).unwrap();
         let mut entries = Entries::new();

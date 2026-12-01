@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use super::{Admit, Refused};
 use crate::host::RustRows;
 
-pub(super) type BodyCheck = fn(&Admit, &Fields, &Authenticated<NativeRows>) -> Option<Reason>;
+pub(super) type BodyCheck = fn(&Admit, &Fields, &Authenticated<RustRows>) -> Option<Reason>;
 
 pub(super) use body::{end_user_id, fields as body_fields, references_provider_resource};
 pub(super) use head::customer_identity;

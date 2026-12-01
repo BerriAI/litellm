@@ -30,7 +30,7 @@ pub(crate) async fn find_end_user(
     proxy_default: Option<&str>,
 ) -> Result<EndUserRecord, Error> {
     let Some(store) = store else {
-        return record(end_user_id, None, None).or_else(super::declined);
+        return record(end_user_id, None, None).or_else(super::decline);
     };
     let row = match store
         .find_end_user(
@@ -48,7 +48,7 @@ pub(crate) async fn find_end_user(
         && row.litellm_budget_table.is_some()
     {
         return record(end_user_id, Some(row), row.litellm_budget_table.as_ref())
-            .or_else(super::declined);
+            .or_else(super::decline);
     }
     for id in [
         key_default,
@@ -60,10 +60,10 @@ pub(crate) async fn find_end_user(
         let budget =
             super::unless_failed(store.end_user_default(id).await, "default_end_user_budget")?;
         if let Some(budget) = budget {
-            return record(end_user_id, row.as_deref(), Some(&budget)).or_else(super::declined);
+            return record(end_user_id, row.as_deref(), Some(&budget)).or_else(super::decline);
         }
     }
-    record(end_user_id, row.as_deref(), None).or_else(super::declined)
+    record(end_user_id, row.as_deref(), None).or_else(super::decline)
 }
 
 /// The entry is taken apart by name, so a field added to it does not compile here until it is

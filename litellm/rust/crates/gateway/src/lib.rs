@@ -170,7 +170,7 @@ pub(crate) async fn inference_over(
         }));
         ModelCapacity::new(read, counters, active, router.clone())
     });
-    let cost_map = Arc::new(ArcSwap::from_pointee(CostMap::bundled()));
+    let cost_map = Arc::new(ArcSwap::from_pointee(CostMap::from_bundled()));
     let model_budget = spend_log.map(|spend_log| {
         callbacks::model_budget::ModelBudget::new(
             spend_log.model_budgets.clone(),
@@ -229,8 +229,7 @@ pub(crate) async fn inference_over(
         router,
         boot::configured(&config.litellm_settings, variables),
         routing,
-        host::RustHost::new(Arc::new(callbacks), Arc::new(windows))
-            .with_model_budget(model_budget),
+        host::RustHost::new(Arc::new(callbacks), Arc::new(windows)).with_model_budget(model_budget),
     )?
     .with_cost_map(cost_map)
     .with_body_check(litellm_gateway_inference::BodyCheck::new(

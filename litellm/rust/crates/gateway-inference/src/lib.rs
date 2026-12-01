@@ -160,7 +160,10 @@ impl<H: Host> Gateway<H> {
     pub fn with_cost_map(mut self, cost_map: Arc<ArcSwap<CostMap>>) -> Self {
         self.messages = self
             .messages
-            .with_pricing(Arc::new(pricing::CostMapPricing::new(cost_map.clone())));
+            .with_pricing(Arc::new(pricing::CostMapPricing::new(
+                cost_map.clone(),
+                CostConfig::default(),
+            )));
         self.cost_map = cost_map;
         self
     }

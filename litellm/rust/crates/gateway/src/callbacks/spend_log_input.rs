@@ -11,13 +11,13 @@ use std::time::SystemTime;
 use jiff::{Timestamp, tz::TimeZone};
 use litellm_callbacks::BudgetReservation;
 use litellm_callbacks_budgets::CustomerScopeSpend;
-use litellm_callbacks_spend_log::AccountingWindow;
 use litellm_gateway_inference::{
     CallType, ServedCall,
     record::{Charged, unix},
 };
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_redis_store::spend_counters::SpendCounter;
+use litellm_spend_log_row::AccountingWindow;
 use serde::Serialize;
 
 use super::customer;

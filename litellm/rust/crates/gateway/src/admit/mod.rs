@@ -220,7 +220,7 @@ impl Admit {
             && matches!(
                 root_path::Settings::from_environment(&self.environment).route(request.uri.path()),
                 "/metrics" | "/metrics/"
-        )
+            )
     }
 
     pub(crate) fn budget_rollover(&self) -> bool {
@@ -246,7 +246,7 @@ impl Admit {
 
     fn team_alias(
         &self,
-        caller: &Authenticated<NativeRows>,
+        caller: &Authenticated<RustRows>,
         fields: &mut Fields,
     ) -> Result<(), Reason> {
         let (Some(Team::Row(team)), Some(requested)) = (
@@ -296,7 +296,7 @@ impl Admit {
     /// Select and check the final body before inference runs any reservation or routing hooks.
     async fn budget_fallback(
         &self,
-        caller: &Authenticated<NativeRows>,
+        caller: &Authenticated<RustRows>,
         fields: &Fields,
         path: &str,
     ) -> Result<Option<Fields>, Reason> {
@@ -578,7 +578,7 @@ impl Admit {
         }
         let customer = match checks::customer_identity(&parts.headers) {
             Ok(customer) => customer,
-            Err(reason) => return Err(refused(parts, body, reason)),
+            Err(reason) => return Err(refuse(parts, body, reason)),
         };
         let body_first = self.auth.reads_model(&parts);
         let (body, read_first) = match body_first {
@@ -610,7 +610,7 @@ impl Admit {
         if let Ok(caller) = &authenticated
             && let Err(reason) = self.team_alias(caller, &mut fields)
         {
-            return Err(refused(parts, body, reason));
+            return Err(refuse(parts, body, reason));
         }
         if let Some(reason) = checks::body_fields(&self, &fields) {
             return Err(refuse(parts, body, reason));
@@ -636,7 +636,6 @@ impl Admit {
             self.model_access(caller, &fields)
                 .or_else(|| self.access_group_budget(caller))
                 .or_else(|| self.unpriced_reason(caller, &fields))
-                .or_else(|| self.member_budget_fallback(caller, &fields))
         });
         if let Some(reason) = over_its_caller {
             return Err(refuse(parts, body, reason));
@@ -654,7 +653,7 @@ impl Admit {
                     Ok(caller) => {
                         if let Some(reason) = token_estimate(&caller, parts.uri.path(), &mut fields)
                         {
-                            return Err(refused(parts, body, reason));
+                            return Err(refuse(parts, body, reason));
                         }
                         match Box::pin(self.budget_fallback(&caller, &fields, parts.uri.path()))
                             .await

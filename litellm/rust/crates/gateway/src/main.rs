@@ -136,7 +136,7 @@ async fn standalone(
     if let Some(budget_reset) = budget_reset {
         budget_reset.stop().await;
     }
-    shut_down(poller, &live, Some(accounting)).await;
+    shut_down(poller, &live, accounting).await;
     Ok(served?)
 }
 

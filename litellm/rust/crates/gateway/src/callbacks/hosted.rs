@@ -6,8 +6,8 @@ use std::{future::Future, sync::Arc};
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    CallbackError, ErasedCallback, HookInput, HookOutput, Host, HostReply, HostRequest, RequestState,
-    hosted_coroutine,
+    CallbackError, ErasedCallback, HookInput, HookOutput, Host, HostReply, HostRequest,
+    RequestState, hosted_coroutine,
 };
 use litellm_coroutine::CoroutineState;
 use serde_json::Value;
@@ -52,9 +52,11 @@ where
     let mut body = hosted_coroutine(execute);
     loop {
         match body.resume().await {
-            Ok(CoroutineState::Yielded(HostRequest { call, request, reply })) => {
-                reply.send(handler.handle(call, request).await)
-            }
+            Ok(CoroutineState::Yielded(HostRequest {
+                call,
+                request,
+                reply,
+            })) => reply.send(handler.handle(call, request).await),
             Ok(CoroutineState::Complete(output)) => return Ok(output),
             Err(error) => return Err(CallbackError::Failed(error.to_string())),
         }

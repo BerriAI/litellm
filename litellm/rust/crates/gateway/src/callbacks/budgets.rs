@@ -133,19 +133,17 @@ pub(crate) fn counters(
             .map(|user| &user.record)
     };
     let user = stored_user().filter(|_| !is_team_key || settings.apply_user_budget_to_team_keys);
-    let member = team
-        .zip(stored_user())
-        .and_then(|(team, user)| {
-            plan_counter(
-                SpendCounter::TeamMember {
-                    user_id: user.user_id.clone(),
-                    team_id: team.team_id.clone(),
-                },
-                "TeamMember",
-                format!("{}:{}", user.user_id, team.team_id),
-                member_budget(holder.membership(), team.member_max_budget, now),
-            )
-        });
+    let member = team.zip(stored_user()).and_then(|(team, user)| {
+        plan_counter(
+            SpendCounter::TeamMember {
+                user_id: user.user_id.clone(),
+                team_id: team.team_id.clone(),
+            },
+            "TeamMember",
+            format!("{}:{}", user.user_id, team.team_id),
+            member_budget(holder.membership(), team.member_max_budget, now),
+        )
+    });
     [
         key.zip(token).and_then(|(key, token)| {
             plan_counter(
