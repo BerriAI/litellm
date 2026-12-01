@@ -19,6 +19,26 @@ assert float(rows[0]["spend"]) == pytest.approx(10 * 0.001 + 5 * 0.0001 + 7 * 0.
 handler. A leaked field is invisible from the response. `monkeypatch.setenv` is fine. Patching our own
 function in a full stack is not
 
+## Prevent timing-dependent CI failures
+
+New or changed integration tests that run in CI must have the same expected result regardless of
+runner speed, test order, worker assignment, or when unrelated background jobs run.
+
+Wait for observable readiness and completion using bounded waits such as `eventually` on a
+test-owned result. For concurrency, release requests at explicit checkpoints in the fixture or
+scripted upstream. Drive time-based behavior with a controlled clock, seeded timestamps, or an
+explicit trigger supported by the harness. For absence assertions, wait for the work that could
+produce the result to finish before checking. Fixed sleeps, test retries, and wider timeouts do
+not establish ordering.
+
+Scope queries, fixtures, and metrics to the test's requests or resources. When a measurement is
+only available as a shared counter, use an isolated service instance and turn off unrelated writers
+and readers that affect it. For example, a database-wide user-row counter also includes scheduled
+budget sweeps during a member-update test.
+
+For tests that share state with other cases or exercise concurrent work, run the affected cases
+together with parallel workers and more than one `--order-seed` value before submitting the change.
+
 ## Where it goes
 
 By the domain a user would name: `pricing`, `spend`, `routing`, `mcp`. A file only needs to live in a
