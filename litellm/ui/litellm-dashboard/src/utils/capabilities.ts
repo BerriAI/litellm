@@ -16,7 +16,9 @@ export type McpPermission =
   | "audit.read";
 
 export const hasMcpPermission = (capabilities: McpManagementCapabilities | undefined, permission: McpPermission) =>
-  capabilities?.enabled === true && capabilities.scoped === true && capabilities.permissions.includes(`mcp.${permission}`);
+  capabilities?.enabled === true &&
+  capabilities.scoped === true &&
+  capabilities.permissions.includes(`mcp.${permission}`);
 
 const proxyAdminOnlyRoles = [...old_admin_roles, "proxy_admin", "proxy_admin_viewer"];
 
@@ -46,8 +48,9 @@ export const hasCapability = (
   userRole: string | null | undefined,
   capability: Capability,
   isOrgAdmin: boolean = false,
-): boolean =>
-  (isOrgAdmin && ORG_ADMIN_CAPABILITIES.has(capability)) ||
-  (userRole != null && CAPABILITY_ROLES[capability].includes(userRole));
+): boolean => {
+  const orgAdminHasCapability = isOrgAdmin && ORG_ADMIN_CAPABILITIES.has(capability);
+  return orgAdminHasCapability || (userRole != null && CAPABILITY_ROLES[capability].includes(userRole));
+};
 
 export const rolesWithCapability = (capability: Capability): string[] => [...CAPABILITY_ROLES[capability]];

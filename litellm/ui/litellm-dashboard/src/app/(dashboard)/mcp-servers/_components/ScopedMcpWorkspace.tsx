@@ -27,59 +27,67 @@ type Server = {
 };
 type Command = { method: HttpMethod; path: string; body?: unknown };
 
-export function ScopedMcpWorkspace() {
-  const { t } = useTranslation(undefined, { keyPrefix: "mcpServerManagement.scoped" });
-  const { scope, query, request } = useMcpManagement();
-  const queryClient = useQueryClient();
-  const caps = query.isError ? undefined : query.data;
-  const can = (permission: McpPermission) => hasMcpPermission(caps, permission);
-  const tabs = TABS.filter(([, permission]) => can(permission)).map(([tab]) => tab);
-  const [requestedTab, setTab] = useQueryState("tab", TAB_PARSER);
-  const tab = tabs.includes(requestedTab) ? requestedTab : tabs[0] ?? "servers";
-  const [selected, setSelected] = useQueryState("server", parseAsString);
-  const [auditId, setAuditId] = useQueryState("event", parseAsString);
-  const [offset, setOffset] = useState(0);
-  const [editor, setEditor] = useState<Server | "new" | "import" | null>(null);
+function isActiveRemoteServer(server: Server) {
+  return server.source === "database" && server.approval_status === "active" && server.transport !== "stdio";
+}
+
+function isForbidden(error: unknown) {
+  return error instanceof ApiError && error.status === 403;
+}
+
+type Tab = (typeof TABS)[number][0];
+type ManagementSession = ReturnType<typeof useMcpManagement>;
+
+function useWorkspaceQueries(
+  { scope, request }: ManagementSession,
+  accessibleTab: Tab | undefined,
+  canReadHealth: boolean,
+  { auditId, offset }: { auditId: string | null; offset: number },
+) {
   const client = createApiClient({ getBaseUrl: () => scope[1] });
-  const ready = can("workspace.read") && tabs.includes(tab);
-  const inventory = useQuery({
+  const inventoryOptions = {
     queryKey: [...scope, "inventory"],
-    enabled: ready && tab === "servers",
-    queryFn: ({ signal }) => client.request<Server[]>("GET", `${ROOT}/server`, { ...request, signal }),
+    enabled: accessibleTab === "servers",
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      client.request<Server[]>("GET", `${ROOT}/server`, { ...request, signal }),
     gcTime: 0,
     retry: false,
-  });
-  const health = useQuery({
+  };
+  const inventory = useQuery(inventoryOptions);
+  const healthOptions = {
     queryKey: [...scope, "health"],
-    enabled: ready && tab === "servers" && can("health.read"),
-    queryFn: ({ signal }) =>
+    enabled: accessibleTab === "servers" && canReadHealth,
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
       client.request<{ server_id: string; status: string }[]>("GET", `${ROOT}/server/health`, { ...request, signal }),
     gcTime: 0,
     retry: false,
-  });
-  const toolsets = useQuery({
+  };
+  const health = useQuery(healthOptions);
+  const toolsetsOptions = {
     queryKey: [...scope, "toolsets"],
-    enabled: ready && tab === "toolsets",
-    queryFn: ({ signal }) =>
+    enabled: accessibleTab === "toolsets",
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
       client.request<{ toolset_id: string; toolset_name: string; description?: string }[]>("GET", `${ROOT}/toolset`, {
         ...request,
         signal,
       }),
     gcTime: 0,
     retry: false,
-  });
-  const submissions = useQuery({
+  };
+  const toolsets = useQuery(toolsetsOptions);
+  const submissionsOptions = {
     queryKey: [...scope, "submissions"],
-    enabled: ready && tab === "submitted",
-    queryFn: ({ signal }) =>
+    enabled: accessibleTab === "submitted",
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
       client.request<{ items: Server[] }>("GET", `${ROOT}/server/submissions`, { ...request, signal }),
     gcTime: 0,
     retry: false,
-  });
-  const audit = useQuery({
+  };
+  const submissions = useQuery(submissionsOptions);
+  const auditOptions = {
     queryKey: [...scope, "audit", offset],
-    enabled: ready && tab === "audit",
-    queryFn: ({ signal }) =>
+    enabled: accessibleTab === "audit",
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
       client.request<Schema["MCPAuditPage"]>("GET", `${ROOT}/audit`, {
         ...request,
         signal,
@@ -87,19 +95,45 @@ export function ScopedMcpWorkspace() {
       }),
     gcTime: 0,
     retry: false,
-  });
-  const auditDetail = useQuery({
+  };
+  const audit = useQuery(auditOptions);
+  const auditDetailOptions = {
     queryKey: [...scope, "event", auditId],
-    enabled: ready && tab === "audit" && !!auditId,
-    queryFn: ({ signal }) =>
+    enabled: accessibleTab === "audit" && !!auditId,
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
       client.request<Schema["MCPAuditEvent"]>("GET", `${ROOT}/audit/${encodeURIComponent(auditId ?? "")}`, {
         ...request,
         signal,
       }),
     gcTime: 0,
     retry: false,
-  });
-  const mutation = useMutation({
+  };
+  const auditDetail = useQuery(auditDetailOptions);
+  return { client, inventory, health, toolsets, submissions, audit, auditDetail };
+}
+
+export function ScopedMcpWorkspace() {
+  const { t } = useTranslation(undefined, { keyPrefix: "mcpServerManagement.scoped" });
+  const session = useMcpManagement();
+  const { scope, query, request } = session;
+  const queryClient = useQueryClient();
+  const caps = query.isError ? undefined : query.data;
+  const can = (permission: McpPermission) => hasMcpPermission(caps, permission);
+  const tabs = TABS.filter(([, permission]) => can(permission)).map(([tab]) => tab);
+  const [requestedTab, setTab] = useQueryState("tab", TAB_PARSER);
+  const tab = tabs.includes(requestedTab) ? requestedTab : tabs[0];
+  const [selected, setSelected] = useQueryState("server", parseAsString);
+  const [auditId, setAuditId] = useQueryState("event", parseAsString);
+  const [offset, setOffset] = useState(0);
+  const [editor, setEditor] = useState<Server | "new" | "import" | null>(null);
+  const accessibleTab = can("workspace.read") ? tab : undefined;
+  const { client, inventory, health, toolsets, submissions, audit, auditDetail } = useWorkspaceQueries(
+    session,
+    accessibleTab,
+    can("health.read"),
+    { auditId, offset },
+  );
+  const mutationOptions = {
     mutationFn: ({ method, path, body }: Command) =>
       client.request<Schema["MCPDiagnosticsResult"] | Schema["MCPConnectorImportResponse"] | undefined>(
         method,
@@ -110,27 +144,165 @@ export function ScopedMcpWorkspace() {
       setEditor(null);
       void queryClient.invalidateQueries({ queryKey: scope });
     },
-    onError: (error) => {
-      if (error instanceof ApiError && error.status === 403) void query.refetch();
+    onError: (error: Error) => {
+      if (isForbidden(error)) void query.refetch();
     },
     gcTime: 0,
-  });
+  };
+  const mutation = useMutation(mutationOptions);
   const detail = inventory.data?.find((server) => server.server_id === selected);
-  const blocked = [inventory, health, toolsets, submissions, audit, auditDetail].some(
-    ({ error }) => error instanceof ApiError && error.status === 403,
+  const blocked = [inventory, health, toolsets, submissions, audit, auditDetail].some(({ error }) =>
+    isForbidden(error),
   );
   if (query.isLoading) return <p role="status">{t("loading")}</p>;
-  if (!ready || blocked || (mutation.error instanceof ApiError && mutation.error.status === 403))
-    return <p role="alert">{t("unavailable")}</p>;
+  const forbiddenMutation = isForbidden(mutation.error);
+  const forbidden = blocked || forbiddenMutation;
+  if (!accessibleTab || forbidden) return <p role="alert">{t("unavailable")}</p>;
   const serverPath = (server: Server) => `/server/${encodeURIComponent(server.server_id)}`;
   const run = (method: HttpMethod, path: string, body?: unknown) => mutation.mutate({ method, path, body });
   const writable = can("registry.write");
   const result = mutation.data;
-  const changeTab = (item: typeof tab) => {
+  const changeTab = (item: Tab) => {
     mutation.reset();
     setEditor(null);
     void setTab(item);
   };
+  const renderServers = () => (
+    <>
+      {writable && (
+        <div className="flex gap-4">
+          <button type="button" onClick={() => setEditor("new")}>
+            {t("add")}
+          </button>
+          <button type="button" onClick={() => setEditor("import")}>
+            {t("import")}
+          </button>
+        </div>
+      )}
+      {writable && editor && (
+        <RegistryForm editor={editor} pending={mutation.isPending} onCancel={() => setEditor(null)} onSubmit={run} />
+      )}
+      <ul>
+        {inventory.data?.map((server) => (
+          <li key={server.server_id}>
+            <button
+              type="button"
+              onClick={() => {
+                mutation.reset();
+                void setSelected(server.server_id);
+              }}
+            >
+              {server.server_name ?? server.server_id}
+            </button>{" "}
+            · {server.source} ·{" "}
+            {health.data?.find((entry) => entry.server_id === server.server_id)?.status ?? t("unknown")}
+          </li>
+        ))}
+      </ul>
+      {detail && (
+        <article className="space-y-2">
+          <h2>{detail.server_name ?? detail.server_id}</h2>
+          <ServerFacts server={detail} />
+          {isActiveRemoteServer(detail) && (
+            <div className="flex gap-4">
+              {writable && (
+                <>
+                  <button type="button" onClick={() => setEditor(detail)}>
+                    {t("edit")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={mutation.isPending}
+                    onClick={() => {
+                      if (window.confirm(t("confirmDelete"))) run("DELETE", serverPath(detail));
+                    }}
+                  >
+                    {t("delete")}
+                  </button>
+                </>
+              )}
+              {can("diagnostics.run") && (
+                <button
+                  type="button"
+                  disabled={mutation.isPending}
+                  onClick={() => run("POST", `${serverPath(detail)}/diagnostics`, { include_catalog_count: true })}
+                >
+                  {t("diagnose")}
+                </button>
+              )}
+            </div>
+          )}
+        </article>
+      )}
+    </>
+  );
+  const renderToolsets = () => (
+    <ul>
+      {toolsets.data?.map((toolset) => (
+        <li key={toolset.toolset_id}>
+          {toolset.toolset_name} {toolset.description}
+        </li>
+      ))}
+    </ul>
+  );
+  const renderSubmitted = () => (
+    <ul>
+      {submissions.data?.items.map((server) => (
+        <li key={server.server_id} className="space-y-2">
+          <h2>{server.server_name ?? server.server_id}</h2>
+          <ServerFacts server={server} />
+          {can("submission.decide") && server.approval_status === "pending_review" && (
+            <div className="flex gap-4">
+              <button
+                type="button"
+                disabled={mutation.isPending}
+                onClick={() => run("PUT", `${serverPath(server)}/approve`, {})}
+              >
+                {t("approve")}
+              </button>
+              <button
+                type="button"
+                disabled={mutation.isPending}
+                onClick={() => run("PUT", `${serverPath(server)}/reject`, {})}
+              >
+                {t("reject")}
+              </button>
+            </div>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+  const renderAudit = () => (
+    <>
+      <ul>
+        {audit.data?.events.map((event) => (
+          <li key={event.id}>
+            <button type="button" onClick={() => void setAuditId(event.id)}>
+              {event.updated_at} · {event.actor} · {event.action} · {event.object_id}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {audit.data?.total === 0 && <p>{t("noEvents")}</p>}
+      {offset > 0 && (
+        <button type="button" onClick={() => setOffset(offset - 50)}>
+          {t("previous")}
+        </button>
+      )}
+      {audit.data && offset + 50 < Math.min(audit.data.total, 10050) && (
+        <button type="button" onClick={() => setOffset(offset + 50)}>
+          {t("next")}
+        </button>
+      )}
+      {auditDetail.data && (
+        <article>
+          <h2>{t("event")}</h2>
+          <pre className="whitespace-pre-wrap">{JSON.stringify(auditDetail.data, null, 2)}</pre>
+        </article>
+      )}
+    </>
+  );
   return (
     <section className="space-y-4">
       <h1 className="text-xl font-semibold">{t("title")}</h1>
@@ -163,147 +335,10 @@ export function ScopedMcpWorkspace() {
           })}
         </p>
       )}
-      {tab === "servers" && (
-        <>
-          {writable && (
-            <div className="flex gap-4">
-              <button type="button" onClick={() => setEditor("new")}>
-                {t("add")}
-              </button>
-              <button type="button" onClick={() => setEditor("import")}>
-                {t("import")}
-              </button>
-            </div>
-          )}
-          {writable && editor && (
-            <RegistryForm
-              editor={editor}
-              pending={mutation.isPending}
-              onCancel={() => setEditor(null)}
-              onSubmit={run}
-            />
-          )}
-          <ul>
-            {inventory.data?.map((server) => (
-              <li key={server.server_id}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    mutation.reset();
-                    void setSelected(server.server_id);
-                  }}
-                >
-                  {server.server_name ?? server.server_id}
-                </button>{" "}
-                · {server.source} ·{" "}
-                {health.data?.find((entry) => entry.server_id === server.server_id)?.status ?? t("unknown")}
-              </li>
-            ))}
-          </ul>
-          {detail && (
-            <article className="space-y-2">
-              <h2>{detail.server_name ?? detail.server_id}</h2>
-              <ServerFacts server={detail} />
-              {detail.source === "database" && detail.approval_status === "active" && detail.transport !== "stdio" && (
-                <div className="flex gap-4">
-                  {writable && (
-                    <>
-                      <button type="button" onClick={() => setEditor(detail)}>
-                        {t("edit")}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={mutation.isPending}
-                        onClick={() => {
-                          if (window.confirm(t("confirmDelete"))) run("DELETE", serverPath(detail));
-                        }}
-                      >
-                        {t("delete")}
-                      </button>
-                    </>
-                  )}
-                  {can("diagnostics.run") && (
-                    <button
-                      type="button"
-                      disabled={mutation.isPending}
-                      onClick={() => run("POST", `${serverPath(detail)}/diagnostics`, { include_catalog_count: true })}
-                    >
-                      {t("diagnose")}
-                    </button>
-                  )}
-                </div>
-              )}
-            </article>
-          )}
-        </>
-      )}
-      {tab === "toolsets" && (
-        <ul>
-          {toolsets.data?.map((toolset) => (
-            <li key={toolset.toolset_id}>
-              {toolset.toolset_name} {toolset.description}
-            </li>
-          ))}
-        </ul>
-      )}
-      {tab === "submitted" && (
-        <ul>
-          {submissions.data?.items.map((server) => (
-            <li key={server.server_id} className="space-y-2">
-              <h2>{server.server_name ?? server.server_id}</h2>
-              <ServerFacts server={server} />
-              {can("submission.decide") && server.approval_status === "pending_review" && (
-                <div className="flex gap-4">
-                  <button
-                    type="button"
-                    disabled={mutation.isPending}
-                    onClick={() => run("PUT", `${serverPath(server)}/approve`, {})}
-                  >
-                    {t("approve")}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={mutation.isPending}
-                    onClick={() => run("PUT", `${serverPath(server)}/reject`, {})}
-                  >
-                    {t("reject")}
-                  </button>
-                </div>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-      {tab === "audit" && (
-        <>
-          <ul>
-            {audit.data?.events.map((event) => (
-              <li key={event.id}>
-                <button type="button" onClick={() => void setAuditId(event.id)}>
-                  {event.updated_at} · {event.actor} · {event.action} · {event.object_id}
-                </button>
-              </li>
-            ))}
-          </ul>
-          {audit.data?.total === 0 && <p>{t("noEvents")}</p>}
-          {offset > 0 && (
-            <button type="button" onClick={() => setOffset(offset - 50)}>
-              {t("previous")}
-            </button>
-          )}
-          {audit.data && offset + 50 < Math.min(audit.data.total, 10050) && (
-            <button type="button" onClick={() => setOffset(offset + 50)}>
-              {t("next")}
-            </button>
-          )}
-          {auditDetail.data && (
-            <article>
-              <h2>{t("event")}</h2>
-              <pre className="whitespace-pre-wrap">{JSON.stringify(auditDetail.data, null, 2)}</pre>
-            </article>
-          )}
-        </>
-      )}
+      {tab === "servers" && renderServers()}
+      {tab === "toolsets" && renderToolsets()}
+      {tab === "submitted" && renderSubmitted()}
+      {tab === "audit" && renderAudit()}
     </section>
   );
 }
@@ -361,7 +396,10 @@ function RegistryForm({
     if (existing) onSubmit("PUT", "/server", { server_id: existing.server_id, server_name, description });
     else if (editor === "import")
       onSubmit("POST", "/server/import", { mcp_servers: [{ name: server_name, url, type: transport, description }] });
-    else onSubmit("POST", "/server", { server_name, url, transport, description });
+    else {
+      const body = { server_name, url, transport, description };
+      onSubmit("POST", "/server", body);
+    }
   };
   return (
     <form key={existing?.server_id ?? String(editor)} className="space-y-2" onSubmit={handleSubmit}>

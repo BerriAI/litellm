@@ -16,12 +16,15 @@ export function useMcpManagement() {
   const authHeader = typeof session?.auth_header_name === "string" ? session.auth_header_name : getAuthHeaderName();
   const baseUrl = getRequestBaseUrl();
   const role = session?.user_role;
-  const scope = useMemo(() => ["mcp-management", baseUrl, principal, role, key] as const, [baseUrl, principal, role, key]);
+  const scope = useMemo(
+    () => ["mcp-management", baseUrl, principal, role, key] as const,
+    [baseUrl, principal, role, key],
+  );
   const queryClient = useQueryClient();
-  const query = useQuery({
+  const capabilityOptions = {
     queryKey: [...scope, "capabilities"],
     enabled: scoped && key !== null,
-    queryFn: async ({ signal }) => {
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const result = await backgroundFetchClient.GET("/v1/mcp/management-capabilities", {
         headers: { [authHeader]: `Bearer ${key}` },
         signal,
@@ -33,7 +36,8 @@ export function useMcpManagement() {
     staleTime: 5_000,
     refetchInterval: 15_000,
     gcTime: 0,
-  });
+  };
+  const query = useQuery(capabilityOptions);
   const { refetch } = query;
   useEffect(() => {
     if (!scoped) return;

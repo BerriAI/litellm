@@ -80,7 +80,8 @@ export function AgentControlPlaneView() {
   // targetOrigin is the configured plugin URL — no other origin receives it.
   useEffect(() => {
     const iframe = iframeRef.current;
-    if (!iframe || !auth || auth.plugin !== activePluginName || !agentPlatformUrl) return;
+    if (!iframe || !auth) return;
+    if (auth.plugin !== activePluginName || !agentPlatformUrl) return;
     const send = () => {
       iframe.contentWindow?.postMessage({ type: "litellm-auth", session_claim: auth.claim }, agentPlatformUrl);
     };
@@ -274,13 +275,14 @@ function ScopedMcpLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const { t } = useTranslation(undefined, { keyPrefix: "mcpServerManagement.scoped" });
   if (query.isLoading) return <LoadingScreen />;
-  const groups = visibleMenuGroups(menuGroups, {
+  const menuContext = {
     userRole: "",
     isViewOnly: true,
     isOrgAdmin: false,
     isTeamAdmin: false,
     mcpManagement: { capabilities: query.isError ? undefined : query.data },
-  });
+  };
+  const groups = visibleMenuGroups(menuGroups, menuContext);
   const allowed = groups.length > 0;
   const workspace = routeSegmentForPathname(pathname) === "mcp-servers" ? children : <p>{t("open")}</p>;
   const signOut = () => {

@@ -209,9 +209,11 @@ export const visibleMenuGroups = (groups: readonly MenuGroup[], context: MenuVis
   const filterItems = (items: MenuItem[]): MenuItem[] =>
     items
       .map((item) => ({ ...item, children: item.children ? filterItems(item.children) : undefined }))
-      .filter((item) => context.mcpManagement
-        ? item.key === "mcp-servers" && hasMcpPermission(context.mcpManagement.capabilities, "workspace.read")
-        : menuItemIsVisible(item, context, isAdmin));
+      .filter((item) =>
+        context.mcpManagement
+          ? item.key === "mcp-servers" && hasMcpPermission(context.mcpManagement.capabilities, "workspace.read")
+          : menuItemIsVisible(item, context, isAdmin),
+      );
 
   return groups
     .filter((group) => !group.roles || group.roles.includes(context.userRole))
