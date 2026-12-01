@@ -203,6 +203,8 @@ def test_usage_detail_serves_the_stored_runs_of_a_guardrail_removed_from_config(
         pytest.param(True, "sequential", None, id="raw-input"),
         pytest.param(True, "parallel", None, id="parallel-raw-input"),
         pytest.param(True, None, "enable", id="enable-error-logs-during-failure"),
+        pytest.param(True, None, "rebuild-outcome", id="enable-error-logs-with-rebuilt-outcome"),
+        pytest.param(True, None, "mixed-outcome", id="enable-error-logs-with-mixed-rebuilds"),
         pytest.param(True, None, "pulse", id="disable-error-logs-again-before-flush"),
     ],
 )
@@ -237,11 +239,15 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
         config["general_settings"]["disable_error_logs"] = disable_error_logs
     config["general_settings"]["use_spend_logs_ledger"] = use_spend_logs_ledger
     config["litellm_settings"]["cache"] = False
+    rebuild_outcome: Final = error_log_reload in {"rebuild-outcome", "mixed-outcome"}
+    mixed_outcome: Final = error_log_reload == "mixed-outcome"
     if error_log_reload is not None:
         if error_log_reload == "pulse":
             config["general_settings"]["proxy_batch_write_at"] = 120
         (tmp_path / "reload_logging.py").write_text(
             f"PULSE = {error_log_reload == 'pulse'}\n"
+            f"REBUILD_OUTCOME = {rebuild_outcome}\n"
+            f"MIXED_OUTCOME = {mixed_outcome}\n"
             """
 import json
 
@@ -257,11 +263,19 @@ class InputFilter(CustomGuardrail):
         proxy_server.general_settings.apply_db_row("general_settings", {"disable_error_logs": True})
         blocked = data["messages"][0]["content"] == "rejectinput"
         self.add_standard_logging_guardrail_information_to_request_data(
-            guardrail_json_response={"blocked": blocked},
+            guardrail_json_response={"blocked": blocked} if not MIXED_OUTCOME else (
+                {"source": "input-filter", "detail": "block"} if blocked else {"source": "input-filter"}
+            ),
             request_data=data,
             guardrail_status="guardrail_intervened" if blocked else "success",
         )
         if blocked:
+            if MIXED_OUTCOME:
+                self.add_standard_logging_guardrail_information_to_request_data(
+                    guardrail_json_response={"source": "input-filter"},
+                    request_data=data,
+                    guardrail_status="success",
+                )
             raise HTTPException(400, detail="input-filter blocked the request")
         return data
 
@@ -276,6 +290,10 @@ class EnableErrorLogs(CustomLogger):
                 if evaluation["guardrail_name"] == "input-filter":
                     assert "guardrail_id" not in evaluation
                     evaluation["guardrail_id"] = "canonical-input-filter"
+                    if REBUILD_OUTCOME:
+                        evaluation["guardrail_status"] = "success"
+            if MIXED_OUTCOME:
+                evaluations[1]["guardrail_response"]["annotation"] = "reviewed"
         if not PULSE or "input-filter" in str(original_exception):
             proxy_server.general_settings.apply_db_row("general_settings", {"disable_error_logs": False})
         else:
@@ -334,6 +352,7 @@ logger = EnableErrorLogs()
             **({"SPEND_LOG_QUEUE_POLL_INTERVAL": "120"} if error_log_reload == "pulse" else {}),
         }
         with owned_proxy(gateway, tmp_path, env, config=path) as proxy:
+            logs_enabled: Final = not disable_error_logs or rebuild_outcome or error_log_reload == "enable"
             for prompt, guardrail in (("rejectinput", "input-filter"), ("hello", "output-filter")):
                 response: Final = proxy.request(
                     "POST",
@@ -341,7 +360,7 @@ logger = EnableErrorLogs()
                     {"model": model, "messages": [{"role": "user", "content": prompt}]},
                 )
                 assert response.status_code == 400 and guardrail in response.text, response.text
-                if error_log_reload == "enable" and guardrail == "input-filter":
+                if logs_enabled and error_log_reload is not None and guardrail == "input-filter":
                     eventually(
                         lambda: read_rows(
                             'SELECT status FROM "LiteLLM_SpendLogs" WHERE model_group = %s',
@@ -352,27 +371,27 @@ logger = EnableErrorLogs()
                         seconds=35,
                     )
 
+            expected: Final = (4, 1, 75.0) if mixed_outcome else (3, 1, 66.7) if rebuild_outcome else (3, 2, 33.3)
             overview: Final = eventually(
                 lambda: proxy.get("/guardrails/usage/overview", window),
-                lambda body: body["totalRequests"] >= 3,
+                lambda body: body["totalRequests"] >= expected[0],
                 seconds=35,
                 return_last_on_timeout=True,
             )
-            assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (3, 2, 33.3), overview
+            assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == expected, overview
             if error_log_reload is not None:
                 canonical: Final = read_rows(
                     'SELECT blocked_count AS blocked FROM "LiteLLM_DailyGuardrailMetrics" WHERE guardrail_id = %s',
                     ("canonical-input-filter",),
                     database_url=database_url,
                 )
-                assert canonical == [{"blocked": 1}]
+                assert canonical == [{"blocked": 0 if rebuild_outcome else 1}]
             assert len(upstream.drain()) == 1
             logs: Final = read_rows(
                 'SELECT status FROM "LiteLLM_SpendLogs" WHERE model_group = %s',
                 (model,),
                 database_url=database_url,
             )
-            logs_enabled: Final = not disable_error_logs or error_log_reload == "enable"
             assert logs == ([{"status": "failure"}] * 2 if logs_enabled else [])
             output_id: Final = string_value(listed_guardrail(proxy, "output-filter")["guardrail_id"])
             indexed: Final = proxy.get("/guardrails/usage/logs", {"guardrail_id": output_id})

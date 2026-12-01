@@ -1239,6 +1239,21 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
         pytest.param(True, "old-id", "rebuild", [("canonical-block", 2, 2)], id="replace-rebuilt-guardrail-id"),
         pytest.param(True, "old-id", "json", [("canonical-block", 2, 2)], id="replace-serialized-guardrail-id"),
         pytest.param(True, "old-id", "action", [("old-id", 2, 0)], id="replace-guardrail-action"),
+        pytest.param(True, "old-id", "rebuilt-action", [("old-id", 2, 0)], id="replace-rebuilt-guardrail-action"),
+        pytest.param(
+            True,
+            "old-id",
+            "changed-outcome-then-annotated-pass",
+            [("canonical-0", 1, 0), ("canonical-1", 1, 0)],
+            id="changed-outcome-then-annotated-pass",
+        ),
+        pytest.param(
+            True,
+            "old-id",
+            "annotated-pass-then-changed-outcome",
+            [("canonical-0", 1, 0), ("canonical-1", 1, 0)],
+            id="annotated-pass-then-changed-outcome",
+        ),
         pytest.param(
             True,
             "old-id",
@@ -1289,6 +1304,8 @@ async def test_failure_callback_preserves_monitor_blocks(
     from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
     from litellm.proxy.utils import dequeue_spend_logs
 
+    mixed_outcome_rebuild = callback in {"changed-outcome-then-annotated-pass", "annotated-pass-then-changed-outcome"}
+
     class UpdateFailure(CustomLogger):
         async def async_post_call_failure_hook(self, request_data, **kwargs):
             evaluations = request_data["metadata"]["standard_logging_guardrail_information"]
@@ -1315,10 +1332,20 @@ async def test_failure_callback_preserves_monitor_blocks(
                     evaluation["guardrail_id"] = f"canonical-{index}"
                     evaluation["guardrail_response"][f"annotation-{index}"] = "reviewed"
                 evaluations.reverse()
-            elif callback == "action":
-                evaluations[:] = deepcopy(evaluations)
+            elif callback in {"action", "rebuilt-action"}:
+                evaluations[:] = (
+                    json.loads(json.dumps(evaluations)) if callback == "rebuilt-action" else deepcopy(evaluations)
+                )
                 for evaluation in evaluations:
                     evaluation["guardrail_status"] = "success"
+            elif mixed_outcome_rebuild:
+                evaluations[:] = json.loads(json.dumps(evaluations))
+                for index, evaluation in enumerate(evaluations):
+                    evaluation["guardrail_id"] = f"canonical-{index}"
+                evaluations[0]["guardrail_status"] = "success"
+                evaluations[1]["guardrail_response"]["annotation"] = "reviewed"
+                if callback == "annotated-pass-then-changed-outcome":
+                    evaluations.reverse()
             elif callback == "replace-with-plain-verdict":
                 evaluations[:] = [
                     {
@@ -1372,12 +1399,15 @@ async def test_failure_callback_preserves_monitor_blocks(
     )
     guardrail = CustomGuardrail(guardrail_name="local-block")
     for index in range(3 if callback == "reverse-blocks-and-drop-pass" else 2):
-        is_pass = index == 1 and callback in {
-            "keep-rebuilt-pass",
-            "rename-rebuilt-pass",
-            "reverse-blocks-and-drop-pass",
-        }
-        has_detail = (callback == "reverse-annotated-verdicts" and index == 1) or index == 2
+        is_pass = index == 1 and (
+            mixed_outcome_rebuild
+            or callback in {"keep-rebuilt-pass", "rename-rebuilt-pass", "reverse-blocks-and-drop-pass"}
+        )
+        has_detail = (
+            (mixed_outcome_rebuild and index == 0)
+            or (callback == "reverse-annotated-verdicts" and index == 1)
+            or index == 2
+        )
         guardrail_id = "old-pass" if is_pass and callback == "reverse-blocks-and-drop-pass" else original_id
         guardrail.add_standard_logging_guardrail_information_to_request_data(
             guardrail_json_response={

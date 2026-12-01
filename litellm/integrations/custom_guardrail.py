@@ -130,12 +130,13 @@ class GuardrailEvaluationMatches:
     def matched_originals(self) -> tuple[int, ...]:
         return tuple(self._originals.values())
 
-    def match(self, evaluation: int) -> bool:
+    def match(self, evaluation: int, *, expanded_candidates: Sequence[Sequence[int]] | None = None) -> bool:
+        candidates: Final = self._candidates if expanded_candidates is None else expanded_candidates
         pending: Final = deque((evaluation,))
         visited: Final[dict[int, int]] = {}  # mutable-ok: track the path to each compatible original
         while pending:
             current = pending.popleft()
-            for original in self._candidates[current]:
+            for original in candidates[current]:
                 if original in visited:
                     continue
                 visited[original] = current
