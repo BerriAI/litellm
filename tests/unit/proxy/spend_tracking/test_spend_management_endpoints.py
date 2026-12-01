@@ -9017,49 +9017,6 @@ def test_capture_rate_rejects_a_range_over_the_maximum(client, monkeypatch):
     assert len(widest.json()["days"]) == SPEND_CAPTURE_RATE_MAX_RANGE_DAYS
 
 
-@pytest.mark.parametrize(
-    ("query", "expected"),
-    [
-        ("provider=bedrock", True),
-        ("provider=openai", False),
-        ("provider=openai&project_ids=proj_a", True),
-        ("provider=openai&project_ids=proj_b", False),
-    ],
-)
-def test_capture_rate_uses_the_stored_bill_only_for_the_scope_the_scheduled_check_stores(
-    client, monkeypatch, query, expected
-):
-    from litellm.proxy.spend_tracking.spend_capture_rate import compute_capture_rate
-
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
-    monkeypatch.setattr(ps, "general_settings", {"spend_capture_rate_check": {"openai_project_ids": ["proj_a"]}})
-    seen = []
-
-    async def fake_report(prisma_client, *, provider, start_date, end_date, threshold, use_stored_bill, **scope):
-        seen.append(use_stored_bill)
-        return compute_capture_rate(
-            provider=provider,
-            start_date=start_date,
-            end_date=end_date,
-            captured_by_day={},
-            billed_by_day={},
-            threshold=threshold,
-        )
-
-    monkeypatch.setattr(spend_management_endpoints, "capture_rate_report", fake_report)
-    app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
-    try:
-        response = client.get(
-            f"/spend/capture_rate?start_date=2026-09-17&end_date=2026-09-18&{query}",
-            headers={"Authorization": "Bearer sk-test"},
-        )
-    finally:
-        app.dependency_overrides.pop(ps.user_api_key_auth, None)
-
-    assert response.status_code == 200, response.text
-    assert seen == [expected]
-
-
 def test_capture_rate_returns_the_report_for_the_requested_window(client, monkeypatch):
     from litellm.proxy.spend_tracking.spend_capture_rate import compute_capture_rate
 

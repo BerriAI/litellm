@@ -20,6 +20,10 @@ from litellm.proxy.spend_tracking.spend_capture_rate import (
     VERTEX_AI_BILLED_LITELLM_PROVIDERS,
     BEDROCK_BILLED_LITELLM_PROVIDERS,
     AwsBillingTransport,
+    AzureBillingScope,
+    BedrockBillingScope,
+    GcpBillingScope,
+    bill_scope,
     AzureBillingTransport,
     GcpBillingTransport,
     ProviderBillingCredentialMissing,
@@ -69,6 +73,15 @@ def _page(*buckets: dict[str, object], next_page: str | None = None) -> dict[str
     return {"object": "page", "data": list(buckets), "has_more": next_page is not None, "next_page": next_page}
 
 
+_UNFILTERED_OPENAI_SCOPE = bill_scope(
+    "openai",
+    openai_project_ids=(),
+    bedrock_scope=BedrockBillingScope(),
+    azure_scope=AzureBillingScope(),
+    gcp_scope=GcpBillingScope(),
+)
+
+
 def _fake_prisma(rows: list[dict[str, object]]) -> MagicMock:
     prisma = MagicMock()
     prisma.db.query_raw = AsyncMock(return_value=rows)
@@ -81,20 +94,24 @@ class _FakeSpendDb:
     def __init__(self, captured: Mapping[str, float], bill: Mapping[tuple[str, str], float] | None = None) -> None:
         self.captured = dict(captured)
         self.bill = dict(bill or {})
+        self.scopes = dict.fromkeys(self.bill, _UNFILTERED_OPENAI_SCOPE)
 
     async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
         if "LiteLLM_ProviderDailyBilledSpend" not in query:
             return [{"date": day, "spend": spend} for day, spend in self.captured.items()]
-        provider, start, end = args
+        provider, start, end, scope = args
         return [
             {"date": day, "spend": spend}
             for (stored_provider, day), spend in self.bill.items()
-            if stored_provider == provider and str(start) <= day <= str(end)
+            if stored_provider == provider
+            and str(start) <= day <= str(end)
+            and self.scopes[(stored_provider, day)] == scope
         ]
 
-    async def execute_raw(self, query: str, provider: str, days: list[str], spends: list[float]) -> int:
+    async def execute_raw(self, query: str, provider: str, days: list[str], spends: list[float], scope: str) -> int:
         assert "LiteLLM_ProviderDailyBilledSpend" in query, query
         self.bill.update({(provider, day): spend for day, spend in zip(days, spends, strict=True)})
+        self.scopes.update({(provider, day): scope for day in days})
         return len(days)
 
 
@@ -615,6 +632,44 @@ async def test_report_asks_the_provider_only_for_the_days_not_stored_yet(monkeyp
     ((_, params, _),) = costs_api.calls
     assert (params["start_time"], params["end_time"]) == (_utc_midnight("2026-09-20"), _utc_midnight("2026-09-22"))
     assert db.bill == {("openai", "2026-09-19"): 50.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_projects", "requested_projects", "billed"),
+    [
+        (("proj_a", "proj_b"), ("proj_b", "proj_a"), 50.0),
+        (("proj_a",), ("proj_b",), 100.0),
+        ((), ("proj_a",), 100.0),
+    ],
+)
+async def test_report_reuses_a_stored_day_only_for_the_billing_filters_it_was_read_with(
+    monkeypatch, stored_projects, requested_projects, billed
+):
+    monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
+    db = _FakeSpendDb({})
+    await run_spend_capture_rate_check(
+        _spend_prisma(db),
+        SpendCaptureRateCheckSettings(lookback_days=1, settle_days=1, openai_project_ids=stored_projects),
+        alert=AsyncMock(),
+        publish=MagicMock(),
+        today=date(2026, 9, 21),
+        http_get=_FakeCostsApi(_page(_bucket("2026-09-20", 50.0))),
+    )
+
+    report = await capture_rate_report(
+        _spend_prisma(db),
+        provider="openai",
+        start_date=date(2026, 9, 20),
+        end_date=date(2026, 9, 20),
+        threshold=0.9,
+        openai_project_ids=requested_projects,
+        http_get=_FakeCostsApi(_page(_bucket("2026-09-20", 100.0))),
+        use_stored_bill=True,
+    )
+
+    assert isinstance(report, CaptureRateReport)
+    assert report.provider_spend == billed
 
 
 @pytest.mark.asyncio

@@ -7,6 +7,8 @@ and the proxy's AWS credentials; Azure: Cost Management and the proxy's Azure id
 Billing BigQuery export and the proxy's Google credentials).
 """
 
+import hashlib
+import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -89,15 +91,15 @@ _CAPTURED_SPEND_BY_DAY_SQL: Final = """
 _STORED_BILL_BY_DAY_SQL: Final = """
     SELECT date, billed_spend AS spend
     FROM "LiteLLM_ProviderDailyBilledSpend"
-    WHERE provider = $1 AND date >= $2 AND date <= $3
+    WHERE provider = $1 AND date >= $2 AND date <= $3 AND scope = $4
 """
 
 _STORE_BILL_SQL: Final = """
-    INSERT INTO "LiteLLM_ProviderDailyBilledSpend" (provider, date, billed_spend, fetched_at)
-    SELECT $1, bill.day, bill.spend, CURRENT_TIMESTAMP
+    INSERT INTO "LiteLLM_ProviderDailyBilledSpend" (provider, date, billed_spend, scope, fetched_at)
+    SELECT $1, bill.day, bill.spend, $4, CURRENT_TIMESTAMP
     FROM UNNEST($2::text[], $3::float8[]) AS bill(day, spend)
     ON CONFLICT (provider, date)
-    DO UPDATE SET billed_spend = EXCLUDED.billed_spend, fetched_at = EXCLUDED.fetched_at
+    DO UPDATE SET billed_spend = EXCLUDED.billed_spend, scope = EXCLUDED.scope, fetched_at = EXCLUDED.fetched_at
 """
 
 
@@ -148,18 +150,18 @@ async def captured_spend_by_day(
 
 
 async def stored_bill_by_day(
-    prisma_client: "PrismaClient", *, provider: SpendCaptureProvider, start_date: date, end_date: date
+    prisma_client: "PrismaClient", *, provider: SpendCaptureProvider, start_date: date, end_date: date, scope: str
 ) -> Mapping[str, float]:
-    """The provider's bill per UTC day (ISO date) for the days the scheduled check has stored."""
+    """The provider's bill per UTC day (ISO date) for the days the scheduled check stored under ``scope``."""
     from litellm.proxy.utils import query_raw_rows
 
     rows: Final = await query_raw_rows(
-        prisma_client.db, _STORED_BILL_BY_DAY_SQL, provider, start_date.isoformat(), end_date.isoformat()
+        prisma_client.db, _STORED_BILL_BY_DAY_SQL, provider, start_date.isoformat(), end_date.isoformat(), scope
     )
     return MappingProxyType({row.date: row.spend for row in _CAPTURED_SPEND_ROWS.validate_python(rows)})
 
 
-async def store_bill(prisma_client: "PrismaClient", report: CaptureRateReport) -> None:
+async def store_bill(prisma_client: "PrismaClient", report: CaptureRateReport, scope: str) -> None:
     """Keep every day of a bill the scheduled check read; a day read again takes the provider's latest figure."""
     try:
         await prisma_client.db.execute_raw(
@@ -167,6 +169,7 @@ async def store_bill(prisma_client: "PrismaClient", report: CaptureRateReport) -
             report.provider,
             [day.date for day in report.days],
             [day.provider_spend for day in report.days],
+            scope,
         )
     except Exception as exc:  # noqa: BLE001  # a bill that cannot be stored must not stop the check or its alert
         verbose_proxy_logger.warning("Spend capture-rate check: could not store the %s bill: %s", report.provider, exc)
@@ -260,6 +263,29 @@ _DEFAULT_AZURE_SCOPE: Final = AzureBillingScope()
 _DEFAULT_AZURE_TRANSPORT: Final = AzureBillingTransport()
 _DEFAULT_GCP_SCOPE: Final = GcpBillingScope()
 _DEFAULT_GCP_TRANSPORT: Final = GcpBillingTransport()
+
+
+def bill_scope(
+    provider: SpendCaptureProvider,
+    *,
+    openai_project_ids: Sequence[str],
+    bedrock_scope: BedrockBillingScope,
+    azure_scope: AzureBillingScope,
+    gcp_scope: GcpBillingScope,
+) -> str:
+    """Names the slice of ``provider``'s bill these filters select, so a stored day is reused only for the same slice."""
+    match provider:
+        case "openai":
+            filters: Sequence[Sequence[str]] = (openai_project_ids,)
+        case "bedrock":
+            filters = (bedrock_scope.services, bedrock_scope.linked_account_ids)
+        case "azure":
+            filters = (azure_scope.scopes, azure_scope.service_names)
+        case "vertex_ai":
+            filters = ((gcp_scope.table or "",), gcp_scope.service_names, gcp_scope.project_ids)
+        case _:
+            assert_never(provider)
+    return hashlib.sha256(json.dumps([sorted(set(values)) for values in filters]).encode()).hexdigest()
 
 
 async def _provider_bill(
@@ -374,7 +400,19 @@ async def capture_rate_report(
 ) -> CheckResult:
     """With ``use_stored_bill``, stored days come from the table and the provider is asked only for the rest."""
     stored: Final[Mapping[str, float]] = (
-        await stored_bill_by_day(prisma_client, provider=provider, start_date=start_date, end_date=end_date)
+        await stored_bill_by_day(
+            prisma_client,
+            provider=provider,
+            start_date=start_date,
+            end_date=end_date,
+            scope=bill_scope(
+                provider,
+                openai_project_ids=openai_project_ids,
+                bedrock_scope=bedrock_scope,
+                azure_scope=azure_scope,
+                gcp_scope=gcp_scope,
+            ),
+        )
         if use_stored_bill
         else {}
     )
@@ -469,6 +507,13 @@ async def _check_every_provider(
     """Check every configured provider over the settled days before ``today``, store each bill and publish each outcome."""
     end_date: Final = (today or datetime.now(timezone.utc).date()) - timedelta(days=settings.settle_days)
     start_date: Final = end_date - timedelta(days=settings.lookback_days - 1)
+    bedrock_scope: Final = BedrockBillingScope(
+        settings.bedrock_cost_explorer_services, settings.bedrock_linked_account_ids
+    )
+    azure_scope: Final = AzureBillingScope(settings.azure_cost_management_scopes, settings.azure_cost_service_names)
+    gcp_scope: Final = GcpBillingScope(
+        settings.gcp_billing_export_table, settings.gcp_billing_service_names, settings.gcp_billing_project_ids
+    )
     results: Final = tuple(
         [
             await capture_rate_report(
@@ -479,15 +524,9 @@ async def _check_every_provider(
                 threshold=settings.threshold,
                 upper_threshold=settings.upper_threshold,
                 openai_project_ids=settings.openai_project_ids,
-                bedrock_scope=BedrockBillingScope(
-                    settings.bedrock_cost_explorer_services, settings.bedrock_linked_account_ids
-                ),
-                azure_scope=AzureBillingScope(settings.azure_cost_management_scopes, settings.azure_cost_service_names),
-                gcp_scope=GcpBillingScope(
-                    settings.gcp_billing_export_table,
-                    settings.gcp_billing_service_names,
-                    settings.gcp_billing_project_ids,
-                ),
+                bedrock_scope=bedrock_scope,
+                azure_scope=azure_scope,
+                gcp_scope=gcp_scope,
                 http_get=http_get,
                 aws_transport=aws_transport,
                 azure_transport=azure_transport,
@@ -498,7 +537,17 @@ async def _check_every_provider(
     )
     for result in results:
         if isinstance(result, CaptureRateReport):
-            await store_bill(prisma_client, result)
+            await store_bill(
+                prisma_client,
+                result,
+                bill_scope(
+                    result.provider,
+                    openai_project_ids=settings.openai_project_ids,
+                    bedrock_scope=bedrock_scope,
+                    azure_scope=azure_scope,
+                    gcp_scope=gcp_scope,
+                ),
+            )
         publish(result.provider, _published_rate(result))
         verbose_proxy_logger.info("Spend capture-rate check: %s", result)
     return results
