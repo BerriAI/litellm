@@ -640,7 +640,7 @@ def covered_guardrail_actions(
         )
         if index is not None:
             kept[snapshot.action] -= 1
-            original: Final = originals.pop(index)
+            original = originals.pop(index)
             if index < len(before):
                 replaced.append(original.action)
         elif isinstance(identity, int):
