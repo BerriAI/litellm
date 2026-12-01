@@ -145,8 +145,9 @@ where
                 reason: "no remote catalog source is configured".to_owned(),
             });
         };
-        let failed = |why: &dyn std::fmt::Display| AdminFailure::InvalidRequest {
-            reason: format!("catalog_refresh_failed: {why}"),
+        let failed = |why: &dyn std::fmt::Display| {
+            tracing::warn!(error = %why, "the catalog refresh failed");
+            AdminFailure::UpstreamUnavailable
         };
         let fetched = source.fetch().await.map_err(|e| failed(&e))?;
         let document = parse_document(&fetched.bytes).map_err(|e| failed(&e))?;

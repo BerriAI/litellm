@@ -67,4 +67,8 @@ pub enum AdminFailure {
     /// 503 `kek_rotating`: a key rotation is in progress; the write can be retried.
     #[error("a key rotation is in progress")]
     KekRotating,
+    /// 502 `upstream_unavailable`: a remote source did not answer or sent a document that does not
+    /// load; the active state is unchanged.
+    #[error("the upstream source is unavailable")]
+    UpstreamUnavailable,
 }
