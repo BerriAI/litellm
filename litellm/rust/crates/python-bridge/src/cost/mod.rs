@@ -162,7 +162,7 @@ impl RustTokenUsage {
         for length in [usage.input_audio_seconds, usage.input_video_seconds] {
             seconds(length)?;
         }
-        Ok(Self(usage.billed()))
+        Ok(Self(usage.to_billed_usage()))
     }
 }
 

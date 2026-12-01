@@ -93,7 +93,7 @@ pub struct Reservation<'a> {
     pub configured: Option<&'a EstimatedOutputTokens>,
 }
 
-fn saturated(count: i128) -> i64 {
+fn saturate_to_i64(count: i128) -> i64 {
     i64::try_from(count).unwrap_or(if count < 0 { i64::MIN } else { i64::MAX })
 }
 
@@ -147,7 +147,7 @@ impl From<litellm_callbacks::HostCallError> for Stop {
     }
 }
 
-fn refused(abort: Option<Abort>) -> Result<(), Stop> {
+fn stop_on_abort(abort: Option<Abort>) -> Result<(), Stop> {
     abort.map_or(Ok(()), |abort| Err(Stop::Refused(Box::new(abort))))
 }
 
@@ -197,8 +197,8 @@ impl Reservation<'_> {
     ) -> Result<TokenEstimate, Stop> {
         match response {
             Some(Ok((input, output))) => Ok(TokenEstimate {
-                input: saturated(input),
-                output: saturated(output),
+                input: saturate_to_i64(input),
+                output: saturate_to_i64(output),
                 exact: (input as f64, output as f64),
                 counts_unpriced_media: false,
             }),
@@ -255,7 +255,7 @@ impl ParallelRequestLimiter {
         ctx: Ctx<'_>,
         reservation: Reservation<'_>,
     ) -> Result<(), Stop> {
-        refused(self.first_pass(state, &facts, ctx).await?)?;
+        stop_on_abort(self.first_pass(state, &facts, ctx).await?)?;
         if !state.stash().first_pass_admitted {
             return Ok(());
         }
@@ -315,7 +315,7 @@ impl ParallelRequestLimiter {
                         },
                     )
                     .await?;
-                let estimated_tokens = saturated(i128::from(input) + i128::from(output));
+                let estimated_tokens = saturate_to_i64(i128::from(input) + i128::from(output));
                 if let Some(declared) = configured
                     && estimated_tokens > min
                 {
@@ -347,7 +347,7 @@ impl ParallelRequestLimiter {
             None => facts,
         };
         if plan.reserves {
-            refused(self.reserve_tokens(state, &facts, ctx).await?)?;
+            stop_on_abort(self.reserve_tokens(state, &facts, ctx).await?)?;
         }
         if !plan.has_io {
             return Ok(());
@@ -382,7 +382,7 @@ impl ParallelRequestLimiter {
             ..facts
         };
         let amount = self.reservation_amount(&facts);
-        refused(self.reserve_io(state, &facts, amount, ctx).await?)
+        stop_on_abort(self.reserve_io(state, &facts, amount, ctx).await?)
     }
 }
 

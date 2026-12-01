@@ -55,7 +55,7 @@ impl Recording {
     fn with_behavior(behavior: HookBehavior) -> Arc<Self> {
         Arc::new(Self {
             manifest: Manifest {
-                selection: Selection::named("recording"),
+                selection: Selection::with_name("recording"),
                 subscriptions: vec![
                     Subscription {
                         writes: FieldSet::of(&[Field::OptionalParams]),
@@ -624,7 +624,7 @@ impl Callback for Facts {
     fn manifest(&self) -> &Manifest {
         static MANIFEST: std::sync::OnceLock<Manifest> = std::sync::OnceLock::new();
         MANIFEST.get_or_init(|| Manifest {
-            selection: Selection::named("facts"),
+            selection: Selection::with_name("facts"),
             subscriptions: vec![Subscription {
                 reads: FieldSet::of(&FACTS),
                 ..Subscription::on(Hook::AttemptEnded)

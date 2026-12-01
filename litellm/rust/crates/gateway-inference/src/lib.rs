@@ -173,7 +173,7 @@ impl<H: Host> Gateway<H> {
     ) -> Result<Self, litellm_http::Error> {
         let provider = resources.pool.client(&http, ClientVariant::Provider)?;
         let auth = resources.auth.clone();
-        let cost_map = Arc::new(ArcSwap::from_pointee(CostMap::bundled()));
+        let cost_map = Arc::new(ArcSwap::from_pointee(CostMap::from_bundled()));
         let pricing = Arc::new(pricing::CostMapPricing::new(
             cost_map.clone(),
             CostConfig::default(),

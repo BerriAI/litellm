@@ -136,11 +136,11 @@ impl Side {
         let admission = self.breaker.admit(Instant::now()).ok()?;
         match self.pool.acquire().await {
             Ok(connection) => {
-                admission.succeeded();
+                admission.record_success();
                 Some(connection)
             }
             Err(_) => {
-                admission.failed(Failure::Hard, Instant::now());
+                admission.record_failure(Failure::Hard, Instant::now());
                 None
             }
         }
@@ -149,7 +149,7 @@ impl Side {
     async fn acquire(&self) -> Result<Connection, Error> {
         let result = self.pool.acquire().await;
         if result.is_err() {
-            self.breaker.failed(Failure::Hard, Instant::now());
+            self.breaker.record_failure(Failure::Hard, Instant::now());
         }
         Ok(result?)
     }

@@ -204,7 +204,7 @@ pub fn python_int_text(text: &str) -> Out<Option<i128>> {
         .transpose()
 }
 
-pub fn truncated(float: f64) -> Out<Option<i128>> {
+pub fn float_to_int(float: f64) -> Out<Option<i128>> {
     if !float.is_finite() {
         return Ok(None);
     }
