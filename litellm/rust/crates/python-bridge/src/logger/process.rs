@@ -376,7 +376,7 @@ mod tests {
 
     fn event(level: litellm_tracing::Level, target: &'static str) -> bool {
         let floors = super::Floors::new();
-        floors.refresh([20, 40, 10]);
+        floors.refresh([20, 40, 10, 30]);
         let callsite = tracing::callsite::Identifier(&CALLSITE);
         let fields = tracing::field::FieldSet::new(&[], callsite);
         let metadata = litellm_tracing::Metadata::new(

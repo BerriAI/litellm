@@ -4,6 +4,7 @@
 use crate::{
     Error, LedgerFault, MigrationSource, Row, Session,
     conn::Conn,
+    policy,
     session::identifier,
     source::{self, Script},
 };
@@ -126,9 +127,10 @@ impl<'a> Ledger<'a> {
         for [name, checksum] in finished.iter().filter(|[name, _]| names.contains(name)) {
             source::verify(source, name, checksum)?;
         }
-        let applied = finished.into_iter().map(|[name, _]| name).collect();
-        let scripts = names
-            .difference(&applied)
+        let bundled: Vec<String> = names.into_iter().collect();
+        let applied: Vec<String> = finished.into_iter().map(|[name, _]| name).collect();
+        let scripts = policy::pending_names(&bundled, &applied)
+            .iter()
             .map(|name| source::script(source, name))
             .collect::<Result<_, _>>()?;
         conn.batch("COMMIT").await?;

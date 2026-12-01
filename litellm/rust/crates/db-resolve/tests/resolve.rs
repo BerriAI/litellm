@@ -480,6 +480,21 @@ fn budgeted_endpoint() -> Endpoint {
         ..budgeted_endpoint()
     }
 )]
+#[case::percent_escape_in_the_database_name(
+    "postgresql://u@db/missing%20one/extra",
+    Endpoint { database: "missing%20one".to_owned(), ..budgeted_endpoint() }
+)]
+#[case::system_root_store(
+    "postgresql://u@db/proxy?sslmode=verify-full&sslrootcert=system",
+    Endpoint { ssl_mode: SslMode::VerifyFull, ssl_root_cert: None, ..budgeted_endpoint() }
+)]
+#[case::schema_with_a_quote(
+    "postgresql://u@db/proxy?schema=tenant%20%22one%22",
+    Endpoint {
+        options: vec![("search_path".to_owned(), "\"tenant \"\"one\"\"\"".to_owned())],
+        ..budgeted_endpoint()
+    }
+)]
 #[case::require_without_strict_never_verifies_the_operator_cert(
     "postgresql://u@db/proxy?sslmode=require&sslcert=/certs/root.pem&schema=public",
     Endpoint { ssl_mode: SslMode::Require, ..budgeted_endpoint() }

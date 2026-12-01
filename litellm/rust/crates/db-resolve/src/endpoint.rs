@@ -1,5 +1,8 @@
 use std::{iter, path::PathBuf};
 
+/// libpq's `sslrootcert` value for the operating system's trust store, which is what the pool uses without a root.
+const SYSTEM_ROOTS: &str = "system";
+
 use litellm_db::{ClientIdentity, Endpoint, PoolLimits, SslMode};
 use litellm_python_compat::number;
 
@@ -73,7 +76,10 @@ impl<'a> Tls<'a> {
                 .sslaccept
                 .as_deref()
                 .map_or(libpq, |accept| accept == STRICT),
-            root_cert: params.sslcert.as_deref().or(params.sslrootcert.as_deref()),
+            root_cert: params.sslcert.as_deref().or(params
+                .sslrootcert
+                .as_deref()
+                .filter(|root| *root != SYSTEM_ROOTS)),
         }
     }
 
@@ -220,7 +226,12 @@ fn session_options(
         .schema
         .as_deref()
         .filter(|schema| *schema != DEFAULT_SCHEMA)
-        .map(|schema| ("search_path".to_owned(), format!("\"{schema}\"")));
+        .map(|schema| {
+            (
+                "search_path".to_owned(),
+                format!("\"{}\"", schema.replace('"', "\"\"")),
+            )
+        });
     let pinned = params.options.as_deref().unwrap_or_default();
     let (settings, unsent): (Vec<(String, String)>, Vec<String>) = match shlex::split(pinned) {
         Some(tokens) => {

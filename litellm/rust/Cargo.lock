@@ -4939,6 +4939,7 @@ dependencies = [
  "litellm-coroutine",
  "litellm-cost",
  "litellm-db",
+ "litellm-db-migrate",
  "litellm-db-resolve",
  "litellm-env",
  "litellm-error",
