@@ -703,13 +703,14 @@ def _is_keepalive_frame(chunk: object) -> bool:
     return is_anthropic_ping_chunk(chunk) or _is_sse_comment_frame(chunk)
 
 
+_SSE_MESSAGE_START_FRAME: Final = re.compile(rb"\A(?:(?!event:)[^\r\n]+\r?\n)*event: ?message_start\r?\n")
+
+
 def _opens_message_start(chunk: object) -> bool:
     event: Final = as_str_mapping(chunk)
     if event is not None:
         return event.get("type") == "message_start"
-    return isinstance(chunk, (bytes, bytearray)) and chunk.startswith(
-        (b"event: message_start\n", b"event: message_start\r\n")
-    )
+    return isinstance(chunk, (bytes, bytearray)) and _SSE_MESSAGE_START_FRAME.match(chunk) is not None
 
 
 def _message_start_id(chunk: object) -> str | None:
