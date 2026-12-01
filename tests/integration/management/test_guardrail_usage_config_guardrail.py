@@ -196,13 +196,14 @@ def test_usage_detail_serves_the_stored_runs_of_a_guardrail_removed_from_config(
 
 
 @pytest.mark.parametrize(
-    ("disable_error_logs", "raw_input_mode", "enable_error_logs_during_failure"),
+    ("disable_error_logs", "raw_input_mode", "error_log_reload"),
     [
-        pytest.param(True, None, False, id="no-error-logs"),
-        pytest.param(False, None, False, id="error-logs"),
-        pytest.param(True, "sequential", False, id="raw-input"),
-        pytest.param(True, "parallel", False, id="parallel-raw-input"),
-        pytest.param(True, None, True, id="enable-error-logs-during-failure"),
+        pytest.param(True, None, None, id="no-error-logs"),
+        pytest.param(False, None, None, id="error-logs"),
+        pytest.param(True, "sequential", None, id="raw-input"),
+        pytest.param(True, "parallel", None, id="parallel-raw-input"),
+        pytest.param(True, None, "enable", id="enable-error-logs-during-failure"),
+        pytest.param(True, None, "pulse", id="disable-error-logs-again-before-flush"),
     ],
 )
 @pytest.mark.parametrize("use_spend_logs_ledger", [True, False], ids=["rust-writer", "python-writer"])
@@ -212,7 +213,7 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
     disable_error_logs: bool,
     use_spend_logs_ledger: bool,
     raw_input_mode: str | None,
-    enable_error_logs_during_failure: bool,
+    error_log_reload: str | None,
 ) -> None:
     reply: Final = Reply(
         body=json.dumps(
@@ -232,19 +233,30 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
         ).encode()
     )
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
-    config["general_settings"]["disable_error_logs"] = disable_error_logs
+    if error_log_reload is None:
+        config["general_settings"]["disable_error_logs"] = disable_error_logs
     config["general_settings"]["use_spend_logs_ledger"] = use_spend_logs_ledger
     config["litellm_settings"]["cache"] = False
-    if enable_error_logs_during_failure:
+    if error_log_reload is not None:
+        if error_log_reload == "pulse":
+            config["general_settings"]["proxy_batch_write_at"] = 120
         (tmp_path / "reload_logging.py").write_text(
+            f"PULSE = {error_log_reload == 'pulse'}\n"
             """
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
+from litellm.proxy.utils import request_spend_log_flush
 
 
 class EnableErrorLogs(CustomLogger):
-    async def async_post_call_failure_hook(self, **kwargs):
-        proxy_server.general_settings["disable_error_logs"] = False
+    async def async_pre_call_hook(self, **kwargs):
+        proxy_server.general_settings.apply_db_row("general_settings", {"disable_error_logs": True})
+
+    async def async_post_call_failure_hook(self, original_exception, **kwargs):
+        if not PULSE or "input-filter" in str(original_exception):
+            proxy_server.general_settings.apply_db_row("general_settings", {"disable_error_logs": False})
+        else:
+            request_spend_log_flush(proxy_server.prisma_client)
 
 
 logger = EnableErrorLogs()
@@ -290,7 +302,11 @@ logger = EnableErrorLogs()
             }
         ]
         path.write_text(yaml.safe_dump(config))
-        with owned_proxy(gateway, tmp_path, {"DATABASE_URL": database_url}, config=path) as proxy:
+        env: Final = {
+            "DATABASE_URL": database_url,
+            **({"SPEND_LOG_QUEUE_POLL_INTERVAL": "120"} if error_log_reload == "pulse" else {}),
+        }
+        with owned_proxy(gateway, tmp_path, env, config=path) as proxy:
             for prompt, guardrail in (("rejectinput", "input-filter"), ("hello", "output-filter")):
                 response: Final = proxy.request(
                     "POST",
@@ -312,7 +328,7 @@ logger = EnableErrorLogs()
                 (model,),
                 database_url=database_url,
             )
-            logs_enabled: Final = not disable_error_logs or enable_error_logs_during_failure
+            logs_enabled: Final = not disable_error_logs or error_log_reload == "enable"
             assert logs == ([{"status": "failure"}] * 2 if logs_enabled else [])
             output_id: Final = string_value(listed_guardrail(proxy, "output-filter")["guardrail_id"])
             indexed: Final = proxy.get("/guardrails/usage/logs", {"guardrail_id": output_id})

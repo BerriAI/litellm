@@ -20,7 +20,6 @@ from collections.abc import (
     Awaitable,
     Callable,
     Coroutine,
-    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -2103,13 +2102,21 @@ def _record_suppressed_guardrail_metrics() -> bool:
     )
 
 
-async def _queue_guardrail_evaluations(
-    entries: object, start_time: datetime, kept_row_evaluations: Iterable[tuple[str, str]] = ()
-) -> None:
+def _snapshot_guardrail_actions(entries: object) -> tuple[tuple[str, str], ...]:
+    from litellm.proxy.guardrails.usage_tracking import guardrail_metric_actions
+
+    try:
+        return guardrail_metric_actions(entries)
+    except (AttributeError, TypeError, ValueError):
+        verbose_proxy_logger.warning("Skipped malformed guardrail evaluations for the Guardrails Monitor")
+        return ()
+
+
+async def _queue_guardrail_evaluations(entries: object, start_time: datetime) -> None:
     from litellm.proxy.guardrails.usage_tracking import queue_unlogged_guardrail_metrics
 
     try:
-        await queue_unlogged_guardrail_metrics(entries, start_time, kept_row_evaluations=kept_row_evaluations)
+        await queue_unlogged_guardrail_metrics(entries, start_time)
     except (AttributeError, TypeError, ValueError):
         verbose_proxy_logger.warning("Skipped malformed guardrail evaluations for the Guardrails Monitor")
 
@@ -2145,6 +2152,7 @@ async def record_suppressed_failure_guardrail_metrics(
     request_evaluations: Sequence[StandardLoggingGuardrailInformation] | None = None,
 ) -> AsyncGenerator[None]:
     from litellm.proxy.auth.auth_utils import is_authentication_failure
+    from litellm.proxy.guardrails.usage_tracking import queue_guardrail_metric_actions
 
     if not _record_suppressed_guardrail_metrics():
         yield
@@ -2167,14 +2175,16 @@ async def record_suppressed_failure_guardrail_metrics(
         return
     recorded: Final = recorded_guardrail_information(request) if request_evaluations is None else request_evaluations
     recorded_ids: Final = frozenset(map(id, recorded))
+    actions: Final = _snapshot_guardrail_actions(entries)
+    raw_actions: Final = _snapshot_guardrail_actions(tuple(entry for entry in raw if id(entry) not in recorded_ids))
     kept: Final = _KeptFailureGuardrailEvaluations(call_id if isinstance(call_id, str) else "")
     token: Final = _kept_failure_spend_log.set(kept if kept.call_id else None)
     try:
         yield
     finally:
         _kept_failure_spend_log.reset(token)
-        await _queue_guardrail_evaluations(entries, start_time, kept.actions)
-        await _queue_guardrail_evaluations(tuple(entry for entry in raw if id(entry) not in recorded_ids), start_time)
+        await queue_guardrail_metric_actions(actions, start_time, kept_row_evaluations=kept.actions)
+        await queue_guardrail_metric_actions(raw_actions, start_time)
 
 
 def _proxy_only_error_logged_metadata_keys(*, authenticated: bool, past_pre_call: bool) -> frozenset[str]:
@@ -9926,9 +9936,27 @@ async def _write_spend_logs_in_python(
 ) -> None:
     n_retry_times: Final = 3
 
-    logs_to_process: Final = _spend_logs_allowed_at_flush(await dequeue_spend_logs(prisma_client, max_logs))
+    from litellm.proxy.guardrails.usage_tracking import (
+        process_spend_logs_guardrail_usage,
+        queue_suppressed_spend_log_guardrail_metrics,
+    )
+    from litellm.proxy.proxy_server import current_general_settings, disable_spend_logs
+
+    queued: Final = await dequeue_spend_logs(prisma_client, max_logs)
+    disable_error_logs: Final = current_general_settings().get("disable_error_logs") is True
+    logs_to_process: Final = _spend_logs_allowed_at_flush(
+        queued, disable_spend_logs=disable_spend_logs, disable_error_logs=disable_error_logs
+    )
 
     try:
+        if disable_error_logs and not disable_spend_logs:
+            await queue_suppressed_spend_log_guardrail_metrics(
+                tuple(
+                    row
+                    for row in queued
+                    if row.get("status") == "failure" and row.get("accounting_log_disabled") is not True
+                )
+            )
         await ProxyUpdateSpend.update_spend_logs(
             n_retry_times=n_retry_times,
             prisma_client=prisma_client,
@@ -9946,10 +9974,6 @@ async def _write_spend_logs_in_python(
 
     # Guardrail/policy usage tracking (same batch, outside spend-logs update)
     try:
-        from litellm.proxy.guardrails.usage_tracking import (
-            process_spend_logs_guardrail_usage,
-        )
-
         await process_spend_logs_guardrail_usage(
             prisma_client=prisma_client,
             logs_to_process=logs_to_process,
@@ -10280,10 +10304,9 @@ def accounting_only_spend_log(row: Mapping[str, object]) -> Mapping[str, object]
     }
 
 
-def _spend_logs_allowed_at_flush(rows: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
-    from litellm.proxy.proxy_server import current_general_settings, disable_spend_logs
-
-    disable_error_logs: Final = current_general_settings().get("disable_error_logs") is True
+def _spend_logs_allowed_at_flush(
+    rows: Sequence[Mapping[str, object]], *, disable_spend_logs: bool, disable_error_logs: bool
+) -> Sequence[Mapping[str, object]]:
     if not disable_spend_logs and not disable_error_logs:
         return rows
 

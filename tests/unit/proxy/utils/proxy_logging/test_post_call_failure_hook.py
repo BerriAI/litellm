@@ -800,9 +800,10 @@ async def test_handle_logging_proxy_only_path_attributes_with_read_only_metadata
     update_kwargs = logging_obj.update_environment_variables.call_args.kwargs
     assert update_kwargs["custom_llm_provider"] == "openai"
     assert update_kwargs["litellm_params"]["custom_llm_provider"] == "openai"
-    assert {
-        key: update_kwargs["litellm_params"]["metadata"][key] for key in ("preexisting", "user_api_key_alias")
-    } == {"preexisting": "logged", "user_api_key_alias": "frozen"}
+    assert {key: update_kwargs["litellm_params"]["metadata"][key] for key in ("preexisting", "user_api_key_alias")} == {
+        "preexisting": "logged",
+        "user_api_key_alias": "frozen",
+    }
     assert update_kwargs["litellm_params"]["metadata"]["tags"] == ["checkout"]
     assert update_kwargs["litellm_params"]["metadata"]["standard_logging_guardrail_information"] == guardrail_info
 
@@ -1227,16 +1228,20 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
 
 
 @pytest.mark.asyncio
-async def test_enabling_error_logs_during_guardrail_failure_counts_the_kept_row_once(
-    proxy_logging, make_user_api_key_auth, monkeypatch
+@pytest.mark.parametrize("enable_error_logs", [True, False], ids=["enable-error-logs", "clear-verdicts"])
+async def test_failure_callback_keeps_one_monitor_block(
+    proxy_logging, make_user_api_key_auth, monkeypatch, enable_error_logs
 ):
     from litellm.proxy import proxy_server
     from litellm.proxy.guardrails import usage_tracking
     from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 
-    class EnableErrorLogs(CustomLogger):
-        async def async_post_call_failure_hook(self, **kwargs):
-            proxy_server.general_settings["disable_error_logs"] = False
+    class UpdateFailure(CustomLogger):
+        async def async_post_call_failure_hook(self, request_data, **kwargs):
+            if enable_error_logs:
+                proxy_server.general_settings["disable_error_logs"] = False
+            else:
+                request_data["metadata"]["standard_logging_guardrail_information"].clear()
 
     monkeypatch.setattr(proxy_server, "general_settings", {"disable_error_logs": True, "use_spend_logs_ledger": False})
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
@@ -1250,7 +1255,7 @@ async def test_enabling_error_logs_during_guardrail_failure_counts_the_kept_row_
     monkeypatch.setattr(
         litellm,
         "callbacks",
-        [EnableErrorLogs(), ProxyDBLogger(spend_writer=lambda: proxy_logging.db_spend_update_writer)],
+        [UpdateFailure(), ProxyDBLogger(spend_writer=lambda: proxy_logging.db_spend_update_writer)],
     )
     logging_obj, request = litellm.utils.function_setup(
         original_function="acompletion",
@@ -1273,7 +1278,7 @@ async def test_enabling_error_logs_during_guardrail_failure_counts_the_kept_row_
         user_api_key_dict=make_user_api_key_auth(request_route="/chat/completions"),
     )
 
-    assert [row["status"] for row in prisma.spend_log_transactions] == ["failure"]
+    assert [row["status"] for row in prisma.spend_log_transactions] == (["failure"] if enable_error_logs else [])
     await usage_tracking.process_spend_logs_guardrail_usage(prisma, prisma.spend_log_transactions)
     counts = [
         (create["requests_evaluated"], create["blocked_count"])

@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use litellm_host_python::release_gil;
 use litellm_repositories::SpendLogRepository;
+use litellm_spend_log_row::SpendLogRow;
 use litellm_spend_log_writer::{
     FlushError, PgLedgerStore, QueuedSpendLog, Retention, SpendLogFlusher, SpendLogWriter,
     WriterSettings,
 };
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::db::NativeDatabase;
@@ -32,6 +33,43 @@ struct GuardrailUsageRow {
     metadata: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     accounting_payload: Option<Map<String, Value>>,
+}
+
+#[derive(Serialize)]
+struct SuppressedGuardrailUsage {
+    #[serde(rename = "startTime")]
+    start_time: String,
+    metadata: SuppressedGuardrailMetadata,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SuppressedGuardrailMetadata {
+    #[serde(alias = "standard_logging_guardrail_information")]
+    guardrail_information: Vec<SuppressedGuardrailEvaluation>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SuppressedGuardrailEvaluation {
+    guardrail_id: Option<String>,
+    guardrail_name: Option<String>,
+    guardrail_status: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum FlushRows {
+    Written(Vec<GuardrailUsageRow>),
+    WithSuppressed(Vec<GuardrailUsageRow>, Vec<SuppressedGuardrailUsage>),
+}
+
+impl SuppressedGuardrailUsage {
+    fn from_row(row: &SpendLogRow) -> Option<Self> {
+        let metadata = serde_json::from_str(&row.metadata).ok()?;
+        Some(Self {
+            start_time: row.start_time.clone(),
+            metadata,
+        })
+    }
 }
 
 fn guardrail_usage_rows(rows: &[QueuedSpendLog]) -> Vec<GuardrailUsageRow> {
@@ -53,20 +91,28 @@ fn guardrail_usage_rows(rows: &[QueuedSpendLog]) -> Vec<GuardrailUsageRow> {
 }
 
 enum PassError {
-    Database(FlushError),
+    Database(FlushError, Vec<SuppressedGuardrailUsage>),
     Aborted(String),
 }
 
 fn map_pass_error(error: PassError) -> PyErr {
     match error {
-        PassError::Database(FlushError { error, pass }) => {
+        PassError::Database(FlushError { error, pass }, suppressed) => {
             let failure = crate::db::map_error(error);
-            Python::attach(
-                |py| match failure.value(py).setattr("failed_spend_log_pass", pass) {
-                    Ok(()) => failure,
-                    Err(error) => error,
-                },
-            )
+            Python::attach(|py| {
+                let result = (|| {
+                    let value = failure.value(py);
+                    value.setattr("failed_spend_log_pass", pass)?;
+                    if !suppressed.is_empty() {
+                        value.setattr(
+                            "suppressed_guardrail_usage",
+                            litellm_host_python::to_py(py, &suppressed)?,
+                        )?;
+                    }
+                    Ok::<_, PyErr>(())
+                })();
+                result.err().unwrap_or(failure)
+            })
         }
         PassError::Aborted(reason) => PyRuntimeError::new_err(reason),
     }
@@ -157,7 +203,7 @@ impl RustSpendLogWriter {
     /// metadata to `retention` (`include`, `exclude`). The pass runs to the end even when the
     /// awaiting task is cancelled, and a failed pass requeues its rows at the head before it
     /// raises `NativeDatabaseFailure`. Returns the written logs the guardrail usage rollup reads.
-    #[pyo3(signature = (limit, retention=None, *, disable_spend_logs=false, disable_error_logs=false))]
+    #[pyo3(signature = (limit, retention=None, *, disable_spend_logs=false, disable_error_logs=false, collect_suppressed_guardrail_usage=false))]
     fn flush<'py>(
         &self,
         py: Python<'py>,
@@ -165,27 +211,43 @@ impl RustSpendLogWriter {
         retention: Option<RetentionFields>,
         disable_spend_logs: bool,
         disable_error_logs: bool,
+        collect_suppressed_guardrail_usage: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let retention = retention.map(|(include, exclude)| Retention { include, exclude });
         let writer = Arc::clone(&self.writer);
         let pass = Box::pin(crate::db::for_caller(
             py,
             crate::logger::capture(py).instrument(async move {
-                Box::pin(writer.flush_with_policy(
+                let mut suppressed = Vec::new();
+                let result = Box::pin(writer.flush_observing_suppressed(
                     limit,
                     retention.as_ref(),
                     disable_spend_logs,
                     disable_error_logs,
+                    |row| {
+                        if collect_suppressed_guardrail_usage {
+                            suppressed.extend(SuppressedGuardrailUsage::from_row(row));
+                        }
+                    },
                 ))
-                .await
-                .map(|rows| guardrail_usage_rows(&rows))
+                .await;
+                match result {
+                    Ok(rows) => Ok((guardrail_usage_rows(&rows), suppressed)),
+                    Err(error) => Err(PassError::Database(error, suppressed)),
+                }
             }),
         )?);
         crate::execution::run_async(
             py,
             async move {
                 match litellm_call_scope::spawn_detached(pass).await {
-                    Ok(result) => result.map_err(PassError::Database),
+                    Ok(result) => result.map(|(written, suppressed)| {
+                        if collect_suppressed_guardrail_usage {
+                            FlushRows::WithSuppressed(written, suppressed)
+                        } else {
+                            FlushRows::Written(written)
+                        }
+                    }),
                     Err(error) => Err(PassError::Aborted(error.to_string())),
                 }
             },

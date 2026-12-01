@@ -13,6 +13,7 @@ from typing import (
     TypedDict,
     TypeVar,
     final,
+    overload,
 )
 
 import httpx
@@ -2298,6 +2299,7 @@ class RustSpendLogWriter:
         on_flush_request: Callable[[], None],
     ) -> RustSpendLogWriter: ...
     def enqueue(self, rows: Sequence[str], at_head: bool, max_bytes: int) -> int: ...
+    @overload
     def flush(
         self,
         limit: int,
@@ -2305,7 +2307,18 @@ class RustSpendLogWriter:
         *,
         disable_spend_logs: bool = False,
         disable_error_logs: bool = False,
+        collect_suppressed_guardrail_usage: Literal[False] = False,
     ) -> Future[list[dict[str, object]]]: ...
+    @overload
+    def flush(
+        self,
+        limit: int,
+        retention: tuple[Sequence[str] | None, Sequence[str] | None] | None = None,
+        *,
+        disable_spend_logs: bool = False,
+        disable_error_logs: bool = False,
+        collect_suppressed_guardrail_usage: Literal[True],
+    ) -> Future[tuple[list[dict[str, object]], list[dict[str, object]]]]: ...
     def wait_idle(self) -> Future[None]: ...
     def dequeue(self, limit: int) -> list[str]: ...
     def dequeue_failed_pass(self, pass_id: int, /) -> list[str]: ...

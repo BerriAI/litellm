@@ -186,6 +186,25 @@ impl<S: LedgerStore> SpendLogWriter<S> {
         disable_spend_logs: bool,
         disable_error_logs: bool,
     ) -> Result<Vec<QueuedSpendLog>, FlushError> {
+        self.flush_observing_suppressed(
+            limit,
+            retention,
+            disable_spend_logs,
+            disable_error_logs,
+            |_| {},
+        )
+        .await
+    }
+
+    /// Observe failure rows whose details are removed before writing or retrying the pass.
+    pub async fn flush_observing_suppressed(
+        &self,
+        limit: usize,
+        retention: Option<&Retention>,
+        disable_spend_logs: bool,
+        disable_error_logs: bool,
+        mut observe_suppressed: impl FnMut(&litellm_spend_log_row::SpendLogRow) + Send,
+    ) -> Result<Vec<QueuedSpendLog>, FlushError> {
         let _pass = self.write_lock.lock().await;
         let mut rows = self.queue.dequeue(limit);
         if disable_spend_logs || disable_error_logs {
@@ -197,6 +216,9 @@ impl<S: LedgerStore> SpendLogWriter<S> {
                     || disable_error_logs && row.status == SpendLogStatus::Failure)
                 {
                     return true;
+                }
+                if disable_error_logs && !disable_spend_logs {
+                    observe_suppressed(row);
                 }
                 if let Some(charge_only) = entry.accounting_only() {
                     *entry = charge_only;
@@ -271,16 +293,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::all_disabled(true, false, "success", false)]
-    #[case::errors_disabled(false, true, "failure", false)]
-    #[case::errors_only_keep_success(false, true, "success", true)]
-    #[case::enabled(false, false, "failure", true)]
+    #[case::all_disabled(true, true, "failure", false, false)]
+    #[case::errors_disabled(false, true, "failure", false, true)]
+    #[case::errors_only_keep_success(false, true, "success", true, false)]
+    #[case::enabled(false, false, "failure", true, false)]
     #[tokio::test]
     async fn a_flush_applies_current_policy_to_queued_detail_without_dropping_its_charge(
         #[case] disable_spend_logs: bool,
         #[case] disable_error_logs: bool,
         #[case] status: &str,
         #[case] logged: bool,
+        #[case] observed: bool,
     ) {
         let writer = writer(FakeStore::writing());
         let row = python_row(
@@ -294,8 +317,11 @@ mod tests {
             false,
         );
 
+        let mut suppressed = Vec::new();
         writer
-            .flush_with_policy(10, None, disable_spend_logs, disable_error_logs)
+            .flush_observing_suppressed(10, None, disable_spend_logs, disable_error_logs, |row| {
+                suppressed.push(row.request_id.clone());
+            })
             .await
             .expect("writes");
 
@@ -305,6 +331,7 @@ mod tests {
             writes.charges_kept,
             if logged { vec![] } else { vec!["queued"] }
         );
+        assert_eq!(suppressed, if observed { vec!["queued"] } else { vec![] });
     }
 
     #[rstest]

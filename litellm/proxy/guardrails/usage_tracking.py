@@ -545,18 +545,25 @@ async def queue_unlogged_guardrail_metrics(
     guardrail_information: object,
     start_time: datetime,
     pending: PendingRollups = _PENDING_ROLLUPS,
+) -> None:
+    await queue_guardrail_metric_actions(guardrail_metric_actions(guardrail_information), start_time, pending)
+
+
+def guardrail_metric_actions(guardrail_information: object) -> tuple[tuple[str, str], ...]:
+    if not guardrail_information:
+        return ()
+    return _guardrail_metric_actions(_GUARDRAIL_ENTRIES.validate_python(guardrail_information))
+
+
+async def queue_guardrail_metric_actions(
+    actions: Iterable[tuple[str, str]],
+    start_time: datetime,
+    pending: PendingRollups = _PENDING_ROLLUPS,
     *,
     kept_row_evaluations: Iterable[tuple[str, str]] = (),
 ) -> None:
-    if not guardrail_information:
-        return
     date: Final = _date_str(start_time)
-    evaluations: Final = Counter(
-        (guardrail_id, action)
-        for guardrail_id, action, _ in _guardrail_evaluations(_GUARDRAIL_ENTRIES.validate_python(guardrail_information))
-        if action != "not_run"
-    )
-    unlogged: Final = evaluations - Counter(kept_row_evaluations)
+    unlogged: Final = Counter(actions) - Counter(kept_row_evaluations)
     counts: Final = MappingProxyType(
         {
             _MetricsKey(guardrail_id, date): _evaluation_counts(action for _, action in group)
@@ -569,10 +576,22 @@ async def queue_unlogged_guardrail_metrics(
 
 
 def spend_log_guardrail_actions(payload: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    return _guardrail_metric_actions(_parse_guardrail_info_from_payload(payload))
+
+
+async def queue_suppressed_spend_log_guardrail_metrics(rows: Sequence[Mapping[str, object]]) -> None:
+    for row in rows:
+        start_time = _parse_payload_start_time(row)
+        if start_time is not None:
+            try:
+                await queue_guardrail_metric_actions(spend_log_guardrail_actions(row), start_time)
+            except (AttributeError, TypeError, ValueError):
+                verbose_proxy_logger.warning("Skipped malformed spend-log evaluations for the Guardrails Monitor")
+
+
+def _guardrail_metric_actions(entries: Sequence[Mapping[str, object]]) -> tuple[tuple[str, str], ...]:
     return tuple(
-        (guardrail_id, action)
-        for guardrail_id, action, _ in _guardrail_evaluations(_parse_guardrail_info_from_payload(payload))
-        if action != "not_run"
+        (guardrail_id, action) for guardrail_id, action, _ in _guardrail_evaluations(entries) if action != "not_run"
     )
 
 
