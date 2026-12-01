@@ -45,7 +45,7 @@ def test_the_index_job_uses_the_configured_client_identity_only_during_the_build
         def __init__(self, path: Path) -> None:
             self.path = path
 
-    def build(url: str, schema: str) -> bool:
+    def build(url: str, schema: str, entries_report: object) -> bool:
         params: Final = conninfo_to_dict(url)
         assert schema == "tenant" and params["host"] == "writer" and params["sslmode"] == "verify-full"
         cert_file: Final = Path(params["sslcert"])

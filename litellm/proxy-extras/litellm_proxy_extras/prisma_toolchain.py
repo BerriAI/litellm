@@ -15,6 +15,7 @@ from litellm_proxy_extras._logging import logger
 PRISMA_COMMAND_TIMEOUT_ENV_VAR = "LITELLM_PRISMA_COMMAND_TIMEOUT"
 PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR = "LITELLM_PRISMA_MIGRATE_DEPLOY_TIMEOUT"
 MIGRATION_LOCK_TIMEOUT_ENV_VAR = "LITELLM_MIGRATION_LOCK_TIMEOUT"
+MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR = "LITELLM_MIGRATION_DATA_CHECK_TIMEOUT"
 
 DEFAULT_PRISMA_COMMAND_TIMEOUT = 60.0
 DEFAULT_PRISMA_MIGRATE_DEPLOY_TIMEOUT = 600.0
@@ -49,6 +50,11 @@ def prisma_command_timeout() -> float:
 
 def migration_lock_timeout() -> float:
     return _timeout_from_env(MIGRATION_LOCK_TIMEOUT_ENV_VAR, 600.0)
+
+
+def migration_data_check_timeout() -> float:
+    """Seconds one existing-data scan may run before the check refuses rather than guess."""
+    return _timeout_from_env(MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR, 600.0)
 
 
 def prisma_migrate_deploy_timeout() -> float:

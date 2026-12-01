@@ -99,34 +99,9 @@ def test_tables_without_history_stop_startup_with_the_baseline_steps_and_change_
         connection.execute("INSERT INTO journal VALUES (7)")
         with pytest.raises(RuntimeError) as refused:
             ProxyExtrasDBManager.setup_database()
-        assert sql_migrations.BASELINE_REQUIRED in str(refused.value)
+        assert sql_migrations.baseline_required() in str(refused.value)
         assert connection.execute("SELECT id FROM journal").fetchall() == [(7,)]
         assert connection.execute("SELECT to_regclass('_prisma_migrations')").fetchone() == (None,)
-
-
-def test_dry_run_rejects_an_internal_commit_without_persisting_ddl(tmp_path: Path) -> None:
-    import psycopg
-    from litellm_proxy_extras.migration_dry_run import dry_run
-
-    _migration(tmp_path, "001_work", "CREATE TABLE unexpected_commit(id integer); COMMIT;")
-    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as connection:
-        result: Final = dry_run(connection, "public", tmp_path / "migrations")
-        assert result.rejected is not None and result.rejected.name == "001_work"
-        assert connection.execute("SELECT to_regclass('unexpected_commit')").fetchone() == (None,)
-
-
-def test_dry_run_checks_the_configured_schema_and_can_simulate_creating_it(tmp_path: Path) -> None:
-    import psycopg
-    from litellm_proxy_extras.migration_dry_run import dry_run
-
-    _migration(tmp_path, "001_work", "CREATE TABLE journal(id integer);")
-    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as connection:
-        connection.execute("CREATE TABLE outside_the_migration(id integer)")
-        refused: Final = dry_run(connection, "public", tmp_path / "migrations")
-        assert refused.needs_baseline and refused.applied == ()
-        fresh: Final = dry_run(connection, "future schema", tmp_path / "migrations")
-        assert fresh.ok and tuple(entry.name for entry in fresh.applied) == ("001_work",)
-        assert connection.execute("SELECT to_regnamespace('future schema')").fetchone() == (None,)
 
 
 def test_permission_denial_after_a_commit_preserves_the_unfinished_history(

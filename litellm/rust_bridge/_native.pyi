@@ -58,9 +58,24 @@ def migration_deploy(
     lock_timeout: float,
     client_identity: NativeClientIdentity | None = None,
 ) -> int: ...
-def migration_pending_names(bundled: Sequence[str], finished: Sequence[str]) -> list[str]: ...
+def migration_dry_run(
+    database_url: str,
+    direct_url: str | None,
+    migrations_dir: str,
+    timeout: float,
+    client_identity: NativeClientIdentity | None = None,
+) -> tuple[bool, str]: ...
+def migration_index_entries_report(
+    database_url: str,
+    direct_url: str | None,
+    schema: str,
+    table: str,
+    index: str,
+    columns: Sequence[str],
+    timeout: float,
+    client_identity: NativeClientIdentity | None = None,
+) -> str | None: ...
 def migration_newer_than_build(bundled: Sequence[str], finished: Sequence[str]) -> list[str]: ...
-def migration_accepts_checksum(name: str, source: bytes, recorded: str) -> bool: ...
 def migration_is_inert(sql: str) -> bool: ...
 def migration_recover(
     database_url: str,
@@ -2032,6 +2047,7 @@ class RustAuth:
 
 JWT_ID_JAG_TYP: Final[str]
 BOUND_DEFAULT_MAX_OUTPUT_TOKENS: Final[int]
+MIGRATION_BASELINE_REQUIRED: Final[str]
 
 def jwt_is_jwt(token: str | None) -> bool: ...
 def jwt_unverified_claims(token: str) -> dict[str, object] | None: ...
@@ -2786,6 +2802,7 @@ def reserve_process_for_forking() -> None: ...
 __all__ = [
     "BOUND_DEFAULT_MAX_OUTPUT_TOKENS",
     "JWT_ID_JAG_TYP",
+    "MIGRATION_BASELINE_REQUIRED",
     "ActiveMember",
     "AtomicApplied",
     "AtomicOverLimit",
@@ -2929,11 +2946,11 @@ __all__ = [
     "jwt_unverified_claims",
     "messages",
     "messages_optional_params",
-    "migration_accepts_checksum",
     "migration_deploy",
+    "migration_dry_run",
+    "migration_index_entries_report",
     "migration_is_inert",
     "migration_newer_than_build",
-    "migration_pending_names",
     "migration_recover",
     "native_redis_breaker_states",
     "ocr",

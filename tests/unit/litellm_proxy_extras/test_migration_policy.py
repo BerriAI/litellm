@@ -1,22 +1,18 @@
 from typing import Final
 
 import pytest
-from litellm_proxy_extras.migration_policy import newer_than_build, pending_names
+from litellm_proxy_extras.migration_policy import newer_than_build
 
 
 @pytest.mark.parametrize(
     ("foreign", "should_warn"),
     (("20251101000000_retired", False), ("20260101000000_parallel", False), ("20260201000000_future", True)),
 )
-def test_a_backport_is_pending_and_only_newer_history_warns(
-    foreign: str, should_warn: bool
-) -> None:
+def test_only_history_newer_than_the_build_warns(foreign: str, should_warn: bool) -> None:
     current: Final = "20260101000000_current"
     earlier: Final = "20251201000000_backport"
     same_timestamp: Final = "20260101000000_backport"
     bundled: Final = (current, same_timestamp, earlier)
     history: Final = (foreign, "0_init", current)
 
-    assert pending_names(bundled, history) == (earlier, same_timestamp)
     assert newer_than_build(bundled, history) == ((foreign,) if should_warn else ())
-    assert pending_names(bundled, (*history, earlier, same_timestamp)) == ()

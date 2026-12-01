@@ -4158,6 +4158,7 @@ dependencies = [
  "litellm-env",
  "litellm-error",
  "litellm-redaction",
+ "regex",
  "rstest",
  "serde",
  "serde_json",
