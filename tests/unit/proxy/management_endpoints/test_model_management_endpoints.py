@@ -12083,12 +12083,19 @@ class _RouterRowsDatabase:
         return _RouterRowsTransaction(self)
 
 
+def _upsert(rows: list[dict[str, object]], row: Mapping[str, object]) -> None:
+    rows[:] = [*(existing for existing in rows if existing["model_id"] != row["model_id"]), dict(row)]
+
+
 class _RouterRowsWrites:
     def __init__(self, target: list[dict[str, object]]) -> None:
         self.target = target
 
     async def create(self, *, data: Mapping[str, object]) -> None:
-        self.target.append(dict(data))
+        _upsert(self.target, data)
+
+    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None:
+        _upsert(self.target, {**data, "model_id": where["model_id"]})
 
 
 class _RouterRowsTransaction:
@@ -12117,7 +12124,8 @@ class _RouterRowsTransaction:
 
     async def __aexit__(self, exc_type: object, *_: object) -> None:
         if exc_type is None:
-            self.database.committed.extend(self.pending)
+            for row in self.pending:
+                _upsert(self.database.committed, row)
         if self.holds_lock:
             self.database.advisory.release()
 
@@ -12310,7 +12318,8 @@ async def test_strategy_router_slot_refuses_a_router_the_registry_would_hide(
     refused: bool,
 ) -> None:
     """The write is judged on the registry's own key: strategy kind, name and the exact tag tuple. A write that
-    keeps its name is judged on the name the row holds, and a row keeps an identity it already has."""
+    keeps its name is judged on the name the row holds, and a row keeps an identity it already has. An accepted
+    write is committed as sent, and a refused one leaves every row as it was."""
     from litellm.proxy.management_endpoints.model_management_endpoints import (
         _auto_router_capability_slot,
         _strategy_router_identity,
@@ -12318,7 +12327,9 @@ async def test_strategy_router_slot_refuses_a_router_the_registry_would_hide(
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt-key-for-encryption")
     database = _RouterRowsDatabase(tuple(_router_row(*row) for row in stored))
-    before = list(database.committed)
+    before = {row["model_id"]: row for row in database.committed}
+    stored_name = next((name for model_id, name, _, _ in stored if model_id == written_id), None)
+    written_row = _router_row(written_id, written_name or str(stored_name), written_model, written_tags)
     slot = _auto_router_capability_slot(
         database,
         effective_params={"model": written_model},
@@ -12327,14 +12338,20 @@ async def test_strategy_router_slot_refuses_a_router_the_registry_would_hide(
     )
     with _slot_environment():
         if not refused:
-            async with slot:
-                return
+            async with slot as table:
+                if stored_name is None:
+                    await table.create(data=written_row)
+                else:
+                    await table.update(where={"model_id": written_id}, data=written_row)
+            assert {row["model_id"]: row for row in database.committed} == {**before, written_id: written_row}
+            assert not database.advisory.locked()
+            return
         with pytest.raises(HTTPException) as exc_info:
             async with slot:
                 pytest.fail("a duplicate router write reached the table")
     assert exc_info.value.status_code == 409
     assert f"deployment ar-dup with tags {written_tags or []} already exists" in str(exc_info.value.detail)
-    assert database.committed == before
+    assert {row["model_id"]: row for row in database.committed} == before
     assert not database.advisory.locked()
 
 
@@ -12415,9 +12432,10 @@ async def test_concurrent_strategy_router_creates_save_exactly_one_row() -> None
                 await asyncio.wait_for(second, timeout=5)
         finally:
             release_first.set()
-            for task in (first, second):
-                if task is not None and not task.done():
-                    task.cancel()
+            owned = [task for task in (first, second) if task is not None]
+            for task in owned:
+                task.cancel()
+            await asyncio.gather(*owned, return_exceptions=True)
     assert exc_info.value.status_code == 409
     assert [row["model_id"] for row in database.committed] == ["first"]
     assert not database.advisory.locked()
