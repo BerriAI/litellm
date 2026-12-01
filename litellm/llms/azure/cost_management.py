@@ -9,7 +9,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
-from itertools import chain, permutations
+from itertools import chain, permutations, product
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -192,8 +192,7 @@ async def fetch_azure_daily_costs(
             f"?api-version={AZURE_COST_MANAGEMENT_API_VERSION}",
             query_for(window_start, window_end),
         )
-        for scope in scopes
-        for window_start, window_end in _daily_query_windows(start_date, end_date)
+        for scope, (window_start, window_end) in product(scopes, _daily_query_windows(start_date, end_date))
     ]
     failed: Final = next((costs for costs in per_scope if isinstance(costs, AzureCostManagementRequestFailed)), None)
     if failed is not None:

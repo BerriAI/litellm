@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from datetime import date
+from typing import Final
 
 import httpx
 import pytest
@@ -164,10 +165,10 @@ async def test_a_missing_azure_identity_fails_before_any_request_is_sent():
 
 
 @pytest.mark.asyncio
-async def test_a_range_longer_than_a_month_is_read_in_windows_that_cover_every_day_once():
-    api = _FakeCostManagement({_url(_SUB_A): _page([[1, 20260701, "USD"]])})
+async def test_a_range_longer_than_a_month_is_read_in_windows_that_cover_every_day_once() -> None:
+    api: Final = _FakeCostManagement({_url(_SUB_A): _page([[1, 20260701, "USD"]])})
 
-    billed = await fetch_azure_daily_costs(
+    billed: Final = await fetch_azure_daily_costs(
         date(2026, 7, 1), date(2026, 9, 5), scopes=(_SUB_A,), token=api.token, http_post=api.post
     )
 
