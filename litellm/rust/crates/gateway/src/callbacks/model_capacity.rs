@@ -60,7 +60,7 @@ pub struct Settings {
     limits: parallel_request_limiter::Settings,
 }
 
-fn reserved(reservation: &PriorityReservation) -> Value {
+fn reservation_to_json(reservation: &PriorityReservation) -> Value {
     match reservation {
         PriorityReservation::Share(share) => json!(share),
         PriorityReservation::Sized { unit, value } => {
@@ -103,7 +103,9 @@ impl Settings {
             priority_reservation: litellm.priority_reservation.as_ref().map(|reservations| {
                 reservations
                     .iter()
-                    .map(|(priority, reservation)| (json!(priority), reserved(reservation)))
+                    .map(|(priority, reservation)| {
+                        (json!(priority), reservation_to_json(reservation))
+                    })
                     .collect()
             }),
             default_priority: written.default_priority,
@@ -244,7 +246,7 @@ impl ModelCapacity {
         })
     }
 
-    pub(crate) fn registered(self: &Arc<Self>) -> Registered {
+    pub(crate) fn to_registered(self: &Arc<Self>) -> Registered {
         Registered::for_caller(self.clone(), Counted::of)
     }
 

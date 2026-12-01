@@ -338,7 +338,7 @@ async fn a_provider_slower_than_the_timeout_fails_the_call(call: MessagesCall) {
     .await
     .expect_err("the call times out");
 
-    assert!(error.dispatched(), "{error:?}");
+    assert!(error.may_have_reached_provider(), "{error:?}");
     assert!(!error.is_request(), "{error:?}");
     assert_eq!(error.upstream_response(), None);
 }

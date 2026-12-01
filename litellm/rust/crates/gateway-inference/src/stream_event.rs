@@ -45,9 +45,11 @@ impl Counts {
     /// These counts with the output tokens the route priced the stream at through `cost`, in place of what the
     /// stream's blocks told: the placeholder of a stream that ended before its final usage, or the output a client
     /// that dropped the stream had not read up to yet, though its meter read it in the same chunk.
-    pub(crate) fn recounted(self, cost: Option<&Cost>) -> Self {
+    pub(crate) fn with_priced_output(self, cost: Option<&Cost>) -> Self {
         let recounted = match cost {
-            Some(Cost::Metered(meter)) => meter.settled().and_then(|priced| priced.output_tokens),
+            Some(Cost::Metered(meter)) => {
+                meter.settled_cost().and_then(|priced| priced.output_tokens)
+            }
             Some(Cost::Priced(priced)) => priced.output_tokens,
             _ => None,
         };
@@ -135,7 +137,7 @@ mod tests {
         };
 
         assert_eq!(
-            reported.recounted(cost.as_ref()),
+            reported.with_priced_output(cost.as_ref()),
             Counts {
                 output_tokens,
                 ..reported

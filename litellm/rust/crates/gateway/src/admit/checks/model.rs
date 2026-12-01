@@ -72,8 +72,8 @@ pub(in crate::admit) fn model(
             let group = &reached.group;
             match (reached.served, hop) {
                 (false, _) => Some(format!("router_settings fallback to {group}").into()),
-                (true, 0) => unserved(admit, reached),
-                (true, _) => unserved(admit, reached)
+                (true, 0) => unserved_in_group(admit, reached),
+                (true, _) => unserved_in_group(admit, reached)
                     .map(|over| format!("router_settings fallback to {group}: {over}").into()),
             }
         })
@@ -82,7 +82,7 @@ pub(in crate::admit) fn model(
 
 /// What a router setting the Rust host does not serve for the group `reached`, or the first of
 /// its deployments the Rust app does not serve as Python does, is over.
-fn unserved(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
+fn unserved_in_group(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
     let group = reached.group.as_str();
     super::router::group(&admit.config.router_settings, group)
         .or_else(|| admit.host.unhandled_step(reached))

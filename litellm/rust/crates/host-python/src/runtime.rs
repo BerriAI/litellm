@@ -33,7 +33,7 @@ static FORK_GATE: ForkGate = ForkGate::new();
 
 /// Whether this process has entered process-bound Rust execution.
 pub fn runtime_started() -> bool {
-    FORK_GATE.started(std::process::id())
+    FORK_GATE.is_started_by(std::process::id())
 }
 
 /// Declares that this process exists to fork workers, so it must never start the runtime.

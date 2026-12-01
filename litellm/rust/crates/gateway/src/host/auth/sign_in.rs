@@ -41,7 +41,7 @@ impl Record for UserRow {
 
 impl UserRow {
     /// The sign-in this user's row still owes.
-    pub(super) fn owed(&self) -> Option<&Owed> {
+    pub(super) fn owed_sign_in(&self) -> Option<&Owed> {
         self.owed.as_deref()
     }
 }
@@ -126,7 +126,7 @@ pub(super) fn carrying(user: User<UserRecord>, owed: Option<Owed>) -> User<UserR
 
 /// The user `sign_in` creates, as the core reads the row the insert stores: no role, no team, and
 /// the email the sign-in carries.
-pub(super) fn created(sign_in: &SignIn) -> User<UserRecord> {
+pub(super) fn user_to_create(sign_in: &SignIn) -> User<UserRecord> {
     User {
         user_id: sign_in.user_id.clone(),
         user_email: sign_in.user_email.clone(),
@@ -142,11 +142,11 @@ pub(super) fn created(sign_in: &SignIn) -> User<UserRecord> {
 }
 
 /// The sign-in `caller`'s user still owes.
-pub(crate) fn owed(caller: &Authenticated<RustRows>) -> Option<&Owed> {
+pub(crate) fn caller_owed_sign_in(caller: &Authenticated<RustRows>) -> Option<&Owed> {
     let user = caller
         .affiliation
         .holder
         .user()
         .and_then(Named::as_stored)?;
-    user.owed()
+    user.owed_sign_in()
 }

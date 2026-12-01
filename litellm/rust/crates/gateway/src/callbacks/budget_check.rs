@@ -185,7 +185,7 @@ fn entities(identity: &Authenticated<RustRows>, counter: &SpendCounter) -> Vec<E
     }
 }
 
-fn budgeted(identity: &Authenticated<RustRows>) -> Budgeted {
+fn held_budgets(identity: &Authenticated<RustRows>) -> Budgeted {
     let held = budgets::counters(identity, budgets::Settings::default())
         .into_iter()
         .filter_map(|planned| {
@@ -274,8 +274,8 @@ impl BudgetCheck {
         })
     }
 
-    pub(crate) fn registered(self: &Arc<Self>) -> Registered {
-        Registered::for_caller(self.clone(), budgeted)
+    pub(crate) fn to_registered(self: &Arc<Self>) -> Registered {
+        Registered::for_caller(self.clone(), held_budgets)
     }
 
     async fn pre_call(&self, model: Option<&str>, budgeted: &Budgeted) -> HookOutput {
@@ -442,7 +442,7 @@ mod tests {
     }
 
     fn caller(holds: Holds) -> Authenticated<RustRows> {
-        caller_with(Key::stored("hash", None), holds)
+        caller_with(Key::from_hash("hash", None), holds)
     }
 
     fn caller_with(key: Key, holds: Holds) -> Authenticated<RustRows> {
@@ -528,7 +528,7 @@ mod tests {
     async fn checked(identity: &Authenticated<RustRows>) -> Option<(StatusCode, String, String)> {
         let check = check(&Arc::new(SpendCounters::new(None)), FreeModels::default());
         let verdict = check
-            .pre_call(Some("held-model"), &budgeted(identity))
+            .pre_call(Some("held-model"), &held_budgets(identity))
             .await
             .unwrap();
         match verdict {
@@ -647,7 +647,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_key_is_named_by_its_alias_and_masked_name() {
         let identity = caller_with(
-            Key::stored("hash", Some("my-alias")).with_name("sk-...abcd"),
+            Key::from_hash("hash", Some("my-alias")).with_name("sk-...abcd"),
             key(budget(MAX, MAX)),
         );
 
@@ -691,7 +691,8 @@ mod tests {
     async fn refused_by_the_stage(key_budget: Budget, model: &str) -> Option<Refusal> {
         let store = Arc::new(SpendCounters::new(None));
         let free = FreeModels::of(PRICED).await;
-        let callbacks = Arc::new(Callbacks::new(vec![check(&store, free).registered()]).unwrap());
+        let callbacks =
+            Arc::new(Callbacks::new(vec![check(&store, free).to_registered()]).unwrap());
         let Value::Object(body) = json!({"model": model, "max_tokens": 16, "messages": []}) else {
             unreachable!("the body is an object")
         };

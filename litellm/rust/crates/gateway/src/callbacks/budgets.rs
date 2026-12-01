@@ -26,7 +26,7 @@ pub(crate) struct Settings {
 }
 
 /// The counter `entity_type` `entity_id` is held to, when it has a budget.
-fn planned(
+fn plan_counter(
     counter: SpendCounter,
     entity_type: &str,
     entity_id: String,
@@ -84,7 +84,7 @@ pub(crate) fn counters(
                 .or(team.member_max_budget),
             spend: membership.map_or(0.0, |membership| membership.budget.spend),
         };
-        planned(
+        plan_counter(
             SpendCounter::TeamMember {
                 user_id: user.user_id.clone(),
                 team_id: team.team_id.clone(),
@@ -96,7 +96,7 @@ pub(crate) fn counters(
     });
     [
         key.zip(token).and_then(|(key, token)| {
-            planned(
+            plan_counter(
                 SpendCounter::Key {
                     token: token.clone(),
                     window: None,
@@ -107,7 +107,7 @@ pub(crate) fn counters(
             )
         }),
         team.and_then(|team| {
-            planned(
+            plan_counter(
                 SpendCounter::Team {
                     team_id: team.team_id.clone(),
                     window: None,
@@ -118,7 +118,7 @@ pub(crate) fn counters(
             )
         }),
         user.and_then(|user| {
-            planned(
+            plan_counter(
                 SpendCounter::User(user.user_id.clone()),
                 "User",
                 user.user_id.clone(),
@@ -127,7 +127,7 @@ pub(crate) fn counters(
         }),
         end_user.as_ref().and_then(|end_user| {
             let end_user_id = end_user.end_user_id.as_ref()?;
-            planned(
+            plan_counter(
                 SpendCounter::EndUser(end_user_id.clone()),
                 "EndUser",
                 end_user_id.clone(),
@@ -136,7 +136,7 @@ pub(crate) fn counters(
         }),
         member,
         org.as_ref().and_then(Named::as_stored).and_then(|org| {
-            planned(
+            plan_counter(
                 SpendCounter::Org(org.id().to_owned()),
                 "Organization",
                 org.id().to_owned(),
@@ -147,7 +147,7 @@ pub(crate) fn counters(
             .as_ref()
             .and_then(Named::as_stored)
             .and_then(|project| {
-                planned(
+                plan_counter(
                     SpendCounter::Project(project.id().to_owned()),
                     "Project",
                     project.id().to_owned(),
@@ -215,7 +215,7 @@ mod tests {
     fn caller(holder: Holder<RustRows>, end_user: EndUserRecord) -> Authenticated<RustRows> {
         Authenticated::from(Caller {
             credential: Credential::Key {
-                key: Key::stored("hash", None).with_budget(Budget {
+                key: Key::from_hash("hash", None).with_budget(Budget {
                     max: Some(10.0),
                     spend: 0.5,
                 }),

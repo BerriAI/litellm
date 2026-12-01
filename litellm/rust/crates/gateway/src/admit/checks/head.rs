@@ -42,7 +42,7 @@ pub(super) fn forwarded_for(admit: &Admit, request: &Parts) -> Option<Reason> {
         return None;
     }
     if admit.allowlists.client_addresses.reads_address() {
-        return Some(addressed());
+        return Some(allowed_ips_reason());
     }
     registration::reads(&admit.config, HostFact::TrustedClientAddress)
         .then(|| Reason::new(Refused::Headers, "litellm_settings.callbacks"))
@@ -55,7 +55,7 @@ fn is_forwarded_untrusted(admit: &Admit, request: &Parts) -> bool {
         && request.headers.contains_key(FORWARDED_FOR)
 }
 
-fn addressed() -> Reason {
+fn allowed_ips_reason() -> Reason {
     Reason::new(Refused::Headers, "general_settings.allowed_ips")
 }
 
@@ -76,7 +76,7 @@ pub(super) fn scrape_forwarded_for(admit: &Admit, request: &Parts) -> Option<Rea
     (!prometheus::is_open(&admit.config)
         && is_forwarded_untrusted(admit, request)
         && admit.allowlists.client_addresses.reads_address())
-    .then(addressed)
+    .then(allowed_ips_reason)
 }
 
 pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {

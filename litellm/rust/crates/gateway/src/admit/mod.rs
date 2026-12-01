@@ -110,7 +110,7 @@ enum EndUsers {
     Unread,
 }
 
-fn refused(request: Parts, body: Body, reason: Reason) -> (Box<Request>, Reason) {
+fn refuse(request: Parts, body: Body, reason: Reason) -> (Box<Request>, Reason) {
     tracing::debug!(why = %reason.why, over = %reason.over, "admit refused a request over this");
     (Box::new(Request::from_parts(request, body)), reason)
 }
@@ -131,7 +131,7 @@ fn token_estimate(
 /// `get_model_from_request`, which splits `model` on commas, strips each name and reads
 /// `target_model_names` when `model` names nothing. So only a `model` that is one plain name is
 /// named here, and any other body is left unread, which declines a decision that needs it.
-fn named(fields: &Fields) -> Model<'_> {
+fn model_from_body(fields: &Fields) -> Model<'_> {
     match fields.get("model").and_then(Value::as_str) {
         Some(model) if !model.is_empty() && model.trim() == model && !model.contains(',') => {
             Model::Named(Some(model))
@@ -181,16 +181,16 @@ impl Admit {
             host: state.inference.host().clone(),
             inference: Some(state.inference.clone()),
             mcp_servers: state.mcp_servers.clone(),
-            ..Self::built(config, state.inference.router.clone(), deployed)
+            ..Self::with_defaults(config, state.inference.router.clone(), deployed)
         }
     }
 
     #[cfg(test)]
     pub(crate) fn over(config: &Config, deployed: Vec<Deployed>) -> Self {
-        Self::built(config, crate::boot::unhosted(config), deployed)
+        Self::with_defaults(config, crate::boot::router_without_host(config), deployed)
     }
 
-    fn built(config: &Config, router: Router, deployed: Vec<Deployed>) -> Self {
+    fn with_defaults(config: &Config, router: Router, deployed: Vec<Deployed>) -> Self {
         Self {
             router,
             allowlists: Allowlists::new(&config.general_settings),
@@ -212,7 +212,7 @@ impl Admit {
     /// routes it.
     fn is_scrape(&self, request: &Parts) -> bool {
         request.method == axum::http::Method::GET
-            && registration::PROMETHEUS.named(&self.config) > 0
+            && registration::PROMETHEUS.count_served_spellings(&self.config) > 0
             && matches!(
                 root_path::Settings::from_environment(&self.environment).route(request.uri.path()),
                 "/metrics" | "/metrics/"
@@ -250,11 +250,11 @@ impl Admit {
     /// not price the body at, such as one whose row has no search price for a body offering web
     /// search. One unpriced deployment anywhere in the group or its fallbacks sends the whole
     /// call to Python on purpose, since that is the safe direction for budgets.
-    fn unpriced(&self, caller: &Authenticated<RustRows>, fields: &Fields) -> Option<Reason> {
+    fn unpriced_reason(&self, caller: &Authenticated<RustRows>, fields: &Fields) -> Option<Reason> {
         if budgets::counters(caller, budgets::Settings::default()).is_empty() {
             return None;
         }
-        if let Some(unpriced) = litellm_inference_messages::unpriced(fields) {
+        if let Some(unpriced) = litellm_inference_messages::detect_unpriced(fields) {
             let over = format!("unpriced {}", <&str>::from(unpriced));
             return Some(Reason::new(Refused::Body, over));
         }
@@ -297,7 +297,7 @@ impl Admit {
             EndUsers::NoDatabase => None,
             EndUsers::Unread => return Err(Reason::new(Refused::Body, "end_user")),
         };
-        let Ok(end_user) = Box::pin(host::auth::end_user(store, end_user_id)).await else {
+        let Ok(end_user) = Box::pin(host::auth::find_end_user(store, end_user_id)).await else {
             return Err(Reason::new(Refused::Body, "end_user"));
         };
         if let Some(column) = host::auth::unserved_end_user(&end_user) {
@@ -311,7 +311,7 @@ impl Admit {
 
     /// [`body::parsed`], with a Claude Code model id read as the route it stands for.
     async fn fields(&self, parts: &Parts, body: Body, limit: usize) -> (Body, Option<Fields>) {
-        let (body, fields) = body::parsed(parts, body, limit).await;
+        let (body, fields) = body::read_json_fields(parts, body, limit).await;
         let Some(mut fields) = fields else {
             return (body, None);
         };
@@ -347,14 +347,14 @@ impl Admit {
         let (mut parts, body) = request.into_parts();
         if self.is_scrape(&parts) {
             return match checks::SCRAPE.iter().find_map(|check| check(&self, &parts)) {
-                Some(reason) => Err(refused(parts, body, reason)),
+                Some(reason) => Err(refuse(parts, body, reason)),
                 None => Ok(Request::from_parts(parts, body)),
             };
         }
         if let Some(reason) = checks::HEAD.iter().find_map(|check| check(&self, &parts)) {
-            return Err(refused(parts, body, reason));
+            return Err(refuse(parts, body, reason));
         }
-        if request_allowlist::checked(
+        if request_allowlist::check_allowlists(
             &self.allowlists,
             parts.uri.path(),
             &parts.headers,
@@ -372,66 +372,68 @@ impl Admit {
             }
             false => (body, None),
         };
-        let model = read_first.as_ref().map_or(Model::Unread, named);
+        let model = read_first.as_ref().map_or(Model::Unread, model_from_body);
         let authenticated = self.auth.authenticate_parts(&parts, model).await;
         if let Some(reason) = checks::CALLER
             .iter()
             .find_map(|check| check(&self, &parts, &authenticated))
         {
-            return Err(refused(parts, body, reason));
+            return Err(refuse(parts, body, reason));
         }
         let (body, fields) = match read_first {
             Some(fields) => (body, Some(fields)),
             None => self.fields(&parts, body, MAX_BODY_BYTES).await,
         };
         let Some(mut fields) = fields else {
-            return Err(refused(
+            return Err(refuse(
                 parts,
                 body,
                 Reason::new(Refused::Body, "unreadable"),
             ));
         };
         if let Some(reason) = checks::body_fields(&self, &fields) {
-            return Err(refused(parts, body, reason));
+            return Err(refuse(parts, body, reason));
         }
         let caller = authenticated.as_ref().ok();
         let team_id =
             caller.and_then(|caller| caller.affiliation.holder.team().map(|team| team.id()));
         if let Some(team_id) = team_id
             && caller.is_some_and(|caller| matches!(caller.credential, Credential::Jwt { .. }))
-            && let Model::Named(Some(model)) = named(&fields)
+            && let Model::Named(Some(model)) = model_from_body(&fields)
             && host::auth::resolved_by_team(&self.router, team_id, model)
         {
-            return Err(refused(
+            return Err(refuse(
                 parts,
                 body,
                 Reason::new(Refused::Credential, "team_owned_deployment"),
             ));
         }
         if let Some(reason) = checks::model(&self, &fields, team_id) {
-            return Err(refused(parts, body, reason));
+            return Err(refuse(parts, body, reason));
         }
         let over_its_caller = caller.and_then(|caller| {
             self.model_access(caller, &fields)
                 .or_else(|| self.access_group_budget(caller))
-                .or_else(|| self.unpriced(caller, &fields))
+                .or_else(|| self.unpriced_reason(caller, &fields))
                 .or_else(|| token_estimate(caller, parts.uri.path(), &mut fields))
         });
         if let Some(reason) = over_its_caller {
-            return Err(refused(parts, body, reason));
+            return Err(refuse(parts, body, reason));
         }
         let authenticated = match authenticated {
             Ok(caller) => match self.with_end_user(caller, &fields).await {
                 Ok(caller) => Some(caller),
-                Err(reason) => return Err(refused(parts, body, reason)),
+                Err(reason) => return Err(refuse(parts, body, reason)),
             },
             Err(_) => None,
         };
-        if let Some(owed) = authenticated.as_ref().and_then(host::auth::owed)
+        if let Some(owed) = authenticated
+            .as_ref()
+            .and_then(host::auth::caller_owed_sign_in)
             && !Box::pin(owed.settle()).await
         {
             let reason = Reason::new(Refused::Credential, "sign_in");
-            return Err(refused(parts, body, reason));
+            return Err(refuse(parts, body, reason));
         }
         if let Some(caller) = authenticated {
             parts.extensions.insert(Preauthenticated(caller));

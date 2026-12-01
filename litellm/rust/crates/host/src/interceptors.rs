@@ -121,7 +121,7 @@ impl StreamMeter {
         let _ = self.0.set(priced);
     }
 
-    pub fn settled(&self) -> Option<&PricedCost> {
+    pub fn settled_cost(&self) -> Option<&PricedCost> {
         self.0.get()
     }
 }
@@ -130,7 +130,7 @@ impl std::fmt::Debug for StreamMeter {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_tuple("StreamMeter")
-            .field(&self.settled().map(|priced| priced.receipt.total))
+            .field(&self.settled_cost().map(|priced| priced.receipt.total))
             .finish()
     }
 }
@@ -338,12 +338,12 @@ mod tests {
     fn a_meter_keeps_its_first_price_for_every_clone_of_it() {
         let meter = StreamMeter::default();
         let held = meter.clone();
-        assert_eq!(held.settled(), None);
+        assert_eq!(held.settled_cost(), None);
 
         meter.settle(priced(0.5));
         held.settle(priced(9.0));
 
-        assert_eq!(held.settled(), Some(&priced(0.5)));
+        assert_eq!(held.settled_cost(), Some(&priced(0.5)));
         assert_eq!(Cost::Metered(held), Cost::Metered(meter));
         assert_ne!(
             Cost::Metered(StreamMeter::default()),

@@ -47,7 +47,11 @@ pub(crate) struct ResponseAfterRefusal {
 }
 
 impl ResponseAfterRefusal {
-    fn written(&mut self, written: io::Result<usize>, length: usize) -> io::Result<usize> {
+    fn absorb_refused_write(
+        &mut self,
+        written: io::Result<usize>,
+        length: usize,
+    ) -> io::Result<usize> {
         match written {
             Err(error)
                 if matches!(
@@ -83,7 +87,7 @@ impl Write for ResponseAfterRefusal {
             return Poll::Ready(Ok(buffer.len()));
         }
         let written = ready!(Pin::new(&mut self.stream).poll_write(context, buffer));
-        Poll::Ready(self.written(written, buffer.len()))
+        Poll::Ready(self.absorb_refused_write(written, buffer.len()))
     }
 
     fn poll_write_vectored(
@@ -96,7 +100,7 @@ impl Write for ResponseAfterRefusal {
             return Poll::Ready(Ok(length));
         }
         let written = ready!(Pin::new(&mut self.stream).poll_write_vectored(context, buffers));
-        Poll::Ready(self.written(written, length))
+        Poll::Ready(self.absorb_refused_write(written, length))
     }
 
     fn is_write_vectored(&self) -> bool {
