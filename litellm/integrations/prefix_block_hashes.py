@@ -13,6 +13,7 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import (
     LOGGING_WORKER_CONCURRENCY,
@@ -41,8 +42,10 @@ _RENDER_OVERRIDES: Final = frozenset(
         "add_generation_prompt",
         "add_special_tokens",
         "chat_template",
+        "chat_template_content_format",
         "chat_template_kwargs",
         "continue_final_message",
+        "documents",
         "mm_processor_kwargs",
         "tokenization_kwargs",
         "tokenizer_kwargs",
@@ -54,8 +57,10 @@ _PREFIX_HASH_EXECUTOR: Final = ThreadPoolExecutor(
     max_workers=TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
     thread_name_prefix="prefix_block_hash",
 )
-_DEFAULT_ADMISSION: Final = BoundedSemaphore(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS * 3)
-_ADMISSION_WAITERS: Final = BoundedSemaphore(max(0, LOGGING_WORKER_CONCURRENCY))
+_HASH_LOGGING_CAPACITY: Final = max(1, LOGGING_WORKER_CONCURRENCY * 3 // 4)
+_HASH_JOB_CAPACITY: Final = min(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS * 3, _HASH_LOGGING_CAPACITY)
+_DEFAULT_ADMISSION: Final = BoundedSemaphore(_HASH_JOB_CAPACITY)
+_ADMISSION_WAITERS: Final = BoundedSemaphore(_HASH_LOGGING_CAPACITY - _HASH_JOB_CAPACITY)
 _ADMISSION_RETRY_SECONDS: Final = 0.025
 _MAX_HASH_CALLBACK_SECONDS: Final = 10.0
 _HASH_METADATA_KEYS: Final = frozenset(("prefix_block_hashes", "prefix_block_hashes_status"))
@@ -119,9 +124,13 @@ def _serialize_tokenize_and_hash(
         return None
     if chat_tokenizer is not None:
         frames: Final = tuple(as_str_mapping(message) or {} for message in messages)
-        token_ids: Final = chat_tokenizer(model, frames, tools)
-        if token_ids is not None:
-            return _HashResult(_hash_ids(token_ids, key), True)
+        try:
+            token_ids: Final = chat_tokenizer(model, frames, tools)
+        except Exception as error:  # noqa: BLE001  # an optional model tokenizer must not disable the proxy fallback
+            verbose_logger.debug("Model prefix tokenizer failed: %s", type(error).__name__)
+        else:
+            if token_ids is not None:
+                return _HashResult(_hash_ids(token_ids, key), True)
     return _HashResult(_encode_and_hash(tokenizer, model, prompt, key), False)
 
 
@@ -155,8 +164,7 @@ def _messages_unredacted(value: object) -> Sequence[object] | None:
     messages: Final = as_object_list(value)
     if not messages:
         return None
-    first: Final = as_str_mapping(messages[0])
-    if first is not None and first.get("content") == REDACTED_BY_LITELLM:
+    if any((as_str_mapping(message) or {}).get("content") == REDACTED_BY_LITELLM for message in messages):
         return None
     return messages
 
@@ -221,6 +229,9 @@ async def _hash_prefix(
     pressure: Final = await _wait_for_hash_admission(admission, deadline)
     if pressure is not None:
         return pressure
+    if deadline <= loop.time():
+        admission.release()
+        return _HashStatus.DEADLINE_EXCEEDED
     try:
         concurrent_future: Final = _PREFIX_HASH_EXECUTOR.submit(
             copy_context().run,
@@ -312,6 +323,8 @@ class PrefixBlockHashes(CustomLogger):
     ) -> tuple[dict[str, object], object]:
         litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
         if litellm_params is None or call_type not in _CHAT_CALL_TYPES:
+            return kwargs, result
+        if litellm_params.get("no-log") is True and not litellm.global_disable_no_log_param:
             return kwargs, result
         if not _is_final_stream_success(kwargs, result):
             return kwargs, result

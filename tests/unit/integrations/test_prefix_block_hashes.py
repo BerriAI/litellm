@@ -1,7 +1,6 @@
 import asyncio
 import copy
 import hmac
-import json
 import math
 import threading
 from collections.abc import Mapping, Sequence
@@ -15,17 +14,22 @@ import litellm
 from litellm.constants import (
     PREFIX_BLOCK_HASHES_BLOCK_SIZE,
     PREFIX_BLOCK_HASHES_MAX_CHARS,
+    REDACTED_BY_LITELLM,
 )
 from litellm.integrations import prefix_block_hashes
 from litellm.integrations.prefix_block_hashes import PrefixBlockHashes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import initialize_standard_callback_dynamic_params
 from litellm.litellm_core_utils.litellm_logging import (
+    Logging,
     build_custom_logger_compatible_class,
     get_custom_logger_compatible_class,
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
-from litellm.types.utils import ModelResponseStream
-from litellm.utils import encode
+from litellm.types.utils import ModelResponse, ModelResponseStream, Usage
+from litellm.utils import (
+    encode,  # pyright: ignore[reportUnknownVariableType]  # tokenizer SDKs have partial return types
+)
 
 
 def _hashes(litellm_params: dict[str, object], bucket: str = "metadata") -> list[str]:
@@ -37,10 +41,11 @@ def _hashes(litellm_params: dict[str, object], bucket: str = "metadata") -> list
 
 
 def _logging_kwargs(data: Mapping[str, object], call_type: str = "acompletion") -> dict[str, object]:
-    litellm_params: Final[dict[str, object]] = {}
-    for bucket in ("metadata", "litellm_metadata"):
-        if bucket in data and isinstance(data[bucket], Mapping):
-            litellm_params[bucket] = dict(data[bucket])
+    litellm_params: Final = {
+        bucket: dict(value)
+        for bucket in ("metadata", "litellm_metadata")
+        if (value := as_str_mapping(data.get(bucket))) is not None
+    }
     dynamic_params: Final = initialize_standard_callback_dynamic_params({**dict(data), **litellm_params})
     return {
         "model": data.get("model", ""),
@@ -53,7 +58,7 @@ def _logging_kwargs(data: Mapping[str, object], call_type: str = "acompletion") 
     }
 
 
-async def _call(data: dict[str, object], call_type: str = "acompletion") -> dict[str, object]:
+async def _call(data: Mapping[str, object], call_type: str = "acompletion") -> dict[str, object]:
     kwargs: Final = _logging_kwargs(data, call_type=call_type)
     updated, _ = await PrefixBlockHashes().async_logging_hook(kwargs, {}, call_type)
     params: Final = updated.get("litellm_params")
@@ -67,6 +72,35 @@ def secret(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("honor_no_log", (False, True))
+async def test_success_logging_respects_no_log_in_spend_metadata(
+    monkeypatch: pytest.MonkeyPatch, honor_no_log: bool
+) -> None:
+    callback: Final = PrefixBlockHashes(tokenizer=lambda model, prompt: (1,))
+    monkeypatch.setattr(litellm, "_async_success_callback", [callback])
+    monkeypatch.setattr(litellm, "global_disable_no_log_param", not honor_no_log)
+    timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logging: Final = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "synthetic prompt"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=timestamp,
+        litellm_call_id="no-log",
+        function_id="unit",
+    )
+    logging.update_environment_variables(  # pyright: ignore[reportUnknownMemberType]  # legacy method accepts untyped dictionaries
+        litellm_params={"acompletion": True, "no-log": True}, optional_params={}
+    )
+    response: Final = ModelResponse(id="served", model="gpt-4o", usage=Usage(prompt_tokens=1, completion_tokens=1))
+    await logging.async_success_handler(result=response, start_time=timestamp, end_time=timestamp)
+    payload: Final = get_logging_payload(logging.model_call_details, response, timestamp, timestamp)
+    metadata: Final = TypeAdapter(dict[str, object]).validate_json(payload["metadata"])
+    spend: Final = TypeAdapter(dict[str, object]).validate_python(metadata.get("spend_logs_metadata") or {})
+    assert ("prefix_block_hashes" in spend) is not honor_no_log
+
+
+@pytest.mark.asyncio
 async def test_streaming_partial_chunk_is_not_hashed() -> None:
     kwargs: Final = _logging_kwargs(
         {"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}], "stream": True}
@@ -74,6 +108,18 @@ async def test_streaming_partial_chunk_is_not_hashed() -> None:
     chunk: Final = ModelResponseStream(id="chunk", created=0, model="gpt-4o")
     updated, _ = await PrefixBlockHashes().async_logging_hook(kwargs, chunk, "acompletion")
     assert updated["litellm_params"] == kwargs["litellm_params"]
+
+
+@pytest.mark.asyncio
+async def test_a_redacted_message_anywhere_skips_prefix_hashing() -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": "synthetic instruction"},
+            {"role": "user", "content": REDACTED_BY_LITELLM},
+        ],
+    }
+    assert await _call(data) == {}
 
 
 @pytest.mark.asyncio
@@ -163,7 +209,7 @@ async def test_preserves_metadata_and_reaches_spend_row(bucket: str, stream: boo
         start_time=timestamp,
         end_time=timestamp,
     )
-    stored: Final = json.loads(payload["metadata"])
+    stored: Final = TypeAdapter(dict[str, object]).validate_json(payload["metadata"])
     assert payload["prompt_tokens"] == prompt_tokens
     assert stored["spend_logs_metadata"] == {
         "existing": "retained",
@@ -442,12 +488,14 @@ async def test_tool_call_arguments_change_final_block_id() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("override", (False, True))
-async def test_chat_tokenizer_is_used_only_for_matching_chat_rendering(override: bool) -> None:
+@pytest.mark.parametrize("case", ("matched", "request_override", "rendering_error"))
+async def test_chat_tokenizer_is_used_only_when_it_can_render_the_chat(case: str) -> None:
     def model_tokenizer(model: str, messages: Sequence[Mapping[str, object]], tools: object) -> tuple[int, ...]:
         assert model == "selected-model"
         assert messages == ({"role": "user", "content": "hello"},)
         assert tools is None
+        if case == "rendering_error":
+            raise ValueError("unsupported message")
         return (1, 2, 3)
 
     def fallback_tokenizer(model: str, prompt: str) -> tuple[int, ...]:
@@ -456,10 +504,16 @@ async def test_chat_tokenizer_is_used_only_for_matching_chat_rendering(override:
     callback: Final = PrefixBlockHashes(tokenizer=fallback_tokenizer, chat_tokenizer=model_tokenizer)
     kwargs: Final = _logging_kwargs({"model": "selected-model", "messages": [{"role": "user", "content": "hello"}]})
     details: Final = (
-        {**kwargs, "optional_params": {"extra_body": {"truncate_prompt_tokens": 1}}} if override else kwargs
+        {**kwargs, "optional_params": {"extra_body": {"truncate_prompt_tokens": 1}}}
+        if case == "request_override"
+        else kwargs
     )
     updated, _ = await callback.async_logging_hook(details, {}, "acompletion")
     params: Final = TypeAdapter(dict[str, object]).validate_python(updated["litellm_params"])
-    block: Final = b"[4,5,6]" if override else b"[1,2,3]"
+    block: Final = b"[1,2,3]" if case == "matched" else b"[4,5,6]"
     expected: Final = hmac.digest(b"prefix-test-secret", block, "sha256").hex()[:16]
     assert _hashes(params) == [expected]
+    metadata: Final = as_str_mapping(params.get("metadata")) or {}
+    spend: Final = as_str_mapping(metadata.get("spend_logs_metadata")) or {}
+    trace: Final = as_str_mapping(spend.get("prefix_block_hashes")) or {}
+    assert trace["tokenizer_source"] == ("model" if case == "matched" else "proxy")
