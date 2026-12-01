@@ -2,18 +2,22 @@
 //! with its metadata cut to the retained fields, and its `LiteLLM_SpendLogDelivery` row.
 
 use chrono::{DateTime, NaiveDateTime};
-use litellm_callbacks_spend_log::{SpendLogRow, SpendLogStatus};
 use litellm_python_compat::Value;
 use litellm_python_compat::{
     json,
     safe_json::{SafeJsonOptions, safe_json_structure},
 };
 use litellm_repositories::{JsonText, SpendLogDelivery, SpendLogRecord, SpendLogWrite};
+use litellm_spend_log_row::{SpendLogRow, SpendLogStatus};
 
 use crate::QueuedSpendLog;
 
 /// `SPEND_LOGS_METADATA_ALWAYS_KEPT_FIELDS`: metadata fields no retention setting drops.
-const ALWAYS_KEPT: [&str; 2] = ["cold_storage_object_key", "status"];
+const ALWAYS_KEPT: [&str; 3] = [
+    "cold_storage_object_key",
+    "litellm_previous_response_ids",
+    "status",
+];
 
 /// Which metadata fields a logged row keeps (`general_settings.spend_logs_metadata_fields`),
 /// validated in Python to set exactly one of the two lists.
@@ -209,7 +213,7 @@ mod tests {
     use litellm_repositories::JsonText;
 
     use super::{Retention, RowError, spend_log_write};
-    use litellm_callbacks_spend_log::SpendLogRow;
+    use litellm_spend_log_row::SpendLogRow;
 
     use crate::{
         QueuedSpendLog,

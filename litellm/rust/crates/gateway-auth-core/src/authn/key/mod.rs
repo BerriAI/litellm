@@ -47,13 +47,13 @@ pub struct KeyRequest<'a> {
 
 /// What the key path authenticates.
 #[derive(Debug)]
-pub enum Credential<'a, K> {
+pub enum KeySource<'a, K> {
     /// The token the request presented, if it presented one.
     Presented(Option<&'a Token>),
     /// A key the caller already read, which a JWT mapped to that key authenticates as. The end user
     /// that JWT names wins over the request's.
     Resolved {
-        key: Keyed<K>,
+        key: Box<Keyed<K>>,
         end_user_id: Option<&'a str>,
     },
 }
@@ -68,6 +68,7 @@ pub struct KeyRecord {
     pub user_id: Option<String>,
     pub team_id: Option<String>,
     pub team_object_permission_id: Option<String>,
+    pub org_id: Option<String>,
     pub project_id: Option<String>,
     pub last_refreshed_at: Option<Timestamp>,
 }
@@ -77,12 +78,6 @@ pub struct KeyRecord {
 pub struct Keyed<K> {
     pub record: KeyRecord,
     pub row: K,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct CachedTeam<T> {
-    pub refreshed_at: Option<Timestamp>,
-    pub row: T,
 }
 
 /// What the credential proved, before anything is read about who holds it.

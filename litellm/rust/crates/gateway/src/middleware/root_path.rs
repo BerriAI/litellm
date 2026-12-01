@@ -20,6 +20,11 @@ impl Settings {
         }
     }
 
+    /// The path the routes match for `path`, with its root path taken off.
+    pub fn route<'a>(&self, path: &'a str) -> &'a str {
+        route_path(path, self.root_path(path))
+    }
+
     /// `PerRequestRootPathMiddleware`: the longest `SERVER_ROOT_PATHS` entry the path sits under
     /// replaces `SERVER_ROOT_PATH` for that request.
     fn root_path(&self, path: &str) -> &str {

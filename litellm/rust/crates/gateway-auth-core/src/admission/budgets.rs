@@ -4,7 +4,7 @@ use crate::{
     host::{KeyRow, UserRow},
 };
 
-/// The budgets main runs inside authentication, in main's order. A free request skips them.
+/// The budgets Python runs inside authentication, in Python's order. A free request skips them.
 pub(super) async fn key<H: AuthHost>(
     host: &H,
     key: &KeyRow<H>,

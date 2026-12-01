@@ -14,6 +14,7 @@ use litellm_auth_aws::{
     },
     resolve_bedrock_region,
 };
+use litellm_core_utils::get_llm_provider_logic::split_mantle_region_prefix;
 use litellm_host::interceptors::RetriedRequest;
 use litellm_llms_types::{
     formats::messages::{MessagesOptionalParams, MessagesRequest, MessagesResponse},
@@ -25,9 +26,12 @@ use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Map, Value};
 use url::Url;
 
+use crate::anthropic::messages::handler::shape_anthropic_messages_request;
 use crate::{
     Error, ErrorDetail, MantleRegionCheck,
-    anthropic::messages::transformation::ANTHROPIC_MESSAGES_CONFIG,
+    anthropic::messages::transformation::{
+        ANTHROPIC_MESSAGES_CONFIG, drop_sampling_params_removed_by_requested_version,
+    },
     base_llm::{
         auth::AuthScheme,
         messages::{
@@ -62,32 +66,6 @@ const MANTLE_OPENAI_BASE_SUFFIXES: [&str; 2] = ["/openai/v1", "/v1"];
 const DEFAULT_ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const MANTLE_ALLOWED_TOP_LEVEL_FIELDS: [&str; 1] = ["service_tier"];
 const BEDROCK_MANTLE_DEFAULT_REGION: &str = "us-east-1";
-/// Python's `AmazonBedrockGlobalConfig().get_all_regions()`, which `BEDROCK_REGIONS` freezes.
-const BEDROCK_REGIONS: [&str; 23] = [
-    "us-east-1",
-    "us-east-2",
-    "us-west-1",
-    "us-west-2",
-    "us-gov-east-1",
-    "us-gov-west-1",
-    "eu-west-1",
-    "eu-west-2",
-    "eu-west-3",
-    "eu-central-1",
-    "eu-central-2",
-    "eu-south-1",
-    "eu-south-2",
-    "eu-north-1",
-    "ap-northeast-1",
-    "ap-northeast-2",
-    "ap-northeast-3",
-    "ap-south-1",
-    "ap-south-2",
-    "ap-southeast-1",
-    "ap-southeast-2",
-    "ca-central-1",
-    "sa-east-1",
-];
 const REGION_ENVS: [&str; 3] = ["BEDROCK_MANTLE_REGION", "AWS_REGION_NAME", "AWS_REGION"];
 const KEY_ENVS: [&str; 2] = ["BEDROCK_MANTLE_API_KEY", AWS_BEARER_TOKEN_BEDROCK];
 const BEDROCK_MANTLE_SECRET_NAMES: [&str; 6] = [
@@ -273,14 +251,6 @@ fn has_route_prefix(model: &str, prefix: &str) -> bool {
     model.starts_with(prefix) || model.contains(&format!("/{prefix}"))
 }
 
-/// Python's `split_mantle_region_prefix`, which `get_llm_provider` applies before the config sees the model.
-fn split_mantle_region_prefix(model: &str) -> (Option<&str>, &str) {
-    match model.split_once('/') {
-        Some((head, tail)) if BEDROCK_REGIONS.contains(&head) => (Some(head), tail),
-        _ => (None, model),
-    }
-}
-
 fn env_value(env_lookup: &dyn Fn(&str) -> Option<String>, names: &[&str]) -> Option<String> {
     names
         .iter()
@@ -413,6 +383,51 @@ fn bedrock_region(
         &litellm_params.aws,
         env_lookup,
     )
+}
+
+/// The secrets [`cost_region`] reads.
+pub const COST_REGION_SECRET_NAMES: [&str; 5] = [
+    MANTLE_API_BASE_ENV,
+    "BEDROCK_MANTLE_REGION",
+    AWS_REGION_NAME,
+    AWS_REGION,
+    AWS_DEFAULT_REGION,
+];
+
+/// The region Python's `_resolve_mantle_region_for_cost` prices a Mantle call under, `None` for
+/// any other call. `bedrock/mantle/` prices in the Bedrock region it signs in. `bedrock_mantle`
+/// prices as Python's `resolve_mantle_region` reads the call's params: `aws_region_name`, then the
+/// region of a public Mantle host its `api_base` or `BEDROCK_MANTLE_API_BASE` names, then the
+/// environment, then `us-east-1`.
+pub fn cost_region(
+    provider: &str,
+    model: &str,
+    litellm_params: &LitellmParams,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    match provider {
+        BEDROCK => {
+            let model = model.strip_prefix("bedrock/").unwrap_or(model);
+            model
+                .starts_with("mantle/")
+                .then(|| bedrock_region(model, litellm_params, env_lookup))
+        }
+        BEDROCK_MANTLE => Some(match configured_region(litellm_params) {
+            Some(region) => region.to_string(),
+            None => litellm_params
+                .api_base
+                .clone()
+                .filter(|base| !base.is_empty())
+                .or_else(|| env_value(env_lookup, &[MANTLE_API_BASE_ENV]))
+                .and_then(|base| {
+                    mantle_host_region(&Url::parse(base.trim_end_matches('/')).ok()?)
+                        .map(str::to_string)
+                })
+                .or_else(|| env_value(env_lookup, &REGION_ENVS))
+                .unwrap_or_else(|| BEDROCK_MANTLE_DEFAULT_REGION.to_string()),
+        }),
+        _ => None,
+    }
 }
 
 /// Python's `_mantle_api_base_from_env`.
@@ -796,7 +811,7 @@ impl MessagesDialect for BedrockMantleMessagesConfig {
         request: MessagesRequest,
         options: MessagesShapeOptions,
     ) -> Result<MessagesRequest, Error> {
-        ANTHROPIC_MESSAGES_CONFIG.shape_request(request, options)
+        shape_anthropic_messages_request(request, options)
     }
 
     fn clamp_requested_effort(
@@ -821,6 +836,16 @@ impl MessagesDialect for BedrockMantleMessagesConfig {
         context: &MessagesTransformContext,
     ) -> Option<MessagesTransformContext> {
         native_output_fallback_litellm_params(request, context)
+    }
+
+    fn request_body(
+        &self,
+        request: MessagesRequest,
+        headers: &Headers,
+        _url: &str,
+        drop_params: bool,
+    ) -> Result<MessagesRequest, Error> {
+        drop_sampling_params_removed_by_requested_version(request, headers, drop_params)
     }
 
     fn default_headers(&self) -> &'static [(&'static str, &'static str)] {
@@ -1989,6 +2014,44 @@ mod tests {
         assert_eq!(
             beta.as_ref().map(Option::as_deref).map_err(|_| ()),
             expected
+        );
+    }
+
+    #[rstest]
+    #[case::bedrock_mantle_under_sdk_2(&BEDROCK_MANTLE_MESSAGES_CONFIG, "2026-10-21", None)]
+    #[case::bedrock_mantle_under_sdk_1(&BEDROCK_MANTLE_MESSAGES_CONFIG, "2023-06-01", Some(1.0))]
+    #[case::bedrock_mantle_route_under_sdk_2(&BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG, "2026-10-21", None)]
+    #[case::bedrock_mantle_route_under_sdk_1(
+        &BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG,
+        "2023-06-01",
+        Some(1.0)
+    )]
+    fn temperature_follows_the_forwarded_api_version(
+        #[case] config: &BedrockMantleMessagesConfig,
+        #[case] version: &str,
+        #[case] temperature: Option<f64>,
+    ) {
+        let body = config
+            .request_body(
+                serde_json::from_value(json!({
+                    "model": "anthropic.claude-test",
+                    "max_tokens": 16,
+                    "temperature": 1.0,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .unwrap(),
+                &vec![("anthropic-version".to_string(), version.to_string())],
+                "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages",
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            body.params
+                .temperature
+                .as_ref()
+                .and_then(Recognized::known)
+                .copied(),
+            temperature
         );
     }
 }

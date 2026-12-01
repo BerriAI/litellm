@@ -3,7 +3,9 @@ use std::ops::ControlFlow;
 use litellm_host::{
     interceptors::Interceptors,
     machine::{HostFailure, Machine, MachineStep},
-    protocol::{HostRequest, InterceptRequest, Protocol, Reply, StreamDelivery},
+    protocol::{
+        ChunkStream, HostRequest, InterceptRequest, Offered, Protocol, Reply, StreamDelivery,
+    },
 };
 
 use crate::services::HostCallHandler;
@@ -15,6 +17,12 @@ pub enum Boundary<M: Machine> {
     Complete(M::Complete),
     Open(<ProtocolOf<M> as Protocol>::StreamHead),
     Chunk(<ProtocolOf<M> as Protocol>::Chunk),
+    /// The whole stream, which a driver that takes streams took ([`Driver::new_taking_streams`]).
+    /// The call ends with it, and the stream is read with no step through the call per chunk.
+    Stream(
+        <ProtocolOf<M> as Protocol>::StreamHead,
+        ChunkStream<ProtocolOf<M>>,
+    ),
 }
 
 /// Answers host calls and interceptors inline and stops at each stream delivery, holding its demand
@@ -24,6 +32,7 @@ pub struct Driver<M: Machine, S, H> {
     services: S,
     interceptors: H,
     demand: Option<Reply<ControlFlow<()>>>,
+    takes_streams: bool,
 }
 
 impl<M, S, H> Driver<M, S, H>
@@ -38,6 +47,17 @@ where
             services,
             interceptors,
             demand: None,
+            takes_streams: false,
+        }
+    }
+
+    /// A driver that takes a stream the call offers whole, for a consumer that reads it in
+    /// process and never detaches from it. A driver whose services answer host calls declines it
+    /// anyway, so that the stream's host calls are still answered.
+    pub fn new_taking_streams(machine: M, services: S, interceptors: H) -> Self {
+        Self {
+            takes_streams: true,
+            ..Self::new(machine, services, interceptors)
         }
     }
 
@@ -89,6 +109,14 @@ where
                     reply,
                 }) => {
                     reply.send(self.interceptors.provider_request_retried(retry).await);
+                    Ok(())
+                }
+                HostRequest::Stream(StreamDelivery::Offer(head, chunks, reply)) => {
+                    if self.takes_streams && !self.services.answers_calls() {
+                        reply.send(Offered::Taken);
+                        return Ok(Boundary::Stream(head, chunks));
+                    }
+                    reply.send(Offered::Declined(head, chunks));
                     Ok(())
                 }
                 HostRequest::Stream(StreamDelivery::Open(head, reply)) => {

@@ -7,7 +7,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 
 class NativeSpendLogRow(TypedDict):
-    """``SpendLogRow`` in ``callbacks-spend-log/src/row.rs``, field for field and in its order.
+    """``SpendLogRow`` in ``spend-log-row/src/row.rs``, field for field and in its order.
 
     The timestamps are the UTC ``isoformat()`` text the builder writes; ``spend`` is the request's
     ``response_cost``, ``None`` when it had none, as Python's builder passed it through.

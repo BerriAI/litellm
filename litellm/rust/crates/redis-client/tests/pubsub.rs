@@ -129,7 +129,7 @@ async fn publishes_received(server: &RedisDeployment) -> u64 {
         .sum()
 }
 
-// main published through redis-py's pub/sub client, which the breaker does not wrap, so an
+// Python published through redis-py's pub/sub client, which the breaker does not wrap, so an
 // invalidation went out the moment Redis was back instead of waiting out the recovery timeout
 #[rstest]
 #[tokio::test]

@@ -1,3 +1,5 @@
+mod keys;
+
 use std::{fmt, io::Write, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
@@ -11,6 +13,7 @@ use flate2::{Compression, write::GzEncoder};
 use http_body_util::BodyExt;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use litellm_config::{Config, Environment};
+use litellm_gateway::host::auth::AuthStore;
 use litellm_gateway::middleware;
 use litellm_gateway_forward::ANSWERED_BY_HEADER;
 use litellm_license::Entitlements;
@@ -67,6 +70,23 @@ async fn python() -> (SocketAddr, mpsc::UnboundedReceiver<Received>) {
 /// admitting every request or refusing every one.
 async fn gateway(python: SocketAddr, admits: bool, root_path: &str) -> SocketAddr {
     let config = Config::from_yaml("model_list: []").unwrap();
+    let litellm_gateway::Inference {
+        gateway: inference,
+        key_limiter,
+        ..
+    } = litellm_gateway::build_inference(
+        &config,
+        &Environment::default(),
+        &litellm_gateway::Resources::build(&config).unwrap(),
+        litellm_gateway_inference::RoutingCache::new(
+            None,
+            litellm_gateway_inference::RouterTiers::default(),
+        ),
+        &litellm_gateway::RedisClients::default(),
+        None,
+    )
+    .await
+    .unwrap();
     let native = middleware::root_path::layer(middleware::root_path::Settings::from_environment(
         &Environment {
             server_root_path: root_path.into(),
@@ -76,26 +96,34 @@ async fn gateway(python: SocketAddr, admits: bool, root_path: &str) -> SocketAdd
     .layer(middleware::global(
         litellm_gateway::router(
             litellm_gateway::AppState {
-                inference: litellm_gateway::build_inference(
-                    &config,
-                    &litellm_gateway::Resources::build(&config).unwrap(),
-                    litellm_gateway_inference::RoutingCache::new(
-                        None,
-                        litellm_gateway_inference::RouterTiers::default(),
-                    ),
-                )
-                .await
-                .unwrap(),
+                key_limiter,
+                inference,
                 redis: litellm_gateway::RedisClients::default(),
                 database: None,
+                database_unread: false,
+                auth_store: None,
+                jwt_io: Arc::new(litellm_gateway::JwtIo::new(litellm_http::Client::for_test())),
+                spend_logs: None,
                 entitlements: Arc::new(Entitlements::Community),
                 environment: Arc::new(litellm_env::ProcessEnvironment),
+                counters: litellm_gateway::parallel_request_limiter::counters(None),
+                variables: Environment::default(),
+                gateway_requests: None,
+                gateway_requests_flush: None,
+                flushes: litellm_gateway::FlushSupervisor::default(),
+                mcp_servers: litellm_gateway::McpServers::default(),
+                metrics: litellm_gateway::Metrics::new(
+                    &|_: &str| None::<String>,
+                    &Environment::default(),
+                )
+                .unwrap(),
             },
             &config,
         ),
         &middleware::Settings::default(),
         Arc::new(Entitlements::Community),
         &middleware::InFlight::new(),
+        None,
     ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -218,25 +246,38 @@ async fn an_admitted_request_gets_the_native_404_when_no_route_takes_it() {
 const MASTER_KEY: &str = "Bearer gateway-key";
 
 /// The native gateway built from `config` the way `main` builds it in front of `python`, with the
-/// real `Admit` and no variable in its environment.
+/// real `Admit` and only `LITELLM_FORWARD_UPSTREAM` in its environment.
 async fn configured_gateway(python: SocketAddr, config: &str) -> SocketAddr {
+    holding_keys(python, config, None).await
+}
+
+/// [`configured_gateway`] whose database holds `keys`.
+async fn holding_keys(python: SocketAddr, config: &str, keys: Option<AuthStore>) -> SocketAddr {
     litellm_gateway::install_crypto_provider();
     let config = Config::from_yaml(config).unwrap();
+    let upstream = format!("http://{python}");
+    let in_front_of_python =
+        move |name: &str| (name == "LITELLM_FORWARD_UPSTREAM").then(|| upstream.clone());
     let resources =
-        litellm_gateway::Resources::over(&config, Arc::new(|_: &str| None::<String>)).unwrap();
+        litellm_gateway::Resources::over(&config, Arc::new(in_front_of_python)).unwrap();
     let state = litellm_gateway::AppState::over(&config, &Environment::default(), &resources)
         .await
         .unwrap();
+    let state = litellm_gateway::AppState {
+        auth_store: keys.map(Arc::new).or(state.auth_store.clone()),
+        ..state
+    };
     let admit = Arc::new(litellm_gateway::Admit::new(
         &config,
-        &Environment::default(),
         &state,
+        litellm_gateway::StoredConfig::Unused,
     ));
     let native = middleware::global(
         litellm_gateway::router(state, &config),
         &middleware::Settings::default(),
         Arc::new(Entitlements::Community),
         &middleware::InFlight::new(),
+        None,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -373,7 +414,7 @@ const NOPE: &str = r#"{"model":"nope","max_tokens":8,"messages":[{"role":"user",
     "python; reason=credential"
 )]
 #[case::a_setting_only_python_honors(
-    "litellm_settings:\n  callbacks: [prometheus]\n",
+    "litellm_settings:\n  callbacks: [langfuse]\n",
     "/v1/messages",
     MASTER_KEY,
     CLAUDE,
@@ -421,6 +462,42 @@ async fn python_answers_what_the_native_app_would_not_answer_the_same(
         (path, body.as_bytes())
     );
     assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn with_the_metrics_logger_a_call_stays_rust_and_python_answers_the_scrape() {
+    let (python, mut received) = python().await;
+    let provider = provider().await;
+    let gateway = configured_gateway(
+        python,
+        &serving(&provider, "litellm_settings:\n  callbacks: [prometheus]\n"),
+    )
+    .await;
+
+    let call = post_as(gateway, "/v1/messages", MASTER_KEY).await;
+    let scrape = tokio::time::timeout(
+        Duration::from_secs(5),
+        Client::builder(TokioExecutor::new()).build_http().request(
+            Request::get(format!("http://{gateway}/metrics/"))
+                .header(header::AUTHORIZATION, MASTER_KEY)
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(
+        (
+            call.status(),
+            call.headers()[ANSWERED_BY_HEADER].to_str().unwrap(),
+            scrape.headers()[ANSWERED_BY_HEADER].to_str().unwrap(),
+        ),
+        (StatusCode::OK, "rust", "python; reason=route")
+    );
+    assert_eq!(received.recv().await.unwrap().path, "/metrics/");
 }
 
 const PROVIDER_STREAM: &str = concat!(
@@ -582,4 +659,26 @@ async fn the_milestone_shuffle_follows_the_deployments_weights() {
         (250..=350).contains(&by_the_heavier),
         "claude-a holds 3 of the 4 parts of the weight and answered {by_the_heavier} of 400"
     );
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admitted_virtual_key_is_looked_up_once() {
+    let (python, mut received) = python().await;
+    let provider = provider().await;
+    let held = keys::Held::holding("sk-virtual", serde_json::json!({})).await;
+    let keys = AuthStore::new(keys::memory_cache(), held.database());
+    let gateway = holding_keys(python, &serving(&provider, ""), Some(keys)).await;
+
+    let response = post_as(gateway, "/v1/messages", "Bearer sk-virtual").await;
+
+    assert_eq!(
+        (
+            response.status(),
+            response.headers()[ANSWERED_BY_HEADER].to_str().unwrap()
+        ),
+        (StatusCode::OK, "rust")
+    );
+    assert_eq!(held.key_reads(), 1);
+    assert!(received.try_recv().is_err());
 }

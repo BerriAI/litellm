@@ -1,11 +1,11 @@
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use super::{DelegatedTeam, JwtIdentity, JwtRows, ManagedAgent, team::ClaimedTeam};
-use crate::{AuthHost, Error, Rows, authn::jwt::JwtSettings, host::AgentRow};
+use super::{DelegatedTeam, JwtIdentity, ManagedAgent, team::ClaimedTeam};
+use crate::{Affiliation, AuthHost, Error, Holder, Rows, authn::jwt::JwtSettings, host::AgentRow};
 
 /// An autonomous managed agent acts as itself, with no user, team or organization.
 pub(crate) fn autonomous_identity<R: Rows>(
-    claims: Value,
+    claims: Map<String, Value>,
     agent: ManagedAgent<R::Agent>,
 ) -> JwtIdentity<R> {
     JwtIdentity {
@@ -18,7 +18,12 @@ pub(crate) fn autonomous_identity<R: Rows>(
         end_user_id: None,
         agent_id: Some(agent.agent_id.clone()),
         managed_agent: Some(agent),
-        rows: JwtRows::default(),
+        affiliation: Affiliation {
+            holder: Holder::Nobody,
+            org: None,
+            project: None,
+        },
+        end_user: None,
     }
 }
 
