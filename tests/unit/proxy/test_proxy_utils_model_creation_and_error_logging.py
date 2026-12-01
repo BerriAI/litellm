@@ -3090,6 +3090,47 @@ def test_a_failure_on_a_team_wildcard_bills_the_model_its_public_name_routes_to(
     assert lifted["response_cost"] == pytest.approx(expected_cost)
 
 
+@pytest.mark.parametrize(
+    "alias_target", [COST_MAP_CHAT_MODEL, {"model": COST_MAP_CHAT_MODEL, "hidden": False}], ids=["plain", "item"]
+)
+def test_a_failure_through_a_model_group_alias_bills_the_model_the_alias_routes_to_on_a_wildcard(
+    monkeypatch: pytest.MonkeyPatch, alias_target: object
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    requested: Final = "wildcard-alias"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "fake"},
+                "model_info": {"id": "dep-alias-wildcard"},
+            }
+        ],
+        model_group_alias={requested: alias_target},
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj: Final = _dispatched_failure_logging_obj(
+        requested,
+        get_litellm_params(
+            metadata={
+                "model_group": requested,
+                "model_group_alias": requested,
+                "model_info": {"id": "dep-alias-wildcard"},
+            }
+        ),
+    )
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    expected_cost, _ = litellm.cost_per_token(
+        model=COST_MAP_CHAT_MODEL, prompt_tokens=lifted["combined_usage_object"].prompt_tokens
+    )
+    assert expected_cost > 0
+    assert lifted["response_cost"] == pytest.approx(expected_cost)
+
+
 def test_a_litellm_params_key_in_the_request_body_cannot_zero_the_timeout_price():
     """``model_call_details`` is flattened with the request's optional_params, so a body key
     named ``litellm_params`` can land there; the deployment rate must come from the logging

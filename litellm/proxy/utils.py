@@ -1428,7 +1428,12 @@ def _routed_deployment_pricing_details(
     request_groups: Final = (model_group, _request_metadata_name(model_call_details, "original_model_group"))
     if model_group is not None and logged_model not in request_groups:
         return model_call_details
-    routed_model: Final = _model_requested_through(deployment, model_group)
+    routed_name: Final = (
+        resolve_model_group_alias(llm_router.model_group_alias, model_group) or model_group
+        if llm_router is not None and model_group is not None
+        else model_group
+    )
+    routed_model: Final = _model_requested_through(deployment, routed_name)
     if "*" in routed_model:
         return model_call_details
     return {
