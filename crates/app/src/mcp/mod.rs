@@ -43,6 +43,9 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::Principal;
 
+/// The header that carries the gateway session of a streamable HTTP request.
+const SESSION_HEADER: &str = "mcp-session-id";
+
 /// The caller of an MCP request after authorization: who it is, what it may reach, and the
 /// caller supplied credential for the upstream when the server accepts one.
 #[derive(Clone)]
@@ -208,13 +211,20 @@ impl McpCallHooks for NoMcpHooks {
 
 impl McpPrincipal {
     /// What a stdio server's launch may depend on: the user and organization the call is made
-    /// for, and the downstream headers, without those that carried gateway credentials. The
-    /// gateway session is the caller's to add: it is not part of the principal.
+    /// for, the gateway session of the request (`Mcp-Session-Id`, which the ownership layer has
+    /// already proved belongs to this caller), and the downstream headers, without those that
+    /// carried gateway credentials. A request outside a session has none, so a per session spec
+    /// does not launch for it.
     pub fn caller_scope(&self) -> litellm_ports::mcp::CallerScope {
         litellm_ports::mcp::CallerScope {
             org: Some(self.principal.org),
             user: self.principal.user,
-            session: None,
+            session: self
+                .headers
+                .get(SESSION_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
             headers: self
                 .headers
                 .iter()

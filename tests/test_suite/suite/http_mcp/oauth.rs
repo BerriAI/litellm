@@ -33,7 +33,7 @@ use litellm_app::oauth::exchange::{
 };
 use litellm_app::oauth::{OAuthConfig, OAuthError, OAuthServer};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{McpServerId, OrgId, UserId};
+use litellm_domain::ids::{McpServerId, OrgId, TeamId, UserId};
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::oauth::redirect::RedirectPolicy;
 use litellm_ports::media::{DocumentFetcher, FetchError, FetchScope, FetchedDocument};
@@ -60,8 +60,8 @@ const UPSTREAM_DOC: &str = "https://upstream.example.test/.well-known/oauth-prot
 #[derive(Clone)]
 struct Directory;
 
-impl ResourceDirectory for Directory {
-    fn exists(&self, scope: &RouteScope) -> bool {
+impl Directory {
+    fn named(scope: &RouteScope) -> bool {
         match scope {
             RouteScope::Aggregate => true,
             RouteScope::Server(name) => {
@@ -71,12 +71,20 @@ impl ResourceDirectory for Directory {
             RouteScope::Proxy => false,
         }
     }
+}
+
+impl ResourceDirectory for Directory {
+    /// The organization of the signed in user owns `private-relay` and `secret`: a user with no
+    /// team does not see them, and they answer like a name nobody uses.
+    fn exists(&self, scope: &RouteScope, teams: &[TeamId]) -> bool {
+        Directory::named(scope) && (self.public(scope) || !teams.is_empty())
+    }
 
     fn public(&self, scope: &RouteScope) -> bool {
         match scope {
-            RouteScope::Server(name) => name != "private-relay" && self.exists(scope),
-            RouteScope::Toolset(name) => name != "secret" && self.exists(scope),
-            _ => self.exists(scope),
+            RouteScope::Server(name) => name != "private-relay" && Directory::named(scope),
+            RouteScope::Toolset(name) => name != "secret" && Directory::named(scope),
+            _ => Directory::named(scope),
         }
     }
 

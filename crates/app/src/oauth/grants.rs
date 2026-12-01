@@ -10,19 +10,27 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_domain::ids::{ApiKeyId, OAuthGrantId, TeamId, UserId};
+use litellm_domain::authz::{AuthMethod, KeyScope};
+use litellm_domain::ids::{ApiKeyId, McpServerId, OAuthGrantId, TeamId, UserId};
+use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::oauth::grant::{GrantKind, GrantRow, RefreshOutcome, access_ttl, refresh_ttl};
-use litellm_domain::oauth::scope::OAuthScope;
+use litellm_domain::oauth::scope::{OAuthScope, audience_ok};
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::oauth::{
-    AccessClaims, AccessTokenSigner, AccessTokenVerifier, GrantRecord, GrantRepo,
+    AccessClaims, AccessTokenSigner, AccessTokenVerifier, GrantRecord, GrantRepo, VerifiedAccess,
+    VerifyError,
 };
 use litellm_util::secret::SecretValue;
 use url::Url;
 
+use super::envelope::{BridgeEnvelopes, EnvelopeKind, EnvelopeRefusal, Opened};
 use super::registration::ClientRecord;
-use super::{OAuthError, random_token, sha256};
+use super::{OAuthConfig, OAuthError, random_token, sha256};
+use crate::auth::{ApiCredentials, AuthError, Selected, Selection};
+use crate::identity::api_auth::GrantedMcp;
+use crate::mcp::session::{Admission, McpAdmission};
 
 /// What a grant is created for.
 #[derive(Debug, Clone)]
@@ -334,5 +342,211 @@ impl<G: GrantRepo + 'static> crate::identity::sessions::LogoutHook for RevokeGra
                 tracing::error!(%user, error = %error.description, "oauth_grants_not_revoked_on_logout");
             }
         })
+    }
+}
+
+/// Admission of the gateway's own credentials at the MCP routes (design §8.10.12): an access token
+/// is verified (algorithm, key id, issuer, expiry), must name the resource of the route, and is
+/// good only while its grant stands: the family is read on every request, so a revocation applies
+/// at once. The grant selects the user, or the key a mapped assertion stands for, and the
+/// authenticator loads that entity again, so a revoked key, a disabled user or a changed
+/// membership ends the grant's access. A bridge envelope is opened here too.
+pub struct GatewayAdmission<G> {
+    grants: G,
+    verifier: Arc<dyn AccessTokenVerifier>,
+    envelopes: Arc<BridgeEnvelopes>,
+    clock: Arc<dyn Clock>,
+    cfg: Arc<OAuthConfig>,
+}
+
+impl<G: GrantRepo> GatewayAdmission<G> {
+    pub fn new(
+        grants: G,
+        verifier: Arc<dyn AccessTokenVerifier>,
+        envelopes: Arc<BridgeEnvelopes>,
+        clock: Arc<dyn Clock>,
+        cfg: Arc<OAuthConfig>,
+    ) -> GatewayAdmission<G> {
+        GatewayAdmission {
+            grants,
+            verifier,
+            envelopes,
+            clock,
+            cfg,
+        }
+    }
+
+    /// The envelope an upstream credential slot holds. `None` is a credential that is not an
+    /// envelope of this gateway, which is the upstream's own; an envelope that is expired, of the
+    /// wrong kind or altered is refused.
+    fn opened(&self, token: &SecretValue) -> Result<Option<Opened>, AuthError> {
+        match self.envelopes.open(token, EnvelopeKind::Access) {
+            Ok(opened) => Ok(Some(opened)),
+            Err(EnvelopeRefusal::NotAnEnvelope) if !self.envelopes.claims_to_be_envelope(token) => {
+                Ok(None)
+            }
+            Err(refusal) => {
+                tracing::info!(event = "mcp_envelope_refused", reason = %refusal);
+                Err(AuthError::Unauthenticated)
+            }
+        }
+    }
+
+    async fn granted(
+        &self,
+        access: VerifiedAccess,
+        creds: &ApiCredentials,
+        scope: &RouteScope,
+    ) -> Result<Admission, AuthError> {
+        if !audience_ok(&access.aud, scope, &self.cfg.public_base) {
+            tracing::info!(event = "mcp_token_refused", reason = "audience", grant = %access.grant_id);
+            return Err(AuthError::Unauthenticated);
+        }
+        let record = self
+            .grants
+            .get(access.grant_id)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "oauth_grant_lookup_failed");
+                AuthError::Unavailable
+            })?
+            .filter(|record| {
+                !record.row.revoked
+                    && self.clock.now() < record.row.refresh_expires_at
+                    && record.user == access.sub
+                    && record.team == access.team_id
+                    && record.audience == access.aud
+                    && access.scopes.is_subset(&record.scopes)
+            })
+            .ok_or_else(|| {
+                tracing::info!(event = "mcp_token_refused", reason = "grant", grant = %access.grant_id);
+                AuthError::Unauthenticated
+            })?;
+        let (full, only_server) = mcp_reach(&record.scopes);
+        if !full && only_server.is_none() {
+            return Err(AuthError::Forbidden);
+        }
+        let entity = match record.key {
+            Some(key) => Selected::Key(key),
+            None => Selected::User {
+                user: record.user,
+                team: Some(record.team),
+                email: None,
+            },
+        };
+        let envelope = creds
+            .upstream
+            .as_ref()
+            .map(|token| self.opened(token))
+            .transpose()?
+            .flatten();
+        Ok(Admission {
+            granted: Some(GrantedMcp {
+                selection: Selection {
+                    method: AuthMethod::GatewayOAuth { grant: record.id },
+                    entity,
+                    scopes: BTreeSet::from([KeyScope::Mcp]),
+                    scope_org: None,
+                },
+                client_id: Some(access.client_id),
+                upstream_credential: creds.upstream.clone(),
+                consumed: creds.consumed.clone(),
+            }),
+            envelope,
+            only_server: if full { None } else { only_server },
+        })
+    }
+
+    /// A bridge envelope as the gateway credential: its user, loaded again, is the principal.
+    fn alone(&self, opened: Opened, creds: &ApiCredentials) -> Result<Admission, AuthError> {
+        let user = opened.subject.parse::<UserId>().map_err(|_| {
+            tracing::info!(event = "mcp_envelope_refused", reason = "subject");
+            AuthError::Unauthenticated
+        })?;
+        Ok(Admission {
+            granted: Some(GrantedMcp {
+                selection: Selection {
+                    method: AuthMethod::BridgeEnvelope {
+                        server: opened.server,
+                    },
+                    entity: Selected::User {
+                        user,
+                        team: None,
+                        email: None,
+                    },
+                    scopes: BTreeSet::from([KeyScope::Mcp]),
+                    scope_org: None,
+                },
+                client_id: None,
+                upstream_credential: None,
+                consumed: creds.consumed.clone(),
+            }),
+            only_server: Some(opened.server),
+            envelope: Some(opened),
+        })
+    }
+
+    async fn judge(
+        &self,
+        creds: &ApiCredentials,
+        scope: &RouteScope,
+    ) -> Result<Admission, AuthError> {
+        let Some(gateway) = &creds.gateway else {
+            return Ok(Admission {
+                envelope: creds
+                    .upstream
+                    .as_ref()
+                    .map(|token| self.opened(token))
+                    .transpose()?
+                    .flatten(),
+                ..Admission::default()
+            });
+        };
+        match self.verifier.verify(gateway.token(), self.clock.now()) {
+            Ok(access) => return self.granted(access, creds, scope).await,
+            Err(VerifyError::Expired | VerifyError::NotYetValid | VerifyError::WrongAudience) => {
+                tracing::info!(event = "mcp_token_refused", reason = "claims");
+                return Err(AuthError::Unauthenticated);
+            }
+            Err(_) => {}
+        }
+        if let Some(opened) = self.opened(gateway.token())? {
+            if creds.upstream.is_some() {
+                return Err(AuthError::Unauthenticated);
+            }
+            return self.alone(opened, creds);
+        }
+        Ok(Admission {
+            envelope: creds
+                .upstream
+                .as_ref()
+                .map(|token| self.opened(token))
+                .transpose()?
+                .flatten(),
+            ..Admission::default()
+        })
+    }
+}
+
+/// What the scopes of a grant let it reach on the MCP routes: every route (`mcp`, `litellm:mcp`),
+/// or only the one server a BYOK scope names.
+fn mcp_reach(scopes: &BTreeSet<OAuthScope>) -> (bool, Option<McpServerId>) {
+    let full = scopes
+        .iter()
+        .any(|scope| matches!(scope, OAuthScope::Mcp | OAuthScope::LitellmMcp));
+    let only = scopes.iter().find_map(|scope| match scope {
+        OAuthScope::McpByok(server) => Some(*server),
+        _ => None,
+    });
+    (full, only)
+}
+
+impl<G: GrantRepo + 'static> McpAdmission for GatewayAdmission<G> {
+    fn admit<'a>(
+        &'a self,
+        creds: &'a ApiCredentials,
+        scope: &'a RouteScope,
+    ) -> BoxFuture<'a, Result<Admission, AuthError>> {
+        Box::pin(self.judge(creds, scope))
     }
 }

@@ -535,6 +535,29 @@ async fn a_static_server_sends_its_own_key_and_is_shared_across_callers() {
 }
 
 #[tokio::test]
+async fn a_stdio_catalog_is_never_shared_across_callers() {
+    let rig = rig();
+    let mut stdio = server(None, UpstreamAuth::None);
+    stdio.def.transport = UpstreamTransport::Stdio;
+    stdio.def.url = None;
+    stdio.def.stdio_spec = Some(litellm_domain::ids::McpStdioSpecId::new(Ulid::new()));
+
+    // The launch depends on the caller (per user and per session specs, request headers), and the
+    // catalog cache must not hand one caller the listing of another's instance.
+    let alice = member();
+    let user = alice.principal.user.unwrap();
+    let access = rig.resolver.resolve(&alice, &stdio).await.unwrap();
+    assert_eq!(access.scope, CredentialScope::User(user));
+    let nobody = caller(None, AuthMethod::VirtualKey, &[], &[]);
+    let access = rig.resolver.resolve(&nobody, &stdio).await.unwrap();
+    assert_eq!(access.scope, CredentialScope::Principal(nobody.digest()));
+
+    let remote = server(None, UpstreamAuth::None);
+    let access = rig.resolver.resolve(&alice, &remote).await.unwrap();
+    assert_eq!(access.scope, CredentialScope::Shared);
+}
+
+#[tokio::test]
 async fn a_static_server_without_a_usable_credential_is_unavailable_and_sends_nothing() {
     let rig = rig();
     let none = server(None, static_key());

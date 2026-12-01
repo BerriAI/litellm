@@ -8,8 +8,10 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use http::HeaderMap;
+use http::header::AUTHORIZATION;
+use http::{HeaderMap, HeaderValue};
 use jiff::Timestamp;
+use litellm_domain::ids::McpServerId;
 use litellm_domain::mcp::session::{RouteScope, SessionMeta, SessionOrigin, owner_fingerprint};
 use litellm_ports::mcp::McpPermissionRepo;
 pub use litellm_ports::mcp::{LegacyRelay, LegacySender, RelayError};
@@ -27,7 +29,8 @@ use super::features::{
     ToolInvoker, ToolSearch, VirtualCall, proxy_tools,
 };
 use crate::auth::{ApiCredentials, AuthError, RequestContext};
-use crate::identity::api_auth::ApiAuthentication;
+use crate::identity::api_auth::{ApiAuthentication, GrantedMcp};
+use crate::oauth::envelope::{Opened, same_principal};
 
 /// Why a request does not get a principal. The transport maps both to its own statuses.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -203,6 +206,29 @@ pub struct ToolSearchPresentation {
     pub core_tools: BTreeSet<String>,
 }
 
+/// What the gateway's own credentials decided about one request (design §8.10.12): a gateway
+/// access token or a bridge envelope in the gateway credential slot selects the principal
+/// (`granted`), a bridge envelope in the upstream slot or standing alone is `envelope`, and a
+/// credential that is good for one server only names it in `only_server`. Nothing here means the
+/// ordinary authentication chain judges the request.
+#[derive(Debug, Default)]
+pub struct Admission {
+    pub granted: Option<GrantedMcp>,
+    pub envelope: Option<Opened>,
+    pub only_server: Option<McpServerId>,
+}
+
+/// Judges the credentials only the gateway can: its access tokens and its bridge envelopes. A
+/// credential that is not one of them is `Admission::default()`; one that is, but is expired,
+/// revoked, altered or for another resource, is refused.
+pub trait McpAdmission: Send + Sync {
+    fn admit<'a>(
+        &'a self,
+        creds: &'a ApiCredentials,
+        scope: &'a RouteScope,
+    ) -> BoxFuture<'a, Result<Admission, AuthError>>;
+}
+
 /// The one implementation of [`McpFlows`]: authentication, authorization, the catalog, the call
 /// pipeline and the virtual tools of tool search and proxy mode.
 pub struct McpGateway<A, P, Cat, Inv, K> {
@@ -213,6 +239,33 @@ pub struct McpGateway<A, P, Cat, Inv, K> {
     invoker: Arc<Inv>,
     search: Arc<ToolSearch<Cat, Inv>>,
     presentation: ToolSearchPresentation,
+    admission: Option<Arc<dyn McpAdmission>>,
+}
+
+/// The upstream `Authorization` of a request that presented a bridge envelope: the token inside,
+/// for the one server the envelope was issued for. The envelope's user must be the principal the
+/// request authenticated as, and the route must name exactly that server; the envelope itself is
+/// never forwarded.
+pub fn bind_envelope(
+    principal: &mut McpPrincipal,
+    opened: &Opened,
+    sole: Option<McpServerId>,
+) -> Result<(), McpAccessError> {
+    let user = principal.principal.user.map(|user| user.to_string());
+    let same = user
+        .as_deref()
+        .is_some_and(|user| same_principal(user, opened));
+    if !same || sole != Some(opened.server) {
+        tracing::info!(event = "mcp_envelope_refused", server = %opened.server);
+        return Err(McpAccessError::Auth(AuthError::Forbidden));
+    }
+    let mut value = HeaderValue::from_str(&format!("Bearer {}", opened.token.expose()))
+        .map_err(|_| McpAccessError::Auth(AuthError::Unauthenticated))?;
+    value.set_sensitive(true);
+    principal.headers.insert(AUTHORIZATION, value);
+    principal.consumed.remove(&AUTHORIZATION);
+    principal.upstream_credential = Some(opened.token.clone());
+    Ok(())
 }
 
 impl<A, P, Cat, Inv, K> McpGateway<A, P, Cat, Inv, K>
@@ -238,7 +291,15 @@ where
             invoker,
             search,
             presentation,
+            admission: None,
         }
+    }
+
+    /// Serves the gateway's own access tokens and bridge envelopes besides the ordinary
+    /// credentials.
+    pub fn with_admission(mut self, admission: Arc<dyn McpAdmission>) -> Self {
+        self.admission = Some(admission);
+        self
     }
 
     async fn tools_of(
@@ -429,16 +490,40 @@ where
         headers: &'a HeaderMap,
     ) -> BoxFuture<'a, Result<McpPrincipal, McpAccessError>> {
         Box::pin(async move {
-            let authenticated = self.auth.authenticate_mcp(&creds, ctx).await?;
+            let Admission {
+                granted,
+                envelope,
+                only_server,
+            } = match &self.admission {
+                Some(admission) => admission.admit(&creds, scope).await?,
+                None => Admission::default(),
+            };
+            let authenticated = match granted {
+                Some(granted) => self.auth.authenticate_granted_mcp(granted, ctx).await?,
+                None => self.auth.authenticate_mcp(&creds, ctx).await?,
+            };
+            let client_id = authenticated.client_id.clone();
             let request = McpRequest {
                 ctx,
                 scope,
                 headers,
                 agent: None,
                 end_user: None,
-                jwt_client_id: None,
+                jwt_client_id: client_id.as_deref(),
             };
-            Ok(self.authorizer.authorize(authenticated, &request).await?)
+            let mut principal = self.authorizer.authorize(authenticated, &request).await?;
+            if only_server.is_some() || envelope.is_some() {
+                let sole =
+                    self.authorizer
+                        .sole_server(&principal.principal, &principal.access, &request);
+                if only_server.is_some() && sole != only_server {
+                    return Err(McpAccessError::Auth(AuthError::Forbidden));
+                }
+                if let Some(opened) = &envelope {
+                    bind_envelope(&mut principal, opened, sole)?;
+                }
+            }
+            Ok(principal)
         })
     }
 
