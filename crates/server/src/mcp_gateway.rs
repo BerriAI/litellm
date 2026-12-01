@@ -41,6 +41,7 @@ use litellm_app::mcp::credentials::{
     AssertionConfig, CredentialConfig, LoginAssertionCapture, SetupLinks, SsoAssertions,
     SubjectService,
 };
+use litellm_app::mcp::draft_oauth::{DraftCallbacks, DraftOAuth, DraftOAuthConfig, OpsDrafts};
 use litellm_app::mcp::embedded_catalog::EmbeddedCatalogs;
 use litellm_app::mcp::features::{ProxyIds, ToolSearch};
 use litellm_app::mcp::me::CredentialAdminService;
@@ -49,7 +50,7 @@ use litellm_app::mcp::public_registry::PublicRegistryService;
 use litellm_app::mcp::sandbox_instances::SandboxInstanceService;
 use litellm_app::mcp::server_credentials::{CredentialServerSecrets, ServerCredentialResolver};
 use litellm_app::mcp::server_ops::{
-    ConnectorProbe, CredentialDraftTokens, ProbeLimits, ServerOps, ServerOpsConfig,
+    ConnectorProbe, CredentialDraftTokens, ProbeLimits, ServerOps, ServerOpsConfig, ServerOpsFlows,
 };
 use litellm_app::mcp::session::{McpAdmission, McpGateway, ToolSearchPresentation};
 use litellm_app::mcp::settings::SettingsService;
@@ -66,8 +67,8 @@ use litellm_infra_http::{Egress, HttpClients, HttpDocumentFetcher, UrlPolicy};
 use litellm_infra_identity::{OidcSettings, OpenIdClient};
 use litellm_infra_mcp::BackendLimits;
 use litellm_infra_mcp::oauth::{
-    AuthCodeConfig, AuthorizationCodeClient, IdJagClient, JwksIdTokenVerifier, OAuthHttp,
-    OAuthLimits, Sources, TokenConfig, TokenExchangeClient, TokenSource,
+    AuthCodeConfig, AuthorizationCodeClient, DraftRelayClient, IdJagClient, JwksIdTokenVerifier,
+    OAuthHttp, OAuthLimits, Sources, TokenConfig, TokenExchangeClient, TokenSource,
 };
 use litellm_infra_mcp::{
     ConnectorConfig, GatewaySessionConfig, GatewaySessionManager, GatewaySessionStore,
@@ -141,6 +142,8 @@ const LOCK_POLL: Duration = Duration::from_millis(100);
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Upstream OAuth state, token lifetimes and cache sizes.
 const AUTH_STATE_TTL: Duration = Duration::from_secs(600);
+/// How long an ephemeral upstream client of a server draft is reused.
+const EPHEMERAL_CLIENT_TTL: Duration = Duration::from_secs(600);
 const TOKEN_REFRESH_LEAD: Duration = Duration::from_secs(60);
 const TOKEN_MIN_TTL: Duration = Duration::from_secs(30);
 const TOKEN_DEFAULT_TTL: Duration = Duration::from_secs(3600);
@@ -956,6 +959,19 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
         PgMcpCatalogRepo::new(pools),
         UlidGen,
     ));
+    let (draft_callbacks, draft_router) = match draft_oauth(DraftParts {
+        cfg,
+        http,
+        pools,
+        redis,
+        keys,
+        identity,
+        credentials: &credentials,
+        ops: &server_ops,
+    }) {
+        Some((callbacks, router)) => (Some(callbacks), router),
+        None => (None, Router::new()),
+    };
     let oauth = oauth_routes(OAuthRoutes {
         cfg,
         http,
@@ -968,10 +984,12 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
         credential_service,
         resolver,
         admin: Arc::clone(&credential_admin),
+        drafts: draft_callbacks,
     })
     .await?;
     Ok(
         mcp_server_ops::router(auth(), Arc::clone(&server_ops), edge())
+            .merge(draft_router)
             .merge(mcp_server_ops::rest_test_router(auth(), server_ops, edge()))
             .merge(mcp_server_ops::specs_router(auth(), specs, edge()))
             .merge(mcp_me::router(auth(), credential_admin, edge()))
@@ -1030,6 +1048,100 @@ const OAUTH_RATE: PublicRateLimit = PublicRateLimit {
 };
 const OAUTH_RATE_ADDRESSES: usize = 10_000;
 
+/// What the OAuth relay of server drafts is assembled from.
+struct DraftParts<'a, S> {
+    cfg: &'a BootstrapConfig,
+    http: &'a HttpClients,
+    pools: &'a PgPools,
+    redis: &'a RedisClient,
+    keys: &'a KeySpace,
+    identity: &'a Identity,
+    credentials: &'a McpCredentials,
+    ops: &'a Arc<S>,
+}
+
+/// The OAuth relay of server drafts (design §8.10.15): its routes and the callbacks the
+/// authorization server hands it. `None` where the authorization server is off, since the
+/// upstream's callback would have nowhere to arrive.
+fn draft_oauth<S: ServerOpsFlows>(
+    parts: DraftParts<'_, S>,
+) -> Option<(Arc<dyn DraftCallbacks>, Router)> {
+    let DraftParts {
+        cfg,
+        http,
+        pools,
+        redis,
+        keys,
+        identity,
+        credentials,
+        ops,
+    } = parts;
+    let public = cfg.server.public_base_url().cloned()?;
+    if cfg.oauth.signing_keys.is_empty() {
+        return None;
+    }
+    let clock: Arc<dyn litellm_ports::clock::Clock> = Arc::new(SystemClock);
+    let ids: Arc<dyn litellm_ports::clock::IdGen> = Arc::new(UlidGen);
+    let flows = || RedisFlowStore::new(redis.clone(), keys.clone());
+    let lock = || RedisTokenLock::new(redis.clone(), keys.clone());
+    let oauth_http = OAuthHttp::new(
+        http.clone(),
+        UrlPolicy::public_only(),
+        Egress::Direct,
+        OAuthLimits {
+            timeout: cfg.http.request_timeout(),
+            connect_timeout: cfg.http.connect_timeout(),
+            max_body_bytes: OAUTH_MAX_BODY_BYTES,
+        },
+    );
+    let code_client = AuthorizationCodeClient::new(
+        oauth_http.clone(),
+        flows(),
+        JwksIdTokenVerifier::new(oauth_http.clone()),
+        PgUpstreamCredentials::new(pools, credentials.sealer.clone()),
+        lock(),
+        Sources {
+            clock: Arc::clone(&clock),
+            rng: Arc::new(OsSecretRng),
+            ids,
+        },
+        AuthCodeConfig {
+            state_ttl: AUTH_STATE_TTL,
+            refresh_lead: TOKEN_REFRESH_LEAD,
+            default_ttl: TOKEN_DEFAULT_TTL,
+            lock_ttl: LOCK_TTL,
+            lock_poll: LOCK_POLL,
+        },
+    );
+    let subkeys: Arc<dyn SubkeySource> = identity.subkeys();
+    let relay = Arc::new(DraftOAuth::new(
+        OpsDrafts(Arc::clone(ops)),
+        DraftRelayClient::new(oauth_http.clone(), flows(), code_client),
+        flows(),
+        lock(),
+        PgCredentialUsers::new(pools),
+        UserActors(PgMcpDirectory::new(pools)),
+        litellm_app::oauth::SharedKeys(subkeys),
+        Arc::new(litellm_api_http::admin::mcp_servers::draft_definition),
+        clock,
+        oauth_config(cfg, public),
+        DraftOAuthConfig {
+            ephemeral_ttl: EPHEMERAL_CLIENT_TTL,
+            state_ttl: AUTH_STATE_TTL,
+            lock_ttl: LOCK_TTL,
+            lock_poll: LOCK_POLL,
+        },
+    ));
+    let router = mcp_server_ops::draft_oauth_router(
+        identity.admin_auth(),
+        Arc::clone(ops),
+        Arc::clone(&relay),
+        identity.edge(),
+    );
+    let callbacks: Arc<dyn DraftCallbacks> = relay;
+    Some((callbacks, router))
+}
+
 pub(crate) struct OAuthRoutes<'a, C> {
     pub(crate) cfg: &'a BootstrapConfig,
     pub(crate) http: &'a HttpClients,
@@ -1042,6 +1154,7 @@ pub(crate) struct OAuthRoutes<'a, C> {
     pub(crate) credential_service: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
     pub(crate) resolver: &'a Arc<Resolver>,
     pub(crate) admin: Arc<C>,
+    pub(crate) drafts: Option<Arc<dyn DraftCallbacks>>,
 }
 
 /// The gateway as OAuth authorization server (design §8.10.12): metadata, registration, the
@@ -1063,6 +1176,7 @@ where
         credential_service,
         resolver,
         admin,
+        drafts,
     } = parts;
     let Some(public) = cfg.server.public_base_url().cloned() else {
         tracing::warn!("oauth_server_off: server.public_base_url is unset");
@@ -1174,7 +1288,7 @@ where
         Arc::clone(&clock),
     )
     .await?;
-    let server = Arc::new(litellm_app::oauth::OAuthServer::new(
+    let server = litellm_app::oauth::OAuthServer::new(
         oauth_cfg,
         registration,
         grants,
@@ -1190,7 +1304,11 @@ where
         clock,
         fetcher,
         gateway_keys.jwks().clone(),
-    ));
+    );
+    let server = Arc::new(match drafts {
+        Some(drafts) => server.with_draft_callbacks(drafts),
+        None => server,
+    });
     let limiter = Arc::new(IpLimiter::new(OAUTH_RATE, OAUTH_RATE_ADDRESSES));
     let edge = identity.edge();
     Ok(litellm_api_http::oauth::router(

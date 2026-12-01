@@ -687,6 +687,13 @@ async fn callback<S: OAuthFlows, A: SessionFlows>(
         },
         _ => UpstreamResult::Denied { state },
     };
+    // A state a server draft parked belongs to that draft's creator, whichever flow cookies the
+    // browser holds.
+    match st.service.draft_callback(user, result).await {
+        Ok(Some(to)) => return redirect(&to),
+        Ok(None) => {}
+        Err(error) => return error_page(&error),
+    }
     // A browser that holds a connection flow handle is in the aggregate flow; any other callback
     // continues the bridged authorization that parked this state.
     let Some(handle) = flow_handle(&parts) else {

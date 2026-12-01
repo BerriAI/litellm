@@ -3837,3 +3837,91 @@ fn auth_method_system_appears_only_where_the_gateway_builds_or_matches_it() {
         }
     }
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn refused_gateway_credentials_count_against_the_source_ip_like_refused_keys() {
+    use crate::app::oauth::admission::{admission, gateway, issue, mcp, seal};
+    use crate::app::oauth::support::rig;
+    use litellm_app::mcp::session::admit_behind_throttle;
+    use litellm_domain::ids::McpServerId;
+    use litellm_domain::mcp::session::RouteScope;
+
+    bounded(async {
+        let fx = fixture("api_auth_gateway_credential_throttle").await;
+        let run = start(
+            &fx,
+            "api_auth_gateway_credential_throttle",
+            AuthConfig::default(),
+        )
+        .await;
+        let api = ApiAuthenticator::new(run.authenticator());
+        let oauth = rig();
+        let gate = admission(&oauth);
+        let route = RouteScope::Aggregate;
+        let revoked = issue(&oauth, None, mcp(), &route).await;
+        assert!(
+            oauth
+                .grants
+                .revoke_family(revoked.tokens.grant)
+                .await
+                .unwrap()
+        );
+        let (_, refresh_envelope) = seal(
+            &oauth,
+            McpServerId::new(Ulid::new()),
+            "someone",
+            Duration::from_secs(600),
+        );
+        let refused = [
+            gateway(&revoked.tokens.access_token),
+            gateway(&refresh_envelope),
+        ];
+        let attacker = ctx([203, 0, 113, 9]);
+        for n in 1..=AuthConfig::default().fail_threshold {
+            let creds = &refused[usize::try_from(n).unwrap() % refused.len()];
+            assert_eq!(
+                admit_behind_throttle(&api, &gate, creds, &attacker, &route)
+                    .await
+                    .unwrap_err(),
+                AuthError::Unauthenticated,
+                "refusal {n}"
+            );
+        }
+        let live = issue(&oauth, None, mcp(), &route).await;
+        let throttled = admit_behind_throttle(
+            &api,
+            &gate,
+            &gateway(&live.tokens.access_token),
+            &attacker,
+            &route,
+        )
+        .await;
+        assert!(
+            matches!(throttled, Err(AuthError::Throttled { .. })),
+            "{throttled:?}"
+        );
+        let key_guess = Credentials::Bearer(random_key());
+        assert!(
+            matches!(
+                api.authenticate_inference(Some(&key_guess), &attacker)
+                    .await,
+                Err(AuthError::Throttled { .. })
+            ),
+            "the refusals and refused keys share the IP's counter"
+        );
+        // Another client behind the same proxy is still served.
+        let neighbour = admit_behind_throttle(
+            &api,
+            &gate,
+            &gateway(&live.tokens.access_token),
+            &ctx([203, 0, 113, 10]),
+            &route,
+        )
+        .await
+        .unwrap();
+        assert!(neighbour.granted.is_some());
+        run.stop().await;
+    })
+    .await;
+}
