@@ -11,6 +11,41 @@
 
 本表不含任何真实密钥、地址或账号。所有变量只写名字与含义。
 
+## 索引（2026-12-01，只列有哪些节，不改任何编号或正文）
+
+已在 main 的节：
+
+| 节号 | 主题 |
+|---|---|
+| 0 至 2.6 | 摘要、用户需提供的环境与凭据、全量 skip 清单（P1、P2、P3、P6、未编写项、2026-11-06 补登记） |
+| 4 至 7 | 各阶段欠账一览、推荐补验顺序、不一致与待核实项、复核方法（本表没有第 3 节） |
+| 8 至 17 | P4 Task 7，P3 Task 37、36、39、38、40b、40a、36b、36c，P6 Task 33 |
+| 18 至 26 | P4 Task 17、10、25、19、26、21、21b 至 21e、28，P3 Task 41 至 43 |
+| 27 至 45 | P5 Task 4b、9b、14、15、16、18、19、19a、19c、19b、20、21a、21b、22a 至 22c、23 |
+| 46 至 50 | P7 Task 1、9、10、12、13 |
+| 51、62、63（P8） | P8 Task 45、P8 阶段收尾（Task 72）、P8 Python 参考驱动 |
+| 52 至 61（P5，第一组） | P5 Task 23 方案 B、Task 24 至 29 的纯配置 spec 批、引擎增量、Task 14 workload_identity、Task 28、Task 29、E-P5E-5 |
+| 未编号 | P7 Tasks 33 至 37 与 24b（sandbox-runner、客户端、tool bridge、工具搜索） |
+| 55 至 63（P5，第二组） | P5 Task 29 批 C6、Task 30 批 1 至 3c、E-P5E-7、Task 31 批 31a（62）、31b（63） |
+| 64 至 91（P5） | P5 Task 32 至 43 的登记、已实现部分、计费订正、阶段收尾（72）、按 Python 参考补做与跟进批 C-2 至 C-19（73 至 91） |
+| 94、93、92 | 提供方裁定批、A2A chat 适配器与 `a2a/<agent>` 入口、P11 Task 27 vsix 打包 |
+| 95 | P10 控制台脚手架（2026-11-30；其中浏览器、OpenAPI 生成物、rust-embed、logo 与 favicon 四项已在 main 上清偿，正文待合并其余 P10 分支时改写） |
+
+已知的编号重复与错位（历史原因，本次不改）：55 至 63 各出现两次（P8 与 P5 两条线各自接着编号，其中 62、63 同时是 P8 的两节），第 94 节排在第 93、92 节之前，P7 的一节没有编号。引用时请连同主题名一起写。
+
+待合并时编号的节（各分支已写入，节号以 "(number at merge)" 占位，合并时接在 95 之后，不得与上表重复）：
+
+| 分支 | 节标题 | 编号 |
+|---|---|---|
+| `feature/p10-ops` | P10 运维面登记（Tasks 14、15、21、22、23） | (number at merge) |
+| `feature/p10-reqlogs` | request log chain（P10 Tasks 27 至 32） | (number at merge) |
+| `feature/p10-pages`、`feature/p10-pages-data` | P10 页面批（Tasks 37、38、39、42、43）；两个分支指向同一提交，只补一次 | (number at merge) |
+| `feature/mcp-oauth` | MCP 授权服务器：ID-JAG、token exchange、BYOK 与上游授权 | (number at merge) |
+| `feature/guardrails-batch` | 旧 guardrail 名字收尾 | (number at merge) |
+| `feature/a2a-followups` | post_call pipeline 的流式缓冲阶段；桥接 agent 的五个平台 | 分支上已写作 96、97，合并时核对是否与其他分支冲突 |
+
+没有新增 register 节的分支（截至本索引，对比 main 没有 register 差异）：`feature/p10-tenancy`、`feature/p10-models`、`feature/p10-spend`、`feature/p10-maintenance`、`feature/mcp-assembly`、`feature/openapi-types`、`feature/p12-replay`。这些分支若在合并前追加 register 节，按同样方式占位。
+
 ## 0. 摘要
 
 | 项 | 数 |
