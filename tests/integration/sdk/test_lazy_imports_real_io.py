@@ -68,3 +68,19 @@ def test_oci_chat_config_loads_its_module_on_first_access():
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[-1] == "False True"
+
+
+def test_files_entry_points_load_their_module_on_first_access():
+    result: Final = run_child_interpreter(
+        "import sys, litellm\n"
+        "provider_modules = ('litellm.files.main', 'litellm.llms.azure.files.handler', 'litellm.llms.bedrock.files.handler')\n"
+        "loaded_at_import = [name for name in provider_modules if name in sys.modules]\n"
+        "from litellm import create_file\n"
+        "import litellm.files.main\n"
+        "print(loaded_at_import, create_file is litellm.files.main.create_file, litellm.afile_content.__module__)\n",
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "[] True litellm.files.main"
