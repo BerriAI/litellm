@@ -654,7 +654,7 @@ class SlackAlerting(CustomBatchLogger):
         cache_key: Final = self._threshold_alert_cache_key(
             threshold=threshold, entity_id=entity_id, budget_reset_at=user_info.budget_reset_at
         )
-        claims: Final = await self.internal_usage_cache.async_increment_cache(
+        claims: Final = await self.internal_usage_cache.async_increment_cache(  # pyright: ignore[reportUnknownMemberType]  # DualCache.async_increment_cache takes untyped **kwargs
             key=cache_key, value=1, ttl=self._threshold_alert_ttl(budget_reset_at=user_info.budget_reset_at)
         )
         if claims is not None and claims > 1:

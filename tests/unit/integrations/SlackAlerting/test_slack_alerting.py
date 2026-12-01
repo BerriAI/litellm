@@ -1458,7 +1458,8 @@ async def test_concurrent_checks_send_each_threshold_alert_once():
             *(slack_alerting.budget_alerts("token_budget", user_info=_key_budget_call(60)) for _ in range(10))
         )
 
-    assert mock_send_alert.await_count == 1
+    messages = [sent.kwargs["message"].split("\n")[0] for sent in mock_send_alert.await_args_list]
+    assert messages == ["Key Budget: 50% or more of budget used"]
 
 
 @pytest.mark.asyncio
@@ -1473,7 +1474,8 @@ async def test_failed_threshold_alert_is_retried_on_the_next_check():
         await slack_alerting.budget_alerts("token_budget", user_info=_key_budget_call(60))
         await slack_alerting.budget_alerts("token_budget", user_info=_key_budget_call(60))
 
-    assert mock_send_alert.await_count == 2
+    messages = [sent.kwargs["message"].split("\n")[0] for sent in mock_send_alert.await_args_list]
+    assert messages == ["Key Budget: 50% or more of budget used", "Key Budget: 50% or more of budget used"]
 
 
 @pytest.mark.asyncio
