@@ -653,12 +653,27 @@ where
         let encoded = serde_json::to_value(&current)
             .map_err(|_| IdentityError::Persistence("auth settings do not encode".to_owned()))?;
         let merged = validate_auth_settings(&merge_patch(encoded, patch))?;
+        // A change that locks the caller out and went through on its confirmation is audited as such.
+        let mut confirmed_lockout = false;
         if let Some(check) = lockout {
-            guard_allowlists(&current, &merged, check)?;
+            let unconfirmed = LockoutCheck {
+                confirmed: false,
+                ..check
+            };
+            match guard_allowlists(&current, &merged, unconfirmed) {
+                Ok(()) => {}
+                Err(_) if check.confirmed => confirmed_lockout = true,
+                Err(refused) => return Err(refused),
+            }
         }
         Ok(self
             .repo
-            .update_auth_settings(&self.audit(actor), expected_version, &merged)
+            .update_auth_settings(
+                &self.audit(actor),
+                expected_version,
+                &merged,
+                confirmed_lockout,
+            )
             .await?)
     }
 

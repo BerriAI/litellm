@@ -964,6 +964,7 @@ impl IdentityRepo for PgIdentityRepo {
         audit: &AuditEntry,
         expected_version: u64,
         settings: &AuthSettings,
+        confirmed_lockout: bool,
     ) -> Result<u64, IdentityRepoError> {
         let expected = i64::try_from(expected_version).map_err(persistence)?;
         let stored = serde_json::to_value(settings).map_err(persistence)?;
@@ -986,7 +987,11 @@ impl IdentityRepo for PgIdentityRepo {
             "platform_settings",
             "1".to_owned(),
             None,
-            &json!({}),
+            &if confirmed_lockout {
+                json!({"confirmed_lockout": true})
+            } else {
+                json!({})
+            },
         )
         .await?;
         commit(tx).await?;

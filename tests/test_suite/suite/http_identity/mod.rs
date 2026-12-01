@@ -277,7 +277,7 @@ impl Base {
         let (mut settings, version) = self.identity.get_auth_settings().await.unwrap();
         settings.login_throttle.max_failures = max_failures;
         self.identity
-            .update_auth_settings(&audit(), version, &settings)
+            .update_auth_settings(&audit(), version, &settings, false)
             .await
             .unwrap();
         self.directory.reload().await.unwrap();
