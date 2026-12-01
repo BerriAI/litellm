@@ -404,13 +404,9 @@ def validate_complexity_router_config_write(complexity_router_config: Mapping[st
             "The router would drop this deployment at load time, so the write is rejected instead."
         )
     classifier: Final = parsed.opensource_classifier_config
-    if (
-        parsed.classifier_type != "oss_classifier"
-        or classifier is None
-        or classifier.deployment_name is not None
-        or classifier.provider != "jev"
-        or resolve_jev_api_key(classifier.api_key) is not None
-    ):
+    if classifier is None or classifier.deployment_name is not None or classifier.provider != "jev":
+        return None
+    if resolve_jev_api_key(classifier.api_key) is not None:
         return None
     return (
         f"complexity_router_config is invalid: {JEV_API_KEY_REQUIRED}. "

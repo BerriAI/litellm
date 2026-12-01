@@ -9642,7 +9642,8 @@ class TestTeamMemberAutoRouterWrites:
         config: Final = self._classifier_config(classifier, legacy)
         actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
         request: Final = updateDeployment(
-            litellm_params=updateLiteLLMParams(complexity_router_config=config), model_info=ModelInfo(id=row.model_id),
+            litellm_params=updateLiteLLMParams(complexity_router_config=config),
+            model_info=ModelInfo(id=row.model_id),
         )
         deployment: Final = Deployment(
             model_name="keyless-classifier-router",
