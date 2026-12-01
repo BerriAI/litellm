@@ -139,7 +139,7 @@ def test_auto_model_lets_scribe_choose_and_is_billed_at_the_model_that_ran(
     assert cost == pytest.approx(SCRIBE_RESPONSE["usage"]["input_units"] * _rate(served_model))
 
 
-def test_auto_model_bills_a_served_model_without_a_price_at_the_auto_rate(
+def test_auto_model_bills_a_served_model_without_a_price_at_the_standard_model_rate(
     zoom_ai_env: None, local_model_cost_map: None, respx_mock: respx.MockRouter
 ) -> None:
     respx_mock.post(ZOOM_AI_FAST_URL).respond(json={**SCRIBE_RESPONSE, "model": "a-model-scribe-added-later"})
@@ -147,8 +147,7 @@ def test_auto_model_bills_a_served_model_without_a_price_at_the_auto_rate(
     response: Final = litellm.transcription(model="zoom_ai/auto", file=AUDIO, language="nl")
 
     cost: Final = litellm.completion_cost(completion_response=response, model="zoom_ai/auto", call_type="transcription")
-    assert cost == pytest.approx(SCRIBE_RESPONSE["usage"]["input_units"] * _rate("auto"))
-    assert cost > 0
+    assert cost == pytest.approx(SCRIBE_RESPONSE["usage"]["input_units"] * _rate("zoom-scribe-en"))
 
 
 @pytest.mark.parametrize(
