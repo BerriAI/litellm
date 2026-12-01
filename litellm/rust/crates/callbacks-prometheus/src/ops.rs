@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::{
     attempt::Moment,
-    emit::{Emitter, Labels, failed, py_float},
+    emit::{Emitter, Labels, callback_error, py_float},
     labels::{LabelContext, LabelValues, Settings, label_strings, sanitize_label_value},
     store::{Op, Store, StoreError},
     wire::{is_py_number, is_truthy, or_empty, py_str, py_type_name},
@@ -172,7 +172,9 @@ fn is_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error>
 }
 
 /// A fact the op reads only when it is given, kept apart from a given `None`.
-fn given<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+fn deserialize_given<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
 }
 
@@ -433,13 +435,13 @@ pub struct TeamMembers {
 #[serde(default)]
 pub struct Counts {
     /// How many users there are.
-    #[serde(deserialize_with = "given")]
+    #[serde(deserialize_with = "deserialize_given")]
     pub total_users: Option<Value>,
     /// How many users are active.
-    #[serde(deserialize_with = "given")]
+    #[serde(deserialize_with = "deserialize_given")]
     pub active_users: Option<Value>,
     /// How many teams there are.
-    #[serde(deserialize_with = "given")]
+    #[serde(deserialize_with = "deserialize_given")]
     pub teams: Option<Value>,
 }
 
@@ -583,7 +585,7 @@ fn number(value: &Value) -> Result<f64, OpError> {
 }
 
 /// A fact added to a histogram with `+=`, which takes only a number or a `bool`.
-fn observed(value: &Value) -> Result<f64, OpError> {
+fn observation_value(value: &Value) -> Result<f64, OpError> {
     match value {
         Value::Bool(_) => number(value),
         _ if is_py_number(value) => number(value),
@@ -717,7 +719,7 @@ impl Ops<'_> {
     fn context(&self, values: &LabelValues) -> Result<LabelContext, OpError> {
         values
             .checked_context(self.settings)
-            .map_err(|message| failed(message).into())
+            .map_err(|message| callback_error(message).into())
     }
 
     fn deployment_state(&self, facts: &DeploymentState) -> OpResult {
@@ -841,7 +843,7 @@ impl Ops<'_> {
                 ("model", or_empty(&facts.model)),
                 ("api_provider", or_empty(&facts.api_provider)),
             ],
-            || Ok(Op::Observe(observed(&facts.duration_seconds)?)),
+            || Ok(Op::Observe(observation_value(&facts.duration_seconds)?)),
         )
     }
 

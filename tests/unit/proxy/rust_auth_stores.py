@@ -24,12 +24,12 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import (
-    NativeDatabaseFailure,
+from litellm.rust_bridge._rust import (
     RustAccessGroupRepository,
     RustAgentIdentityRepository,
     RustAuditLogRepository,
     RustBudgetRepository,
+    RustDatabaseFailure,
     RustEndUserRepository,
     RustJwtKeyMappingRepository,
     RustKeyOwnersRepository,
@@ -46,8 +46,8 @@ from litellm.rust_bridge._native import (
 )
 
 
-def native_database_failure(kind: Literal["unreachable", "capacity", "other"]) -> NativeDatabaseFailure:
-    failure: Final = NativeDatabaseFailure(f"database query failed: {kind}")
+def native_database_failure(kind: Literal["unreachable", "capacity", "other"]) -> RustDatabaseFailure:
+    failure: Final = RustDatabaseFailure(f"database query failed: {kind}")
     failure.kind = kind
     failure.unavailable = kind != "other"
     failure.requeue_safe = False
@@ -235,12 +235,12 @@ class FakeModelAccessGroupStore:
     error: Exception | None = None
     budget_lookups: list[tuple[str, ...]] = field(default_factory=list)
 
-    async def names(self, limit: int) -> list[str]:
+    async def find_names(self, limit: int) -> list[str]:
         if self.error is not None:
             raise self.error
         return list(self.groups)[:limit]
 
-    async def budgets(self, names: Sequence[str]) -> list[tuple[str, float, float | None, bool]]:
+    async def find_budgets(self, names: Sequence[str]) -> list[tuple[str, float, float | None, bool]]:
         self.budget_lookups.append(tuple(names))
         if self.error is not None:
             raise self.error
@@ -698,7 +698,7 @@ class FakeTagStore:
         self._rows.batches.append(names)
         return [encoded for name in names if (encoded := _encoded(self._rows.reader.get(name))) is not None]
 
-    async def names(self, limit: int) -> list[str]:
+    async def find_names(self, limit: int) -> list[str]:
         self._rows.name_listings.append(limit)
         if self._rows.names_error is not None:
             raise self._rows.names_error

@@ -110,7 +110,7 @@ pub fn picker_accepts(name: &str) -> bool {
 /// itself, so this is for a host
 /// that has to build its [`Routes`] first and can skip that for any other id.
 pub fn looks_listed(id: &str) -> bool {
-    id.starts_with(ENCODED) || unmarked(id).is_some()
+    id.starts_with(ENCODED) || strip_window_mark(id).is_some()
 }
 
 /// The id Claude Code lists route `name` under: the first spelling that reads back as `name`, or
@@ -128,7 +128,7 @@ pub fn convert_litellm_name_to_claude_code<R: Routes>(
     } else {
         Spelling::Hex
     };
-    let already_marked = matches!(spelling, Spelling::AsNamed) && unmarked(name).is_some();
+    let already_marked = matches!(spelling, Spelling::AsNamed) && strip_window_mark(name).is_some();
     let window = if already_marked {
         Window::Standard
     } else {
@@ -158,11 +158,11 @@ pub fn convert_claude_code_name_to_litellm<R: Routes>(
     if !looks_listed(id) || routes.owns(id)? {
         return Ok(None);
     }
-    let unmarked = unmarked(id);
+    let unmarked = strip_window_mark(id);
     let readings = unmarked
         .map(str::to_owned)
         .into_iter()
-        .chain(decoded(unmarked.unwrap_or(id)));
+        .chain(decode_hex_name(unmarked.unwrap_or(id)));
     for name in readings {
         if routes.owns(&name)? {
             return Ok(Some(name));
@@ -171,13 +171,13 @@ pub fn convert_claude_code_name_to_litellm<R: Routes>(
     Ok(None)
 }
 
-fn unmarked(id: &str) -> Option<&str> {
+fn strip_window_mark(id: &str) -> Option<&str> {
     let mark = Window::OneMillion.mark();
     let cut = id.len().checked_sub(mark.len())?;
     (id.is_char_boundary(cut) && id[cut..].eq_ignore_ascii_case(mark)).then(|| &id[..cut])
 }
 
-fn decoded(unmarked: &str) -> Option<String> {
+fn decode_hex_name(unmarked: &str) -> Option<String> {
     let name = String::from_utf8(hex::decode(unmarked.strip_prefix(ENCODED)?).ok()?).ok()?;
     let canonical = ListedId {
         name: &name,
