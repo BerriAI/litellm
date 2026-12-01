@@ -158,11 +158,11 @@ export function ProviderConnections() {
         </caption>
         <thead>
           <tr>
-            <th scope="col">credential_name</th>
-            <th scope="col">provider</th>
-            <th scope="col">connected</th>
-            <th scope="col">github_login</th>
-            <th scope="col">connected_at</th>
+            <th scope="col">{t('widgets.column_credential')}</th>
+            <th scope="col">{t('widgets.column_provider')}</th>
+            <th scope="col">{t('widgets.column_connected')}</th>
+            <th scope="col">{t('widgets.column_github_login')}</th>
+            <th scope="col">{t('widgets.column_connected_at')}</th>
             <th scope="col">{t('kit.actions')}</th>
           </tr>
         </thead>

@@ -600,5 +600,10 @@
   "widgets.device_flow_no_copilot_seat": "The account has no Copilot seat.",
   "widgets.device_flow_connected": "Connected.",
   "widgets.connected": "Connected",
-  "widgets.not_connected": "Not connected"
+  "widgets.not_connected": "Not connected",
+  "widgets.column_credential": "Credential",
+  "widgets.column_provider": "Provider",
+  "widgets.column_connected": "Connected",
+  "widgets.column_github_login": "GitHub login",
+  "widgets.column_connected_at": "Connected at"
 }
