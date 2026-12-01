@@ -5,9 +5,10 @@ import functools
 import json
 import logging
 import os
+import queue
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,6 +38,9 @@ from mcp.types import (
     CallToolRequestParams as MCPCallToolRequestParams,
     CallToolResult,
     GetPromptResult,
+    ListPromptsRequest,
+    ListResourcesRequest,
+    ListResourceTemplatesRequest,
     Prompt,
     ResourceTemplate,
     TextResourceContents,
@@ -2320,21 +2324,11 @@ class TestMCPServerManager:
         }
         assert client.call_tool.await_count == 1
 
-    async def _call_managed_tool_refused_for_gist(self, caller: UserAPIKeyAuth | None) -> pytest.ExceptionInfo:
-        server: Final = MCPServer(
-            server_id="managed-scope",
-            name="managed-scope",
-            url="https://up.example.com/mcp",
-            transport=MCPTransport.http,
-            auth_type=MCPAuth.oauth2,
-            oauth2_flow="authorization_code",
-        )
-        manager: Final = MCPServerManager()
-        client: Final = AsyncMock()
-        client.call_tool = AsyncMock(
-            side_effect=self._upstream_status_error(403, 'Bearer error="insufficient_scope", scope="gist"')
-        )
-        manager.create_mcp_client = AsyncMock(return_value=client)
+    async def _call_managed_tool_refused_for_gist(
+        self, monkeypatch: pytest.MonkeyPatch, user_id: str
+    ) -> pytest.ExceptionInfo[MCPUpstreamAuthError]:
+        server: Final = _managed_oauth_server("managed-scope")
+        manager, authorizations = _scope_refusing_manager(monkeypatch, server, "tools/call")
         with pytest.raises(MCPUpstreamAuthError) as raised:
             await manager._call_regular_mcp_tool(
                 mcp_server=server,
@@ -2346,53 +2340,53 @@ class TestMCPServerManager:
                 oauth2_headers=None,
                 raw_headers=None,
                 proxy_logging_obj=None,
-                user_api_key_auth=caller,
+                user_api_key_auth=UserAPIKeyAuth(user_id=user_id),
             )
         assert (raised.value.status_code, raised.value.required_scope) == (403, "gist")
-        assert client.call_tool.await_count == 1
+        assert authorizations.get_nowait() == f"Bearer vendor-token-{user_id}"
+        assert authorizations.empty()
         return raised
 
     @pytest.mark.asyncio
     async def test_managed_scope_refusal_notes_the_scope_on_the_callers_grant(
-        self, credentials_prisma: SimpleNamespace
+        self, credentials_prisma: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from litellm.proxy._experimental.mcp_server import db
 
         for user_id in ("alice", "bob"):
-            await db.store_user_oauth_credential(credentials_prisma, user_id, "managed-scope", "vendor-token")
-        await self._call_managed_tool_refused_for_gist(UserAPIKeyAuth(user_id="alice"))
+            await db.store_user_oauth_credential(
+                credentials_prisma, user_id, "managed-scope", f"vendor-token-{user_id}"
+            )
+        await self._call_managed_tool_refused_for_gist(monkeypatch, "alice")
         alice: Final = await db.get_user_oauth_credential(credentials_prisma, "alice", "managed-scope")
         bob: Final = await db.get_user_oauth_credential(credentials_prisma, "bob", "managed-scope")
         assert (alice or {}).get("needs_scopes") == ["gist"]
         assert bob is not None and "needs_scopes" not in bob
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("caller", [None, UserAPIKeyAuth()])
-    async def test_managed_scope_refusal_without_a_caller_user_notes_nothing(
-        self, credentials_prisma: SimpleNamespace, caller: UserAPIKeyAuth | None
-    ) -> None:
-        rows: Final = credentials_prisma.db.litellm_mcpusercredentials
-        rows.find_unique = AsyncMock(return_value=None)
-        await self._call_managed_tool_refused_for_gist(caller)
-        rows.find_unique.assert_not_awaited()
-        assert rows.writes == 0
-
-    @pytest.mark.asyncio
     async def test_managed_scope_refusal_is_relayed_when_the_note_cannot_be_written(
-        self, credentials_prisma: SimpleNamespace
+        self, credentials_prisma: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        unnoted: Final = await self._call_managed_tool_refused_for_gist(None)
-        credentials_prisma.db.litellm_mcpusercredentials.find_unique = AsyncMock(
+        from litellm.proxy._experimental.mcp_server import db
+
+        for user_id in ("alice", "bob"):
+            await db.store_user_oauth_credential(
+                credentials_prisma, user_id, "managed-scope", f"vendor-token-{user_id}"
+            )
+        noted: Final = await self._call_managed_tool_refused_for_gist(monkeypatch, "bob")
+        credentials_prisma.db.litellm_mcpusercredentials.update_many = AsyncMock(
             side_effect=RuntimeError("database unavailable")
         )
-        failed_note: Final = await self._call_managed_tool_refused_for_gist(UserAPIKeyAuth(user_id="alice"))
+        failed_note: Final = await self._call_managed_tool_refused_for_gist(monkeypatch, "alice")
         relayed: Final = failed_note.value.to_http_exception("https://gateway.test", "/managed-scope/mcp")
-        expected: Final = unnoted.value.to_http_exception("https://gateway.test", "/managed-scope/mcp")
+        expected: Final = noted.value.to_http_exception("https://gateway.test", "/managed-scope/mcp")
         assert (relayed.status_code, relayed.headers, relayed.detail) == (
             expected.status_code,
             expected.headers,
             expected.detail,
         )
+        alice: Final = await db.get_user_oauth_credential(credentials_prisma, "alice", "managed-scope")
+        assert alice is not None and "needs_scopes" not in alice
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("is_error", [False, True])
@@ -11548,6 +11542,66 @@ def _upstream_status_error(status_code: int, challenge: str) -> httpx.HTTPStatus
     return httpx.HTTPStatusError("upstream rejected token", request=request, response=response)
 
 
+_REFUSED_FOR_GIST: Final = 'Bearer error="insufficient_scope", scope="gist"'
+
+
+def _managed_oauth_server(server_id: str, *, delegated: bool = False) -> MCPServer:
+    return MCPServer(
+        server_id=server_id,
+        name=server_id,
+        url="https://up.example.com/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth2,
+        oauth2_flow="authorization_code",
+        delegate_auth_to_upstream=delegated,
+    )
+
+
+def _scope_refusing_upstream(
+    refused_method: str, authorizations: "queue.SimpleQueue[str | None]"
+) -> Callable[[httpx2.Request], httpx2.Response]:
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return httpx2.Response(200)
+        payload: Final = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202)
+        if payload["method"] == refused_method:
+            authorizations.put(request.headers.get("authorization"))
+            return httpx2.Response(403, headers={"www-authenticate": _REFUSED_FOR_GIST})
+        results: Final[Mapping[str, Mapping[str, object]]] = {
+            "initialize": {
+                "protocolVersion": (payload.get("params") or {}).get("protocolVersion"),
+                "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
+                "serverInfo": {"name": "upstream", "version": "1"},
+            },
+            "tools/list": {"tools": [{"name": "tool", "inputSchema": {"type": "object"}}]},
+        }
+        return httpx2.Response(
+            200, json={"jsonrpc": "2.0", "id": payload["id"], "result": results.get(payload["method"], {})}
+        )
+
+    return respond
+
+
+def _scope_refusing_manager(
+    monkeypatch: pytest.MonkeyPatch, server: MCPServer, refused_method: str
+) -> tuple[MCPServerManager, "queue.SimpleQueue[str | None]"]:
+    authorizations: Final[queue.SimpleQueue[str | None]] = queue.SimpleQueue()
+    respond: Final = _scope_refusing_upstream(refused_method, authorizations)
+    monkeypatch.setattr("httpx2._client.AsyncHTTPTransport", lambda **_options: httpx2.MockTransport(respond))
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    return manager, authorizations
+
+
+async def _outcome_of(operation: Awaitable[object]) -> object:
+    try:
+        return await operation
+    except Exception as error:
+        return error
+
+
 class TestMCPToolsListAuthSurfacing:
     """Regression: MCP tools/list failures must surface as typed exceptions, never a silent [].
 
@@ -11639,9 +11693,18 @@ class TestMCPToolsListAuthSurfacing:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("paginated", [False, True])
-    @pytest.mark.parametrize(("delegated", "note"), [(False, ["read:tools"]), (True, None)])
+    @pytest.mark.parametrize(
+        ("delegated", "authorization", "note"),
+        [(False, "Bearer vendor-token", ["gist"]), (True, "Bearer caller-token", None)],
+    )
     async def test_managed_listing_refused_for_a_scope_notes_it_on_the_callers_grant(
-        self, credentials_prisma: SimpleNamespace, delegated: bool, note: list[str] | None, paginated: bool
+        self,
+        credentials_prisma: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+        delegated: bool,
+        authorization: str,
+        note: list[str] | None,
+        paginated: bool,
     ) -> None:
         from mcp.types import PaginatedRequestParams
 
@@ -11649,32 +11712,98 @@ class TestMCPToolsListAuthSurfacing:
         from litellm.proxy._experimental.mcp_server.exceptions import MCPUpstreamAuthError
 
         await db.store_user_oauth_credential(credentials_prisma, "alice", "managed-list", "vendor-token")
-        server: Final = MCPServer(
-            server_id="managed-list",
-            name="managed-list",
-            url="https://up.example.com/mcp",
-            transport=MCPTransport.http,
-            auth_type=MCPAuth.oauth2,
-            oauth2_flow="authorization_code",
-            delegate_auth_to_upstream=delegated,
-        )
-        challenge: Final = 'Bearer error="insufficient_scope", scope="read:tools"'
-        client: Final = AsyncMock()
-        client.list_tools = AsyncMock(side_effect=_upstream_status_error(403, challenge))
-        client.list_tools_page = AsyncMock(side_effect=_upstream_status_error(403, challenge))
-        manager: Final = MCPServerManager()
-        manager.create_mcp_client = AsyncMock(return_value=client)
+        server: Final = _managed_oauth_server("managed-list", delegated=delegated)
+        manager, authorizations = _scope_refusing_manager(monkeypatch, server, "tools/list")
 
         with pytest.raises(MCPUpstreamAuthError) as exc_info:
             await manager.get_tools_page(
                 server,
                 user_api_key_auth=UserAPIKeyAuth(user_id="alice"),
+                oauth2_headers={"Authorization": "Bearer caller-token"} if delegated else None,
                 params=PaginatedRequestParams() if paginated else None,
             )
 
-        assert (exc_info.value.status_code, exc_info.value.www_authenticate) == (403, challenge)
+        assert (exc_info.value.status_code, exc_info.value.www_authenticate) == (403, _REFUSED_FOR_GIST)
+        assert authorizations.get_nowait() == authorization
         grant: Final = await db.get_user_oauth_credential(credentials_prisma, "alice", "managed-list")
         assert grant is not None and grant.get("needs_scopes") == note
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("refused_method", "operation", "relays"),
+        [
+            ("prompts/get", lambda manager, server, caller: manager.get_prompt_from_server(server, caller, "p"), True),
+            (
+                "resources/read",
+                lambda manager, server, caller: manager.read_resource_from_server(server, caller, AnyUrl("file:///r")),
+                True,
+            ),
+            (
+                "prompts/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(server, ListPromptsRequest(), caller),
+                True,
+            ),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourcesRequest(), caller
+                ),
+                True,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourceTemplatesRequest(), caller
+                ),
+                True,
+            ),
+            ("prompts/list", lambda manager, server, caller: manager.get_prompts_from_server(server, caller), False),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_resources_from_server(server, caller),
+                False,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_resource_templates_from_server(server, caller),
+                False,
+            ),
+        ],
+        ids=[
+            "get-prompt",
+            "read-resource",
+            "prompts-page",
+            "resources-page",
+            "templates-page",
+            "prompt-discovery",
+            "resource-discovery",
+            "template-discovery",
+        ],
+    )
+    async def test_managed_prompt_or_resource_refusal_notes_the_scope_on_the_callers_grant(
+        self,
+        credentials_prisma: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+        refused_method: str,
+        operation: Callable[[MCPServerManager, MCPServer, UserAPIKeyAuth], Awaitable[object]],
+        relays: bool,
+    ) -> None:
+        from litellm.proxy._experimental.mcp_server import db
+        from litellm.proxy._experimental.mcp_server.faults.list_outcomes import upstream_insufficient_scope
+
+        await db.store_user_oauth_credential(credentials_prisma, "alice", "managed-docs", "vendor-token")
+        server: Final = _managed_oauth_server("managed-docs")
+        manager, authorizations = _scope_refusing_manager(monkeypatch, server, refused_method)
+
+        outcome: Final = await _outcome_of(operation(manager, server, UserAPIKeyAuth(user_id="alice")))
+
+        if relays:
+            assert isinstance(outcome, Exception) and upstream_insufficient_scope(outcome) == "gist"
+        else:
+            assert outcome == []
+        assert authorizations.get_nowait() == "Bearer vendor-token"
+        grant: Final = await db.get_user_oauth_credential(credentials_prisma, "alice", "managed-docs")
+        assert grant is not None and grant.get("needs_scopes") == ["gist"]
 
     @pytest.mark.asyncio
     async def test_get_tools_from_server_surfaces_non_challenge_http_error_as_internal_fault(self):
