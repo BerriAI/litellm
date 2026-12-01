@@ -15860,7 +15860,7 @@
         "mcpServerActivity": "MCP Server Activity",
         "endpointActivity": "Endpoint Activity",
         "errors": "Errors",
-        "providerCostReconciliation": "Provider Cost Reconciliation"
+        "providerCostReconciliation": "Provider Cost Reconciliation (Beta)"
       },
       "exportData": "Export Data",
       "gatewayByEndpoint": {
