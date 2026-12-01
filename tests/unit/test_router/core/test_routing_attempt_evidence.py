@@ -15,13 +15,18 @@ import litellm
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.router_utils import routing_attempt_evidence as attempt_evidence_mod
 from litellm.router_utils.routing_attempt_evidence import (
     MAX_ROUTING_ATTEMPTS_RETAINED,
+    ROUTING_ATTEMPTS_COMPLETE_KEY,
     ROUTING_ATTEMPTS_KEY,
     ROUTING_ATTEMPTS_TOTAL_KEY,
     ROUTING_ATTEMPTS_TRUNCATED_KEY,
     ActiveRoutingAttempt,
     RoutingAttemptLedger,
+    extract_response_id,
+    sanitize_deployment_id,
+    sanitize_provider,
     sanitize_routed_model,
 )
 from litellm.types.router import RouterRateLimitError
@@ -125,7 +130,7 @@ async def test_a_single_successful_initial_attempt_records_one_entry(host: Scrip
     assert entry["outcome"] == "success"
     assert entry["error_class"] is None
     assert entry["http_status_code"] is None
-    assert entry["response_id"] == "chatcmpl-single"
+    assert entry["response_id"] is None
     assert isinstance(entry["duration_ms"], float)
     assert entry["duration_ms"] >= 0.0
 
@@ -167,6 +172,7 @@ async def test_b_fallback_after_429_preserves_ordered_attempt_evidence(
     hidden_params: Final = getattr(response, "_hidden_params", {})
     assert hidden_params[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
     assert hidden_params[ROUTING_ATTEMPTS_TOTAL_KEY] == 2
+    assert hidden_params[ROUTING_ATTEMPTS_COMPLETE_KEY] is True
     attempts: Final = hidden_params[ROUTING_ATTEMPTS_KEY]
     assert len(attempts) == 2
 
@@ -191,7 +197,7 @@ async def test_b_fallback_after_429_preserves_ordered_attempt_evidence(
     assert second["fallback_depth"] == 1
     assert second["outcome"] == "success"
     assert second["http_status_code"] is None
-    assert second["response_id"] == "chatcmpl-fallback-b"
+    assert second["response_id"] is None
     assert len(logger.fallback_events) == 1
     assert logger.fallback_events[0][1]["metadata"][ROUTING_ATTEMPTS_KEY] == attempts
 
@@ -221,7 +227,7 @@ async def test_c_multiple_retries_in_same_group_preserve_ordered_sequence(host: 
     assert [a["fallback_depth"] for a in attempts] == [0, 0, 0]
     assert [a["http_status_code"] for a in attempts] == [429, 500, None]
     assert [a["outcome"] for a in attempts] == ["error", "error", "success"]
-    assert attempts[2]["response_id"] == "chatcmpl-retry-3"
+    assert attempts[2]["response_id"] is None
 
 
 # Scenario D: Multiple fallback deployments
@@ -337,6 +343,7 @@ async def test_f_exhausted_attempts_retain_complete_evidence_on_request_metadata
     assert [a["http_status_code"] for a in attempts] == [429, 500]
     assert request_metadata[ROUTING_ATTEMPTS_TOTAL_KEY] == 2
     assert request_metadata[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+    assert request_metadata[ROUTING_ATTEMPTS_COMPLETE_KEY] is True
     assert logging_obj.model_call_details["litellm_params"]["metadata"][ROUTING_ATTEMPTS_KEY] == attempts
 
 
@@ -451,7 +458,7 @@ async def test_i_concurrent_async_requests_do_not_mix_attempt_histories(
     assert [a["deployment_id"] for a in slow_attempts] == ["dep-slow-a", "dep-slow-fb"]
     assert [a["http_status_code"] for a in slow_attempts] == [429, None]
     assert [a["deployment_id"] for a in fast_attempts] == ["dep-fast"]
-    assert fast_attempts[0]["response_id"] == "chatcmpl-fast"
+    assert fast_attempts[0]["response_id"] is None
 
 
 # Scenario J: Synchronous execution
@@ -480,7 +487,7 @@ def test_j_synchronous_execution_preserves_ordered_attempts(host: ScriptedHost) 
     assert attempts[0]["http_status_code"] == 429
     assert attempts[1]["deployment_id"] == "dep-sync-b"
     assert attempts[1]["outcome"] == "success"
-    assert attempts[1]["response_id"] == "chatcmpl-sync-b"
+    assert attempts[1]["response_id"] is None
 
 
 # Scenario K: Missing optional deployment metadata
@@ -633,14 +640,32 @@ def test_n_bounded_attempt_history_preserves_order_flags_truncation_and_winner()
     snapshot: Final = ledger.snapshot()
     assert snapshot is not None
     assert snapshot[ROUTING_ATTEMPTS_TRUNCATED_KEY] is True
+    assert snapshot[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
     assert snapshot[ROUTING_ATTEMPTS_TOTAL_KEY] == 8
     retained: Final = snapshot[ROUTING_ATTEMPTS_KEY]
     assert len(retained) == 5
     assert [a["attempt_number"] for a in retained] == [1, 5, 6, 7, 8]
     assert retained[0]["deployment_id"] == "dep-1"
     assert retained[-1]["outcome"] == "success"
-    assert retained[-1]["response_id"] == "chatcmpl-winner-8"
+    assert retained[-1]["response_id"] is None
     assert MAX_ROUTING_ATTEMPTS_RETAINED == 20
+
+    untruncated: Final = RoutingAttemptLedger(max_retained=5)
+    single: Final = untruncated.start_attempt(
+        attempt_type="initial",
+        model_group="M",
+        original_model_group="M",
+        deployment_id="dep-ok",
+        provider="openai",
+        routed_model="openai/gpt-4o-mini",
+        retry_count=0,
+        fallback_depth=0,
+    )
+    single.finalize_error(RuntimeError("boom"))
+    ok_snapshot: Final = untruncated.snapshot()
+    assert ok_snapshot is not None
+    assert ok_snapshot[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+    assert ok_snapshot[ROUTING_ATTEMPTS_COMPLETE_KEY] is True
 
 
 # Scenario O: Existing response metadata compatibility and no new HTTP headers
@@ -785,7 +810,7 @@ async def test_q_success_and_failure_callbacks_receive_settled_attempt_evidence(
     assert [a["deployment_id"] for a in attempts] == ["dep-real-a", "dep-real-b"]
     assert [a["outcome"] for a in attempts] == ["error", "success"]
     assert attempts[0]["http_status_code"] == 429
-    assert attempts[1]["response_id"] == "chatcmpl-real-fb"
+    assert attempts[1]["response_id"] is None
     assert request_metadata[ROUTING_ATTEMPTS_KEY] == attempts
     assert len(logger.fallback_events) == 1
     assert logger.fallback_events[0][0] == "M"
@@ -828,7 +853,7 @@ def test_q_sync_router_callback_visibility_without_duplicate_records(
     assert [a["deployment_id"] for a in attempts] == ["dep-sync-1", "dep-sync-2"]
     assert [a["outcome"] for a in attempts] == ["error", "success"]
     assert attempts[0]["http_status_code"] == 500
-    assert attempts[1]["response_id"] == "chatcmpl-sync-fb"
+    assert attempts[1]["response_id"] is None
     assert request_metadata[ROUTING_ATTEMPTS_KEY] == attempts
 
 
@@ -920,29 +945,84 @@ async def test_r_cache_hit_and_pre_execution_rejection_and_blocked_semantics(hos
     assert [a["deployment_id"] for a in attempts] == ["dep-mod", "dep-safe"]
 
 
-# Scenario S: Conservative URL sanitization and malformed input safety
+# Scenario S: Safe identifier contract, path stripping, and malformed input safety
 @pytest.mark.asyncio
 async def test_s_provider_prefixed_and_malformed_urls_never_leak_or_raise(host: ScriptedHost) -> None:
     assert (
         sanitize_routed_model("openai/https://user:pass@secret.example.com/v1?api_key=leak#frag")
-        == "openai/https://secret.example.com/v1"
+        == "openai/https://secret.example.com"
     )
-    assert sanitize_routed_model("https://token@host.example.com/v1?key=1#f") == "https://host.example.com/v1"
+    assert (
+        sanitize_routed_model("https://gateway.example.com/v1/tenants/org-9/tokens/sk-leak/chat")
+        == "https://gateway.example.com"
+    )
+    assert (
+        sanitize_routed_model("openai/https://gateway.example.com/v1/key%3Dsupersecret%2Ftoken%23frag")
+        == "openai/https://gateway.example.com"
+    )
+    assert sanitize_routed_model("https://token@host.example.com/v1?key=1#f") == "https://host.example.com"
+    assert sanitize_routed_model("https://user%3Apass@secret.example.com/v1") is None
     assert sanitize_routed_model("http://[broken") is None
     assert sanitize_routed_model("openai/http://[broken") is None
     assert sanitize_routed_model("https://secret@") is None
     assert sanitize_routed_model("user:pass@secret.example.com/gpt-4o") is None
     assert sanitize_routed_model("openai/gpt-4o?api_key=leak#frag") is None
+    assert sanitize_routed_model("openai/gpt-4o%3Dleak") is None
     assert sanitize_routed_model("http:user:pass@bad.example") is None
+    assert sanitize_routed_model("evil/path/https://secret.example.com/v1") is None
+    assert sanitize_routed_model("sk-secret/https://gateway.example.com/v1") is None
+    assert sanitize_routed_model("sk-live-secret-token") is None
+    assert sanitize_routed_model("openai/sk-synthetic-secret") is None
+    assert sanitize_routed_model("openai/tok_live_secret") is None
+    assert sanitize_routed_model("openai/org/ghp_secret123") is None
+    assert sanitize_routed_model("azure/eyJhbGciOiJIUzI1NiJ9") is None
+    assert sanitize_routed_model("google/AIzaSySyntheticKey") is None
     assert sanitize_routed_model("openai/gpt-4o-mini") == "openai/gpt-4o-mini"
+    assert sanitize_routed_model("together_ai/meta-llama/Llama-3-70B") == "together_ai/meta-llama/Llama-3-70B"
+
+    # Arbitrary provider response IDs are conservatively omitted because allowlist characters cannot exclude tokens.
+    assert extract_response_id({"id": "chatcmpl-abc_123.v1"}) is None
+    assert extract_response_id({"id": "tok_live_abc123"}) is None
+    assert extract_response_id({"id": "ghp_synthetic123"}) is None
+    assert extract_response_id({"id": "https://evil.example/id/1"}) is None
+    assert extract_response_id({"id": "resp/with/slash"}) is None
+    assert extract_response_id({"id": "resp with space"}) is None
+    assert extract_response_id({"id": "resp%3D1"}) is None
+    assert extract_response_id({"id": "resp\ninject"}) is None
+    assert extract_response_id({"id": "sk-secret-id"}) is None
+    assert extract_response_id({"id": "Bearer tok"}) is None
+    assert extract_response_id({"id": "r" * 129}) is None
+
+    assert sanitize_deployment_id("dep-prefixed") == "dep-prefixed"
+    assert sanitize_deployment_id("region/dep-1") == "region/dep-1"
+    assert sanitize_deployment_id("region/sk-secret") is None
+    assert sanitize_deployment_id("a" * 64) == "a" * 64
+    assert sanitize_deployment_id("https://secret.example/dep") is None
+    assert sanitize_deployment_id("http:bad/dep") is None
+    assert sanitize_deployment_id("dep with space") is None
+    assert sanitize_deployment_id("dep?x=1") is None
+    assert sanitize_deployment_id("dep%3D1") is None
+    assert sanitize_deployment_id("sk-dep-secret") is None
+    assert sanitize_deployment_id("Bearer tok") is None
+    assert sanitize_deployment_id("d" * 257) is None
+
+    assert sanitize_provider("openai") == "openai"
+    assert sanitize_provider("bedrock-converse") == "bedrock-converse"
+    assert sanitize_provider("openai/v1") is None
+    assert sanitize_provider("https") is None
+    assert sanitize_provider("provider?k=v") is None
+    assert sanitize_provider("sk-provider") is None
 
     err: Final = rate_limit(model="prefixed")
     err.status_code = 429
-    winning: Final = completion_response(content="ok", model="safe")
-    prefixed_url: Final = "openai/https://user:pass@secret.example.com/v1?api_key=leak#frag"
+    winning: Final = completion_response(content="ok-unsafe-fallback", model="safe")
+    winning.id = "https://secret.example.com/responses/tok%3Dleak"
+    prefixed_url: Final = (
+        "openai/https://user:pass@secret.example.com/v1/tenants/key%3Dsupersecret/chat?api_key=leak#frag"
+    )
     malformed_url: Final = "http://[broken"
     host.answer(prefixed_url, err)
-    host.answer("openai/" + malformed_url, winning)
+    host.answer(malformed_url, winning)
 
     core: Final = CORE_BUILDERS["rust"](
         host,
@@ -954,7 +1034,7 @@ async def test_s_provider_prefixed_and_malformed_urls_never_leak_or_raise(host: 
             },
             {
                 "model_name": "BrokenM",
-                "litellm_params": {"model": malformed_url, "custom_llm_provider": "openai"},
+                "litellm_params": {"model": malformed_url, "custom_llm_provider": "openai/unsafe"},
                 "model_info": {"id": "dep-broken"},
             },
         ],
@@ -962,16 +1042,29 @@ async def test_s_provider_prefixed_and_malformed_urls_never_leak_or_raise(host: 
         fallbacks=[{"PrefixedM": ["BrokenM"]}],
     )
     response: Final = await complete(core, "PrefixedM")
-    attempts: Final = getattr(response, "_hidden_params", {})[ROUTING_ATTEMPTS_KEY]
+    hidden_params: Final = getattr(response, "_hidden_params", {})
+    attempts: Final = hidden_params[ROUTING_ATTEMPTS_KEY]
     serialized: Final = json.dumps(attempts)
     assert "user:pass" not in serialized
     assert "api_key=leak" not in serialized
+    assert "key%3Dsupersecret" not in serialized
+    assert "/v1/tenants" not in serialized
+    assert "tok%3Dleak" not in serialized
+    assert "openai/unsafe" not in serialized
     assert "#frag" not in serialized
-    assert attempts[0]["routed_model"] == "openai/https://secret.example.com/v1"
+    assert attempts[0]["routed_model"] == "openai/https://secret.example.com"
+    assert attempts[0]["deployment_id"] == "dep-prefixed"
+    assert attempts[0]["provider"] == "openai"
     assert attempts[1]["routed_model"] is None
+    assert attempts[1]["deployment_id"] == "dep-broken"
+    assert attempts[1]["provider"] is None
+    assert attempts[1]["response_id"] is None
+    served_msg: Final = getattr(response.choices[0], "message", None)
+    assert getattr(served_msg, "content", None) == "ok-unsafe-fallback"
+    assert hidden_params[ROUTING_ATTEMPTS_COMPLETE_KEY] is True
 
 
-# Scenario T: Observability failures must never interrupt routing or mask upstream exceptions
+# Scenario T: Observability failures must never interrupt routing and must flag incomplete evidence
 @pytest.mark.asyncio
 async def test_t_observability_failures_never_interrupt_routing_or_cleanup(
     host: ScriptedHost,
@@ -980,13 +1073,6 @@ async def test_t_observability_failures_never_interrupt_routing_or_cleanup(
     err_429: Final = rate_limit(model="a1")
     err_429.status_code = 429
     winning: Final = completion_response(content="ok", model="b1")
-    host.answer("openai/a1", err_429)
-    host.answer("openai/b1", winning)
-
-    def boom_publish(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("telemetry boom")
-
-    monkeypatch.setattr(RoutingAttemptLedger, "publish_snapshot", boom_publish)
     core_ok: Final = CORE_BUILDERS["rust"](
         host,
         model_list=[
@@ -996,43 +1082,100 @@ async def test_t_observability_failures_never_interrupt_routing_or_cleanup(
         num_retries=0,
         fallbacks=[{"M": ["M-fb"]}],
     )
-    served: Final = await complete(core_ok, "M")
-    assert isinstance(served, ModelResponse)
-    assert getattr(served.choices[0], "message", None) is not None
+
+    def boom_publish(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("telemetry boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(RoutingAttemptLedger, "publish_snapshot", boom_publish)
+        host.answer("openai/a1", err_429)
+        host.answer("openai/b1", winning)
+        publish_meta: Final[dict[str, object]] = {}
+        served: Final = await complete(core_ok, "M", metadata=publish_meta)
+        assert isinstance(served, ModelResponse)
+        assert getattr(served.choices[0], "message", None) is not None
+        served_hidden: Final = getattr(served, "_hidden_params", {})
+        assert served_hidden[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert served_hidden[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+        assert served_hidden[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+        assert publish_meta[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert publish_meta[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+        assert publish_meta[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+
+    def boom_snapshot(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("snapshot telemetry boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(RoutingAttemptLedger, "_build_snapshot", boom_snapshot)
+        host.answer("openai/a1", err_429)
+        host.answer("openai/b1", winning)
+        snap_meta: Final[dict[str, object]] = {}
+        served_snap: Final = await complete(core_ok, "M", metadata=snap_meta)
+        assert isinstance(served_snap, ModelResponse)
+        snap_hidden: Final = getattr(served_snap, "_hidden_params", {})
+        assert snap_hidden[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert snap_hidden[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+        assert snap_hidden[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+        assert snap_meta[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert snap_meta[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+        assert snap_meta[ROUTING_ATTEMPTS_TOTAL_KEY] is None
 
     def boom_error(*_args: object, **_kwargs: object) -> bool:
         raise RuntimeError("error telemetry boom")
 
-    monkeypatch.setattr(ActiveRoutingAttempt, "finalize_error", boom_error)
-    host.answer("openai/a1", err_429)
-    host.answer("openai/b1", rate_limit(model="b1"))
-    core_fail: Final = CORE_BUILDERS["rust"](
-        host,
-        model_list=[
-            deployment("M", "a1", model_info={"id": "dep-a"}),
-            deployment("M-fb", "b1", model_info={"id": "dep-b"}),
-        ],
-        num_retries=0,
-        fallbacks=[{"M": ["M-fb"]}],
-    )
-    with pytest.raises(litellm.RateLimitError):
-        await complete(core_fail, "M")
+    with monkeypatch.context() as mp:
+        mp.setattr(ActiveRoutingAttempt, "finalize_error", boom_error)
+        host.answer("openai/a1", err_429)
+        host.answer("openai/b1", rate_limit(model="b1"))
+        error_meta: Final[dict[str, object]] = {}
+        with pytest.raises(litellm.RateLimitError):
+            await complete(core_ok, "M", metadata=error_meta)
+        assert error_meta[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert error_meta[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+        assert error_meta[ROUTING_ATTEMPTS_TOTAL_KEY] is None
 
     def boom_cancel(*_args: object, **_kwargs: object) -> bool:
         raise RuntimeError("cancel telemetry boom")
 
-    monkeypatch.setattr(ActiveRoutingAttempt, "finalize_cancelled", boom_cancel)
-    host.answer("openai/b1", asyncio.CancelledError())
-    with pytest.raises(asyncio.CancelledError):
-        await complete(core_ok, "M-fb")
+    with monkeypatch.context() as mp:
+        mp.setattr(ActiveRoutingAttempt, "finalize_cancelled", boom_cancel)
+        host.answer("openai/b1", asyncio.CancelledError())
+        cancel_meta: Final[dict[str, object]] = {}
+        with pytest.raises(asyncio.CancelledError):
+            await complete(core_ok, "M-fb", metadata=cancel_meta)
+        assert cancel_meta[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert cancel_meta[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+        assert cancel_meta[ROUTING_ATTEMPTS_TOTAL_KEY] is None
 
     def boom_start(*_args: object, **_kwargs: object) -> ActiveRoutingAttempt:
         raise RuntimeError("start telemetry boom")
 
-    monkeypatch.setattr(RoutingAttemptLedger, "start_attempt", boom_start)
-    host.answer("openai/b1", winning)
-    served_start_boom: Final = await complete(core_ok, "M-fb")
-    assert isinstance(served_start_boom, ModelResponse)
+    with monkeypatch.context() as mp:
+        mp.setattr(RoutingAttemptLedger, "start_attempt", boom_start)
+        host.answer("openai/b1", winning)
+        start_meta: Final[dict[str, object]] = {}
+        served_start_boom: Final = await complete(core_ok, "M-fb", metadata=start_meta)
+        assert isinstance(served_start_boom, ModelResponse)
+        start_hidden: Final = getattr(served_start_boom, "_hidden_params", {})
+        assert start_hidden[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert start_hidden[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+        assert start_hidden[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+        assert start_meta[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert start_meta[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+        assert start_meta[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+
+    ledger_fail: Final = RoutingAttemptLedger()
+    assert ledger_fail.has_evidence is False
+    ledger_fail.mark_incomplete()
+    assert ledger_fail.has_evidence is True
+    assert ledger_fail.is_incomplete is True
+    assert ledger_fail.total_count is None
+    fail_snap: Final = ledger_fail.snapshot()
+    assert fail_snap is not None
+    assert fail_snap[ROUTING_ATTEMPTS_KEY] == ()
+    assert fail_snap[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+    assert fail_snap[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+    assert fail_snap[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
 
 
 # Scenario U: Snapshot isolation against external mutation
@@ -1176,6 +1319,7 @@ async def test_w_cached_response_with_prior_evidence_is_scrubbed_without_mutatin
     shared_cached._hidden_params[ROUTING_ATTEMPTS_KEY] = stale_snapshot
     shared_cached._hidden_params[ROUTING_ATTEMPTS_TOTAL_KEY] = 1
     shared_cached._hidden_params[ROUTING_ATTEMPTS_TRUNCATED_KEY] = False
+    shared_cached._hidden_params[ROUTING_ATTEMPTS_COMPLETE_KEY] = False
     original_hidden: Final = shared_cached._hidden_params
 
     host.answer("openai/gpt-4o-mini", shared_cached)
@@ -1193,6 +1337,7 @@ async def test_w_cached_response_with_prior_evidence_is_scrubbed_without_mutatin
         ROUTING_ATTEMPTS_KEY: stale_snapshot,
         ROUTING_ATTEMPTS_TOTAL_KEY: 1,
         ROUTING_ATTEMPTS_TRUNCATED_KEY: False,
+        ROUTING_ATTEMPTS_COMPLETE_KEY: False,
     }
     served_cached: Final = await complete(core, "CacheM", metadata=shared_meta)
     assert served_cached is not shared_cached
@@ -1201,9 +1346,12 @@ async def test_w_cached_response_with_prior_evidence_is_scrubbed_without_mutatin
     assert ROUTING_ATTEMPTS_KEY not in getattr(served_cached, "_hidden_params", {})
     assert ROUTING_ATTEMPTS_TOTAL_KEY not in getattr(served_cached, "_hidden_params", {})
     assert ROUTING_ATTEMPTS_TRUNCATED_KEY not in getattr(served_cached, "_hidden_params", {})
+    assert ROUTING_ATTEMPTS_COMPLETE_KEY not in getattr(served_cached, "_hidden_params", {})
     assert ROUTING_ATTEMPTS_KEY not in shared_meta
+    assert ROUTING_ATTEMPTS_COMPLETE_KEY not in shared_meta
     assert shared_meta["trace"] == "cache"
     assert original_hidden[ROUTING_ATTEMPTS_KEY] == stale_snapshot
+    assert original_hidden[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
 
     err_429: Final = rate_limit(model="a1")
     err_429.status_code = 429
@@ -1211,7 +1359,276 @@ async def test_w_cached_response_with_prior_evidence_is_scrubbed_without_mutatin
     host.answer("openai/gpt-4o-mini", shared_cached)
     fallback_cached: Final = await complete(core, "M")
     assert fallback_cached is not shared_cached
-    fb_attempts: Final = getattr(fallback_cached, "_hidden_params", {})[ROUTING_ATTEMPTS_KEY]
+    fb_hidden: Final = getattr(fallback_cached, "_hidden_params", {})
+    fb_attempts: Final = fb_hidden[ROUTING_ATTEMPTS_KEY]
+    assert [a["attempt_number"] for a in fb_attempts] == [1]
     assert [a["deployment_id"] for a in fb_attempts] == ["dep-a"]
     assert [a["outcome"] for a in fb_attempts] == ["error"]
+    assert fb_hidden[ROUTING_ATTEMPTS_COMPLETE_KEY] is True
     assert original_hidden[ROUTING_ATTEMPTS_KEY] == stale_snapshot
+
+
+# Scenario X: Attempt numbering reflects initiation order and cache-hit rollback avoids gaps
+def test_x_attempt_numbering_initiation_order_and_cache_rollback() -> None:
+    ledger: Final = RoutingAttemptLedger()
+    first: Final = ledger.start_attempt(
+        attempt_type="initial",
+        model_group="M",
+        original_model_group="M",
+        deployment_id="dep-1",
+        provider="openai",
+        routed_model="openai/gpt-4o-mini",
+        retry_count=0,
+        fallback_depth=0,
+    )
+    assert first.finalize_error(RuntimeError("upstream error")) is True
+
+    cached: Final = ledger.start_attempt(
+        attempt_type="retry",
+        model_group="M",
+        original_model_group="M",
+        deployment_id="dep-cache",
+        provider="openai",
+        routed_model="openai/gpt-4o-mini",
+        retry_count=1,
+        fallback_depth=0,
+    )
+    assert cached.discard_cache_hit() is True
+    assert cached.discard_cache_hit() is False
+
+    second_upstream: Final = ledger.start_attempt(
+        attempt_type="fallback",
+        model_group="M-fb",
+        original_model_group="M",
+        deployment_id="dep-2",
+        provider="openai",
+        routed_model="openai/gpt-4o",
+        retry_count=0,
+        fallback_depth=1,
+    )
+    win: Final = completion_response(content="ok", model="gpt-4o")
+    win.id = "chatcmpl-x2"
+    assert second_upstream.finalize_success(win) is True
+
+    snapshot: Final = ledger.snapshot()
+    assert snapshot is not None
+    attempts: Final = snapshot[ROUTING_ATTEMPTS_KEY]
+    assert [a["attempt_number"] for a in attempts] == [1, 2]
+    assert [a["deployment_id"] for a in attempts] == ["dep-1", "dep-2"]
+    assert snapshot[ROUTING_ATTEMPTS_TOTAL_KEY] == 2
+    assert snapshot[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+    assert snapshot[ROUTING_ATTEMPTS_COMPLETE_KEY] is True
+
+
+# Scenario Y: Internal publication/cloning helper failures cannot yield false completeness
+@pytest.mark.asyncio
+async def test_y_internal_helper_publication_and_cached_clone_failures_prevent_false_completeness(
+    host: ScriptedHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    err_429: Final = rate_limit(model="a1")
+    err_429.status_code = 429
+    winning: Final = completion_response(content="ok", model="b1")
+    core: Final = CORE_BUILDERS["rust"](
+        host,
+        model_list=[
+            deployment("M", "a1", model_info={"id": "dep-a"}),
+            deployment("M-fb", "b1", model_info={"id": "dep-b"}),
+        ],
+        num_retries=0,
+        fallbacks=[{"M": ["M-fb"]}],
+    )
+
+    real_set_hidden_param: Final = attempt_evidence_mod.set_hidden_param
+
+    def fail_on_total_write(model_response: object, param: str, value: object) -> None:
+        if param == ROUTING_ATTEMPTS_TOTAL_KEY and value is not None:
+            raise RuntimeError("partial response hidden_param boom")
+        real_set_hidden_param(model_response, param, value)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(attempt_evidence_mod, "set_hidden_param", fail_on_total_write)
+        host.answer("openai/a1", err_429)
+        host.answer("openai/b1", winning)
+        partial_meta: Final[dict[str, object]] = {}
+        served_partial: Final = await complete(core, "M", metadata=partial_meta)
+        partial_hidden: Final = getattr(served_partial, "_hidden_params", {})
+        assert partial_meta[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert partial_meta[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+        assert partial_meta[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+        assert partial_hidden[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert partial_hidden[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+        assert partial_hidden[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+
+    def always_fail_set_hidden_param(_model_response: object, _param: str, _value: object) -> None:
+        raise RuntimeError("hidden_param write boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(attempt_evidence_mod, "set_hidden_param", always_fail_set_hidden_param)
+        host.answer("openai/a1", err_429)
+        host.answer("openai/b1", winning)
+        resp_fail_meta: Final[dict[str, object]] = {}
+        served_resp_fail: Final = await complete(core, "M", metadata=resp_fail_meta)
+        assert isinstance(served_resp_fail, ModelResponse)
+        assert resp_fail_meta[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert resp_fail_meta[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+        assert resp_fail_meta[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+
+        direct_ledger: Final = RoutingAttemptLedger()
+        direct_attempt: Final = direct_ledger.start_attempt(
+            attempt_type="initial",
+            model_group="M",
+            original_model_group="M",
+            deployment_id="dep-direct",
+            provider="openai",
+            routed_model="openai/b1",
+            retry_count=0,
+            fallback_depth=0,
+        )
+        assert direct_attempt.finalize_error(RuntimeError("upstream err")) is True
+        direct_meta: Final[dict[str, object]] = {}
+        with pytest.raises(RuntimeError, match="hidden_param write boom"):
+            direct_ledger.publish_snapshot(response=winning, metadata_targets=(direct_meta,))
+        assert direct_ledger.is_incomplete is True
+        assert direct_ledger.total_count is None
+
+    real_write_meta: Final = attempt_evidence_mod._write_snapshot_to_metadata
+    write_counter: Final[list[int]] = [0]
+
+    def fail_on_second_target(bucket: object, snapshot: object) -> None:
+        write_counter[0] += 1
+        if write_counter[0] >= 2 and snapshot["routing_attempts_complete"] is True:  # pyright: ignore[reportIndexIssue]  # test stub
+            raise RuntimeError("metadata target write boom")
+        real_write_meta(bucket, snapshot)  # pyright: ignore[reportArgumentType]  # test stub
+
+    with monkeypatch.context() as mp:
+        mp.setattr(attempt_evidence_mod, "_write_snapshot_to_metadata", fail_on_second_target)
+        host.answer("openai/a1", err_429)
+        host.answer("openai/b1", winning)
+        second_meta: Final[dict[str, object]] = {}
+        served_meta_fail: Final = await complete(core, "M", metadata=second_meta)
+        assert isinstance(served_meta_fail, ModelResponse)
+        assert second_meta[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert second_meta[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+        assert second_meta[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+
+        host.answer("openai/a1", err_429)
+        host.answer("openai/b1", rate_limit(model="b1"))
+        exhausted_meta: Final[dict[str, object]] = {}
+        with pytest.raises(litellm.RateLimitError):
+            await complete(core, "M", metadata=exhausted_meta)
+        assert exhausted_meta[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert exhausted_meta[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+
+    stale_snapshot: Final = ({"deployment_id": "stale-dep", "outcome": "error"},)
+    shared_cached: Final = completion_response(content="cached ok", model="gpt-4o-mini")
+    shared_cached._hidden_params["cache_hit"] = True
+    shared_cached._hidden_params[ROUTING_ATTEMPTS_KEY] = stale_snapshot
+    cache_core: Final = CORE_BUILDERS["rust"](
+        host,
+        model_list=[
+            deployment("M", "a1", model_info={"id": "dep-a"}),
+            deployment("CacheM", "gpt-4o-mini", model_info={"id": "dep-cache"}),
+        ],
+        num_retries=0,
+        fallbacks=[{"M": ["CacheM"]}],
+    )
+
+    def boom_clone(_response: object) -> object:
+        raise RuntimeError("cached clone boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(attempt_evidence_mod, "_shallow_clone_response", boom_clone)
+        host.answer("openai/a1", err_429)
+        host.answer("openai/gpt-4o-mini", shared_cached)
+        clone_fail_meta: Final[dict[str, object]] = {}
+        served_cached_fail: Final = await complete(cache_core, "M", metadata=clone_fail_meta)
+        assert served_cached_fail is shared_cached
+        assert shared_cached._hidden_params[ROUTING_ATTEMPTS_KEY] == stale_snapshot
+        assert ROUTING_ATTEMPTS_COMPLETE_KEY not in shared_cached._hidden_params
+        assert clone_fail_meta[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert clone_fail_meta[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+        assert clone_fail_meta[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+
+
+# Scenario Z: Record-cloning failures mark ledger incomplete without false truncation
+@pytest.mark.asyncio
+async def test_z_record_cloning_failure_marks_incomplete_without_false_truncation(
+    host: ScriptedHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_clone_record: Final = attempt_evidence_mod._clone_record
+    ledger: Final = RoutingAttemptLedger()
+    first: Final = ledger.start_attempt(
+        attempt_type="initial",
+        model_group="M",
+        original_model_group="M",
+        deployment_id="dep-1",
+        provider="openai",
+        routed_model="openai/a1",
+        retry_count=0,
+        fallback_depth=0,
+    )
+    assert first.finalize_error(RuntimeError("upstream 429")) is True
+
+    def fail_clone_record(_record: object) -> object:
+        raise RuntimeError("clone record boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(attempt_evidence_mod, "_clone_record", fail_clone_record)
+        second: Final = ledger.start_attempt(
+            attempt_type="fallback",
+            model_group="M-fb",
+            original_model_group="M",
+            deployment_id="dep-2",
+            provider="openai",
+            routed_model="openai/b1",
+            retry_count=0,
+            fallback_depth=1,
+        )
+        with pytest.raises(RuntimeError, match="clone record boom"):
+            second.finalize_success(completion_response(content="ok", model="b1"))
+        assert ledger.is_truncated is False
+        assert ledger.is_incomplete is True
+        assert ledger.total_count is None
+
+    unit_snap: Final = ledger.snapshot()
+    assert unit_snap is not None
+    assert unit_snap[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+    assert unit_snap[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+    assert unit_snap[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+    assert len(unit_snap[ROUTING_ATTEMPTS_KEY]) == 1
+    assert unit_snap[ROUTING_ATTEMPTS_KEY][0]["deployment_id"] == "dep-1"
+
+    def fail_success_clone(record: object) -> object:
+        if isinstance(record, dict) and record.get("outcome") == "success":
+            raise RuntimeError("success record clone boom")
+        return real_clone_record(record)  # pyright: ignore[reportArgumentType]  # test stub
+
+    err_429: Final = rate_limit(model="a1")
+    err_429.status_code = 429
+    winning: Final = completion_response(content="ok", model="b1")
+    core: Final = CORE_BUILDERS["rust"](
+        host,
+        model_list=[
+            deployment("M", "a1", model_info={"id": "dep-a"}),
+            deployment("M-fb", "b1", model_info={"id": "dep-b"}),
+        ],
+        num_retries=0,
+        fallbacks=[{"M": ["M-fb"]}],
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(attempt_evidence_mod, "_clone_record", fail_success_clone)
+        host.answer("openai/a1", err_429)
+        host.answer("openai/b1", winning)
+        clone_meta: Final[dict[str, object]] = {}
+        served: Final = await complete(core, "M", metadata=clone_meta)
+        assert isinstance(served, ModelResponse)
+        served_hidden: Final = getattr(served, "_hidden_params", {})
+        assert clone_meta[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+        assert clone_meta[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert clone_meta[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+        assert served_hidden[ROUTING_ATTEMPTS_TRUNCATED_KEY] is False
+        assert served_hidden[ROUTING_ATTEMPTS_COMPLETE_KEY] is False
+        assert served_hidden[ROUTING_ATTEMPTS_TOTAL_KEY] is None
+        assert [a["deployment_id"] for a in served_hidden[ROUTING_ATTEMPTS_KEY]] == ["dep-a"]

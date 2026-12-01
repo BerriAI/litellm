@@ -297,8 +297,10 @@ from litellm.router_utils.routing_attempt_evidence import (
     RoutingAttemptLedger,
     classify_attempt_type,
     clear_routing_evidence_from_metadata,
+    mark_targets_incomplete,
     prepare_cached_response_for_evidence,
     sanitize_deployment_id,
+    sanitize_provider,
     sanitize_routed_model,
 )
 from litellm.router_utils.routing_read_batch import RoutingReadBatch
@@ -5267,6 +5269,16 @@ class _Driver:
             logging_params.get(field) if logging_params is not None else None,
         )
 
+    def _mark_evidence_incomplete(self, *, response: object = None, call: "AttemptCall | None" = None) -> None:
+        self._attempt_evidence.mark_incomplete()
+        try:
+            active_call: Final = (
+                call if call is not None else (self._latest_call[1] if self._latest_call is not None else None)
+            )
+            mark_targets_incomplete(metadata_targets=self._metadata_targets(active_call), response=response)
+        except Exception:  # noqa: BLE001  # observability must never interrupt routing
+            return
+
     def _publish_routing_evidence(self, *, response: object = None, call: "AttemptCall | None" = None) -> None:
         try:
             active_call: Final = (
@@ -5277,16 +5289,18 @@ class _Driver:
                 metadata_targets=self._metadata_targets(active_call),
             )
         except Exception:  # noqa: BLE001  # observability must never interrupt routing or mask upstream outcomes
-            return
+            self._mark_evidence_incomplete(response=response, call=call)
 
     def _prepare_final_routing_evidence(self) -> None:
         try:
             self._last_response = prepare_cached_response_for_evidence(
                 self._last_response,
-                keep_evidence=self._attempt_evidence.total_count > 0,
+                keep_evidence=self._attempt_evidence.has_evidence,
             )
         except Exception:  # noqa: BLE001  # observability must never fail final response delivery
-            pass
+            # Avoid mutating an un-cloned response that may be shared across cache hits.
+            self._mark_evidence_incomplete(response=None)
+            return
         self._publish_routing_evidence(response=self._last_response)
 
     def _settle_attempt_success(
@@ -5303,7 +5317,7 @@ class _Driver:
                 _ = active_attempt.finalize_success(response)
             self._publish_routing_evidence(call=call)
         except Exception:  # noqa: BLE001  # observability must never fail a successful attempt
-            return
+            self._mark_evidence_incomplete(call=call)
 
     def _settle_attempt_error(
         self, active_attempt: ActiveRoutingAttempt | None, error: BaseException, call: "AttemptCall | None"
@@ -5314,7 +5328,7 @@ class _Driver:
             _ = active_attempt.finalize_error(error)
             self._publish_routing_evidence(call=call)
         except Exception:  # noqa: BLE001  # observability must never mask the upstream provider exception
-            return
+            self._mark_evidence_incomplete(call=call)
 
     def _settle_attempt_cancelled(
         self,
@@ -5328,7 +5342,7 @@ class _Driver:
             _ = active_attempt.finalize_cancelled(cancelled)
             self._publish_routing_evidence(call=call)
         except Exception:  # noqa: BLE001  # observability must never block cancellation cleanup
-            return
+            self._mark_evidence_incomplete(call=call)
 
     def _start_routing_attempt(
         self,
@@ -5348,7 +5362,7 @@ class _Driver:
             deployment_id: Final = sanitize_deployment_id(model_info.get("id"))
             params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
             raw_provider: Final = call.kwargs.get("custom_llm_provider") or deployment_provider(params)
-            provider: Final = sanitize_routed_model(raw_provider)
+            provider: Final = sanitize_provider(raw_provider)
             routed_model: Final = sanitize_routed_model(params.get("model") or call.model_name)
             original_model_group: Final = sanitize_routed_model(self._request.get("model"))
             raw_group: Final = deployment.get("model_name")
@@ -5372,6 +5386,7 @@ class _Driver:
                 metadata_targets=self._metadata_targets(call),
             )
         except Exception:  # noqa: BLE001  # observability setup must never interrupt routing
+            self._mark_evidence_incomplete(call=call)
             return None
 
     def _call(self, step: Mapping[str, object]) -> "tuple[Mapping[str, object], AttemptCall, Mapping[str, object]]":
