@@ -1783,7 +1783,7 @@ class CustomGuardrail(CustomLogger):
         try:
             from litellm.integrations.otel.logger import emit_guardrail_span
 
-            emit_guardrail_span(slg)
+            emit_guardrail_span(evaluation)
         except Exception:
             pass
 
