@@ -776,7 +776,10 @@ where
             kind,
         };
         self.cache
-            .try_get_with(key, self.fetch(row, kind, access.credential))
+            .try_get_with(
+                key,
+                self.fetch(row, kind, access.credential, principal.caller_scope()),
+            )
             .await
             .map_err(|outcome| *outcome)
     }
@@ -786,6 +789,7 @@ where
         row: &McpServerRow,
         kind: Kind,
         credential: ResolvedCredential,
+        caller: CallerScope,
     ) -> Result<Arc<Loaded>, ServerOutcome> {
         let cancel = CancellationToken::new();
         let _cancel_on_drop = cancel.clone().drop_guard();
@@ -794,7 +798,7 @@ where
             principal_ref: None,
             deadline: row.timeout,
             cancel: cancel.clone(),
-            caller: CallerScope::default(),
+            caller,
         };
         let work = async {
             let client = self
