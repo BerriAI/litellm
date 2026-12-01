@@ -20,8 +20,6 @@ _LOCATION: Final = "us-central1"
 _STREAM_TARGET: Final = ":streamGenerateContent?alt=sse"
 _UNARY_TARGET: Final = ":generateContent"
 _USAGE: Final[dict[str, JsonValue]] = {"promptTokenCount": 4, "candidatesTokenCount": 4, "totalTokenCount": 8}
-_ISSUE: Final = "https://github.com/BerriAI/litellm/issues/55303"
-_BUG: Final = f"BUG: the request log omits the Vertex responseId on this streamed route {_ISSUE}"
 
 
 class _Part(BaseModel):
@@ -205,12 +203,10 @@ def test_guard_request_log_keeps_the_vertex_response_id(request_logs: _RequestLo
     _assert_logged(request_logs, route)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG)
 def test_regression_streamed_messages_request_log_keeps_the_vertex_response_id(request_logs: _RequestLogs) -> None:
     _assert_logged(request_logs, "messages_stream")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG)
 def test_regression_streamed_generate_content_request_log_keeps_the_vertex_response_id(
     request_logs: _RequestLogs,
 ) -> None:
