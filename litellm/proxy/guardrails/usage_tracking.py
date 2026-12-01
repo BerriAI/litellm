@@ -5,7 +5,7 @@ insert into SpendLogGuardrailIndex when spend logs are written.
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
 from itertools import groupby
@@ -185,14 +185,27 @@ def _capped(rows: Mapping[_RowKey, _RowValue], label: str) -> Mapping[_RowKey, _
     return MappingProxyType(dict(tuple(rows.items())[len(rows) - _MAX_PENDING_ROWS :]))
 
 
-async def _attempt_upsert(
-    upsert_row: Callable[[_RowKey, _RowValue], Awaitable[None]], key: _RowKey, value: _RowValue
-) -> Exception | None:
-    try:
-        await upsert_row(key, value)
-    except Exception as error:
-        return error
-    return None
+async def _retryable_upsert_outcomes(
+    entries: Iterator[tuple[_RowKey, _RowValue]],
+    upsert_row: Callable[[_RowKey, _RowValue], Awaitable[None]],
+    label: str,
+) -> AsyncIterator[tuple[_RowKey, Exception | asyncio.CancelledError]]:
+    for key, value in entries:
+        try:
+            await upsert_row(key, value)
+        except asyncio.CancelledError as cancelled:
+            yield key, cancelled
+            return
+        except Exception as error:
+            if db_write_never_sent(error):
+                yield key, error
+            else:
+                verbose_proxy_logger.warning(
+                    "Guardrail usage tracking: %s upsert failed for %s and is not safe to retry (non-fatal): %s",
+                    label,
+                    key,
+                    error,
+                )
 
 
 async def _upsert_rows_with_retry(
@@ -205,28 +218,19 @@ async def _upsert_rows_with_retry(
     requeue_on_cancel: Callable[[Mapping[_RowKey, _RowValue]], Awaitable[None]] | None = None,
 ) -> Mapping[_RowKey, _RowValue]:
     """Returns the rows still failing with connection errors once retries exhaust, for requeueing."""
-    entries: Final = tuple(rows.items())
-    outcomes: Final = dict[_RowKey, Exception]()
-    for index, (key, value) in enumerate(entries):
-        try:
-            error = await _attempt_upsert(upsert_row, key, value)
-        except asyncio.CancelledError:
-            if requeue_on_cancel is not None:
-                # The interrupted write may already have committed.
-                await requeue_on_cancel(
-                    MappingProxyType({**{failed: rows[failed] for failed in outcomes}, **dict(entries[index + 1 :])})
-                )
-            raise
-        if error is not None and not db_write_never_sent(error):
-            verbose_proxy_logger.warning(
-                "Guardrail usage tracking: %s upsert failed for %s and is not safe to retry (non-fatal): %s",
-                label,
-                key,
-                error,
-            )
-        elif error is not None:
-            outcomes[key] = error
-    retryable: Final = MappingProxyType({key: rows[key] for key in outcomes})
+    entries: Final = iter(rows.items())
+    outcomes: Final = MappingProxyType(
+        {key: error async for key, error in _retryable_upsert_outcomes(entries, upsert_row, label)}
+    )
+    retryable: Final = MappingProxyType(
+        {key: rows[key] for key, error in outcomes.items() if isinstance(error, Exception)}
+    )
+    cancelled: Final = next((error for error in outcomes.values() if isinstance(error, asyncio.CancelledError)), None)
+    if cancelled is not None:
+        if requeue_on_cancel is not None:
+            # The interrupted write may already have committed.
+            await requeue_on_cancel(MappingProxyType({**retryable, **dict(entries)}))
+        raise cancelled
     if not retryable:
         return MappingProxyType({})
     if retries_left == 0:
