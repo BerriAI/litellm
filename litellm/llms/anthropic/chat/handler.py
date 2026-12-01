@@ -6,7 +6,7 @@ import copy
 import io
 import json
 import re
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Union, cast
 
@@ -73,8 +73,10 @@ from litellm.types.utils import (
 from ...base import BaseLLM
 from ..common_utils import (
     AnthropicError,
+    is_anthropic_invalid_thinking_block_error,
     is_anthropic_tool_use_id_pattern_error,
     messages_with_renamed_tool_use_ids,
+    messages_without_unsignable_thinking,
     process_anthropic_headers,
     refusal_provider_specific_fields,
 )
@@ -358,40 +360,51 @@ def make_sync_call(
     return completion_stream, response.headers
 
 
-def _request_with_renamed_tool_use_ids(
-    request: Mapping[str, object], error: AnthropicError
-) -> Mapping[str, object] | None:
-    renamed: Final = (
-        messages_with_renamed_tool_use_ids(request.get("messages"))
-        if error.status_code == 400 and is_anthropic_tool_use_id_pattern_error(str(error))
-        else None
-    )
-    return None if renamed is None else {**request, "messages": list(renamed)}
+def _messages_repaired_after(messages: object, error: AnthropicError) -> Sequence[object] | None:
+    if error.status_code != 400:
+        return None
+    error_text: Final = str(error)
+    if is_anthropic_tool_use_id_pattern_error(error_text):
+        return messages_with_renamed_tool_use_ids(messages)
+    if is_anthropic_invalid_thinking_block_error(error_text):
+        return messages_without_unsignable_thinking(messages)
+    return None
 
 
-def _send_renaming_rejected_tool_use_ids(
-    send: Callable[[Mapping[str, object]], "ModelResponse | CustomStreamWrapper"], request: Mapping[str, object]
+def _repaired_request(request: Mapping[str, object], error: AnthropicError) -> Mapping[str, object] | None:
+    repaired_messages: Final = _messages_repaired_after(request.get("messages"), error)
+    return None if repaired_messages is None else {**request, "messages": list(repaired_messages)}
+
+
+_MAX_REQUEST_REPAIRS: Final = 2
+
+
+def _send_repairing_rejected_requests(
+    send: Callable[[Mapping[str, object]], "ModelResponse | CustomStreamWrapper"],
+    request: Mapping[str, object],
+    repairs_left: int = _MAX_REQUEST_REPAIRS,
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
         return send(request)
     except AnthropicError as error:
-        renamed_request: Final = _request_with_renamed_tool_use_ids(request, error)
-        if renamed_request is None:
+        repaired_request: Final = _repaired_request(request, error) if repairs_left > 0 else None
+        if repaired_request is None:
             raise
-        return send(renamed_request)
+        return _send_repairing_rejected_requests(send, repaired_request, repairs_left - 1)
 
 
-async def _asend_renaming_rejected_tool_use_ids(
+async def _asend_repairing_rejected_requests(
     send: Callable[[Mapping[str, object]], Awaitable["ModelResponse | CustomStreamWrapper"]],
     request: Mapping[str, object],
+    repairs_left: int = _MAX_REQUEST_REPAIRS,
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
         return await send(request)
     except AnthropicError as error:
-        renamed_request: Final = _request_with_renamed_tool_use_ids(request, error)
-        if renamed_request is None:
+        repaired_request: Final = _repaired_request(request, error) if repairs_left > 0 else None
+        if repaired_request is None:
             raise
-        return await send(renamed_request)
+        return await _asend_repairing_rejected_requests(send, repaired_request, repairs_left - 1)
 
 
 class AnthropicChatCompletion(BaseLLM):
@@ -600,7 +613,7 @@ class AnthropicChatCompletion(BaseLLM):
 
         async def acompletion_dispatch() -> "ModelResponse | CustomStreamWrapper":
             """Translate then send, so the provider config can inline remote media off the event loop."""
-            return await _asend_renaming_rejected_tool_use_ids(
+            return await _asend_repairing_rejected_requests(
                 asend,
                 _STR_KEYED_MAPPING.validate_python(
                     await config.async_transform_request(
@@ -742,7 +755,7 @@ class AnthropicChatCompletion(BaseLLM):
 
         if acompletion is True:
             return acompletion_dispatch()
-        return _send_renaming_rejected_tool_use_ids(
+        return _send_repairing_rejected_requests(
             send,
             _STR_KEYED_MAPPING.validate_python(
                 config.transform_request(

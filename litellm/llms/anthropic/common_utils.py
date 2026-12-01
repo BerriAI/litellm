@@ -1880,6 +1880,9 @@ def without_stale_tool_search_results(
     )
 
 
+_INVALID_THINKING_SIGNATURE_MARKERS: Final = ("invalid", "valid string", "field required")
+
+
 def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     """
     Detect Anthropic 400 errors caused by invalid thinking blocks in replayed
@@ -1890,13 +1893,14 @@ def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     messages.N.content.M.thinking.signature.str: Input should be a valid string
     messages.N.content.M: Invalid `signature` in `thinking` block
     messages.N.content.M.thinking: each thinking block must contain thinking
+    messages.N.content.M.thinking.signature: Field required
     """
     if not error_text:
         return False
     lower: Final = error_text.lower()
     if "thinking" not in lower:
         return False
-    if "signature" in lower and ("invalid" in lower or "valid string" in lower):
+    if "signature" in lower and any(marker in lower for marker in _INVALID_THINKING_SIGNATURE_MARKERS):
         return True
     return "must contain thinking" in lower
 
@@ -1917,6 +1921,19 @@ def messages_with_renamed_tool_use_ids(messages: object) -> Sequence[object] | N
         return None
     renamed: Final = sanitize_tool_use_ids_in_anthropic_messages(listed)
     return None if renamed == listed else renamed
+
+
+def _object_without_unsignable_thinking(message: object) -> object | None:
+    fields: Final = as_str_mapping(message)
+    return message if fields is None else _without_unsignable_thinking(dict(fields))
+
+
+def messages_without_unsignable_thinking(messages: object) -> Sequence[object] | None:
+    listed: Final = as_object_list(messages)
+    if listed is None:
+        return None
+    kept: Final = tuple(message for message in map(_object_without_unsignable_thinking, listed) if message is not None)
+    return None if kept == tuple(listed) else kept
 
 
 _ADAPTIVE_THINKING_KEYS: Final = (

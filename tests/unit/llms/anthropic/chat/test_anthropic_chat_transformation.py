@@ -10783,6 +10783,9 @@ _UNSIGNED_THINKING_BLOCKS: Final = MappingProxyType(
 )
 
 
+_DEEPSEEK_ANTHROPIC_API_BASE: Final = "https://api.deepseek.com/anthropic"
+
+
 def _replayed_assistant_content(
     config: AnthropicConfig, model: str, reasoning: Mapping[str, object], litellm_params: Mapping[str, object]
 ) -> list[object]:
@@ -10864,12 +10867,22 @@ def test_claude_signature_checking_target_never_gets_unsigned_reasoning(
 @pytest.mark.parametrize(
     "reasoning", [_REASONING_CONTENT_ONLY, _UNSIGNED_THINKING_BLOCKS], ids=["reasoning_content", "unsigned_thinking_blocks"]
 )
+@pytest.mark.parametrize(
+    ("global_api_base", "litellm_params"),
+    [
+        pytest.param(None, {"api_base": _DEEPSEEK_ANTHROPIC_API_BASE}, id="deployment_api_base"),
+        pytest.param(_DEEPSEEK_ANTHROPIC_API_BASE, {}, id="global_litellm_api_base"),
+    ],
+)
 def test_claude_name_on_a_host_that_replays_unsigned_thinking_gets_the_reasoning(
     reasoning: Mapping[str, object],
+    global_api_base: str | None,
+    litellm_params: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    content: Final = _replayed_assistant_content(
-        AnthropicConfig(), "claude-sonnet-5-5", reasoning, {"api_base": "https://api.deepseek.com/anthropic"}
-    )
+    monkeypatch.setattr(litellm, "api_base", global_api_base)
+
+    content: Final = _replayed_assistant_content(AnthropicConfig(), "claude-sonnet-5-5", reasoning, litellm_params)
 
     assert [block["type"] for block in content] == ["thinking", "tool_use"]
 
@@ -10898,6 +10911,46 @@ def test_non_claude_host_never_gets_blank_or_encrypted_reasoning(reasoning: Mapp
     content: Final = _replayed_assistant_content(AnthropicConfig(), "kimi-k3", reasoning, _MOONSHOT_ANTHROPIC_PARAMS)
 
     assert [block["type"] for block in content] == ["tool_use"]
+
+
+_SIGNED_KIMI_THINKING: Final = MappingProxyType(
+    {"type": "thinking", "thinking": "Kimi's own signed reasoning.", "signature": "kimi-signature"}
+)
+
+
+@pytest.mark.parametrize(
+    ("thinking_blocks", "replayed_thinking"),
+    [
+        pytest.param([dict(_SIGNED_KIMI_THINKING)], dict(_SIGNED_KIMI_THINKING), id="signed_block_is_kept_alone"),
+        pytest.param(
+            [{"type": "thinking", "thinking": "", "signature": None}],
+            {"type": "thinking", "thinking": _EARLIER_REASONING},
+            id="blank_block_falls_back_to_reasoning_content",
+        ),
+        pytest.param(
+            [
+                {
+                    "type": "thinking",
+                    "thinking": "summary",
+                    "signature": encrypted_reasoning_signature("gAAAAB-openai-encrypted"),
+                }
+            ],
+            {"type": "thinking", "thinking": _EARLIER_REASONING},
+            id="encrypted_block_falls_back_to_reasoning_content",
+        ),
+    ],
+)
+def test_non_claude_host_gets_reasoning_content_only_when_no_thinking_block_replays(
+    thinking_blocks: list[dict[str, object]], replayed_thinking: dict[str, object]
+) -> None:
+    reasoning: Final = {"reasoning_content": _EARLIER_REASONING, "thinking_blocks": thinking_blocks}
+
+    content: Final = _replayed_assistant_content(AnthropicConfig(), "kimi-k3", reasoning, _MOONSHOT_ANTHROPIC_PARAMS)
+
+    assert content == [
+        replayed_thinking,
+        {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}},
+    ]
 
 
 def test_replayed_reasoning_content_keeps_thinking_enabled_under_modify_params(
