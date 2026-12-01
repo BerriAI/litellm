@@ -6,7 +6,6 @@ import respx
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
 _URL: Final = "https://api.vachana.ai/api/v1/tts/inference"
 _API_KEY: Final = "gnani-test-key"
@@ -179,20 +178,62 @@ def test_speech_labels_raw_pcm_as_audio():
 def test_speech_rejects_a_success_status_without_audio():
     respx.post(_URL).mock(return_value=httpx.Response(200, json={"success": False, "message": "busy"}))
 
-    with pytest.raises(BaseLLMException, match="instead of audio") as error:
+    with pytest.raises(litellm.BadGatewayError, match="instead of audio") as error:
         _speak()
 
     assert error.value.status_code == 502
 
 
-@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "voice", "sent_voice"),
+    [
+        ("gnani/timbre-v3.0", "alloy", "Shivani"),
+        ("gnani/timbre-v3.0", "Onyx", "Shubham"),
+        ("gnani/timbre-v2.5", "alloy", "Nalini"),
+        ("gnani/timbre-v2.5", "cedar", "Pranav"),
+        ("gnani/timbre-v2.5", "Nalini", "Nalini"),
+        ("gnani/timbre-v4.0", "alloy", "Shivani"),
+    ],
+)
 @respx.mock
-async def test_aspeech_surfaces_gnani_rejections_with_their_status_and_message():
-    respx.post(_URL).mock(
-        return_value=httpx.Response(
-            400, json={"success": False, "message": "Voice 'alloy' not found for model timbre-v3.0", "status_code": 400}
-        )
+def test_speech_sends_openai_voice_names_as_a_voice_of_the_chosen_timbre_model(
+    model: str, voice: str, sent_voice: str
+):
+    route: Final = respx.post(_URL).mock(
+        return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "audio/mpeg"})
     )
 
-    with pytest.raises(litellm.BadRequestError, match="Voice 'alloy' not found"):
-        await litellm.aspeech(model="gnani/timbre-v3.0", input="Namaste", voice="alloy", api_key=_API_KEY)
+    _speak(model=model, voice=voice)
+
+    assert _sent_body(route)["voice"] == sent_voice
+
+
+_REJECTIONS: Final = (
+    (400, "Voice 'Nobody' is not supported by model 'timbre-v3.0'", litellm.BadRequestError),
+    (401, "Invalid API key", litellm.AuthenticationError),
+)
+
+
+@pytest.mark.parametrize(("status", "message", "error_type"), _REJECTIONS)
+@respx.mock
+def test_speech_surfaces_gnani_rejections_as_litellm_errors(status: int, message: str, error_type: type[Exception]):
+    respx.post(_URL).mock(
+        return_value=httpx.Response(status, json={"success": False, "message": message, "status_code": status})
+    )
+
+    with pytest.raises(error_type, match=message):
+        _speak(voice="Nobody")
+
+
+@pytest.mark.parametrize(("status", "message", "error_type"), _REJECTIONS)
+@pytest.mark.asyncio
+@respx.mock
+async def test_aspeech_surfaces_gnani_rejections_as_litellm_errors(
+    status: int, message: str, error_type: type[Exception]
+):
+    respx.post(_URL).mock(
+        return_value=httpx.Response(status, json={"success": False, "message": message, "status_code": status})
+    )
+
+    with pytest.raises(error_type, match=message):
+        await litellm.aspeech(model="gnani/timbre-v3.0", input="Namaste", voice="Nobody", api_key=_API_KEY)
