@@ -2045,10 +2045,10 @@ class TestStreamedOpenAIPassthroughResponsesLoggingPayload:
     so the pre-built payload used to reach success callbacks with both fields null.
     """
 
-    CALL_ID = "4b1c7f0e-6d7a-4f0b-9a55-0d2f6a8f5c11"
-    MODEL = "gpt-4o"
-    PROMPT_TOKENS = 1000
-    COMPLETION_TOKENS = 500
+    CALL_ID: Final = "4b1c7f0e-6d7a-4f0b-9a55-0d2f6a8f5c11"
+    MODEL: Final = "gpt-4o"
+    PROMPT_TOKENS: Final = 1000
+    COMPLETION_TOKENS: Final = 500
     CALL_TIME: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
     class _CapturingLogger(CustomLogger):
@@ -2057,9 +2057,11 @@ class TestStreamedOpenAIPassthroughResponsesLoggingPayload:
             self.payloads: list[Mapping[str, object]] = []
 
         async def async_log_success_event(
-            self, kwargs: Mapping[str, Any], response_obj: object, start_time: object, end_time: object
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
         ) -> None:
-            self.payloads.append(kwargs["standard_logging_object"])
+            payload: Final = kwargs["standard_logging_object"]
+            assert isinstance(payload, Mapping)
+            self.payloads.append(payload)
 
     @pytest.fixture
     def capture(self, monkeypatch: pytest.MonkeyPatch) -> "_CapturingLogger":
@@ -2069,7 +2071,7 @@ class TestStreamedOpenAIPassthroughResponsesLoggingPayload:
         return logger
 
     def _logging_obj(self) -> LiteLLMLoggingObj:
-        litellm_params: Final = {"metadata": {}, "proxy_server_request": {}}
+        litellm_params: Final[dict[str, object]] = {"metadata": {}, "proxy_server_request": {}}
         logging_obj: Final = LiteLLMLoggingObj(
             model="unknown",
             messages=[],
@@ -2094,14 +2096,14 @@ class TestStreamedOpenAIPassthroughResponsesLoggingPayload:
         return logging_obj
 
     def _chat_stream(self) -> bytes:
-        chunk: Final = {
+        chunk: Final[dict[str, object]] = {
             "id": "chatcmpl-1",
             "object": "chat.completion.chunk",
             "created": 1,
             "model": self.MODEL,
             "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
         }
-        usage_chunk: Final = {
+        usage_chunk: Final[dict[str, object]] = {
             **chunk,
             "choices": [],
             "usage": {
@@ -2114,7 +2116,7 @@ class TestStreamedOpenAIPassthroughResponsesLoggingPayload:
         return frames + b"data: [DONE]\n\n"
 
     def _responses_stream(self) -> bytes:
-        completed: Final = {
+        completed: Final[dict[str, object]] = {
             "id": "resp_1",
             "object": "response",
             "created_at": 1,
