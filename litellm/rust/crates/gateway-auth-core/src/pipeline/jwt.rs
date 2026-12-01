@@ -1229,10 +1229,10 @@ mod tests {
         let identity = authorize_with(&host, request(CHAT), &settings(config), PROVISIONED).await;
 
         assert_eq!(team_id_of(&identity), Ok(Some("t5")));
-        let asked = calls(&host)
+        let called = calls(&host)
             .into_iter()
             .find(|call| call.starts_with("delegated"));
-        assert_eq!(asked.as_deref(), Some(expected));
+        assert_eq!(called.as_deref(), Some(expected));
     }
 
     /// A managed agent's authentication is recorded only once the request is allowed. An agent a

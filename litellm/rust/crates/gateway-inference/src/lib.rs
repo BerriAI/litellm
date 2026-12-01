@@ -4,7 +4,6 @@
 //! `litellm-router-core` (pick, retries, fallbacks, cooldowns), runs the core route on each
 //! attempt, and tells the host's callback hooks what happened to the call (`hooks.rs`).
 
-mod asked;
 mod caching;
 mod checked;
 mod error;
@@ -19,6 +18,7 @@ mod pricing;
 mod rate_limited;
 pub mod record;
 mod request;
+mod route_call_type;
 pub mod routing;
 mod routing_cache;
 mod serve;
@@ -42,7 +42,6 @@ use litellm_llms::base_llm::ocr::{handler::OcrClient, settings::OcrSettings};
 use litellm_model_catalog::CostMap;
 use litellm_secrets::source::SecretSource;
 
-pub use asked::call_type;
 pub use caching::ResponseCaching;
 pub use checked::{BodyCheck, Checked};
 pub use error::{BodyError, Ended, Error};
@@ -52,6 +51,7 @@ pub use hooks::{CallHooks, CallType, Charge, Ending, HookError, Refusal, ServedC
 pub use litellm_redis_store::RouterTiers;
 pub use rate_limited::{RateLimited, refused_before_body};
 pub use request::{JsonObject, MAX_BODY_BYTES, RequestId};
+pub use route_call_type::call_type;
 pub use routing::Host;
 pub use routing_cache::RoutingCache;
 

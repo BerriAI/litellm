@@ -1204,19 +1204,19 @@ mod tests {
 
     struct ScriptedIdentity {
         minted: Result<Option<&'static str>, ()>,
-        asked: std::sync::Mutex<Vec<(Option<Value>, Option<String>)>>,
+        requests_seen: std::sync::Mutex<Vec<(Option<Value>, Option<String>)>>,
     }
 
     impl ScriptedIdentity {
         fn new(minted: Result<Option<&'static str>, ()>) -> Self {
             Self {
                 minted,
-                asked: std::sync::Mutex::new(Vec::new()),
+                requests_seen: std::sync::Mutex::new(Vec::new()),
             }
         }
 
-        fn asked(&self) -> Vec<(Option<Value>, Option<String>)> {
-            self.asked.lock().unwrap().clone()
+        fn requests_seen(&self) -> Vec<(Option<Value>, Option<String>)> {
+            self.requests_seen.lock().unwrap().clone()
         }
     }
 
@@ -1227,7 +1227,7 @@ mod tests {
             api_base: Option<&'a str>,
         ) -> futures_util::future::BoxFuture<'a, Result<Option<SecretValue>, litellm_auth::Error>>
         {
-            self.asked.lock().unwrap().push((
+            self.requests_seen.lock().unwrap().push((
                 litellm_params
                     .extra
                     .get("anthropic_federation_rule_id")
@@ -1309,7 +1309,7 @@ mod tests {
         );
         sent.sort_unstable();
         assert_eq!(
-            (sent.as_slice(), identity.asked()),
+            (sent.as_slice(), identity.requests_seen()),
             (
                 expected,
                 vec![(Some(json!("fdrl_1")), Some("https://anthropic.test".into()))]
@@ -1342,7 +1342,7 @@ mod tests {
         assert_eq!(
             (
                 sent_headers(&call, &["authorization", "x-api-key"]),
-                identity.asked()
+                identity.requests_seen()
             ),
             (expected.to_vec(), Vec::new())
         );

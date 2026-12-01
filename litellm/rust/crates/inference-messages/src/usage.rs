@@ -26,14 +26,14 @@ pub(crate) struct UsageContext {
 
 /// What Python prices outside the Rust token path, so a call whose answer uses it is left `Deferred`. Each variant
 /// names both the answer that leaves a call unpriced ([`metered`]) and the request that can get such an answer
-/// ([`Unpriced::asked_by`]), so a caller that must know before the call reads the same rule. The route prices every
+/// ([`Unpriced::requested_by`]), so a caller that must know before the call reads the same rule. The route prices every
 /// usage it reads today, so there is none, and a new deferral does not compile until it names its request
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
 pub enum Unpriced {}
 
 impl Unpriced {
     /// Whether `request` can get an answer this leaves unpriced
-    pub fn asked_by(self, _request: &Map<String, Value>) -> bool {
+    pub fn requested_by(self, _request: &Map<String, Value>) -> bool {
         match self {}
     }
 }
@@ -43,7 +43,7 @@ pub fn unpriced(request: &Map<String, Value>) -> Option<Unpriced> {
     <Unpriced as strum::VariantArray>::VARIANTS
         .iter()
         .copied()
-        .find(|unpriced| unpriced.asked_by(request))
+        .find(|unpriced| unpriced.requested_by(request))
 }
 
 /// Whether `request` offers the web search server tool, whose searches bill at the row's search price. Any

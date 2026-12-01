@@ -2133,12 +2133,12 @@ mod tests {
             .await;
         let gateway = mapping_through(store, "").await;
 
-        let answered = presenting_jwt(&gateway, json!({"client_id": "svc-a"})).await;
+        let authenticated = presenting_jwt(&gateway, json!({"client_id": "svc-a"})).await;
 
         assert!(
-            matches!(answered, Err(Rejected::NotNative)),
+            matches!(authenticated, Err(Rejected::NotNative)),
             "{:?}",
-            answered.map(|caller| caller.credential.clone())
+            authenticated.map(|caller| caller.credential.clone())
         );
     }
 
@@ -2161,12 +2161,12 @@ mod tests {
         }
         let gateway = mapping_through(store, "").await;
 
-        let answered = presenting_jwt(&gateway, json!({"client_id": "svc-a"})).await;
+        let authenticated = presenting_jwt(&gateway, json!({"client_id": "svc-a"})).await;
 
         assert!(
-            matches!(answered, Err(Rejected::Unavailable(_))),
+            matches!(authenticated, Err(Rejected::Unavailable(_))),
             "{:?}",
-            answered.map(|caller| caller.credential.clone())
+            authenticated.map(|caller| caller.credential.clone())
         );
     }
 
@@ -2346,9 +2346,9 @@ router_settings:",
         let host = affiliated(&keys::memory_cache(), &held);
         let team = host.team("team", false).await.unwrap().found().unwrap();
 
-        let answer = host.team_model_access(&team.row, "claude").await;
+        let access = host.team_model_access(&team.row, "claude").await;
 
-        assert_eq!(answer, Err(Error::HostDeclined));
+        assert_eq!(access, Err(Error::HostDeclined));
     }
 
     /// A host that reads a JWT's team, membership and user from `held` behind `cache`.
@@ -2704,7 +2704,7 @@ router_settings:",
         #[case] row: Option<Columns>,
         #[case] lookup: UserLookup<'static>,
         #[case] team_id: Option<&str>,
-        #[case] answered: Result<(bool, bool), Error>,
+        #[case] expected_read: Result<(bool, bool), Error>,
         #[case] membership_read: bool,
     ) {
         let held = Held::start().await;
@@ -2737,7 +2737,7 @@ router_settings:",
                 read.map(|read| (read.user.found().is_some(), read.membership.is_some())),
                 cached.is_some()
             ),
-            (answered, membership_read)
+            (expected_read, membership_read)
         );
     }
 

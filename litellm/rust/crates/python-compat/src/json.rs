@@ -80,6 +80,11 @@ pub fn loaded_str(value: &serde_json::Value) -> String {
     crate::repr::to_str(&from_json(value.clone()))
 }
 
+/// `repr(value)` of what `json.loads` returns.
+pub fn loaded_repr(value: &serde_json::Value) -> String {
+    crate::repr::repr(&from_json(value.clone()))
+}
+
 /// `left == right` between what `json.loads` returns for two scalars: `bool`, `int` and
 /// `float` compare by numeric value (`True == 1 == 1.0`), and other values compare as JSON.
 /// Containers compare as JSON, so a nested `[1]` is not equal to `[1.0]` here though Python

@@ -34,7 +34,7 @@ use litellm_repositories::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::callbacks::hosted::Answers;
+use crate::callbacks::hosted::HostCallHandler;
 
 /// The counter step's host calls, which `litellm-callbacks-budgets` names but does not export.
 const BUDGET_WINDOWS: &str = "budget_windows";
@@ -234,27 +234,21 @@ impl RustSpendLogHost {
             }
             AccountingContext::NAME => Ok(json!({})),
             BUDGET_WINDOWS => {
-                let asked: Entities = parsed(request)?;
-                Ok(json!(vec![json!([]); asked.entities.len()]))
+                let body: Entities = parsed(request)?;
+                Ok(json!(vec![json!([]); body.entities.len()]))
             }
             STORED_SPEND => {
-                let asked: StoredSpend = parsed(request)?;
+                let body: StoredSpend = parsed(request)?;
                 let stored = join_all(
-                    asked
-                        .counters
+                    body.counters
                         .into_iter()
                         .map(|counter| self.stored(counter)),
                 );
                 Ok(json!(stored.await))
             }
             CACHED_SPEND => {
-                let asked: Sources = parsed(request)?;
-                let cached = join_all(
-                    asked
-                        .sources
-                        .into_iter()
-                        .map(|sources| self.cached(sources)),
-                );
+                let body: Sources = parsed(request)?;
+                let cached = join_all(body.sources.into_iter().map(|sources| self.cached(sources)));
                 Ok(json!(cached.await))
             }
             FailedTrackingAlert::NAME => {
@@ -278,8 +272,8 @@ impl RustSpendLogHost {
     }
 }
 
-impl Answers for RustSpendLogHost {
-    fn answer(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply> {
+impl HostCallHandler for RustSpendLogHost {
+    fn handle(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply> {
         Box::pin(self.reply(call, request))
     }
 }

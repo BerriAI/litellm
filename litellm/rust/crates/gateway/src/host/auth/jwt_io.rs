@@ -220,10 +220,10 @@ mod tests {
         let url = format!("{}/jwks.json", serve(app).await);
         let io = JwtIo::new(litellm_http::Client::for_test());
 
-        let answers = (io.fetch_json(&url).await, io.fetch_json(&url).await);
+        let fetched = (io.fetch_json(&url).await, io.fetch_json(&url).await);
 
         assert_eq!(
-            (answers, hits.load(Ordering::SeqCst)),
+            (fetched, hits.load(Ordering::SeqCst)),
             ((Err(Unusable), Ok(Some(json!({"keys": []})))), 2)
         );
     }

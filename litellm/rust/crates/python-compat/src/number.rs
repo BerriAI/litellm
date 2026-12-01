@@ -4,6 +4,7 @@
 use std::{str::FromStr, time::Duration};
 
 use num_bigint::BigInt;
+use num_traits::FromPrimitive;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::{
@@ -55,6 +56,12 @@ pub fn hex_int(text: &str) -> Option<BigInt> {
 /// `float(text)`, or `None` where Python raises `ValueError`.
 pub fn float(text: &str) -> Option<f64> {
     parse(text)
+}
+
+/// `int(float(text))`, or `None` where Python raises: `ValueError` for text `float` refuses or
+/// that reads as NaN, `OverflowError` for infinity.
+pub fn int_of_float_text(text: &str) -> Option<BigInt> {
+    BigInt::from_f64(float(text)?)
 }
 
 /// `sum(values)` over floats: CPython 3.12+ adds them with Neumaier compensation, so the

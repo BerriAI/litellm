@@ -1340,16 +1340,16 @@ pub fn strip_raw_advisor_blocks(message: Value) -> Option<Value> {
             .filter_map(|block| block.get("id").and_then(Value::as_str))
             .filter(|id| !id.is_empty())
             .collect();
-        let answers_advisor = |id: Option<&Value>| {
+        let matches_advisor = |id: Option<&Value>| {
             id.and_then(Value::as_str)
                 .is_some_and(|id| advisor_ids.contains(id))
         };
         let kept = blocks
             .iter()
             .filter(|block| {
-                let advisor_use = is_raw_advisor_use(block) && answers_advisor(block.get("id"));
+                let advisor_use = is_raw_advisor_use(block) && matches_advisor(block.get("id"));
                 let advisor_result = raw_block_type(block) == Some("advisor_tool_result")
-                    && answers_advisor(block.get("tool_use_id"));
+                    && matches_advisor(block.get("tool_use_id"));
                 !advisor_use && !advisor_result
             })
             .cloned()
