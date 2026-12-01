@@ -214,7 +214,9 @@ use self::token::{CodeExchange, TokenService};
 pub trait OAuthFlows: Send + Sync + 'static {
     fn config(&self) -> &OAuthConfig;
 
-    fn resource_exists(&self, scope: &RouteScope) -> bool;
+    /// Whether `scope` may be shown to an anonymous caller (see `ResourceDirectory::public`): a
+    /// resource that is not, and a name that does not exist, get the same answer.
+    fn resource_public(&self, scope: &RouteScope) -> bool;
 
     /// How a resource that exists authorizes: which protected resource document it serves.
     fn resource_auth(&self, scope: &RouteScope) -> ResourceAuth;
@@ -470,8 +472,8 @@ where
         &self.cfg
     }
 
-    fn resource_exists(&self, scope: &RouteScope) -> bool {
-        self.resources.exists(scope)
+    fn resource_public(&self, scope: &RouteScope) -> bool {
+        self.resources.public(scope)
     }
 
     fn resource_auth(&self, scope: &RouteScope) -> ResourceAuth {

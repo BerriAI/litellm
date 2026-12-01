@@ -289,6 +289,10 @@ impl ResourceDirectory for Resources {
             || matches!(scope, RouteScope::Server(name) if name == "files")
     }
 
+    fn public(&self, scope: &RouteScope) -> bool {
+        self.exists(scope)
+    }
+
     fn auth(&self, _: &RouteScope) -> ResourceAuth {
         ResourceAuth::Gateway
     }

@@ -558,12 +558,16 @@ impl<T: litellm_ports::sessions::ReplayGuard> litellm_ports::sessions::ReplayGua
 pub(crate) struct SnapshotResources(pub(crate) SnapshotHandle);
 
 impl SnapshotResources {
-    fn server(&self, name: &str) -> Option<litellm_ports::config::McpServerRow> {
+    /// The active server called `name`: of the platform, and unless `public_only` of any
+    /// organization.
+    fn server(&self, name: &str, public_only: bool) -> Option<litellm_ports::config::McpServerRow> {
         let snapshot = self.0.load();
-        snapshot
+        let owned = snapshot
             .orgs
             .values()
-            .flat_map(|org| org.mcp.servers.iter())
+            .filter(|_| !public_only)
+            .flat_map(|org| org.mcp.servers.iter());
+        owned
             .chain(snapshot.global.mcp.servers.iter())
             .find(|row| {
                 row.def.name == name
@@ -572,16 +576,38 @@ impl SnapshotResources {
             })
             .cloned()
     }
+
+    /// Whether a toolset called `name` exists: one of the platform, and unless `public_only` one of
+    /// any organization.
+    fn toolset(&self, name: &str, public_only: bool) -> bool {
+        let snapshot = self.0.load();
+        let owned = snapshot
+            .orgs
+            .values()
+            .filter(|_| !public_only)
+            .flat_map(|org| org.mcp.toolsets.iter());
+        owned
+            .chain(snapshot.global.mcp.toolsets.iter())
+            .any(|row| row.name == name)
+    }
+
+    fn served(&self, scope: &litellm_domain::mcp::session::RouteScope, public_only: bool) -> bool {
+        use litellm_domain::mcp::session::RouteScope;
+        match scope {
+            RouteScope::Aggregate | RouteScope::Proxy => true,
+            RouteScope::Server(name) => self.server(name, public_only).is_some(),
+            RouteScope::Toolset(name) => self.toolset(name, public_only),
+        }
+    }
 }
 
 impl litellm_app::oauth::authorize::ResourceDirectory for SnapshotResources {
     fn exists(&self, scope: &litellm_domain::mcp::session::RouteScope) -> bool {
-        use litellm_domain::mcp::session::RouteScope;
-        match scope {
-            RouteScope::Aggregate | RouteScope::Proxy => true,
-            RouteScope::Server(name) => self.server(name).is_some(),
-            RouteScope::Toolset(_) => false,
-        }
+        self.served(scope, false)
+    }
+
+    fn public(&self, scope: &litellm_domain::mcp::session::RouteScope) -> bool {
+        self.served(scope, true)
     }
 
     fn auth(
@@ -593,7 +619,7 @@ impl litellm_app::oauth::authorize::ResourceDirectory for SnapshotResources {
         let RouteScope::Server(name) = scope else {
             return ResourceAuth::Gateway;
         };
-        let Some(row) = self.server(name) else {
+        let Some(row) = self.server(name, true) else {
             return ResourceAuth::Gateway;
         };
         match &row.def.auth {

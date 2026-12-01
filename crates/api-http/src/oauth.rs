@@ -259,10 +259,9 @@ async fn authorization_server<S: OAuthFlows, A: SessionFlows>(
     let prefix = match rest.trim_matches('/') {
         BYOK_BASE => return json_ok(&byok_metadata(cfg)),
         "" | "mcp" => String::new(),
-        "mcp" => String::new(),
         name => {
             let scope = RouteScope::Server(name.to_owned());
-            if st.service.resource_exists(&scope)
+            if st.service.resource_public(&scope)
                 && st.service.resource_auth(&scope) == ResourceAuth::Relay
             {
                 format!("{name}/")
@@ -333,7 +332,7 @@ async fn protected_resource<S: OAuthFlows, A: SessionFlows>(
         Ok(found) => found,
         Err(error) => return error_body(&error),
     };
-    if !st.service.resource_exists(&scope) {
+    if !st.service.resource_public(&scope) {
         return error_body(&OAuthError::new(
             litellm_app::oauth::OAuthErrorKind::InvalidTarget,
             "the resource is not served here",

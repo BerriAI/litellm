@@ -75,7 +75,13 @@ pub enum ResourceAuth {
 
 /// Which resources exist: an authorization is only for a route the gateway serves.
 pub trait ResourceDirectory: Send + Sync {
+    /// Whether `scope` is served to someone: a signed in user may name any resource that exists,
+    /// and what the user may do with it is decided per user later.
     fn exists(&self, scope: &RouteScope) -> bool;
+
+    /// Whether `scope` may be shown to an anonymous caller. A resource of an organization is not:
+    /// answering differently for its name would tell anyone that the name is in use.
+    fn public(&self, scope: &RouteScope) -> bool;
 
     /// How `scope` authorizes; only asked for a resource that exists.
     fn auth(&self, scope: &RouteScope) -> ResourceAuth;
@@ -365,6 +371,7 @@ where
         let Some(user) = user else {
             return Ok(AuthorizeStep::NeedsLogin);
         };
+        self.require_served(&route).map_err(&fail)?;
         let (route_kind, name) = route_parts(&route);
         let record = FlowRecord {
             grant_kind: kind.name().to_owned(),
@@ -450,13 +457,21 @@ where
             }
             None => req.route.clone(),
         };
-        if !self.resources.exists(&route) {
-            return Err(OAuthError::new(
+        Ok(route)
+    }
+
+    /// Refuses a route no resource serves. Only a signed in user is told: an anonymous caller is
+    /// sent to the login for any name, in use or not, so the answer does not tell whether the name
+    /// of an organization's resource is taken. The check is made when the user comes back signed in.
+    fn require_served(&self, route: &RouteScope) -> Result<(), OAuthError> {
+        if self.resources.exists(route) {
+            Ok(())
+        } else {
+            Err(OAuthError::new(
                 OAuthErrorKind::InvalidTarget,
                 "the resource is not served here",
-            ));
+            ))
         }
-        Ok(route)
     }
 
     /// The scopes of the grant and its kind. A request for an administration scope is a command

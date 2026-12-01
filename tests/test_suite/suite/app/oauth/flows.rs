@@ -200,6 +200,27 @@ async fn unauthenticated_user_is_sent_to_login() {
 }
 
 #[tokio::test]
+async fn anonymous_authorize_gets_the_login_redirect_for_a_used_and_an_unused_name_alike() {
+    let rig = rig();
+    let client = register(&rig).await;
+    for resource in [
+        "https://gw.example.test/files/mcp",
+        "https://gw.example.test/unknown/mcp",
+    ] {
+        let mut req = request(&client);
+        req.resource = Some(resource.to_owned());
+        assert!(
+            matches!(
+                rig.authorize.start(req, None).await,
+                Ok(AuthorizeStep::NeedsLogin)
+            ),
+            "{resource}"
+        );
+    }
+    assert_eq!(rig.flows.holds(FlowKind::OAuthFlow), 0);
+}
+
+#[tokio::test]
 async fn resource_parameter_is_validated_per_rfc8707() {
     let rig = rig();
     let client = register(&rig).await;
