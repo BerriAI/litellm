@@ -1837,11 +1837,11 @@ def _gateway(
 
 
 def inject_stream_cost(frames: bytes, model: str, request: Mapping[str, object]) -> object:
-    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.litellm_core_utils.stream_cost_injection import process_chunk_with_cost_injection
 
     logger: Final = request.get("litellm_logging_obj")
     logging_obj: Final = logger if isinstance(logger, LiteLLMLoggingObj) else None
-    return ProxyBaseLLMRequestProcessing.process_chunk_with_cost_injection(
+    return process_chunk_with_cost_injection(
         frames,
         model,
         logging_obj,
