@@ -16,6 +16,7 @@ use litellm_api_http::scim::{self, ScimState};
 use litellm_api_http::session::PublicEdge;
 use litellm_api_http::ui_config::{FnUiConfig, LoginProviderView, UiConfigView};
 use litellm_app::admin::audit::AuditAdmin;
+use litellm_app::admin::billing_import::BillingImport;
 use litellm_app::admin::billing_ops::BillingOpsAdmin;
 use litellm_app::admin::budgets::BudgetAdmin;
 use litellm_app::admin::end_user_admin::EndUserAdmin;
@@ -581,6 +582,15 @@ pub(crate) async fn build(
     ));
     let billing_ops_routes =
         admin::billing_ops::router(admin_auth.clone(), billing_ops, edge.clone());
+    let billing_imports = Arc::new(BillingImport::new(
+        PgBillingRepo::new(parts.pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
+        PgIdempotencyRepo::new(parts.pools),
+        UlidGen,
+        cfg.billing.maintenance,
+        cfg.admin.limits.bulk_max_items,
+    ));
+    let billing_import_routes =
+        admin::billing_import::router(admin_auth.clone(), billing_imports, edge.clone());
     let settings = Arc::new(SettingsAdmin::new(
         PgSettingsRepo::new(parts.pools),
         UlidGen,
@@ -675,6 +685,7 @@ pub(crate) async fn build(
     .merge(budget_routes)
     .merge(spend_routes)
     .merge(billing_ops_routes)
+    .merge(billing_import_routes)
     .merge(key_view_routes)
     .merge(tenancy_a_routes)
     .merge(tenancy_b_routes)

@@ -23,6 +23,7 @@ use litellm_api_http::inbound::{self, Plane};
 use litellm_api_http::inference::{self as inference_http, AuthHeaderNames, Edge};
 use litellm_api_http::metrics as metrics_http;
 use litellm_api_http::ops::{self, DrainState};
+use litellm_app::admin::billing_import::{BillingImport, ImportItemStatus, ImportedOperation};
 use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
@@ -139,11 +140,13 @@ use litellm_infra_telemetry::sentry::{SentryClient, SentryConfig, install_panic_
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_infra_tokenizer::{builtin_names, load_builtin};
 use litellm_ports::alerting::{DbFailureClass, OpsAlertWriter};
+use litellm_ports::billing_import::BillingImportRepo;
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
 use litellm_ports::clock::Clock;
 use litellm_ports::clock::{IdGen, RandomDraw};
 use litellm_ports::config::{SeedRepoError, SnapshotError};
 use litellm_ports::health::HealthStore;
+use litellm_ports::idempotency::IdempotencyLedger;
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
 use litellm_ports::passthrough::PassthroughCredentials;
 use litellm_ports::provider::{PriceLookup, ProviderRegistry};
@@ -284,6 +287,139 @@ pub(crate) fn check_config(path: &Path, seed: Option<&Path>) -> ExitCode {
             Exit::Config.code()
         }
     }
+}
+
+/// `billing-import --file <jsonl> --actor <email>`: the use case of `POST /admin/v1/billing-imports`
+/// over a file of ledger records (one JSON object per line). Only with `billing.maintenance = true`;
+/// the actor must be an active `platform_admin` of the database. One result line per record goes to
+/// stdout; the exit code is 0 only when every record was imported or already imported.
+pub(crate) async fn billing_import(path: &Path, file: &Path, actor_email: &str) -> ExitCode {
+    let log = match init_global(&LogConfig::default()) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("cannot initialize logging: {error}");
+            return Exit::Other.code();
+        }
+    };
+    match run_billing_import(path, file, actor_email, &log).await {
+        Ok(code) => code,
+        Err(error) => error.report(),
+    }
+}
+
+async fn run_billing_import(
+    path: &Path,
+    file: &Path,
+    actor_email: &str,
+    log: &LogHandle,
+) -> Result<ExitCode, StartupError> {
+    let boot = bootstrap(path, log)?;
+    let cfg = &boot.loaded.config;
+    if !cfg.billing.maintenance {
+        return Err(
+            fail(BOOTSTRAP_CONFIG, Exit::Config, "maintenance_required")(
+                "billing imports run only with billing.maintenance = true",
+            ),
+        );
+    }
+    let batch = read_import_file(file)?;
+    let secrets = secrets_kek(cfg, &boot.http).await?;
+    let pools = PgPools::connect(&cfg.postgres.pools_config(
+        secrets.pg_url.clone(),
+        secrets.read_replica_url.clone(),
+        "litellm_billing_import".to_owned(),
+    ))
+    .await
+    .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
+    verify_schema(pools.admin()).await.map_err(|error| {
+        let (exit, kind) = match &error {
+            SchemaError::Mismatch { .. } => (Exit::Schema, "schema_mismatch"),
+            SchemaError::Missing => (Exit::Schema, "schema_missing"),
+            SchemaError::Db(_) => (Exit::Dependency, "postgres_error"),
+        };
+        fail(POSTGRES, exit, kind)(error)
+    })?;
+    // The partitions of this month and the coming ones, so no record lands in the DEFAULT
+    // partition; a record of an earlier month needs the partition the restored database has.
+    ensure_partitions(&pools, cfg.billing.partition_lock_timeout).await?;
+    let import = BillingImport::new(
+        PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
+        PgIdempotencyRepo::new(&pools),
+        UlidGen,
+        true,
+        cfg.admin.limits.bulk_max_items,
+    );
+    let outcome =
+        import_in_chunks(&import, actor_email, &batch, cfg.admin.limits.bulk_max_items).await;
+    if let Err(error) = pools.close().await {
+        tracing::warn!(%error, "postgres_pools_close_failed");
+    }
+    outcome
+}
+
+/// The records of `file`, one JSON object per non-empty line.
+fn read_import_file(file: &Path) -> Result<Vec<ImportedOperation>, StartupError> {
+    let invalid = fail(BOOTSTRAP_CONFIG, Exit::Config, "import_file_invalid");
+    let text = std::fs::read_to_string(file)
+        .map_err(|error| invalid(format!("{}: {error}", file.display())))?;
+    let mut batch = Vec::new();
+    for (number, line) in text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+    {
+        let item = serde_json::from_str(line).map_err(|error| {
+            fail(BOOTSTRAP_CONFIG, Exit::Config, "import_file_invalid")(format!(
+                "line {}: {error}",
+                number + 1
+            ))
+        })?;
+        batch.push(item);
+    }
+    if batch.is_empty() {
+        return Err(fail(BOOTSTRAP_CONFIG, Exit::Config, "import_file_invalid")(
+            format!("{}: no records", file.display()),
+        ));
+    }
+    Ok(batch)
+}
+
+/// Imports `batch` in chunks of at most `max_items`, printing one result line per record.
+async fn import_in_chunks<R, I, G>(
+    import: &BillingImport<R, I, G>,
+    actor_email: &str,
+    batch: &[ImportedOperation],
+    max_items: usize,
+) -> Result<ExitCode, StartupError>
+where
+    R: BillingImportRepo,
+    I: IdempotencyLedger,
+    G: IdGen,
+{
+    let actor = import
+        .platform_admin_actor(actor_email)
+        .await
+        .map_err(fail(POSTGRES, Exit::Other, "import_refused"))?;
+    let mut clean = true;
+    for chunk in batch.chunks(max_items) {
+        let results = import.import(&actor, chunk).await.map_err(fail(
+            POSTGRES,
+            Exit::Other,
+            "import_refused",
+        ))?;
+        for result in &results {
+            clean &= matches!(
+                result.status,
+                ImportItemStatus::Imported | ImportItemStatus::AlreadyImported
+            );
+            println!("{}", result.to_json());
+        }
+    }
+    Ok(if clean {
+        ExitCode::SUCCESS
+    } else {
+        Exit::Other.code()
+    })
 }
 
 /// Starts the gateway, serves until SIGTERM/SIGINT and shuts down gracefully.
@@ -1281,6 +1417,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             config_deadline: cfg.config_sync.deadline,
             fail_open: cfg.ratelimit.fail_open,
             per_scope_headers: cfg.ratelimit.per_scope_headers,
+            maintenance: cfg.billing.maintenance,
         },
     )
     .with_settlement_observer(p8.settlements());
@@ -1537,6 +1674,10 @@ fn readiness(
         Arc::new(SystemClock),
         snapshot.clone(),
     );
+    writer.set_maintenance(cfg.billing.maintenance);
+    if cfg.billing.maintenance {
+        tracing::warn!(event = "maintenance_mode_on");
+    }
     ReadinessPair {
         writer: Arc::new(writer),
         handle,

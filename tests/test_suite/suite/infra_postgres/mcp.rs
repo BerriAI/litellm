@@ -1556,6 +1556,7 @@ fn tool_usage(org: OrgId, team: TeamId, cost: Money, resource: ResourceRef) -> U
         agent_target_id: None,
         agent_billing_id: None,
         controls: None,
+        imported: false,
     }
 }
 

@@ -955,6 +955,7 @@ async fn crash_leaves_attached_and_primary_uncertain_together() {
                 interval: Duration::from_millis(200),
                 batch: 100,
                 lease_ttl: lease,
+                paused: false,
             },
             Arc::from(Vec::new()),
             stop.clone(),

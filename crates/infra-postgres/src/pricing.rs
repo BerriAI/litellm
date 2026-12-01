@@ -365,6 +365,7 @@ fn source_of(r: SourceRow) -> Result<(Uuid, Source), PricingError> {
         error: None,
         adjusts_event_id: None,
         controls: EventControls::from_stored(r.event_controls.clone()),
+        imported: false,
         agent_actor_id: None,
         agent_target_id: None,
         agent_billing_id: None,

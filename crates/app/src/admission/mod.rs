@@ -372,6 +372,10 @@ pub enum AdmissionFailure {
     /// 503: the configuration snapshot is not confirmed current.
     #[error("configuration not ready")]
     NotReady,
+    /// 503 `maintenance`: the instance runs in maintenance mode (`billing.maintenance`, the
+    /// out-of-band restore window); no new operation is created, work in flight settles as usual.
+    #[error("maintenance")]
+    Maintenance,
     /// 503: the request's billing lease was lost (taken over, or its reservations cancelled by
     /// recovery): nothing more may be dispatched (E-T11-1).
     #[error("the billing lease was lost")]
@@ -433,6 +437,7 @@ impl AdmissionFailure {
             | AdmissionFailure::RateLimiterUnavailable
             | AdmissionFailure::PersistenceUnavailable
             | AdmissionFailure::NotReady
+            | AdmissionFailure::Maintenance
             | AdmissionFailure::LeaseLost
             | AdmissionFailure::InvalidPlan(_) => None,
         }
@@ -448,6 +453,7 @@ impl AdmissionFailure {
                 | AdmissionFailure::RateLimiterUnavailable
                 | AdmissionFailure::PersistenceUnavailable
                 | AdmissionFailure::NotReady
+                | AdmissionFailure::Maintenance
                 | AdmissionFailure::LeaseLost
         )
     }
@@ -477,6 +483,7 @@ impl AdmissionFailure {
             AdmissionFailure::RateLimiterUnavailable => "ratelimit_unavailable",
             AdmissionFailure::PersistenceUnavailable => "persistence_unavailable",
             AdmissionFailure::NotReady => "not_ready",
+            AdmissionFailure::Maintenance => "maintenance",
             AdmissionFailure::LeaseLost => "lease_lost",
             AdmissionFailure::Unboundable(_) => "cost_unbounded",
             AdmissionFailure::PreviousResponseNotFound => "previous_response_not_found",
@@ -680,6 +687,9 @@ pub struct AdmissionConfig {
     pub fail_open: bool,
     /// Also produce the per-scope `x-ratelimit-<scope>-*` headers (D-H1).
     pub per_scope_headers: bool,
+    /// Maintenance mode (`billing.maintenance`): `admit`, `admit_session` and `admit_tool` refuse with
+    /// [`AdmissionFailure::Maintenance`] after the readiness check, before any limiter or ledger write.
+    pub maintenance: bool,
 }
 
 /// What an [`AdmissionService`] runs on.
@@ -1188,6 +1198,7 @@ where
         plan: ToolCallPlan,
     ) -> Result<Pending, AdmissionFailure> {
         let snap = self.ready(p, &Action::Mcp)?;
+        self.refuse_in_maintenance()?;
         let (org, team) = chain(&snap, p)?;
         let server = tool_server(&snap, org, plan.server)?;
         check_tool_plan(shape, &plan)?;
@@ -1251,6 +1262,7 @@ where
         session: Option<&SessionLimits>,
     ) -> Result<Pending, AdmissionFailure> {
         let snap = self.ready(p, &Action::Inference)?;
+        self.refuse_in_maintenance()?;
         let (org, team) = chain(&snap, p)?;
         if let Some(session) = session {
             self.count_iteration(p, session).await?;
@@ -1909,6 +1921,15 @@ where
             );
         }
         release_limits(&*self.limiter, &self.local, &t.limited, &t.token, counted).await;
+    }
+
+    /// Maintenance mode refuses every admission that would create an operation; the lightweight
+    /// gate and the settlement of work in flight are not admissions and stay open.
+    fn refuse_in_maintenance(&self) -> Result<(), AdmissionFailure> {
+        if self.cfg.maintenance {
+            return Err(AdmissionFailure::Maintenance);
+        }
+        Ok(())
     }
 
     /// The snapshot, once it is admissible and `p` may take `action` (`authorize`, the second

@@ -460,6 +460,7 @@ impl Stack {
             config_deadline: DEADLINE,
             fail_open: s.fail_open,
             per_scope_headers: true,
+            maintenance: false,
         };
         let licensing = LicenseKit::new(&fx.h.pools, &fx.h.pool, fx.h.root.clone());
         if s.licensed {
@@ -2843,6 +2844,54 @@ async fn stale_snapshot_is_not_ready() {
             AdmissionFailure::NotReady
         );
         assert_eq!(s.operations().await, 0);
+        s.close().await;
+    })
+    .await;
+}
+
+/// Maintenance mode refuses every admission with `Maintenance` before an operation exists, while
+/// the lightweight gate stays open and a ticket admitted before the switch still settles.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn maintenance_refuses_admission_and_still_settles_work_in_flight() {
+    bounded(async {
+        let s = Stack::open("adm_maintenance", Setup::default()).await;
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        assert_eq!(s.operations().await, 1);
+
+        let paused = s.service_with(AdmissionConfig {
+            maintenance: true,
+            ..s.cfg
+        });
+        assert_eq!(
+            paused
+                .admit(&p, AdmissionShape::CALL, s.plan(None))
+                .await
+                .unwrap_err(),
+            AdmissionFailure::Maintenance
+        );
+        paused.gate(&p, AdmissionShape::CALL).await.unwrap();
+        assert_eq!(
+            s.operations().await,
+            1,
+            "a refused admission wrote an operation"
+        );
+
+        let settled = paused.settle(t, vec![s.item(op, "0.01")], 0).await.unwrap();
+        assert!(matches!(
+            settled.items[0].outcome,
+            SettleOutcome::Applied { .. }
+        ));
+        assert_eq!(s.state(op).await, "settled");
         s.close().await;
     })
     .await;

@@ -246,6 +246,10 @@ pg_failover_rto = "120s"
 # many operations one statement claims.
 recovery_interval = "60s"
 recovery_batch = 100
+# Maintenance mode for an out-of-band point-in-time restore: new billable calls get 503
+# `maintenance`, recovery is paused and /health/ready reports `maintenance`; in-flight settlements
+# finish and the management plane keeps serving. Billing imports run only in this mode.
+maintenance = false
 # UTC days a fixed-cost (PTU) accrual reaches back, for the daily job's retries and the ledger's
 # accrual window alike. One more day than this must stay shorter than the archive fence age,
 # 2 × lease_ttl + retention.reconciliation_sla.

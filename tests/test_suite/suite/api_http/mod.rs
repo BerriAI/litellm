@@ -812,10 +812,17 @@ fn ready_status_names_match_the_wire_contract() {
         ReadyStatus::Ready,
         ReadyStatus::NotReady,
         ReadyStatus::ShuttingDown,
+        ReadyStatus::Maintenance,
     ]
     .map(ReadyStatus::as_str);
     assert_eq!(
         names.into_iter().collect::<BTreeSet<_>>(),
-        BTreeSet::from(["starting", "ready", "not_ready", "shutting_down"])
+        BTreeSet::from([
+            "starting",
+            "ready",
+            "not_ready",
+            "shutting_down",
+            "maintenance"
+        ])
     );
 }
