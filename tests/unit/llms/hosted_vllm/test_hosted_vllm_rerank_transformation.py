@@ -149,11 +149,11 @@ class TestHostedVLLMRerankTransform:
         assert completion_cost == 0.0
 
     @pytest.mark.parametrize("total_tokens", [0, 42, 1000])
-    @pytest.mark.parametrize("price_per_token", [0.0, 0.00005])
     @pytest.mark.parametrize("price_per_query", [None, 0.002])
     def test_transformed_response_uses_token_price_when_configured(
-        self, total_tokens: int, price_per_token: float, price_per_query: float | None
+        self, total_tokens: int, price_per_query: float | None
     ) -> None:
+        price_per_token: Final = 0.00005
         response: Final = self.config._transform_response(
             {"results": [{"index": 0, "relevance_score": 0.9}], "usage": {"total_tokens": total_tokens}}
         )
@@ -167,8 +167,11 @@ class TestHostedVLLMRerankTransform:
         assert prompt_cost == pytest.approx(price_per_token * total_tokens)
         assert completion_cost == 0.0
 
-    def test_transformed_response_falls_back_to_query_price_when_token_price_is_none(self) -> None:
-        price_per_query: Final = 0.002
+    @pytest.mark.parametrize("price_per_token", [None, 0.0])
+    @pytest.mark.parametrize(("price_per_query", "expected_cost"), [(None, 0.0), (0.0, 0.0), (0.002, 0.002)])
+    def test_transformed_response_falls_back_to_query_price_without_a_token_price(
+        self, price_per_token: float | None, price_per_query: float | None, expected_cost: float
+    ) -> None:
         response: Final = self.config._transform_response(
             {"results": [{"index": 0, "relevance_score": 0.9}], "usage": {"total_tokens": 42}}
         )
@@ -176,10 +179,10 @@ class TestHostedVLLMRerankTransform:
         prompt_cost, completion_cost = self.config.calculate_rerank_cost(
             model=self.model,
             billed_units=response.meta["billed_units"],
-            model_info={"input_cost_per_token": None, "input_cost_per_query": price_per_query},
+            model_info={"input_cost_per_token": price_per_token, "input_cost_per_query": price_per_query},
         )
 
-        assert prompt_cost == pytest.approx(price_per_query)
+        assert prompt_cost == pytest.approx(expected_cost)
         assert completion_cost == 0.0
 
     def test_transform_response_missing_results(self):

@@ -10578,7 +10578,8 @@ def test_a_nested_base_model_with_its_own_cost_map_row_keeps_that_rows_price(
         ("per-query-unset-token", {"input_cost_per_query": 0.002, "input_cost_per_token": None}, 0.002),
         ("per-token", {"input_cost_per_token": 0.00005}, 42 * 0.00005),
         ("both", {"input_cost_per_query": 0.002, "input_cost_per_token": 0.00005}, 42 * 0.00005),
-        ("free-tokens", {"input_cost_per_query": 0.002, "input_cost_per_token": 0.0}, 0.0),
+        ("free-tokens", {"input_cost_per_query": 0.002, "input_cost_per_token": 0.0}, 0.002),
+        ("free-everything", {"input_cost_per_query": 0.0, "input_cost_per_token": 0.0}, 0.0),
     ],
 )
 def test_hosted_vllm_rerank_cost_preserves_configured_pricing_mode(
