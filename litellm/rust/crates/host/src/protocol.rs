@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-pub use litellm_coroutine::{Abandoned, Answer, Reply, reply};
+pub use litellm_coroutine::{Abandoned, PendingReply, Reply, reply};
 
 use crate::interceptors::{RawResponse, RequestContext, RetriedRequest, WireRequest};
 

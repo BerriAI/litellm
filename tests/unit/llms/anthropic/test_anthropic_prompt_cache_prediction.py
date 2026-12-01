@@ -737,6 +737,35 @@ def test_native_baseline_body_drops_a_non_numeric_budget_without_logging_a_drop(
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
+def test_native_baseline_body_drops_an_unmatched_advisor_block_without_logging_a_drop(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    request: Final = {
+        "model": "claude-opus-5",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2", "content": "advice"},
+                    {"type": "text", "text": "ok"},
+                ],
+            },
+            {"role": "user", "content": "go on"},
+        ],
+    }
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        body: Final = prepare_native_baseline_body(request, "anthropic/claude-opus-5")
+
+    assert body is not None
+    assert body["messages"][1]["content"] == [{"type": "text", "text": "ok"}]
+    assert [record.getMessage() for record in caplog.records if "Dropping" in record.getMessage()] == []
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
 def test_native_baseline_body_leaves_out_a_listed_sampling_param_the_model_does_not_support(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

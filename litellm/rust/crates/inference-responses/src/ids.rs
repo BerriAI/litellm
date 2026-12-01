@@ -124,8 +124,8 @@ pub fn restore_input(input: &mut Value) {
 pub fn response_id(scope: &IdScope, id: &str) -> String {
     let assembled = format!(
         "litellm:custom_llm_provider:{};model_id:{};response_id:{id}",
-        python_str(scope.provider.as_deref()),
-        python_str(scope.model_id.as_deref()),
+        scope.provider.as_deref().unwrap_or("None"),
+        scope.model_id.as_deref().unwrap_or("None"),
     );
     format!("{RESPONSE_PREFIX}{}", LENIENT.encode(assembled))
 }
@@ -265,10 +265,6 @@ fn encode_container_field(item: &mut Map<String, Value>, scope: &IdScope) {
     {
         *id = container_id(scope, id);
     }
-}
-
-fn python_str(value: Option<&str>) -> &str {
-    value.unwrap_or("None")
 }
 
 fn padded(value: &str) -> String {

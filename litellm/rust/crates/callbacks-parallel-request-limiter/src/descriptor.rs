@@ -1,4 +1,4 @@
-use litellm_python_compat::truthy::json_truthy;
+use litellm_python_compat::{scalar::value_type_name, truthy::json_truthy};
 use litellm_redis_store::rate_limits::Scope;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -98,7 +98,7 @@ fn int_value<E: serde::de::Error>(value: Value) -> Result<i64, E> {
         }
         other => Err(E::custom(format!(
             "{INT_ARGUMENT}'{}'",
-            crate::python::type_name(&other)
+            value_type_name(&other)
         ))),
     }
 }
@@ -128,27 +128,11 @@ fn truthy_int<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>,
 }
 
 pub(crate) fn python_text(value: &Value) -> Option<String> {
-    if let Some(found) = crate::python::stringified(value) {
-        return Some(found.text.to_owned());
+    match value {
+        Value::Array(_) => None,
+        Value::Object(_) if crate::python::stringified(value).is_none() => None,
+        _ => Some(crate::python::python_str(value)),
     }
-    Some(match value {
-        Value::String(text) => text.clone(),
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::Number(number) => match number.as_f64() {
-            Some(float)
-                if !number.is_i64()
-                    && !number.is_u64()
-                    && float.fract() == 0.0
-                    && float.abs() < 1e16 =>
-            {
-                format!("{float:.1}")
-            }
-            _ => number.to_string(),
-        },
-        Value::Array(_) | Value::Object(_) => return None,
-    })
 }
 
 fn python_str<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {

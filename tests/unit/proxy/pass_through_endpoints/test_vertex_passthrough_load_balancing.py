@@ -1,4 +1,5 @@
 import asyncio
+import random
 from collections.abc import Awaitable, Callable
 from typing import Final
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -222,12 +223,17 @@ def test_get_available_deployment_for_pass_through_load_balancing():
 
     # Call multiple times and track selected deployments
     selections = {"project-1": 0, "project-2": 0}
-    for _ in range(100):
-        deployment = router.get_available_deployment_for_pass_through(
-            model="gemini-pro"
-        )
-        project = deployment["litellm_params"]["vertex_project"]
-        selections[project] += 1
+    random_state = random.getstate()
+    random.seed(2025)
+    try:
+        for _ in range(100):
+            deployment = router.get_available_deployment_for_pass_through(
+                model="gemini-pro"
+            )
+            project = deployment["litellm_params"]["vertex_project"]
+            selections[project] += 1
+    finally:
+        random.setstate(random_state)
 
     # Due to rpm weight, project-2 should be selected more times
     assert selections["project-2"] > selections["project-1"]

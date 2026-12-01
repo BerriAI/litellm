@@ -1,6 +1,6 @@
 //! A callback's turn when the proxy answers its host calls, as `callbacks-python` runs one with
 //! Python behind it: the callback's hosted handler runs as a coroutine, and each host call it
-//! yields is answered by the gateway's [`Answers`] for it before the handler resumes.
+//! yields is answered by the gateway's [`HostCallHandler`] for it before the handler resumes.
 
 use std::sync::Arc;
 
@@ -13,16 +13,16 @@ use litellm_coroutine::CoroutineState;
 use serde_json::Value;
 
 /// What answers a callback's host calls, by the call's name and its request.
-pub trait Answers: Send + Sync + 'static {
-    fn answer(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply>;
+pub trait HostCallHandler: Send + Sync + 'static {
+    fn handle(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply>;
 }
 
-/// `callback`'s handler on `input`, each host call it makes answered by `answers`.
+/// `callback`'s handler on `input`, each host call it makes answered by `handler`.
 pub(crate) async fn turn(
     callback: Arc<dyn ErasedCallback>,
     input: HookInput,
     state: Option<RequestState>,
-    answers: &dyn Answers,
+    handler: &dyn HostCallHandler,
 ) -> HookOutput {
     let mut body =
         hosted(
@@ -34,7 +34,7 @@ pub(crate) async fn turn(
                 call,
                 request,
                 reply,
-            })) => reply.send(answers.answer(call, request).await),
+            })) => reply.send(handler.handle(call, request).await),
             Ok(CoroutineState::Complete(output)) => return output,
             Err(error) => return Err(CallbackError::Failed(error.to_string())),
         }
@@ -104,8 +104,8 @@ mod tests {
 
     struct ByKey;
 
-    impl Answers for ByKey {
-        fn answer(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply> {
+    impl HostCallHandler for ByKey {
+        fn handle(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply> {
             Box::pin(async move {
                 match (call, request["key"].as_str()) {
                     ("spend", Some("a")) => Ok(json!(1.5)),
@@ -118,8 +118,8 @@ mod tests {
 
     struct Refusing;
 
-    impl Answers for Refusing {
-        fn answer(&self, call: &'static str, _: Value) -> BoxFuture<'_, HostReply> {
+    impl HostCallHandler for Refusing {
+        fn handle(&self, call: &'static str, _: Value) -> BoxFuture<'_, HostReply> {
             Box::pin(async move { Err(HostFault::Malformed(format!("no {call}"))) })
         }
     }

@@ -1,6 +1,7 @@
-use litellm_python_compat::truthy::json_truthy;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+
+use crate::python::{python_str, truthy};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ArithmeticError {
@@ -42,26 +43,6 @@ pub struct AuthFacts {
 pub struct AuthDescriptors {
     pub leading: Vec<Value>,
     pub organization: Vec<Value>,
-}
-
-fn truthy(value: &Value) -> bool {
-    if let Some(found) = crate::python::stringified(value) {
-        return found.truthy;
-    }
-    json_truthy(value)
-}
-
-fn python_str(value: &Value) -> String {
-    if let Some(found) = crate::python::stringified(value) {
-        return found.text.to_owned();
-    }
-    match value {
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
 }
 
 pub fn throttled_limit(limit: &Value, pct: Option<f64>) -> Result<Value, ArithmeticError> {

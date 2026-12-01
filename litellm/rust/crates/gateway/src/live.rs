@@ -139,7 +139,7 @@ mod tests {
     use super::*;
 
     /// A native app that answers every request with its own `name`, once `release` has a permit.
-    fn answering(
+    fn serving(
         name: &'static str,
         release: Arc<Semaphore>,
     ) -> impl Service<Request, Response = Response, Error = Infallible, Future: Send + 'static>
@@ -180,11 +180,7 @@ mod tests {
             &config,
             vec![(model.to_owned(), Ok(LlmProviders::Anthropic))],
         );
-        Served::new(
-            state,
-            Some(Arc::new(admit)),
-            answering(name, release.clone()),
-        )
+        Served::new(state, Some(Arc::new(admit)), serving(name, release.clone()))
     }
 
     fn asking_for(model: &str) -> Request {
@@ -196,7 +192,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn answered_by(response: Response) -> String {
+    async fn served_by(response: Response) -> String {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -220,7 +216,7 @@ mod tests {
         swapped_to(&live, served("after", "sonnet", &released).await).await;
         let response = live.clone().native().oneshot(admitted).await.unwrap();
 
-        assert_eq!(answered_by(response).await, "before");
+        assert_eq!(served_by(response).await, "before");
     }
 
     #[rstest]
@@ -251,7 +247,7 @@ mod tests {
         let admitted = live.clone().admitted(asking_for("sonnet")).await.unwrap();
         let response = live.clone().native().oneshot(admitted).await.unwrap();
 
-        assert_eq!(answered_by(response).await, "after");
+        assert_eq!(served_by(response).await, "after");
     }
 
     #[rstest]
@@ -272,7 +268,7 @@ mod tests {
         let before = in_flight.await.unwrap().unwrap();
 
         assert_eq!(
-            (answered_by(before).await, answered_by(after).await),
+            (served_by(before).await, served_by(after).await),
             ("before".to_owned(), "after".to_owned())
         );
     }
@@ -291,7 +287,7 @@ mod tests {
         let response = live.clone().native().oneshot(admitted).await.unwrap();
 
         assert_eq!(
-            (failed.err(), answered_by(response).await.as_str()),
+            (failed.err(), served_by(response).await.as_str()),
             (Some("unbuildable"), "before")
         );
     }
@@ -304,7 +300,7 @@ mod tests {
             .oneshot(asking_for("claude"))
             .await
             .unwrap();
-        answered_by(response).await
+        served_by(response).await
     }
 
     /// A swap built from the current [`Served`], whose native app answers with the name of the

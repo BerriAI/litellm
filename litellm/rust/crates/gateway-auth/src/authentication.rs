@@ -616,7 +616,7 @@ MC4CAQAwBQYDK2VwBCIEIEjkuYWkj6THWjxVRFL36QT1XS2a1KjdV89JMvLev7r2
     async fn a_request_is_answered_by_the_path_the_plan_picks(
         #[case] general: GeneralSettings,
         #[case] premium: bool,
-        #[case] answered: &str,
+        #[case] expected: &str,
     ) {
         let auth = authenticator(DecliningHost::default(), general, premium);
         let token = Credential::Token(SecretValue::from(admin_jwt()));
@@ -631,7 +631,7 @@ MC4CAQAwBQYDK2VwBCIEIEjkuYWkj6THWjxVRFL36QT1XS2a1KjdV89JMvLev7r2
             .await
             .unwrap_err();
 
-        assert_eq!(<&'static str>::from(error), answered);
+        assert_eq!(<&'static str>::from(error), expected);
     }
 
     /// [`jwt_auth`] with the admin scope mapped to the model `claude` and scope mappings enforced.
@@ -699,9 +699,9 @@ MC4CAQAwBQYDK2VwBCIEIEjkuYWkj6THWjxVRFL36QT1XS2a1KjdV89JMvLev7r2
         let auth = authenticator(host, scoped_to_claude(), true);
         let token = Credential::Token(SecretValue::from(admin_jwt()));
 
-        let answered = auth.authenticate(&token, &messages_request(), model).await;
+        let outcome = auth.authenticate(&token, &messages_request(), model).await;
 
-        assert_eq!(answered.err().map(<&'static str>::from), refused);
+        assert_eq!(outcome.err().map(<&'static str>::from), refused);
     }
 
     #[tokio::test]

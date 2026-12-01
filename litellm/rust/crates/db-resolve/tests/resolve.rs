@@ -269,7 +269,7 @@ async fn tls_settings_are_read_in_both_dialects(
 #[case::server_offers(b'S', SslMode::VerifyFull)]
 #[tokio::test]
 async fn strict_tls_under_prefer_asks_the_server_once(
-    #[case] answer: u8,
+    #[case] reply_byte: u8,
     #[case] ssl_mode: SslMode,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -278,7 +278,7 @@ async fn strict_tls_under_prefer_asks_the_server_once(
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = [0u8; 8];
         stream.read_exact(&mut request).await.unwrap();
-        stream.write_all(&[answer]).await.unwrap();
+        stream.write_all(&[reply_byte]).await.unwrap();
         request
     });
 
