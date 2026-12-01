@@ -2957,7 +2957,7 @@ async def test_token_exchange_relays_a_mint_refusal(failure, status, error):
 
 
 @pytest.mark.asyncio
-async def test_connect_flow_retains_step_up_scope_until_the_vendor_grants_it():
+async def test_connect_flow_retains_step_up_scope_until_the_vendor_grants_it() -> None:
     from unittest.mock import AsyncMock, patch
 
     client_id = (await _register([REDIRECT_URI]))["client_id"]
@@ -3021,7 +3021,7 @@ async def test_aggregate_step_up_rejects_malformed_permissions(scope):
 
 
 @pytest.mark.asyncio
-async def test_step_up_validates_every_target_before_credential_reads_and_preserves_each_grant():
+async def test_step_up_validates_every_target_before_credential_reads_and_preserves_each_grant() -> None:
     from unittest.mock import AsyncMock, patch
 
     from litellm.proxy._experimental.mcp_server.oauth_utils import encode_upstream_scope

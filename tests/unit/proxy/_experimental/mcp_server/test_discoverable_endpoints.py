@@ -14763,7 +14763,7 @@ async def test_token_route_preserves_saved_cimd_grant_after_origin_change(
         cimd_client_id=identity,
     )
 
-    async def saved_row(**kwargs):
+    async def saved_row(**kwargs: object) -> SimpleNamespace:
         credential_b64: Final[str] = (
             table.update_many.await_args.kwargs["data"]["credential_b64"]
             if table.update_many.await_count
@@ -14951,13 +14951,13 @@ async def test_managed_authorize_retains_the_previous_grant_except_for_a_wildcar
     ],
 )
 async def test_managed_code_exchange_preserves_requested_scope_only_when_omitted(
-    jwt_oauth_identity,
-    monkeypatch,
-    respx_mock,
-    server_scopes,
-    returned_scope,
-    expected,
-):
+    jwt_oauth_identity: tuple["JWTHandler", "RSAPrivateKey"],
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: "MockRouter",
+    server_scopes: list[str] | None,
+    returned_scope: str | None,
+    expected: list[str],
+) -> None:
     from http.cookies import SimpleCookie
     from urllib.parse import parse_qs, urlsplit
 
@@ -15020,8 +15020,8 @@ async def test_managed_code_exchange_preserves_requested_scope_only_when_omitted
 @pytest.mark.asyncio
 @pytest.mark.parametrize("advertised, expected", [(True, "tools.read offline_access"), (False, "tools.read")])
 async def test_managed_authorize_requests_only_selected_scope_and_supported_refresh_access(
-    monkeypatch, advertised, expected
-):
+    monkeypatch: pytest.MonkeyPatch, advertised: bool, expected: str
+) -> None:
     from urllib.parse import parse_qs, urlsplit
 
     from mcp.shared.auth import OAuthMetadata
@@ -15366,8 +15366,14 @@ async def test_managed_scope_code_cannot_cross_oauth_boundaries(jwt_oauth_identi
     ],
 )
 async def test_managed_refresh_retains_only_the_actual_grant(
-    jwt_oauth_identity, monkeypatch, respx_mock, server_scopes, scope, requested_scope, expected
-):
+    jwt_oauth_identity: tuple["JWTHandler", "RSAPrivateKey"],
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: "MockRouter",
+    server_scopes: list[str] | None,
+    scope: str | None,
+    requested_scope: str | None,
+    expected: list[str],
+) -> None:
     from types import SimpleNamespace
 
     from litellm.proxy import proxy_server
@@ -15437,7 +15443,9 @@ async def test_managed_refresh_retains_only_the_actual_grant(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("per_server_relay", [False, True])
-async def test_managed_resource_metadata_excludes_refresh_permission(monkeypatch, per_server_relay):
+async def test_managed_resource_metadata_excludes_refresh_permission(
+    monkeypatch: pytest.MonkeyPatch, per_server_relay: bool
+) -> None:
     from litellm.proxy._experimental.mcp_server import discoverable_endpoints as endpoints
     from litellm.proxy._experimental.mcp_server.mcp_server_manager import global_mcp_server_manager
 
