@@ -60,7 +60,14 @@ async fn permissions_equal_permissions_of_for_every_role() {
 
     let plain = rig.browser_with("plain@example.test", None, false).await;
     let me = body_json(plain.get("/admin/v1/me").send(&rig.app).await).await;
-    assert!(names(&me).is_empty(), "a user without a role holds no permission");
+    assert_eq!(
+        names(&me),
+        BTreeSet::from([
+            "provider_connections:read".to_owned(),
+            "provider_connections:write".to_owned()
+        ]),
+        "a user without a role holds only the personal rights"
+    );
 }
 
 #[tokio::test]
