@@ -2,6 +2,7 @@ import asyncio
 import gzip
 import os
 import time
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Final
 
@@ -30,13 +31,9 @@ from litellm.types.integrations.datadog_metrics import (
 from litellm.types.utils import StandardLoggingPayload
 
 
-class _RequestMetadata(TypedDict, total=False, extra_items=object):
-    litellm_received_at: ReadOnly[object]
-
-
 class _LitellmParams(TypedDict, total=False, extra_items=object):
-    metadata: ReadOnly[_RequestMetadata | None]
-    litellm_metadata: ReadOnly[_RequestMetadata | None]
+    metadata: ReadOnly[Mapping[str, object] | None]
+    litellm_metadata: ReadOnly[Mapping[str, object] | None]
 
 
 def _proxy_received_at(litellm_params: _LitellmParams) -> datetime | None:
