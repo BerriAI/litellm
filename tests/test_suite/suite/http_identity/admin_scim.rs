@@ -321,3 +321,52 @@ async fn scim_token_rotation_issues_a_successor_once() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn scim_token_plaintext_is_in_the_creating_response_only() {
+    bounded(async {
+        let rig = AdminRig::new("admin_scim_plaintext_once").await;
+        rig.bootstrap().await;
+        let provider = scim_provider(&rig, None, "plaintext-directory").await;
+        let tokens = format!("/admin/v1/identity-providers/{provider}/scim-tokens");
+
+        let unlicensed = rig
+            .key(Method::POST, &tokens)
+            .header("idempotency-key", &idem())
+            .json(&json!({}))
+            .send(&rig.app)
+            .await;
+        assert_eq!(unlicensed.status(), StatusCode::FORBIDDEN);
+        assert_eq!(code(&body_json(unlicensed).await), "license_required");
+
+        rig.base.grant(&["scim"]).await;
+        let key = idem();
+        let created = rig
+            .key(Method::POST, &tokens)
+            .header("idempotency-key", &key)
+            .json(&json!({"ttl_seconds": 3600}))
+            .send(&rig.app)
+            .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = body_json(created).await;
+        let secret = token_of(&created);
+        assert!(secret.starts_with("scim-"));
+
+        let listed = rig.key(Method::GET, &tokens).send(&rig.app).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        assert!(!body_json(listed).await.to_string().contains(&secret));
+
+        let replay = rig
+            .key(Method::POST, &tokens)
+            .header("idempotency-key", &key)
+            .json(&json!({"ttl_seconds": 3600}))
+            .send(&rig.app)
+            .await;
+        assert_eq!(replay.status(), StatusCode::CONFLICT);
+        let replay = body_json(replay).await;
+        assert_eq!(code(&replay), "secret_already_issued");
+        assert!(!replay.to_string().contains(&secret));
+    })
+    .await;
+}

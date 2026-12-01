@@ -1,0 +1,70 @@
+import type { PageSpec } from '../kit/types';
+import { body, form, id, list, remove, setting, unavailable, upload } from './helpers';
+
+const AGENTS = '/admin/v1/agents';
+const SEARCH = '/admin/v1/search-tools';
+
+/** Platform feature pages: agents, memory, skills, workflows, search tools, hub, branding. The
+ * telemetry, moyai and playground pages are components of their own (see `registry`). */
+export const platformSpecs: Readonly<Record<string, PageSpec>> = {
+  agents: {
+    registry_crud: list(AGENTS, {
+      create: { method: 'POST', path: AGENTS, needs: 'agents:write', fields: [body] },
+      rowActions: [remove(`${AGENTS}/{id}`, 'agents:write')],
+    }),
+    agent_card_discovery: form('discover', { method: 'POST', path: `${AGENTS}/discover`, needs: 'agents:write', fields: [body] }),
+    identity_providers: unavailable('/admin/v1/agents/{id}/identity-providers'),
+    kill_switch: form('kill_switch', {
+      method: 'POST',
+      path: `${AGENTS}/{id}/kill-switch`,
+      needs: 'agents:write',
+      fields: [id, body],
+    }),
+    make_public: form('make_public', {
+      method: 'POST',
+      path: `${AGENTS}/{id}/make-public`,
+      needs: 'agents:make_public',
+      fields: [id, body],
+    }),
+    agent_keys: unavailable('/admin/v1/keys?owner_agent={id}'),
+    agent_spend: unavailable('/admin/v1/spend?agent={id}'),
+  },
+  memory: {
+    list_edit_delete_by_user_and_team: unavailable('/admin/v1/memories'),
+  },
+  skills: {
+    plugin_marketplace_register_toggle_delete: unavailable('/admin/v1/claude-code-plugins'),
+    hosted_skills: unavailable('/admin/v1/skills'),
+  },
+  workflows: {
+    runs_list_detail_events_messages: unavailable('/admin/v1/workflows/runs'),
+  },
+  'search-tools': {
+    crud: list(SEARCH, {
+      create: { method: 'POST', path: SEARCH, needs: 'search_tools:write', fields: [body] },
+      rowActions: [remove(`${SEARCH}/{id}`, 'search_tools:write')],
+    }),
+    providers_list: list(`${SEARCH}/providers`),
+    connection_test: form('test', {
+      method: 'POST',
+      path: `${SEARCH}/{id}/test-connection`,
+      needs: 'search_tools:test',
+      fields: [id],
+    }),
+  },
+  'model-hub-table': {
+    visibility_toggles_for_groups_agents_servers: [
+      setting('/admin/v1/hub-settings', { value: 'value', needs: 'settings:write' }),
+      unavailable('/admin/v1/model-groups/{id}/visibility'),
+    ],
+    useful_links_and_intro: setting('/admin/v1/hub-settings', { value: 'value', needs: 'settings:write' }),
+    claude_code_plugin_toggle: unavailable('/admin/v1/claude-code-plugins/{id}'),
+  },
+  'ui-theme': {
+    theme_color_logo_favicon: [
+      setting('/admin/v1/ui-settings', { value: 'value', needs: 'ui_settings:write', widens: 'ui_customization' }),
+      upload('/admin/v1/ui-settings/logo', { needs: 'ui_settings:write', widens: 'ui_customization' }),
+      upload('/admin/v1/ui-settings/favicon', { needs: 'ui_settings:write', widens: 'ui_customization' }),
+    ],
+  },
+};
