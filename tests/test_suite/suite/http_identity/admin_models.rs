@@ -1218,3 +1218,65 @@ fn legacy_model_and_credential_route_parity() {
         }
     }
 }
+
+/// Both routes that write the routing defaults run the same check: a fallback must name a live
+/// global group.
+#[tokio::test]
+async fn settings_route_checks_routing_defaults_like_the_dedicated_route() {
+    let rig = AdminRig::new("models_http_defaults_check").await;
+    let c = cast(&rig).await;
+    let private = id(&post(
+        &rig,
+        &c.platform,
+        "/admin/v1/model-groups",
+        &group_body(Some(&c.org), "private"),
+    )
+    .await);
+    let global = id(&post(
+        &rig,
+        &c.platform,
+        "/admin/v1/model-groups",
+        &group_body(None, "global"),
+    )
+    .await);
+    let with = |group: &str| json!({"fallbacks": {"generic": [group]}});
+    for (method, uri) in [
+        (Method::PUT, "/admin/v1/settings/routing-defaults"),
+        (Method::PUT, "/admin/v1/routing-defaults"),
+    ] {
+        let refused = call(
+            &rig,
+            &c.platform,
+            method.clone(),
+            uri,
+            Some(&with(&private)),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (refused.status, code(&refused.body)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
+            "{uri}"
+        );
+        let unknown = call(
+            &rig,
+            &c.platform,
+            method,
+            uri,
+            Some(&with(&ulid::Ulid::new().to_string())),
+            None,
+        )
+        .await;
+        assert_eq!(unknown.status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}");
+    }
+    let ok = call(
+        &rig,
+        &c.platform,
+        Method::PUT,
+        "/admin/v1/settings/routing-defaults",
+        Some(&with(&global)),
+        None,
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::OK);
+}

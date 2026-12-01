@@ -449,7 +449,10 @@ pub(crate) async fn build(
         UlidGen,
         gate.clone(),
         cfg.retention.body_retention_cap_days,
-    ));
+    )
+    .with_global_groups(Arc::new(
+        litellm_infra_postgres::admin_models::PgModelAdminRepo::new(parts.pools),
+    )));
     let settings_routes =
         admin::settings::router(admin_auth.clone(), Arc::clone(&settings), edge.clone())
             .merge(admin::settings::public_router(settings));

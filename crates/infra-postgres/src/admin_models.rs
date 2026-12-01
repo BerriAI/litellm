@@ -806,3 +806,25 @@ impl CredentialAdminRepo for PgModelAdminRepo {
             .collect())
     }
 }
+
+impl litellm_ports::admin::GlobalGroups for PgModelAdminRepo {
+    fn ids(
+        &self,
+    ) -> futures_util::future::BoxFuture<
+        '_,
+        Result<std::collections::BTreeSet<ModelGroupId>, ModelRepoError>,
+    > {
+        Box::pin(async move {
+            let rows = sqlx::query_scalar!(
+                "SELECT id FROM model_groups WHERE deleted_at IS NULL AND owner_org IS NULL"
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+            Ok(rows
+                .into_iter()
+                .map(|id| ModelGroupId::new(from_uuid(id)))
+                .collect())
+        })
+    }
+}

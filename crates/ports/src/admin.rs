@@ -308,3 +308,10 @@ pub trait ProviderDirectory: Send + Sync {
     /// Every provider with its aliases, ordered by id.
     fn providers(&self) -> Vec<ProviderEntry>;
 }
+
+/// The live global model groups: what the global routing defaults may name.
+pub trait GlobalGroups: Send + Sync {
+    fn ids(
+        &self,
+    ) -> BoxFuture<'_, Result<std::collections::BTreeSet<ModelGroupId>, ModelRepoError>>;
+}
