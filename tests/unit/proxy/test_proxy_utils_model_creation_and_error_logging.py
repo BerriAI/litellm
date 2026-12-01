@@ -3593,6 +3593,55 @@ def test_a_failure_bills_the_cost_map_rate_under_the_provider_its_deployment_dec
     assert lifted["response_cost"] == pytest.approx(lifted["combined_usage_object"].prompt_tokens * 0.25)
 
 
+@pytest.mark.parametrize(
+    ("model_name", "deployment_model", "logged_model", "model_group"),
+    [
+        ("team-chat", "pricing-provider-chat", "team-chat", None),
+        ("team-chat", "openai/pricing-provider-chat", "team-chat", None),
+        ("*", "openai/*", "pricing-provider-chat", "pricing-provider-chat"),
+        ("*", "openai/*", "pricing-provider-chat", "another-group"),
+    ],
+)
+def test_a_failure_bills_the_cost_map_rate_of_the_deployments_pricing_provider(
+    monkeypatch: pytest.MonkeyPatch, model_name: str, deployment_model: str, logged_model: str, model_group: str | None
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "baseten/pricing-provider-chat",
+        {"litellm_provider": "baseten", "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {
+                    "model": deployment_model,
+                    "custom_llm_provider": "openai",
+                    "api_base": "https://inference.baseten.co/v1",
+                    "api_key": "fake",
+                },
+                "model_info": {"id": "dep-pricing-provider", "pricing_provider": "baseten"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    model_info: Final = {"id": "dep-pricing-provider", "pricing_provider": "baseten"}
+    logging_obj: Final = _dispatched_failure_logging_obj(
+        logged_model,
+        get_litellm_params(
+            metadata={"model_info": model_info, **({"model_group": model_group} if model_group is not None else {})}
+        ),
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    assert lifted["response_cost"] == pytest.approx(lifted["combined_usage_object"].prompt_tokens * 0.25)
+
+
 @pytest.mark.parametrize("model_group", ["team-chat", "api-base-provider-chat"])
 def test_a_failure_bills_the_cost_map_rate_under_the_provider_its_deployment_api_base_resolves(
     monkeypatch: pytest.MonkeyPatch, model_group: str
