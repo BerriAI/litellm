@@ -103,6 +103,15 @@ describe("memberIdsWithoutEmail", () => {
 
     expect(memberIdsWithoutEmail(members)).toEqual(["bob", "carol", "dave"]);
   });
+
+  it("leaves out the default proxy admin, who never gets a key from this action", () => {
+    const members = [
+      { user_id: "default_user_id", user_email: null },
+      { user_id: "bob", user_email: null },
+    ];
+
+    expect(memberIdsWithoutEmail(members)).toEqual(["bob"]);
+  });
 });
 
 describe("keysNotEmailed", () => {

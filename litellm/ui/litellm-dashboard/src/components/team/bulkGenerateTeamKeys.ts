@@ -1,4 +1,5 @@
 import Papa from "papaparse";
+import { DEFAULT_PROXY_ADMIN_USER_ID } from "@/utils/sentinels";
 import type {
   BulkGenerateTeamKeysRequest,
   BulkGenerateTeamKeysResponse,
@@ -61,7 +62,9 @@ export const memberIdsWithoutEmail = (
   members: readonly { user_id: string | null; user_email?: string | null }[],
 ): string[] =>
   members.flatMap((member) =>
-    member.user_id !== null && (member.user_email ?? "").trim() === "" ? [member.user_id] : [],
+    member.user_id !== null && member.user_id !== DEFAULT_PROXY_ADMIN_USER_ID && (member.user_email ?? "").trim() === ""
+      ? [member.user_id]
+      : [],
   );
 
 export const keysNotEmailed = (createdKeys: readonly CreatedKey[]): CreatedKey[] =>

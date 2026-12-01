@@ -1,4 +1,5 @@
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { invalidateKeyQueries } from "@/app/(dashboard)/hooks/keys/useKeys";
 import { fetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
 
@@ -13,5 +14,10 @@ export const bulkGenerateTeamKeys = async (
   return data;
 };
 
-export const useBulkGenerateTeamKeys = () =>
-  useMutation<BulkGenerateTeamKeysResponse, Error, BulkGenerateTeamKeysRequest>({ mutationFn: bulkGenerateTeamKeys });
+export const useBulkGenerateTeamKeys = () => {
+  const queryClient = useQueryClient();
+  return useMutation<BulkGenerateTeamKeysResponse, Error, BulkGenerateTeamKeysRequest>({
+    mutationFn: bulkGenerateTeamKeys,
+    onSettled: () => invalidateKeyQueries(queryClient),
+  });
+};

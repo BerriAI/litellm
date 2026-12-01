@@ -1,7 +1,8 @@
 import { fireEvent, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { renderWithProviders } from "../../../tests/test-utils";
+import { keyKeys } from "@/app/(dashboard)/hooks/keys/useKeys";
+import { renderWithProviders, testQueryClient } from "../../../tests/test-utils";
 import BulkGenerateKeysDialog from "./BulkGenerateKeysDialog";
 
 const { POST } = vi.hoisted(() => ({ POST: vi.fn() }));
@@ -124,5 +125,26 @@ describe("BulkGenerateKeysDialog", () => {
     ).toBeInTheDocument();
     expect(onKeysCreated).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Download CSV" })).not.toBeInTheDocument();
+  });
+
+  it("marks cached key lists stale after keys are created so Virtual Keys shows them", async () => {
+    POST.mockResolvedValue({
+      data: {
+        total_requested: 1,
+        created_keys: [{ user_id: "alice", key: "sk-alice-secret", email_status: "not_requested" }],
+        skipped_members: [],
+        failed_members: [],
+        members_remaining: 0,
+      },
+    });
+    const cachedKeyList = [...keyKeys.all, "list"];
+    testQueryClient.setQueryData(cachedKeyList, { keys: [] });
+    const user = userEvent.setup();
+    renderDialog();
+
+    await user.click(screen.getByRole("button", { name: "Create keys" }));
+
+    expect(await screen.findByText("sk-alice-secret")).toBeInTheDocument();
+    expect(testQueryClient.getQueryState(cachedKeyList)?.isInvalidated).toBe(true);
   });
 });
