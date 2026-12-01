@@ -60,6 +60,7 @@ from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter, Valida
 from pydantic.fields import FieldInfo, PydanticUndefined
 from pydantic.main import IncEx
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
+from redis.exceptions import NoPermissionError, ResponseError
 from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 
 from litellm._uuid import uuid
@@ -3856,11 +3857,7 @@ async def _prepare_spend_counter_increment(
     2. If not found, reseed from the DB via `SpendCounterReseed.coalesced`.
        Falls back to the cached object's `.spend` via user_api_key_cache
        only if prisma is unavailable, since that value can lag the flusher.
-    3. Seed counter via async_increment_cache (not async_set_cache) to avoid a
-       check-then-set race: if two pods cold-start simultaneously, both may see
-       the counter as absent and seed it. Using increment means the worst case
-       is over-counting (conservative, blocks slightly early) rather than
-       under-counting (would allow overspend).
+    3. Raise the cold counter to the cached spend without adding the balance again.
     4. Increment is returned for the caller to apply via pipeline
     """
     with service_target(SPEND_COUNTERS_TARGET):
@@ -3965,7 +3962,7 @@ async def ensure_spend_counter_initialized(
             # DB unavailable - fall back to in-process cache (may be stale).
             base_spend: Final = await _get_source_cache_base_spend(source_cache_key=source_cache_key)
             if base_spend > 0:
-                await increment_spend_counter_cache(counter_key=counter_key, increment=base_spend)
+                await _seed_spend_counter_cache(counter_key=counter_key, spend=base_spend)
 
 
 _ensure_spend_counter_initialized: Final = ensure_spend_counter_initialized
@@ -4092,6 +4089,30 @@ async def increment_spend_counter_cache(counter_key: str, increment: float) -> f
 
 
 _increment_spend_counter_cache: Final = increment_spend_counter_cache
+
+
+@with_service_target(SPEND_COUNTERS_TARGET)
+async def _seed_spend_counter_cache(counter_key: str, spend: float) -> None:
+    redis_cache: Final = spend_counter_cache.redis_cache
+    if redis_cache is None:
+        memory: Final = spend_counter_cache.in_memory_cache
+        cached: Final[object] = memory.get_cache(key=counter_key)
+        if not isinstance(cached, (int, float)) or cached < spend:
+            memory.set_cache(key=counter_key, value=spend)
+        return
+
+    try:
+        await redis_cache.async_set_max(key=counter_key, value=spend)
+    except Exception as error:
+        if isinstance(error, NoPermissionError) or (
+            isinstance(error, ResponseError) and str(error).lower().startswith("unknown command 'eval'")
+        ):
+            await increment_spend_counter_cache(counter_key=counter_key, increment=spend)
+            return
+        await invalidate_spend_counter(counter_key)
+        raise
+    # Probe the charge command before batching, since EVAL can succeed during a slot migration that rejects INCRBYFLOAT.
+    await increment_spend_counter_cache(counter_key=counter_key, increment=0.0)
 
 
 @with_service_target(SPEND_COUNTERS_TARGET)

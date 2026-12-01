@@ -33,11 +33,14 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
+from redis.exceptions import NoPermissionError, ResponseError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 import litellm
 import litellm.proxy.proxy_server as ps
-from litellm._service_logger import ServiceLogging
 from litellm._internal_context import current_service_target
+from litellm._service_logger import ServiceLogging
+from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache, RedisCircuitBreaker
 from litellm.constants import GLOBAL_PROXY_SPEND_CACHE_KEY
@@ -1355,6 +1358,85 @@ async def test_ensure_spend_counter_initialized_cold_seeds_from_source_cache(
         "seed_increment_called": True,
         "warm_check_done": True,
     }
+
+
+class _FakeRedisRunningSetMax(FakeAsyncRedis):
+    async def eval(self, script: str, numkeys: int, *keys_and_args: str | bytes | float) -> bytes | None:
+        key, floor, _ = keys_and_args
+        current: Final = await self.get(key)
+        if current is not None and float(current) >= float(floor):
+            return current
+        await self.set(key, floor)
+        return str(floor).encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_redis", [True, False])
+async def test_overlapping_end_user_cold_seeds_charge_the_cached_balance_once(
+    monkeypatch: pytest.MonkeyPatch, shared_redis: bool
+) -> None:
+    end_user_id: Final = f"overlapping-{shared_redis}"
+    counter_key: Final = f"spend:end_user:{end_user_id}"
+    source_key: Final = end_user_cache_key(end_user_id)
+    client: Final = _FakeRedisRunningSetMax(server=FakeServer())
+    spend_cache: Final = DualCache(redis_cache=_RedisCacheOnClient(client) if shared_redis else None)
+    readers: Final = asyncio.Barrier(2)
+
+    async def wait_for_both_readers() -> None:
+        await readers.wait()
+
+    auth_cache: Final = UserApiKeyCache(in_memory_cache=_RunsOnKeyRead(wait_for_both_readers))
+    auth_cache.set_cache(key=source_key, value=LiteLLM_EndUserTable(user_id=end_user_id, spend=6.0, blocked=False))
+    monkeypatch.setattr(ps, "spend_counter_cache", spend_cache)
+    monkeypatch.setattr(ps, "user_api_key_cache", auth_cache)
+    monkeypatch.setattr(ps, "prisma_client", None)
+
+    async def seed_and_charge(cost: float) -> None:
+        await ps.ensure_spend_counter_initialized(counter_key=counter_key, source_cache_key=source_key)
+        await ps.increment_spend_counter_cache(counter_key=counter_key, increment=cost)
+
+    await asyncio.gather(seed_and_charge(0.25), seed_and_charge(0.5))
+
+    assert await spend_cache.async_get_cache(key=counter_key) == 6.75
+    if shared_redis:
+        assert await client.get(counter_key) == b"6.75"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "seed_error",
+    [NoPermissionError("EVAL is not allowed"), ResponseError("unknown command 'eval'"), RedisTimeoutError()],
+)
+async def test_cold_seed_only_falls_back_when_redis_refuses_the_script(
+    monkeypatch: pytest.MonkeyPatch, seed_error: Exception
+) -> None:
+    counter_key: Final = "spend:end_user:script-error"
+    source_key: Final = end_user_cache_key("script-error")
+    client: Final = FakeAsyncRedis(server=FakeServer())
+    redis_cache: Final = _RedisCacheOnClient(client)
+    spend_cache: Final = DualCache(redis_cache=redis_cache)
+    auth_cache: Final = UserApiKeyCache()
+    auth_cache.set_cache(key=source_key, value=LiteLLM_EndUserTable(user_id="script-error", spend=6.0, blocked=False))
+    monkeypatch.setattr(ps, "spend_counter_cache", spend_cache)
+    monkeypatch.setattr(ps, "user_api_key_cache", auth_cache)
+    monkeypatch.setattr(ps, "prisma_client", None)
+
+    async def seed() -> None:
+        await ps.ensure_spend_counter_initialized(counter_key=counter_key, source_cache_key=source_key)
+
+    async def eval_with_error(script: str, numkeys: int, *keys_and_args: str | bytes | float) -> None:
+        if isinstance(seed_error, RedisTimeoutError):
+            await client.set(counter_key, 6.0)
+        raise seed_error
+
+    monkeypatch.setattr(client, "eval", eval_with_error)
+    if isinstance(seed_error, RedisTimeoutError):
+        with pytest.raises(RedisTimeoutError):
+            await seed()
+        assert await client.get(counter_key) is None
+    else:
+        await seed()
+        assert await client.incrbyfloat(counter_key, 0.0) == 6.0
 
 
 # ---------------------------------------------------------------------------
