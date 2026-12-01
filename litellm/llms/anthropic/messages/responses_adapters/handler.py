@@ -32,7 +32,11 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     with_prompt_cache_breakpoint,
 )
 from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_RANK
-from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_from_thinking_silently
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    reasoning_effort_from_thinking_silently,
+    reasoning_effort_level,
+    strongest_reasoning_effort_within_thinking_budget,
+)
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
 from litellm.llms.base_llm.base_utils import optional_str
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
@@ -434,9 +438,10 @@ def _falls_back_to_budget(requested_reasoning: object, thinking: object, *, drop
     if requested_reasoning is ClientEffort.DROPPED:
         return True
     budget_effort: Final = reasoning_effort_from_thinking_silently(thinking, drop_params=drop_params)
+    ceiling: Final = strongest_reasoning_effort_within_thinking_budget(thinking) if budget_effort else None
     requested_rank: Final = _effort_rank(requested_reasoning)
-    budget_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(budget_effort) if budget_effort else None
-    return requested_rank is not None and budget_rank is not None and requested_rank > budget_rank
+    ceiling_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(ceiling) if ceiling else None
+    return requested_rank is not None and ceiling_rank is not None and requested_rank > ceiling_rank
 
 
 def _responses_api_refuses_reasoning_effort(model: str, custom_llm_provider: str | None) -> bool:
@@ -658,6 +663,7 @@ def _build_responses_kwargs(
         deferred_tools=usable_deferred_tools_mode(
             forwarded_kwargs.get("model_info"), optional_str(forwarded_kwargs.get("custom_llm_provider"))
         ),
+        default_effort=reasoning_effort_level(forwarded_kwargs.get("reasoning_effort")),
     )
 
     caller_extra_body: Final = as_str_mapping(forwarded_kwargs.get("extra_body")) or {}

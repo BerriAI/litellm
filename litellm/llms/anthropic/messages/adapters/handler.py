@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     is_encrypted_reasoning_block,
     thinking_blocks_with_encrypted_reasoning,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import (
     ROUTES_WITHOUT_MCP_SERVERS,
     drops_mcp_servers,
@@ -925,6 +926,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             reasoning_summary=peek_reasoning_summary_aliases(provider_kwargs),
             drop_params=drop_params,
             translate_bare_output_effort=extra_kwargs.get("reasoning_effort") is None,
+            default_effort=reasoning_effort_level(extra_kwargs.get("reasoning_effort")),
         )
 
         if openai_request is None:

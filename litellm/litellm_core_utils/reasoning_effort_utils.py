@@ -10,7 +10,9 @@ from litellm._logging import verbose_logger
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
 )
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -118,12 +120,33 @@ def reasoning_effort_from_thinking_silently(
     return None if isinstance(effort, DroppedThinkingBudget) else effort
 
 
-def reasoning_effort_within_thinking_budget(requested: object, budget_effort: str | None) -> str | None:
-    budget_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(budget_effort) if budget_effort else None
-    if budget_rank is None or not isinstance(requested, str) or requested in ("", DEFAULT_REASONING_EFFORT):
+def strongest_reasoning_effort_within_thinking_budget(thinking: object) -> str | None:
+    fields: Final = as_str_mapping(thinking)
+    budget: Final = fields.get("budget_tokens", 0) if fields is not None and fields.get("type") == "enabled" else None
+    if not isinstance(budget, (int, float)) or isinstance(budget, bool):
+        return None
+    if budget >= DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET:
+        return "max"
+    if budget >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET:
+        return "xhigh"
+    return reasoning_effort_from_thinking_budget(budget)
+
+
+def reasoning_effort_within_thinking_budget(
+    requested: object, budget_effort: str | None, strongest_effort: str | None
+) -> str | None:
+    ceiling: Final = strongest_effort or budget_effort
+    ceiling_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(ceiling) if budget_effort and ceiling else None
+    if ceiling_rank is None or not isinstance(requested, str) or requested in ("", DEFAULT_REASONING_EFFORT):
         return budget_effort
     requested_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(requested)
-    return budget_effort if requested_rank is not None and requested_rank > budget_rank else requested
+    return ceiling if requested_rank is not None and requested_rank > ceiling_rank else requested
+
+
+def reasoning_effort_level(reasoning_effort: object) -> str | None:
+    fields: Final = as_str_mapping(reasoning_effort)
+    level: Final = fields.get("effort") if fields is not None else reasoning_effort
+    return level if isinstance(level, str) and level else None
 
 
 def non_numeric_thinking_budget_error(budget: object) -> UnsupportedParamsError:

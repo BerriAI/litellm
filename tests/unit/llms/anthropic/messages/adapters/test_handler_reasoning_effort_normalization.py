@@ -1189,3 +1189,132 @@ def test_a_custom_named_deployment_gets_the_effort_its_base_model_gets_beside_a_
         return completion_kwargs.get("reasoning_effort")
 
     assert sent_effort("azure/my-pro-deployment", base_model_kwargs) == sent_effort("azure/gpt-5.4-pro", {})
+
+
+_GEMINI_RESPONSE: Final = {
+    "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+    "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+}
+_EVERY_LEVEL: Final = {"reasoning_effort_levels": ["minimal", "low", "medium", "high", "xhigh", "max"]}
+_EFFORT_TARGETS: Final = [
+    pytest.param(_SELF_HOSTED, {}, _VLLM_CHAT_URL, _CHAT_COMPLETION, id="hosted_vllm"),
+    pytest.param(_SELF_HOSTED, _EVERY_LEVEL, _VLLM_CHAT_URL, _CHAT_COMPLETION, id="hosted_vllm-declaring-every-level"),
+    pytest.param(
+        {"model": "gemini/gemini-4-hydrogen", "api_key": "fake-key"},
+        {},
+        r"https://generativelanguage\.googleapis\.com/.*",
+        _GEMINI_RESPONSE,
+        id="gemini",
+    ),
+    pytest.param(
+        {"model": "openai/gpt-5.5", "api_key": "fake-key"},
+        {},
+        r"https://api\.openai\.com/v1/responses",
+        _RESPONSE,
+        id="openai-responses-bridge",
+    ),
+]
+
+
+def _reasoning_in(body: Mapping[str, object]) -> object:
+    generation_config: Final = body.get("generationConfig")
+    if isinstance(generation_config, Mapping):
+        return generation_config.get("thinkingConfig")
+    reasoning: Final = body.get("reasoning")
+    return reasoning.get("effort") if isinstance(reasoning, Mapping) else body.get("reasoning_effort")
+
+
+class TestTheEffortBesideThinkingReachesTheTarget:
+    @pytest.fixture(autouse=True)
+    def _httpx_transport(self, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None) -> None:
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("litellm_params, model_info, upstream_url, upstream_body", _EFFORT_TARGETS)
+    @pytest.mark.parametrize("deployment_effort", ["low", "high"])
+    async def test_effortless_adaptive_thinking_gets_the_deployment_reasoning_effort(
+        self,
+        respx_mock: respx.MockRouter,
+        litellm_params: Mapping[str, object],
+        model_info: Mapping[str, object],
+        upstream_url: str,
+        upstream_body: Mapping[str, object],
+        deployment_effort: str,
+    ) -> None:
+        async def sent(deployment: Mapping[str, object], **messages_params: object) -> object:
+            body: Final = await _body_sent_upstream(
+                respx_mock,
+                deployment,
+                model_info,
+                upstream_url,
+                upstream_body,
+                thinking={"type": "adaptive"},
+                **messages_params,
+            )
+            return _reasoning_in(body)
+
+        assert await sent({**litellm_params, "reasoning_effort": deployment_effort}) == await sent(
+            litellm_params, output_config={"effort": deployment_effort}
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("litellm_params, model_info, upstream_url, upstream_body", _EFFORT_TARGETS)
+    async def test_a_request_effort_beside_adaptive_thinking_beats_the_deployment_reasoning_effort(
+        self,
+        respx_mock: respx.MockRouter,
+        litellm_params: Mapping[str, object],
+        model_info: Mapping[str, object],
+        upstream_url: str,
+        upstream_body: Mapping[str, object],
+    ) -> None:
+        async def sent(deployment: Mapping[str, object]) -> object:
+            body: Final = await _body_sent_upstream(
+                respx_mock,
+                deployment,
+                model_info,
+                upstream_url,
+                upstream_body,
+                thinking={"type": "adaptive"},
+                output_config={"effort": "high"},
+            )
+            return _reasoning_in(body)
+
+        assert await sent({**litellm_params, "reasoning_effort": "low"}) == await sent(litellm_params)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("litellm_params, model_info, upstream_url, upstream_body", _EFFORT_TARGETS)
+    @pytest.mark.parametrize(
+        "budget_tokens, effort, effort_the_budget_reaches",
+        [
+            pytest.param(31999, "xhigh", "xhigh", id="xhigh-within-a-large-budget"),
+            pytest.param(10000, "max", "xhigh", id="max-capped-at-xhigh"),
+            pytest.param(16384, "max", "max", id="max-within-the-max-budget"),
+            pytest.param(DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET, "high", "medium", id="high-capped-at-medium"),
+        ],
+    )
+    async def test_an_explicit_effort_beside_a_thinking_budget_reaches_the_level_the_budget_reaches(
+        self,
+        respx_mock: respx.MockRouter,
+        litellm_params: Mapping[str, object],
+        model_info: Mapping[str, object],
+        upstream_url: str,
+        upstream_body: Mapping[str, object],
+        budget_tokens: int,
+        effort: str,
+        effort_the_budget_reaches: str,
+    ) -> None:
+        async def sent(thinking: Mapping[str, object], output_effort: str) -> object:
+            body: Final = await _body_sent_upstream(
+                respx_mock,
+                litellm_params,
+                model_info,
+                upstream_url,
+                upstream_body,
+                thinking=thinking,
+                output_config={"effort": output_effort},
+            )
+            return _reasoning_in(body)
+
+        assert await sent({"type": "enabled", "budget_tokens": budget_tokens}, effort) == await sent(
+            {"type": "adaptive"}, effort_the_budget_reaches
+        )

@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     reasoning_effort_from_thinking,
     reasoning_effort_within_thinking_budget,
+    strongest_reasoning_effort_within_thinking_budget,
 )
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_parts
@@ -1084,18 +1085,21 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         model: str,
         drop_params: bool,
         between_tool_calls: bool,
+        default_effort: str | None,
     ) -> object:
         match thinking.get("type"):
             case "adaptive":
-                return configured_effort or "medium"
+                return configured_effort or default_effort or "medium"
             case "enabled":
                 return reasoning_effort_within_thinking_budget(
-                    configured_effort, reasoning_effort_from_thinking(thinking, model=model, drop_params=drop_params)
+                    configured_effort,
+                    reasoning_effort_from_thinking(thinking, model=model, drop_params=drop_params),
+                    strongest_reasoning_effort_within_thinking_budget(thinking),
                 )
             case "disabled":
                 return REASONING_EFFORT_OFF
             case "between_tools":
-                return (configured_effort or "medium") if between_tool_calls else REASONING_EFFORT_OFF
+                return (configured_effort or default_effort or "medium") if between_tool_calls else REASONING_EFFORT_OFF
             case _:
                 return configured_effort or None
 
@@ -1118,6 +1122,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         model: str,
         drop_params: bool = True,
         between_tool_calls: bool = False,
+        default_effort: str | None = None,
     ) -> dict[str, object] | None:
         """
         Convert Anthropic thinking and ``output_config.effort`` to the Responses API reasoning param.
@@ -1133,6 +1138,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             model=model,
             drop_params=drop_params,
             between_tool_calls=between_tool_calls,
+            default_effort=default_effort,
         )
         if effort is None:
             return None
@@ -1164,6 +1170,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         drop_params: bool = True,
         preserve_system_instructions: bool = False,
         deferred_tools: DeferredToolsMode = "drop",
+        default_effort: str | None = None,
     ) -> dict[str, object]:
         """
         Translate a full Anthropic /v1/messages request dict to
@@ -1265,6 +1272,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             model=model,
             drop_params=drop_params,
             between_tool_calls=is_between_tool_calls(anthropic_request),
+            default_effort=default_effort,
         )
         if reasoning:
             responses_kwargs["reasoning"] = reasoning
