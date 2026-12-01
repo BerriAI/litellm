@@ -34,12 +34,14 @@ _PARAM: Final = MappingProxyType(
         "team": "team_id",
         "key": "api_key",
         "request": "request_id",
+        "session": "session_id",
         "limit": "limit",
         "offset": "offset",
     }
 )
 _URL: Final = "/spend/logs/ui"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
+_JSON: Final = TypeAdapter(list[JsonValue])
 _TIME_COLUMNS: Final = frozenset({"start_time", "end_time", "completion_start_time"})
 _SELECT_LIST: Final = re.compile(r"^\s*SELECT\s+(.*?)\s+FROM\s", re.IGNORECASE | re.DOTALL)
 _ALIASED: Final = re.compile(r"^(.*)\s+AS\s+`?(\w+)`?$", re.IGNORECASE | re.DOTALL)
@@ -166,12 +168,14 @@ def _matches(row: Mapping[str, JsonValue], parameters: Mapping[str, str]) -> boo
     team: Final = parameters.get(_PARAM["team"], "")
     key: Final = parameters.get(_PARAM["key"], "")
     request: Final = parameters.get(_PARAM["request"], "")
+    session: Final = parameters.get(_PARAM["session"], "")
     return (
         (start is None or int(start) <= _started(row))
         and (end is None or _started(row) <= int(end))
         and team in ("", row["team_id"])
         and key in ("", row["api_key"])
         and request in ("", row["request_id"], row["litellm_call_id"])
+        and session in ("", row["session_id"])
     )
 
 
@@ -455,13 +459,36 @@ def test_log_detail_returns_messages_and_response_from_clickhouse(rig: _Rig) -> 
     _assert_read_only_with_bound_values(rig.clickhouse.reads(mark), "request", seed.request_id)
 
 
-def test_search_filter_is_refused_when_logs_are_read_from_clickhouse(rig: _Rig) -> None:
-    response: Final = rig.proxy.request("GET", _URL, params=_dashboard_query(search="foo"))
+def test_error_code_filter_is_refused_when_logs_are_read_from_clickhouse(rig: _Rig) -> None:
+    response: Final = rig.proxy.request("GET", _URL, params=_dashboard_query(error_code="429"))
 
     assert response.status_code == 400, (
-        f"search is not supported against ClickHouse and must be refused: {response.status_code} {response.text}"
+        f"error_code is not supported against ClickHouse and must be refused: {response.status_code} {response.text}"
     )
     assert "ClickHouse" in response.text, response.text
+
+
+def test_session_drawer_lists_the_session_stored_only_in_clickhouse(rig: _Rig) -> None:
+    seed: Final = _SEEDS[3]
+    session_id: Final = f"lit10593-session-{seed.index}"
+    mark: Final = rig.clickhouse.mark()
+
+    response: Final = rig.proxy.request("GET", "/spend/logs/session/ui", params={"session_id": session_id})
+
+    assert response.status_code == 200, response.text
+    body: Final = _JSON_OBJECT.validate_json(response.content)
+    rows: Final = tuple(object_value(row) for row in _JSON.validate_python(body["data"]))
+    assert [_shown(row) for row in rows] == [_stored(seed)], (
+        f"The session drawer did not list the session's request stored in ClickHouse: {response.text}"
+    )
+    assert [row.get("session_id") for row in rows] == [session_id], response.text
+    assert {name: value for name, value in body.items() if name != "data"} == {
+        "total": 1,
+        "page": 1,
+        "page_size": 50,
+        "total_pages": 1,
+    }, response.text
+    _assert_read_only_with_bound_values(rig.clickhouse.reads(mark), "session", session_id)
 
 
 def test_internal_user_is_not_served_clickhouse_rows(rig: _Rig) -> None:

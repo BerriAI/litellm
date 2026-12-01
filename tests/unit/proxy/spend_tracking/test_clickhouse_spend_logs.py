@@ -57,6 +57,12 @@ _UNSET_FILTER: Final[Mapping[str, object]] = {
     "excluded_api_keys": (),
     "span_call_types": (),
     "span_excluded": 0,
+    "session_exact": 0,
+    "has_search": 0,
+    "search": "",
+    "search_all_time": 0,
+    "used_client_oauth_token": "",
+    "sort_by": "startTime",
 }
 _MCP: Final = ("call_mcp_tool", "list_mcp_tools")
 _AGENT: Final = ("asend_message",)
@@ -146,6 +152,11 @@ class FakePostgres:
         self.statements: Final[list[str]] = []
         self.db: Final = self
         self.read_db: Final = ReadTargetOf(self)
+        self.litellm_spendlogs: Final = self
+
+    async def count(self, where: Mapping[str, object]) -> int:
+        self.statements.append(f"count {dict(where)}")
+        return 1
 
     async def query_raw(self, sql: str, *params: object) -> Sequence[Mapping[str, object]]:
         self.statements.append(sql)
@@ -353,6 +364,9 @@ def test_every_supported_filter_reaches_clickhouse_as_a_parameter(
         error_message="rate",
         exclude_internal_health_checks=True,
         span_type="mcp",
+        search="needle",
+        used_client_oauth_token=True,
+        sort_by="spend",
         sort_order="asc",
         page=3,
         page_size=20,
@@ -381,6 +395,12 @@ def test_every_supported_filter_reaches_clickhouse_as_a_parameter(
         "excluded_api_keys": _INTERNAL_HEALTH_CHECK_API_KEYS,
         "span_call_types": _MCP,
         "span_excluded": 0,
+        "session_exact": 0,
+        "has_search": 1,
+        "search": "needle",
+        "search_all_time": 0,
+        "used_client_oauth_token": "true",
+        "sort_by": "spend",
     }
     assert clickhouse.pages == [({**spend_filter, "limit": 20, "offset": 40}, False)]
     assert clickhouse.counts == [{**spend_filter, "limit": SPEND_LOGS_PAGINATION_COUNT_CAP + 1}]
@@ -492,7 +512,7 @@ def test_largest_page_clickhouse_can_offset_is_read(client: TestClient, clickhou
 
 
 @pytest.mark.parametrize(
-    "params", [{"search": "req-1"}, {"min_spend": "nan"}, {"page": 2**63}], ids=["unsupported", "non-finite", "page"]
+    "params", [{"error_code": "429"}, {"min_spend": "nan"}, {"page": 2**63}], ids=["unsupported", "non-finite", "page"]
 )
 @pytest.mark.usefixtures("reads_from_clickhouse", "postgres", "clickhouse")
 def test_refused_request_is_not_logged_as_a_server_error(
@@ -515,6 +535,132 @@ def test_clickhouse_failure_is_logged_as_a_server_error(
     assert any(record.levelno >= logging.ERROR for record in caplog.records)
 
 
+@pytest.mark.parametrize(
+    ("path", "all_time"), [("/spend/logs/ui", 1), ("/spend/logs/v2", 0)], ids=["logs-page", "public-route"]
+)
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_search_finds_a_request_id_at_any_time_only_from_the_logs_page(
+    client: TestClient, clickhouse: FakeClickHouse, path: str, all_time: int
+) -> None:
+    assert _get(client, path, **_WINDOW, search="needle").status_code == 200
+    expected: Final = {**_WINDOW_MS, **_UNSET_FILTER, "has_search": 1, "search": "needle", "search_all_time": all_time}
+    assert clickhouse.pages == [({**expected, "limit": 50, "offset": 0}, True)]
+    assert clickhouse.counts == [{**expected, "limit": SPEND_LOGS_PAGINATION_COUNT_CAP + 1}]
+
+
+@pytest.mark.parametrize(("sent", "stored"), [("true", "true"), ("false", "false")])
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_credential_filter_reaches_clickhouse_as_the_stored_json_value(
+    client: TestClient, clickhouse: FakeClickHouse, sent: str, stored: str
+) -> None:
+    assert _get(client, "/spend/logs/ui", **_WINDOW, used_client_oauth_token=sent).status_code == 200
+    ((page, _),), (count,) = clickhouse.pages, clickhouse.counts
+    assert (page["used_client_oauth_token"], count["used_client_oauth_token"]) == (stored, stored)
+
+
+@pytest.mark.parametrize(
+    "sort_by", ["spend", "total_tokens", "startTime", "endTime", "request_duration_ms", "model", "ttft_ms"]
+)
+@pytest.mark.parametrize(("sort_order", "descending"), [("desc", True), ("asc", False)])
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_every_sort_the_logs_page_offers_reaches_clickhouse(
+    client: TestClient, clickhouse: FakeClickHouse, sort_by: str, sort_order: str, descending: bool
+) -> None:
+    assert _get(client, "/spend/logs/ui", **_WINDOW, sort_by=sort_by, sort_order=sort_order).status_code == 200
+    assert clickhouse.pages == [
+        ({**_WINDOW_MS, **_UNSET_FILTER, "sort_by": sort_by, "limit": 50, "offset": 0}, descending)
+    ]
+
+
+@pytest.mark.parametrize("caller", [_ADMIN, _VIEW_ONLY_ADMIN], ids=["admin", "view-only-admin"])
+@pytest.mark.usefixtures("reads_from_clickhouse")
+def test_session_drawer_reads_the_session_from_clickhouse(
+    client: TestClient, clickhouse: FakeClickHouse, postgres: FakePostgres, caller: UserAPIKeyAuth
+) -> None:
+    clickhouse.rows = [_clickhouse_row("req-2"), _clickhouse_row("req-1")]
+    clickhouse.total = "7"
+    before: Final = datetime.now(timezone.utc)
+    response: Final = _get(client, "/spend/logs/session/ui", caller, session_id="session-1", page=2, page_size=2)
+    assert response.status_code == 200, response.text
+    body: Final = response.json()
+    assert {name: value for name, value in body.items() if name != "data"} == {
+        "total": 7,
+        "page": 2,
+        "page_size": 2,
+        "total_pages": 4,
+    }
+    assert body["data"] == [dict(ui_row(_clickhouse_row("req-2"))), dict(ui_row(_clickhouse_row("req-1")))]
+    ((page, descending),), (count,) = clickhouse.pages, clickhouse.counts
+    session: Final = {**_UNSET_FILTER, "session_id": "session-1", "session_exact": 1, "start_ms": 0}
+    assert ({name: value for name, value in page.items() if name != "end_ms"}, descending) == (
+        {**session, "limit": 2, "offset": 2},
+        True,
+    )
+    assert {name: value for name, value in count.items() if name != "end_ms"} == {
+        **session,
+        "limit": SPEND_LOGS_PAGINATION_COUNT_CAP + 1,
+    }
+    assert page["end_ms"] > before.timestamp() * 1000
+    assert postgres.statements == []
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse")
+def test_session_drawer_with_a_blank_session_is_empty_without_a_read(
+    client: TestClient, clickhouse: FakeClickHouse, postgres: FakePostgres
+) -> None:
+    response: Final = _get(client, "/spend/logs/session/ui", session_id="")
+    assert (response.status_code, response.json()) == (
+        200,
+        {"data": [], "total": 0, "page": 1, "page_size": 50, "total_pages": 0},
+    )
+    assert (clickhouse.calls, postgres.statements) == (0, [])
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse")
+def test_session_drawer_clickhouse_failure_is_a_503_without_a_postgres_read(
+    client: TestClient, clickhouse: FakeClickHouse, postgres: FakePostgres
+) -> None:
+    clickhouse.error = RuntimeError("ClickHouse query failed with HTTP status 500")
+    response: Final = _get(client, "/spend/logs/session/ui", session_id="session-1")
+    assert response.status_code == 503, response.text
+    assert "ClickHouse" in response.json()["error"]["message"]
+    assert postgres.statements == []
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse")
+def test_session_drawer_page_past_what_clickhouse_can_offset_is_refused(
+    client: TestClient, clickhouse: FakeClickHouse, postgres: FakePostgres
+) -> None:
+    response: Final = _get(client, "/spend/logs/session/ui", session_id="session-1", page=2**63, page_size=1)
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "page"
+    assert (clickhouse.calls, postgres.statements) == (0, [])
+
+
+@pytest.mark.parametrize(
+    ("setting", "caller"),
+    [
+        pytest.param(False, _ADMIN, id="setting-off"),
+        pytest.param(True, _INTERNAL_USER, id="internal-user"),
+        pytest.param(True, _ADMIN_KEY_WITHOUT_SPEND_ROUTES, id="admin-reading-as-key"),
+    ],
+)
+def test_session_drawer_outside_the_gate_reads_postgres(
+    client: TestClient,
+    clickhouse: FakeClickHouse,
+    postgres: FakePostgres,
+    monkeypatch: pytest.MonkeyPatch,
+    setting: bool,
+    caller: UserAPIKeyAuth,
+) -> None:
+    monkeypatch.setattr(ps, "general_settings", {"read_spend_logs_from_clickhouse": setting})
+    clickhouse.rows = [_clickhouse_row("clickhouse-row")]
+    response: Final = _get(client, "/spend/logs/session/ui", caller, session_id="session-1")
+    assert response.status_code == 200, response.text
+    assert [row["request_id"] for row in response.json()["data"]] == ["postgres-row"]
+    assert (clickhouse.calls, len(postgres.statements) > 0) == (0, True)
+
+
 def test_missing_window_runs_from_the_epoch_to_a_day_past_now() -> None:
     now: Final = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
     assert window_ms(None, None, now) == (0, 1_767_355_200_000)
@@ -528,14 +674,7 @@ def test_missing_window_runs_from_the_epoch_to_a_day_past_now() -> None:
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [
-        ("search", "req-1"),
-        ("search", ""),
-        ("used_client_oauth_token", "true"),
-        ("error_code", "429"),
-        ("error_code", ""),
-        ("sort_by", "spend"),
-    ],
+    [("error_code", "429"), ("error_code", "")],
 )
 @pytest.mark.parametrize("path", ["/spend/logs/ui", "/spend/logs/v2"])
 @pytest.mark.usefixtures("reads_from_clickhouse")

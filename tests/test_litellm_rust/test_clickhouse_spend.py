@@ -131,6 +131,7 @@ _SPEND_LOG_FILTER: Final = SpendLogFilter(
     has_key_alias=0,
     key_alias="",
     session_id="",
+    session_exact=0,
     status="",
     cache_hit="",
     has_error_message=0,
@@ -142,6 +143,11 @@ _SPEND_LOG_FILTER: Final = SpendLogFilter(
     excluded_api_keys=("health", "probe"),
     span_call_types=("call_mcp_tool",),
     span_excluded=1,
+    has_search=1,
+    search="needle",
+    search_all_time=1,
+    used_client_oauth_token="true",
+    sort_by="spend",
 )
 
 
@@ -163,6 +169,7 @@ async def test_spend_log_page_is_a_readonly_parameterized_read(
     sql: Final = recording_server.requests[0].raw_body.decode()
     assert direction in sql
     assert "team'" not in sql
+    assert "needle" not in sql
     query: Final = _read_query(recording_server)
     assert {
         name: query[name]
@@ -180,6 +187,9 @@ async def test_spend_log_page_is_a_readonly_parameterized_read(
             "param_excluded_api_keys",
             "param_span_call_types",
             "param_span_excluded",
+            "param_search",
+            "param_used_client_oauth_token",
+            "param_sort_by",
             "param_limit",
             "param_offset",
         )
@@ -197,6 +207,9 @@ async def test_spend_log_page_is_a_readonly_parameterized_read(
         "param_excluded_api_keys": ["['health','probe']"],
         "param_span_call_types": ["['call_mcp_tool']"],
         "param_span_excluded": ["1"],
+        "param_search": ["needle"],
+        "param_used_client_oauth_token": ["true"],
+        "param_sort_by": ["spend"],
         "param_limit": ["50"],
         "param_offset": ["100"],
     }

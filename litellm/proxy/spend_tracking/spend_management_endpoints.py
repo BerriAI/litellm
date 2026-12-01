@@ -2718,10 +2718,7 @@ async def ui_view_spend_logs(
         )
     if _reads_spend_logs_from_clickhouse(user_api_key_dict, route=get_request_route(request)):
         clickhouse_refusal: Final = clickhouse_spend_logs.refusal(
-            search=search,
-            used_client_oauth_token=used_client_oauth_token,
             error_code=error_code,
-            sort_by=sort_by,
             min_spend=min_spend,
             max_spend=max_spend,
             page=page,
@@ -2913,6 +2910,10 @@ async def ui_view_spend_logs(
                     excluded_api_keys=_INTERNAL_HEALTH_CHECK_API_KEYS if exclude_internal_health_checks else (),
                     span_type=span_type,
                     span_call_types=_SPAN_TYPE_CALL_TYPES,
+                    search=search,
+                    search_all_time=search_owns_window,
+                    used_client_oauth_token=used_client_oauth_token,
+                    sort_by=sort_by,
                     sort_order=sort_order,
                     page=page,
                     page_size=page_size,
@@ -4681,6 +4682,14 @@ async def ui_view_session_spend_logs(
         }
     """
     from litellm.proxy.proxy_server import prisma_client
+
+    if _reads_spend_logs_from_clickhouse(user_api_key_dict, route="/spend/logs/session/ui"):
+        clickhouse_refusal: Final = clickhouse_spend_logs.page_refusal(page, page_size)
+        if clickhouse_refusal is not None:
+            raise clickhouse_refusal
+        return await clickhouse_spend_logs.session_spend_logs(
+            session_id, page=page, page_size=page_size, count_cap=SPEND_LOGS_PAGINATION_COUNT_CAP
+        )
 
     try:
         if prisma_client is None:

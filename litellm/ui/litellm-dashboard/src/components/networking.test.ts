@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { clearTokenCookies } from "@/utils/cookieUtils";
 import * as Networking from "./networking";
 import { uiHref } from "@/utils/uiHref";
+import { shouldRetry } from "@/contexts/ReactQueryProvider";
 
 vi.mock("@/utils/cookieUtils", () => ({
   clearTokenCookies: vi.fn(),
@@ -560,6 +561,47 @@ describe("teamInfoCall", () => {
     const parsed = typeof url === "string" ? new URL(url, "http://example.com") : new URL((url as Request).url);
     expect(parsed.searchParams.has("team_id")).toBe(false);
     expect(parsed.searchParams.has("key_limit")).toBe(false);
+  });
+});
+
+describe("uiSpendLogsCall refused request", () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  const refusedWith = (status: number, message: string) => {
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status,
+      json: vi.fn().mockResolvedValue({ error: { message, type: "bad_request", param: "error_code", code: "400" } }),
+    } as any) as any;
+    return Networking.uiSpendLogsCall({
+      accessToken: "token",
+      start_date: "2026-01-01 00:00:00",
+      end_date: "2026-01-02 00:00:00",
+      params: { error_code: "429" },
+    }).then(
+      () => null,
+      (error: unknown) => error,
+    );
+  };
+
+  it("fails with the server's message and status, so a 400 is shown at once instead of retried over stale rows", async () => {
+    const message = "error_code is not supported when spend logs are read from ClickHouse";
+
+    const error = await refusedWith(400, message);
+
+    expect(error).toMatchObject({ name: "ApiError", status: 400, message });
+    expect(shouldRetry(0, error)).toBe(false);
+  });
+
+  it("keeps a server failure retryable", async () => {
+    const error = await refusedWith(503, "Could not read spend logs from ClickHouse");
+
+    expect(error).toMatchObject({ status: 503, message: "Could not read spend logs from ClickHouse" });
+    expect(shouldRetry(0, error)).toBe(true);
   });
 });
 

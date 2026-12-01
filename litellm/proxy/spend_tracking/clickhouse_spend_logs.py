@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from functools import cache
 from itertools import chain
 from math import isfinite
+from types import MappingProxyType
 from typing import Final, Protocol
 
 from fastapi import status
@@ -27,6 +28,7 @@ _STORAGE_ERRORS: Final = (ValueError, RuntimeError, OSError)
 _DATETIME64_MS: Final = (-2_208_988_800_000, 10_413_791_999_999)
 _INT64_MAX: Final = 2**63 - 1
 _NO_PAYLOAD: Final[tuple[object, ...]] = (None, "", {}, [])
+_CREDENTIAL_FILTER: Final[Mapping[bool | None, str]] = MappingProxyType({None: "", True: "true", False: "false"})
 
 
 class SpendLogReader(Protocol):
@@ -44,33 +46,38 @@ def process_storage() -> SpendLogReader:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SpendLogListRequest:
-    """One Logs page request, as ``ui_view_spend_logs`` resolved it for a proxy admin."""
+    """One page of spend logs for a proxy admin, as the Logs page or its session drawer asked for it."""
 
-    start: datetime | None
-    end: datetime | None
-    api_key: str | None
-    team_id: str | None
-    user_id: str | None
-    request_id: str | None
-    model: str | None
-    model_id: str | None
-    model_group: str | None
-    end_user: str | None
-    key_alias: str | None
-    session_id: str | None
-    status_filter: str | None
-    cache_hit_filter: str | None
-    min_spend: float | None
-    max_spend: float | None
-    error_message: str | None
-    excluded_api_keys: Sequence[str]
-    span_type: str | None
-    span_call_types: Mapping[str, Sequence[str]]
-    sort_order: str | None
     page: int
     page_size: int
     count_cap: int
-    session_paging: bool
+    start: datetime | None = None
+    end: datetime | None = None
+    api_key: str | None = None
+    team_id: str | None = None
+    user_id: str | None = None
+    request_id: str | None = None
+    model: str | None = None
+    model_id: str | None = None
+    model_group: str | None = None
+    end_user: str | None = None
+    key_alias: str | None = None
+    session_id: str | None = None
+    session_exact: bool = False
+    status_filter: str | None = None
+    cache_hit_filter: str | None = None
+    min_spend: float | None = None
+    max_spend: float | None = None
+    error_message: str | None = None
+    excluded_api_keys: Sequence[str] = ()
+    span_type: str | None = None
+    span_call_types: Mapping[str, Sequence[str]] = MappingProxyType({})
+    search: str | None = None
+    search_all_time: bool = False
+    used_client_oauth_token: bool | None = None
+    sort_by: str = "startTime"
+    sort_order: str | None = None
+    session_paging: bool = False
 
 
 def quoted_literals(sql: str) -> tuple[str, ...]:
@@ -86,33 +93,16 @@ def _bad_request(param: str, message: str) -> ProxyException:
     return ProxyException(message=message, type="bad_request", param=param, code=status.HTTP_400_BAD_REQUEST)
 
 
+def page_refusal(page: int, page_size: int) -> ProxyException | None:
+    return _bad_request("page", "page is out of range") if page * page_size > _INT64_MAX else None
+
+
 def refusal(
-    *,
-    search: str | None,
-    used_client_oauth_token: bool | None,
-    error_code: str | None,
-    sort_by: str,
-    min_spend: float | None,
-    max_spend: float | None,
-    page: int,
-    page_size: int,
+    *, error_code: str | None, min_spend: float | None, max_spend: float | None, page: int, page_size: int
 ) -> ProxyException | None:
     """Why a ClickHouse read cannot answer these Logs page query parameters, as the 400 to raise."""
-    unsupported: Final = next(
-        (
-            name
-            for name, is_used in (
-                ("search", search is not None),
-                ("used_client_oauth_token", used_client_oauth_token is not None),
-                ("error_code", error_code is not None),
-                ("sort_by", sort_by != "startTime"),
-            )
-            if is_used
-        ),
-        None,
-    )
-    if unsupported is not None:
-        return _bad_request(unsupported, f"{unsupported} is not supported when spend logs are read from ClickHouse")
+    if error_code is not None:
+        return _bad_request("error_code", "error_code is not supported when spend logs are read from ClickHouse")
     non_finite: Final = next(
         (
             name
@@ -123,14 +113,12 @@ def refusal(
     )
     if non_finite is not None:
         return _bad_request(non_finite, f"{non_finite} must be a finite number")
-    if page * page_size > _INT64_MAX:
-        return _bad_request("page", "page is out of range")
-    return None
+    return page_refusal(page, page_size)
 
 
 def matches_nothing(request: SpendLogListRequest) -> bool:
-    """A blank ``request_id`` or ``status_filter`` names a value no stored request has, as in Postgres."""
-    return "" in (request.request_id, request.status_filter)
+    """A blank ``request_id``, ``status_filter`` or exact session names a value no stored request has."""
+    return "" in (request.request_id, request.status_filter) or (request.session_exact and request.session_id == "")
 
 
 def _unix_ms(moment: datetime) -> int:
@@ -186,6 +174,7 @@ def filter_params(request: SpendLogListRequest, now: datetime) -> SpendLogFilter
         has_key_alias=int(request.key_alias is not None),
         key_alias=request.key_alias or "",
         session_id=request.session_id or "",
+        session_exact=int(request.session_exact),
         status=request.status_filter or "",
         cache_hit=request.cache_hit_filter or "",
         has_error_message=int(request.error_message is not None),
@@ -197,6 +186,11 @@ def filter_params(request: SpendLogListRequest, now: datetime) -> SpendLogFilter
         excluded_api_keys=tuple(request.excluded_api_keys),
         span_call_types=span_call_types,
         span_excluded=span_excluded,
+        has_search=int(request.search is not None),
+        search=request.search or "",
+        search_all_time=int(request.search is not None and request.search_all_time),
+        used_client_oauth_token=_CREDENTIAL_FILTER[request.used_client_oauth_token],
+        sort_by=request.sort_by,
     )
 
 
@@ -334,11 +328,12 @@ def _unavailable() -> ProxyException:
     )
 
 
-async def list_spend_logs(
-    request: SpendLogListRequest, *, storage: SpendLogReader | None = None, now: datetime | None = None
-) -> Mapping[str, object]:
+async def _read(
+    request: SpendLogListRequest, storage: SpendLogReader | None, now: datetime | None
+) -> tuple[Sequence[Mapping[str, object]], int]:
+    """The request's page of rows and how many rows match it, counted no further than one past its cap."""
     if matches_nothing(request):
-        return page_response(request, (), 0)
+        return (), 0
     spend_filter: Final = filter_params(request, now or datetime.now(timezone.utc))
     try:
         reader: Final = storage or process_storage()
@@ -355,7 +350,38 @@ async def list_spend_logs(
         raise _unavailable() from error
     if counted is None:
         raise _unavailable()
+    return rows, counted
+
+
+async def list_spend_logs(
+    request: SpendLogListRequest, *, storage: SpendLogReader | None = None, now: datetime | None = None
+) -> Mapping[str, object]:
+    rows, counted = await _read(request, storage, now)
     return page_response(request, rows, counted)
+
+
+async def session_spend_logs(
+    session_id: str,
+    *,
+    page: int,
+    page_size: int,
+    count_cap: int,
+    storage: SpendLogReader | None = None,
+    now: datetime | None = None,
+) -> Mapping[str, object]:
+    """Every request of one session at any time, newest first, in the shape the session drawer pages through."""
+    request: Final = SpendLogListRequest(
+        session_id=session_id, session_exact=True, page=page, page_size=page_size, count_cap=count_cap
+    )
+    rows, counted = await _read(request, storage, now)
+    total: Final = min(counted, count_cap)
+    return {
+        "data": [ui_row(row) for row in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": (total + page_size - 1) // page_size,
+    }
 
 
 async def spend_log_payload(

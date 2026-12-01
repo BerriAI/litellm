@@ -33,6 +33,7 @@ class SpendLogFilter(TypedDict):
     has_key_alias: ReadOnly[int]
     key_alias: ReadOnly[str]
     session_id: ReadOnly[str]
+    session_exact: ReadOnly[int]
     status: ReadOnly[str]
     cache_hit: ReadOnly[str]
     has_error_message: ReadOnly[int]
@@ -44,6 +45,11 @@ class SpendLogFilter(TypedDict):
     excluded_api_keys: ReadOnly[Sequence[str]]
     span_call_types: ReadOnly[Sequence[str]]
     span_excluded: ReadOnly[int]
+    has_search: ReadOnly[int]
+    search: ReadOnly[str]
+    search_all_time: ReadOnly[int]
+    used_client_oauth_token: ReadOnly[str]
+    sort_by: ReadOnly[str]
 
 
 class SpendLogPage(SpendLogFilter):

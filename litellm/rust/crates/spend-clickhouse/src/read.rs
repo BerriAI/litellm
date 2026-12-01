@@ -7,6 +7,9 @@
 //!
 //! `spend_logs` is a `ReplacingMergeTree`, so a request its writer retried is stored twice until
 //! the parts merge. The page and the count read `FINAL` to see each request once.
+//!
+//! `used_client_oauth_token` is the one filter that parses `metadata`, so it costs a read of that
+//! column for every row the other filters leave.
 
 use litellm_http::Client;
 use litellm_storage_clickhouse::{Query, ReadLimits, fetch_json};
@@ -40,8 +43,9 @@ pub struct SpendLogFilter {
     /// Matches a row by the alias of its key, or by its `api_key` being this value.
     pub has_key_alias: u8,
     pub key_alias: String,
-    /// A case-sensitive substring of `session_id`.
+    /// A case-sensitive substring of `session_id`, or the whole of it when `session_exact` is 1.
     pub session_id: String,
+    pub session_exact: u8,
     /// `success` also matches rows written without a status.
     pub status: String,
     /// `hit`, `miss` or unset.
@@ -58,6 +62,17 @@ pub struct SpendLogFilter {
     pub span_call_types: Vec<String>,
     /// 1 keeps the rows outside `span_call_types`, 0 the rows inside.
     pub span_excluded: u8,
+    /// Matches a row whose `request_id`, `litellm_call_id`, `api_key`, `team_id`, `user`,
+    /// `end_user`, `session_id` or `model_id` is this value.
+    pub has_search: u8,
+    pub search: String,
+    /// 1 lets `search` find a row by its `request_id` outside the window.
+    pub search_all_time: u8,
+    /// `true` or `false`, as the writer stores `used_client_oauth_token` in `metadata`, or unset.
+    pub used_client_oauth_token: String,
+    /// `spend`, `total_tokens`, `endTime`, `request_duration_ms`, `model` or `ttft_ms`. Anything
+    /// else sorts by start time alone.
+    pub sort_by: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -91,10 +106,21 @@ macro_rules! window {
     };
 }
 
+/// The rows a read may touch: the window, or any time for a `search` that names a `request_id`.
+macro_rules! scan_window {
+    () => {
+        concat!(
+            "((",
+            window!(),
+            ") OR ({search_all_time:UInt8} = 1 AND request_id = {search:String}))"
+        )
+    };
+}
+
 macro_rules! filter {
     () => {
         concat!(
-            window!(),
+            scan_window!(),
             " AND ({has_team_id:UInt8} = 0 OR team_id = {team_id:String}) \
              AND ({has_api_key:UInt8} = 0 OR api_key = {api_key:String}) \
              AND ({has_user_id:UInt8} = 0 OR `user` = {user_id:String}) \
@@ -106,7 +132,9 @@ macro_rules! filter {
              AND ({has_end_user:UInt8} = 0 OR end_user = {end_user:String}) \
              AND ({has_key_alias:UInt8} = 0 OR api_key = {key_alias:String} \
                   OR ({key_alias:String} != '' AND key_alias = {key_alias:String})) \
-             AND ({session_id:String} = '' OR position(session_id, {session_id:String}) > 0) \
+             AND ({session_id:String} = '' \
+                  OR ({session_exact:UInt8} = 1 AND session_id = {session_id:String}) \
+                  OR ({session_exact:UInt8} = 0 AND position(session_id, {session_id:String}) > 0)) \
              AND ({status:String} = '' OR status = {status:String} \
                   OR ({status:String} = 'success' AND status = '')) \
              AND ({cache_hit:String} = '' OR ({cache_hit:String} = 'hit' AND cache_hit) \
@@ -117,7 +145,39 @@ macro_rules! filter {
              AND ({has_max_spend:UInt8} = 0 OR spend <= {max_spend:Float64}) \
              AND NOT has({excluded_api_keys:Array(String)}, api_key) \
              AND (empty({span_call_types:Array(String)}) \
-                  OR has({span_call_types:Array(String)}, call_type) != {span_excluded:UInt8})"
+                  OR has({span_call_types:Array(String)}, call_type) != {span_excluded:UInt8}) \
+             AND ({has_search:UInt8} = 0 OR request_id = {search:String} \
+                  OR litellm_call_id = {search:String} OR api_key = {search:String} \
+                  OR team_id = {search:String} OR `user` = {search:String} \
+                  OR end_user = {search:String} OR session_id = {search:String} \
+                  OR model_id = {search:String}) \
+             AND ({used_client_oauth_token:String} = '' OR JSONExtractRaw(metadata, \
+                  'used_client_oauth_token') = {used_client_oauth_token:String})"
+        )
+    };
+}
+
+/// One `ORDER BY` for every sort the Logs page offers. A row with no time to first token sorts
+/// last in both directions, and start time then the sorting key break ties.
+macro_rules! order {
+    ($direction:literal) => {
+        concat!(
+            " ORDER BY ({sort_by:String} = 'ttft_ms' AND (completion_start_time IS NULL \
+             OR completion_start_time = end_time)) ASC, \
+             multiIf({sort_by:String} = 'spend', ifNull(spend, 0), \
+             {sort_by:String} = 'total_tokens', toFloat64(total_tokens), \
+             {sort_by:String} = 'endTime', toFloat64(toUnixTimestamp64Milli(end_time)), \
+             {sort_by:String} = 'request_duration_ms', \
+             toFloat64(toUnixTimestamp64Milli(end_time) - toUnixTimestamp64Milli(start_time)), \
+             {sort_by:String} = 'ttft_ms', \
+             toFloat64(ifNull(toUnixTimestamp64Milli(completion_start_time), 0) \
+             - toUnixTimestamp64Milli(start_time)), 0.) ",
+            $direction,
+            ", if({sort_by:String} = 'model', model, '') ",
+            $direction,
+            ", start_time ",
+            $direction,
+            ", request_id ASC, team_id ASC"
         )
     };
 }
@@ -136,16 +196,13 @@ macro_rules! page {
              cache_hit, request_tags, team_id, organization_id, end_user, session_id, status, \
              error_str \
              FROM spend_logs FINAL WHERE ",
-            window!(),
+            scan_window!(),
             " AND (team_id, start_time, request_id) IN (\
              SELECT team_id, start_time, request_id FROM spend_logs FINAL WHERE ",
             filter!(),
-            " ORDER BY start_time ",
-            $direction,
-            ", request_id ASC, team_id ASC LIMIT {limit:UInt64} OFFSET {offset:UInt64}) \
-             ORDER BY start_time ",
-            $direction,
-            ", request_id ASC, team_id ASC"
+            order!($direction),
+            " LIMIT {limit:UInt64} OFFSET {offset:UInt64})",
+            order!($direction)
         )
     };
 }

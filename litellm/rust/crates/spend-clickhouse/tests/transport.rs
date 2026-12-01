@@ -155,6 +155,13 @@ fn filter() -> SpendLogFilter {
         excluded_api_keys: vec!["health".into(), "it's".into()],
         span_call_types: vec!["call_mcp_tool".into(), "list_mcp_tools".into()],
         span_excluded: 1,
+        session_id: "session-1".into(),
+        session_exact: 1,
+        has_search: 1,
+        search: "needle".into(),
+        search_all_time: 1,
+        used_client_oauth_token: "true".into(),
+        sort_by: "spend".into(),
         ..SpendLogFilter::default()
     }
 }
@@ -236,6 +243,14 @@ fn assert_filter_travels_as_parameters(request: &Request) {
         ["['call_mcp_tool','list_mcp_tools']"]
     );
     assert_eq!(sent(request, "param_span_excluded"), ["1"]);
+    assert_eq!(sent(request, "param_session_id"), ["session-1"]);
+    assert_eq!(sent(request, "param_session_exact"), ["1"]);
+    assert_eq!(sent(request, "param_has_search"), ["1"]);
+    assert_eq!(sent(request, "param_search"), ["needle"]);
+    assert_eq!(sent(request, "param_search_all_time"), ["1"]);
+    assert_eq!(sent(request, "param_used_client_oauth_token"), ["true"]);
+    assert_eq!(sent(request, "param_sort_by"), ["spend"]);
+    assert!(!sql.contains("needle"), "{sql}");
 }
 
 #[rstest]
@@ -249,7 +264,7 @@ async fn newest_first_page_is_a_readonly_parameterized_read(filter: SpendLogFilt
     assert!(
         String::from_utf8(request.body)
             .unwrap()
-            .contains("ORDER BY start_time DESC, request_id ASC")
+            .contains(", start_time DESC, request_id ASC")
     );
 }
 
@@ -261,7 +276,7 @@ async fn oldest_first_page_differs_only_in_direction(filter: SpendLogFilter) {
     assert!(
         String::from_utf8(request.body)
             .unwrap()
-            .contains("ORDER BY start_time ASC, request_id ASC")
+            .contains(", start_time ASC, request_id ASC")
     );
 }
 

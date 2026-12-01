@@ -330,26 +330,28 @@ async fn seeded(#[future(awt)] database: Database) -> Seeded {
                 start,
                 json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1","user":"user-1","model":"gpt","model_id":"m1",
                     "model_group":"g1","end_user":"e1","key_alias":"alias-1","session_id":"sess-alpha",
-                    "status":"success","cache_hit":true,"spend":0.5}),
+                    "status":"success","cache_hit":true,"spend":0.5,"total_tokens":30,"end_time":start + 900,
+                    "completion_start_time":start + 100,"metadata":"{\"used_client_oauth_token\": true}"}),
             ),
             spend_row(
                 "b",
                 start + 1_000,
                 json!({"call_type":"call_mcp_tool","team_id":"team-2","api_key":"key-2","user":"user-2","model":"claude","model_id":"m2",
                     "model_group":"g2","end_user":"e2","key_alias":"alias-2","session_id":"sess-beta",
-                    "status":"failure","error_str":"rate limit exceeded","cache_hit":false,"spend":2.5}),
+                    "status":"failure","error_str":"rate limit exceeded","cache_hit":false,"spend":2.5,"total_tokens":10,
+                    "metadata":"{\"used_client_oauth_token\": false}"}),
             ),
             spend_row(
                 "c",
                 start + 1_000,
                 json!({"call_type":"asend_message","team_id":"team-1","api_key":"key-health","user":"user-1","model":"gpt",
-                    "status":"","spend":null}),
+                    "status":"","spend":null,"total_tokens":20,"completion_start_time":start + 1_050}),
             ),
             spend_row(
                 "d",
                 start + WINDOW_MS,
                 json!({"call_type":"acreate_batch","team_id":"team-1","api_key":"key-1","user":"user-1","model":"gpt",
-                    "status":"success","spend":0.25}),
+                    "status":"success","spend":0.25,"total_tokens":40,"completion_start_time":start + WINDOW_MS + 250}),
             ),
             spend_row(
                 "e",
@@ -438,6 +440,46 @@ fn total(body: &str) -> u64 {
     },
     &["req-a"]
 )]
+#[case::session_exact(
+    |filter: &mut SpendLogFilter| { filter.session_exact = 1; filter.session_id = "sess-beta".into() },
+    &["req-b"]
+)]
+#[case::session_exact_is_not_a_substring(
+    |filter: &mut SpendLogFilter| { filter.session_exact = 1; filter.session_id = "beta".into() },
+    &[]
+)]
+#[case::search_team(|filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search = "team-2".into() }, &["req-b"])]
+#[case::search_api_key(|filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search = "key-health".into() }, &["req-c"])]
+#[case::search_user(|filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search = "user-2".into() }, &["req-b"])]
+#[case::search_end_user(|filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search = "e2".into() }, &["req-b"])]
+#[case::search_model_id(|filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search = "m2".into() }, &["req-b"])]
+#[case::search_session(|filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search = "sess-beta".into() }, &["req-b"])]
+#[case::search_is_exact(|filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search = "beta".into() }, &[])]
+#[case::search_litellm_call_id(|filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search = "call-a".into() }, &["req-a"])]
+#[case::search_request_id(|filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search = "req-d".into() }, &["req-d"])]
+#[case::search_request_id_outside_the_window_when_all_time(
+    |filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search_all_time = 1; filter.search = "req-e".into() },
+    &["req-e"]
+)]
+#[case::search_request_id_stays_in_the_window_otherwise(
+    |filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search = "req-e".into() },
+    &[]
+)]
+#[case::search_other_columns_stay_in_the_window_when_all_time(
+    |filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search_all_time = 1; filter.search = "team-2".into() },
+    &["req-b"]
+)]
+#[case::client_oauth_token(|filter: &mut SpendLogFilter| filter.used_client_oauth_token = "true".into(), &["req-a"])]
+#[case::deployment_credential(|filter: &mut SpendLogFilter| filter.used_client_oauth_token = "false".into(), &["req-b"])]
+#[case::sort_spend(|filter: &mut SpendLogFilter| filter.sort_by = "spend".into(), &["req-b", "req-a", "req-d", "req-c"])]
+#[case::sort_total_tokens(|filter: &mut SpendLogFilter| filter.sort_by = "total_tokens".into(), &["req-d", "req-a", "req-c", "req-b"])]
+#[case::sort_end_time(|filter: &mut SpendLogFilter| filter.sort_by = "endTime".into(), &["req-d", "req-b", "req-c", "req-a"])]
+#[case::sort_duration(|filter: &mut SpendLogFilter| filter.sort_by = "request_duration_ms".into(), &["req-a", "req-d", "req-b", "req-c"])]
+#[case::sort_model(|filter: &mut SpendLogFilter| filter.sort_by = "model".into(), &["req-d", "req-c", "req-a", "req-b"])]
+#[case::sort_time_to_first_token_puts_rows_without_one_last(
+    |filter: &mut SpendLogFilter| filter.sort_by = "ttft_ms".into(),
+    &["req-a", "req-c", "req-d", "req-b"]
+)]
 #[case::quote_in_value_is_data(|filter: &mut SpendLogFilter| { filter.has_team_id = 1; filter.team_id = "team-1' OR '1'='1".into() }, &[])]
 #[tokio::test]
 async fn spend_log_page_applies_each_filter(
@@ -463,22 +505,31 @@ async fn spend_log_page_applies_each_filter(
 }
 
 #[rstest]
+#[case::start_time_with_request_id_tie_break("startTime", &["req-a", "req-b", "req-c", "req-d"])]
+#[case::spend("spend", &["req-c", "req-d", "req-a", "req-b"])]
+#[case::model("model", &["req-b", "req-a", "req-c", "req-d"])]
+#[case::time_to_first_token_still_puts_rows_without_one_last("ttft_ms", &["req-c", "req-a", "req-b", "req-d"])]
 #[tokio::test]
-async fn spend_log_page_orders_oldest_first_with_request_id_tie_break(
+async fn spend_log_page_orders_ascending(
     #[future(awt)] seeded: Seeded,
+    #[case] sort_by: &str,
+    #[case] expected: &[&str],
 ) {
     let body = read::<SpendLogsOldestFirst>(
         &seeded.database.client,
         &seeded.database.config,
         &SpendLogPage {
-            filter: seeded.window(),
+            filter: SpendLogFilter {
+                sort_by: sort_by.into(),
+                ..seeded.window()
+            },
             limit: 1000,
             offset: 0,
         },
     )
     .await
     .unwrap();
-    assert_eq!(request_ids(&body), ["req-a", "req-b", "req-c", "req-d"]);
+    assert_eq!(request_ids(&body), expected);
     seeded.database.close().await;
 }
 
