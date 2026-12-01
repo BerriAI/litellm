@@ -89,7 +89,7 @@ def accounting_gateway(directory: Path, *, logs_enabled: bool) -> Iterator[Accou
     environment: Final = MappingProxyType(
         {
             **{key: value for key, value in os.environ.items() if not key.startswith(INHERITED_ENV_PREFIXES)},
-            "DISABLE_SCHEMA_UPDATE": "true",
+            "DISABLE_SCHEMA_UPDATE": "false",
             "STORE_MODEL_IN_DB": "True",
             "PYTHONPATH": str(Path(__file__).resolve().parents[4]),
         }
