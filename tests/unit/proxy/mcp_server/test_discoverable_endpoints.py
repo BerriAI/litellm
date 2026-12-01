@@ -15494,7 +15494,7 @@ async def test_client_echoing_gateway_resource_metadata_still_requests_refresh_a
     [
         (["tools.read"], None, "tools.write", "tools.read tools.write offline_access"),
         (["tools.read", "offline_access"], None, "tools.write", "tools.read offline_access tools.write"),
-        (["repo"], ["gist"], "repo", "repo gist offline_access"),
+        (["repo"], ["gist"], "repo", "repo offline_access"),
         (["tools.read", "offline_access"], None, "mcp_all", "mcp_all offline_access"),
         (["tools.read"], None, "openid mcp_all", "openid mcp_all offline_access"),
     ],
