@@ -1196,9 +1196,6 @@ async def test_out_of_bounds_positional_points_are_not_revived_by_a_longer_list(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("index", [-1, "-1"], ids=["int", "numeric-string"])
 async def test_a_point_counted_from_the_end_marks_the_trailing_tool_result(index):
-    """An agent loop's turn ends in function_call_output items, which have no role and so are
-    missing from the Responses layer's list. Counted from the end there, the point landed on
-    the user message and left the whole tool chain uncached on every step."""
     mock_post = AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200))
     body = await _bridged_body(
         mock_post,
