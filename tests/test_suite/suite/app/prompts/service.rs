@@ -10,8 +10,8 @@ use litellm_app::prompts::{
     AllowedPrompts, CreatePrompt, CreateSourcedPrompt, IdempotencyRequest, PromptError,
     PromptService, TestPrompt,
 };
-use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{OrgId, ProjectId, PromptId, TeamId, UserId};
+use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::ids::{ApiKeyId, OrgId, ProjectId, PromptId, TeamId, UserId};
 use litellm_domain::platform::prompt::template::{PromptTemplate, SourceKind};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
@@ -1273,6 +1273,58 @@ async fn project_admin_reads_only_its_projects_prompts_and_never_writes() {
         assert_eq!(
             env.svc.delete(&reader, private_a).await.unwrap_err(),
             PromptError::Forbidden
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_key_without_the_admin_read_scope_lists_nothing_whatever_its_owner_may_read() {
+    bounded(async {
+        let env = env("prompt_svc_key_scope").await;
+        let any = AllowedPrompts::Unrestricted;
+        let private_a = make(&env, &env.admin_a, env.org_a(), "private-a").await;
+        let key_actor = |scopes: &[KeyScope]| Actor {
+            subject: Subject {
+                caller: Caller::Key {
+                    key: ApiKeyId::new(Ulid::new()),
+                    scopes: scopes.iter().copied().collect(),
+                    owner_user: Some(UserId::new(env.a.user)),
+                },
+                grants: vec![RoleGrant {
+                    role: Role::Member,
+                    scope: RoleScope::Team(TeamId::new(env.a.team)),
+                }],
+            },
+            audit_id: "test".to_owned(),
+        };
+        let inference_only = key_actor(&[KeyScope::Inference]);
+        assert!(
+            env.svc
+                .list(&inference_only, &any)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            env.svc
+                .info(&inference_only, private_a, &any)
+                .await
+                .unwrap_err(),
+            PromptError::NotFound
+        );
+        let reader = key_actor(&[KeyScope::AdminRead]);
+        assert_eq!(
+            env.svc
+                .list(&reader, &any)
+                .await
+                .unwrap()
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            vec![private_a]
         );
         env.close().await;
     })

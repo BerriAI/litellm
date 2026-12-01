@@ -256,6 +256,10 @@ pub enum Action {
     EraseRequestLogs,
     /// Runs a health check on demand (`health:run`): P and O, design §8.11.4.
     RunHealthCheck,
+    /// Updates the profile of the actor's own organization (its name; design §8.11.2 gives O the
+    /// update of its own organization): org_admin of that organization and platform_admin. Every
+    /// other field of an organization is a platform setting and stays on `Write(Organizations)`.
+    UpdateOrgProfile,
 }
 
 /// `org = None` denotes a global resource.
@@ -488,7 +492,8 @@ fn self_service_allows(
         | Action::ImportBilling
         | Action::AdjustBudget
         | Action::EraseRequestLogs
-        | Action::RunHealthCheck => false,
+        | Action::RunHealthCheck
+        | Action::UpdateOrgProfile => false,
     }
 }
 
@@ -520,7 +525,8 @@ fn required_scope(action: &Action) -> KeyScope {
         | Action::ImportBilling
         | Action::AdjustBudget
         | Action::EraseRequestLogs
-        | Action::RunHealthCheck => KeyScope::AdminWrite,
+        | Action::RunHealthCheck
+        | Action::UpdateOrgProfile => KeyScope::AdminWrite,
         Action::ReviewGuardrail => KeyScope::GuardrailsReview,
     }
 }
@@ -773,6 +779,7 @@ fn within_owner_ceiling(action: &Action, target: &Target) -> bool {
         | Action::AdjustBudget
         | Action::EraseRequestLogs
         | Action::RunHealthCheck
+        | Action::UpdateOrgProfile
         | Action::ManageOwnMcpCredential => true,
     }
 }
@@ -820,6 +827,7 @@ fn org_admin_provider_allows(action: &Action, target: &Target) -> bool {
             | Action::AdjustBudget
             | Action::EraseRequestLogs
             | Action::RunHealthCheck
+            | Action::UpdateOrgProfile
             | Action::ManageOwnMcpCredential => false,
         }
 }
@@ -847,6 +855,7 @@ fn org_admin_allows(action: &Action) -> bool {
         | Action::AdjustBudget
         | Action::EraseRequestLogs
         | Action::RunHealthCheck
+        | Action::UpdateOrgProfile
         | Action::McpPin
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
@@ -920,6 +929,7 @@ fn team_admin_allows(action: &Action) -> bool {
         | Action::AdjustBudget
         | Action::EraseRequestLogs
         | Action::RunHealthCheck
+        | Action::UpdateOrgProfile
         | Action::ManageOwnMcpCredential => false,
     }
 }
@@ -959,6 +969,7 @@ fn project_admin_allows(action: &Action) -> bool {
         | Action::AdjustBudget
         | Action::EraseRequestLogs
         | Action::RunHealthCheck
+        | Action::UpdateOrgProfile
         | Action::ManageOwnMcpCredential => false,
     }
 }
@@ -998,6 +1009,7 @@ fn member_allows(action: &Action) -> bool {
         | Action::AdjustBudget
         | Action::EraseRequestLogs
         | Action::RunHealthCheck
+        | Action::UpdateOrgProfile
         | Action::ManageOwnMcpCredential => false,
     }
 }
@@ -1041,6 +1053,7 @@ fn viewer_allows(action: &Action) -> bool {
         | Action::AdjustBudget
         | Action::EraseRequestLogs
         | Action::RunHealthCheck
+        | Action::UpdateOrgProfile
         | Action::ManageOwnMcpCredential => false,
     }
 }

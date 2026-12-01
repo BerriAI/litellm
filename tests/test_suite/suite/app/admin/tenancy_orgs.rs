@@ -191,60 +191,80 @@ async fn org_revision(rig: &Rig, org: OrgId) -> i64 {
 }
 
 #[tokio::test]
-async fn only_a_platform_admin_updates_an_organization() {
-    // `Write(Organizations)` is a platform permission in `authorize` (org_admin_allows): the same
-    // action also flips org-level security switches. Design §8.11.2 lists O for "update own
-    // organization"; that gap is recorded in the P10 ledger, not closed by widening the write here.
+async fn org_admin_updates_only_the_name_of_its_own_organization() {
+    // Design §8.11.2: O updates its own organization. Only the name is a profile field
+    // (`UpdateOrgProfile`); the model allowlist and the end-user switches and limits are platform
+    // settings on `Write(Organizations)`, as is every field of another organization.
     let rig = rig("tenancy_admin_own_org").await;
     let boss = org_admin(user(&rig, "a@example.test").await, rig.org_a);
-    rig.admin
-        .update_org(
-            &rig.root,
-            rig.org_a,
-            1,
-            OrgPatch {
-                name: Some("renamed".into()),
-                ..OrgPatch::default()
-            },
-        )
+    let rename = |name: &str| OrgPatch {
+        name: Some(name.into()),
+        ..OrgPatch::default()
+    };
+    let version = rig
+        .admin
+        .update_org(&boss, rig.org_a, 1, rename("renamed"))
         .await
         .unwrap();
     assert_eq!(
-        rig.admin
-            .update_org(
-                &boss,
-                rig.org_a,
-                2,
-                OrgPatch {
-                    name: Some("x".into()),
-                    ..OrgPatch::default()
-                }
-            )
-            .await,
+        rig.admin.update_org(&boss, rig.org_b, 1, rename("x")).await,
         Err(TenancyError::Forbidden)
     );
-    assert_eq!(
-        rig.admin
-            .update_org(
-                &boss,
-                rig.org_b,
-                1,
-                OrgPatch {
-                    name: Some("x".into()),
-                    ..OrgPatch::default()
-                }
-            )
-            .await,
-        Err(TenancyError::Forbidden)
-    );
-    let name = sqlx::query_scalar!(
-        r#"SELECT name AS "n!" FROM organizations WHERE id = $1"#,
-        to_uuid(rig.org_b.ulid())
+    let switches = [
+        OrgPatch {
+            allowed_models: Some(vec!["gpt-x".into()]),
+            ..OrgPatch::default()
+        },
+        OrgPatch {
+            end_user_auto_create: Some(true),
+            ..OrgPatch::default()
+        },
+        OrgPatch {
+            end_user_cap: Some(5),
+            ..OrgPatch::default()
+        },
+        OrgPatch {
+            end_user_default_policy: Some(None),
+            ..OrgPatch::default()
+        },
+        // A switch next to the name does not smuggle the name in either.
+        OrgPatch {
+            name: Some("both".into()),
+            end_user_cap: Some(5),
+            ..OrgPatch::default()
+        },
+    ];
+    for patch in switches {
+        assert_eq!(
+            rig.admin.update_org(&boss, rig.org_a, version, patch).await,
+            Err(TenancyError::Forbidden)
+        );
+    }
+    let names = sqlx::query!(
+        r#"SELECT id AS "id!", name AS "n!" FROM organizations WHERE id = ANY($1)"#,
+        &[to_uuid(rig.org_a.ulid()), to_uuid(rig.org_b.ulid())]
     )
-    .fetch_one(&rig.pool)
+    .fetch_all(&rig.pool)
     .await
     .unwrap();
-    assert_eq!(name, "org-b");
+    let name_of = |org: OrgId| {
+        names
+            .iter()
+            .find(|row| row.id == to_uuid(org.ulid()))
+            .map(|row| row.n.clone())
+    };
+    assert_eq!(name_of(rig.org_a).as_deref(), Some("renamed"));
+    assert_eq!(name_of(rig.org_b).as_deref(), Some("org-b"));
+    // The platform administrator updates every field.
+    let all = OrgPatch {
+        name: Some("platform".into()),
+        end_user_cap: Some(7),
+        ..OrgPatch::default()
+    };
+    rig.admin
+        .update_org(&rig.root, rig.org_a, version, all)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

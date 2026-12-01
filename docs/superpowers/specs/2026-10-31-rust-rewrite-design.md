@@ -2738,7 +2738,7 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 
 | 资源 | 操作 | 权限 | 作用域 | 门控 |
 |---|---|---|---|---|
-| `organizations` | CRUD；`members`（add、update role、remove） | `organizations:read/write` | P（创建、删除）；O（更新本组织、成员） | —（核心，§8.17.2 组织） |
+| `organizations` | CRUD；`members`（add、update role、remove） | `organizations:read/write` | P（创建、删除、其余全部字段）；O（更新本组织的名称 `organizations:update_profile`、成员；模型白名单与终端用户开关、限额是平台设置，O 不可改，用户裁定 2026-12-01） | —（核心，§8.17.2 组织） |
 | `teams` | CRUD（`?state=deleted` 查看软删除）；`members`（add、bulk、update、remove）；`member-permissions`；`?joinable=true`；`join` | `teams:read/write` | P；O；T（成员） | 已删除实体视图：—（核心；旧 UI 只显示 Enterprise 预告横幅、不门控，`ui/litellm-dashboard/src/components/DeletedTeamsPage/DeletedTeamsPage.tsx:22`） |
 | `projects` | CRUD；项目模型配额（LimitPolicy 中的 `resource_budgets`） | `projects:read/write` | P；O；T | `projects` |
 | `users` | CRUD；`bulk-create`、`bulk-update`；`block`、`unblock` | `users:read/write` | P；O（本组织成员） | limit `max_users`（§8.17.9） |
