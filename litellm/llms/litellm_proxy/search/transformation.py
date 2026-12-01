@@ -1,23 +1,28 @@
 """
 Calls a search tool registered on a LiteLLM proxy.
-Endpoint: POST <proxy>/search/{search_tool_name}
+Endpoint: POST <proxy>/search/{search_tool_name}, or POST <proxy>/search with search_tool_name in the body
+for a name holding a "/", since the proxy decodes %2F before matching the one-segment path route.
 """
 
 from __future__ import annotations
 
-from typing import Final
+from typing import Annotated, Final
 
 import httpx
+from pydantic import Field, TypeAdapter, ValidationError
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, ensure_api_route
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse
+from litellm.llms.litellm_proxy.search.cost_calculator import LITELLM_PROXY_REPORTED_COST_PARAM
 from litellm.secret_managers.main import get_secret_str
 
 _SEARCH_TOOL_NAME: Final = "search_tool_name"
 _FORWARDED_LITELLM_PARAMS: Final = frozenset((_SEARCH_TOOL_NAME,))
 _UNROUTABLE_TOOL_NAMES: Final = frozenset(("", ".", ".."))
+_COST_HEADER: Final = "x-litellm-response-cost"
+_REPORTED_COST: Final[TypeAdapter[float]] = TypeAdapter(Annotated[float, Field(ge=0, allow_inf_nan=False)])
 
 
 class LiteLLMProxySearchConfig(BaseSearchConfig):
@@ -46,7 +51,10 @@ class LiteLLMProxySearchConfig(BaseSearchConfig):
             default_api_base=None,
         )
         auth: Final = {"Authorization": f"Bearer {resolved_key}"} if resolved_key else {}
-        return {**headers, "Content-Type": "application/json", **auth}
+        caller_headers: Final = {
+            name: value for name, value in headers.items() if not (auth and name.lower() == "authorization")
+        }
+        return {**caller_headers, "Content-Type": "application/json", **auth}
 
     def get_complete_url(
         self,
@@ -62,7 +70,12 @@ class LiteLLMProxySearchConfig(BaseSearchConfig):
             )
         tool_name: Final = optional_params.get(_SEARCH_TOOL_NAME)
         if not isinstance(tool_name, str) or tool_name in _UNROUTABLE_TOOL_NAMES:
-            raise _bad_request("Pass search_tool_name, the name of a search tool registered on the LiteLLM proxy.")
+            raise _bad_request(
+                "Set search_tool_name to the name of a search tool registered on the LiteLLM proxy, "
+                "in the call or in the litellm_params of a litellm_proxy search tool."
+            )
+        if _names_tool_in_body(tool_name):
+            return ensure_api_route(resolved_base, "search")
         return ensure_api_route(
             resolved_base, f"search/{encode_url_path_segment(tool_name, field_name=_SEARCH_TOOL_NAME)}"
         )
@@ -73,9 +86,10 @@ class LiteLLMProxySearchConfig(BaseSearchConfig):
         optional_params: dict[str, object],  # mutable-ok: base signature
         **kwargs: object,  # kwargs-ok: BaseSearchConfig.transform_search_request signature
     ) -> dict[str, object]:  # mutable-ok: the http handler sends this as the JSON body
+        keeps_tool_name: Final = _names_tool_in_body(optional_params.get(_SEARCH_TOOL_NAME))
         return {
             "query": query,
-            **{key: value for key, value in optional_params.items() if key != _SEARCH_TOOL_NAME},
+            **{key: value for key, value in optional_params.items() if keeps_tool_name or key != _SEARCH_TOOL_NAME},
         }
 
     def transform_search_response(
@@ -84,7 +98,22 @@ class LiteLLMProxySearchConfig(BaseSearchConfig):
         logging_obj: LiteLLMLoggingObj,
         **kwargs: object,  # kwargs-ok: BaseSearchConfig.transform_search_response signature
     ) -> SearchResponse:
+        logging_obj.optional_params = {  # rebind-ok: the search cost calculator reads optional_params for its cost
+            **logging_obj.optional_params,  # pyright: ignore[reportUnknownMemberType]  # Logging leaves it an untyped dict
+            LITELLM_PROXY_REPORTED_COST_PARAM: _reported_cost(raw_response),
+        }
         return SearchResponse.model_validate_json(raw_response.content)
+
+
+def _reported_cost(raw_response: httpx.Response) -> float | None:
+    try:
+        return _REPORTED_COST.validate_python(raw_response.headers.get(_COST_HEADER))
+    except ValidationError:
+        return None
+
+
+def _names_tool_in_body(tool_name: object) -> bool:
+    return isinstance(tool_name, str) and "/" in tool_name
 
 
 def _bad_request(message: str) -> BadRequestError:

@@ -1,3 +1,4 @@
+import datetime
 import json
 from typing import Final
 
@@ -5,6 +6,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
 
 PROXY_RESPONSE: Final = {
     "object": "search",
@@ -85,18 +87,119 @@ async def test_asearch_calls_the_named_proxy_tool_and_returns_its_response_uncha
     assert response.model_dump(mode="json") == PROXY_RESPONSE
 
 
-def test_a_tool_name_with_a_slash_stays_one_path_segment(respx_mock: respx.MockRouter) -> None:
+def test_a_tool_name_with_a_space_stays_one_path_segment(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://proxy\.example\.com/.*").respond(json=PROXY_RESPONSE)
+
+    litellm.search(
+        query="q",
+        search_provider="litellm_proxy",
+        search_tool_name="web search%",
+        api_base="https://proxy.example.com",
+        api_key="sk-virtual-key",
+    )
+
+    assert route.calls.last.request.url.raw_path == b"/search/web%20search%25"
+    assert json.loads(route.calls.last.request.content) == {"query": "q"}
+
+
+def test_a_tool_name_with_a_slash_is_named_in_the_body_of_the_search_route(respx_mock: respx.MockRouter) -> None:
     route: Final = respx_mock.post(url__regex=r"https://proxy\.example\.com/.*").respond(json=PROXY_RESPONSE)
 
     litellm.search(
         query="q",
         search_provider="litellm_proxy",
         search_tool_name="team/web search",
+        api_base="https://proxy.example.com/v1",
+        api_key="sk-virtual-key",
+        max_results=2,
+    )
+
+    assert route.calls.last.request.url.raw_path == b"/v1/search"
+    assert json.loads(route.calls.last.request.content) == {
+        "query": "q",
+        "max_results": 2,
+        "search_tool_name": "team/web search",
+    }
+
+
+@pytest.mark.parametrize(
+    ("reported_cost", "billed_cost"),
+    [("0.012", 0.012), ("0", 0.0), (None, 0.0), ("not-a-cost", 0.0), ("-1", 0.0), ("nan", 0.0)],
+)
+def test_search_is_billed_at_the_cost_the_proxy_reports(
+    respx_mock: respx.MockRouter, reported_cost: str | None, billed_cost: float
+) -> None:
+    respx_mock.post("https://proxy.example.com/search/web-search").respond(
+        json=PROXY_RESPONSE, headers={"x-litellm-response-cost": reported_cost} if reported_cost is not None else {}
+    )
+
+    response: Final = litellm.search(
+        query="q",
+        search_provider="litellm_proxy",
+        search_tool_name="web-search",
         api_base="https://proxy.example.com",
         api_key="sk-virtual-key",
     )
 
-    assert route.calls.last.request.url.raw_path == b"/search/team%2Fweb%20search"
+    assert response._hidden_params["response_cost"] == pytest.approx(billed_cost)
+
+
+def test_a_caller_cannot_set_the_cost_the_proxy_reports(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://proxy.example.com/search/web-search").respond(json=PROXY_RESPONSE)
+
+    response: Final = litellm.search(
+        query="q",
+        search_provider="litellm_proxy",
+        search_tool_name="web-search",
+        api_base="https://proxy.example.com",
+        api_key="sk-virtual-key",
+        _litellm_proxy_reported_cost=5.0,
+    )
+
+    assert response._hidden_params["response_cost"] == 0.0
+    assert json.loads(route.calls.last.request.content) == {"query": "q"}
+
+
+def test_a_price_set_on_the_tool_wins_over_the_cost_the_proxy_reports(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://proxy.example.com/search/web-search").respond(
+        json=PROXY_RESPONSE, headers={"x-litellm-response-cost": "0.012"}
+    )
+
+    response: Final = litellm.search(
+        query="q",
+        search_provider="litellm_proxy",
+        search_tool_name="web-search",
+        api_base="https://proxy.example.com",
+        api_key="sk-virtual-key",
+        input_cost_per_query=0.05,
+        litellm_logging_obj=Logging(
+            model="proxy-search",
+            messages=[],
+            stream=False,
+            call_type="search",
+            start_time=datetime.datetime.now(),
+            litellm_call_id="proxy-search-price",
+            function_id="f",
+        ),
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(0.05)
+
+
+def test_a_caller_authorization_header_never_joins_the_proxy_key(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://proxy.example.com/search/web-search").respond(json=PROXY_RESPONSE)
+
+    litellm.search(
+        query="q",
+        search_provider="litellm_proxy",
+        search_tool_name="web-search",
+        api_base="https://proxy.example.com",
+        api_key="sk-virtual-key",
+        extra_headers={"authorization": "Bearer sk-user-chosen", "x-litellm-tags": "team-a"},
+    )
+
+    assert route.calls.last.request.headers.get_list("authorization") == ["Bearer sk-virtual-key"]
+    assert route.calls.last.request.headers["x-litellm-tags"] == "team-a"
 
 
 @pytest.mark.parametrize("tool_name", ["..", ".", ""])
