@@ -162,6 +162,7 @@ pub(crate) struct ServiceFamilies {
     session_summary_write_failures: Counter,
     request_log_dropped: CounterVec,
     request_log_written: Counter,
+    request_log_stream_body_over_bound: Counter,
 }
 
 impl ServiceFamilies {
@@ -303,6 +304,11 @@ impl ServiceFamilies {
                 registry,
                 "litellm_request_log_written_total",
                 "Request log detail rows the writer stored.",
+            )?,
+            request_log_stream_body_over_bound: plain_counter(
+                registry,
+                "litellm_request_log_stream_body_over_bound_total",
+                "Streamed response bodies not kept by the request log because they outgrew the body bound.",
             )?,
         })
     }
@@ -516,5 +522,9 @@ impl ServiceMetrics for MetricsRegistry {
 
     fn request_log_written(&self, rows: u64) {
         self.service.request_log_written.inc_by(rows as f64);
+    }
+
+    fn request_log_stream_body_over_bound(&self) {
+        self.service.request_log_stream_body_over_bound.inc();
     }
 }

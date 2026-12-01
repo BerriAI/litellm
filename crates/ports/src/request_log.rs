@@ -48,11 +48,17 @@ pub trait RequestLogMetrics: Send + Sync {
     fn dropped(&self, reason: DropReason, records: u64);
     fn written(&self, rows: u64);
     fn queue_depth(&self, depth: usize);
+
+    /// A streamed response body was not kept because it outgrew the policy's bound.
+    fn stream_body_over_bound(&self) {}
 }
 
 /// The request path's side of the log: never waits, never fails the request.
 pub trait RequestLogSink: Send + Sync {
     fn try_record(&self, record: RequestLogRecord, body: Option<BodyPayload>);
+
+    /// A streamed response body was not kept because it outgrew the policy's bound.
+    fn stream_body_over_bound(&self) {}
 }
 
 /// The effective policy of a team: the platform's, tightened by its organization's and its own.
@@ -329,6 +335,7 @@ pub struct ErrorReport {
     pub top_teams: Vec<TopEntry>,
     pub top_users: Vec<TopEntry>,
     pub top_groups: Vec<TopEntry>,
+    pub top_deployments: Vec<TopEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -391,6 +398,20 @@ pub struct LeakyKey {
     pub key_id: ulid::Ulid,
     pub cache_write_tokens: i64,
     pub requests: i64,
+}
+
+/// One tag's day of use, all from the ledger's rollups: requests, tokens and spend.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct TagActivity {
+    pub day: String,
+    pub tag_id: ulid::Ulid,
+    pub tag_name: String,
+    pub requests: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub spend: Decimal,
 }
 
 /// One day of prompt-cache traffic: the metered input tokens by how the cache treated them. Detail
@@ -457,6 +478,14 @@ pub trait AnalyticsQuery: Send + Sync {
         w: DayWindow,
     ) -> impl Future<Output = Result<Vec<LeakyKey>, RequestLogError>> + Send;
 
+    /// Per UTC day and tag, the use the ledger rolled up. Tags belong to an organization, so only
+    /// the platform and organization scopes see any.
+    fn tag_activity(
+        &self,
+        scope: &VisibleScope,
+        w: DayWindow,
+    ) -> impl Future<Output = Result<Vec<TagActivity>, RequestLogError>> + Send;
+
     /// Per UTC day, the cache read, cache write and uncached input tokens of the window.
     fn prompt_caching(
         &self,
@@ -501,7 +530,9 @@ pub trait RequestLogMaintenance: Send + Sync {
     ) -> impl Future<Output = Result<u64, JobError>> + Send;
 
     /// Teams whose body retention is set (`teams.body_retention_days`), with their days.
-    fn team_body_retention(&self) -> impl Future<Output = Result<Vec<(TeamId, u32)>, JobError>> + Send;
+    fn team_body_retention(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(TeamId, u32)>, JobError>> + Send;
 
     /// Deletes up to `batch` stored bodies of `team` that started before `cutoff`, leaving the
     /// detail rows (`body_stored` becomes false); returns how many.

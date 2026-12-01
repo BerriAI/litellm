@@ -208,6 +208,7 @@ pub struct MeReply {
         super::analytics::guardrail,
         super::analytics::prompt_caching,
         super::analytics::leaky_keys,
+        super::analytics::tags,
     ),
     components(schemas(
         ErrorEnvelope, ErrorBody, IssuedSecret, PlaygroundKeyReply, KeyView, KeyPage, VersionReply,

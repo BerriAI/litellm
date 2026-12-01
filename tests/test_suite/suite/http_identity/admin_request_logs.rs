@@ -441,3 +441,109 @@ async fn prompt_caching_reports_cache_tokens_per_day_weighted_by_the_sample() {
         .await;
     assert_eq!(wide.status(), StatusCode::UNPROCESSABLE_ENTITY, "the report reads detail rows, so the window is 31 days");
 }
+
+#[tokio::test]
+async fn the_errors_report_ranks_deployments_by_their_failures() {
+    let rig = AdminRig::new("rl_http_errors_deployments").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let (busy, quiet) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    for (deployment, requests, errors) in [(busy, 10_i64, 3_i64), (quiet, 20, 1)] {
+        sqlx::query!(
+            r#"INSERT INTO request_rollups (day, org_id, team_id, deployment_id, route_family, http_status, cache_hit, client_kind, requests, errors)
+               VALUES (current_date, $1, $2, $3, 'chat', 502, false, 'curl', $4, $5)"#,
+            to_uuid(base.org.ulid()),
+            to_uuid(base.team.ulid()),
+            deployment,
+            requests,
+            errors
+        )
+        .execute(&base.pool)
+        .await
+        .unwrap();
+    }
+    let admin = rig.admin_browser().await;
+    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+    let report = body_json(
+        admin
+            .get(&format!("/admin/v1/analytics/errors?from={today}&to={today}"))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    let ranked: Vec<(String, i64)> = report["top_deployments"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["id"].as_str().unwrap().to_owned(), d["errors"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        ranked,
+        vec![(from_uuid(busy).to_string(), 3), (from_uuid(quiet).to_string(), 1)],
+        "most failures first, each deployment's own count"
+    );
+}
+
+#[tokio::test]
+async fn tag_activity_comes_from_the_rollups_and_follows_the_organization_scope() {
+    let rig = AdminRig::new("rl_http_tag_activity").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let other = base.tenancy.create_org(&base.root, NewOrg { name: "other".into() }).await.unwrap();
+    let tag_of = |org: OrgId, name: &'static str, cost: i64| {
+        let pool = base.pool.clone();
+        async move {
+            let id = uuid::Uuid::new_v4();
+            sqlx::query!(
+                "INSERT INTO tags (id, org_id, name) VALUES ($1, $2, $3)",
+                id,
+                to_uuid(org.ulid()),
+                name
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query!(
+                r#"INSERT INTO spend_rollups (scope_type, scope_id, period_type, period_start, resource_kind, resource_id, provider,
+                                              cost, input_tokens, output_tokens, requests)
+                   VALUES ('tag', $1, 'day', current_date, 'model_group', $2, 'openai', $3, 10, 20, 4)"#,
+                from_uuid(id).to_string(),
+                uuid::Uuid::new_v4(),
+                rust_decimal::Decimal::new(cost, 0)
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    tag_of(base.org, "blue", 5).await;
+    tag_of(other, "green", 7).await;
+    let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
+    let (_, team_admin) = member_of(&rig, "ta@example.test", Role::TeamAdmin, base.org, Some(base.team)).await;
+    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+    let uri = format!("/admin/v1/analytics/tags?from={today}&to={today}");
+    let names = |page: &Value| -> Vec<String> {
+        let mut names: Vec<String> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["tag_name"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let admin = rig.admin_browser().await;
+    let all = body_json(admin.get(&uri).send(&rig.app).await).await;
+    assert_eq!(names(&all), vec!["blue".to_owned(), "green".to_owned()]);
+    let blue = all["items"].as_array().unwrap().iter().find(|i| i["tag_name"] == "blue").unwrap();
+    assert_eq!(blue["spend"], "5", "money comes from the ledger's rollup");
+    assert_eq!(
+        (blue["requests"].as_i64(), blue["prompt_tokens"].as_i64(), blue["completion_tokens"].as_i64()),
+        (Some(4), Some(10), Some(20))
+    );
+    assert_eq!(names(&body_json(org_admin.get(&uri).send(&rig.app).await).await), vec!["blue".to_owned()]);
+    assert!(
+        names(&body_json(team_admin.get(&uri).send(&rig.app).await).await).is_empty(),
+        "tags belong to an organization, so a team scope sees none"
+    );
+}

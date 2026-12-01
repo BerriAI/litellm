@@ -326,3 +326,34 @@ fn a_response_cost_never_overrides_the_settlements_and_fills_in_only_when_nothin
     assert_eq!(records[0].0.cost_display, Some(money("3")), "the ledger's figure wins");
     assert_eq!(records[1].0.cost_display, Some(money("7")), "without a settlement the response's figure shows");
 }
+
+#[derive(Default)]
+struct OverBoundSink(std::sync::atomic::AtomicU64);
+
+impl RequestLogSink for OverBoundSink {
+    fn try_record(&self, _: RequestLogRecord, _: Option<BodyPayload>) {}
+
+    fn stream_body_over_bound(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_stream_body_over_the_bound_is_reported_to_the_sink() {
+    let sink = Arc::new(OverBoundSink::default());
+    let hook = hook_over(sink.clone());
+    begin(&hook).note_stream_body_over_bound();
+    assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+fn hook_over(sink: Arc<OverBoundSink>) -> Arc<RequestLogHook> {
+    RequestLogHook::new(
+        sink,
+        Arc::new(PolicyCache::new()),
+        SecretRedactor::new(16).expect("redactor"),
+        AuthFailureDetailLimiter::new(50, 20),
+        Arc::new(Fixed(0)),
+        Arc::new(Now),
+        uuid::Uuid::nil(),
+    )
+}
