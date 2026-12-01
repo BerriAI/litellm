@@ -153,7 +153,7 @@ impl RouterUsage {
                 reservation,
             });
         };
-        let (settled, answer) = oneshot::channel();
+        let (settled, settled_rx) = oneshot::channel();
         let settling = Arc::clone(self);
         request.detach(async move {
             drop(settled.send(settling.usage.settle_batch_get(read).await));
@@ -162,7 +162,7 @@ impl RouterUsage {
         Ok(DeclaredUsage {
             read: Box::pin(async move {
                 batch.flush().await;
-                match answer.await {
+                match settled_rx.await {
                     Ok(read) => read,
                     Err(_) => store.get_local_many(&counters),
                 }

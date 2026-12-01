@@ -180,7 +180,7 @@ mod tests {
 
     /// Asks one `Snapshots` for each `(generation, config)` in turn over an empty table, and gives back each snapshot
     /// it handed out with how many times it read the table, rules and names
-    fn snapshots_at(asked: &[(Generation, CostConfig)]) -> (Vec<Arc<CostSnapshot>>, usize) {
+    fn snapshots_at(configs: &[(Generation, CostConfig)]) -> (Vec<Arc<CostSnapshot>>, usize) {
         Python::initialize();
         Python::attach(|py| {
             let table = Arc::new(Store::new(LiveDict::new(&PyDict::new(py))));
@@ -196,7 +196,7 @@ mod tests {
                     },
                 ))
             };
-            let handed: Vec<Arc<CostSnapshot>> = asked
+            let handed: Vec<Arc<CostSnapshot>> = configs
                 .iter()
                 .map(|(generation, config)| {
                     snapshots.at(*generation, config.clone(), read).unwrap()
@@ -240,12 +240,12 @@ mod tests {
             provider: Some("anthropic"),
             ..AdjustmentKey::default()
         };
-        let asked: Vec<(Generation, CostConfig)> = [0.1, 0.1, 0.5, 0.1]
+        let configs: Vec<(Generation, CostConfig)> = [0.1, 0.1, 0.5, 0.1]
             .into_iter()
             .map(|fraction| (GENERATION, discount(fraction)))
             .collect();
 
-        let (handed, reads) = snapshots_at(&asked);
+        let (handed, reads) = snapshots_at(&configs);
 
         let applied: Vec<Option<f64>> = handed
             .iter()

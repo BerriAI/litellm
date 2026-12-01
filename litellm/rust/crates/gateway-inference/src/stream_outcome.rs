@@ -83,7 +83,7 @@ fn lost_connection() -> AttemptError {
 pub(crate) fn broke(error: &litellm_host_http::Error<InferenceError>) -> AttemptError {
     match error {
         litellm_host_http::Error::Call(route) => {
-            routing::route_failure(route, lost_connection).unwrap_or_else(lost_connection)
+            routing::route_failure(route, lost_connection()).unwrap_or_else(lost_connection)
         }
         litellm_host_http::Error::Protocol => lost_connection(),
     }
@@ -91,7 +91,7 @@ pub(crate) fn broke(error: &litellm_host_http::Error<InferenceError>) -> Attempt
 
 /// What a stream failed on: the provider's error event, or the error it broke with.
 pub(crate) enum StreamFailure<'a, E> {
-    Event { status: u16, answer: &'a str },
+    Event { status: u16, data: &'a str },
     Broke(&'a E),
 }
 
@@ -159,14 +159,14 @@ where
         self.read = true;
         match reading {
             Some(Reading {
-                kind: Kind::Failed { status, answer },
+                kind: Kind::Failed { status, data },
                 ..
             }) => self.told(|reporter, counted| Outcome::Failed {
                 counted,
-                error: AttemptError::from_provider(*status, answer, None),
+                error: AttemptError::from_provider(*status, data, None),
                 cause: (reporter.cause)(StreamFailure::Event {
                     status: *status,
-                    answer,
+                    data,
                 }),
             }),
             Some(Reading {

@@ -132,22 +132,62 @@ fn missing_profile(error: &Error) -> Option<&str> {
     }
 }
 
-fn sts_failure(error: &Error) -> Option<(&'static str, &'static str, String, String)> {
+/// An STS call that failed while acquiring AWS credentials: `invalid_web_identity_token`,
+/// `rejected` (with the operation and STS's error code) or `unreachable`.
+#[pyclass(
+    frozen,
+    get_all,
+    name = "StsFailure",
+    module = "litellm.rust_bridge._native"
+)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StsFailure {
+    kind: String,
+    operation: String,
+    code: String,
+    message: String,
+}
+
+#[pymethods]
+impl StsFailure {
+    #[new]
+    fn new(kind: String, operation: String, code: String, message: String) -> Self {
+        Self {
+            kind,
+            operation,
+            code,
+            message,
+        }
+    }
+}
+
+fn sts_failure(error: &Error) -> Option<StsFailure> {
     let (Error::Auth(auth) | Error::Llm(litellm_llms::Error::Auth(auth))) = error else {
         return None;
     };
     Some(match innermost_aws_error(auth)?.sts_failure()? {
-        litellm_auth_aws::StsFailure::InvalidWebIdentityToken { message } => {
-            ("invalid_web_identity_token", "", String::new(), message)
-        }
+        litellm_auth_aws::StsFailure::InvalidWebIdentityToken { message } => StsFailure {
+            kind: "invalid_web_identity_token".to_owned(),
+            operation: String::new(),
+            code: String::new(),
+            message,
+        },
         litellm_auth_aws::StsFailure::Rejected {
             operation,
             code,
             message,
-        } => ("rejected", operation, code, message),
-        litellm_auth_aws::StsFailure::Unreachable => {
-            ("unreachable", "", String::new(), String::new())
-        }
+        } => StsFailure {
+            kind: "rejected".to_owned(),
+            operation: operation.to_owned(),
+            code,
+            message,
+        },
+        litellm_auth_aws::StsFailure::Unreachable => StsFailure {
+            kind: "unreachable".to_owned(),
+            operation: String::new(),
+            code: String::new(),
+            message: String::new(),
+        },
     })
 }
 

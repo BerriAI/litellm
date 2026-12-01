@@ -2,7 +2,7 @@ mod common_utils;
 mod constants;
 mod encoding;
 mod handler;
-mod host_answer;
+mod host_responder;
 mod host_services;
 mod interrupted;
 mod pre_request;
@@ -30,7 +30,7 @@ use crate::common_utils::messages_provider;
 
 pub use common_utils::merge_messages_header_sources;
 pub use encoding::DecodingError;
-pub use host_answer::HostAnswer;
+pub use host_responder::HostResponder;
 pub use host_services::{
     CacheCall, MessagesHostCall, MessagesHostServices, SafeguardsCall, Sent, SentBody,
     TransportCall,
@@ -61,7 +61,7 @@ pub struct MessagesRoute {
     transport: Option<Arc<dyn Transport>>,
     pre_request_hooks: Option<Arc<dyn PreRequestHooks>>,
     safeguards: Option<Arc<dyn Safeguards>>,
-    host_answer: Option<Arc<dyn HostAnswer>>,
+    host_responder: Option<Arc<dyn HostResponder>>,
     pricing: Option<Arc<dyn Pricing>>,
     host_services: MessagesHostServices,
 }
@@ -82,7 +82,7 @@ impl MessagesRoute {
             transport: None,
             pre_request_hooks: None,
             safeguards: None,
-            host_answer: None,
+            host_responder: None,
             pricing: None,
             host_services: MessagesHostServices::default(),
         }
@@ -132,9 +132,9 @@ impl MessagesRoute {
     }
 
     #[must_use]
-    pub fn with_host_answer(self, host_answer: Arc<dyn HostAnswer>) -> Self {
+    pub fn with_host_responder(self, host_responder: Arc<dyn HostResponder>) -> Self {
         Self {
-            host_answer: Some(host_answer),
+            host_responder: Some(host_responder),
             ..self
         }
     }
@@ -195,27 +195,31 @@ impl MessagesRoute {
             let call = match &self.pre_request_hooks {
                 None => call,
                 Some(hooks) => {
-                    let (config, model, _) = Self::provider(&call)?;
+                    let ResolvedProvider { config, model, .. } = Self::provider(&call)?;
                     if let Some(output) = handler::cached(self, config, &model, &context).await? {
                         return Ok(output);
                     }
                     hooks.run(call).await?
                 }
             };
-            let (config, model, provider) = Self::provider(&call)?;
+            let ResolvedProvider {
+                config,
+                model,
+                provider,
+            } = Self::provider(&call)?;
             litellm_inference::diagnostic::provider(&model, provider);
             if self.pre_request_hooks.is_none()
                 && let Some(output) = handler::cached(self, config, &model, &context).await?
             {
                 return Ok(output);
             }
-            if let Some(host_answer) = self
-                .host_answer
+            if let Some(host_responder) = self
+                .host_responder
                 .as_deref()
                 .filter(|_| call.shaping.settings.intercepted)
-                && host_answer.intercept(requested_stream).await?
+                && host_responder.intercept(requested_stream).await?
             {
-                return handler::deliver_answer(self, config, model, requested_stream, &context)
+                return handler::deliver_response(self, config, model, requested_stream, &context)
                     .await;
             }
             if let Some(mock) = call.shaping.settings.mock_response {
@@ -223,13 +227,21 @@ impl MessagesRoute {
                     handler::mocked(self, config, model, &context, mock, requested_stream).await,
                 );
             }
-            if let Some(host_answer) = self
-                .host_answer
+            if let Some(host_responder) = self
+                .host_responder
                 .as_deref()
                 .filter(|_| call.shaping.settings.mcp_gateway)
             {
                 let stream = call.body.params.streams();
-                return handler::answered(self, host_answer, config, model, stream, &context).await;
+                return handler::respond_through_host(
+                    self,
+                    host_responder,
+                    config,
+                    model,
+                    stream,
+                    &context,
+                )
+                .await;
             }
             let secrets = self.secrets.resolve(config.config().secret_names()).await?;
             handler::execute(self, config, model, call, secrets, client_streams, &context)
@@ -239,9 +251,7 @@ impl MessagesRoute {
         .await
     }
 
-    fn provider(
-        call: &MessagesCall,
-    ) -> Result<(common_utils::MessagesProvider, String, &'static str), Error> {
+    fn provider(call: &MessagesCall) -> Result<ResolvedProvider, Error> {
         let provider = resolve_llm_provider(
             &call.body.model,
             call.custom_llm_provider.as_deref(),
@@ -249,12 +259,18 @@ impl MessagesRoute {
         )?;
         let config = messages_provider(provider.provider, provider.model)
             .ok_or_else(|| Error::InvalidProvider(<&str>::from(provider.provider).to_string()))?;
-        Ok((
+        Ok(ResolvedProvider {
             config,
-            provider.model.to_owned(),
-            <&'static str>::from(provider.provider),
-        ))
+            model: provider.model.to_owned(),
+            provider: <&'static str>::from(provider.provider),
+        })
     }
+}
+
+struct ResolvedProvider {
+    config: common_utils::MessagesProvider,
+    model: String,
+    provider: &'static str,
 }
 
 /// Whether this route serves `model` of `custom_llm_provider` itself, as Python's

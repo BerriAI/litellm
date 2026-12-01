@@ -17,7 +17,7 @@ use litellm_gateway::{
 use litellm_gateway_auth_core::Token;
 use rstest::rstest;
 use serde_json::{Value, json};
-use support::{MASTER_KEY, Served, asking, send_as};
+use support::{MASTER_KEY, Served, messages_body, send_as};
 
 /// The hash a key's row is stored under, which names the key in every counter.
 fn hash_token(token: &str) -> String {
@@ -69,7 +69,7 @@ async fn settled(
 }
 
 fn complete() -> Value {
-    asking("claude", Some(16))
+    messages_body("claude", Some(16))
 }
 
 fn streamed() -> Value {
@@ -78,7 +78,7 @@ fn streamed() -> Value {
 }
 
 fn failing() -> Value {
-    asking("broken", Some(16))
+    messages_body("broken", Some(16))
 }
 
 async fn send(app: &Router, body: Value) -> Response {
@@ -235,15 +235,15 @@ async fn a_complete_answer_gives_its_parallel_slot_back_before_it_goes_out() {
     })
     .await;
 
-    let answered = send(&app, complete()).await;
+    let response = send(&app, complete()).await;
     let again = send(&app, complete()).await;
     let failed = send(&app, failing()).await;
     let after_the_failure = send(&app, complete()).await;
 
     assert_eq!(
         (
-            answered.status(),
-            ratelimit_headers(&answered),
+            response.status(),
+            ratelimit_headers(&response),
             again.status(),
             failed.status(),
             ratelimit_headers(&failed),
@@ -509,7 +509,7 @@ async fn a_keys_tpm_limit_reserves_what_the_body_asks_for_and_settles_what_was_u
     .await;
     let hash = hash_token(KEY);
 
-    let admitted = send(&app, asking("claude", Some(50))).await;
+    let admitted = send(&app, messages_body("claude", Some(50))).await;
 
     assert_eq!(admitted.status(), StatusCode::OK);
     assert_eq!(admitted.headers()["x-litellm-key-tpm-limit"], "60");
@@ -525,7 +525,7 @@ async fn a_keys_tpm_limit_reserves_what_the_body_asks_for_and_settles_what_was_u
         Some(27.0),
         "the 51 reserved were not settled to the 27 used"
     );
-    let over = send(&app, asking("claude", Some(50))).await;
+    let over = send(&app, messages_body("claude", Some(50))).await;
     assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(over.headers()["x-litellm-key-tpm-limit"], "60");
     assert!(!over.headers().contains_key("retry-after"));
@@ -539,7 +539,7 @@ async fn a_keys_tpm_limit_reserves_what_the_body_asks_for_and_settles_what_was_u
             .starts_with(&format!("Rate limit exceeded for api_key: {hash}. Limit type: tokens. Current limit: 60, Remaining: 33."))
     );
     assert_eq!(
-        send(&app, asking("claude", Some(20))).await.status(),
+        send(&app, messages_body("claude", Some(20))).await.status(),
         StatusCode::OK,
         "the refused call kept its reservation"
     );
@@ -553,8 +553,8 @@ async fn a_failed_call_gives_its_reserved_tokens_back() {
     })
     .await;
 
-    let failed = send(&app, asking("broken", Some(50))).await;
-    let next = send(&app, asking("claude", Some(50))).await;
+    let failed = send(&app, messages_body("broken", Some(50))).await;
+    let next = send(&app, messages_body("claude", Some(50))).await;
 
     assert_eq!(
         (failed.status(), next.status()),
@@ -577,7 +577,7 @@ async fn a_body_that_sets_no_output_cap_is_capped_at_a_quarter_of_the_token_limi
     })
     .await;
 
-    send(&app, asking("claude", sent)).await;
+    send(&app, messages_body("claude", sent)).await;
 
     let received = upstream.received_requests().await.unwrap();
     let provider_saw: Option<Value> = received.last().map(|request| {
@@ -616,7 +616,7 @@ async fn a_keys_model_limit_counts_only_the_model_it_names(
 ) {
     let Served { app, limiter, .. } = served(limits).await;
 
-    let admitted = send(&app, asking("claude", Some(50))).await;
+    let admitted = send(&app, messages_body("claude", Some(50))).await;
     assert_eq!(admitted.status(), StatusCode::OK);
     settled(
         &limiter,
@@ -625,8 +625,8 @@ async fn a_keys_model_limit_counts_only_the_model_it_names(
         27.0,
     )
     .await;
-    let refused = send(&app, asking("claude", Some(50))).await;
-    let other = send(&app, asking("gpt", Some(50))).await;
+    let refused = send(&app, messages_body("claude", Some(50))).await;
+    let other = send(&app, messages_body("gpt", Some(50))).await;
 
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(!refused.headers().contains_key("retry-after"));
@@ -647,8 +647,8 @@ async fn a_model_limit_is_counted_under_the_models_group() {
     })
     .await;
 
-    let by_alias = send(&app, asking("sonnet", Some(50))).await;
-    let by_group = send(&app, asking("claude", Some(50))).await;
+    let by_alias = send(&app, messages_body("sonnet", Some(50))).await;
+    let by_group = send(&app, messages_body("claude", Some(50))).await;
 
     assert_eq!(
         (by_alias.status(), by_group.status()),
@@ -663,7 +663,7 @@ async fn a_call_through_an_alias_is_charged_to_the_group_the_alias_names() {
     let Served { app, limiter, .. } = served(KeyLimits::default()).await;
     let hash = hash_token(KEY);
 
-    send(&app, asking("sonnet", Some(50))).await;
+    send(&app, messages_body("sonnet", Some(50))).await;
 
     assert_eq!(
         (

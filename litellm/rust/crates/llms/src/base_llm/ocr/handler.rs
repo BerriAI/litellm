@@ -421,8 +421,8 @@ mod tests {
         .await
         .unwrap_err();
 
-        let (status, body, _) = error.upstream_response().expect("the provider answered");
-        assert_eq!((status, body), (429, prefix.as_str()));
+        let response = error.upstream_response().expect("the provider answered");
+        assert_eq!((response.status, response.body), (429, prefix.as_str()));
     }
 
     mod release {

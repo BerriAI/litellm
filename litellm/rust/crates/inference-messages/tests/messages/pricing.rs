@@ -92,18 +92,18 @@ async fn a_message_is_priced_before_the_host_sees_the_result(
         .unwrap();
 
     let [ready]: [ExecutionFacts; 1] = facts.0.into_inner().unwrap().try_into().unwrap();
-    let asked = pricing.0.lock().unwrap().clone();
+    let priced_calls = pricing.0.lock().unwrap().clone();
     match identity {
         None => {
             assert_eq!(ready.cost, Cost::Deferred);
-            assert!(asked.is_empty());
+            assert!(priced_calls.is_empty());
         }
         Some(identity) => {
             let Cost::Priced(priced) = ready.cost else {
                 panic!("a message the route read is priced, got {:?}", ready.cost);
             };
             assert_eq!(priced.receipt.total, 1.0);
-            let [call]: [PricedCall; 1] = asked.try_into().unwrap();
+            let [call]: [PricedCall; 1] = priced_calls.try_into().unwrap();
             assert_eq!(call.identity, identity);
             assert_eq!(
                 (call.provider.as_str(), call.request_model.as_str()),
