@@ -951,7 +951,7 @@ class StandardBuiltInToolCostTracking:
             model_key = model_info.get("key") if isinstance(model_info, dict) else getattr(model_info, "key", None)
 
             if model_key and model_key in litellm.model_cost:
-                return priced_now(litellm.model_cost[model_key]).get("code_interpreter_cost_per_session")
+                return priced_now(litellm.model_cost[model_key]).get("code_interpreter_cost_per_session")  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
 
         except Exception:
             pass

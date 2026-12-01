@@ -3210,7 +3210,7 @@ def _priced_candidates_before_unpriced_rules(candidates: tuple[_CostCandidate, .
 
 def _raw_cost_map_entry(key: str) -> Mapping[str, object] | None:
     raw_entry: Final = litellm.model_cost.get(key)
-    return priced_now(raw_entry) if isinstance(raw_entry, Mapping) else None
+    return priced_now(raw_entry) if isinstance(raw_entry, Mapping) else None  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
 
 
 def pricing_entry_for_cost_calc(
@@ -3579,7 +3579,7 @@ def default_image_cost_calculator(
     if matched_model is None and model_info is None:
         raise Exception(f"Model not found in cost map. Tried checking {models_to_check}")
 
-    shared_cost_info: Final = priced_now(litellm.model_cost[matched_model]) if matched_model is not None else None
+    shared_cost_info: Final = priced_now(litellm.model_cost[matched_model]) if matched_model is not None else None  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
     price_tables: Final = tuple(table for table in (model_info, shared_cost_info) if table is not None)
     image_count: Final = n if n is not None else 1
     unit_counts: Final = (
@@ -3656,14 +3656,14 @@ def default_video_cost_calculator(
         ]
         for _model in models_to_check:
             if _model is not None and _model in litellm.model_cost:
-                cost_info = priced_now(litellm.model_cost[_model])
+                cost_info = priced_now(litellm.model_cost[_model])  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
                 break
 
         # If still not found, try with custom_llm_provider prefix
         if cost_info is None and custom_llm_provider:
             prefixed_model: Final = f"{custom_llm_provider}/{model}"
             if prefixed_model in litellm.model_cost:
-                cost_info = priced_now(litellm.model_cost[prefixed_model])
+                cost_info = priced_now(litellm.model_cost[prefixed_model])  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
 
     if cost_info is None:
         raise Exception(f"Model not found in cost map for model={model}")

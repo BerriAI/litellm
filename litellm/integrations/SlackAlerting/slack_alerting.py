@@ -1075,11 +1075,11 @@ class SlackAlerting(CustomBatchLogger):
         base_model = ""
         if base_model_from_user is not None:
             model_info = priced_now(
-                litellm.model_cost.get(base_model_for_pricing(base_model_from_user) or litellm_model_name, {})
+                litellm.model_cost.get(base_model_for_pricing(base_model_from_user) or litellm_model_name, {})  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
             )
             base_model = f"Base Model: `{base_model_from_user}`\n"
         else:
-            model_info = priced_now(litellm.model_cost.get(litellm_model_name, {}))
+            model_info = priced_now(litellm.model_cost.get(litellm_model_name, {}))  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
         model_info_str = ""
         for k, v in model_info.items():
             if k == "input_cost_per_token" or k == "output_cost_per_token":

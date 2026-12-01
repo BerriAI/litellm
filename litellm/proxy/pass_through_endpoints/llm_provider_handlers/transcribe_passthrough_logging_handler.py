@@ -157,7 +157,7 @@ def transcribe_supported_operations() -> frozenset[str]:
 def transcribe_cost_per_second() -> float | None:
     try:
         return _PricedCostMapEntry.model_validate(
-            priced_now(litellm.model_cost.get(TRANSCRIBE_PRICED_MODEL))
+            priced_now(litellm.model_cost.get(TRANSCRIBE_PRICED_MODEL))  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
         ).input_cost_per_second
     except ValidationError:
         return None

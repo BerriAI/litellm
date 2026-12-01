@@ -72,7 +72,7 @@ def _bedrock_guardrail_pricing(aws_region_name: str | None) -> GuardrailPricing 
         if key is None or key not in litellm.model_cost:
             continue
         try:
-            return GuardrailPricing.model_validate(priced_now(litellm.model_cost[key]))
+            return GuardrailPricing.model_validate(priced_now(litellm.model_cost[key]))  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
         except ValidationError as e:
             verbose_logger.warning("Ignoring malformed guardrail pricing entry %s: %s", key, e)
     return None

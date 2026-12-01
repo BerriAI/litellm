@@ -17050,7 +17050,7 @@ async def model_info_lookup(model: str, custom_llm_provider: str | None = None):
         typed_model_info: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
     except Exception:
         raise HTTPException(status_code=404, detail=detail)
-    cost_map_entry: Final = priced_now(litellm.model_cost.get(typed_model_info["key"]))
+    cost_map_entry: Final = priced_now(litellm.model_cost.get(typed_model_info["key"]))  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
     if cost_map_entry is None:
         raise HTTPException(status_code=404, detail=detail)
     response: Final[_ModelInfoLookupResponse] = {

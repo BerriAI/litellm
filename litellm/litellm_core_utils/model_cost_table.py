@@ -103,11 +103,11 @@ class _Switches:
 
 
 def _switches_of(rows: Iterable[object]) -> tuple[datetime, ...]:
-    scheduled: Final = (row for row in rows if isinstance(row, Mapping) and SCHEDULED_PRICING in row)
+    scheduled: Final = (row for row in rows if isinstance(row, Mapping) and SCHEDULED_PRICING in row)  # pyright: ignore[reportUnknownVariableType]  # an untyped cost map row
     return tuple(
         chain.from_iterable(
             scheduled_switches(row[SCHEDULED_PRICING])  # pyright: ignore[reportUnknownArgumentType]  # an untyped cost map row
-            for row in scheduled
+            for row in scheduled  # pyright: ignore[reportUnknownVariableType]  # an untyped cost map row
         )
     )
 

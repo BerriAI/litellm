@@ -7395,7 +7395,7 @@ _get_model_cost_key = get_model_cost_key
 
 
 def _get_model_info_from_model_cost(key: str) -> dict[str, object]:
-    return priced_now(litellm.model_cost[key])
+    return priced_now(litellm.model_cost[key])  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
 
 
 def _check_provider_match(model_info: dict, custom_llm_provider: str | None) -> bool:
