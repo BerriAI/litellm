@@ -249,6 +249,17 @@ async def test_only_one_of_many_concurrent_workers_gets_each_run(fixture: Fixtur
     assert sum(claim is not None for claim in claims) == 1
 
 
+@pytest.mark.asyncio
+async def test_claim_yields_when_another_worker_holds_the_state_row_lock(fixture: Fixture) -> None:
+    await fixture.repository.monitoring()
+    interval: Final = timedelta(minutes=5)
+    async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"]) as connection:
+        await connection.execute('SELECT id FROM "LiteLLM_PerformanceAlertState" WHERE id = 1 FOR UPDATE')
+        assert await fixture.repository.claim(interval) is None
+
+    assert await fixture.repository.claim(interval) is not None
+
+
 @pytest.mark.parametrize(("seconds_until_due", "claimed"), ((20, True), (60, False)))
 @pytest.mark.asyncio
 async def test_a_timer_firing_just_before_the_run_is_due_still_takes_it(

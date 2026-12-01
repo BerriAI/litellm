@@ -47,7 +47,7 @@ use litellm_router_core::Router;
 use serde_json::{Map, Value, json};
 
 use super::{Registered, parallel_request_limiter};
-use crate::host::{NativeCapacityHost, NativeRows};
+use crate::host::{RustCapacityHost, RustRows};
 
 /// The settlement flushes its own post-call batch, so this deadline never sends it.
 const POST_CALL_DEADLINE: Duration = Duration::from_secs(1);
@@ -60,7 +60,7 @@ pub struct Settings {
     limits: parallel_request_limiter::Settings,
 }
 
-fn reserved(reservation: &PriorityReservation) -> Value {
+fn reservation_to_json(reservation: &PriorityReservation) -> Value {
     match reservation {
         PriorityReservation::Share(share) => json!(share),
         PriorityReservation::Sized { unit, value } => {
@@ -103,7 +103,9 @@ impl Settings {
             priority_reservation: litellm.priority_reservation.as_ref().map(|reservations| {
                 reservations
                     .iter()
-                    .map(|(priority, reservation)| (json!(priority), reserved(reservation)))
+                    .map(|(priority, reservation)| {
+                        (json!(priority), reservation_to_json(reservation))
+                    })
                     .collect()
             }),
             default_priority: written.default_priority,
@@ -142,7 +144,7 @@ fn manifest() -> Manifest {
     Manifest {
         selection: Selection {
             activation: Activation::Required,
-            ..Selection::named(NAME)
+            ..Selection::with_name(NAME)
         },
         subscriptions: vec![
             Subscription {
@@ -180,7 +182,7 @@ pub struct Counted {
 impl Counted {
     /// The master key names no priority class, team or alias. A key names the class its row
     /// holds, its alias and its team's id and alias. A key copy of a team holds no alias here.
-    fn of(identity: &Authenticated<NativeRows>) -> Self {
+    fn of(identity: &Authenticated<RustRows>) -> Self {
         let (priority, key_alias) = match &identity.credential {
             Credential::MasterKey | Credential::Jwt { .. } => (None, None),
             Credential::Key { key, .. } => {
@@ -237,14 +239,14 @@ impl ModelCapacity {
             manifest: manifest(),
             engine: Engine {
                 limiter: Arc::new(StoreLimiter::new(settings.limits.engine(counters), None)),
-                host: Arc::new(NativeCapacityHost::new(active)),
+                host: Arc::new(RustCapacityHost::new(active)),
             },
             settings: settings.engine,
             router,
         })
     }
 
-    pub(crate) fn registered(self: &Arc<Self>) -> Registered {
+    pub(crate) fn to_registered(self: &Arc<Self>) -> Registered {
         Registered::for_caller(self.clone(), Counted::of)
     }
 
@@ -333,7 +335,7 @@ impl ModelCapacity {
                 Some(&counted.stash),
                 &settlement,
                 counted.priority.as_deref(),
-                Charge::Reported(UsageTokens::settled(
+                Charge::Reported(UsageTokens::tokens_for_limit_type(
                     Some(&used),
                     self.settings.rate_limit_type,
                 )),
@@ -420,7 +422,7 @@ mod tests {
     use super::*;
     use crate::test_support::{key, master};
 
-    fn in_team(team: Team<NativeRows>) -> Authenticated<NativeRows> {
+    fn in_team(team: Team<RustRows>) -> Authenticated<RustRows> {
         key(
             "stored",
             Some("key alias"),
@@ -465,7 +467,7 @@ mod tests {
     )]
     #[case::the_master_key(master(), counted_as(None, None, None))]
     fn a_call_is_counted_under_its_team_and_its_keys_alias(
-        #[case] identity: Authenticated<NativeRows>,
+        #[case] identity: Authenticated<RustRows>,
         #[case] expected: KeyFacts,
     ) {
         let KeyFacts {
