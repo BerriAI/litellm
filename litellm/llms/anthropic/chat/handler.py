@@ -87,6 +87,7 @@ from .transformation import (
     ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
     AnthropicConfig,
     JsonModeRequest,
+    anthropic_thinking_lacks_replayed_blocks,
     with_extra_body_fields,
 )
 
@@ -391,6 +392,19 @@ def _with_messages(request: Mapping[str, object], messages: Sequence[object] | N
     return None if messages is None else {**request, "messages": list(messages)}
 
 
+def _without_unsigned_thinking(request: Mapping[str, object]) -> Mapping[str, object] | None:
+    messages: Final = messages_without_unsignable_thinking(request.get("messages"))
+    if messages is None:
+        return None
+    if not anthropic_thinking_lacks_replayed_blocks(request.get("thinking"), messages):
+        return {**request, "messages": list(messages)}
+    verbose_logger.warning(
+        "Dropping 'thinking' param because leaving out unsigned thinking blocks left no thinking block for the "
+        "tool_use turns. The model won't use extended thinking for this turn."
+    )
+    return {**{key: value for key, value in request.items() if key != "thinking"}, "messages": list(messages)}
+
+
 def _remember_unsigned_thinking_rejection(
     target: _RequestTarget, memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT
 ) -> None:
@@ -423,9 +437,7 @@ def _request_the_target_accepts(
 ) -> Mapping[str, object]:
     if memory.get_cache(target.key) != _REJECTS_UNSIGNED_THINKING:
         return request
-    without_unsigned_thinking: Final = _with_messages(
-        request, messages_without_unsignable_thinking(request.get("messages"))
-    )
+    without_unsigned_thinking: Final = _without_unsigned_thinking(request)
     return request if without_unsigned_thinking is None else without_unsigned_thinking
 
 
@@ -443,9 +455,7 @@ def _repaired_request(
     error_text: Final = str(error)
     if is_anthropic_tool_use_id_pattern_error(error_text):
         return _with_messages(request, messages_with_renamed_tool_use_ids(request.get("messages")))
-    without_unsigned_thinking: Final = _with_messages(
-        request, messages_without_unsignable_thinking(request.get("messages"))
-    )
+    without_unsigned_thinking: Final = _without_unsigned_thinking(request)
     if without_unsigned_thinking is None:
         return None
     if is_anthropic_invalid_thinking_block_error(error_text):
