@@ -288,6 +288,8 @@ pub(crate) struct BootstrapConfig {
     pub(crate) tokenizers: TokenizersSection,
     #[serde(default)]
     pub(crate) console: ConsoleSection,
+    #[serde(default)]
+    pub(crate) system: SystemSection,
 }
 
 impl BootstrapConfig {
@@ -366,6 +368,7 @@ impl BootstrapConfig {
         self.billing.check()?;
         self.session.check(self.server.public_base_url())?;
         self.console.check()?;
+        self.system.check()?;
         if self.retention.body_retention_cap_days == 0 {
             return Err(invalid(
                 "retention.body_retention_cap_days",
@@ -1189,6 +1192,11 @@ impl Default for AuthSection {
 }
 
 impl AuthSection {
+    /// Whether break-glass administration with the master key is on (`system/warnings`).
+    pub(crate) fn break_glass_enabled(&self) -> bool {
+        self.break_glass
+    }
+
     /// The authenticator's configuration with the resolved master key; `config_deadline` is
     /// the reloader's (`config_sync.deadline`).
     pub(crate) fn auth_config(
@@ -1883,6 +1891,29 @@ impl ConsoleSection {
                 "console.frame_origins",
                 "every entry must be an absolute http(s) origin",
             ));
+        }
+        Ok(())
+    }
+}
+
+/// `[system]` (plan P10 Task 22, OD-21): facts about the deployment the console shows.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SystemSection {
+    /// The addresses this deployment's outbound traffic leaves from, for customers who allow-list
+    /// them (`GET /admin/v1/system/egress-ips`).
+    pub(crate) egress_ips: Vec<String>,
+}
+
+impl SystemSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        for ip in &self.egress_ips {
+            if ip.parse::<std::net::IpAddr>().is_err() {
+                return Err(invalid(
+                    "system.egress_ips",
+                    "every entry must be an IP address",
+                ));
+            }
         }
         Ok(())
     }
@@ -2949,6 +2980,13 @@ impl Default for OtlpSection {
             metrics: false,
             events: false,
         }
+    }
+}
+
+impl OtlpSection {
+    /// Whether an OTLP endpoint is configured (`GET /admin/v1/system/dependencies`).
+    pub(crate) fn configured(&self) -> bool {
+        !self.endpoint.is_empty()
     }
 }
 
