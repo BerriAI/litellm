@@ -934,6 +934,9 @@ pub(crate) struct SessionRules<'a> {
     /// The statuses a write of the writer with the CSRF token may answer: the route's own answer,
     /// whatever it is, as long as it is not an authentication refusal.
     pub(crate) accepted: &'a [StatusCode],
+    /// What a caller with no right is told by the route: 403, or 404 where the route hides what a
+    /// caller may not see.
+    pub(crate) refused: StatusCode,
 }
 
 pub(crate) async fn assert_session_rules(app: &Router, rules: SessionRules<'_>) {
@@ -983,7 +986,7 @@ pub(crate) async fn assert_session_rules(app: &Router, rules: SessionRules<'_>) 
             Some(rules.body.clone())
         )
         .await,
-        StatusCode::FORBIDDEN,
+        rules.refused,
         "a session without the right is refused"
     );
     assert_eq!(
@@ -995,7 +998,7 @@ pub(crate) async fn assert_session_rules(app: &Router, rules: SessionRules<'_>) 
             Some(rules.body.clone())
         )
         .await,
-        StatusCode::FORBIDDEN,
+        rules.refused,
         "an API key without the right is refused"
     );
     assert_eq!(

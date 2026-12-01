@@ -36,6 +36,11 @@ async fn run_batch(test: &str, file: &str, expected: &[&str]) {
         "console.dist_dir",
         toml::Value::String(dist.display().to_string()),
     );
+    set(
+        &mut config,
+        "request_log.policy_refresh",
+        toml::Value::String("1s".to_owned()),
+    );
     let server = fx.spawn(test, &config, &[]);
     server.wait_ready(STARTUP).await.unwrap();
     let seed = seed(&fx, &server).await;

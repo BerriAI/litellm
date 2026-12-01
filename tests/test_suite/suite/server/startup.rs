@@ -112,11 +112,11 @@ async fn redis_unreachable_still_becomes_ready_with_degraded_check() {
     assert_eq!(status, 200);
     assert_eq!(body["checks"]["redis"], "degraded");
     assert_eq!(body["checks"]["postgres"], "ok");
-    // The MCP session store lives in Redis: the gateway is mounted and starts, and it serves no
-    // session while the store is away (a caller with no credential is refused, never answered).
+    // The MCP session store lives in Redis: the gateway is mounted and starts, and a caller with no
+    // credential is refused (by the host policy, the authentication or the store), never answered.
     let (status, body) = server.get("/mcp").await.unwrap();
     assert!(
-        matches!(status, 401 | 503),
+        matches!(status, 401 | 403 | 503),
         "the MCP route answers a refusal while Redis is down, not {status}: {body}"
     );
 }

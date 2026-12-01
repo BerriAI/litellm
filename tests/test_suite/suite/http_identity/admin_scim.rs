@@ -3,8 +3,7 @@
 
 use http::{Method, StatusCode};
 use litellm_domain::authz::Role;
-use litellm_domain::identity::provider::ProviderKind;
-use litellm_domain::ids::{IdentityProviderId, OrgId, TeamId};
+use litellm_domain::ids::{OrgId, TeamId};
 use litellm_ports::tenancy::{NewMembership, NewOrg, NewTeam};
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -329,25 +328,11 @@ async fn scim_token_plaintext_is_in_the_creating_response_only() {
     bounded(async {
         let rig = AdminRig::new("admin_scim_plaintext_once").await;
         rig.bootstrap().await;
-        // A provider that exists while the deployment holds no SCIM license (a license that lapsed
-        // after the provider was made): the repository writes it past the gate, as the gate only
-        // guards the management write.
-        let provider = IdentityProviderId::new(Ulid::new());
-        rig.base
-            .provider(provider, None, ProviderKind::Scim, json!({}))
-            .await;
-        let tokens = format!("/admin/v1/identity-providers/{provider}/scim-tokens");
-
-        let unlicensed = rig
-            .key(Method::POST, &tokens)
-            .header("idempotency-key", &idem())
-            .json(&json!({}))
-            .send(&rig.app)
-            .await;
-        assert_eq!(unlicensed.status(), StatusCode::FORBIDDEN);
-        assert_eq!(code(&body_json(unlicensed).await), "license_required");
-
+        // Issuing a token is a right of the provider's administrators (design 8.21.14), not a license-gated
+        // write: the license gates the provider itself and the runtime of SCIM requests.
         rig.base.grant(&["scim"]).await;
+        let provider = scim_provider(&rig, None, "plaintext-directory").await;
+        let tokens = format!("/admin/v1/identity-providers/{provider}/scim-tokens");
         let key = idem();
         let created = rig
             .key(Method::POST, &tokens)

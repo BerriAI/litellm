@@ -50,7 +50,15 @@ pub(crate) async fn run_batch(test: &str, file: &'static str, page_ids: &[&str],
     }
     let slug = test.replace("::", "_");
     let fx = Fixture::new(&slug);
-    let server = fx.spawn(&slug, &with_master_key(&fx), &[]);
+    let mut config = with_master_key(&fx);
+    // A policy the console writes reaches the request path at the next refresh; the cases that read a
+    // kept body wait on it.
+    crate::server::set(
+        &mut config,
+        "request_log.policy_refresh",
+        toml::Value::String("1s".to_owned()),
+    );
+    let server = fx.spawn(&slug, &config, &[]);
     server.wait_ready(crate::server::STARTUP).await.unwrap();
     let seed = seed(&fx, &server).await;
     let report = tokio::task::spawn_blocking(move || {
