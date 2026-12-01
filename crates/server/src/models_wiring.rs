@@ -8,7 +8,9 @@ use axum::Router;
 use litellm_api_http::admin;
 use litellm_app::UlidGen;
 use litellm_app::admin::credentials::CredentialsAdmin;
-use litellm_app::admin::models::{ModelsAdmin, ReachabilityProbe, RegistryDirectory};
+use litellm_app::admin::models::{
+    ModelsAdmin, ReachabilityProbe, RegistryDirectory, family_priced,
+};
 use litellm_app::admin::routing::RoutingAdmin;
 use litellm_app::admin::settings::SettingsAdmin;
 use litellm_app::admin::tenancy::Tenancy;
@@ -62,13 +64,21 @@ pub(crate) fn routes(parts: ModelsParts<'_>) -> Router {
         aliases.providers(),
     ));
     let prices_snapshot = snapshot.clone();
-    let prices = Arc::new(move |provider: &str, model: &str| {
-        prices_snapshot
-            .load()
-            .catalog
-            .as_deref()
-            .is_some_and(|catalog| lookup(catalog, provider, model).is_some())
-    });
+    // The snapshot catalog already has the price overrides laid over it.
+    let prices = Arc::new(
+        move |provider: &str,
+              model: &str,
+              family: litellm_domain::usage::detail::EndpointFamily| {
+            prices_snapshot
+                .load()
+                .catalog
+                .as_deref()
+                .is_some_and(|catalog| {
+                    lookup(catalog, provider, model)
+                        .is_some_and(|entry| family_priced(&entry.lowered.prices, family))
+                })
+        },
+    );
     let outbound = Arc::new(HttpAgentOutbound::new(
         Arc::new(http.clone()),
         cfg.http.private_networks(),

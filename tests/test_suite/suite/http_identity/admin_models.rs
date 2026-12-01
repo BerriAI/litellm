@@ -107,7 +107,11 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
         gate(),
         UlidGen,
         Arc::new(Directory),
-        Arc::new(|_provider: &str, _model: &str| false),
+        Arc::new(
+            |_provider: &str,
+             _model: &str,
+             _family: litellm_domain::usage::detail::EndpointFamily| false,
+        ),
         Arc::new(ReachabilityProbe::new(outbound)),
     ));
     let credentials = Arc::new(CredentialsAdmin::new(

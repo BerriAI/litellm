@@ -786,3 +786,29 @@ async fn alias_collision_with_another_group_is_refused() {
         ["fast", "quick"]
     );
 }
+
+#[test]
+fn a_family_is_priced_by_its_own_metered_units() {
+    use litellm_app::admin::models::family_priced;
+    use litellm_domain::cost::price::Prices;
+    let none = Prices::default();
+    // A family that meters a unit needs a price for it; one that meters nothing needs none.
+    for metered in [
+        EndpointFamily::Chat,
+        EndpointFamily::Images,
+        EndpointFamily::Audio,
+        EndpointFamily::Rerank,
+        EndpointFamily::Ocr,
+        EndpointFamily::Search,
+        EndpointFamily::Video,
+    ] {
+        assert!(!family_priced(&none, metered), "{metered:?} is unpriced");
+    }
+    for free in [
+        EndpointFamily::Files,
+        EndpointFamily::Batches,
+        EndpointFamily::Passthrough,
+    ] {
+        assert!(family_priced(&none, free), "{free:?} meters nothing");
+    }
+}
