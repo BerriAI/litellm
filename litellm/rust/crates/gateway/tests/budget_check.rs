@@ -748,6 +748,26 @@ fn current_cost_in(body: &str) -> Option<f64> {
         .ok()
 }
 
+/// The spend a refusal says the key holds once it reaches `spent`, or the last one read. A served
+/// call is charged after its answer is sent, so the first refusal can come while the calls served
+/// ahead of it are still being charged.
+async fn spend_once_charged(
+    gateway: &Gateway,
+    extra: &Value,
+    refused: Option<&Answered>,
+    spent: f64,
+) -> f64 {
+    let mut charged = refused.and_then(current_cost).unwrap_or(f64::NAN);
+    for _ in 0..250 {
+        if (charged - spent).abs() < 1e-12 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        charged = current_cost(&gateway.send_with(extra.clone()).await).unwrap_or(f64::NAN);
+    }
+    charged
+}
+
 /// A budgeted key's call with thinking or web search stays native: each one reaches the provider
 /// once and charges the key what Python charges for the same answer, so the key's own calls spend
 /// it past its budget and the next one is refused before it reaches the provider. `cost` is what
@@ -784,8 +804,9 @@ async fn a_budgeted_key_is_charged_for_thinking_and_web_search_and_refused_past_
     .await;
 
     let (served, refused) = served_until_refused(&gateway, &extra).await;
+    let charged =
+        spend_once_charged(&gateway, &extra, refused.as_ref(), cost * served as f64).await;
     let sent = gateway.close().await;
-    let charged = refused.as_ref().and_then(current_cost).unwrap_or(f64::NAN);
 
     assert_eq!(
         (
