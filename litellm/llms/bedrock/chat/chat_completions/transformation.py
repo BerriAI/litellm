@@ -264,7 +264,7 @@ class BedrockRuntimeChatCompletionsStreamingHandler(OpenAIChatCompletionStreamin
 
     def __init__(
         self,
-        streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
+        streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse | None,
         sync_stream: bool,
         json_mode: bool | None = False,
     ) -> None:

@@ -2368,7 +2368,21 @@ _PROMPT_BODY_MISTRAL_MODELS: Final = (
 )
 
 
-def invoke_takes_openai_chat_body(model: str) -> bool:
+def _invoke_openai_chat_body_flag(
+    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None]
+) -> bool | None:
+    keys: Final = (f"bedrock/{model}", *_bedrock_model_info_candidates(model))
+    entries: Final = (model_cost_entry(key) for key in keys)
+    flags: Final = (entry.get("bedrock_invoke_takes_openai_chat_body") for entry in entries if entry is not None)
+    return next((flag for flag in flags if isinstance(flag, bool)), None)
+
+
+def invoke_takes_openai_chat_body(
+    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_entry
+) -> bool:
+    flag: Final = _invoke_openai_chat_body_flag(model, model_cost_entry)
+    if flag is not None:
+        return flag
     base_model: Final = get_bedrock_base_model(model)
     if base_model.startswith("qwen."):
         return True

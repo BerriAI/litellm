@@ -1033,6 +1033,59 @@ def test_openai_chat_body_invoke_stream_rebuilds_the_tool_call_and_usage(
     assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (21, 9)
 
 
+def _positional_tool_call_stream(model_id: str) -> bytes:
+    tool_call_start: Final = {
+        "role": "assistant",
+        "tool_calls": [
+            {"index": 0, "id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": ""}}
+        ],
+    }
+    tool_call_arguments: Final = {
+        "tool_calls": [{"index": 0, "id": "call_0", "function": {"arguments": '{"city": "Paris"}'}}]
+    }
+    return b"".join(
+        _bedrock_event_stream_frame(_openai_chat_chunk(model_id, choices, None))
+        for choices in (
+            [{"index": 0, "delta": tool_call_start, "finish_reason": None}],
+            [{"index": 0, "delta": tool_call_arguments, "finish_reason": None}],
+            [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        )
+    )
+
+
+def _streamed_tool_call_ids(client: HTTPHandler, model_id: str) -> tuple[str | None, ...]:
+    stream: Final = litellm.completion(
+        model=f"bedrock/invoke/{model_id}",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        stream=True,
+        client=client,
+    )
+    tool_calls: Final = (chunk.choices[0].delta.tool_calls or () for chunk in stream if chunk.choices)
+    return tuple(tool_call.id for tool_call in itertools.chain.from_iterable(tool_calls))
+
+
+@pytest.mark.parametrize("model_id", ["qwen.qwen3-32b-v1:0", "mistral.mistral-large-3-675b-instruct"])
+def test_openai_chat_body_invoke_stream_gives_each_call_its_own_tool_call_id(
+    _aws_test_credentials: None, model_id: str
+) -> None:
+    client: Final = HTTPHandler(
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, content=_positional_tool_call_stream(model_id))
+            )
+        )
+    )
+
+    first: Final = _streamed_tool_call_ids(client, model_id)
+    second: Final = _streamed_tool_call_ids(client, model_id)
+
+    assert len(first) == 2
+    assert len(set(first)) == 1
+    assert "call_0" not in first
+    assert set(first).isdisjoint(second)
+
+
 def _truncated_frame() -> bytes:
     return _bedrock_event_stream_frame(_openai_stream_chunk({"role": "assistant"}))[:-8]
 
