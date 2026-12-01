@@ -1,0 +1,20 @@
+{
+ "source_sha": "73535dbb481739bb41e509a9e1d214dcd24794c5",
+ "read_utc": "2026-12-01T01:34:26Z",
+ "credential_updated_utc": "2026-12-01 01:34:07.12",
+ "keys": [
+  "access_token",
+  "connected_at",
+  "expires_at",
+  "refresh_token",
+  "scopes",
+  "type"
+ ],
+ "has_access_token": true,
+ "has_refresh_token": true,
+ "access_token_sha256_10": "170d5c52dc",
+ "refresh_token_sha256_10": "e8950311a3",
+ "expires_at": "2026-12-01T09:34:07.115392+00:00",
+ "granted_scope_count": 36,
+ "offline_access_granted": true
+}

@@ -1,0 +1,104 @@
+[
+ {
+  "utc": "2026-12-01T00:55:21Z",
+  "from": "/v1/mcp/server/oauth/af309339d7e8fdaf56cd71d985b895b8/authorize",
+  "host": "auth.atlassian.com",
+  "path": "/authorize",
+  "scope_tokens": 39,
+  "has_offline_access": false,
+  "param_names": [
+   "client_id",
+   "code_challenge",
+   "code_challenge_method",
+   "redirect_uri",
+   "response_type",
+   "scope",
+   "state"
+  ]
+ },
+ {
+  "utc": "2026-12-01T00:56:11Z",
+  "from": "/v1/mcp/server/oauth/af309339d7e8fdaf56cd71d985b895b8/authorize",
+  "host": "auth.atlassian.com",
+  "path": "/authorize",
+  "scope_tokens": 39,
+  "has_offline_access": false,
+  "param_names": [
+   "client_id",
+   "code_challenge",
+   "code_challenge_method",
+   "redirect_uri",
+   "response_type",
+   "scope",
+   "state"
+  ]
+ },
+ {
+  "utc": "2026-12-01T01:17:09Z",
+  "from": "/v1/mcp/server/oauth/af309339d7e8fdaf56cd71d985b895b8/authorize",
+  "host": "auth.atlassian.com",
+  "path": "/authorize",
+  "scope_tokens": 39,
+  "has_offline_access": false,
+  "param_names": [
+   "client_id",
+   "code_challenge",
+   "code_challenge_method",
+   "redirect_uri",
+   "response_type",
+   "scope",
+   "state"
+  ]
+ },
+ {
+  "utc": "2026-12-01T01:17:16Z",
+  "from": "/v1/mcp/server/oauth/af309339d7e8fdaf56cd71d985b895b8/authorize",
+  "host": "auth.atlassian.com",
+  "path": "/authorize",
+  "scope_tokens": 39,
+  "has_offline_access": false,
+  "param_names": [
+   "client_id",
+   "code_challenge",
+   "code_challenge_method",
+   "redirect_uri",
+   "response_type",
+   "scope",
+   "state"
+  ]
+ },
+ {
+  "utc": "2026-12-01T01:17:25Z",
+  "from": "/v1/mcp/server/oauth/af309339d7e8fdaf56cd71d985b895b8/authorize",
+  "host": "auth.atlassian.com",
+  "path": "/authorize",
+  "scope_tokens": 39,
+  "has_offline_access": false,
+  "param_names": [
+   "client_id",
+   "code_challenge",
+   "code_challenge_method",
+   "redirect_uri",
+   "response_type",
+   "scope",
+   "state"
+  ]
+ },
+ {
+  "utc": "2026-12-01T01:18:59Z",
+  "from": "/v1/mcp/server/oauth/af309339d7e8fdaf56cd71d985b895b8/authorize",
+  "host": "auth.atlassian.com",
+  "path": "/authorize",
+  "scope_tokens": 39,
+  "has_offline_access": false,
+  "param_names": [
+   "client_id",
+   "code_challenge",
+   "code_challenge_method",
+   "redirect_uri",
+   "response_type",
+   "scope",
+   "state"
+  ]
+ }
+]

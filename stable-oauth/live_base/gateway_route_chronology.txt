@@ -1,0 +1,81 @@
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+POST /register 201 Created
+POST /atlassian_mcp/mcp 400 Bad Request
+POST /atlassian_mcp/mcp 401 Unauthorized
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+POST /login 303 See Other
+GET /ui/connect 307 Temporary Redirect
+GET /ui/connect/ 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<server_id>/register 200 OK
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /sso/key/generate 200 OK
+POST /login 303 See Other
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+POST /register 201 Created
+GET /ui/connect 307 Temporary Redirect
+GET /ui/connect/ 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<server_id>/register 200 OK
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+POST /login 303 See Other
+GET /ui/connect 307 Temporary Redirect
+GET /ui/connect/ 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<server_id>/register 200 OK
+GET /ui/connect/ 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<server_id>/token 200 OK
+POST /v1/mcp/server/<server_id>/oauth-user-credential 200 OK
+GET /authorize/flow 200 OK
+GET /authorize/flow 200 OK
+GET /authorize/flow 200 OK
+GET /authorize/flow 200 OK
+GET /authorize/flow 200 OK
+GET /authorize/flow 200 OK
+GET /authorize/flow 400 Bad Request
+GET /authorize/flow 400 Bad Request
+GET /authorize/flow 400 Bad Request
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+POST /register 201 Created
+GET /ui/connect 307 Temporary Redirect
+GET /ui/connect/ 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<server_id>/register 200 OK
+GET /ui/connect/ 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<server_id>/token 200 OK
+POST /v1/mcp/server/<server_id>/oauth-user-credential 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<server_id>/register 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<server_id>/token 200 OK
+POST /v1/mcp/server/<server_id>/oauth-user-credential 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<server_id>/register 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<server_id>/token 200 OK
+POST /v1/mcp/server/<server_id>/oauth-user-credential 200 OK
+GET /authorize/flow 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<server_id>/register 200 OK

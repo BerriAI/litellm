@@ -1,0 +1,47 @@
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+POST /register 201 Created
+POST /login 303 See Other
+GET /ui/connect 307 Temporary Redirect
+GET /ui/connect/ 200 OK
+GET /litellm/.well-known/litellm-ui-config 200 OK
+GET /litellm/.well-known/litellm-ui-config 200 OK
+GET /management/v1/users/me 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<id>/register 200 OK
+GET /authorize/flow 400 Bad Request
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+GET /.well-known/oauth-authorization-server/mcp 200 OK
+GET /.well-known/oauth-protected-resource/atlassian_mcp/mcp 200 OK
+POST /login 303 See Other
+GET /ui/connect 307 Temporary Redirect
+GET /ui/connect/ 200 OK
+GET /litellm/.well-known/litellm-ui-config 200 OK
+GET /litellm/.well-known/litellm-ui-config 200 OK
+GET /management/v1/users/me 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<id>/register 200 OK
+GET /ui/connect/ 200 OK
+GET /litellm/.well-known/litellm-ui-config 200 OK
+GET /litellm/.well-known/litellm-ui-config 200 OK
+GET /management/v1/users/me 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<id>/token 200 OK
+POST /v1/mcp/server/<id>/oauth-user-credential 200 OK
+GET /authorize/flow 200 OK
+POST /v1/mcp/server/oauth/<id>/register 200 OK
+POST /key/generate 200 OK
+POST /atlassian_mcp/mcp 200 OK
+POST /atlassian_mcp/mcp 202 Accepted
+POST /atlassian_mcp/mcp 200 OK
+POST /atlassian_mcp/mcp 200 OK
+POST /atlassian_mcp/mcp 202 Accepted
+POST /atlassian_mcp/mcp 200 OK
+POST /atlassian_mcp/mcp 200 OK
+POST /atlassian_mcp/mcp 200 OK
+POST /atlassian_mcp/mcp 202 Accepted
+POST /atlassian_mcp/mcp 200 OK
+POST /atlassian_mcp/mcp 200 OK

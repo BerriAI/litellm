@@ -1,0 +1,4 @@
+litellm/proxy/mcp_server/discoverable_endpoints.py | added/changed lines 13 | removed lines 2 | executable 8 | executed 8 | missed []
+   function _managed_authorization_scope statements 10/10 branches 0/0
+   function _with_server_refresh_scope statements 4/4 branches 2/2
+   function  statements 242/242 branches 0/0

@@ -1,0 +1,3 @@
+initialize 200 atlassian_mcp False
+tools/list 200 count 26 error None
+tools/call atlassian_mcp-atlassianUserInfo 200 isError False jsonrpc_error None content_items 1 text_len 68 shape <redacted: account fields>

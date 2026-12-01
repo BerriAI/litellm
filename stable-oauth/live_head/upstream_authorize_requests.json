@@ -1,0 +1,36 @@
+[
+ {
+  "utc": "2026-12-01T01:30:20Z",
+  "gateway_route": "/v1/mcp/server/oauth/<id>/authorize",
+  "provider": "auth.atlassian.com/authorize",
+  "scope_count": 40,
+  "has_offline_access": true,
+  "scopes": null,
+  "param_names": [
+   "client_id",
+   "code_challenge",
+   "code_challenge_method",
+   "redirect_uri",
+   "response_type",
+   "scope",
+   "state"
+  ]
+ },
+ {
+  "utc": "2026-12-01T01:30:26Z",
+  "gateway_route": "/v1/mcp/server/oauth/<id>/authorize",
+  "provider": "auth.atlassian.com/authorize",
+  "scope_count": 40,
+  "has_offline_access": true,
+  "scopes": null,
+  "param_names": [
+   "client_id",
+   "code_challenge",
+   "code_challenge_method",
+   "redirect_uri",
+   "response_type",
+   "scope",
+   "state"
+  ]
+ }
+]

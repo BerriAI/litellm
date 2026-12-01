@@ -1,0 +1,16 @@
+model_list: []
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  coordination_redis:
+    host: 127.0.0.1
+    port: 6420
+router_settings:
+  redis_host: 127.0.0.1
+  redis_port: 6420
+mcp_servers:
+  atlassian_mcp:
+    url: https://mcp.atlassian.com/v2/mcp
+    transport: http
+    auth_type: oauth2
+    oauth2_flow: authorization_code
+    allow_all_keys: true

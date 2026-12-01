@@ -1,0 +1,17 @@
+{
+ "source_sha": "5da7b2353e560e137bfff716fa7247692fed7883",
+ "read_utc": "2026-12-01T01:19:58Z",
+ "credential_updated_utc": "2026-12-01T01:18:38Z",
+ "has_access_token": true,
+ "has_refresh_token": false,
+ "granted_scope_count": 35,
+ "requested_scope_count": 39,
+ "offline_access_granted": false,
+ "requested_not_granted": [
+  "delete:jira:agent-interface",
+  "manage:jira:agent-interface",
+  "read:bitbucket:agent-interface",
+  "write:bitbucket:agent-interface"
+ ],
+ "needs_scopes_field": null
+}

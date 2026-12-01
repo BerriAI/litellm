@@ -1,0 +1,36 @@
+$ cd <base checkout> && /home/ubuntu/task-scratch/mcp-backports/venv/stable/bin/python -m pytest tests/unit/proxy/mcp_server/test_discoverable_endpoints.py -q -n 0 -p no:cacheprovider --timeout=300
+........................................................................ [  8%]
+........................................................................ [ 16%]
+........................................................................ [ 24%]
+........................................................................ [ 33%]
+........................................................................ [ 41%]
+........................................................................ [ 49%]
+........................................................................ [ 57%]
+........................................................................ [ 66%]
+........................................................................ [ 74%]
+........................................................................ [ 82%]
+........................................................................ [ 90%]
+........................................................................ [ 99%]
+........                                                                 [100%]
+=============================== warnings summary ===============================
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_authorize_clientless_bridge_loads_shared_client_before_choosing_the_arm[True-https://litellm.example.com/callback-shared-gateway-client]
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_persist_dcr_client_for_client_forwarded_server_only_when_it_is_a_bridge[True-persisted]
+  /home/ubuntu/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'dcr_issuer', 'dcr_server_url', 'id_jag_subject_source', 'id_jag_resource_client_id' on TypedDict class 'MCPCredentials' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py: 49 warnings
+  /home/ubuntu/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 25 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    return self._jws.encode(
+
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py: 43 warnings
+  /home/ubuntu/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/jwt/api_jwt.py:370: InsecureKeyLengthWarning: The HMAC key is 25 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
+    decoded = self.decode_complete(
+
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_gateway_authorize_routes_forward_server_scope[/authorize/mcp-session]
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py::test_gateway_authorize_routes_forward_server_scope[/authorize]
+  /home/ubuntu/task-scratch/mcp-backports/venv/stable/lib/python3.12/site-packages/starlette/testclient.py:454: DeprecationWarning: Setting per-request cookies=<...> is being deprecated, because the expected behaviour on cookie persistence is ambiguous. Set cookies directly on the client instance instead.
+    return super().request(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+872 passed, 96 warnings in 32.83s
+EXIT 0
