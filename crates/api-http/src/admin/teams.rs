@@ -10,8 +10,9 @@ use axum::response::Response;
 use axum::routing::{get, post, put};
 use litellm_app::admin::scope::failure as to_failure;
 use litellm_app::admin::tenancy::{ListedTeam as TeamRow, TenancyFlows};
-use litellm_app::admin::types::{CascadeMode, LimitTarget, TeamDetail, TeamPatch};
+use litellm_app::admin::types::{CascadeMode, LimitTarget, NewTeam, TeamDetail, TeamPatch};
 use litellm_domain::ids::{OrgId, TeamId};
+use litellm_domain::limits::LimitPolicy;
 use litellm_domain::responses::StorePolicy;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -161,6 +162,8 @@ fn detail_json(detail: &TeamDetail) -> Value {
 struct CreateBody {
     org_id: String,
     name: String,
+    limit_policy: Option<LimitPolicy>,
+    allowed_models: Option<Vec<String>>,
 }
 
 async fn create<Au: AdminAuthority, T: TenancyFlows>(
@@ -174,8 +177,12 @@ async fn create<Au: AdminAuthority, T: TenancyFlows>(
         .service
         .create_team(
             &caller.actor,
-            parsed::<OrgId>(&body.org_id, "org_id")?,
-            body.name,
+            NewTeam {
+                org: parsed::<OrgId>(&body.org_id, "org_id")?,
+                name: body.name,
+                limit_policy: body.limit_policy,
+                allowed_models: body.allowed_models,
+            },
         )
         .await
         .map_err(tenancy_error)?;

@@ -48,7 +48,7 @@ pub mod types {
     pub use litellm_ports::tenancy::{
         AccessGroupMember, AccessGroupRow, BulkFailure, CascadeEffects, CascadeMode,
         EndUserAdminRow, GrantFilter, GrantRow, LimitSource, LimitTarget, MemberRow, NewGrant,
-        NewMembership, NewServiceAccount, NewTag, NewUser, OrgPatch, OrgRow, ProjectPatch,
+        NewMembership, NewServiceAccount, NewTag, NewTeam, NewUser, OrgPatch, OrgRow, ProjectPatch,
         ProjectRow, ServiceAccountPatch, ServiceAccountRow, TagCleanup, TagRow, TeamDetail,
         TeamPatch, TeamRow, TemplateRow, TenancyError, UserFilter, UserPatch, UserRow,
     };

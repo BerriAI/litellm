@@ -6,11 +6,11 @@
 
 use litellm_domain::admin::settings::{
     AssetRefusal, HubSettings, ObservabilitySettings, PricingSettings, ReleaseCheckSettings,
-    RequestLoggingSettings, RoutingDefaults, UiSettings, WebsearchInterceptionSettings,
-    check_asset,
+    RequestLoggingSettings, RoutingDefaults, TenantDefaultsTeam, TenantDefaultsUser, UiSettings,
+    WebsearchInterceptionSettings, check_asset, check_within_org,
 };
 use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
-use litellm_domain::ids::EventId;
+use litellm_domain::ids::{EventId, OrgId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
 use litellm_ports::clock::IdGen;
@@ -39,6 +39,8 @@ pub enum Namespace {
     ReleaseCheck,
     UiSettings,
     Hub,
+    TenantDefaultsTeam,
+    TenantDefaultsUser,
 }
 
 impl Namespace {
@@ -66,6 +68,8 @@ impl Namespace {
             Namespace::ReleaseCheck => "release-check",
             Namespace::UiSettings => "ui-settings",
             Namespace::Hub => "hub",
+            Namespace::TenantDefaultsTeam => "tenant-defaults.team",
+            Namespace::TenantDefaultsUser => "tenant-defaults.user",
         }
     }
 
@@ -83,6 +87,9 @@ impl Namespace {
     fn resource(self) -> AdminResource {
         match self {
             Namespace::UiSettings | Namespace::Hub => AdminResource::UiSettings,
+            Namespace::TenantDefaultsTeam | Namespace::TenantDefaultsUser => {
+                AdminResource::TenantDefaults
+            }
             _ => AdminResource::Settings,
         }
     }
@@ -130,6 +137,12 @@ pub fn validated(
         }
         Namespace::WebsearchInterception => {
             typed::<WebsearchInterceptionSettings>(value, WebsearchInterceptionSettings::validate)
+        }
+        Namespace::TenantDefaultsTeam => {
+            typed::<TenantDefaultsTeam>(value, TenantDefaultsTeam::validate)
+        }
+        Namespace::TenantDefaultsUser => {
+            typed::<TenantDefaultsUser>(value, TenantDefaultsUser::validate)
         }
     }
 }
@@ -238,6 +251,83 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
             .ok_or(AdminFailure::NotFound)
     }
 
+    /// The authorization of a tenant-defaults request: the platform row is a platform matter, an
+    /// organization's own row belongs to that organization's administrators (and the platform's);
+    /// users are gateway-wide, so only the team defaults have organization rows.
+    fn permit_defaults(
+        actor: &Actor,
+        action: Action,
+        ns: Namespace,
+        org: Option<OrgId>,
+    ) -> Result<(), AdminFailure> {
+        let target = Target {
+            org,
+            ..Target::default()
+        };
+        match authorize(&actor.subject, &action, &target) {
+            Decision::Allow => {}
+            Decision::Deny(_) => return Err(AdminFailure::Forbidden),
+        }
+        if org.is_some() && ns != Namespace::TenantDefaultsTeam {
+            return Err(AdminFailure::InvalidRequest {
+                reason: "only the team defaults can be overridden by an organization".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The `tenant-defaults.team` or `.user` row of the platform (`org = None`) or of one
+    /// organization.
+    pub async fn get_defaults(
+        &self,
+        actor: &Actor,
+        ns: Namespace,
+        org: Option<OrgId>,
+    ) -> Result<SettingView, AdminFailure> {
+        Self::permit_defaults(actor, Action::Read(ns.resource()), ns, org)?;
+        self.repo
+            .get(ns.name(), org, None)
+            .await
+            .map_err(failure)?
+            .map(|row| SettingView {
+                value: row.value,
+                version: row.version,
+            })
+            .ok_or(AdminFailure::NotFound)
+    }
+
+    /// Writes the tenant defaults. An organization's row must stay inside that organization's own
+    /// limit policy and model allowlist: a wider one is refused, never clamped. The platform row
+    /// is checked per organization when a team is created.
+    pub async fn put_defaults(
+        &self,
+        actor: &Actor,
+        ns: Namespace,
+        org: Option<OrgId>,
+        value: &Value,
+        expected_version: Option<u64>,
+    ) -> Result<SettingView, AdminFailure> {
+        Self::permit_defaults(actor, Action::Write(ns.resource()), ns, org)?;
+        let value = validated(ns, value, self.retention_cap_days)?;
+        if let Some(org) = org {
+            let bounds = self.repo.org_bounds(org).await.map_err(failure)?;
+            let team: TenantDefaultsTeam = serde_json::from_value(value.clone()).map_err(|e| {
+                AdminFailure::InvalidRequest {
+                    reason: e.to_string(),
+                }
+            })?;
+            check_within_org(team.limit_policy.as_ref(), &team.allowed_models, &bounds).map_err(
+                |e| AdminFailure::Validation {
+                    fields: vec![FieldError {
+                        path: e.path.to_owned(),
+                        reason: e.reason.to_owned(),
+                    }],
+                },
+            )?;
+        }
+        self.store(actor, ns, org, value, expected_version).await
+    }
+
     /// Creates the setting (`expected_version = None`) or replaces it at `expected_version`; a
     /// setting that exists needs the version (`PreconditionRequired`).
     pub async fn put(
@@ -249,11 +339,20 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
     ) -> Result<SettingView, AdminFailure> {
         Self::permit(actor, Action::Write(ns.resource()))?;
         let value = validated(ns, value, self.retention_cap_days)?;
-        let current = self
-            .repo
-            .get(ns.name(), None, None)
-            .await
-            .map_err(failure)?;
+        self.store(actor, ns, None, value, expected_version).await
+    }
+
+    /// The row of `(ns, org)` is created, or replaced at `expected_version` when it exists; a row
+    /// that exists needs the version (`PreconditionRequired`).
+    async fn store(
+        &self,
+        actor: &Actor,
+        ns: Namespace,
+        org: Option<OrgId>,
+        value: Value,
+        expected_version: Option<u64>,
+    ) -> Result<SettingView, AdminFailure> {
+        let current = self.repo.get(ns.name(), org, None).await.map_err(failure)?;
         if ns == Namespace::UiSettings {
             let before = current.as_ref().and_then(|row| branding_digest(&row.value));
             self.gate_branding(actor, ns.name(), before, branding_digest(&value))
@@ -269,7 +368,7 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
             .put(
                 &audit,
                 ns.name(),
-                None,
+                org,
                 None,
                 &value,
                 expected,
@@ -345,6 +444,22 @@ pub trait SettingsFlows: Send + Sync + 'static {
         expected_version: Option<u64>,
     ) -> impl std::future::Future<Output = Result<SettingView, AdminFailure>> + Send;
 
+    fn get_defaults(
+        &self,
+        actor: &Actor,
+        ns: Namespace,
+        org: Option<OrgId>,
+    ) -> impl std::future::Future<Output = Result<SettingView, AdminFailure>> + Send;
+
+    fn put_defaults(
+        &self,
+        actor: &Actor,
+        ns: Namespace,
+        org: Option<OrgId>,
+        value: &Value,
+        expected_version: Option<u64>,
+    ) -> impl std::future::Future<Output = Result<SettingView, AdminFailure>> + Send;
+
     fn upload_asset(
         &self,
         actor: &Actor,
@@ -373,6 +488,26 @@ impl<S: SettingsRepo + 'static, G: IdGen + 'static, L: LicenseRepo + 'static> Se
         expected_version: Option<u64>,
     ) -> Result<SettingView, AdminFailure> {
         SettingsAdmin::put(self, actor, ns, value, expected_version).await
+    }
+
+    async fn get_defaults(
+        &self,
+        actor: &Actor,
+        ns: Namespace,
+        org: Option<OrgId>,
+    ) -> Result<SettingView, AdminFailure> {
+        SettingsAdmin::get_defaults(self, actor, ns, org).await
+    }
+
+    async fn put_defaults(
+        &self,
+        actor: &Actor,
+        ns: Namespace,
+        org: Option<OrgId>,
+        value: &Value,
+        expected_version: Option<u64>,
+    ) -> Result<SettingView, AdminFailure> {
+        SettingsAdmin::put_defaults(self, actor, ns, org, value, expected_version).await
     }
 
     async fn upload_asset(

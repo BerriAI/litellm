@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::to_bytes;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
@@ -13,11 +13,12 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use litellm_app::admin::failure::AdminFailure;
 use litellm_app::admin::settings::{AssetKind, Namespace, SettingView, SettingsFlows};
 use litellm_domain::admin::settings::MAX_ASSET_BYTES;
+use litellm_domain::ids::OrgId;
 use serde_json::{Value, json};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, json_body};
-use super::ok;
+use super::{ok, query_param};
 use crate::session::PublicEdge;
 
 /// The routes behind a management session or key.
@@ -38,6 +39,10 @@ where
         .route(
             "/admin/v1/hub-settings",
             get(read_fixed::<Au, S, HUB>).put(write_fixed::<Au, S, HUB>),
+        )
+        .route(
+            "/admin/v1/tenant-defaults/{kind}",
+            get(read_defaults::<Au, S>).put(write_defaults::<Au, S>),
         )
         .route("/admin/v1/ui-settings/logo", put(upload_logo::<Au, S>))
         .route(
@@ -145,6 +150,51 @@ async fn write_fixed<Au: AdminAuthority, S: SettingsFlows, const W: u8>(
     req: Request,
 ) -> Result<Response, AdminError> {
     put_value(&st, &caller, fixed(W), if_match, req).await
+}
+
+/// `team` or `user`: the tenant defaults a new team or a new user starts with.
+fn defaults_namespace(kind: &str) -> Result<Namespace, AdminError> {
+    match kind {
+        "team" => Ok(Namespace::TenantDefaultsTeam),
+        "user" => Ok(Namespace::TenantDefaultsUser),
+        _ => Err(AdminError::not_found()),
+    }
+}
+
+/// `?org_id=` selects an organization's own row; without it the platform row.
+fn defaults_org(query: &Option<String>) -> Result<Option<OrgId>, AdminError> {
+    query_param::<OrgId>(query, "org_id")
+}
+
+async fn read_defaults<Au: AdminAuthority, S: SettingsFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(kind): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    let ns = defaults_namespace(&kind)?;
+    let org = defaults_org(&query)?;
+    let setting = st.service.get_defaults(&caller.actor, ns, org).await?;
+    Ok(view(ns, &setting))
+}
+
+async fn write_defaults<Au: AdminAuthority, S: SettingsFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(kind): Path<String>,
+    RawQuery(query): RawQuery,
+    if_match: IfMatch,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let ns = defaults_namespace(&kind)?;
+    let org = defaults_org(&query)?;
+    let (parts, body) = req.into_parts();
+    let value: Value = json_body(&parts.headers, body).await?;
+    let stored = st
+        .service
+        .put_defaults(&caller.actor, ns, org, &value, if_match.0)
+        .await?;
+    Ok(view(ns, &stored))
 }
 
 async fn upload<Au: AdminAuthority, S: SettingsFlows>(

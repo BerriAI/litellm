@@ -220,6 +220,8 @@ impl Base {
                 NewTeam {
                     org,
                     name: "core".to_owned(),
+                    limit_policy: None,
+                    allowed_models: None,
                 },
             )
             .await

@@ -7,9 +7,10 @@ use litellm_app::UlidGen;
 use litellm_app::admin::end_user_admin::EndUserAdmin;
 use litellm_app::admin::grants::GrantAdmin;
 use litellm_app::admin::limits::LimitTemplateAdmin;
+use litellm_app::admin::settings::SettingsAdmin;
 use litellm_app::admin::tenancy::Tenancy;
 use litellm_app::admin::users::UserAdmin;
-use litellm_app::license::LicenseHandle;
+use litellm_app::license::{Gate, GateCounters, LicenseHandle};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{OrgId, TeamId, UserId};
 use litellm_infra_postgres::admin_grants::PgGrantAdminRepo;
@@ -19,7 +20,9 @@ use litellm_infra_postgres::admin_users::{
 };
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_infra_postgres::settings::PgSettingsRepo;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_ports::tenancy::{Actor, NewMembership, NewOrg, NewTeam, NewUser};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -27,11 +30,11 @@ use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
 use ulid::Ulid;
 
-pub(super) type Users =
-    UserAdmin<PgTenancyRepo, PgUserAdminRepo, PgServiceAccountTagRepo, UlidGen>;
+pub(super) type Users = UserAdmin<PgTenancyRepo, PgUserAdminRepo, PgServiceAccountTagRepo, UlidGen>;
 pub(super) type Ends = EndUserAdmin<PgTenancyRepo, PgEndUserAdminRepo, PgEndUserRepo, UlidGen>;
 pub(super) type Templates = LimitTemplateAdmin<PgTenancyRepo, UlidGen, PgLimitTemplateRepo>;
 pub(super) type Grants = GrantAdmin<PgTenancyRepo, UlidGen, PgGrantAdminRepo>;
+pub(super) type Settings = SettingsAdmin<PgSettingsRepo, UlidGen, PgLicenseRepo>;
 
 /// How many items one bulk request may hold in the rig.
 pub(super) const BULK_MAX: usize = 3;
@@ -44,6 +47,7 @@ pub(super) struct Rig {
     pub(super) ends: Ends,
     pub(super) templates: Templates,
     pub(super) grants: Grants,
+    pub(super) settings: Settings,
     pub(super) root: Actor,
     pub(super) root_user: UserId,
     pub(super) org_a: OrgId,
@@ -101,6 +105,8 @@ pub(super) async fn rig(case: &str) -> Rig {
                 NewTeam {
                     org,
                     name: format!("team-{name}"),
+                    limit_policy: None,
+                    allowed_models: None,
                 },
             )
             .await
@@ -120,6 +126,13 @@ pub(super) async fn rig(case: &str) -> Rig {
     );
     let templates = LimitTemplateAdmin::new(make(), PgLimitTemplateRepo::new(&pools));
     let grants = GrantAdmin::new(make(), PgGrantAdminRepo::new(&pools));
+    let gate = Gate::new(
+        license.clone(),
+        PgLicenseRepo::new(&pools, Arc::new(UlidGen)),
+        UlidGen,
+        Arc::new(GateCounters::default()),
+    );
+    let settings = SettingsAdmin::new(PgSettingsRepo::new(&pools), UlidGen, gate, 365);
     Rig {
         _db: db,
         pool,
@@ -128,6 +141,7 @@ pub(super) async fn rig(case: &str) -> Rig {
         ends,
         templates,
         grants,
+        settings,
         root,
         root_user,
         org_a: orgs[0].0,

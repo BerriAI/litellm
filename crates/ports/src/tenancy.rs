@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 
+use litellm_domain::admin::settings::OrgBounds;
 use litellm_domain::authz::{Role, RoleGrant, Subject, Target};
 use litellm_domain::ids::{
     AccessGroupId, ApiKeyId, CredentialId, EndUserId, EventId, GrantId, LimitTemplateId,
@@ -67,6 +68,10 @@ pub struct NewOrg {
 pub struct NewTeam {
     pub org: OrgId,
     pub name: String,
+    /// Stated by the creator; `None` takes the tenant default (`tenant-defaults.team`).
+    pub limit_policy: Option<LimitPolicy>,
+    /// Stated by the creator; `None` takes the tenant default, an empty list inherits.
+    pub allowed_models: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,6 +319,21 @@ pub trait TenancyRepo: Send + Sync {
         policy: Option<&LimitPolicy>,
         expected_version: u64,
     ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    /// The stored value of `namespace` (`tenant-defaults.team` or `.user`) for the organization
+    /// (its own override) or, with `None`, the platform row.
+    fn tenant_defaults(
+        &self,
+        namespace: &str,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<Option<serde_json::Value>, TenancyError>> + Send;
+
+    /// The ceilings of a live organization (its limit policy and model allowlist); `NotFound` if
+    /// it is missing or deleted.
+    fn org_bounds(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<OrgBounds, TenancyError>> + Send;
 
     /// The ancestry of a live entity, read from its rows (`NotFound` if missing or deleted).
     fn load_target(
@@ -1069,7 +1089,8 @@ pub trait GrantAdminRepo: Send + Sync {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<GrantRow>, TenancyError>> + Send;
 
-    fn get_grant(&self, id: GrantId) -> impl Future<Output = Result<GrantRow, TenancyError>> + Send;
+    fn get_grant(&self, id: GrantId)
+    -> impl Future<Output = Result<GrantRow, TenancyError>> + Send;
 
     fn create_access_group(
         &self,

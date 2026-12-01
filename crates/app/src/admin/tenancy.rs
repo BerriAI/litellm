@@ -7,10 +7,13 @@
 
 use std::collections::BTreeSet;
 
+use litellm_domain::admin::settings::{
+    TenantDefaultsTeam, TenantDefaultsUser, check_within_org, validate_models,
+};
 use litellm_domain::admission::tags::validate_tag_name;
 use litellm_domain::authz::{
-    Action, AdminResource, Caller, Decision, Role, RoleGrant, RoleScope, Subject, Target, authorize,
-    may_manage_member, role_ceiling_allows,
+    Action, AdminResource, Caller, Decision, Role, RoleGrant, RoleScope, Subject, Target,
+    authorize, may_manage_member, role_ceiling_allows,
 };
 use litellm_domain::ids::{
     EventId, GrantId, MembershipId, OrgId, ProjectId, ServiceAccountId, TagId, TeamId, UserId,
@@ -25,13 +28,13 @@ use litellm_ports::license::LicenseRepo;
 use litellm_ports::license::LimitContext;
 pub use litellm_ports::tenancy::TeamRow as ListedTeam;
 use litellm_ports::tenancy::{
-    Actor, AuditActorKind, AuditEntry, CascadeEffects, CascadeMode, LimitTarget, MemberRow, NewGrant,
-    NewMembership, NewOrg,
-    NewProject, NewServiceAccount, NewTag, NewTeam, NewUser, OrgPatch, OrgRow, ProjectPatch,
-    ProjectRow, TeamDetail, TeamJoinRepo, TeamPatch, TeamRow, TenancyAdminRepo, TenancyError,
-    TenancyReadRepo, TenancyRepo,
+    Actor, AuditActorKind, AuditEntry, CascadeEffects, CascadeMode, LimitTarget, MemberRow,
+    NewGrant, NewMembership, NewOrg, NewProject, NewServiceAccount, NewTag, NewTeam, NewUser,
+    OrgPatch, OrgRow, ProjectPatch, ProjectRow, TeamDetail, TeamJoinRepo, TeamPatch, TeamRow,
+    TenancyAdminRepo, TenancyError, TenancyReadRepo, TenancyRepo,
 };
 
+use super::settings::Namespace;
 use crate::license::{Gate, GatedObject, LicenseError};
 
 use crate::license::LicenseHandle;
@@ -87,10 +90,14 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
         Ok(id)
     }
 
+    /// What the creator states wins; what it leaves unset takes the tenant default (the
+    /// organization's own, else the platform's). Either way the team stays inside the
+    /// organization's limit policy and model allowlist: a start that exceeds them is refused.
     pub async fn create_team(&self, actor: &Actor, t: NewTeam) -> Result<TeamId, TenancyError> {
         require_name("team name", &t.name)?;
         self.authorized_target(actor, AdminResource::Teams, LimitTarget::Org(t.org))
             .await?;
+        let t = self.team_with_defaults(t).await?;
         let id = TeamId::new(self.ids.ulid());
         self.repo
             .create_team(
@@ -119,8 +126,10 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
 
     /// Users are gateway-wide: creating one is platform-admin-only in P2 (organization-level
     /// provisioning arrives with SSO/SCIM in P6), and a platform role must be within the
-    /// actor's ceiling.
-    pub async fn create_user(&self, actor: &Actor, u: NewUser) -> Result<UserId, TenancyError> {
+    /// actor's ceiling. A user created without a platform role takes the platform default
+    /// (`tenant-defaults.user`), which is checked against the same ceiling.
+    pub async fn create_user(&self, actor: &Actor, mut u: NewUser) -> Result<UserId, TenancyError> {
+        u.platform_role = u.platform_role.or(self.default_platform_role().await?);
         check_new_user(actor, &u)?;
         let id = UserId::new(self.ids.ulid());
         self.repo
@@ -132,6 +141,59 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
             )
             .await?;
         Ok(id)
+    }
+
+    /// The stored `tenant-defaults.*` value, parsed; an unreadable row fails closed.
+    async fn stored_defaults<T: serde::de::DeserializeOwned>(
+        &self,
+        ns: Namespace,
+        org: Option<OrgId>,
+    ) -> Result<Option<T>, TenancyError> {
+        let Some(value) = self.repo.tenant_defaults(ns.name(), org).await? else {
+            return Ok(None);
+        };
+        serde_json::from_value(value).map(Some).map_err(|e| {
+            tracing::error!(namespace = ns.name(), error = %e, "stored tenant defaults are unreadable");
+            TenancyError::Persistence(format!("stored `{}` is unreadable", ns.name()))
+        })
+    }
+
+    /// Fills what the creator left unset from the team defaults and holds the result inside the
+    /// organization's limit policy and model allowlist (refused, never clamped).
+    async fn team_with_defaults(&self, t: NewTeam) -> Result<NewTeam, TenancyError> {
+        let defaults = match self
+            .stored_defaults::<TenantDefaultsTeam>(Namespace::TenantDefaultsTeam, Some(t.org))
+            .await?
+        {
+            Some(own) => own,
+            None => self
+                .stored_defaults(Namespace::TenantDefaultsTeam, None)
+                .await?
+                .unwrap_or_default(),
+        };
+        let limit_policy = t.limit_policy.or(defaults.limit_policy);
+        let allowed_models = t.allowed_models.unwrap_or(defaults.allowed_models);
+        validate_policy(limit_policy.as_ref())?;
+        validate_models(&allowed_models).map_err(|e| TenancyError::Validation(e.to_string()))?;
+        let bounds = self.repo.org_bounds(t.org).await?;
+        check_within_org(limit_policy.as_ref(), &allowed_models, &bounds)
+            .map_err(|e| TenancyError::Validation(e.to_string()))?;
+        Ok(NewTeam {
+            limit_policy,
+            allowed_models: Some(allowed_models),
+            ..t
+        })
+    }
+
+    /// The platform role a new user gets when its creator states none. Users are gateway-wide,
+    /// so only the platform default exists.
+    pub(super) async fn default_platform_role(&self) -> Result<Option<Role>, TenancyError> {
+        self.stored_defaults::<TenantDefaultsUser>(Namespace::TenantDefaultsUser, None)
+            .await?
+            .map_or(Ok(None), |d| {
+                d.role()
+                    .map_err(|e| TenancyError::Validation(e.to_string()))
+            })
     }
 
     /// The granted role must fit and stay within the actor's ceiling at the membership's
@@ -850,13 +912,8 @@ where
         self.tenancy.create_org(actor, NewOrg { name }).await
     }
 
-    pub async fn create_team(
-        &self,
-        actor: &Actor,
-        org: OrgId,
-        name: String,
-    ) -> Result<TeamId, TenancyError> {
-        self.tenancy.create_team(actor, NewTeam { org, name }).await
+    pub async fn create_team(&self, actor: &Actor, team: NewTeam) -> Result<TeamId, TenancyError> {
+        self.tenancy.create_team(actor, team).await
     }
 
     pub async fn create_project(
@@ -965,7 +1022,7 @@ flows! {
     impl [R: TenancyRepo + 'static, A: TenancyAdminRepo + TenancyReadRepo + TeamJoinRepo + 'static, G: IdGen + 'static, L: LicenseRepo + 'static]
     where [] {
         fn create_org(&self, actor: &Actor, name: String) -> Result<OrgId, TenancyError>;
-        fn create_team(&self, actor: &Actor, org: OrgId, name: String) -> Result<TeamId, TenancyError>;
+        fn create_team(&self, actor: &Actor, team: NewTeam) -> Result<TeamId, TenancyError>;
         fn create_project(&self, actor: &Actor, team: TeamId, name: String) -> Result<ProjectId, TenancyError>;
         fn get_org(&self, actor: &Actor, id: OrgId) -> Result<OrgRow, TenancyError>;
         fn get_team(&self, actor: &Actor, id: TeamId) -> Result<TeamDetail, TenancyError>;

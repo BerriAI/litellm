@@ -100,6 +100,8 @@ async fn rig(case: &str) -> Rig {
             NewTeam {
                 org: org_a,
                 name: "team-a".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -110,6 +112,8 @@ async fn rig(case: &str) -> Rig {
             NewTeam {
                 org: org_b,
                 name: "team-b".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -495,6 +499,8 @@ async fn list_is_keyset_ordered_and_filtered_in_sql() {
                 NewTeam {
                     org: rig.org_a,
                     name: format!("extra-{n}"),
+                    limit_policy: None,
+                    allowed_models: None,
                 },
             )
             .await
@@ -540,6 +546,8 @@ async fn list_teams_state_deleted_shows_only_soft_deleted_in_scope() {
             NewTeam {
                 org: rig.org_a,
                 name: "doomed".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -856,6 +864,8 @@ async fn team_list_filters_by_name_substring_inside_the_visible_scope() {
                 NewTeam {
                     org: rig.org_a,
                     name: name.into(),
+                    limit_policy: None,
+                    allowed_models: None,
                 },
             )
             .await
