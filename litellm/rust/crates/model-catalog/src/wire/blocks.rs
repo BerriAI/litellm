@@ -161,7 +161,7 @@ impl Reader<'_> {
             .ok()
     }
 
-    /// A malformed window is reported and the well-formed ones are kept, since main skips only the window it cannot read
+    /// A malformed window is reported and the well-formed ones are kept, since Python skips only the window it cannot read
     fn utc_hours(&mut self, path: String, value: &Value) -> Option<UtcHours> {
         self.value(path, value).or_else(|| well_formed_hours(value))
     }
@@ -179,7 +179,7 @@ impl Reader<'_> {
         )
     }
 
-    /// A malformed rule is reported, then read the way main reads it: without hours it is dropped, a malformed
+    /// A malformed rule is reported, then read the way Python reads it: without hours it is dropped, a malformed
     /// weekday is left out, and weekdays that are not a list match no day
     fn off_peak_window(&mut self, path: String, value: &Value) -> Option<OffPeakWindow> {
         self.value(path, value).or_else(|| {

@@ -77,7 +77,8 @@ from litellm.constants import (
     VLLM_CHOICE_FIELDS,
 )
 from litellm.cost_calculator import BaseTokenUsageProcessor, base_model_for_pricing
-from litellm.integrations.otel.runtime import seed_request_identity
+from litellm.decisions.call import log_caller_request
+from litellm.integrations.otel.runtime import background_job_span, seed_request_identity
 from litellm.litellm_core_utils.bug_report import (
     bug_report_notice,
     should_report_bug,
@@ -219,6 +220,7 @@ from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,
     drop_token_ids,
+    should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
     without_hidden_token_data,
 )
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
@@ -255,7 +257,11 @@ from litellm.proxy.db.create_views import (
     should_create_missing_views,
 )
 from litellm.proxy.db.db_span import db_span
-from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.db_spend_update_writer import (
+    DBSpendUpdateWriter,
+    _is_settle_once_cost_row,  # pyright: ignore[reportPrivateUsage]  # mirror the legacy writer's settlement policy
+    legacy_cost_receipt,
+)
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_url_settings import (
     DatabaseURLSettings,
@@ -1946,6 +1952,22 @@ _PROMPT_FIELD_BY_SETUP_CALL_TYPE: Final[Mapping[str | None, str]] = {
     CallTypes.atext_completion.value: "prompt",
     CallTypes.aembedding.value: "input",
 }
+_CALLER_REQUEST_FIELDS_BY_CALL_TYPE: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        CallTypes.adecisions.value: (
+            "input",
+            "questions",
+            "audio",
+            "videos",
+            "prompt_cache_key",
+            "prompt_cache_options",
+            "state",
+            "images",
+            "assets",
+        ),
+        CallTypes.asystemone.value: ("state", "questions", "images", "assets", "audio", "videos"),
+    }
+)
 _LOG_DB_METRICS_CALL_TYPES: Final = frozenset(("get_data", "insert_data", "update_data", "delete_data"))
 
 
@@ -1979,6 +2001,40 @@ def _asks_for_message_redaction(request_data: Mapping[str, object]) -> bool:
     return any(
         _has_redaction_header(request_data.get(key)) for key in ("metadata", "litellm_metadata", "proxy_server_request")
     )
+
+
+def _metadata_turns_off_message_logging(request_fields: Mapping[str, object]) -> bool:
+    flags: Final = tuple(
+        cast(Mapping[str, object], holder).get("turn_off_message_logging")  # cast-ok: request bodies are str-keyed JSON
+        for holder in (request_fields.get("metadata"), request_fields.get("litellm_metadata"))
+        if isinstance(holder, Mapping)
+    )
+    return any(flag is True or (isinstance(flag, str) and str_to_bool(flag) is True) for flag in flags)
+
+
+def _log_rejected_caller_input(logging_obj: Logging, request_fields: Mapping[str, object]) -> str | None:
+    """Logs a rejected decisions or systemone request as the messages an accepted one logs, and returns the text
+    input of a rejected responses request for the input callbacks. Does neither when message logging is off."""
+    if (
+        _asks_for_message_redaction(request_fields)
+        or _metadata_turns_off_message_logging(request_fields)
+        or should_redact_message_logging(logging_obj.model_call_details)
+    ):
+        return None
+    caller_request: Final = dict(
+        (field, request_fields[field])
+        for field in _CALLER_REQUEST_FIELDS_BY_CALL_TYPE.get(logging_obj.call_type, ())
+        if field in request_fields
+    )
+    if caller_request:
+        try:
+            log_caller_request(request_fields, caller_request)
+        except ValueError:
+            verbose_proxy_logger.debug("the rejected request cannot be logged as messages")
+    responses_text: Final = request_fields.get("input")
+    if logging_obj.call_type == CallTypes.aresponses.value and isinstance(responses_text, str) and responses_text:
+        return responses_text
+    return None
 
 
 _EXCEPTION_CHAIN_MAX_DEPTH: Final = 16
@@ -2171,6 +2227,7 @@ def _failure_fields_to_lift(
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
         ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
         ("standard_logging_object", _model_call_details.get("standard_logging_object")),
+        ("agent_id", _logging_obj.a2a_agent_id if isinstance(_logging_obj, Logging) else None),
         ("billed_failed_attempts", _earlier_attempts or None),
         ("_accounting_pricing_snapshot", _model_call_details.get("_accounting_pricing_snapshot")),
         ("_accounting_finalized_cost", _logging_obj.finalized_cost if isinstance(_logging_obj, Logging) else None),
@@ -3500,6 +3557,7 @@ class ProxyLogging:
                     client_input=client_messages,
                     merged_input=messages,
                 )
+                litellm_logging_obj.update_messages(data["input"])
             else:
                 data["messages"] = messages
             # prevent re-processing the prompt template
@@ -4925,8 +4983,13 @@ class ProxyLogging:
             # this runs inside the live ``auth`` phase span, would otherwise nest it
             # under auth). The marker tells them to skip span creation.
             litellm_logging_obj.model_call_details[LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL] = True
+            responses_text: Final = (
+                _log_rejected_caller_input(litellm_logging_obj, request_fields)
+                if isinstance(litellm_logging_obj, Logging)
+                else None
+            )
             litellm_logging_obj.pre_call(
-                input=input,
+                input=input if responses_text is None else responses_text,
                 api_key="",
             )
             if isinstance(litellm_logging_obj, Logging) and _is_refused_stream(litellm_logging_obj):
@@ -8543,39 +8606,44 @@ class PrismaClient:
         while True:
             try:
                 await asyncio.sleep(self._db_health_watchdog_interval_seconds)
-                async with db_span("db_health_watchdog", None):
-                    await asyncio.wait_for(
-                        query_raw_rows(self.db, "SELECT 1"),
-                        timeout=self._db_health_watchdog_probe_timeout_seconds,
-                    )
-                if isinstance(self.db, RoutingPrismaWrapper) and self.db.writer_unavailable:
-                    await self.attempt_db_reconnect(
-                        reason="db_health_watchdog_writer_unavailable",
-                        timeout_seconds=self._db_watchdog_reconnect_timeout_seconds,
-                    )
-                    continue
-                await self._recover_unavailable_reader()
-                if await asyncio.wait_for(
-                    self._writer_is_read_only(self.writer_db),
-                    timeout=self._db_health_watchdog_probe_timeout_seconds,
-                ):
-                    await self.recreate_read_only_writer(
-                        reason="db_health_watchdog_writer_read_only",
-                        timeout_seconds=self._db_watchdog_reconnect_timeout_seconds,
-                    )
-                    continue
-                self._db_read_only_recreate_streak = 0
-                self._db_read_only_recreate_ts = 0.0
+                with background_job_span("db_health_watchdog"):
+                    await self._db_health_watchdog_iteration()
             except asyncio.CancelledError:
                 break
-            except Exception as e:
-                if isinstance(e, asyncio.TimeoutError) or PrismaDBExceptionHandler.is_database_infrastructure_error(e):
-                    await self.attempt_db_reconnect(
-                        reason="db_health_watchdog_connection_error",
-                        timeout_seconds=self._db_watchdog_reconnect_timeout_seconds,
-                    )
-                else:
-                    verbose_proxy_logger.debug("Prisma DB health watchdog observed non-DB error: %s", e)
+
+    async def _db_health_watchdog_iteration(self) -> None:
+        try:
+            async with db_span("db_health_watchdog", None):
+                await asyncio.wait_for(
+                    query_raw_rows(self.db, "SELECT 1"),
+                    timeout=self._db_health_watchdog_probe_timeout_seconds,
+                )
+            if isinstance(self.db, RoutingPrismaWrapper) and self.db.writer_unavailable:
+                await self.attempt_db_reconnect(
+                    reason="db_health_watchdog_writer_unavailable",
+                    timeout_seconds=self._db_watchdog_reconnect_timeout_seconds,
+                )
+                return
+            await self._recover_unavailable_reader()
+            if await asyncio.wait_for(
+                self._writer_is_read_only(self.writer_db),
+                timeout=self._db_health_watchdog_probe_timeout_seconds,
+            ):
+                await self.recreate_read_only_writer(
+                    reason="db_health_watchdog_writer_read_only",
+                    timeout_seconds=self._db_watchdog_reconnect_timeout_seconds,
+                )
+                return
+            self._db_read_only_recreate_streak = 0
+            self._db_read_only_recreate_ts = 0.0
+        except Exception as e:
+            if isinstance(e, asyncio.TimeoutError) or PrismaDBExceptionHandler.is_database_infrastructure_error(e):
+                await self.attempt_db_reconnect(
+                    reason="db_health_watchdog_connection_error",
+                    timeout_seconds=self._db_watchdog_reconnect_timeout_seconds,
+                )
+            else:
+                verbose_proxy_logger.debug("Prisma DB health watchdog observed non-DB error: %s", e)
 
     async def recreate_read_only_writer(self, reason: str, timeout_seconds: float | None = None) -> bool:
         """Force-recreate the client behind a writer session that rejects writes
@@ -9284,7 +9352,7 @@ class ProxyUpdateSpend:
         prisma_client: PrismaClient,
         db_writer_client: AsyncHTTPHandler | None,
         proxy_logging_obj: ProxyLogging,
-        logs_to_process: list[dict[str, object]] | None = None,
+        logs_to_process: Sequence[Mapping[str, object]] | None = None,
     ):
         BATCH_SIZE: Final = 1000  # Preferred size of each batch to write to the database
         MAX_LOGS_PER_INTERVAL: Final = 10000  # Maximum number of logs to flush in a single interval
@@ -9625,11 +9693,12 @@ async def update_spend_logs_job(
     """
     from litellm.proxy.db.baseline_accounting import flush_baseline_accounting
 
-    if await _total_queued_spend_transactions(prisma_client) == 0:
-        await flush_baseline_accounting(prisma_client)
-        return
-    async with prisma_client.spend_log_write_lock:
-        await _run_spend_logs_job(prisma_client, db_writer_client, proxy_logging_obj)
+    with background_job_span("flush_spend_logs"):
+        if await _total_queued_spend_transactions(prisma_client) == 0:
+            await flush_baseline_accounting(prisma_client)
+            return
+        async with prisma_client.spend_log_write_lock:
+            await _run_spend_logs_job(prisma_client, db_writer_client, proxy_logging_obj)
 
 
 async def _write_spend_logs_in_python(
@@ -9640,7 +9709,7 @@ async def _write_spend_logs_in_python(
 ) -> None:
     n_retry_times: Final = 3
 
-    logs_to_process: Final = await dequeue_spend_logs(prisma_client, max_logs)
+    logs_to_process: Final = _spend_logs_allowed_at_flush(await dequeue_spend_logs(prisma_client, max_logs))
 
     try:
         await ProxyUpdateSpend.update_spend_logs(
@@ -9965,6 +10034,23 @@ def accounting_only_spend_log(row: Mapping[str, object]) -> Mapping[str, object]
         **{key: value for key, value in row.items() if key in _ACCOUNTING_ONLY_KEYS},
         "accounting_log_disabled": True,
     }
+
+
+def _spend_logs_allowed_at_flush(rows: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    from litellm.proxy.proxy_server import current_general_settings, disable_spend_logs
+
+    disable_error_logs: Final = current_general_settings().get("disable_error_logs") is True
+    if not disable_spend_logs and not disable_error_logs:
+        return rows
+
+    def row_for_flush(row: Mapping[str, object]) -> Mapping[str, object] | None:
+        if not (disable_spend_logs or row.get("status") == "failure"):
+            return row
+        if _carries_a_charge(row):
+            return accounting_only_spend_log(row)
+        return legacy_cost_receipt(row) if _is_settle_once_cost_row(row) else None
+
+    return tuple(allowed for row in rows if (allowed := row_for_flush(row)) is not None)
 
 
 async def _keep_charges_of_dropped_logs(repo: SpendLogsRepository, rows: Sequence[Mapping[str, object]]) -> None:

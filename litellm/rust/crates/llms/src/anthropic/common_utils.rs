@@ -540,23 +540,27 @@ pub fn normalize_anthropic_tool_use_id(raw_id: &str) -> String {
             }
         })
         .collect();
-    if sanitized.is_empty() {
+    fill_empty_tool_use_id(&sanitized)
+}
+
+pub fn fill_empty_tool_use_id(raw_id: &str) -> String {
+    if raw_id.is_empty() {
         "tool_use_id".to_string()
     } else {
-        sanitized
+        raw_id.to_string()
     }
 }
 
-fn normalized_if_changed(raw_id: Option<&str>) -> Option<String> {
+fn renamed_if_changed(raw_id: Option<&str>, rename: fn(&str) -> String) -> Option<String> {
     let raw_id = raw_id?;
-    let normalized = normalize_anthropic_tool_use_id(raw_id);
-    (normalized != raw_id).then_some(normalized)
+    let renamed = rename(raw_id);
+    (renamed != raw_id).then_some(renamed)
 }
 
-fn sanitize_tool_use_id_block(block: ContentBlock) -> ContentBlock {
+fn rename_tool_use_id_block(block: ContentBlock, rename: fn(&str) -> String) -> ContentBlock {
     match block.known_type() {
         Some(ContentBlockType::ToolUse | ContentBlockType::ServerToolUse) => {
-            match normalized_if_changed(block.id.as_deref()) {
+            match renamed_if_changed(block.id.as_deref(), rename) {
                 Some(id) => ContentBlock {
                     id: Some(id),
                     ..block
@@ -565,7 +569,7 @@ fn sanitize_tool_use_id_block(block: ContentBlock) -> ContentBlock {
             }
         }
         Some(ContentBlockType::ToolResult) => {
-            match normalized_if_changed(block.tool_use_id.as_deref()) {
+            match renamed_if_changed(block.tool_use_id.as_deref(), rename) {
                 Some(tool_use_id) => ContentBlock {
                     tool_use_id: Some(tool_use_id),
                     ..block
@@ -577,19 +581,30 @@ fn sanitize_tool_use_id_block(block: ContentBlock) -> ContentBlock {
     }
 }
 
-pub fn sanitize_tool_use_ids(messages: Vec<Message>) -> Vec<Message> {
+fn rename_tool_use_ids(messages: Vec<Message>, rename: fn(&str) -> String) -> Vec<Message> {
     messages
         .into_iter()
         .map(|message| match message.content {
             MessageContent::Blocks(blocks) => Message {
                 content: MessageContent::Blocks(
-                    blocks.into_iter().map(sanitize_tool_use_id_block).collect(),
+                    blocks
+                        .into_iter()
+                        .map(|block| rename_tool_use_id_block(block, rename))
+                        .collect(),
                 ),
                 ..message
             },
             MessageContent::Text(_) => message,
         })
         .collect()
+}
+
+pub fn sanitize_tool_use_ids(messages: Vec<Message>) -> Vec<Message> {
+    rename_tool_use_ids(messages, normalize_anthropic_tool_use_id)
+}
+
+pub fn fill_empty_tool_use_ids(messages: Vec<Message>) -> Vec<Message> {
+    rename_tool_use_ids(messages, fill_empty_tool_use_id)
 }
 
 pub fn strip_provider_specific_fields(messages: Vec<Message>) -> Vec<Message> {
@@ -682,7 +697,7 @@ pub fn strip_billing_metadata_from_system(
 }
 
 /// Blocks carrying another provider's encrypted reasoning go, and a message left with no blocks
-/// goes with them, as main's native route strips them.
+/// goes with them, as Python's native route strips them.
 pub fn strip_encrypted_reasoning_blocks(messages: Vec<Message>) -> Vec<Message> {
     retain_blocks(messages, |_, block| !is_encrypted_reasoning_block(block))
 }
@@ -800,7 +815,52 @@ fn is_advisor_block(block: &ContentBlock) -> bool {
         || block.is_type(ContentBlockType::AdvisorToolResult)
 }
 
-pub fn drop_advisor_blocks(messages: Vec<Message>) -> Vec<Message> {
+pub fn drop_unpaired_advisor_blocks(
+    messages: Vec<Recognized<Message>>,
+    model: &str,
+) -> Vec<Recognized<Message>> {
+    let stripped = map_messages(messages, strip_advisor_blocks, strip_raw_advisor_blocks);
+    let unpaired = count_advisor_blocks(&stripped);
+    if unpaired == 0 {
+        return stripped;
+    }
+    tracing::warn!(
+        "Dropping {unpaired} advisor block(s) from the message history for model={model} (drop_params=True): their id is not a non-empty string or matches no other advisor block, so the provider would reject them."
+    );
+    map_messages(stripped, drop_advisor_blocks, drop_raw_advisor_blocks)
+}
+
+fn count_advisor_blocks(messages: &[Recognized<Message>]) -> usize {
+    messages
+        .iter()
+        .map(|message| match message {
+            Recognized::Known(Message {
+                role,
+                content: MessageContent::Blocks(blocks),
+                ..
+            }) if role == "assistant" => blocks
+                .iter()
+                .filter(|block| is_advisor_block(block))
+                .count(),
+            Recognized::Unrecognized(message)
+                if message.get("role").and_then(Value::as_str) == Some("assistant") =>
+            {
+                message
+                    .get(CONTENT)
+                    .and_then(Value::as_array)
+                    .map_or(0, |blocks| {
+                        blocks
+                            .iter()
+                            .filter(|block| is_raw_advisor_block(block))
+                            .count()
+                    })
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+fn drop_advisor_blocks(messages: Vec<Message>) -> Vec<Message> {
     messages
         .into_iter()
         .map(|message| {
@@ -1145,7 +1205,7 @@ pub fn drop_raw_non_string_user_texts(message: Value) -> Option<Value> {
     })
 }
 
-fn sanitize_raw_tool_use_id_block(block: Value) -> Value {
+fn rename_raw_tool_use_id_block(block: Value, rename: fn(&str) -> String) -> Value {
     let key = match raw_block_type(&block) {
         Some("tool_use" | "server_tool_use") => "id",
         Some("tool_result") => "tool_use_id",
@@ -1154,22 +1214,31 @@ fn sanitize_raw_tool_use_id_block(block: Value) -> Value {
     let Value::Object(mut fields) = block else {
         return block;
     };
-    if let Some(normalized) = normalized_if_changed(fields.get(key).and_then(Value::as_str)) {
-        fields.insert(key.into(), Value::String(normalized));
+    if let Some(renamed) = renamed_if_changed(fields.get(key).and_then(Value::as_str), rename) {
+        fields.insert(key.into(), Value::String(renamed));
     }
     Value::Object(fields)
 }
 
-/// [`sanitize_tool_use_ids`] on a raw message.
-pub fn sanitize_raw_tool_use_ids(message: Value) -> Option<Value> {
+fn rename_raw_tool_use_ids(message: Value, rename: fn(&str) -> String) -> Option<Value> {
     with_raw_blocks(message, |blocks| {
         Some(
             blocks
                 .into_iter()
-                .map(sanitize_raw_tool_use_id_block)
+                .map(|block| rename_raw_tool_use_id_block(block, rename))
                 .collect(),
         )
     })
+}
+
+/// [`sanitize_tool_use_ids`] on a raw message.
+pub fn sanitize_raw_tool_use_ids(message: Value) -> Option<Value> {
+    rename_raw_tool_use_ids(message, normalize_anthropic_tool_use_id)
+}
+
+/// [`fill_empty_tool_use_ids`] on a raw message.
+pub fn fill_empty_raw_tool_use_ids(message: Value) -> Option<Value> {
+    rename_raw_tool_use_ids(message, fill_empty_tool_use_id)
 }
 
 fn raw_flattenable_web_search_results(block: &Value) -> Option<(&str, WebSearchResults)> {
@@ -1293,7 +1362,7 @@ fn is_raw_advisor_block(block: &Value) -> bool {
     is_raw_advisor_use(block) || raw_block_type(block) == Some("advisor_tool_result")
 }
 
-pub fn drop_raw_advisor_blocks(message: Value) -> Option<Value> {
+fn drop_raw_advisor_blocks(message: Value) -> Option<Value> {
     if message.get("role").and_then(Value::as_str) != Some("assistant") {
         return Some(message);
     }
@@ -1374,6 +1443,29 @@ pub fn is_anthropic_invalid_thinking_block_error(error_text: &str) -> bool {
     }
     (lower.contains("signature") && (lower.contains("invalid") || lower.contains("valid string")))
         || lower.contains("must contain thinking")
+}
+
+static ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:tool_use\.id|tool_result\.tool_use_id): String should match pattern")
+        .expect("valid regex")
+});
+
+pub fn is_anthropic_tool_use_id_pattern_error(error_text: &str) -> bool {
+    ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR
+        .is_match(error_text)
+        .unwrap_or(false)
+}
+
+/// The request's messages with their tool use ids renamed to Anthropic's pattern, or `None`
+/// when no id changes.
+pub fn messages_with_renamed_tool_use_ids(request_body: &Value) -> Option<Vec<Value>> {
+    let messages = request_body.get("messages")?.as_array()?;
+    let renamed = messages
+        .iter()
+        .cloned()
+        .map(sanitize_raw_tool_use_ids)
+        .collect::<Option<Vec<Value>>>()?;
+    (renamed != *messages).then_some(renamed)
 }
 
 pub fn is_anthropic_thinking_binding_mismatch_error(error_text: &str) -> bool {
