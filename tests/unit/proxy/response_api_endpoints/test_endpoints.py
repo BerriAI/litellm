@@ -4997,7 +4997,7 @@ class TestResponsesWSFirstFrameModelAuth:
 
         proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
         proxy_logging_obj.pre_call_hook = AsyncMock(
-            side_effect=lambda user_api_key_dict, data, call_type, guardrails_only: data
+            side_effect=lambda user_api_key_dict, data, call_type, guardrails_only, on_guardrail_rejection=None: data
         )
         proxy_logging_obj.post_call_failure_hook = AsyncMock(side_effect=slow_failure_hook)
         proxy_logging_obj.arelease_responses_websocket_slot = AsyncMock(return_value=None)
@@ -5072,7 +5072,7 @@ class TestResponsesWSFirstFrameModelAuth:
 
         proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
         proxy_logging_obj.pre_call_hook = AsyncMock(
-            side_effect=lambda user_api_key_dict, data, call_type, guardrails_only: data
+            side_effect=lambda user_api_key_dict, data, call_type, guardrails_only, on_guardrail_rejection=None: data
         )
         proxy_logging_obj.post_call_failure_hook = AsyncMock(side_effect=RuntimeError("spend log db down"))
         proxy_logging_obj.arelease_responses_websocket_slot = AsyncMock(return_value=None)

@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import secrets
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
@@ -97,7 +97,7 @@ _guardrail_evaluation_observer: Final[
 
 
 @contextlib.contextmanager
-def observe_guardrail_evaluations(observer: Callable[[StandardLoggingGuardrailInformation], None]) -> Iterator[None]:
+def observe_guardrail_evaluations(observer: Callable[[StandardLoggingGuardrailInformation], None]) -> Generator[None]:
     token: Final = _guardrail_evaluation_observer.set(observer)
     try:
         yield
