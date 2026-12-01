@@ -1,0 +1,5 @@
+### type_check: python litellm/scripts/type_check_gate.py --base 5da7b2353e560e137bfff716fa7247692fed7883
+provisioning .venv-typecheck (first run installs packages and generates the Prisma client; re-runs are near-instant no-ops)
+origin remote is not a github.com URL; computing base counts locally
+OK: every basedpyright rule is within its ceiling (94298 errors total, base 5da7b2353e56)
+type_check EXIT 0

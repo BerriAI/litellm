@@ -1,0 +1,4 @@
+### type_discipline: python scripts/type_discipline_gate.py --base 3961ecf4edb94aebe06069afb3422c1d922ce155
+origin remote is not a github.com URL; computing base counts locally
+OK: no LIT rule grew past its merge-base count (base 3961ecf4edb94aebe06069afb3422c1d922ce155)
+type_discipline EXIT 0

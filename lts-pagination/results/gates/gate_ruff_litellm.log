@@ -1,0 +1,3 @@
+### ruff_litellm: bash -c cd litellm && ruff check .
+All checks passed!
+ruff_litellm EXIT 0
