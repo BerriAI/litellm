@@ -140,8 +140,8 @@ pub(super) fn team(team: &TeamEntry) -> Result<Team<TeamRecord>, &'static str> {
 /// not compile here until it is named as read or listed. Whoever makes the Rust app honor a
 /// column takes it off the list in the same change. The `max_budget` of a team, a user and a
 /// membership, and a team's default member budget, are served as a key's own is: `BudgetCheck`
-/// checks each, the spend log callback charges each counter, and `admit` sends a caller that holds
-/// one to Python while the budget reservation is on. `budget_duration` and `budget_reset_at` only
+/// checks each, the budget reservation reserves on each counter, and the spend log callback
+/// charges each. `budget_duration` and `budget_reset_at` only
 /// say when Python's reset job zeroes the spend those checks read, so they are served with them.
 pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
     let TeamRecord {

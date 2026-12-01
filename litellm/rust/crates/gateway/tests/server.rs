@@ -1695,7 +1695,7 @@ async fn send_behind_the_auth_cache(
 #[rstest]
 #[case::plain(python_cached_key(), 200)]
 #[case::blocked(json!({"blocked": true}), 401)]
-#[case::with_a_budget(json!({"max_budget": 5.0}), 403)]
+#[case::with_a_budget(json!({"max_budget": 5.0}), 200)]
 #[case::with_a_user_limit(json!({"user_id": "u", "user_rpm_limit": 3}), 403)]
 #[case::with_an_end_user_limit(json!({"end_user_id": "e", "end_user_tpm_limit": 3}), 403)]
 #[case::with_a_field_the_gateway_does_not_know(json!({"future_limit": 1}), 403)]

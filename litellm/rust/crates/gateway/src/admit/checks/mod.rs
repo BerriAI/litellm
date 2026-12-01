@@ -59,6 +59,4 @@ pub(super) const HEAD: &[fn(&Admit, &Parts) -> Option<Reason>] = &[
 /// put to the config and to the address its allowlist reads.
 pub(super) const SCRAPE: &[fn(&Admit, &Parts) -> Option<Reason>] =
     &[head::scrape, config::settings, head::scrape_forwarded_for];
-pub(super) const CALLER: &[CallerCheck] = &[caller::caller, |admit, _, authentication| {
-    caller::budgets(admit, authentication)
-}];
+pub(super) const CALLER: &[CallerCheck] = &[caller::caller];

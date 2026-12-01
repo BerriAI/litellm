@@ -40,7 +40,7 @@ pub use self::attempt::test_deployment;
 pub(crate) use self::request_facts::as_sent;
 pub use self::{
     attempt::{AttemptRecord, Recorder, ServedDeployment},
-    entries::{CallState, Charged, Ended, ErrorResponse, HeadSent, unix},
+    entries::{CallState, Charged, Ended, ErrorResponse, HeadSent, SharedReservation, unix},
     failure::CallFailure,
     logged_request::LoggedRequest,
     request_facts::{RequestFacts, SentCallId},

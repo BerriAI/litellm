@@ -19,6 +19,9 @@ use litellm_redis_store::spend_counters::SpendCounter;
 
 use crate::host::RustRows;
 
+/// `litellm.budget_exceeded_status_code`. A config that sets it goes to Python.
+pub(crate) const BUDGET_EXCEEDED_STATUS: u16 = 422;
+
 /// `general_settings.apply_user_budget_to_team_keys`: a key in a team is held to its owner's
 /// budget too. `admit` sends a config that sets it to Python, so the gateway plans with it off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

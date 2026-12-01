@@ -141,6 +141,11 @@ static ANTHROPIC_TOKENIZER: LazyLock<Option<TokenCounter>> = LazyLock::new(|| {
     .ok()
 });
 
+/// Python's bundled Anthropic tokenizer, `None` when it did not load.
+pub fn anthropic_tokenizer() -> Option<&'static TokenCounter> {
+    ANTHROPIC_TOKENIZER.as_ref()
+}
+
 /// Python's default encoding, `get_default_encoding`.
 static DEFAULT_TOKENIZER: LazyLock<Option<TokenCounter>> = LazyLock::new(|| {
     TokenCounter::from_tiktoken("cl100k_base")

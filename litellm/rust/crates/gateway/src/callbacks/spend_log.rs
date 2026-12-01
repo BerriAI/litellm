@@ -26,10 +26,15 @@ use litellm_spend_log_writer::{
 use rand::Rng;
 use tokio::sync::Notify;
 
-use super::{Registered, budget_check::BudgetCheck, parallel_request_limiter::REDIS_DEFAULT_TTL};
+use super::{
+    Registered,
+    budget_check::BudgetCheck,
+    budget_reservation::{BudgetReserver, BudgetReserverParts},
+    parallel_request_limiter::REDIS_DEFAULT_TTL,
+};
 use crate::{
     RedisClients,
-    host::{FreeModels, Rows, RustSpendLogHost},
+    host::{FreeModels, HoldPrices, Rows, RustSpendLogHost},
     periodic,
 };
 
@@ -143,6 +148,24 @@ impl SpendLog {
             SpendReader::new(self.budgets.store().clone(), self.rows.clone()),
             free,
         )
+    }
+
+    /// The budget reservation over the counters this callback settles, so the hold a call takes
+    /// is settled by its charge.
+    pub(crate) fn budget_reserver(
+        &self,
+        free: Arc<FreeModels>,
+        prices: Arc<HoldPrices>,
+        request_timeout: Option<f64>,
+    ) -> Arc<BudgetReserver> {
+        BudgetReserver::new(BudgetReserverParts {
+            budgets: self.budgets.clone(),
+            spend: SpendReader::new(self.budgets.store().clone(), self.rows.clone()),
+            host: self.host.clone(),
+            free,
+            prices,
+            request_timeout,
+        })
     }
 
     /// The callback as one config's callback stage runs it.
