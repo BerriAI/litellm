@@ -188,6 +188,9 @@ pub struct CredentialRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappedKey {
     pub org: OrgId,
+    pub team: TeamId,
+    /// The key can be used now: active or rotating, and not past its expiry.
+    pub active: bool,
     pub owner_user: Option<UserId>,
     pub held: Vec<(RoleGrant, Option<OrgId>)>,
 }

@@ -39,6 +39,8 @@ use litellm_app::license::{
     Gate, GateCounters, LicenseApi, LicenseClockTick, LicenseEvaluator, LicenseHandle,
     LicenseService, LicenseStateRecord, LicenseUsageReconcile, LicenseWriter,
 };
+use litellm_app::oauth::authorize::UserTeams;
+use litellm_app::oauth::exchange::IdentityAssertions;
 use litellm_app::secrets::CredentialService;
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::admin::settings::{HubSettings, UiSettings};
@@ -160,6 +162,8 @@ pub(crate) struct Identity {
     license: LicenseHandle,
     subkeys: Arc<KeyRingSubkeys>,
     kek: PgKekStore,
+    jwt: JwtVerifier,
+    resolver: Arc<Orchestrator>,
 }
 
 fn secrets(parts: &IdentityParts<'_>) -> Secrets {
@@ -558,10 +562,28 @@ pub(crate) async fn build(
         license: parts.license.clone(),
         subkeys,
         kek,
+        jwt,
+        resolver: Arc::new(orchestrator(&sessions)),
     })
 }
 
+/// The identity provider side of the OAuth exchange grants: assertions are judged by the JWT
+/// authentication of the API chain, and the users and teams they stand for are the ones its
+/// requests resolve.
+pub(crate) type PgAssertions<T> = IdentityAssertions<PgIdentityRepo, JwtVerifier, Orchestrator, T>;
+
 impl Identity {
+    /// The exchange grants' view of the identity providers; `teams` lists the teams of a user.
+    pub(crate) fn assertions<T: UserTeams + 'static>(&self, teams: T) -> Arc<PgAssertions<T>> {
+        Arc::new(IdentityAssertions::new(
+            self.directory.clone(),
+            self.jwt.clone(),
+            Arc::clone(&self.resolver),
+            teams,
+            Arc::new(self.gate.clone()),
+        ))
+    }
+
     /// The identity provider directory, which the MCP assertion renewal reads providers from.
     pub(crate) fn directory(&self) -> IdentityDirectory<PgIdentityRepo> {
         self.directory.clone()

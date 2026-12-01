@@ -262,6 +262,7 @@ where
                 user,
                 client: &client,
                 team,
+                key: None,
                 kind: GrantKind::Mcp,
                 scopes: BTreeSet::from([OAuthScope::McpByok(server)]),
                 audience,

@@ -9,7 +9,7 @@ use litellm_app::oauth::exchange::{
     AssertionRefusal, AssertionVerifier, ClientAuth, ExchangeApp, ExchangeService,
     IdentityExchange, Principal, PrincipalDirectory, VerifiedAssertion, basic_credentials,
 };
-use litellm_domain::ids::{IdentityProviderId, TeamId, UserId};
+use litellm_domain::ids::{ApiKeyId, IdentityProviderId, TeamId, UserId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::oauth::client::RegistrationRequest;
 use litellm_ports::sessions::{ReplayGuard, SessionStoreError};
@@ -115,6 +115,7 @@ fn principal() -> Principal {
     Principal {
         user: UserId::new(Ulid::new()),
         team: TeamId::new(Ulid::new()),
+        key: None,
     }
 }
 
@@ -460,13 +461,20 @@ async fn unlicensed_exchange_is_blocked() {
 
 #[tokio::test]
 async fn jwt_key_mapping_hit_uses_the_mapped_principal_and_unlicensed_mapping_is_blocked() {
-    let mapped = principal();
+    let mapped = Principal {
+        key: Some(ApiKeyId::new(Ulid::new())),
+        ..principal()
+    };
     let s = setup(Some(mapped), &ALL).await;
     s.teach("mapped", claims(&s.client, "jti-mapped"));
     let issued = s.bearer("mapped", None).await.unwrap();
     let grant = s.rig.grants.load(issued.grant).await.unwrap().unwrap();
     // The mapping decides over the claim user.
     assert_eq!((grant.user, grant.team), (mapped.user, mapped.team));
+    assert_eq!(
+        grant.key, mapped.key,
+        "the grant carries the mapped key, whose limits apply to its use"
+    );
     assert_ne!(grant.user, s.alice.user);
 
     // A hit on an unlicensed feature is blocked, not silently served by the claim user.
@@ -483,6 +491,7 @@ async fn jwt_key_mapping_hit_uses_the_mapped_principal_and_unlicensed_mapping_is
     let issued = miss.bearer("plain", None).await.unwrap();
     let grant = miss.rig.grants.load(issued.grant).await.unwrap().unwrap();
     assert_eq!(grant.user, miss.alice.user);
+    assert_eq!(grant.key, None, "a claim user stands for no key");
 }
 
 #[tokio::test]

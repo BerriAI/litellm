@@ -27,6 +27,10 @@ use litellm_app::auth::{AuthError, RequestContext};
 use litellm_app::identity::sessions::{SessionError, SessionFlows};
 use litellm_app::oauth::authorize::{ResourceAuth, ResourceDirectory};
 use litellm_app::oauth::byok::{ByokServers, ByokTarget};
+use litellm_app::oauth::exchange::{
+    AssertionRefusal, AssertionVerifier, ExchangeApp, ExchangeService, IdentityExchange, Principal,
+    PrincipalDirectory, VerifiedAssertion,
+};
 use litellm_app::oauth::{OAuthConfig, OAuthError, OAuthServer};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{McpServerId, OrgId, UserId};
@@ -214,7 +218,11 @@ fn config(base: &str) -> Arc<OAuthConfig> {
     ))
 }
 
-fn server(rig: &Rig, cfg: Arc<OAuthConfig>) -> Arc<Server> {
+fn server(
+    rig: &Rig,
+    cfg: Arc<OAuthConfig>,
+    exchange: Option<Arc<dyn IdentityExchange>>,
+) -> Arc<Server> {
     Arc::new(OAuthServer::new(
         cfg,
         Arc::clone(&rig.registration),
@@ -224,7 +232,7 @@ fn server(rig: &Rig, cfg: Arc<OAuthConfig>) -> Arc<Server> {
         rig.upstream.clone(),
         Directory,
         NoByok,
-        None,
+        exchange,
         Arc::clone(&rig.keys) as Arc<dyn litellm_ports::oauth::EnvelopeJws>,
         shared_keys(),
         Arc::new(OsSecretRng),
@@ -244,8 +252,18 @@ fn app_with<A: SessionFlows>(
     trusted: &[&str],
     sessions: A,
 ) -> (Router, Rig) {
-    let rig = rig();
-    let service = server(&rig, config(base));
+    app_over(rig(), base, limit, trusted, sessions, None)
+}
+
+fn app_over<A: SessionFlows>(
+    rig: Rig,
+    base: &str,
+    limit: u32,
+    trusted: &[&str],
+    sessions: A,
+    exchange: Option<Arc<dyn IdentityExchange>>,
+) -> (Router, Rig) {
+    let service = server(&rig, config(base), exchange);
     let proxies = TrustedProxies {
         cidrs: trusted.iter().map(|c| c.parse().unwrap()).collect(),
         xff_hops: 1,
@@ -767,6 +785,7 @@ async fn introspect_route_needs_a_credential_and_hides_other_users_tokens() {
             user: alice,
             client: &record,
             team: rig.team,
+            key: None,
             kind: GrantKind::Mcp,
             scopes: scopes_of(&["mcp"]),
             audience: Url::parse(&format!("{BASE}/mcp")).unwrap(),
@@ -1071,4 +1090,263 @@ async fn a_server_that_is_not_bridged_keeps_the_aggregate_connection_flow() {
     let reply = call(&app, "GET", &authorize, PEER, &[SESSION], None).await;
     assert_eq!(location(&reply).path(), "/authorize/flow");
     assert!(reply.headers.get("set-cookie").is_some());
+}
+
+// ---------------------------------------------------------------------------------------------
+// ID-JAG and token exchange over the real routes, with the identity provider played by a script.
+
+const APP_SECRET: &str = "app-secret-7f3a";
+
+/// What the identity provider says about each assertion it was shown.
+struct ScriptedIdp {
+    answers: std::collections::HashMap<String, Result<VerifiedAssertion, AssertionRefusal>>,
+}
+
+impl AssertionVerifier for ScriptedIdp {
+    fn verify(
+        &self,
+        assertion: &SecretValue,
+        _: Option<&[String]>,
+        _: jiff::Timestamp,
+    ) -> BoxFuture<'_, Result<VerifiedAssertion, AssertionRefusal>> {
+        let answer = self
+            .answers
+            .get(assertion.expose())
+            .cloned()
+            .unwrap_or(Err(AssertionRefusal::Invalid));
+        Box::pin(async move { answer })
+    }
+}
+
+struct FixedPrincipal(Principal);
+
+impl PrincipalDirectory for FixedPrincipal {
+    fn mapped(
+        &self,
+        _: &VerifiedAssertion,
+    ) -> BoxFuture<'_, Result<Option<Principal>, OAuthError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn by_claims(
+        &self,
+        _: &VerifiedAssertion,
+    ) -> BoxFuture<'_, Result<Option<Principal>, OAuthError>> {
+        let principal = self.0;
+        Box::pin(async move { Ok(Some(principal)) })
+    }
+}
+
+#[derive(Clone, Default)]
+struct Seen(Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+
+impl litellm_ports::sessions::ReplayGuard for Seen {
+    async fn first_use(
+        &self,
+        id: &str,
+        _: jiff::Timestamp,
+    ) -> Result<bool, litellm_ports::sessions::SessionStoreError> {
+        Ok(self.0.lock().unwrap().insert(id.to_owned()))
+    }
+}
+
+struct Licensed;
+
+impl litellm_app::license::RuntimeGate for Licensed {
+    fn runtime(
+        &self,
+        _: litellm_domain::license::feature::FeatureId,
+        _: &str,
+    ) -> litellm_app::license::RuntimeDecision {
+        litellm_app::license::RuntimeDecision::Allowed
+    }
+}
+
+fn assertion_claims(client: &str, jti: &str) -> serde_json::Map<String, Value> {
+    let Value::Object(claims) = json!({
+        "iss": "https://idp.example.test", "sub": "alice", "aud": BASE, "exp": 1_900_000_000,
+        "iat": 1_799_999_000, "jti": jti, "client_id": client,
+    }) else {
+        unreachable!()
+    };
+    claims
+}
+
+fn basic(client: &str, secret: &str) -> String {
+    use base64::Engine;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{client}:{secret}"))
+    )
+}
+
+async fn exchange_app() -> (Router, String) {
+    let rig = rig();
+    let id = rig
+        .registration
+        .register(RegistrationRequest {
+            redirect_uris: vec![REDIRECT.to_owned()],
+            client_name: None,
+            software_id: None,
+        })
+        .await
+        .unwrap()
+        .client_id
+        .to_string();
+    let verified = |jti: &str| VerifiedAssertion {
+        provider: litellm_domain::ids::IdentityProviderId::new(Ulid::new()),
+        subject: "alice".to_owned(),
+        claims: assertion_claims(&id, jti),
+        expires_at: jiff::Timestamp::from_second(1_900_000_000).unwrap(),
+    };
+    let idp = Arc::new(ScriptedIdp {
+        answers: [
+            ("idjag-1".to_owned(), Ok(verified("jti-1"))),
+            ("idjag-2".to_owned(), Ok(verified("jti-2"))),
+            ("subject-1".to_owned(), Ok(verified("jti-s"))),
+            ("idp-down".to_owned(), Err(AssertionRefusal::Unavailable)),
+        ]
+        .into(),
+    });
+    let principal = FixedPrincipal(Principal {
+        user: UserId::new(Ulid::new()),
+        team: litellm_domain::ids::TeamId::new(Ulid::new()),
+        key: None,
+    });
+    let service: Arc<dyn IdentityExchange> = Arc::new(ExchangeService::new(
+        Arc::clone(&rig.registration),
+        Arc::clone(&rig.grants),
+        idp,
+        Arc::new(principal),
+        Seen::default(),
+        Arc::new(Licensed),
+        vec![ExchangeApp {
+            client_id: id.clone(),
+            secret: Some(SecretValue::new(APP_SECRET)),
+        }],
+        Arc::new(rig.clock.clone()),
+        config(BASE),
+    ));
+    let (app, _) = app_over(rig, BASE, 100, &[], NoSessions, Some(service));
+    (app, id)
+}
+
+fn assertion_form(grant: &str, field: &str, token: &str) -> (&'static str, String) {
+    (
+        "application/x-www-form-urlencoded",
+        format!("grant_type={}&{field}={token}", grant.replace(':', "%3A")),
+    )
+}
+
+#[tokio::test]
+async fn idjag_and_token_exchange_issue_gateway_credentials_through_the_token_route() {
+    let (app, client) = exchange_app().await;
+    let auth = basic(&client, APP_SECRET);
+    let headers = [("authorization", auth.as_str())];
+    let jwt_bearer = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+
+    let issued = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &headers,
+        Some(assertion_form(jwt_bearer, "assertion", "idjag-1")),
+    )
+    .await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    assert_eq!(issued.body["token_type"], "Bearer");
+    assert_eq!(issued.headers.get(CACHE_CONTROL).unwrap(), "no-store");
+    assert!(issued.body["access_token"].is_string());
+    assert_eq!(issued.body["scope"], "litellm:mcp");
+
+    // The same assertion is not accepted twice.
+    let replay = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &headers,
+        Some(assertion_form(jwt_bearer, "assertion", "idjag-1")),
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::BAD_REQUEST);
+    assert_eq!(replay.body["error"], "invalid_grant");
+
+    // A wrong client secret and an assertion the provider refuses are refused alike per RFC 6749.
+    let wrong = basic(&client, "not-the-secret");
+    let denied = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &[("authorization", wrong.as_str())],
+        Some(assertion_form(jwt_bearer, "assertion", "idjag-2")),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(denied.body["error"], "invalid_client");
+    let invalid = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &headers,
+        Some(assertion_form(jwt_bearer, "assertion", "forged")),
+    )
+    .await;
+    assert_eq!(invalid.body["error"], "invalid_grant");
+
+    // A provider that cannot be reached is a temporary failure.
+    let down = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &headers,
+        Some(assertion_form(jwt_bearer, "assertion", "idp-down")),
+    )
+    .await;
+    assert_eq!(down.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(down.body["error"], "temporarily_unavailable");
+
+    // RFC 8693 on the same route.
+    let exchanged = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &headers,
+        Some(assertion_form(
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+            "subject_token",
+            "subject-1",
+        )),
+    )
+    .await;
+    assert_eq!(exchanged.status, StatusCode::OK, "{}", exchanged.body);
+    assert_eq!(
+        exchanged.body["issued_token_type"],
+        "urn:ietf:params:oauth:token-type:access_token"
+    );
+}
+
+#[tokio::test]
+async fn assertion_grants_are_unsupported_where_no_identity_provider_is_configured() {
+    let (app, _) = app_for(BASE, 100, &[]);
+    let reply = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &[("authorization", "Basic YTpi")],
+        Some(assertion_form(
+            "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion",
+            "idjag-1",
+        )),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.body["error"], "unsupported_grant_type");
 }

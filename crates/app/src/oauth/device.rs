@@ -451,6 +451,7 @@ where
                         user,
                         client: &client,
                         team,
+                        key: None,
                         kind: GrantKind::Cli,
                         scopes,
                         audience,

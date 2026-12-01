@@ -118,6 +118,7 @@ where
                 user,
                 client: &client,
                 team,
+                key: None,
                 kind,
                 scopes,
                 audience,
