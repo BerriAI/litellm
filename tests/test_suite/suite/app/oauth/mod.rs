@@ -3,5 +3,6 @@
 
 mod byok;
 mod envelope;
+mod exchange;
 mod flows;
 pub(crate) mod support;

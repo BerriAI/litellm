@@ -211,6 +211,7 @@ fn server(rig: &Rig, cfg: Arc<OAuthConfig>) -> Arc<Server> {
         rig.upstream.clone(),
         Directory,
         NoByok,
+        None,
         shared_keys(),
         Arc::new(OsSecretRng),
         Arc::new(rig.clock.clone()),

@@ -10,6 +10,7 @@ pub mod byok;
 pub mod device;
 pub mod envelope;
 pub mod error;
+pub mod exchange;
 pub mod grants;
 pub mod registration;
 pub mod token;
@@ -178,6 +179,14 @@ use self::authorize::{
     ResourceDirectory, UpstreamAuthorizer, UpstreamResult, UserTeams,
 };
 
+/// The answer to a grant type this deployment does not serve: no identity provider is configured.
+fn unsupported_grant() -> OAuthError {
+    OAuthError::new(
+        OAuthErrorKind::UnsupportedGrantType,
+        "the grant type is not supported",
+    )
+}
+
 /// The largest protected resource document of an upstream the gateway relays.
 const MAX_PASSTHROUGH_BYTES: u64 = 64 * 1024;
 
@@ -195,6 +204,7 @@ pub fn reads_all_grants(actor: &Actor) -> bool {
 }
 use self::byok::{ByokRequest, ByokServers, ByokService, ByokTarget};
 use self::device::{DevicePrompt, DeviceService, DeviceStart};
+use self::exchange::{ClientAuth, IdentityExchange};
 use self::grants::{GrantService, Introspection, IssuedTokens};
 use self::registration::RegistrationService;
 use self::token::{CodeExchange, TokenService};
@@ -300,6 +310,23 @@ pub trait OAuthFlows: Send + Sync + 'static {
         reads_all: bool,
     ) -> impl Future<Output = Result<Introspection, OAuthError>> + Send;
 
+    /// RFC 7523 for an ID-JAG: a trusted application presents an identity provider's assertion.
+    fn jwt_bearer(
+        &self,
+        client: ClientAuth<'_>,
+        assertion: &Secret,
+        scope: Option<&str>,
+    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send;
+
+    /// RFC 8693: a subject token of the identity provider is exchanged for a gateway credential.
+    fn token_exchange(
+        &self,
+        client: ClientAuth<'_>,
+        subject_token: &Secret,
+        subject_token_type: Option<&str>,
+        scope: Option<&str>,
+    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send;
+
     /// The BYOK page's request check: a registered loopback client, S256 PKCE and a server this
     /// user may give a key for.
     fn byok_check(
@@ -343,6 +370,7 @@ pub struct OAuthServer<R, F, G, T, U, D, S> {
     tokens: TokenService<RegistrationService<R, F>, F, G>,
     device: DeviceService<RegistrationService<R, F>, F, G, T>,
     byok: ByokService<RegistrationService<R, F>, F, G, T, S>,
+    exchange: Option<Arc<dyn IdentityExchange>>,
     grants: Arc<GrantService<G>>,
     resources: Arc<dyn ResourceDirectory>,
     fetcher: Arc<dyn DocumentFetcher>,
@@ -369,6 +397,7 @@ where
         upstream: U,
         resources: D,
         byok_servers: S,
+        exchange: Option<Arc<dyn IdentityExchange>>,
         keys: SharedKeys,
         rng: Arc<dyn SecretRng>,
         clock: Arc<dyn litellm_ports::clock::Clock>,
@@ -416,6 +445,7 @@ where
                 clock,
                 Arc::clone(&cfg),
             ),
+            exchange,
             cfg,
             registration,
             grants,
@@ -579,6 +609,39 @@ where
 
     fn jwks(&self) -> serde_json::Value {
         self.jwks.clone()
+    }
+
+    fn jwt_bearer(
+        &self,
+        client: ClientAuth<'_>,
+        assertion: &Secret,
+        scope: Option<&str>,
+    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send {
+        async move {
+            match &self.exchange {
+                Some(exchange) => exchange.jwt_bearer(client, assertion, scope).await,
+                None => Err(unsupported_grant()),
+            }
+        }
+    }
+
+    fn token_exchange(
+        &self,
+        client: ClientAuth<'_>,
+        subject_token: &Secret,
+        subject_token_type: Option<&str>,
+        scope: Option<&str>,
+    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send {
+        async move {
+            match &self.exchange {
+                Some(exchange) => {
+                    exchange
+                        .token_exchange(client, subject_token, subject_token_type, scope)
+                        .await
+                }
+                None => Err(unsupported_grant()),
+            }
+        }
     }
 
     fn byok_check(
