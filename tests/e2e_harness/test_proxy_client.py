@@ -23,6 +23,7 @@ from queue import SimpleQueue
 from threading import Thread
 from types import MappingProxyType
 from typing import Final, cast
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from e2e_config import StackEndpoints, parse_control_plane_replica_urls, parse_replica_urls
@@ -817,19 +818,37 @@ class TestCostMapPin:
         assert isinstance(cost_map_pin({}), CostMapNotPinned)
 
 
+FASTAPI_BOOLS: Final = MappingProxyType(
+    {"true": True, "1": True, "yes": True, "on": True, "false": False, "0": False, "no": False, "off": False}
+)
+
+
 @contextmanager
 def cost_map_server(*, source_status: int = 200, catalog_status: int = 200, input_rate: float = 0.0) -> Generator[str]:
     catalog: Final = json.dumps({"priced-model": {"input_cost_per_token": input_rate}}).encode()
+    runtime: Final = json.dumps({"priced-model": {"input_cost_per_token": input_rate + 5e-06}}).encode()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             pass
 
         def do_GET(self) -> None:
-            path: Final = self.path.partition("?")[0]
-            self.send_response(source_status if path == COST_MAP_SOURCE_PATH else catalog_status)
+            url: Final = urlsplit(self.path)
+            flag: Final = parse_qs(url.query).get("catalog_only", ["false"])[-1].lower()
+            status: Final = (
+                source_status
+                if url.path == COST_MAP_SOURCE_PATH
+                else 404
+                if url.path != "/public/litellm_model_cost_map"
+                else catalog_status
+                if flag in FASTAPI_BOOLS
+                else 422
+            )
+            self.send_response(status)
             self.end_headers()
-            self.wfile.write(PINNED_BODY if path == COST_MAP_SOURCE_PATH else catalog)
+            self.wfile.write(
+                PINNED_BODY if url.path == COST_MAP_SOURCE_PATH else catalog if FASTAPI_BOOLS.get(flag) else runtime
+            )
 
     server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread: Final = Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
