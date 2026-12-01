@@ -3,9 +3,10 @@ use std::{collections::BTreeMap, time::Duration};
 use litellm_http::Client;
 use litellm_spend_clickhouse::{
     Config, Error, SessionFilter, SpendLogCount, SpendLogFilter, SpendLogLookup, SpendLogPage,
-    SpendLogPayload, SpendLogSessionCount, SpendLogSessionPage, SpendLogSessionsCount,
-    SpendLogSessionsNewestFirst, SpendLogSessionsOldestFirst, SpendLogsCount, SpendLogsNewestFirst,
-    SpendLogsOldestFirst, ensure_schema, insert_rows, read,
+    SpendLogPayload, SpendLogPickedSessions, SpendLogSessionCount, SpendLogSessionPage,
+    SpendLogSessionsCount, SpendLogSessionsNewestFirst, SpendLogSessionsOldestFirst,
+    SpendLogSessionsPicked, SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst,
+    ensure_schema, insert_rows, read,
 };
 use litellm_storage_clickhouse::{execute_read, execute_statement};
 use rstest::{fixture, rstest};
@@ -739,6 +740,25 @@ impl Sessions {
         )
     }
 
+    /// The page rows of the named `(session, api key)` pairs, ordered by `request_id`.
+    async fn picked(&self, sessions: SessionFilter, pairs: &[(&str, &str)]) -> Vec<Value> {
+        let mut picked = rows(
+            &read::<SpendLogSessionsPicked>(
+                &self.database.client,
+                &self.database.config,
+                &SpendLogPickedSessions {
+                    sessions,
+                    picked_sessions: pairs.iter().map(|pair| pair.0.into()).collect(),
+                    picked_api_keys: pairs.iter().map(|pair| pair.1.into()).collect(),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        picked.sort_by_key(|row| row["request_id"].as_str().unwrap().to_owned());
+        picked
+    }
+
     async fn count(&self, sessions: SessionFilter) -> u64 {
         total(
             &read::<SpendLogSessionsCount>(
@@ -1168,5 +1188,122 @@ async fn session_models_stop_at_eleven_in_name_order(#[future(awt)] sessions: Se
         .await;
     let expected: Vec<String> = (0..11).map(|index| format!("model-{index:02}")).collect();
     assert_eq!(page[0]["session_models"], json!(expected));
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn picked_sessions_are_the_rows_the_page_shows_for_them(#[future(awt)] sessions: Sessions) {
+    let mut page = sessions
+        .page(SpendLogSessionPage {
+            sessions: sessions.filter(),
+            limit: 1000,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    page.sort_by_key(|row| row["request_id"].as_str().unwrap().to_owned());
+    let picked = sessions
+        .picked(
+            sessions.filter(),
+            &[
+                ("chat", "key-1"),
+                ("chat", "key-2"),
+                ("agent", "key-1"),
+                ("req-l1", "key-1"),
+                ("req-l2", "key-2"),
+            ],
+        )
+        .await;
+    assert_eq!(picked, page);
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[case::session_under_one_of_its_keys(&[("chat", "key-2")], &["req-k1"])]
+#[case::session_and_key_named_in_different_pairs(&[("chat", "key-3"), ("other", "key-1")], &[])]
+#[case::request_without_a_session(&[("req-l1", "key-1")], &["req-l1"])]
+#[case::request_inside_a_session_is_not_a_session(&[("req-s2", "key-1")], &[])]
+#[case::session_outside_the_window(&[("before", "key-1")], &[])]
+#[tokio::test]
+async fn picked_sessions_are_named_by_session_and_key(
+    #[future(awt)] sessions: Sessions,
+    #[case] pairs: &[(&str, &str)],
+    #[case] expected: &[&str],
+) {
+    sessions
+        .insert(vec![spend_row(
+            "b1",
+            sessions.start - 1_000,
+            json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1",
+            "session_id":"before","status":"success"}),
+        )])
+        .await;
+    let picked = sessions.picked(sessions.filter(), pairs).await;
+    assert_eq!(ids(&picked), expected);
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn picked_session_counts_a_request_stored_twice_once(#[future(awt)] sessions: Sessions) {
+    sessions
+        .insert(vec![spend_row(
+            "s2",
+            sessions.start + 3_000,
+            json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1",
+            "session_id":"chat","status":"failure","model":"claude","spend":2.0,
+            "prompt_tokens":20,"completion_tokens":10,"total_tokens":30}),
+        )])
+        .await;
+    let picked = sessions
+        .picked(sessions.filter(), &[("chat", "key-1")])
+        .await;
+    assert_eq!(ids(&picked), ["req-s2"]);
+    assert_eq!(integer(&picked[0]["session_total_count"]), 3);
+    assert_eq!(picked[0]["session_total_spend"], json!(3.5));
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn picked_session_is_totalled_over_the_requests_the_filter_keeps(
+    #[future(awt)] sessions: Sessions,
+) {
+    let mut filter = sessions.filter();
+    filter.filter.has_model = 1;
+    filter.filter.model = "gpt".into();
+    let picked = sessions.picked(filter, &[("chat", "key-1")]).await;
+    assert_eq!(ids(&picked), ["req-s1"]);
+    assert_eq!(integer(&picked[0]["session_total_count"]), 1);
+    assert_eq!(
+        integer(&picked[0]["last_activity_ms"]),
+        sessions.start + 1_000
+    );
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn picked_session_holds_a_request_named_like_it(#[future(awt)] sessions: Sessions) {
+    sessions
+        .insert(vec![spend_row(
+            "twin",
+            sessions.start + 9_000,
+            json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1",
+            "session_id":"req-l1","status":"success","spend":1.0}),
+        )])
+        .await;
+    let page = sessions
+        .page(SpendLogSessionPage {
+            sessions: sessions.filter(),
+            limit: 1,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    let picked = sessions
+        .picked(sessions.filter(), &[("req-l1", "key-1")])
+        .await;
+    assert_eq!(picked, page);
+    assert_eq!(integer(&picked[0]["session_total_count"]), 2);
     sessions.database.close().await;
 }

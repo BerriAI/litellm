@@ -44,6 +44,7 @@ _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _JSON: Final = TypeAdapter(list[JsonValue])
 _TIME_COLUMNS: Final = frozenset({"start_time", "end_time", "completion_start_time"})
 _SESSION_COLUMNS: Final = re.compile(r"FROM \(SELECT (.*?), start_time FROM spend_logs", re.DOTALL)
+_ARRAY_ITEM: Final = re.compile(r"'((?:[^'\\]|\\.)*)'")
 _SELECT_LIST: Final = re.compile(r"^\s*SELECT\s+(.*?)\s+FROM\s", re.IGNORECASE | re.DOTALL)
 _ALIASED: Final = re.compile(r"^(.*)\s+AS\s+`?(\w+)`?$", re.IGNORECASE | re.DOTALL)
 _DAY: Final = datetime(2026, 3, 10, tzinfo=UTC)
@@ -196,6 +197,35 @@ def _session(row: Mapping[str, JsonValue]) -> tuple[str, str]:
     return string_value(row["session_id"]) or string_value(row["request_id"]), string_value(row["api_key"])
 
 
+def _picked(parameters: Mapping[str, str]) -> frozenset[tuple[str, str]]:
+    """The ``(session, api key)`` pairs a read of named sessions asks for."""
+    return frozenset(
+        zip(
+            _ARRAY_ITEM.findall(parameters["picked_sessions"]),
+            _ARRAY_ITEM.findall(parameters["picked_api_keys"]),
+            strict=True,
+        )
+    )
+
+
+def _session_page(
+    ordered: Sequence[Mapping[str, JsonValue]], parameters: Mapping[str, str], *, newest_first: bool
+) -> Sequence[Mapping[str, JsonValue]]:
+    cursor: Final = (
+        int(parameters["cursor_ms"]),
+        parameters["cursor_session"],
+        parameters["cursor_api_key"],
+    )
+    after_cursor: Final = tuple(
+        row
+        for row in ordered
+        if parameters["has_cursor"] == "0"
+        or (((_started(row), *_session(row)) < cursor) if newest_first else ((_started(row), *_session(row)) > cursor))
+    )
+    offset: Final = int(parameters["offset"])
+    return after_cursor[offset : offset + int(parameters["limit"])]
+
+
 def _number(row: Mapping[str, JsonValue], name: str) -> float:
     value: Final = row[name]
     return float(value) if isinstance(value, (int, float)) else 0.0
@@ -289,7 +319,7 @@ class _FakeClickHouse:
         matching: Final = sorted(
             (row for row in stored if _matches(row, parameters)),
             key=lambda row: (_started(row), string_value(row["request_id"])),
-            reverse=" DESC" in sql.upper(),
+            reverse=" DESC" in sql.upper() or "picked_sessions" in parameters,
         )
         if "GROUP BY" in sql:
             return self._sessions(sql, matching, parameters)
@@ -308,33 +338,21 @@ class _FakeClickHouse:
         ordered: Final = tuple(row for row in matching if representatives[_session(row)] is row)
         if sql.startswith("SELECT count()"):
             return [{"total": str(len(ordered))}]
-        newest_first: Final = " DESC" in sql.upper()
-        cursor: Final = (
-            int(parameters["cursor_ms"]),
-            parameters["cursor_session"],
-            parameters["cursor_api_key"],
-        )
-        after_cursor: Final = tuple(
-            row
-            for row in ordered
-            if parameters["has_cursor"] == "0"
-            or (
-                ((_started(row), *_session(row)) < cursor)
-                if newest_first
-                else ((_started(row), *_session(row)) > cursor)
-            )
+        shown: Final = (
+            tuple(row for row in ordered if _session(row) in _picked(parameters))
+            if "picked_sessions" in parameters
+            else _session_page(ordered, parameters, newest_first=" DESC" in sql.upper())
         )
         columns: Final = _SESSION_COLUMNS.search(sql)
         assert columns is not None, f"The fake ClickHouse cannot read the columns of {sql!r}"
         items: Final = _select_items(f"SELECT {columns.group(1)} FROM spend_logs")
-        offset: Final = int(parameters["offset"])
         return [
             {
                 **dict(_cell(item, row) for item in items),
                 "last_activity_ms": str(_started(row)),
                 **_session_totals(tuple(member for member in matching if _session(member) == _session(row))),
             }
-            for row in after_cursor[offset : offset + int(parameters["limit"])]
+            for row in shown
         ]
 
     def mark(self) -> int:

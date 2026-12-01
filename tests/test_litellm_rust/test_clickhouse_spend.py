@@ -293,6 +293,29 @@ async def test_spend_log_session_page_is_a_readonly_parameterized_read(
 
 
 @pytest.mark.asyncio
+async def test_picked_spend_log_sessions_are_a_readonly_read_naming_each_session_as_a_parameter(
+    recording_server: RecordingServer,
+) -> None:
+    recording_server.enqueue(ResponseSpec(body={"data": [{"request_id": "request-1", "session_total_count": "2"}]}))
+    storage: Final = ClickHouseSpendStorage(SpendStorageConfig(recording_server.base_url, "spend_test"))
+    rows: Final = await storage.list_picked_spend_log_sessions(
+        {**_SESSION_FILTER, "picked_sessions": ("chat' OR 1", "request-9"), "picked_api_keys": ("key-1", "key-2")}
+    )
+    assert rows == [{"request_id": "request-1", "session_total_count": "2"}]
+    sql: Final = recording_server.requests[0].raw_body.decode()
+    assert "chat'" not in sql
+    assert "ORDER BY" not in sql
+    query: Final = _read_query(recording_server)
+    assert (
+        query["readonly"],
+        query["max_result_rows"],
+        query["param_picked_sessions"],
+        query["param_picked_api_keys"],
+        "param_limit" in query,
+    ) == (["1"], ["1001"], ["['chat\\' OR 1','request-9']"], ["['key-1','key-2']"], False)
+
+
+@pytest.mark.asyncio
 async def test_spend_log_session_count_returns_clickhouse_rows(recording_server: RecordingServer) -> None:
     recording_server.enqueue(ResponseSpec(body={"data": [{"total": "3"}]}))
     storage: Final = ClickHouseSpendStorage(SpendStorageConfig(recording_server.base_url, "spend_test"))

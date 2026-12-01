@@ -22,8 +22,9 @@ from litellm.proxy.spend_tracking.spend_management_endpoints import (
 from tests.unit.proxy.db.fake_prisma_engine import ReadTargetOf
 
 _START_MS: Final = 1_700_000_000_123
-_WINDOW: Final = {"start_date": "2023-11-14 00:00:00", "end_date": "2023-11-15 00:00:00"}
-_WINDOW_MS: Final = {"start_ms": 1_699_920_000_000, "end_ms": 1_700_006_400_000}
+# Too short to be read in slices, so each read of it is one statement.
+_WINDOW: Final = {"start_date": "2023-11-14 23:57:00", "end_date": "2023-11-15 00:00:00"}
+_WINDOW_MS: Final = {"start_ms": 1_700_006_220_000, "end_ms": 1_700_006_400_000}
 _FLAGGED_FILTERS: Final = (
     "api_key",
     "team_id",
@@ -502,7 +503,7 @@ def test_window_beyond_what_clickhouse_stores_is_moved_to_its_bounds(
 ) -> None:
     response: Final = _get(client, "/spend/logs/ui", start_date="0001-01-01 00:00:00", end_date="9999-12-31 23:59:59")
     assert response.status_code == 200, response.text
-    ((page, _),), (count,) = clickhouse.pages, clickhouse.counts
+    (page, _), count = clickhouse.pages[-1], clickhouse.counts[-1]
     bounds: Final = (-2_208_988_800_000, 10_413_791_999_999)
     assert (page["start_ms"], page["end_ms"]) == bounds
     assert (count["start_ms"], count["end_ms"]) == bounds

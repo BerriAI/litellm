@@ -12,6 +12,10 @@
 //! `session_id` is a session of its own. A page of sessions totals each session over the requests
 //! the window and the filter keep, which are the requests the page is sorted by.
 //!
+//! The caller may send a narrower window than the one asked of it, to read a page or a capped
+//! count from the newest part of a large window. Sessions picked that way are then read by name
+//! over the whole window, which is the one read that finds its rows without `FINAL` first.
+//!
 //! `used_client_oauth_token` is the one filter that parses `metadata`, so it costs a read of that
 //! column for every row the other filters leave.
 
@@ -128,6 +132,15 @@ pub struct SpendLogSessionCount {
     pub sessions: SessionFilter,
     /// The count stops here, so a wide window reports no more than this many sessions.
     pub limit: u64,
+}
+
+/// The sessions to read whole: `picked_sessions[i]` under the key `picked_api_keys[i]`.
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct SpendLogPickedSessions {
+    #[serde(flatten)]
+    pub sessions: SessionFilter,
+    pub picked_sessions: Vec<String>,
+    pub picked_api_keys: Vec<String>,
 }
 
 /// One request by `request_id` at any time, or by `litellm_call_id` inside an inclusive window.
@@ -291,13 +304,11 @@ macro_rules! session_order {
     };
 }
 
-/// One row per session the filter leaves requests of, with the totals of those requests, read
-/// from the narrow columns alone.
-/// `$after` is the comparison that puts a session after the cursor in `$direction`.
-macro_rules! sessions {
-    ($direction:literal, $after:literal) => {
+/// What the requests of one session add up to and the request that represents them, read from
+/// the narrow columns alone.
+macro_rules! session_totals {
+    () => {
         concat!(
-            "SELECT ",
             session_key!(),
             " AS session_key, api_key AS session_api_key, \
              toUnixTimestamp64Milli(max(start_time)) AS last_activity_ms, \
@@ -327,7 +338,19 @@ macro_rules! sessions {
              if({sort_by:String} = 'model', toString(model), ''), \
              completion_start_time IS NULL OR completion_start_time = end_time), ",
             representative_order!(),
-            ") AS representative FROM spend_logs FINAL WHERE ",
+            ") AS representative"
+        )
+    };
+}
+
+/// One row per session the filter leaves requests of, with the totals of those requests.
+/// `$after` is the comparison that puts a session after the cursor in `$direction`.
+macro_rules! sessions {
+    ($direction:literal, $after:literal) => {
+        concat!(
+            "SELECT ",
+            session_totals!(),
+            " FROM spend_logs FINAL WHERE ",
             filter!(),
             " GROUP BY session_key, session_api_key \
              HAVING ({session_status:String} = '' \
@@ -341,10 +364,34 @@ macro_rules! sessions {
     };
 }
 
+/// The named sessions, each totalled over every request the filter leaves of it. The rows that
+/// may belong to them are found without `FINAL`, which reads `session_id` alone for the window,
+/// then only those rows are read `FINAL` and filtered.
+macro_rules! picked_sessions {
+    () => {
+        concat!(
+            "SELECT ",
+            session_totals!(),
+            " FROM spend_logs FINAL WHERE ",
+            filter!(),
+            " AND (team_id, start_time, request_id) IN (\
+             SELECT team_id, start_time, request_id FROM spend_logs WHERE ",
+            scan_window!(),
+            " AND session_id IN {picked_sessions:Array(String)} \
+             UNION ALL SELECT team_id, start_time, request_id FROM spend_logs WHERE ",
+            scan_window!(),
+            " AND session_id = '' AND request_id IN {picked_sessions:Array(String)}) \
+             GROUP BY session_key, session_api_key \
+             HAVING has(arrayZip({picked_sessions:Array(String)}, \
+             {picked_api_keys:Array(String)}), (session_key, session_api_key))"
+        )
+    };
+}
+
 /// The sessions are picked from the narrow columns, then the wide columns are read for the one
-/// request that represents each. The sessions are read a second time to keep their order.
-macro_rules! session_page {
-    ($direction:literal, $after:literal) => {
+/// request that represents each. The sessions are read a second time to join their totals.
+macro_rules! session_rows {
+    (head) => {
         concat!(
             "SELECT logs.* EXCEPT (start_time), last_activity_ms, session_total_count, \
              session_total_spend, session_total_duration_ms, mcp_tool_call_count, \
@@ -356,13 +403,27 @@ macro_rules! session_page {
             ", start_time FROM spend_logs FINAL WHERE ",
             scan_window!(),
             " AND (team_id, start_time, request_id) IN (\
-             SELECT representative.1, representative.2, representative.3 FROM (",
+             SELECT representative.1, representative.2, representative.3 FROM ("
+        )
+    };
+    (join) => {
+        "))) AS logs INNER JOIN ("
+    };
+    (on) => {
+        ") AS sessions ON logs.team_id = sessions.representative.1 \
+         AND logs.start_time = sessions.representative.2 \
+         AND logs.request_id = sessions.representative.3"
+    };
+}
+
+macro_rules! session_page {
+    ($direction:literal, $after:literal) => {
+        concat!(
+            session_rows!(head),
             sessions!($direction, $after),
-            "))) AS logs INNER JOIN (",
+            session_rows!(join),
             sessions!($direction, $after),
-            ") AS sessions ON logs.team_id = sessions.representative.1 \
-             AND logs.start_time = sessions.representative.2 \
-             AND logs.request_id = sessions.representative.3",
+            session_rows!(on),
             session_order!($direction)
         )
     };
@@ -432,6 +493,23 @@ impl Query for SpendLogSessionsOldestFirst {
 
     const READ_LIMITS: ReadLimits = SESSION_PAGE_LIMITS;
     const SQL: &'static str = session_page!("ASC", ">");
+}
+
+/// The page rows of the named sessions, in no order.
+pub struct SpendLogSessionsPicked;
+
+impl Query for SpendLogSessionsPicked {
+    type Params = SpendLogPickedSessions;
+    type Row = serde_json::Value;
+
+    const READ_LIMITS: ReadLimits = SESSION_PAGE_LIMITS;
+    const SQL: &'static str = concat!(
+        session_rows!(head),
+        picked_sessions!(),
+        session_rows!(join),
+        picked_sessions!(),
+        session_rows!(on)
+    );
 }
 
 pub struct SpendLogSessionsCount;

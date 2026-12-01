@@ -82,6 +82,13 @@ class SpendLogSessionCount(SessionFilter):
     limit: ReadOnly[int]
 
 
+class SpendLogPickedSessions(SessionFilter):
+    """The sessions to read whole: ``picked_sessions[i]`` under the key ``picked_api_keys[i]``."""
+
+    picked_sessions: ReadOnly[Sequence[str]]
+    picked_api_keys: ReadOnly[Sequence[str]]
+
+
 class SpendLogLookup(TypedDict):
     request_id: ReadOnly[str]
     start_ms: ReadOnly[int]
@@ -140,6 +147,9 @@ class ClickHouseSpendStorage:
         self, params: SpendLogSessionPage, *, descending: bool
     ) -> Sequence[Mapping[str, object]]:
         return _ROWS.validate_json(await self._native.list_spend_log_sessions(params, descending))["data"]
+
+    async def list_picked_spend_log_sessions(self, params: SpendLogPickedSessions) -> Sequence[Mapping[str, object]]:
+        return _ROWS.validate_json(await self._native.list_picked_spend_log_sessions(params))["data"]
 
     async def count_spend_log_sessions(self, params: SpendLogSessionCount) -> Sequence[Mapping[str, object]]:
         return _ROWS.validate_json(await self._native.count_spend_log_sessions(params))["data"]
