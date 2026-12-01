@@ -124,11 +124,18 @@ class FakeClickHouse:
     session_total: object = 0
     session_pages: list[tuple[Mapping[str, object], bool]] = field(default_factory=list)
     session_counts: list[Mapping[str, object]] = field(default_factory=list)
+    picked: list[Mapping[str, object]] = field(default_factory=list)
 
     async def list_spend_log_sessions(
         self, params: Mapping[str, object], *, descending: bool
     ) -> Sequence[Mapping[str, object]]:
         self.session_pages.append((params, descending))
+        if self.error is not None:
+            raise self.error
+        return self.session_rows
+
+    async def list_picked_spend_log_sessions(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        self.picked.append(params)
         if self.error is not None:
             raise self.error
         return self.session_rows

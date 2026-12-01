@@ -1307,3 +1307,28 @@ async fn picked_session_holds_a_request_named_like_it(#[future(awt)] sessions: S
     assert_eq!(integer(&picked[0]["session_total_count"]), 2);
     sessions.database.close().await;
 }
+
+#[rstest]
+#[tokio::test]
+async fn session_a_filter_keeps_one_request_of_is_counted_whole_by_name_inside_the_window(
+    #[future(awt)] sessions: Sessions,
+) {
+    let mut filter = sessions.filter();
+    filter.filter.has_model = 1;
+    filter.filter.model = "claude".into();
+    let page = sessions
+        .page(SpendLogSessionPage {
+            sessions: filter,
+            limit: 1000,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    assert_eq!(ids(&page), ["req-s2"]);
+    assert_eq!(integer(&page[0]["session_total_count"]), 1);
+    assert_eq!(page[0]["session_total_spend"].as_f64(), Some(2.0));
+    let whole = sessions
+        .picked(sessions.filter(), &[("chat", "key-1")])
+        .await;
+    assert_eq!(integer(&whole[0]["session_total_count"]), 3);
+    sessions.database.close().await;
+}

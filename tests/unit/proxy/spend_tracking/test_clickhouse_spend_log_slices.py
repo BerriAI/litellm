@@ -24,6 +24,7 @@ _WIDTHS: Final = (84_375, 337_500, 1_350_000, 5_400_000, 21_600_000)
 _NEWEST: Final = (*((_END_MS - width, _END_MS) for width in _WIDTHS), _WHOLE)
 _OLDEST: Final = (*((_START_MS, _START_MS + width) for width in _WIDTHS), _WHOLE)
 _Window = tuple[int, int]
+_SESSIONS_OF_ONE_REQUEST: Final = {"request_id": "new-1", "group_by_session": True}
 
 
 def _log(
@@ -76,10 +77,16 @@ class StoredLogs:
     session_count_reads: list[_Window] = field(default_factory=list)
     picked_reads: list[tuple[_Window, tuple[tuple[str, str], ...]]] = field(default_factory=list)
     vanished: Sequence[tuple[str, str]] = ()
+    picked_models: list[str] = field(default_factory=list)
 
     def _within(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        """The logs inside the window that the ``model`` filter, the one filter this storage honors, keeps."""
         start_ms, end_ms = _window(params)
-        return [log for log in self.logs if start_ms <= _ms(log["start_ms"]) <= end_ms]
+        return [
+            log
+            for log in self.logs
+            if start_ms <= _ms(log["start_ms"]) <= end_ms and params["model"] in ("", log.get("model"))
+        ]
 
     def _sessions(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
         within: Final = self._within(params)
@@ -118,6 +125,7 @@ class StoredLogs:
         assert isinstance(api_keys, tuple)
         picked: Final = tuple(zip(sessions, api_keys, strict=True))
         self.picked_reads.append((_window(params), picked))
+        self.picked_models.append(str(params["model"]))
         return [
             session
             for session in reversed(self._sessions(params))
@@ -253,7 +261,7 @@ def test_window_ending_in_the_future_is_sliced_back_from_now() -> None:
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["requests", "sessions"])
-@pytest.mark.parametrize("overrides", [{}, {"search": "needle"}, {"team_id": "team-1"}, {"model": "gpt"}])
+@pytest.mark.parametrize("overrides", [{}, {"search": "needle"}, {"team_id": "team-1"}, {"user_id": "user-1"}])
 def test_filtered_page_is_read_in_slices(grouped: bool, overrides: Mapping[str, object]) -> None:
     stored: Final = StoredLogs([_log(f"new-{index}", _END_MS - index) for index in range(9)])
     _read(stored, _request(group_by_session=grouped, **overrides))
@@ -296,7 +304,7 @@ def test_page_out_of_newest_first_order_reads_the_whole_window_and_its_count_is_
         pytest.param({"search": "new-1", "search_all_time": True}, id="search-at-any-time"),
         pytest.param({"session_id": "chat", "session_exact": True}, id="one-session"),
         pytest.param({"status_filter": "success", "group_by_session": True}, id="sessions-by-outcome"),
-        pytest.param({"request_id": "new-1", "group_by_session": True}, id="sessions-of-one-request"),
+        pytest.param(_SESSIONS_OF_ONE_REQUEST, id="sessions-of-one-request"),
     ],
 )
 def test_read_no_slice_can_settle_is_one_statement_each_for_page_and_count(overrides: Mapping[str, object]) -> None:
@@ -304,7 +312,7 @@ def test_read_no_slice_can_settle_is_one_statement_each_for_page_and_count(overr
     _read(stored, _request(**overrides))
     assert stored.page_reads + stored.session_reads == [_WHOLE]
     assert stored.count_reads + stored.session_count_reads == [_WHOLE]
-    assert stored.picked_reads == []
+    assert [window for window, _ in stored.picked_reads] == [_WHOLE] * (overrides == _SESSIONS_OF_ONE_REQUEST)
 
 
 def test_read_without_a_window_is_not_sliced() -> None:
@@ -390,6 +398,59 @@ def test_picked_session_that_is_gone_when_read_whole_is_left_out() -> None:
         [_log(f"new-{index}", _END_MS - index) for index in range(4)], vanished=[("new-1", "key-1")]
     )
     assert _ids(_read(stored, _request(group_by_session=True))) == ["new-0", "new-2", "new-3"]
+
+
+def _chat() -> StoredLogs:
+    """A session of three requests inside the window and one before it, one of them from ``gpt``."""
+    return StoredLogs(
+        [
+            {**_log("chat-before", _START_MS - 1, "chat"), "model": "gpt"},
+            {**_log("chat-1", _END_MS - 3, "chat", spend=0.5), "model": "gpt"},
+            {**_log("chat-2", _END_MS - 2, "chat"), "model": "claude"},
+            {**_log("chat-3", _END_MS - 1, "chat"), "model": "claude"},
+            {**_log("lone", _END_MS - 4), "model": "gpt"},
+        ]
+    )
+
+
+def test_filter_that_keeps_one_request_of_a_session_still_counts_the_session_inside_the_window() -> None:
+    stored: Final = _chat()
+    body: Final = _read(stored, _request(group_by_session=True, model="gpt"))
+    data: Final = body["data"]
+    assert isinstance(data, list)
+    assert [(row["request_id"], row["session_total_count"], row.get("session_total_spend")) for row in data] == [
+        ("chat-1", 3, 0.5),
+        ("lone", 1, None),
+    ]
+    assert stored.picked_reads == [(_WHOLE, (("chat", "key-1"),))]
+    assert stored.picked_models == [""]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{}, {"status_filter": "success"}, {"sort_by": "spend"}, {"span_call_types": {"agent": ("asend_message",)}}],
+)
+def test_sessions_no_request_filter_narrows_are_not_counted_again(overrides: Mapping[str, object]) -> None:
+    stored: Final = _chat()
+    body: Final = _read(stored, _request(group_by_session=True, page_size=10, **overrides))
+    data: Final = body["data"]
+    assert isinstance(data, list)
+    assert [row["session_total_count"] for row in data] == [3, 1]
+    assert stored.picked_reads == []
+
+
+def test_filtered_page_of_requests_without_sessions_is_not_counted_again() -> None:
+    stored: Final = StoredLogs([{**_log("lone", _END_MS - 4), "model": "gpt"}])
+    assert _ids(_read(stored, _request(group_by_session=True, model="gpt"))) == ["lone"]
+    assert stored.picked_reads == []
+
+
+def test_filtered_session_gone_when_counted_keeps_the_count_of_its_filtered_requests() -> None:
+    stored: Final = StoredLogs(_chat().logs, vanished=[("chat", "key-1")])
+    body: Final = _read(stored, _request(group_by_session=True, model="gpt"))
+    data: Final = body["data"]
+    assert isinstance(data, list)
+    assert [row["session_total_count"] for row in data] == [1, 1]
 
 
 @dataclass

@@ -575,6 +575,44 @@ async def _whole_sessions(
     return tuple(by_pair[pair] for pair in pairs if pair in by_pair)
 
 
+def _window_alone(request: SpendLogListRequest) -> SpendLogListRequest:
+    """The request without the filters that keep some requests of a session and drop others."""
+    return SpendLogListRequest(
+        page=request.page,
+        page_size=request.page_size,
+        count_cap=request.count_cap,
+        start=request.start,
+        end=request.end,
+        status_filter=request.status_filter,
+        span_call_types=request.span_call_types,
+        sort_by=request.sort_by,
+    )
+
+
+async def _with_membership(
+    reader: SpendLogReader, unfiltered: SessionFilter, rows: Sequence[Mapping[str, object]]
+) -> Sequence[Mapping[str, object]]:
+    """Each session's row with ``session_total_count`` as the number of its requests inside the window, however
+    few of them the filter keeps. The dashboard opens a row as a session when that number is above one."""
+    pairs: Final = tuple(_session_pair(row) for row in rows if row.get("session_id"))
+    if not pairs:
+        return rows
+    whole: Final = await reader.list_picked_spend_log_sessions(
+        SpendLogPickedSessions(
+            **unfiltered,
+            picked_sessions=tuple(session for session, _ in pairs),
+            picked_api_keys=tuple(api_key for _, api_key in pairs),
+        )
+    )
+    counts: Final = {_session_pair(row): row.get("session_total_count") for row in whole}
+    return tuple(
+        {**row, "session_total_count": counts.get(_session_pair(row), row.get("session_total_count"))}
+        if row.get("session_id")
+        else row
+        for row in rows
+    )
+
+
 async def _read_sessions(
     request: SpendLogListRequest, storage: SpendLogReader | None, now: datetime | None
 ) -> tuple[Sequence[Mapping[str, object]], int]:
@@ -584,11 +622,15 @@ async def _read_sessions(
     Newest first, the sessions with a request in the newest part of the window are the first sessions of the
     whole window, so the page is picked from that part and its sessions are then totalled over the whole
     window. A session's outcome and an oldest-first order need every request of every session, so those
-    read the whole window at once."""
+    read the whole window at once.
+
+    The totals add up the requests the filter keeps. ``session_total_count`` counts every request of the
+    session inside the window, so a filter that keeps one request of a session still shows a session."""
     if matches_nothing(request):
         return (), 0
     moment: Final = now or datetime.now(timezone.utc)
     sessions: Final = session_filter(request, moment)
+    unfiltered: Final = session_filter(_window_alone(request), moment)
     cursor: Final = session_cursor(request.session_cursor) if pages_by_cursor(request) else None
     last_activity_ms, cursor_api_key, cursor_session = cursor or (0, "", "")
     descending: Final = (request.sort_order or "desc").lower() != "asc"
@@ -619,7 +661,8 @@ async def _read_sessions(
             pick,
             lambda found: len(found[1]) > request.page_size,
         )
-        return picked if picked_from_ms == start_ms else await _whole_sessions(reader, sessions, picked)
+        shown: Final = picked if picked_from_ms == start_ms else await _whole_sessions(reader, sessions, picked)
+        return shown if sessions == unfiltered else await _with_membership(reader, unfiltered, shown)
 
     async def count(slice_start_ms: int, slice_end_ms: int) -> int | None:
         return _counted(
