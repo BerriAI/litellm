@@ -293,3 +293,13 @@ own deployment may not name a loopback or private address, so the snapshot loade
 analytics error report no longer holds a pooled connection while it waits for another from the same
 pool. The replay gate's bridge term is `lossy rows + 2 x 2 x 18` (ADR 010: 2 successes per bridge
 and stream mode, 18 bridges); the test had doubled it.
+
+SCIM token issuance is not license-gated, by the design and by the reference. Design 8.21.7 titles the
+SCIM server "需 `scim` 授权" and gates it at runtime (`Gate::runtime`, a SCIM request is blocked
+unlicensed); the gated write points of the `scim` feature are named in the gating status paragraph of
+Appendix A.3.12 ("门控部分的状态"): the provider's create, enable, role-ceiling lowering and delete
+through `ProviderAdmin`, and token issuance is not among them. The Python reference
+(`a713ed6bab:litellm/proxy/management_endpoints/scim/scim_v2.py`) puts `premium_user_check` on the SCIM
+v2 routes, and has no token object of its own to gate. So an unlicensed deployment cannot create the
+SCIM provider (403 `license_required`, `identity-providers` create) and its SCIM requests are blocked;
+issuing a token for a provider that exists stays a right of the provider's administrators.
