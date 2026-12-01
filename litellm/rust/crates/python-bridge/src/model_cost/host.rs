@@ -146,6 +146,23 @@ pub(crate) fn write(rows: &Bound<'_, PyDict>, written: &Bound<'_, PyDict>) -> Py
     call(rows.py(), "write", (rows, written)).map(drop)
 }
 
+/// `register_model(rows, persist_across_reloads=False)`, naming `model` in the missing cache price warning, landing
+/// each row only on one of `custom_llm_provider`'s, and adding the keys to the provider model sets when
+/// `add_to_provider_model_sets`
+pub(crate) fn register_model(
+    rows: &Bound<'_, PyDict>,
+    model: Option<&str>,
+    custom_llm_provider: Option<&str>,
+    add_to_provider_model_sets: bool,
+) -> PyResult<()> {
+    call(
+        rows.py(),
+        "register_model",
+        (rows, model, custom_llm_provider, add_to_provider_model_sets),
+    )
+    .map(drop)
+}
+
 /// `get_model_info(model, custom_llm_provider=provider)`: the key, fields and whether a capability rule answered,
 /// `None` when it raises
 pub(crate) fn backend_model_info<'py>(

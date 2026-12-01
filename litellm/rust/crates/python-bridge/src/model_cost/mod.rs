@@ -1,3 +1,4 @@
+mod deployment;
 mod fetch;
 mod host;
 mod live;
@@ -411,6 +412,19 @@ impl NativeModelCostMap {
         litellm_params: &Bound<'py, PyDict>,
     ) -> PyResult<Bound<'py, PyDict>> {
         payload::deployment_payload(self, py, model_info, litellm_params)
+    }
+
+    /// Registers the deployment `model_info` and `litellm_params` describe into the published table as the router
+    /// does: its payload under `id`, then its shared backend rows, each through `register_model`
+    #[pyo3(signature = (id, model_info, litellm_params))]
+    fn register_deployment(
+        &self,
+        py: Python<'_>,
+        id: Option<&str>,
+        model_info: &Bound<'_, PyDict>,
+        litellm_params: &Bound<'_, PyDict>,
+    ) -> PyResult<()> {
+        deployment::register_deployment(self, py, id, model_info, litellm_params)
     }
 
     /// The model the deployment `model_info` and `litellm_params` describe inherits its rates from
