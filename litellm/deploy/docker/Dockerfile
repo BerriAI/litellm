@@ -222,9 +222,6 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
     cp litellm/proxy/logo.png /var/lib/litellm/assets/logo.png && \
     touch /var/lib/litellm/ui/.litellm_ui_ready
 
-# Ownership and modes are settled here and by COPY --chown below. A chown or chmod
-# in the runtime stage rewrites every file it touches into a second layer.
-# https://github.com/BerriAI/litellm/issues/55018
 RUN find /app/.venv -depth -type d -path "*/tornado/test" -exec rm -rf {} + && \
     PRISMA_PATH="$(.venv/bin/python -B -c 'import os, prisma; print(os.path.dirname(prisma.__file__))')" && \
     PROXY_EXTRAS_PATH="$(.venv/bin/python -B -c 'import os, litellm_proxy_extras; print(os.path.dirname(litellm_proxy_extras.__file__))')" && \
