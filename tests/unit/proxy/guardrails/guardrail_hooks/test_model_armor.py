@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 import pytest
 from fastapi import HTTPException
+from pydantic import JsonValue
 
 import litellm
 import litellm.types.utils
@@ -29,6 +30,79 @@ from litellm.proxy.guardrails.guardrail_hooks.model_armor.model_armor import (
 )
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import AllMessageValues
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_input", "submitted", "sanitized", "expected"),
+    (
+        ("Hello Alice", "Hello Alice", "Hello [NAME]", "Hello [NAME]"),
+        (
+            [
+                {"role": "user", "content": "Hello Alice", "type": "message"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Hello Alice"},
+                        {"type": "input_image", "image_url": "https://example.test/image.png"},
+                        {"type": "input_text", "text": "Goodbye Bob"},
+                    ],
+                },
+            ],
+            "Hello Alice\nHello Alice\nGoodbye Bob",
+            "Hello [NAME]\nHello [NAME]\nGoodbye [NAME]",
+            [
+                {"role": "user", "content": "Hello [NAME]", "type": "message"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Hello [NAME]"},
+                        {"type": "input_image", "image_url": "https://example.test/image.png"},
+                        {"type": "input_text", "text": "Goodbye [NAME]"},
+                    ],
+                },
+            ],
+        ),
+    ),
+    ids=("string", "items_and_text_parts"),
+)
+async def test_model_armor_masks_responses_input_without_changing_its_shape(
+    request_input: JsonValue, submitted: str, sanitized: str, expected: JsonValue
+) -> None:
+    def sanitize(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith(":sanitizeUserPrompt")
+        assert json.loads(request.content) == {"userPromptData": {"text": submitted}}
+        return httpx.Response(
+            200,
+            json={
+                "sanitizationResult": {
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {"matchState": "MATCH_FOUND", "data": {"text": sanitized}}
+                            }
+                        }
+                    }
+                }
+            },
+        )
+
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        mask_request_content=True,
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(sanitize)),
+        access_token_provider=_async_token_provider,
+    )
+    data: Final = {"input": request_input, "model": "test-model"}
+    await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="aresponses"
+    )
+    assert data["input"] == expected
 
 
 @pytest.mark.asyncio
