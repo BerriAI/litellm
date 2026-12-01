@@ -116,6 +116,7 @@ PROTOCOL_CONSTRAINED_PASS_THROUGH_ROUTES: Final = MappingProxyType(
         "/transcribe": frozenset({"POST"}),
         "/transcribe/{operation}": frozenset({"POST"}),
         "/tinyfish/{endpoint:path}": frozenset({"GET", "POST"}),
+        "/gnani/stt/v3/batch/{endpoint:path}": frozenset({"GET", "POST"}),
         "/laya/v1/systemone": frozenset({"POST"}),
         "/bespoke/v1/systemone": frozenset({"POST"}),
         "/eu_jev/v1/systemone": frozenset({"POST"}),
