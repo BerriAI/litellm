@@ -1198,6 +1198,6 @@ gigachat 来自仓库当前 Python 实现（gigachat/chat/transformation.py、au
 
 `@vscode/vsce` 4.1.1 已按精确版本锁进 `clients/vscode/package.json` 与 `package-lock.json`（用户 2026-11-30 授权的一次 `npm install --save-exact --save-dev --ignore-scripts`），`scripts/package.sh` 的真实打包已在本机跑通：vsix 含 8 个文件（清单、package.json、readme、LICENSE、`dist/src/*.js`），不含 source map、测试、src 与 node_modules。`client::vscode_package` 里两个真实打包用例需要 node、npm、unzip 与 `LITELLM_TEST_NETWORK=1`（`npm ci` 要联网），默认本地模式下按缺依赖跳过，所以联网打包只在显式开网络的环境里被覆盖，由发布环境补跑。未授权：向 VS Code Marketplace 或 Open VSX 发布。`vsce publish`、`ovsx publish` 与 token 都没有使用，`script_does_not_publish` 静态钉住脚本不含发布命令；发布需要用户自己的发布者账号与 token，由用户决定后另行登记。
 
-## 94. P10 控制台脚手架（2026-11-30）
+## 95. P10 控制台脚手架（2026-11-30）
 
 欠账：(1) `playground::key_obeys_budgets_and_rate_limits`（超预算 402、限流）需要带上游的数据面，未写；(2) Playwright 端到端（Task 45）未做，浏览器安装未获确认；(3) `console/openapi/admin.json` 与生成的 `schema.d.ts` 待 Task 7；(4) 生产嵌入（rust-embed）待获准下载该 crate，当前由 `[console] dist_dir` 目录提供；(5) `/ui/v1/logo`、`/ui/v1/favicon` 待 Task 33；(6) `/admin/v1/me` 的 `permissions` 与 `features` 待 Task 3 与 14，Aria 许可路径在测试里补丁 `/me`；(7) 数据面角色下 `/ui` 为 404 未用数据面进程验证；(8) `npm audit` 需要 `LITELLM_TEST_NETWORK=1`。
