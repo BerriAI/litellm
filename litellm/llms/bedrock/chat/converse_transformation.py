@@ -258,7 +258,7 @@ def _with_extra_body_fields(params: Mapping[str, object], drop_params: bool) -> 
         }
         fields: Final = {
             **sent_fields,
-            **_with_the_response_format_tool(without_extra_body, sent_fields.get("tools")),
+            **_with_the_response_format_tool(without_extra_body, sent_fields),
         }
         if "output_config" not in fields:
             return {**without_extra_body, **fields}
@@ -273,9 +273,12 @@ def _with_extra_body_fields(params: Mapping[str, object], drop_params: bool) -> 
     )
 
 
-def _with_the_response_format_tool(params: Mapping[str, object], extra_body_tools: object) -> Mapping[str, object]:
-    if params.get("json_mode") is not True:
+def _with_the_response_format_tool(
+    params: Mapping[str, object], extra_body_fields: Mapping[str, object]
+) -> Mapping[str, object]:
+    if params.get("json_mode") is not True or "tools" not in extra_body_fields:
         return {}
+    extra_body_tools: Final = extra_body_fields["tools"]
     try:
         sent_tools: Final = _TOOLS_AS_SENT.validate_python(() if extra_body_tools is None else extra_body_tools)
         current_tools: Final = _TOOLS_AS_SENT.validate_python(params.get("tools"))
