@@ -148,7 +148,7 @@ class TestHostedVLLMRerankTransform:
         assert prompt_cost == pytest.approx(price_per_query)
         assert completion_cost == 0.0
 
-    @pytest.mark.parametrize("total_tokens", [0, 42, 1000])
+    @pytest.mark.parametrize("total_tokens", [42, 1000])
     @pytest.mark.parametrize("price_per_query", [None, 0.002])
     def test_transformed_response_uses_token_price_when_configured(
         self, total_tokens: int, price_per_query: float | None
@@ -184,6 +184,16 @@ class TestHostedVLLMRerankTransform:
 
         assert prompt_cost == pytest.approx(expected_cost)
         assert completion_cost == 0.0
+
+    @pytest.mark.parametrize("usage", [{}, {"usage": {"total_tokens": 0}}])
+    def test_transformed_response_without_a_token_count_bills_the_query_price(self, usage: dict) -> None:
+        response: Final = self.config._transform_response({"results": [{"index": 0, "relevance_score": 0.9}], **usage})
+
+        assert self.config.calculate_rerank_cost(
+            model=self.model,
+            billed_units=response.meta["billed_units"],
+            model_info={"input_cost_per_token": 0.00005, "input_cost_per_query": 0.002},
+        ) == (0.002, 0.0)
 
     @pytest.mark.parametrize("billed_units", [RerankBilledUnits(search_units=1), None])
     def test_token_price_costs_nothing_without_a_token_count(self, billed_units: RerankBilledUnits | None) -> None:

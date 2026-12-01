@@ -210,17 +210,14 @@ class HostedVLLMRerankConfig(BaseRerankConfig):
         model_info: ModelInfo | None = None,
     ) -> tuple[float, float]:
         price_per_token: Final = model_info.get("input_cost_per_token") if model_info is not None else None
-        if not price_per_token:
+        total_tokens: Final = billed_units.get("total_tokens") if billed_units is not None else None
+        if not price_per_token or not total_tokens:
             return super().calculate_rerank_cost(
                 model=model,
                 custom_llm_provider=custom_llm_provider,
                 billed_units=billed_units,
                 model_info=model_info,
             )
-
-        total_tokens: Final = billed_units.get("total_tokens") if billed_units is not None else None
-        if total_tokens is None:
-            return 0.0, 0.0
         return price_per_token * total_tokens, 0.0
 
     def _transform_response(self, response: dict) -> RerankResponse:
