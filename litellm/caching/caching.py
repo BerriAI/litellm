@@ -55,11 +55,12 @@ def _extra_body_cache_material(kwargs: Mapping[str, object]) -> str:
     extra_body: Final = cast(  # cast-ok: isinstance leaves the key and value types unknown
         Mapping[str, object], raw_extra_body
     )
-    return "".join(
-        f"extra_body.{field}: {extra_body[field]}"
+    keyed_fields: Final = tuple(
+        (field, extra_body[field])
         for field in sorted(extra_body, key=str)
         if extra_body[field] or field not in _ALWAYS_KEYED_PROVIDER_PARAMS
     )
+    return f"extra_body: {keyed_fields!r}" if keyed_fields else ""
 
 
 @contextmanager

@@ -514,6 +514,9 @@ def test_cache_key_tells_apart_requests_whose_extra_body_changes_the_answer() ->
     assert french_key != cache.get_cache_key(**request, extra_body={"instructions": "Answer in German.", "top_k": 5})
     assert french_key == cache.get_cache_key(**request, extra_body={"top_k": 5, "instructions": "Answer in French."})
     assert cache.get_cache_key(**request, extra_body={}) == plain_key
+    assert cache.get_cache_key(**request, extra_body={"instructions": "Xextra_body.top_k: 5"}) != cache.get_cache_key(
+        **request, extra_body={"instructions": "X", "top_k": 5}
+    )
 
 
 @pytest.mark.parametrize(
