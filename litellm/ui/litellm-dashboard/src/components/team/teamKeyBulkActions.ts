@@ -64,19 +64,14 @@ export function bulkUpdateOutcomes(
   });
 }
 
-export async function applyToEachKey(
+export function applyToEachKey(
   targets: readonly TeamKeyTarget[],
   apply: (token: string) => Promise<unknown>,
   describeError: (error: unknown) => string,
 ): Promise<TeamKeyOutcome[]> {
-  const outcomes: TeamKeyOutcome[] = [];
-  for (const { token } of targets) {
-    try {
-      await apply(token);
-      outcomes.push({ key: token, error: null });
-    } catch (error) {
-      outcomes.push({ key: token, error: describeError(error) });
-    }
-  }
-  return outcomes;
+  return targets.reduce<Promise<TeamKeyOutcome[]>>(async (previous, { token }) => {
+    const outcomes = await previous;
+    const error = await apply(token).then(() => null, describeError);
+    return [...outcomes, { key: token, error }];
+  }, Promise.resolve([]));
 }
