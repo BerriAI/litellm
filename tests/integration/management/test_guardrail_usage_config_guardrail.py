@@ -82,8 +82,12 @@ def test_config_yaml_guardrail_is_served_by_usage_detail_and_overview(gateway: G
         assert missing.status_code == 404, missing.text
 
 
-def _config_file(directory: Path, guardrail: dict[str, JsonValue] | None) -> Path:
+def _config_file(
+    directory: Path, guardrail: dict[str, JsonValue] | None, *, use_spend_logs_ledger: bool = True
+) -> Path:
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    if not use_spend_logs_ledger:
+        config["general_settings"]["use_spend_logs_ledger"] = False
     if guardrail is not None:
         policy: Final = f"policy-{guardrail['guardrail_name']}"
         config["guardrails"] = [guardrail]
@@ -124,7 +128,10 @@ def _allows(request: Request) -> Reply:
     return Reply(body=json.dumps({"action": "NONE"}).encode())
 
 
-def test_usage_overview_and_detail_report_measured_guardrail_latency(gateway: Gateway, tmp_path: Path) -> None:
+@pytest.mark.parametrize("use_spend_logs_ledger", [True, False], ids=["rust_writer", "python_writer"])
+def test_usage_overview_and_detail_report_measured_guardrail_latency(
+    gateway: Gateway, tmp_path: Path, use_spend_logs_ledger: bool
+) -> None:
     name: Final = f"measured-latency-{uuid.uuid4().hex}"
     today: Final = datetime.now(timezone.utc).date()
     window: Final = {
@@ -132,7 +139,9 @@ def test_usage_overview_and_detail_report_measured_guardrail_latency(gateway: Ga
         "end_date": (today + timedelta(days=1)).isoformat(),
     }
     with wire_server(_allows) as vendor, scratch_database("guardrail_latency") as database_url:
-        config: Final = _config_file(tmp_path / "measured", _generic_api(name, vendor.url))
+        config: Final = _config_file(
+            tmp_path / "measured", _generic_api(name, vendor.url), use_spend_logs_ledger=use_spend_logs_ledger
+        )
         with owned_proxy(gateway, config.parent, {"DATABASE_URL": database_url}, config=config) as candidate:
             guardrail_id: Final = string_value(listed_guardrail(candidate, name)["guardrail_id"])
             with candidate.scenario() as scenario:
