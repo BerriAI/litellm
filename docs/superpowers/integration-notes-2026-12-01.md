@@ -211,3 +211,8 @@ Single phase or pinned, no change (decided from the code):
   at open; every turn of the long-lived session is bounded and settled from `Live`, and
   `snapshot.load()` appears only in `open` (`:222`), so a version published during the session is
   not seen by later turns.
+- `session/realtime.rs:500` (`live_wire`): reads the snapshot only to pick the realtime wire of a
+  group from its deployments' providers; it prices nothing.
+- `session/ws_responses.rs:214` (`fix_model`): resolves the model and admits the session permit
+  with `session_plan` (no bound); it prices nothing. Each turn of that socket is its own call
+  through the inference pipeline, which freezes its own snapshot, version and anchor at the turn.
