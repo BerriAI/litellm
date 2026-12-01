@@ -1,0 +1,494 @@
+//! The gateway as OAuth authorization server (design §8.10.12, plan P7 Tasks 25 to 28b).
+//!
+//! One-time state (authorization codes, upstream `state`, device codes, connection flows, BYOK
+//! codes) lives in `FlowStore` and is consumed with an atomic take; refresh token families live in
+//! PostgreSQL, where only hashes are stored. A secret never appears in a log, a span or a `Debug`
+//! rendering: tokens are `SecretValue`, records that hold one are sealed before they are parked.
+
+pub mod authorize;
+pub mod byok;
+pub mod device;
+pub mod envelope;
+pub mod error;
+pub mod grants;
+pub mod registration;
+pub mod token;
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Key, Nonce};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use litellm_domain::oauth::grant::{AUTH_CODE_TTL, MANUAL_CODE_TTL};
+use litellm_domain::oauth::redirect::RedirectPolicy;
+use litellm_ports::clock::SecretRng;
+use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use sha2::{Digest, Sha256};
+use url::Url;
+use zeroize::Zeroizing;
+
+pub use error::{OAuthError, OAuthErrorKind};
+
+const NONCE_LEN: usize = 12;
+const RANDOM_TOKEN_BYTES: usize = 32;
+
+/// Deployment settings of the authorization server. `public_base` is the only external base: no
+/// endpoint, issuer or redirect is ever derived from a request's `Host` header.
+#[derive(Debug, Clone)]
+pub struct OAuthConfig {
+    pub public_base: Url,
+    pub redirect: RedirectPolicy,
+    /// How long a connection flow (the browser's `/authorize` session) lives.
+    pub flow_ttl: Duration,
+    /// How long an authorization code lives; the manual copy mode uses `manual_code_ttl`.
+    pub code_ttl: Duration,
+    pub manual_code_ttl: Duration,
+    /// How long a fetched client id metadata document is trusted.
+    pub cimd_ttl: Duration,
+    /// The poll interval a device authorization announces.
+    pub device_interval: Duration,
+}
+
+impl OAuthConfig {
+    pub fn new(public_base: Url, redirect: RedirectPolicy) -> OAuthConfig {
+        OAuthConfig {
+            public_base,
+            redirect,
+            flow_ttl: Duration::from_secs(600),
+            code_ttl: AUTH_CODE_TTL,
+            manual_code_ttl: MANUAL_CODE_TTL,
+            cimd_ttl: Duration::from_secs(24 * 3_600),
+            device_interval: Duration::from_secs(5),
+        }
+    }
+
+    /// The issuer: the external base without a trailing slash.
+    pub fn issuer(&self) -> String {
+        self.public_base.as_str().trim_end_matches('/').to_owned()
+    }
+
+    /// The absolute URL of `path` under the external base.
+    pub fn url(&self, path: &str) -> String {
+        format!("{}/{}", self.issuer(), path.trim_start_matches('/'))
+    }
+
+    /// The upstream redirect URI the gateway registers with upstream authorization servers.
+    pub fn callback_url(&self) -> String {
+        self.url("callback")
+    }
+}
+
+/// A fresh 256-bit URL-safe random value: authorization codes, refresh tokens, flow handles.
+pub(crate) fn random_token(rng: &dyn SecretRng) -> String {
+    let mut bytes = Zeroizing::new([0_u8; RANDOM_TOKEN_BYTES]);
+    rng.fill(bytes.as_mut_slice());
+    URL_SAFE_NO_PAD.encode(bytes.as_slice())
+}
+
+pub(crate) fn sha256(input: &str) -> [u8; 32] {
+    Sha256::digest(input.as_bytes()).into()
+}
+
+pub(crate) fn sha256_hex(input: &str) -> String {
+    hex::encode(sha256(input))
+}
+
+/// AES-256-GCM under the subkey ring of one purpose. The first key of the ring seals, every key
+/// opens, and the associated data names what the record is for, so a record sealed for one use
+/// does not open for another.
+pub(crate) struct Sealer<K> {
+    keys: K,
+    purpose: SubkeyPurpose,
+}
+
+impl<K: SubkeySource> Sealer<K> {
+    pub(crate) fn new(keys: K, purpose: SubkeyPurpose) -> Sealer<K> {
+        Sealer { keys, purpose }
+    }
+
+    pub(crate) fn seal(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, OAuthError> {
+        let ring = self
+            .keys
+            .subkeys(self.purpose)
+            .map_err(|_| OAuthError::unavailable())?;
+        let active = ring.first().ok_or_else(OAuthError::unavailable)?;
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(active.as_slice()));
+        let mut nonce = [0_u8; NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce);
+        let sealed = cipher
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad })
+            .map_err(|_| OAuthError::server_error())?;
+        Ok([nonce.as_slice(), &sealed].concat())
+    }
+
+    /// The plaintext, or `None` for anything that was not sealed for `aad` under a key of the ring.
+    pub(crate) fn open(
+        &self,
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, OAuthError> {
+        let Some((nonce, body)) = sealed.split_at_checked(NONCE_LEN) else {
+            return Ok(None);
+        };
+        let ring = self
+            .keys
+            .subkeys(self.purpose)
+            .map_err(|_| OAuthError::unavailable())?;
+        Ok(ring.iter().find_map(|key| {
+            Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.as_slice()))
+                .decrypt(Nonce::from_slice(nonce), Payload { msg: body, aad })
+                .ok()
+                .map(Zeroizing::new)
+        }))
+    }
+}
+
+/// The subkey source the services share, held as a trait object.
+#[derive(Clone)]
+pub struct SharedKeys(pub std::sync::Arc<dyn SubkeySource>);
+
+impl SubkeySource for SharedKeys {
+    fn subkeys(
+        &self,
+        purpose: SubkeyPurpose,
+    ) -> Result<Vec<Zeroizing<[u8; 32]>>, litellm_ports::secrets::EnvelopeError> {
+        self.0.subkeys(purpose)
+    }
+}
+
+use litellm_domain::ids::{McpServerId, TeamId, UserId};
+use litellm_domain::mcp::session::RouteScope;
+use litellm_domain::oauth::client::{RegisteredClient, RegistrationRequest};
+use litellm_ports::oauth::{GrantRepo, OAuthClientRepo};
+use litellm_ports::sessions::FlowStore;
+use litellm_util::secret::SecretValue as Secret;
+
+use self::authorize::{
+    AuthorizeFailure, AuthorizeRequest, AuthorizeService, AuthorizeStep, FlowView,
+    ResourceDirectory, UpstreamAuthorizer, UpstreamResult, UserTeams,
+};
+use self::device::{DevicePrompt, DeviceService, DeviceStart};
+use self::grants::{GrantService, Introspection, IssuedTokens};
+use self::registration::RegistrationService;
+use self::token::{CodeExchange, TokenService};
+
+/// Everything the HTTP layer asks of the authorization server. One trait, so that the routes are
+/// generic over one service and a test can answer for the whole of it.
+pub trait OAuthFlows: Send + Sync + 'static {
+    fn config(&self) -> &OAuthConfig;
+
+    fn resource_exists(&self, scope: &RouteScope) -> bool;
+
+    fn register(
+        &self,
+        req: RegistrationRequest,
+    ) -> impl Future<Output = Result<RegisteredClient, OAuthError>> + Send;
+
+    fn authorize_start(
+        &self,
+        req: AuthorizeRequest,
+        user: Option<UserId>,
+    ) -> impl Future<Output = Result<AuthorizeStep, AuthorizeFailure>> + Send;
+
+    fn flow_page(
+        &self,
+        handle: &Secret,
+        user: UserId,
+    ) -> impl Future<Output = Result<FlowView, OAuthError>> + Send;
+
+    fn connect(
+        &self,
+        handle: &Secret,
+        user: UserId,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<Url, OAuthError>> + Send;
+
+    fn upstream_callback(
+        &self,
+        handle: &Secret,
+        user: UserId,
+        result: UpstreamResult<'_>,
+    ) -> impl Future<Output = Result<(), OAuthError>> + Send;
+
+    fn complete(
+        &self,
+        handle: &Secret,
+        user: UserId,
+        team: Option<TeamId>,
+    ) -> impl Future<Output = Result<String, OAuthError>> + Send;
+
+    fn authorization_code(
+        &self,
+        req: CodeExchange<'_>,
+    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send;
+
+    fn refresh_token(
+        &self,
+        client_id: &str,
+        refresh: &Secret,
+    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send;
+
+    fn device_start(
+        &self,
+        client_id: &str,
+        scope: Option<&str>,
+    ) -> impl Future<Output = Result<DeviceStart, OAuthError>> + Send;
+
+    fn device_prompt(
+        &self,
+        user: UserId,
+        typed: &str,
+    ) -> impl Future<Output = Result<DevicePrompt, OAuthError>> + Send;
+
+    fn device_decide(
+        &self,
+        user: UserId,
+        typed: &str,
+        team: Option<TeamId>,
+        approve: bool,
+    ) -> impl Future<Output = Result<(), OAuthError>> + Send;
+
+    fn device_poll(
+        &self,
+        client_id: &str,
+        device_code: &Secret,
+    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send;
+
+    fn revoke(&self, token: &Secret) -> impl Future<Output = Result<(), OAuthError>> + Send;
+
+    fn introspect(
+        &self,
+        token: &Secret,
+        caller: Option<UserId>,
+        reads_all: bool,
+    ) -> impl Future<Output = Result<Introspection, OAuthError>> + Send;
+
+    /// The public keys the gateway signs its tokens with, as a JWK Set.
+    fn jwks(&self) -> serde_json::Value;
+
+    /// Ends every grant of `user`: the user was disabled, deleted or logged out.
+    fn revoke_user_grants(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<u64, OAuthError>> + Send;
+}
+
+/// The authorization server: its services behind [`OAuthFlows`].
+pub struct OAuthServer<R, F, G, T, U, D> {
+    cfg: Arc<OAuthConfig>,
+    registration: Arc<RegistrationService<R, F>>,
+    authorize: AuthorizeService<RegistrationService<R, F>, F, T, U, D>,
+    tokens: TokenService<RegistrationService<R, F>, F, G>,
+    device: DeviceService<RegistrationService<R, F>, F, G, T>,
+    grants: Arc<GrantService<G>>,
+    resources: Arc<dyn Fn(&RouteScope) -> bool + Send + Sync>,
+    jwks: serde_json::Value,
+}
+
+impl<R, F, G, T, U, D> OAuthServer<R, F, G, T, U, D>
+where
+    R: OAuthClientRepo,
+    F: FlowStore + Clone,
+    G: GrantRepo,
+    T: UserTeams + Clone,
+    U: UpstreamAuthorizer,
+    D: ResourceDirectory + Clone + 'static,
+{
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cfg: Arc<OAuthConfig>,
+        registration: Arc<RegistrationService<R, F>>,
+        grants: Arc<GrantService<G>>,
+        flows: F,
+        teams: T,
+        upstream: U,
+        resources: D,
+        keys: SharedKeys,
+        rng: Arc<dyn SecretRng>,
+        clock: Arc<dyn litellm_ports::clock::Clock>,
+        jwks: serde_json::Value,
+    ) -> OAuthServer<R, F, G, T, U, D> {
+        let probe = resources.clone();
+        OAuthServer {
+            authorize: AuthorizeService::new(
+                Arc::clone(&registration),
+                flows.clone(),
+                teams.clone(),
+                upstream,
+                resources,
+                keys.clone(),
+                Arc::clone(&rng),
+                Arc::clone(&clock),
+                Arc::clone(&cfg),
+            ),
+            tokens: TokenService::new(
+                Arc::clone(&registration),
+                flows.clone(),
+                Arc::clone(&grants),
+                keys.clone(),
+                Arc::clone(&clock),
+            ),
+            device: DeviceService::new(
+                Arc::clone(&registration),
+                flows,
+                Arc::clone(&grants),
+                teams,
+                keys,
+                rng,
+                clock,
+                Arc::clone(&cfg),
+            ),
+            cfg,
+            registration,
+            grants,
+            resources: Arc::new(move |scope| probe.exists(scope)),
+            jwks,
+        }
+    }
+}
+
+impl<R, F, G, T, U, D> OAuthFlows for OAuthServer<R, F, G, T, U, D>
+where
+    R: OAuthClientRepo + 'static,
+    F: FlowStore + Clone + 'static,
+    G: GrantRepo + 'static,
+    T: UserTeams + Clone + 'static,
+    U: UpstreamAuthorizer + 'static,
+    D: ResourceDirectory + Clone + 'static,
+{
+    fn config(&self) -> &OAuthConfig {
+        &self.cfg
+    }
+
+    fn resource_exists(&self, scope: &RouteScope) -> bool {
+        (self.resources)(scope)
+    }
+
+    fn register(
+        &self,
+        req: RegistrationRequest,
+    ) -> impl Future<Output = Result<RegisteredClient, OAuthError>> + Send {
+        self.registration.register(req)
+    }
+
+    fn authorize_start(
+        &self,
+        req: AuthorizeRequest,
+        user: Option<UserId>,
+    ) -> impl Future<Output = Result<AuthorizeStep, AuthorizeFailure>> + Send {
+        self.authorize.start(req, user)
+    }
+
+    fn flow_page(
+        &self,
+        handle: &Secret,
+        user: UserId,
+    ) -> impl Future<Output = Result<FlowView, OAuthError>> + Send {
+        self.authorize.flow_page(handle, user)
+    }
+
+    fn connect(
+        &self,
+        handle: &Secret,
+        user: UserId,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<Url, OAuthError>> + Send {
+        self.authorize.connect(handle, user, server)
+    }
+
+    fn upstream_callback(
+        &self,
+        handle: &Secret,
+        user: UserId,
+        result: UpstreamResult<'_>,
+    ) -> impl Future<Output = Result<(), OAuthError>> + Send {
+        self.authorize.upstream_callback(handle, user, result)
+    }
+
+    fn complete(
+        &self,
+        handle: &Secret,
+        user: UserId,
+        team: Option<TeamId>,
+    ) -> impl Future<Output = Result<String, OAuthError>> + Send {
+        self.authorize.complete(handle, user, team)
+    }
+
+    fn authorization_code(
+        &self,
+        req: CodeExchange<'_>,
+    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send {
+        self.tokens.authorization_code(req)
+    }
+
+    fn refresh_token(
+        &self,
+        client_id: &str,
+        refresh: &Secret,
+    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send {
+        self.tokens.refresh_token(client_id, refresh)
+    }
+
+    fn device_start(
+        &self,
+        client_id: &str,
+        scope: Option<&str>,
+    ) -> impl Future<Output = Result<DeviceStart, OAuthError>> + Send {
+        self.device.start(client_id, scope)
+    }
+
+    fn device_prompt(
+        &self,
+        user: UserId,
+        typed: &str,
+    ) -> impl Future<Output = Result<DevicePrompt, OAuthError>> + Send {
+        self.device.prompt(user, typed)
+    }
+
+    fn device_decide(
+        &self,
+        user: UserId,
+        typed: &str,
+        team: Option<TeamId>,
+        approve: bool,
+    ) -> impl Future<Output = Result<(), OAuthError>> + Send {
+        self.device.decide(user, typed, team, approve)
+    }
+
+    fn device_poll(
+        &self,
+        client_id: &str,
+        device_code: &Secret,
+    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send {
+        self.device.poll(client_id, device_code)
+    }
+
+    fn revoke(&self, token: &Secret) -> impl Future<Output = Result<(), OAuthError>> + Send {
+        self.grants.revoke_token(token)
+    }
+
+    fn introspect(
+        &self,
+        token: &Secret,
+        caller: Option<UserId>,
+        reads_all: bool,
+    ) -> impl Future<Output = Result<Introspection, OAuthError>> + Send {
+        self.grants.introspect(token, caller, reads_all)
+    }
+
+    fn jwks(&self) -> serde_json::Value {
+        self.jwks.clone()
+    }
+
+    fn revoke_user_grants(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<u64, OAuthError>> + Send {
+        self.grants.revoke_for_user(user)
+    }
+}

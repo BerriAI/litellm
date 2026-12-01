@@ -59,6 +59,25 @@ impl OAuthClientRepo for PgOAuthClients {
         Ok(())
     }
 
+    async fn upsert(&self, client: &RegisteredClient) -> Result<(), OAuthStoreError> {
+        sqlx::query!(
+            "INSERT INTO oauth_clients (client_id, redirect_uris, client_name, software_id)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (client_id) DO UPDATE
+                SET redirect_uris = EXCLUDED.redirect_uris,
+                    client_name = EXCLUDED.client_name,
+                    software_id = EXCLUDED.software_id",
+            client.client_id.to_string(),
+            &client.redirect_uris,
+            client.client_name.as_deref(),
+            client.software_id.as_deref()
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
     async fn get(&self, id: OAuthClientId) -> Result<Option<RegisteredClient>, OAuthStoreError> {
         let row = sqlx::query!(
             "SELECT redirect_uris, client_name, software_id FROM oauth_clients WHERE client_id = $1",
@@ -216,7 +235,11 @@ impl GrantRepo for PgGrants {
             to_uuid(grant.user.ulid()),
             to_uuid(grant.team.ulid()),
             grant.kind.name(),
-            &grant.scopes.iter().map(OAuthScope::wire).collect::<Vec<_>>(),
+            &grant
+                .scopes
+                .iter()
+                .map(OAuthScope::wire)
+                .collect::<Vec<_>>(),
             grant.audience.as_str(),
             grant.row.current_refresh_hash.as_slice(),
             ts_to_micros(grant.row.refresh_expires_at),
@@ -390,6 +413,17 @@ impl GrantRepo for PgGrants {
         let Some(family) = family else {
             return Ok(None);
         };
+        self.family(family).await
+    }
+
+    async fn get(&self, family: OAuthGrantId) -> Result<Option<GrantRecord>, OAuthStoreError> {
+        self.family(to_uuid(family.ulid())).await
+    }
+}
+
+impl PgGrants {
+    /// The whole family of `family` as one record, `None` when no such family exists.
+    async fn family(&self, family: Uuid) -> Result<Option<GrantRecord>, OAuthStoreError> {
         let rows = sqlx::query_as!(
             FamilyRow,
             r#"SELECT id, client_id, user_id, team_id, kind, scopes, resource,
@@ -403,14 +437,14 @@ impl GrantRepo for PgGrants {
         .fetch_all(&self.pool)
         .await
         .map_err(db)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
         record_of(family, &rows).map(Some)
     }
 }
 
-async fn revoke_rows(
-    tx: &mut sqlx::PgConnection,
-    family: Uuid,
-) -> Result<bool, OAuthStoreError> {
+async fn revoke_rows(tx: &mut sqlx::PgConnection, family: Uuid) -> Result<bool, OAuthStoreError> {
     let revoked = sqlx::query!(
         "UPDATE oauth_grants SET revoked_at = now() WHERE family_id = $1 AND revoked_at IS NULL",
         family
@@ -422,9 +456,12 @@ async fn revoke_rows(
 }
 
 async fn lock_family(tx: &mut sqlx::PgConnection, family: Uuid) -> Result<bool, OAuthStoreError> {
-    let head = sqlx::query_scalar!("SELECT id FROM oauth_grants WHERE id = $1 FOR UPDATE", family)
-        .fetch_optional(tx)
-        .await
-        .map_err(db)?;
+    let head = sqlx::query_scalar!(
+        "SELECT id FROM oauth_grants WHERE id = $1 FOR UPDATE",
+        family
+    )
+    .fetch_optional(tx)
+    .await
+    .map_err(db)?;
     Ok(head.is_some())
 }
