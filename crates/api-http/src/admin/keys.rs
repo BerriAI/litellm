@@ -257,6 +257,7 @@ use axum::extract::RawQuery;
 use axum::routing::get;
 use litellm_app::admin::key_views::{BulkStart, KeyListFilter, KeyPatch, KeyRow, KeyViewFlows};
 
+use super::etag::with_etag;
 use super::extract::{IfMatch, Page};
 use super::{ok, query_param};
 
@@ -354,11 +355,7 @@ async fn read<Au: AdminAuthority, V: KeyViewFlows>(
     Path(id): Path<String>,
 ) -> Result<Response, AdminError> {
     let key = st.service.get(&caller.actor, path_id(&id)?).await?;
-    let mut resp = ok(&key_json(&key));
-    if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{}\"", key.version)) {
-        resp.headers_mut().insert(http::header::ETAG, etag);
-    }
-    Ok(resp)
+    Ok(with_etag(ok(&key_json(&key)), key.version))
 }
 
 #[derive(Deserialize, Default, utoipa::ToSchema)]
@@ -402,11 +399,7 @@ async fn update<Au: AdminAuthority, V: KeyViewFlows>(
         .service
         .update(&caller.actor, path_id(&id)?, version, patch.into())
         .await?;
-    let mut resp = ok(&json!({"version": new_version}));
-    if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{new_version}\"")) {
-        resp.headers_mut().insert(http::header::ETAG, etag);
-    }
-    Ok(resp)
+    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

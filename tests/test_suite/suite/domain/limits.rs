@@ -479,3 +479,76 @@ fn enforce_applies_always_or_under_upstream_pressure() {
     assert!(!Enforce::OnUpstreamPressure.applies(false));
     assert!(Enforce::OnUpstreamPressure.applies(true));
 }
+
+fn hard_policy(limit: &str, period: BudgetPeriod) -> LimitPolicy {
+    LimitPolicy {
+        budget: Some(Budget {
+            hard_limit: Some(m(limit)),
+            soft_limit: None,
+            period,
+        }),
+        ..LimitPolicy::default()
+    }
+}
+
+#[test]
+fn a_policy_is_within_its_parent_only_when_it_binds_at_least_as_tightly() {
+    let parent = hard_policy("100", BudgetPeriod::Month);
+    assert!(hard_policy("100", BudgetPeriod::Month).within(&parent));
+    assert!(hard_policy("99", BudgetPeriod::Month).within(&parent));
+    assert!(!hard_policy("101", BudgetPeriod::Month).within(&parent));
+    // Another period, no budget at all and a budget without a hard limit are all wider.
+    assert!(!hard_policy("1", BudgetPeriod::Day).within(&parent));
+    assert!(!LimitPolicy::default().within(&parent));
+    let soft_only = LimitPolicy {
+        budget: Some(budget(None, Some("1"))),
+        ..LimitPolicy::default()
+    };
+    assert!(!soft_only.within(&parent));
+    // What the parent leaves unlimited is free.
+    assert!(hard_policy("5", BudgetPeriod::Day).within(&LimitPolicy::default()));
+}
+
+#[test]
+fn every_rate_limit_the_parent_sets_must_be_set_and_no_larger() {
+    let rates = |rpm: Option<u64>, tpm: Option<u64>, concurrency: Option<u32>| LimitPolicy {
+        rate: Some(RateLimits {
+            rpm,
+            tpm,
+            max_concurrency: concurrency,
+            ..RateLimits::default()
+        }),
+        ..LimitPolicy::default()
+    };
+    let parent = rates(Some(100), Some(1000), None);
+    assert!(rates(Some(100), Some(1000), Some(5)).within(&parent));
+    assert!(rates(Some(10), Some(10), None).within(&parent));
+    assert!(!rates(Some(101), Some(1000), None).within(&parent));
+    assert!(!rates(Some(100), Some(1001), None).within(&parent));
+    assert!(
+        !rates(Some(100), None, None).within(&parent),
+        "an unset limit is wider"
+    );
+    assert!(!LimitPolicy::default().within(&parent));
+    let capped = rates(None, None, Some(4));
+    assert!(!rates(None, None, Some(5)).within(&capped));
+    assert!(rates(None, None, Some(4)).within(&capped));
+}
+
+#[test]
+fn a_resource_budget_of_the_parent_needs_a_matching_entry_that_is_no_larger() {
+    let with_resource = |limit: &str| LimitPolicy {
+        resource_budgets: [(mg(1), budget(Some(limit), None))].into(),
+        ..LimitPolicy::default()
+    };
+    let parent = with_resource("10");
+    assert!(with_resource("10").within(&parent));
+    assert!(with_resource("9").within(&parent));
+    assert!(!with_resource("11").within(&parent));
+    assert!(!LimitPolicy::default().within(&parent));
+    let other_resource = LimitPolicy {
+        resource_budgets: [(mg(2), budget(Some("1"), None))].into(),
+        ..LimitPolicy::default()
+    };
+    assert!(!other_resource.within(&parent));
+}

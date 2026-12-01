@@ -290,6 +290,8 @@ pub(crate) struct BootstrapConfig {
     pub(crate) tokenizers: TokenizersSection,
     #[serde(default)]
     pub(crate) console: ConsoleSection,
+    #[serde(default)]
+    pub(crate) admin: AdminSection,
 }
 
 impl BootstrapConfig {
@@ -368,6 +370,7 @@ impl BootstrapConfig {
         self.billing.check()?;
         self.session.check(self.server.public_base_url())?;
         self.console.check()?;
+        self.admin.check()?;
         if self.retention.body_retention_cap_days == 0 {
             return Err(invalid(
                 "retention.body_retention_cap_days",
@@ -3646,4 +3649,68 @@ fn de_model_budgets<'de, D: Deserializer<'de>>(
         .into_iter()
         .map(|(model, raw)| Ok((model, budgets_of(raw)?)))
         .collect()
+}
+
+/// `[admin]` (plan P10 Tasks 6 and 9, design §8.11): the management API's per-principal rate
+/// limits and the size bound of its bulk requests.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AdminSection {
+    pub(crate) rate_limit: AdminRateLimitSection,
+    pub(crate) limits: AdminLimitsSection,
+}
+
+impl AdminSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        for (key, value) in [
+            ("admin.rate_limit.read_per_min", self.rate_limit.read_per_min),
+            ("admin.rate_limit.write_per_min", self.rate_limit.write_per_min),
+            (
+                "admin.rate_limit.expensive_per_min",
+                self.rate_limit.expensive_per_min,
+            ),
+        ] {
+            if value == 0 {
+                return Err(invalid(key, "must be at least 1"));
+            }
+        }
+        if self.limits.bulk_max_items == 0 {
+            return Err(invalid("admin.limits.bulk_max_items", "must be at least 1"));
+        }
+        Ok(())
+    }
+}
+
+/// `[admin.rate_limit]`: management calls per minute per principal, by class.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AdminRateLimitSection {
+    pub(crate) read_per_min: u64,
+    pub(crate) write_per_min: u64,
+    pub(crate) expensive_per_min: u64,
+}
+
+impl Default for AdminRateLimitSection {
+    fn default() -> Self {
+        AdminRateLimitSection {
+            read_per_min: 600,
+            write_per_min: 120,
+            expensive_per_min: 10,
+        }
+    }
+}
+
+/// `[admin.limits]`: the most items one bulk request may carry.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AdminLimitsSection {
+    pub(crate) bulk_max_items: usize,
+}
+
+impl Default for AdminLimitsSection {
+    fn default() -> Self {
+        AdminLimitsSection {
+            bulk_max_items: 100,
+        }
+    }
 }

@@ -1,0 +1,24 @@
+# Legacy access group routes (appendix A.2 g28, the access group rows of "Models / Credentials /
+# Access groups") and where they went (plan P10 Task 12). The legacy and the unified access group
+# are one resource: a named set of model groups, granted through `grants`.
+# disposition: route (new route), not_applicable (reason), other_phase (phase).
+rows = [
+  ["GET", "/v1/access_group", "route", "GET /admin/v1/access-groups"],
+  ["POST", "/v1/access_group", "route", "POST /admin/v1/access-groups"],
+  ["GET", "/access_group/list", "route", "GET /admin/v1/access-groups"],
+  ["POST", "/access_group/new", "route", "POST /admin/v1/access-groups"],
+  ["DELETE", "/v1/access_group/{access_group_id}", "route", "DELETE /admin/v1/access-groups/{id}"],
+  ["GET", "/v1/access_group/{access_group_id}", "route", "GET /admin/v1/access-groups/{id}"],
+  ["PUT", "/v1/access_group/{access_group_id}", "route", "PATCH /admin/v1/access-groups/{id}"],
+  ["DELETE", "/access_group/{access_group}/budget", "not_applicable", "an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2)"],
+  ["GET", "/access_group/{access_group}/budget", "not_applicable", "an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2)"],
+  ["PUT", "/access_group/{access_group}/budget", "not_applicable", "an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2)"],
+  ["DELETE", "/access_group/{access_group}/delete", "route", "DELETE /admin/v1/access-groups/{id}"],
+  ["GET", "/access_group/{access_group}/info", "route", "GET /admin/v1/access-groups/{id}"],
+  ["PUT", "/access_group/{access_group}/update", "route", "PATCH /admin/v1/access-groups/{id}"],
+  ["GET", "/v1/unified_access_group", "route", "GET /admin/v1/access-groups"],
+  ["POST", "/v1/unified_access_group", "route", "POST /admin/v1/access-groups"],
+  ["DELETE", "/v1/unified_access_group/{access_group_id}", "route", "DELETE /admin/v1/access-groups/{id}"],
+  ["GET", "/v1/unified_access_group/{access_group_id}", "route", "GET /admin/v1/access-groups/{id}"],
+  ["PUT", "/v1/unified_access_group/{access_group_id}", "route", "PATCH /admin/v1/access-groups/{id}"],
+]

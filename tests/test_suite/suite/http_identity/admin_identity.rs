@@ -179,6 +179,22 @@ impl AdminRig {
     }
 
     pub(super) async fn with_invitations(case: &str, creation: InvitationCreation) -> AdminRig {
+        AdminRig::build(case, creation, None).await
+    }
+
+    /// A rig whose management calls are counted against `limits` per principal.
+    pub(super) async fn with_throttle(
+        case: &str,
+        limits: litellm_app::admin::throttle::AdminThrottleConfig,
+    ) -> AdminRig {
+        AdminRig::build(case, InvitationCreation::Mounted, Some(limits)).await
+    }
+
+    async fn build(
+        case: &str,
+        creation: InvitationCreation,
+        throttle: Option<litellm_app::admin::throttle::AdminThrottleConfig>,
+    ) -> AdminRig {
         let base = Base::new(case).await;
         let public_edge = edge(&[], true, None);
         let source = PgSnapshotSource::new(
@@ -249,6 +265,19 @@ impl AdminRig {
             Arc::clone(&base.sessions),
             public_edge.clone(),
         );
+        let admin_auth = match throttle {
+            Some(limits) => admin_auth.with_throttle(Arc::new(
+                litellm_app::admin::throttle::AdminThrottle::new(
+                    Arc::new(RedisLimiter::new(
+                        base.client.clone(),
+                        KeySpace::new(base.redis.prefix()),
+                        Duration::from_secs(30),
+                    )),
+                    limits,
+                ),
+            )),
+            None => admin_auth,
+        };
         let state = AdminState {
             auth: admin_auth.clone(),
             bootstrap: Arc::new(Bootstrapper::new(
@@ -391,16 +420,77 @@ impl AdminRig {
                 },
             )))
         };
-        let team_routes = litellm_api_http::admin::teams::router(
+        use litellm_api_http::admin as routes;
+        let tenancy_of = || {
+            litellm_app::admin::tenancy::Tenancy::new(
+                PgTenancyRepo::new(&base.pools),
+                UlidGen,
+                base.license.clone(),
+            )
+        };
+        let tenancy_admin = Arc::new(litellm_app::admin::tenancy::TenancyAdmin::new(
+            tenancy_of(),
+            litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo::new(&base.pools),
+            gate(),
+        ));
+        let team_routes = routes::teams::router(
             admin_auth.clone(),
-            Arc::new(litellm_app::admin::tenancy::TenancyAdmin::new(
-                litellm_app::admin::tenancy::Tenancy::new(
-                    PgTenancyRepo::new(&base.pools),
-                    UlidGen,
-                    base.license.clone(),
+            Arc::clone(&tenancy_admin),
+            public_edge.clone(),
+        )
+        .merge(routes::organizations::router(
+            admin_auth.clone(),
+            Arc::clone(&tenancy_admin),
+            public_edge.clone(),
+        ))
+        .merge(routes::projects::router(
+            admin_auth.clone(),
+            Arc::clone(&tenancy_admin),
+            public_edge.clone(),
+        ))
+        .merge(routes::members::router(
+            admin_auth.clone(),
+            tenancy_admin,
+            public_edge.clone(),
+        ))
+        .merge(routes::users::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::users::UserAdmin::new(
+                tenancy_of(),
+                litellm_infra_postgres::admin_users::PgUserAdminRepo::new(&base.pools),
+                litellm_infra_postgres::admin_users::PgServiceAccountTagRepo::new(&base.pools),
+                3,
+            )),
+            Arc::new(litellm_app::admin::end_user_admin::EndUserAdmin::new(
+                tenancy_of(),
+                litellm_infra_postgres::admin_users::PgEndUserAdminRepo::new(&base.pools),
+                litellm_infra_postgres::end_users::PgEndUserRepo::new(
+                    &base.pools,
+                    Arc::new(UlidGen),
                 ),
-                litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo::new(&base.pools),
-                gate(),
+            )),
+            public_edge.clone(),
+        ))
+        .merge(routes::tenant_objects::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::limits::LimitTemplateAdmin::new(
+                tenancy_of(),
+                litellm_infra_postgres::admin_limits::PgLimitTemplateRepo::new(&base.pools),
+            )),
+            Arc::new(litellm_app::admin::grants::GrantAdmin::new(
+                tenancy_of(),
+                litellm_infra_postgres::admin_grants::PgGrantAdminRepo::new(&base.pools),
+            )),
+            public_edge.clone(),
+        ))
+        .merge(routes::tenant_objects::roles_router(
+            admin_auth.clone(),
+            public_edge.clone(),
+        ));
+        let audit_routes = litellm_api_http::admin::audit::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::audit::AuditAdmin::new(
+                litellm_infra_postgres::admin_audit::PgAuditReadRepo::new(&base.pools),
             )),
             public_edge.clone(),
         );
@@ -419,6 +509,7 @@ impl AdminRig {
             .merge(budget_routes)
             .merge(key_view_routes)
             .merge(team_routes)
+            .merge(audit_routes)
             .merge(ui_config_routes)
             .merge(public);
         AdminRig {

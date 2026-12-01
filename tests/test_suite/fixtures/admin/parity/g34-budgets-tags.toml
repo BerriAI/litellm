@@ -1,0 +1,18 @@
+# Legacy budget and tag routes (appendix A.2 g34) and where they went (plan P10 Tasks 9b and 12). A
+# legacy budget is a limit policy template.
+# disposition: route (new route), not_applicable (reason), other_phase (phase).
+rows = [
+  ["POST", "/budget/delete", "route", "DELETE /admin/v1/limit-policy-templates/{id}"],
+  ["POST", "/budget/info", "route", "GET /admin/v1/limit-policy-templates/{id}"],
+  ["GET", "/budget/list", "route", "GET /admin/v1/limit-policy-templates"],
+  ["POST", "/budget/new", "route", "POST /admin/v1/limit-policy-templates"],
+  ["GET", "/budget/settings", "not_applicable", "the fields of a budget are the LimitPolicy type of the OpenAPI document, there is no separate field listing"],
+  ["POST", "/budget/update", "route", "PATCH /admin/v1/limit-policy-templates/{id}"],
+  ["GET", "/management/v1/budgets", "route", "GET /admin/v1/limit-policy-templates"],
+  ["GET", "/provider/budgets", "other_phase", "P9 provider budgets"],
+  ["POST", "/tag/delete", "route", "DELETE /admin/v1/tags/{id}"],
+  ["POST", "/tag/info", "route", "GET /admin/v1/tags/{id}"],
+  ["GET", "/tag/list", "route", "GET /admin/v1/tags"],
+  ["POST", "/tag/new", "route", "POST /admin/v1/tags"],
+  ["POST", "/tag/update", "route", "PATCH /admin/v1/tags/{id}"],
+]

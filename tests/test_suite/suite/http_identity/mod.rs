@@ -3,7 +3,9 @@
 //! and Redis, driven in process through `tower::ServiceExt::oneshot`.
 
 mod admin_agents;
+mod admin_audit;
 mod admin_budgets;
+mod admin_conventions;
 mod admin_diagnostics;
 mod admin_identity;
 mod admin_invitations;
@@ -18,6 +20,9 @@ mod admin_sandbox;
 mod admin_search_tools;
 mod admin_scim;
 mod admin_teams;
+mod admin_tenancy;
+mod admin_tenancy_objects;
+mod admin_throttle;
 mod auth_v1;
 mod extract;
 mod onboarding;
@@ -215,6 +220,8 @@ impl Base {
                 NewTeam {
                     org,
                     name: "core".to_owned(),
+                    limit_policy: None,
+                    allowed_models: None,
                 },
             )
             .await
@@ -270,7 +277,7 @@ impl Base {
         let (mut settings, version) = self.identity.get_auth_settings().await.unwrap();
         settings.login_throttle.max_failures = max_failures;
         self.identity
-            .update_auth_settings(&audit(), version, &settings)
+            .update_auth_settings(&audit(), version, &settings, false)
             .await
             .unwrap();
         self.directory.reload().await.unwrap();

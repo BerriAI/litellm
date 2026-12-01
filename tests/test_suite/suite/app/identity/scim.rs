@@ -1491,7 +1491,7 @@ async fn token_allowlist_layers_intersect_with_platform_and_org_layers() {
             "10.0.0.0/8".parse().unwrap(),
         ]);
         rig.identity
-            .update_auth_settings(&audit(), version, &settings)
+            .update_auth_settings(&audit(), version, &settings, false)
             .await
             .unwrap();
         rig.directory.reload().await.unwrap();

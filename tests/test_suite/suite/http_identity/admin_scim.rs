@@ -49,6 +49,8 @@ async fn team_of(rig: &AdminRig, org: OrgId, name: &str) -> TeamId {
             NewTeam {
                 org,
                 name: name.to_owned(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await

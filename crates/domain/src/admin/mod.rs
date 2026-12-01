@@ -1,6 +1,9 @@
 //! Management-API rules that are pure functions of who is asking (design §8.11; plan P10 Task 8).
 
+pub mod audit_action;
 pub mod settings;
+
+pub use audit_action::AuditAction;
 
 use std::collections::BTreeSet;
 

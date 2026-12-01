@@ -5,8 +5,12 @@
 //! then runs the whole cascade as one repository transaction and lists the follow-ups that
 //! later phases perform ([`DeferredEffect`]).
 
+use std::collections::BTreeSet;
+
 use litellm_domain::authz::{AdminResource, Target};
-use litellm_domain::ids::{CredentialId, MembershipId, ModelGroupId, OrgId, TeamId, UserId};
+use litellm_domain::ids::{
+    CredentialId, MembershipId, ModelGroupId, OrgId, ProjectId, TeamId, UserId,
+};
 use litellm_ports::clock::IdGen;
 use litellm_ports::tenancy::{
     Actor, CascadeEffects, CascadeMode, DeferredEffect, LimitTarget, TenancyError, TenancyRepo,
@@ -37,6 +41,26 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
             .delete_team(&self.audit(actor), team, mode, self.limits().as_ref())
             .await?;
         Ok(with_deferred(effects, &TEAM_DELETION_DEFERRED))
+    }
+
+    /// Deletes a project (`projects:write` at it) with the same reach as creating a team: the
+    /// platform and the organization's administrators, so a caller that cannot write teams at the
+    /// project's team is refused even when it may edit projects. Live keys refuse the delete
+    /// (`ActiveKeys`); the project's grants and memberships go with it.
+    pub async fn delete_project(
+        &self,
+        actor: &Actor,
+        project: ProjectId,
+    ) -> Result<CascadeEffects, TenancyError> {
+        let at = self
+            .authorized_target(
+                actor,
+                AdminResource::Projects,
+                LimitTarget::Project(project),
+            )
+            .await?;
+        permit(actor, AdminResource::Teams, &at)?;
+        self.repo.delete_project(&self.audit(actor), project).await
     }
 
     /// Deletes an organization; platform only, like its creation.
@@ -82,28 +106,7 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
         actor: &Actor,
         user: UserId,
     ) -> Result<CascadeEffects, TenancyError> {
-        let resource = AdminResource::Users;
-        let authorized = if permit(actor, resource, &Target::default()).is_ok() {
-            None
-        } else {
-            let orgs = self
-                .repo
-                .user_orgs(user)
-                .await
-                .map_err(|e| hide_missing(actor, resource, e))?;
-            if orgs.is_empty() {
-                return Err(TenancyError::Forbidden);
-            }
-            for org in &orgs {
-                let at = Target {
-                    org: Some(*org),
-                    ..Target::default()
-                };
-                permit(actor, resource, &at)?;
-                self.check_member(actor, resource, user, &at).await?;
-            }
-            Some(orgs)
-        };
+        let authorized = self.authorize_user_write(actor, user).await?;
         let effects = self
             .repo
             .disable_user(
@@ -116,6 +119,38 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
         Ok(effects.map_or_else(CascadeEffects::default, |e| {
             with_deferred(e, &[DeferredEffect::OauthGrantsRevoked])
         }))
+    }
+
+    /// The organizations a write to `user` was authorized against: `None` for a platform-wide
+    /// `users:write` actor, else every organization of the user, each with `users:write` and an
+    /// actor that outranks the user's roles there (ruling C1). A user in no organization is the
+    /// platform's alone.
+    pub(super) async fn authorize_user_write(
+        &self,
+        actor: &Actor,
+        user: UserId,
+    ) -> Result<Option<BTreeSet<OrgId>>, TenancyError> {
+        let resource = AdminResource::Users;
+        if permit(actor, resource, &Target::default()).is_ok() {
+            return Ok(None);
+        }
+        let orgs = self
+            .repo
+            .user_orgs(user)
+            .await
+            .map_err(|e| hide_missing(actor, resource, e))?;
+        if orgs.is_empty() {
+            return Err(TenancyError::Forbidden);
+        }
+        for org in &orgs {
+            let at = Target {
+                org: Some(*org),
+                ..Target::default()
+            };
+            permit(actor, resource, &at)?;
+            self.check_member(actor, resource, user, &at).await?;
+        }
+        Ok(Some(orgs))
     }
 
     /// Deletes a model group: a global one is the platform's, a private one its organization's

@@ -10,10 +10,12 @@
 //! `{"error": {"code", "message", "details"}}`.
 
 pub mod agents;
+pub mod audit;
 pub mod bootstrap;
 pub mod budgets;
 pub mod diagnostics;
 pub mod error;
+pub mod etag;
 pub mod extract;
 pub mod identity;
 pub mod invitations;
@@ -29,15 +31,21 @@ pub mod mcp_settings;
 pub mod mcp_stdio;
 pub mod mcp_toolsets;
 pub mod me;
+pub mod members;
 pub mod openapi;
+pub mod organizations;
+pub mod paging;
 pub mod policies;
 pub mod policy_templates;
+pub mod projects;
 pub mod prompts;
 pub mod sandbox;
 pub mod search_tools;
 pub mod settings;
 pub mod teams;
+pub mod tenant_objects;
 pub mod tools;
+pub mod users;
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -175,4 +183,17 @@ pub(crate) fn created(body: &Value) -> Response {
 
 pub(crate) fn no_content() -> Response {
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// A tenancy use case's refusal as the API's error.
+pub(crate) fn tenancy_error(error: litellm_app::admin::types::TenancyError) -> AdminError {
+    AdminError::from(litellm_app::admin::scope::failure(error))
+}
+
+/// The body of a `PUT .../limit-policy`: `{"policy": {...}}`, or `{"policy": null}` to clear.
+#[derive(serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LimitPolicyBody {
+    #[schema(value_type = Object, nullable)]
+    pub(crate) policy: Option<litellm_domain::limits::LimitPolicy>,
 }

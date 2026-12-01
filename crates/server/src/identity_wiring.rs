@@ -15,10 +15,16 @@ use litellm_api_http::onboarding::{self, OnboardingState};
 use litellm_api_http::scim::{self, ScimState};
 use litellm_api_http::session::PublicEdge;
 use litellm_api_http::ui_config::{FnUiConfig, LoginProviderView, UiConfigView};
+use litellm_app::admin::audit::AuditAdmin;
 use litellm_app::admin::budgets::BudgetAdmin;
+use litellm_app::admin::end_user_admin::EndUserAdmin;
+use litellm_app::admin::grants::GrantAdmin;
+use litellm_app::admin::limits::LimitTemplateAdmin;
+use litellm_app::admin::users::UserAdmin;
 use litellm_app::admin::key_views::KeyViews;
 use litellm_app::admin::keys::{KeyStores, Keys};
 use litellm_app::admin::settings::SettingsAdmin;
+use litellm_app::admin::throttle::{AdminThrottle, AdminThrottleConfig};
 use litellm_app::admin::tenancy::{Tenancy, TenancyAdmin};
 use litellm_app::auth::bootstrap::Bootstrapper;
 use litellm_app::config::SnapshotHandle;
@@ -49,7 +55,14 @@ use litellm_infra_identity::{
     JwtSettings, JwtVerifier, OidcSettings, OpenIdClient,
 };
 use litellm_infra_license::{Ed25519Verifier, TrustedKeys};
+use litellm_infra_postgres::admin_audit::PgAuditReadRepo;
+use litellm_infra_postgres::admin_grants::PgGrantAdminRepo;
 use litellm_infra_postgres::admin_keys::PgKeyAdminRepo;
+use litellm_infra_postgres::admin_limits::PgLimitTemplateRepo;
+use litellm_infra_postgres::admin_users::{
+    PgEndUserAdminRepo, PgServiceAccountTagRepo, PgUserAdminRepo,
+};
+use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
@@ -357,7 +370,23 @@ pub(crate) async fn build(
         Exit::Other,
         "dns_resolver_invalid",
     ))?;
-    let admin_auth = AdminAuth::new(Arc::clone(&api), Arc::clone(&sessions), edge.clone());
+    // The management throttle only counts windowed calls; the permit lifetime of this limiter is
+    // never used.
+    let admin_limiter = Arc::new(RedisLimiter::new(
+        parts.redis.clone(),
+        parts.keys.clone(),
+        std::time::Duration::from_secs(30),
+    ));
+    let admin_throttle = Arc::new(AdminThrottle::new(
+        admin_limiter,
+        AdminThrottleConfig {
+            read_per_min: cfg.admin.rate_limit.read_per_min,
+            write_per_min: cfg.admin.rate_limit.write_per_min,
+            expensive_per_min: cfg.admin.rate_limit.expensive_per_min,
+        },
+    ));
+    let admin_auth = AdminAuth::new(Arc::clone(&api), Arc::clone(&sessions), edge.clone())
+        .with_throttle(admin_throttle);
     let admin = AdminState {
         auth: admin_auth.clone(),
         bootstrap: Arc::new(Bootstrapper::new(
@@ -430,19 +459,72 @@ pub(crate) async fn build(
                 playground,
                 edge.clone(),
             ));
-    let team_routes = admin::teams::router(
+    let tenancy_admin = Arc::new(TenancyAdmin::new(
+        Tenancy::new(
+            PgTenancyRepo::new(parts.pools),
+            UlidGen,
+            parts.license.clone(),
+        ),
+        PgTenancyAdminRepo::new(parts.pools),
+        gate.clone(),
+    ));
+    let tenancy_a_routes =
+        admin::teams::router(admin_auth.clone(), Arc::clone(&tenancy_admin), edge.clone())
+            .merge(admin::organizations::router(
+                admin_auth.clone(),
+                Arc::clone(&tenancy_admin),
+                edge.clone(),
+            ))
+            .merge(admin::projects::router(
+                admin_auth.clone(),
+                Arc::clone(&tenancy_admin),
+                edge.clone(),
+            ))
+            .merge(admin::members::router(
+                admin_auth.clone(),
+                tenancy_admin,
+                edge.clone(),
+            ));
+    let tenancy_of = || {
+        Tenancy::new(
+            PgTenancyRepo::new(parts.pools),
+            UlidGen,
+            parts.license.clone(),
+        )
+    };
+    let user_admin = Arc::new(UserAdmin::new(
+        tenancy_of(),
+        PgUserAdminRepo::new(parts.pools),
+        PgServiceAccountTagRepo::new(parts.pools),
+        cfg.admin.limits.bulk_max_items,
+    ));
+    let end_user_admin = Arc::new(EndUserAdmin::new(
+        tenancy_of(),
+        PgEndUserAdminRepo::new(parts.pools),
+        PgEndUserRepo::new(parts.pools, Arc::new(UlidGen)),
+    ));
+    let tenancy_b_routes = admin::users::router(
         admin_auth.clone(),
-        Arc::new(TenancyAdmin::new(
-            Tenancy::new(
-                PgTenancyRepo::new(parts.pools),
-                UlidGen,
-                parts.license.clone(),
-            ),
-            PgTenancyAdminRepo::new(parts.pools),
-            gate.clone(),
+        user_admin,
+        end_user_admin,
+        edge.clone(),
+    )
+    .merge(admin::tenant_objects::router(
+        admin_auth.clone(),
+        Arc::new(LimitTemplateAdmin::new(
+            tenancy_of(),
+            PgLimitTemplateRepo::new(parts.pools),
+        )),
+        Arc::new(GrantAdmin::new(
+            tenancy_of(),
+            PgGrantAdminRepo::new(parts.pools),
         )),
         edge.clone(),
-    );
+    ))
+    .merge(admin::tenant_objects::roles_router(
+        admin_auth.clone(),
+        edge.clone(),
+    ));
     let budgets = Arc::new(BudgetAdmin::new(
         PgBillingRepo::new(parts.pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
         PgBudgetReadRepo::new(parts.pools),
@@ -514,6 +596,11 @@ pub(crate) async fn build(
         }))
     };
     let ui_config_routes = litellm_api_http::ui_config::router(ui_config);
+    let audit_routes = admin::audit::router(
+        admin_auth.clone(),
+        Arc::new(AuditAdmin::new(PgAuditReadRepo::new(parts.pools))),
+        edge.clone(),
+    );
     let public_edge = edge.clone();
     let surfaces = auth_v1::router(AuthV1State {
         sso,
@@ -536,7 +623,9 @@ pub(crate) async fn build(
     .merge(settings_routes)
     .merge(budget_routes)
     .merge(key_view_routes)
-    .merge(team_routes)
+    .merge(tenancy_a_routes)
+    .merge(tenancy_b_routes)
+    .merge(audit_routes)
     .merge(ui_config_routes);
     Ok(Identity {
         api,

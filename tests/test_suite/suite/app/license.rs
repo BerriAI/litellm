@@ -1570,6 +1570,8 @@ impl Env {
         let t = NewTeam {
             org,
             name: name.to_owned(),
+            limit_policy: None,
+            allowed_models: None,
         };
         self.tenancy.create_team(&self.root, t).await.unwrap()
     }

@@ -18,6 +18,7 @@ use litellm_app::identity::providers::{
     JwtKeyMappingDraft, JwtKeyMappingPatch, JwtKeyMappingRow, MappingDraft, MappingRow,
     MappingTargetSpec, ProviderDraft, ProviderFlows, ProviderPatch, ProviderRow,
 };
+use litellm_app::admin::lockout::LockoutCheck;
 use litellm_app::identity::scim::{ScimAdminFlows, ScimGroupLink, TokenRequest};
 use litellm_app::identity::sessions::SessionAdminFlows;
 use litellm_domain::authz::{Caller, Role};
@@ -39,7 +40,7 @@ use super::{created, no_content, ok, parsed, path_id, query_param};
 use crate::session::PublicEdge;
 
 /// `Some(None)` for a member that is present and null, `None` for one that is absent.
-fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -490,9 +491,17 @@ async fn patch_auth_settings<Au: AdminAuthority, P: ProviderFlows>(
     let version = if_match.require()?;
     let (parts, body) = req.into_parts();
     let patch: Value = json_body(&parts.headers, body).await?;
+    let confirmed = parts
+        .headers
+        .get("x-confirm-lockout")
+        .is_some_and(|v| v.as_bytes() == b"true");
+    let lockout = LockoutCheck {
+        client_ip: caller.ctx.client_ip,
+        confirmed,
+    };
     let version = st
         .service
-        .patch_auth_settings(&caller.actor, version, &patch)
+        .patch_auth_settings(&caller.actor, version, &patch, Some(lockout))
         .await?;
     Ok(ok(&json!({"version": version})))
 }
