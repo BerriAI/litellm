@@ -86,6 +86,10 @@ GET /user/available_users
 GET /team/{team_id}/member/{user_id}/ai_tool_budgets
 PUT /team/{team_id}/member/{user_id}/ai_tool_budgets
 
+# Known gap: the team resource does not manage team AI tool budgets or member defaults.
+GET /team/{team_id}/ai_tool_budgets
+PUT /team/{team_id}/ai_tool_budgets
+
 # Imperative one-shot operations: bulk edits, rotation, health probes, test hooks,
 # migrations, and approval workflows; procedural, not declarative state
 GET /cache/ping

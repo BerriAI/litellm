@@ -1743,12 +1743,13 @@ describe("UsagePage", () => {
         { ...defaultProps, teams: administeredTeams },
       );
       expect(await screen.findByRole("region", { name: "Client usage panel" })).toBeInTheDocument();
-      expect(lastPanelProps()).toMatchObject({
+      const expectedBudgetScope = {
         client: "cursor",
         teamId: "engineering",
         userId: "alice",
         scopeError: null,
-      });
+      };
+      expect(lastPanelProps()).toMatchObject(expectedBudgetScope);
       await user.click(screen.getByRole("button", { name: "Clear filters" }));
       await waitFor(() => expect(screen.queryByRole("region", { name: "Client usage panel" })).not.toBeInTheDocument());
       expect(onUrlUpdate.mock.lastCall?.[0].queryString).toBe("?range=30d");

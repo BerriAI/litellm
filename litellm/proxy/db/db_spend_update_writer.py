@@ -123,11 +123,14 @@ from litellm.types.utils import CallTypes
 from litellm.types.videos.utils import VIDEO_COST_REQUEST_ID_SUFFIX, VIDEO_STATUS_CALL_TYPES
 
 if TYPE_CHECKING:
+    from prisma.models import LiteLLM_TeamMembership, LiteLLM_TeamTable
+
     from litellm.accounting.projection import Contribution
     from litellm.proxy.db.autorouter_session_rollup import AutoRouterTurnTransaction
     from litellm.proxy.db.baseline_accounting import DailyBaselineAttribution
     from litellm.proxy.spend_tracking.budget_reservation import BudgetCounter
     from litellm.proxy.utils import PrismaClient, ProxyLogging
+    from litellm.repositories.prisma_protocols import TableActions
     from litellm.router import Router
 else:
     PrismaClient = Any
@@ -383,6 +386,28 @@ class SpendBatchManager(Protocol):
         traceback: TracebackType | None,
         /,
     ) -> bool | None: ...
+
+
+class _AIToolSpendDatabase(Protocol):
+    @property
+    def litellm_teamtable(self) -> "TableActions[LiteLLM_TeamTable]": ...
+
+    @property
+    def litellm_teammembership(self) -> "TableActions[LiteLLM_TeamMembership]": ...
+
+    @property
+    def litellm_teamaitoolspend(self) -> "TableActions[object]": ...
+
+    @property
+    def litellm_teammemberaitoolspend(self) -> "TableActions[object]": ...
+
+
+class _AIToolSpendBatch(Protocol):
+    @property
+    def litellm_teamaitoolspend(self) -> BatchTable: ...
+
+    @property
+    def litellm_teammemberaitoolspend(self) -> BatchTable: ...
 
 
 class _SpendTransaction(Protocol):
@@ -763,67 +788,75 @@ SET spend = "LiteLLM_TeamMembership".spend + EXCLUDED.spend,
     total_spend = GREATEST("LiteLLM_TeamMembership".total_spend, "LiteLLM_TeamMembership".spend) + EXCLUDED.total_spend
 """
 
-_AI_TOOL_SPEND_SQL: Final = """
-INSERT INTO "LiteLLM_TeamMemberAIToolSpend" AS tool (team_id, user_id, tool_id, spend)
-SELECT charge.team_id, charge.user_id, charge.tool_id, charge.spend
-FROM jsonb_to_recordset($1::jsonb) AS charge(team_id text, user_id text, tool_id text, spend float8)
-JOIN "LiteLLM_TeamMembership" AS member USING (team_id, user_id)
-ORDER BY charge.team_id, charge.user_id, charge.tool_id
-ON CONFLICT (team_id, user_id, tool_id) DO UPDATE SET spend = tool.spend + EXCLUDED.spend
-"""
-
-_TEAM_AI_TOOL_SPEND_SQL: Final = """
-INSERT INTO "LiteLLM_TeamAIToolSpend" AS tool (team_id, tool_id, spend)
-SELECT charge.team_id, charge.tool_id, charge.spend
-FROM jsonb_to_recordset($1::jsonb) AS charge(team_id text, tool_id text, spend float8)
-JOIN "LiteLLM_TeamTable" AS team USING (team_id)
-ORDER BY charge.team_id, charge.tool_id
-ON CONFLICT (team_id, tool_id) DO UPDATE SET spend = tool.spend + EXCLUDED.spend
-"""
-
-_TEAM_AI_TOOL_WINDOW_SQL: Final = """
-UPDATE "LiteLLM_TeamAIToolSpend" AS tool
-SET window_end = ($4::text::timestamptz AT TIME ZONE 'UTC'),
-    window_spend = CASE WHEN window_end = ($4::text::timestamptz AT TIME ZONE 'UTC') THEN window_spend + $5 ELSE $5 END
-WHERE team_id = $1 AND tool_id = $2 AND budget_duration = $3
-  AND (window_end IS NULL OR window_end <= ($4::text::timestamptz AT TIME ZONE 'UTC'))
-"""
-
-_MEMBER_AI_TOOL_WINDOW_SQL: Final = """
-UPDATE "LiteLLM_TeamMemberAIToolSpend" AS tool
-SET window_end = ($5::text::timestamptz AT TIME ZONE 'UTC'),
-    window_spend = CASE WHEN window_end = ($5::text::timestamptz AT TIME ZONE 'UTC') THEN window_spend + $6 ELSE $6 END
-WHERE team_id = $1 AND user_id = $2 AND tool_id = $3 AND budget_duration = $4
-  AND (window_end IS NULL OR window_end <= ($5::text::timestamptz AT TIME ZONE 'UTC'))
-"""
-
 
 async def _write_ai_tool_spend(transaction: _SpendTransaction, updates: Mapping[str, float]) -> None:
-    keyed_costs: Final = tuple(
-        (AI_TOOL_SPEND_KEY.validate_json(key), cost) for key, cost in updates.items() if _is_lifetime_ai_tool_key(key)
+    database: Final = require_attributes(
+        transaction,
+        _AIToolSpendDatabase,
+        "litellm_teamtable",
+        "litellm_teammembership",
+        "litellm_teamaitoolspend",
+        "litellm_teammemberaitoolspend",
     )
-    rows: Final = tuple(
-        {"team_id": team_id, "user_id": user_id, "tool_id": tool_id, "spend": cost}
-        for (team_id, user_id, tool_id), cost in keyed_costs
+    charges: Final = tuple(
+        (AI_TOOL_SPEND_KEY.validate_json(key), updates[key]) for key in sorted(updates) if _is_lifetime_ai_tool_key(key)
     )
-    teams: Final = tuple(row for row in rows if row["user_id"] is None)
-    members: Final = tuple(row for row in rows if row["user_id"] is not None)
-    if teams:
-        _ = await transaction.execute_raw(_TEAM_AI_TOOL_SPEND_SQL, json.dumps(teams))
-    if members:
-        _ = await transaction.execute_raw(_AI_TOOL_SPEND_SQL, json.dumps(members))
-    for key in sorted(updates):
-        if _is_lifetime_ai_tool_key(key):
-            continue
-        team_id, user_id, tool_id, duration, reset_at = AI_TOOL_WINDOW_KEY.validate_json(key)
-        if user_id is None:
-            _ = await transaction.execute_raw(
-                _TEAM_AI_TOOL_WINDOW_SQL, team_id, tool_id, duration, reset_at.isoformat(), updates[key]
-            )
-        else:
-            _ = await transaction.execute_raw(
-                _MEMBER_AI_TOOL_WINDOW_SQL, team_id, user_id, tool_id, duration, reset_at.isoformat(), updates[key]
-            )
+    team_ids: Final = tuple(dict.fromkeys(team_id for (team_id, _, _), _ in charges))
+    teams: Final = await database.litellm_teamtable.find_many(where={"team_id": {"in": team_ids}}) if team_ids else ()
+    member_keys: Final = tuple(
+        {"team_id": team_id, "user_id": user_id} for (team_id, user_id, _), _ in charges if user_id is not None
+    )
+    members: Final = await database.litellm_teammembership.find_many(where={"OR": member_keys}) if member_keys else ()
+    existing_teams: Final = frozenset(team.team_id for team in teams)
+    existing_members: Final = frozenset((member.team_id, member.user_id) for member in members)
+    team_rows: Final = tuple(
+        {"team_id": team_id, "tool_id": tool_id}
+        for (team_id, user_id, tool_id), _ in charges
+        if user_id is None and team_id in existing_teams
+    )
+    member_rows: Final = tuple(
+        {"team_id": team_id, "user_id": user_id, "tool_id": tool_id}
+        for (team_id, user_id, tool_id), _ in charges
+        if user_id is not None and (team_id, user_id) in existing_members
+    )
+    if team_rows:
+        _ = await database.litellm_teamaitoolspend.create_many(data=team_rows, skip_duplicates=True)
+    if member_rows:
+        _ = await database.litellm_teammemberaitoolspend.create_many(data=member_rows, skip_duplicates=True)
+    async with transaction.batch_() as batcher:
+        tool_batch: Final = require_attributes(
+            batcher, _AIToolSpendBatch, "litellm_teamaitoolspend", "litellm_teammemberaitoolspend"
+        )
+        for identity, cost in charges:
+            _queue_ai_tool_lifetime_spend(tool_batch, identity, cost)
+        for key in sorted(updates):
+            if not _is_lifetime_ai_tool_key(key):
+                _queue_ai_tool_window_spend(tool_batch, key, updates[key])
+
+
+def _queue_ai_tool_lifetime_spend(
+    batcher: _AIToolSpendBatch, identity: tuple[str, str | None, str], cost: float
+) -> None:
+    team_id, user_id, tool_id = identity
+    table: Final = batcher.litellm_teamaitoolspend if user_id is None else batcher.litellm_teammemberaitoolspend
+    where: Final = {"team_id": team_id, "tool_id": tool_id, **({"user_id": user_id} if user_id is not None else {})}
+    table.update_many(where=where, data={"spend": {"increment": cost}})
+
+
+def _queue_ai_tool_window_spend(batcher: _AIToolSpendBatch, key: str, cost: float) -> None:
+    team_id, user_id, tool_id, duration, reset_at = AI_TOOL_WINDOW_KEY.validate_json(key)
+    table: Final = batcher.litellm_teamaitoolspend if user_id is None else batcher.litellm_teammemberaitoolspend
+    where: Final = {
+        "team_id": team_id,
+        "tool_id": tool_id,
+        "budget_duration": duration,
+        **({"user_id": user_id} if user_id is not None else {}),
+    }
+    table.update_many(where={**where, "window_end": reset_at}, data={"window_spend": {"increment": cost}})
+    table.update_many(
+        where={**where, "OR": ({"window_end": None}, {"window_end": {"lt": reset_at}})},
+        data={"window_end": reset_at, "window_spend": cost},
+    )
 
 
 def _is_lifetime_ai_tool_key(key: str) -> bool:
@@ -1265,14 +1298,17 @@ class DBSpendUpdateWriter:
             return None
         now: Final = datetime.now(timezone.utc)
         budget: Final = row.for_period(now)
-        total = lifetime
-        if budget.budget_duration is not None and budget.budget_reset_at is not None:
-            key_for_period: Final = ai_tool_window_key(
-                team_id, user_id, tool_id, budget.budget_duration, budget.budget_reset_at
-            )
-            total = await _increment_ai_tool_counter(
-                store.prisma, ai_tool_window_counter(user_id, key_for_period), spend
-            )
+        key_for_period: Final = (
+            ai_tool_window_key(team_id, user_id, tool_id, budget.budget_duration, budget.budget_reset_at)
+            if budget.budget_duration is not None and budget.budget_reset_at is not None
+            else None
+        )
+        total: Final = (
+            await _increment_ai_tool_counter(store.prisma, ai_tool_window_counter(user_id, key_for_period), spend)
+            if key_for_period is not None
+            else lifetime
+        )
+        if key_for_period is not None:
             await self._enqueue_ai_tool_cost(key_for_period, spend)
         limit: Final = budget.max_budget if budget.max_budget is not None else default_limit
         if total is not None and limit is not None:

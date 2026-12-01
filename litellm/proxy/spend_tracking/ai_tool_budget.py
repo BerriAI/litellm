@@ -4,16 +4,21 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import ceil
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
+import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm import BudgetExceededError
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.proxy.common_utils.timezone_utils import compute_budget_reset_at, get_budget_reset_settings
+from litellm.repositories.prisma_protocols import TableActions
 from litellm.types.integrations.slack_alerting import AlertType, Litellm_EntityType, WebhookEvent
 
 if TYPE_CHECKING:
+    from prisma import models as prisma_models
+
     from litellm.proxy.utils import PrismaClient, ProxyLogging
 
 
@@ -55,7 +60,7 @@ def ai_tool_id(user_agent: str | None) -> str | None:
     return f"{_UNKNOWN_PREFIX}{product[0].lower()}" if product is not None else None
 
 
-AIToolBudgetDuration = Literal["1d", "7d", "30d"]
+AIToolBudgetDuration: TypeAlias = Literal["1d", "7d", "30d"]
 
 
 class AIToolBudget(BaseModel):
@@ -103,7 +108,7 @@ async def alert_ai_tool_budget(
     now: datetime,
 ) -> None:
     alerting: Final = proxy_logging.slack_alerting_instance
-    if alerting is None or not alerting.alerting or AlertType.budget_alerts not in alerting.alert_types:
+    if not alerting.alerting or AlertType.budget_alerts not in alerting.alert_types:
         return
     limit: Final = budget.max_budget
     if limit is None:
@@ -116,7 +121,10 @@ async def alert_ai_tool_budget(
     key: Final = "budget_alerts:ai_tool:" + json.dumps((team_id, user_id, budget.tool_id, state, str(period)))
     try:
         claims: Final = proxy_logging.internal_usage_cache.dual_cache
-        if await claims.async_increment_cache(key=key, value=1, ttl=ttl) != 1:
+        claim: Final = await claims.async_increment_cache(  # pyright: ignore[reportUnknownMemberType]  # DualCache forwards untyped backend kwargs
+            key=key, value=1, ttl=ttl
+        )
+        if claim != 1:
             return
         label: Final = _KNOWN.get(budget.tool_id, budget.tool_id.removeprefix(_UNKNOWN_PREFIX))
         scope: Final = f"team {team_id}" if user_id is None else f"member {user_id} on team {team_id}"
@@ -137,11 +145,10 @@ async def alert_ai_tool_budget(
                 max_budget=limit,
             ),
         )
-    except Exception:  # noqa: BLE001  # a failed alert cannot interrupt spend accounting
+    except (OSError, ValueError, httpx.HTTPError):
         verbose_proxy_logger.exception("Failed to send AI tool budget alert")
 
 
-_BUDGET_ROWS: Final = TypeAdapter(tuple[AIToolBudgetRow, ...])
 _OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
 AI_TOOL_SPEND_KEY: Final = TypeAdapter(tuple[str, str | None, str])
 AI_TOOL_WINDOW_KEY: Final = TypeAdapter(tuple[str, str | None, str, AIToolBudgetDuration, datetime])
@@ -189,38 +196,79 @@ def spend_ai_tool_id(kwargs: Mapping[str, object]) -> str | None:
     return request_ai_tool_id(params.get("proxy_server_request") or kwargs.get("proxy_server_request"))
 
 
+def _member_budget(budget: AIToolBudget, default: float | None) -> AIToolBudget:
+    if budget.max_budget is not None:
+        return budget.model_copy(update={"default_member_max_budget": default, "limit_source": "override"})
+    if default is not None:
+        return budget.model_copy(
+            update={
+                "max_budget": default,
+                "default_member_max_budget": default,
+                "limit_source": "team_default",
+            }
+        )
+    return budget
+
+
+class _AIToolBudgetDatabase(Protocol):
+    @property
+    def litellm_teamaitoolspend(
+        self,
+    ) -> "TableActions[prisma_models.LiteLLM_TeamAIToolSpend]": ...
+
+    @property
+    def litellm_teammemberaitoolspend(
+        self,
+    ) -> "TableActions[prisma_models.LiteLLM_TeamMemberAIToolSpend]": ...
+
+    @property
+    def litellm_teammembership(
+        self,
+    ) -> "TableActions[prisma_models.LiteLLM_TeamMembership]": ...
+
+
 @dataclass(frozen=True, slots=True)
 class AIToolBudgetStore:
     prisma: "PrismaClient"
 
+    @property
+    def _db(self) -> _AIToolBudgetDatabase:
+        return require_attributes(
+            self.prisma.writer_db,
+            _AIToolBudgetDatabase,
+            "litellm_teamaitoolspend",
+            "litellm_teammemberaitoolspend",
+            "litellm_teammembership",
+        )
+
     async def list(self, team_id: str, user_id: str | None) -> tuple[AIToolBudget, ...]:
         now: Final = datetime.now(timezone.utc)
         if user_id is None:
-            rows: Final = _BUDGET_ROWS.validate_python(
-                await self.prisma.writer_db.query_raw(
-                    "SELECT tool_id, spend, max_budget, default_member_max_budget, budget_duration, window_spend, "
-                    "window_end AT TIME ZONE 'UTC' AS window_end FROM \"LiteLLM_TeamAIToolSpend\" "
-                    "WHERE team_id = $1 ORDER BY tool_id",
-                    team_id,
-                )
+            rows: Final = await self._db.litellm_teamaitoolspend.find_many(
+                where={"team_id": team_id}, order={"tool_id": "asc"}
             )
-            return tuple(row.for_period(now) for row in rows)
-        member_rows: Final = _BUDGET_ROWS.validate_python(
-            await self.prisma.writer_db.query_raw(
-                "SELECT COALESCE(member.tool_id, team.tool_id) AS tool_id, COALESCE(member.spend, 0) AS spend, "
-                "COALESCE(member.max_budget, team.default_member_max_budget) AS max_budget, "
-                "team.default_member_max_budget, CASE WHEN member.max_budget IS NOT NULL THEN 'override' "
-                "WHEN team.default_member_max_budget IS NOT NULL THEN 'team_default' END AS limit_source, "
-                "member.budget_duration, member.window_spend, member.window_end AT TIME ZONE 'UTC' AS window_end "
-                'FROM (SELECT * FROM "LiteLLM_TeamMemberAIToolSpend" WHERE team_id = $1 AND user_id = $2) member '
-                'FULL JOIN (SELECT * FROM "LiteLLM_TeamAIToolSpend" '
-                "WHERE team_id = $1 AND default_member_max_budget IS NOT NULL) team USING (tool_id) "
-                "ORDER BY tool_id",
-                team_id,
-                user_id,
-            )
+            return tuple(AIToolBudgetRow.model_validate(row, from_attributes=True).for_period(now) for row in rows)
+        membership: Final = await self._db.litellm_teammembership.find_unique(
+            where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}},
+            include={"ai_tool_spend": True},
         )
-        return tuple(row.for_period(now) for row in member_rows)
+        if membership is None:
+            return ()
+        member_budgets: Final = {
+            row.tool_id: AIToolBudgetRow.model_validate(row, from_attributes=True).for_period(now)
+            for row in membership.ai_tool_spend or ()
+        }
+        defaults: Final = await self._db.litellm_teamaitoolspend.find_many(
+            where={"team_id": team_id, "default_member_max_budget": {"not": None}}
+        )
+        default_limits: Final = {row.tool_id: row.default_member_max_budget for row in defaults}
+        return tuple(
+            _member_budget(
+                member_budgets.get(tool_id) or AIToolBudget(tool_id=tool_id, spend=0, max_budget=None),
+                default_limits.get(tool_id),
+            )
+            for tool_id in sorted(default_limits.keys() | member_budgets.keys())
+        )
 
     async def set_limit(
         self,
@@ -235,65 +283,64 @@ class AIToolBudgetStore:
     ) -> None:
         if tool_id not in _KNOWN and not re.fullmatch(r"user-agent:[a-z0-9][a-z0-9_.-]{0,127}", tool_id):
             raise ValueError("Unknown AI tool")
+        update: Final = {
+            "max_budget": max_budget,
+            **({"budget_duration": budget_duration} if update_duration else {}),
+        }
         if user_id is None:
-            await self.prisma.writer_db.execute_raw(
-                'INSERT INTO "LiteLLM_TeamAIToolSpend" AS tool '
-                "(team_id, tool_id, max_budget, default_member_max_budget, budget_duration) "
-                'SELECT team_id, $2, $3::double precision, $4::double precision, $6::text FROM "LiteLLM_TeamTable" '
-                "WHERE team_id = $1 ON CONFLICT (team_id, tool_id) DO UPDATE SET max_budget = EXCLUDED.max_budget, "
-                "default_member_max_budget = CASE WHEN $5 THEN EXCLUDED.default_member_max_budget "
-                "ELSE tool.default_member_max_budget END, "
-                "budget_duration = CASE WHEN $7 THEN EXCLUDED.budget_duration ELSE tool.budget_duration END",
-                team_id,
-                tool_id,
-                max_budget,
-                default_member_max_budget,
-                update_default,
-                budget_duration,
-                update_duration,
+            await self._db.litellm_teamaitoolspend.upsert(
+                where={"team_id_tool_id": {"team_id": team_id, "tool_id": tool_id}},
+                data={
+                    "create": {
+                        "tool_id": tool_id,
+                        "max_budget": max_budget,
+                        "default_member_max_budget": default_member_max_budget,
+                        "budget_duration": budget_duration,
+                        "team": {"connect": {"team_id": team_id}},
+                    },
+                    "update": {
+                        **update,
+                        **({"default_member_max_budget": default_member_max_budget} if update_default else {}),
+                    },
+                },
             )
             return
         if update_default:
             raise ValueError("Set the default member limit on the team AI tool budget.")
-        await self.prisma.writer_db.execute_raw(
-            'INSERT INTO "LiteLLM_TeamMemberAIToolSpend" AS tool (team_id, user_id, tool_id, max_budget, budget_duration) '
-            'SELECT team_id, user_id, $3, $4::double precision, $5::text FROM "LiteLLM_TeamMembership" '
-            "WHERE team_id = $1 AND user_id = $2 "
-            "ON CONFLICT (team_id, user_id, tool_id) DO UPDATE SET max_budget = EXCLUDED.max_budget, "
-            "budget_duration = CASE WHEN $6 THEN EXCLUDED.budget_duration ELSE tool.budget_duration END",
-            team_id,
-            user_id,
-            tool_id,
-            max_budget,
-            budget_duration,
-            update_duration,
+        await self._db.litellm_teammemberaitoolspend.upsert(
+            where={
+                "team_id_user_id_tool_id": {
+                    "team_id": team_id,
+                    "user_id": user_id,
+                    "tool_id": tool_id,
+                }
+            },
+            data={
+                "create": {
+                    "tool_id": tool_id,
+                    "max_budget": max_budget,
+                    "budget_duration": budget_duration,
+                    "membership": {"connect": {"user_id_team_id": {"user_id": user_id, "team_id": team_id}}},
+                },
+                "update": update,
+            },
         )
 
     async def get(self, team_id: str, user_id: str | None, tool_id: str) -> AIToolBudgetRow | None:
         if user_id is None:
-            rows: Final = _BUDGET_ROWS.validate_python(
-                await self.prisma.writer_db.query_raw(
-                    "SELECT tool_id, spend, max_budget, default_member_max_budget, budget_duration, window_spend, "
-                    "window_end AT TIME ZONE 'UTC' AS window_end FROM \"LiteLLM_TeamAIToolSpend\" "
-                    "WHERE team_id = $1 AND tool_id = $2",
-                    team_id,
-                    tool_id,
-                )
+            row: Final = await self._db.litellm_teamaitoolspend.find_unique(
+                where={"team_id_tool_id": {"team_id": team_id, "tool_id": tool_id}}
             )
-            return rows[0] if rows else None
-        member_rows: Final = _BUDGET_ROWS.validate_python(
-            await self.prisma.writer_db.query_raw(
-                "SELECT $3::text AS tool_id, COALESCE(tool.spend, 0) AS spend, tool.max_budget, "
-                "tool.budget_duration, tool.window_spend, tool.window_end AT TIME ZONE 'UTC' AS window_end "
-                'FROM "LiteLLM_TeamMembership" member LEFT JOIN "LiteLLM_TeamMemberAIToolSpend" tool '
-                "ON tool.team_id = member.team_id AND tool.user_id = member.user_id AND tool.tool_id = $3 "
-                "WHERE member.team_id = $1 AND member.user_id = $2",
-                team_id,
-                user_id,
-                tool_id,
-            )
+            return AIToolBudgetRow.model_validate(row, from_attributes=True) if row is not None else None
+        membership: Final = await self._db.litellm_teammembership.find_unique(
+            where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}},
+            include={"ai_tool_spend": {"where": {"tool_id": tool_id}}},
         )
-        return member_rows[0] if member_rows else None
+        if membership is None:
+            return None
+        if membership.ai_tool_spend:
+            return AIToolBudgetRow.model_validate(membership.ai_tool_spend[0], from_attributes=True)
+        return AIToolBudgetRow(tool_id=tool_id, spend=0, max_budget=None)
 
     async def check(self, team_id: str | None, user_id: str | None, user_agent: str | None) -> None:
         tool_id: Final = ai_tool_id(user_agent)
@@ -305,14 +352,12 @@ class AIToolBudgetStore:
         if user_id:
             member_budget: Final = await self.get(team_id, user_id, tool_id)
             default: Final = team_budget.default_member_max_budget if team_budget is not None else None
-            if member_budget is not None and member_budget.max_budget is not None:
-                await self._check_limit(team_id, user_id, tool_id, member_budget.for_period(now))
-            elif member_budget is not None and default is not None:
+            if member_budget is not None:
                 await self._check_limit(
                     team_id,
                     user_id,
                     tool_id,
-                    member_budget.for_period(now).model_copy(update={"max_budget": default}),
+                    _member_budget(member_budget.for_period(now), default),
                 )
 
     async def _check_limit(self, team_id: str, user_id: str | None, tool_id: str, budget: AIToolBudget | None) -> None:

@@ -3,6 +3,7 @@ import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock
 
@@ -562,8 +563,14 @@ async def test_a_billed_failure_counts_towards_the_ai_tool_budget_before_flush(
     writer: Final = DBSpendUpdateWriter()
     monkeypatch.setattr(ps.proxy_logging_obj, "db_spend_update_writer", writer)
 
+    row: Final = SimpleNamespace(tool_id="claude-code", spend=0.25, max_budget=0.5)
+
     class BudgetReader:
-        query_raw = AsyncMock(return_value=({"tool_id": "claude-code", "spend": 0.25, "max_budget": 0.5},))
+        litellm_teamaitoolspend = SimpleNamespace(find_unique=AsyncMock(return_value=row))
+        litellm_teammemberaitoolspend = SimpleNamespace()
+        litellm_teammembership = SimpleNamespace(
+            find_unique=AsyncMock(return_value=SimpleNamespace(ai_tool_spend=(row,)))
+        )
 
     monkeypatch.setattr(proxy.client, "writer_db", BudgetReader(), raising=False)
     budget: Final = AIToolBudgetStore(proxy.client)  # pyright: ignore[reportArgumentType]  # fake Prisma budget reader

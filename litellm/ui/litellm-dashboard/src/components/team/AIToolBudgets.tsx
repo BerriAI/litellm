@@ -72,6 +72,12 @@ const priority = (budget: Budget) => {
 
 const compareBudgets = (a: Budget, b: Budget) => priority(a) - priority(b) || b.spend - a.spend;
 
+const isTrackedBudget = (budget: Budget): boolean => {
+  if (budget.spend > 0) return true;
+  if (budget.max_budget != null) return true;
+  return budget.default_member_max_budget != null || budget.budget_duration != null;
+};
+
 export function AIToolBudgetCell({ teamId, userId, onOpen }: { teamId: string; userId: string; onOpen: () => void }) {
   const { t } = useTranslation();
   const { data } = useQuery(budgetQuery(teamId, userId));
@@ -97,9 +103,12 @@ export function AIToolBudgetCell({ teamId, userId, onOpen }: { teamId: string; u
       {tools.slice(0, 2).map((budget) => {
         const label = toolLabel(budget.tool_id);
         const state = limitState(budget);
-        let statusLabel = state ? t(`teams.aiToolBudgets.${state}`) : "";
-        if (budget.max_budget == null) statusLabel = t("teams.aiToolBudgets.unlimited");
-        const status = statusLabel ? ` · ${statusLabel}` : "";
+        let status = "";
+        if (state) {
+          status = ` · ${t(`teams.aiToolBudgets.${state}`)}`;
+        } else if (budget.max_budget == null) {
+          status = ` · ${t("teams.aiToolBudgets.unlimited")}`;
+        }
         const spend = money(budget.spend);
         return (
           <span key={budget.tool_id} className="inline-flex items-center gap-1" title={`${label}: ${spend}${status}`}>
@@ -156,7 +165,8 @@ function ToolBudgetEditor({
   const defaultChanged = isTeam && defaultLimit !== savedDefaultLimit;
   const changed = limit !== savedLimit || defaultChanged || duration !== savedDuration;
   const invalidLimit = (amount: number | null) => amount !== null && (!Number.isFinite(amount) || amount < 0);
-  const canSave = changed && !saving && !invalidLimit(limit) && (!isTeam || !invalidLimit(defaultLimit));
+  const validLimits = !invalidLimit(limit) && (!isTeam || !invalidLimit(defaultLimit));
+  const canSave = changed && !saving && validLimits;
   const submit = () => {
     if (!canSave) return;
     onSave(limit, defaultChanged ? defaultLimit : undefined, duration === savedDuration ? undefined : duration || null);
@@ -260,13 +270,7 @@ export function AIToolBudgets({ teamId, userId }: { teamId: string; userId?: str
     },
     onError: () => toast.error(t("teams.aiToolBudgets.saveError")),
   });
-  const tracked = (budgets.data ?? []).filter(
-    (budget) =>
-      budget.spend > 0 ||
-      budget.max_budget != null ||
-      budget.default_member_max_budget != null ||
-      budget.budget_duration != null,
-  );
+  const tracked = (budgets.data ?? []).filter(isTrackedBudget);
   const trackedIds = new Set(tracked.map((budget) => budget.tool_id));
   const showEmptyState = budgets.isSuccess && !tracked.some(hasLimit);
   const inactive = [
@@ -382,9 +386,15 @@ export function AIToolBudgets({ teamId, userId }: { teamId: string; userId?: str
             isTeam={userId === undefined}
             saving={update.isPending}
             onCancel={() => setEditing(undefined)}
-            onSave={(max_budget, default_member_max_budget, budget_duration) =>
-              update.mutate({ tool_id, max_budget, default_member_max_budget, budget_duration })
-            }
+            onSave={(max_budget, default_member_max_budget, budget_duration) => {
+              const body: components["schemas"]["AIToolBudgetUpdate"] = {
+                tool_id,
+                max_budget,
+                default_member_max_budget,
+                budget_duration,
+              };
+              update.mutate(body);
+            }}
           />
         )}
       </li>

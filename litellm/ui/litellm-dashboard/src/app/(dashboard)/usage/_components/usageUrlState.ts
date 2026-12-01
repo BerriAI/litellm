@@ -267,13 +267,19 @@ export const usageHrefForUser = (userId: string): string => uiHref(`usage?${new 
 
 const serializeUsage = createSerializer(usageUrlParsers);
 
-export const usageHrefForToolBudget = (teamId: string, userId?: string, tool: BudgetUsageTool = ALL_AI_TOOLS): string =>
-  serializeUsage(uiHref("usage"), {
+export const usageHrefForToolBudget = (
+  teamId: string,
+  userId?: string,
+  tool: BudgetUsageTool = ALL_AI_TOOLS,
+): string => {
+  const params: Partial<UsageUrlParams> = {
     view: "team",
     team: [teamId],
     budget_tool: tool,
     client_team: teamId,
     client_user: userId ?? null,
-  });
+  };
+  return serializeUsage(uiHref("usage"), params);
+};
 
 export const userRecordHref = (userId: string): string => uiHref(`users?${new URLSearchParams({ user: userId })}`);
