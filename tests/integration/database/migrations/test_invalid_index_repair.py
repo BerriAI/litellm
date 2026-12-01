@@ -179,6 +179,33 @@ def test_repair_leaves_no_session_timeouts_on_a_pooled_server_connection(
 
 
 @requires_db
+def test_repair_releases_the_repair_lock_on_a_pooled_server_connection(
+    scratch_schema: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _leave_invalid_index(scratch_schema, HEALTH_TABLE, HEALTH_INDEX, HEALTH_INDEX_COLUMNS)
+    pooled: Final[list[psycopg.Connection[tuple[str, str, str]]]] = []  # mutable-ok: collects what the repair opens
+
+    def connect(conninfo: str, **kwargs: object) -> psycopg.Connection[tuple[str, str, str]]:
+        pooled.append(_PooledServerConnection.connect(conninfo, **kwargs))
+        return pooled[-1]
+
+    monkeypatch.setattr(psycopg, "connect", connect)
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+
+    assert len(pooled) == 1
+    try:
+        held: Final = (
+            pooled[0]
+            .execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()")
+            .fetchone()
+        )
+    finally:
+        psycopg.Connection.close(pooled[0])
+    assert held == (0,)
+
+
+@requires_db
 def test_repair_leaves_partitioned_parent_indexes_alone(scratch_schema: str) -> None:
     with psycopg.connect(_base_url(), autocommit=True) as conn:
         conn.execute(f'CREATE TABLE "{scratch_schema}"."{PARTITIONED_TABLE}" (id INT) PARTITION BY RANGE (id)')
@@ -333,8 +360,6 @@ def test_repair_defaults_to_the_public_schema(monkeypatch: pytest.MonkeyPatch) -
     finally:
         with psycopg.connect(_base_url(), autocommit=True) as conn:
             conn.execute(f'DROP TABLE public."{table}"')
-
-
 
 
 @requires_db
