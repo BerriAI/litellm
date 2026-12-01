@@ -4,6 +4,7 @@ import os
 import subprocess
 from pathlib import Path
 from typing import Final
+from unittest.mock import Mock
 
 import pytest
 
@@ -96,7 +97,7 @@ def _stub_env(tmp_path, script_body):
 @pytest.mark.parametrize(
     ("cpus", "memory_gib", "expected"),
     [
-        (4, 15.6, 2),  # GitHub ubuntu-latest: four workers exhaust RAM and swap
+        pytest.param(4, 15.6, 2, id="github-ubuntu-latest-where-four-workers-exhaust-ram-and-swap"),
         (8, 31.0, 4),
         (4, 7.5, 1),
         (16, 2.0, 1),
@@ -131,16 +132,11 @@ def test_worker_count_is_sized_from_this_machines_cpus_and_memory() -> None:
 
 
 def test_run_basedpyright_passes_the_sized_worker_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    commands: Final[list[list[str]]] = []
-
-    def record(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-        commands.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", record)
+    run: Final = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="{}", stderr=""))
+    monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(gate, "BASEDPYRIGHT_THREADS", 3)
     gate.run_basedpyright(cwd=tmp_path, env_dir=tmp_path)
-    [argv] = commands
+    argv: Final[list[str]] = run.call_args.args[0]
     assert argv[argv.index("--threads") + 1] == "3"
 
 
