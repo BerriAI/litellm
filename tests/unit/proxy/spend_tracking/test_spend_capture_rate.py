@@ -195,6 +195,33 @@ async def test_check_leaves_out_the_unsettled_days_and_alerts_over_the_upper_thr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "alerts"),
+    [({}, 1), ({"upper_threshold": None}, 0), ({"upper_threshold": 1.3}, 0)],
+    ids=["default", "off", "raised"],
+)
+async def test_check_alerts_over_110_percent_unless_the_upper_threshold_is_off_or_raised(
+    monkeypatch, configured, alerts
+):
+    monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
+    api = _FakeCostsApi(_page(_bucket("2026-09-20", 100.0)))
+    alert = AsyncMock()
+
+    (report,) = await run_spend_capture_rate_check(
+        _fake_prisma([{"date": "2026-09-20", "spend": 120.0}]),
+        SpendCaptureRateCheckSettings.model_validate({"lookback_days": 1, **configured}),
+        alert=alert,
+        publish=MagicMock(),
+        today=date(2026, 9, 23),
+        http_get=api,
+    )
+
+    assert isinstance(report, CaptureRateReport)
+    assert report.capture_rate == 1.2
+    assert alert.await_count == alerts, alert.await_args_list
+
+
+@pytest.mark.asyncio
 async def test_check_reads_the_closed_window_before_today_and_publishes_the_rate(monkeypatch):
     monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
     api = _FakeCostsApi(_page(_bucket("2026-09-21", 100.0), _bucket("2026-09-22", 100.0)))

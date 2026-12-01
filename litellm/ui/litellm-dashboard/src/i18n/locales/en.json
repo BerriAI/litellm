@@ -16811,7 +16811,6 @@
       "start": "First UTC day",
       "threshold": "Alert under (ratio)",
       "upper": "Alert over (ratio)",
-      "upperPlaceholder": "Off",
       "window": "Range",
       "customWindow": "Custom",
       "lastDays_one": "Last {{count}} day",

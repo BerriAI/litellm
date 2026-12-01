@@ -51234,9 +51234,10 @@ export interface components {
             threshold: number;
             /**
              * Upper Threshold
-             * @description Also alert when the rate is over this; unset never alerts on a rate above 1.0
+             * @description Also alert when the rate is over this; null never alerts on a rate above 1.0
+             * @default 1.1
              */
-            upper_threshold?: number | null;
+            upper_threshold: number | null;
         };
         /** SpendLogsMetadataFields */
         SpendLogsMetadataFields: {
@@ -82403,8 +82404,8 @@ export interface operations {
                 provider?: "openai" | "bedrock" | "azure";
                 /** @description Ratio under which the report flags below_threshold */
                 threshold?: number;
-                /** @description Ratio over which the report flags above_threshold; omit to never flag it */
-                upper_threshold?: number | null;
+                /** @description Ratio over which the report flags above_threshold */
+                upper_threshold?: number;
                 /** @description Scope the OpenAI bill to these project ids; omit to compare against the whole organization. Captured spend is never scoped, so pass every project LiteLLM's OpenAI keys belong to */
                 project_ids?: string[] | null;
             };
