@@ -359,3 +359,89 @@ async fn evidence_must_be_a_bounded_object_and_exactly_one_decision() {
     })
     .await;
 }
+
+/// Makes every insert of a `billing.resolve` audit row fail, or lifts that again.
+async fn audit_failure(l: &Ledger, on: bool) {
+    if on {
+        sqlx::query!(
+            r#"DO $do$ BEGIN
+                 EXECUTE 'CREATE FUNCTION fail_billing_resolve_audit() RETURNS trigger
+                          LANGUAGE plpgsql AS $f$ BEGIN
+                            IF NEW.action = ''billing.resolve'' THEN
+                              RAISE EXCEPTION ''injected audit failure'';
+                            END IF;
+                            RETURN NEW;
+                          END $f$';
+                 EXECUTE 'CREATE TRIGGER fail_billing_resolve_audit BEFORE INSERT ON audit_log
+                          FOR EACH ROW EXECUTE FUNCTION fail_billing_resolve_audit()';
+               END $do$"#
+        )
+        .execute(&l.pool)
+        .await
+        .unwrap();
+    } else {
+        sqlx::query!(
+            r#"DO $do$ BEGIN
+                 EXECUTE 'DROP TRIGGER fail_billing_resolve_audit ON audit_log';
+                 EXECUTE 'DROP FUNCTION fail_billing_resolve_audit()';
+               END $do$"#
+        )
+        .execute(&l.pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn failed_audit_write_rolls_the_settlement_back() {
+    bounded(async {
+        let l = Ledger::open("billing_ops_audit_atomic", 2).await;
+        let ops = admin(&l);
+        let actor = billing_admin(&l);
+        let op = operation(&l, true).await;
+        let (req, raw) = request(Some("0.20"), json!({"ticket": "BILL-1"}));
+        audit_failure(&l, true).await;
+        let failed = ops
+            .resolve(&actor, &op.to_string(), req.clone(), "atomic", &raw)
+            .await
+            .unwrap_err();
+        assert_eq!(failed, AdminFailure::Persistence);
+        assert_eq!(
+            l.state(op).await,
+            "uncertain",
+            "the operation was not settled"
+        );
+        assert_eq!(
+            team_account(&l).await,
+            (dec("0.50"), dec("0")),
+            "the hold is kept"
+        );
+        let resolutions =
+            sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM billing_resolutions"#)
+                .fetch_one(&l.pool)
+                .await
+                .unwrap();
+        let events = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM spend_events WHERE status = 'resolved'"#
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        let records = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM idempotency_keys WHERE key = 'atomic'"#
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!((resolutions, events, records), (0, 0, 0));
+        // The lifted failure lets the very same request through: its key was never consumed.
+        audit_failure(&l, false).await;
+        let done = ops
+            .resolve(&actor, &op.to_string(), req, "atomic", &raw)
+            .await
+            .unwrap();
+        assert!(!done.replayed);
+        assert_eq!(l.state(op).await, "settled");
+    })
+    .await;
+}

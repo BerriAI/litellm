@@ -3,9 +3,11 @@
 
 use std::future::Future;
 
-use litellm_domain::ids::{OperationId, OrgId};
+use litellm_domain::ids::{OperationId, OrgId, UserId};
 use litellm_domain::money::Money;
 
+use crate::billing::{BillingError, Lease, SettleOutcome};
+use crate::idempotency::IdempotencyKey;
 use crate::tenancy::{AuditEntry, TenancyError};
 
 /// One `billing_operations` row, as much as a reviewer needs.
@@ -68,20 +70,70 @@ pub trait BillingOpsRepo: Send + Sync {
         id: OperationId,
     ) -> impl Future<Output = Result<Option<OperationView>, TenancyError>> + Send;
 
-    /// The audit row of a manual resolution (`billing.resolve`), stored with the evidence that was
-    /// already redacted.
-    fn record_resolution_audit(
-        &self,
-        audit: &AuditEntry,
-        id: OperationId,
-        org: OrgId,
-        details: &serde_json::Value,
-    ) -> impl Future<Output = Result<(), TenancyError>> + Send;
-
     /// The checks of the UTC days `[from, to)`, newest day first.
     fn capture_checks(
         &self,
         from: &str,
         to: &str,
     ) -> impl Future<Output = Result<Vec<CaptureCheck>, TenancyError>> + Send;
+}
+
+/// What a manual resolution writes beside the settlement, all in the settlement's transaction:
+/// the idempotency record and the audit row `billing.resolve`. A failed write of either rolls
+/// the settlement back.
+#[derive(Debug, Clone)]
+pub struct ResolveRecord<'a> {
+    pub idem: &'a IdempotencyKey,
+    pub audit: &'a AuditEntry,
+    pub org: OrgId,
+    /// `settled` or `not_executed`.
+    pub decision: &'static str,
+    /// An object without secrets: the evidence is already redacted.
+    pub details: &'a serde_json::Value,
+}
+
+/// How a transactional resolution ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResolveOutcome {
+    /// Settled, audited and the idempotency record finished; `body` is what the request answers
+    /// and what a retry will answer.
+    Done {
+        outcome: SettleOutcome,
+        body: serde_json::Value,
+    },
+    /// The same request already finished: nothing was settled again.
+    Replay { body: serde_json::Value },
+    /// The key was used with a different request.
+    Mismatch,
+    /// A request with this key has not finished.
+    InProgress,
+}
+
+/// The answer of a resolution: stored in the idempotency record and replayed.
+pub fn resolution_body(
+    op: OperationId,
+    decision: &str,
+    state: litellm_domain::billing::BillingOpState,
+    amount: Option<Money>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": op.to_string(),
+        "decision": decision,
+        "state": state.name(),
+        "amount": amount.map(|m| m.amount().to_string()),
+    })
+}
+
+/// The manual resolution of an uncertain operation that commits its audit row and idempotency
+/// record with the settlement.
+pub trait AuditedResolver: Send + Sync {
+    fn resolve_audited(
+        &self,
+        op: OperationId,
+        lease: Lease,
+        verified: Option<Money>,
+        evidence: serde_json::Value,
+        actor: UserId,
+        record: &ResolveRecord<'_>,
+    ) -> impl Future<Output = Result<ResolveOutcome, BillingError>> + Send;
 }

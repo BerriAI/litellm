@@ -33,7 +33,7 @@ use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{
     AdmissionBatch, AdmitEffect, Attribution, BillingError, BillingRepo, BudgetScope, EventMeta,
-    OperationSpec, PeriodAnchor, SettleItem, SettleOutcome,
+    Lease, OperationSpec, PeriodAnchor, SettleItem, SettleOutcome,
 };
 
 use crate::auth::Principal;
@@ -296,8 +296,7 @@ impl<R: BillingRepo> ManualResolution<R> {
         verified: Money,
         evidence: serde_json::Value,
     ) -> Result<SettleOutcome, BillingError> {
-        let user = self.authorize_resolution(actor, op).await?;
-        let lease = self.repo.take_over(op, self.instance).await?;
+        let (user, lease) = self.prepare(actor, op).await?;
         self.repo.resolve(op, lease, verified, evidence, user).await
     }
 
@@ -309,11 +308,27 @@ impl<R: BillingRepo> ManualResolution<R> {
         op: OperationId,
         evidence: serde_json::Value,
     ) -> Result<SettleOutcome, BillingError> {
-        let user = self.authorize_resolution(actor, op).await?;
-        let lease = self.repo.take_over(op, self.instance).await?;
+        let (user, lease) = self.prepare(actor, op).await?;
         self.repo
             .resolve_not_executed(op, lease, evidence, user)
             .await
+    }
+
+    /// The ledger this resolution runs on.
+    pub fn repo(&self) -> &R {
+        &self.repo
+    }
+
+    /// Authorizes `actor` for `op` and takes its lease over: the resolver's user and the lease
+    /// the resolution must present.
+    pub async fn prepare(
+        &self,
+        actor: &Subject,
+        op: OperationId,
+    ) -> Result<(UserId, Lease), BillingError> {
+        let user = self.authorize_resolution(actor, op).await?;
+        let lease = self.repo.take_over(op, self.instance).await?;
+        Ok((user, lease))
     }
 
     /// The user recorded as the resolver, once `actor` may resolve `op`. The target is built

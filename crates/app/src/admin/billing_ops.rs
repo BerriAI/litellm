@@ -9,10 +9,12 @@ use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::{Action, AdminResource, Decision, Subject, Target, authorize};
 use litellm_domain::ids::{EventId, OperationId, OrgId};
 use litellm_domain::money::Money;
-use litellm_ports::billing::{BillingError, BillingRepo, SettleOutcome};
-use litellm_ports::billing_ops::{BillingOpsRepo, OperationFilter};
+use litellm_ports::billing::{BillingError, BillingRepo};
+use litellm_ports::billing_ops::{
+    AuditedResolver, BillingOpsRepo, OperationFilter, ResolveOutcome, ResolveRecord,
+};
 use litellm_ports::clock::IdGen;
-use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey, IdempotencyLedger, principal_id};
+use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo, principal_id};
 use litellm_ports::tenancy::Actor;
 use litellm_util::redaction::{REDACTED, SecretRedactor};
 use rust_decimal::Decimal;
@@ -131,32 +133,32 @@ fn billing_failure(error: BillingError) -> AdminFailure {
     }
 }
 
-pub struct BillingOpsAdmin<O, B, L, G> {
+pub struct BillingOpsAdmin<O, B, I, G> {
     reads: O,
     resolution: ManualResolution<B>,
-    ledger: L,
+    idem: I,
     ids: G,
     redactor: SecretRedactor,
 }
 
-impl<O, B, L, G> BillingOpsAdmin<O, B, L, G>
+impl<O, B, I, G> BillingOpsAdmin<O, B, I, G>
 where
     O: BillingOpsRepo,
-    B: BillingRepo,
-    L: IdempotencyLedger,
+    B: BillingRepo + AuditedResolver,
+    I: IdempotencyRepo,
     G: IdGen,
 {
     pub fn new(
         reads: O,
         resolution: ManualResolution<B>,
-        ledger: L,
+        idem: I,
         ids: G,
         redactor: SecretRedactor,
     ) -> Self {
         BillingOpsAdmin {
             reads,
             resolution,
-            ledger,
+            idem,
             ids,
             redactor,
         }
@@ -289,63 +291,69 @@ where
             key: idem_key.to_owned(),
             request_sha256: request_digest("billing-resolve", Some(id), raw),
         };
-        match self.ledger.begin(&slot).await.map_err(|error| {
-            tracing::error!(%error, "the idempotency claim of a resolution failed");
+        // A retry of a finished request answers before anything is taken over: the operation is
+        // already settled, so a take-over would refuse it.
+        match self.idem.lookup(&slot).await.map_err(|error| {
+            tracing::error!(%error, "the idempotency lookup of a resolution failed");
             AdminFailure::Persistence
         })? {
-            IdemOutcome::Mismatch => return Err(AdminFailure::IdempotencyMismatch),
-            IdemOutcome::Replay {
-                body: Some(body), ..
+            IdemState::Mismatch => return Err(AdminFailure::IdempotencyMismatch),
+            IdemState::InFlightOrCompleted {
+                response: Some(response),
+                ..
             } => {
-                return Ok(Resolved {
-                    body,
-                    replayed: true,
-                });
-            }
-            IdemOutcome::Replay { body: None, .. } => {
+                if let Some(body) = response.get("body").filter(|b| !b.is_null()) {
+                    return Ok(Resolved {
+                        body: body.clone(),
+                        replayed: true,
+                    });
+                }
                 return Err(AdminFailure::IdempotencyInProgress);
             }
-            IdemOutcome::Fresh => {}
+            IdemState::InFlightOrCompleted { response: None, .. } | IdemState::New => {}
         }
-        let outcome = match verified {
-            Some(amount) => {
-                self.resolution
-                    .resolve_as(&actor.subject, op, amount, evidence.clone())
-                    .await
-            }
-            None => {
-                self.resolution
-                    .resolve_not_executed_as(&actor.subject, op, evidence.clone())
-                    .await
-            }
+        let (user, lease) = self
+            .resolution
+            .prepare(&actor.subject, op)
+            .await
+            .map_err(billing_failure)?;
+        let decision = if verified.is_some() {
+            "settled"
+        } else {
+            "not_executed"
         };
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                if let Err(abandon) = self.ledger.abandon(&slot).await {
-                    tracing::error!(%abandon, "the idempotency slot of a failed resolution stayed taken");
-                }
-                return Err(billing_failure(error));
-            }
-        };
-        let (state, amount) = match outcome {
-            SettleOutcome::Applied { state, amount } => (state, Some(amount)),
-            SettleOutcome::Existing { state, amount } => (state, amount),
-        };
-        let body = json!({
-            "id": view.id.to_string(),
-            "decision": if verified.is_some() { "settled" } else { "not_executed" },
-            "state": state.name(),
-            "amount": amount.map(|m| m.amount().to_string()),
+        let details = json!({
+            "decision": decision,
+            "verified_amount": verified.map(|m| m.amount().to_string()),
+            "evidence": evidence,
         });
-        self.audit(actor, &view, verified, &evidence).await;
-        if let Err(error) = self.ledger.complete(&slot, 200, &body).await {
-            tracing::error!(%error, "the idempotency record of a resolution was not completed");
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        let record = ResolveRecord {
+            idem: &slot,
+            audit: &audit,
+            org: view.org,
+            decision,
+            details: &details,
+        };
+        // The settlement, the audit row and the idempotency record commit together.
+        let outcome = self
+            .resolution
+            .repo()
+            .resolve_audited(op, lease, verified, evidence.clone(), user, &record)
+            .await
+            .map_err(billing_failure)?;
+        match outcome {
+            ResolveOutcome::Done { body, .. } => Ok(Resolved {
+                body,
+                replayed: false,
+            }),
+            ResolveOutcome::Replay { body } => Ok(Resolved {
+                body,
+                replayed: true,
+            }),
+            ResolveOutcome::Mismatch => Err(AdminFailure::IdempotencyMismatch),
+            ResolveOutcome::InProgress => Err(AdminFailure::IdempotencyInProgress),
         }
-        Ok(Resolved {
-            body,
-            replayed: false,
-        })
     }
 
     fn verified(&self, req: &ResolveRequest) -> Result<Option<Money>, AdminFailure> {
@@ -368,30 +376,6 @@ where
                 "verified_amount",
                 "give either `verified_amount` or `not_executed: true`",
             )),
-        }
-    }
-
-    /// The `billing.resolve` audit row. The operation is already settled, so a failure here is
-    /// logged at ERROR and does not undo it.
-    async fn audit(
-        &self,
-        actor: &Actor,
-        view: &OperationView,
-        verified: Option<Money>,
-        evidence: &Value,
-    ) {
-        let entry = audit_entry(actor, EventId::new(self.ids.ulid()));
-        let details = json!({
-            "decision": if verified.is_some() { "settled" } else { "not_executed" },
-            "verified_amount": verified.map(|m| m.amount().to_string()),
-            "evidence": evidence,
-        });
-        if let Err(error) = self
-            .reads
-            .record_resolution_audit(&entry, view.id, view.org, &details)
-            .await
-        {
-            tracing::error!(%error, operation = %view.id, "the audit row of a billing resolution was not written");
         }
     }
 }
@@ -427,11 +411,11 @@ pub trait BillingOpsFlows: Send + Sync + 'static {
     ) -> impl std::future::Future<Output = Result<Vec<CaptureCheck>, AdminFailure>> + Send;
 }
 
-impl<O, B, L, G> BillingOpsFlows for BillingOpsAdmin<O, B, L, G>
+impl<O, B, I, G> BillingOpsFlows for BillingOpsAdmin<O, B, I, G>
 where
     O: BillingOpsRepo + 'static,
-    B: BillingRepo + 'static,
-    L: IdempotencyLedger + 'static,
+    B: BillingRepo + AuditedResolver + 'static,
+    I: IdempotencyRepo + 'static,
     G: IdGen + 'static,
 {
     async fn list(&self, actor: &Actor, req: ListRequest) -> Result<OperationPage, AdminFailure> {
