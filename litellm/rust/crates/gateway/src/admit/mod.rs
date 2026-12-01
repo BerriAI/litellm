@@ -5,10 +5,12 @@
 //! of checks in `checks`. This is the only part that does IO: it authenticates the caller before
 //! the `CALLER` stage, reads the body with `body` before the `BODY` stage, or before it
 //! authenticates when the caller presents a JWT, and reads the end user the body names once every
-//! check has passed.
+//! check has passed. A body that names a model id listed for Claude Code is read as naming the route
+//! the id stands for, so authentication, every check and the native call see that route.
 
 mod body;
 mod checks;
+mod claude_code;
 
 use std::{future::Future, sync::Arc};
 
@@ -23,9 +25,9 @@ use serde_json::Value;
 
 use crate::{
     AppState, Gateway, McpServers, StoredConfig,
-    callbacks::{budgets, parallel_request_limiter},
+    callbacks::{budgets, parallel_request_limiter, registration},
     host::{self, NativeHost, NativeRows, auth::AuthStore},
-    middleware::{body_limit, request_allowlist},
+    middleware::{body_limit, request_allowlist, root_path},
 };
 use checks::Fields;
 pub use checks::Reason;
@@ -208,6 +210,18 @@ impl Admit {
         }
     }
 
+    /// Whether `request` is a scrape of the `/metrics` the Rust app mounts when the config
+    /// registers the Prometheus logger, matched on the path without its root path, as the app
+    /// routes it.
+    fn is_scrape(&self, request: &Parts) -> bool {
+        request.method == axum::http::Method::GET
+            && registration::PROMETHEUS.named(&self.config) > 0
+            && matches!(
+                root_path::Settings::from_environment(&self.environment).route(request.uri.path()),
+                "/metrics" | "/metrics/"
+            )
+    }
+
     /// A caller whose model lists do not reach the model it asks for goes to Python, which
     /// answers the refusal itself. The native route asks the same question of the same router,
     /// and the auth core answers both.
@@ -298,6 +312,24 @@ impl Admit {
         }))
     }
 
+    /// [`body::parsed`], with a Claude Code model id read as the route it stands for.
+    async fn fields(&self, parts: &Parts, body: Body, limit: usize) -> (Body, Option<Fields>) {
+        let (body, fields) = body::parsed(parts, body, limit).await;
+        let Some(mut fields) = fields else {
+            return (body, None);
+        };
+        let route = fields
+            .get("model")
+            .and_then(Value::as_str)
+            .and_then(|model| {
+                claude_code::convert_claude_code_name_to_litellm(&self.router.registry(), model)
+            });
+        if let Some(route) = route {
+            fields.insert("model".to_owned(), Value::String(route));
+        }
+        (body, Some(fields))
+    }
+
     /// The body is read only for a request that passes every other check, and parsed once: an
     /// admitted request carries it parsed, as the [`JsonObject`] the route takes. A refused request
     /// keeps the bytes the client sent and carries nothing more. A JWT is the one caller whose
@@ -309,12 +341,20 @@ impl Admit {
     /// leave out is admitted as sent, before its caller or body is read, as Python refuses it before
     /// it reads either, and `middleware::request_allowlist` refuses it in the native app. A sign-in the
     /// caller's user owes is made last, so a request any check sends to Python has written nothing here.
+    /// A scrape of `/metrics` is put to the `SCRAPE` checks alone and admitted as sent, since the
+    /// metrics app checks its allowlists and credential itself and reads no body.
     pub async fn admit(
         self: Arc<Self>,
         request: Request,
     ) -> Result<Request, (Box<Request>, Reason)> {
         let (mut parts, body) = request.into_parts();
         let rust_decisions = parts.extensions.remove::<RustDecisionRoutes>().is_some();
+        if self.is_scrape(&parts) {
+            return match checks::SCRAPE.iter().find_map(|check| check(&self, &parts)) {
+                Some(reason) => Err(refused(parts, body, reason)),
+                None => Ok(Request::from_parts(parts, body)),
+            };
+        }
         let head = if rust_decisions {
             checks::HEAD_NATIVE
         } else {
@@ -335,7 +375,10 @@ impl Admit {
         }
         let body_first = self.auth.reads_model(&parts);
         let (body, read_first) = match body_first {
-            true => body::parsed(&parts, body, self.unauthenticated_body_limit).await,
+            true => {
+                self.fields(&parts, body, self.unauthenticated_body_limit)
+                    .await
+            }
             false => (body, None),
         };
         let model = read_first.as_ref().map_or(Model::Unread, named);
@@ -348,7 +391,7 @@ impl Admit {
         }
         let (body, fields) = match read_first {
             Some(fields) => (body, Some(fields)),
-            None => body::parsed(&parts, body, MAX_BODY_BYTES).await,
+            None => self.fields(&parts, body, MAX_BODY_BYTES).await,
         };
         let Some(mut fields) = fields else {
             return Err(refused(
@@ -438,6 +481,94 @@ mod tests {
             ("gpt".to_owned(), Ok(LlmProviders::Openai)),
         ];
         Arc::new(Admit::over(&config, deployed))
+    }
+
+    /// The answer `admit` gives a request, `None` when it is admitted.
+    async fn refusal(admit: Admit, request: Request) -> Option<Reason> {
+        Arc::new(admit)
+            .admit(request)
+            .await
+            .err()
+            .map(|(_, reason)| reason)
+    }
+
+    fn scraping(yaml: &str, server_root_path: &str, upstream: Option<&str>) -> Admit {
+        let config = Config::from_yaml(yaml).unwrap();
+        Admit {
+            environment: Environment {
+                server_root_path: server_root_path.to_owned(),
+                litellm_forward_upstream: upstream.map(str::to_owned),
+                ..Environment::default()
+            },
+            ..Admit::over(&config, Vec::new())
+        }
+    }
+
+    const LOGGED: &str = "litellm_settings:\n  callbacks: [prometheus]\ngeneral_settings:\n  master_key: gateway-key\n";
+    const UNLOGGED: &str = "general_settings:\n  master_key: gateway-key\n";
+    const UNHONORED: &str = "litellm_settings:\n  callbacks: [prometheus]\n  success_callback: [langfuse]\ngeneral_settings:\n  master_key: gateway-key\n";
+    const ADDRESSES: &str = "litellm_settings:\n  callbacks: [prometheus]\ngeneral_settings:\n  master_key: gateway-key\n  allowed_ips: [10.0.0.1]\n";
+    const OPEN_ADDRESSES: &str = "litellm_settings:\n  callbacks: [prometheus]\n  require_auth_for_metrics_endpoint: false\ngeneral_settings:\n  master_key: gateway-key\n  allowed_ips: [10.0.0.1]\n";
+    const PYTHON: Option<&str> = Some("http://python:4000");
+
+    #[rstest]
+    #[case::bare(LOGGED, "", "/metrics", None, None)]
+    #[case::trailing_slash(LOGGED, "", "/metrics/", None, None)]
+    #[case::under_the_root_path(LOGGED, "/api", "/api/metrics/", None, None)]
+    #[case::root_path_without_it(LOGGED, "/api", "/metrics", None, None)]
+    #[case::in_front_of_python(
+        LOGGED,
+        "",
+        "/metrics/",
+        PYTHON,
+        Some(Reason::new(Refused::Route, "/metrics"))
+    )]
+    #[case::without_the_logger(
+        UNLOGGED,
+        "",
+        "/metrics/",
+        None,
+        Some(Reason::new(Refused::Route, "unserved_route"))
+    )]
+    #[case::with_a_setting_the_gateway_does_not_honor(
+        UNHONORED,
+        "",
+        "/metrics/",
+        None,
+        Some(Reason::new(Refused::Settings, "litellm_settings.success_callback"))
+    )]
+    #[tokio::test]
+    async fn a_scrape_is_admitted_standalone_when_the_logger_is_registered(
+        #[case] yaml: &str,
+        #[case] server_root_path: &str,
+        #[case] path: &str,
+        #[case] upstream: Option<&str>,
+        #[case] expected: Option<Reason>,
+    ) {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        assert_eq!(
+            refusal(scraping(yaml, server_root_path, upstream), request).await,
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::checked_by_address(
+        ADDRESSES,
+        Some(Reason::new(Refused::Headers, "general_settings.allowed_ips"))
+    )]
+    #[case::not_authenticated(OPEN_ADDRESSES, None)]
+    #[case::no_address_allowlist(LOGGED, None)]
+    #[tokio::test]
+    async fn a_scrape_forwarded_for_a_client_is_left_to_python_when_its_address_is_checked(
+        #[case] yaml: &str,
+        #[case] expected: Option<Reason>,
+    ) {
+        let request = Request::get("/metrics/")
+            .header("x-forwarded-for", "10.0.0.1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(refusal(scraping(yaml, "", None), request).await, expected);
     }
 
     const VIRTUAL_KEY: (&str, &str) = ("authorization", "Bearer sk-virtual");

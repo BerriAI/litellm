@@ -14,7 +14,9 @@ use litellm_host::{
     lifecycle::{CallEvent, ExecutionEvent, FailureOrigin, Timing, epoch_seconds},
     machine::{HostFailure, Machine, MachineStep},
     observation::ObservationSender,
-    protocol::{HostRequest, InterceptRequest, Protocol, Reply, StreamDelivery, UnobservedTail},
+    protocol::{
+        HostRequest, InterceptRequest, Offered, Protocol, Reply, StreamDelivery, UnobservedTail,
+    },
 };
 
 use crate::PythonHostCalls;
@@ -333,6 +335,10 @@ where
                 reply.send(Ok(()));
                 Ok(())
             }
+            HostRequest::Stream(StreamDelivery::Offer(head, chunks, reply)) => {
+                reply.send(Offered::Declined(head, chunks));
+                Ok(())
+            }
             HostRequest::Stream(StreamDelivery::Open(head, reply)) => {
                 self.streaming = true;
                 self.drains = ProtocolOf::<H>::detached_drain(&head).is_some();
@@ -411,7 +417,9 @@ where
         self.parts().observation.ended_at = Some(epoch_seconds());
         let response = match completion {
             HostedCompletion::Complete(response) => response,
-            HostedCompletion::StreamEnded | HostedCompletion::Detached => {
+            HostedCompletion::StreamEnded
+            | HostedCompletion::Detached
+            | HostedCompletion::HandedOver => {
                 let none = Python::attach(|py| py.None());
                 let succeeded = self.succeeded(none).await;
                 let cancelled = self.parts().interrupted.take();

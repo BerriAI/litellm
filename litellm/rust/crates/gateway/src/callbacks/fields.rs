@@ -28,7 +28,6 @@ use super::{
     parallel_request_limiter::{MASTER_KEY_ALIAS, PROXY_ADMIN_NAME},
     payloads::Logged,
     spend_log_input::{self, Served},
-    standard_logging::deployment_provider,
 };
 use crate::host::NativeRows;
 
@@ -190,7 +189,7 @@ fn deployment(entries: &CallState) -> Option<&litellm_router_core::Deployment> {
 /// The provider the served deployment was called through, as Python's `custom_llm_provider`
 /// names it.
 fn provider(entries: &CallState) -> Option<String> {
-    deployment(entries).and_then(deployment_provider)
+    deployment(entries)?.served().provider.map(str::to_owned)
 }
 
 fn id(label: Option<&Label>) -> Option<Scalar> {
@@ -240,6 +239,9 @@ fn logged_key_identity(entries: &CallState) -> LoggedKeyIdentity {
     }
 }
 
+/// The deployment that served the call, with the model the request named as the
+/// `original_model_group` the router stamps on the request's metadata before it routes, which a
+/// fallback keeps while it serves another group.
 fn served_deployment(entries: &CallState) -> Option<Deployment> {
     let deployment = deployment(entries)?;
     let rate = |name: &str| match deployment.raw_params.get(name)? {
@@ -260,6 +262,7 @@ fn served_deployment(entries: &CallState) -> Option<Deployment> {
         provider: provider(entries).map(Scalar::from),
         tpm: rate("tpm"),
         rpm: rate("rpm"),
+        original_model_group: entries.model().map(str::to_owned),
         params_present: Some(true),
         ..Deployment::default()
     })
@@ -348,6 +351,9 @@ fn read(entries: &CallState, field: Field) -> Option<Value> {
         Field::RateLimitStatuses => entries.rate_limit_statuses.clone(),
         Field::ResponseHeaders => Some(Value::Object(entries.response_headers().clone())),
         Field::Outcome => record(outcome(entries.ended()?)),
+        Field::Error => entries
+            .error_response()
+            .map(|error| serde_json::json!({ "status_code": error.status })),
         Field::Usage => record(usage(entries.served()?.charge.usage.as_ref()?)),
         Field::KeyIdentity => record(key_identity(&entries.charged)),
         Field::LoggedKeyIdentity => record(logged_key_identity(entries)),

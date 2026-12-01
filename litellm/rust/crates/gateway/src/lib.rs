@@ -28,6 +28,7 @@ pub use callbacks::{
     flushing::FlushSupervisor,
     model_capacity::{self, ModelCapacity},
     parallel_request_limiter::{self, KeyLimiter},
+    prometheus::{self, Metrics},
     spend_log::{SpendLog, SpendLogs},
     standard_logging,
 };
@@ -52,6 +53,7 @@ use std::{path::Path, sync::Arc};
 use axum::Router;
 
 use litellm_config::{Config, Environment};
+use litellm_cost::adjust::{CostConfig, Discounts};
 use litellm_env::{Lookup, ProcessEnvironment};
 use litellm_gateway_inference::RoutingCache;
 use litellm_http::{
@@ -125,6 +127,7 @@ pub async fn build_inference(
         counters,
         spend_log,
         &FlushSupervisor::default(),
+        None,
     )
     .await
 }
@@ -132,7 +135,8 @@ pub async fn build_inference(
 /// [`build_inference`] over the routing state and the limiters' counters a previous config's
 /// inference counted in, and its spend log callback, so a new config keeps its cooldowns, rate
 /// limit windows and queued spend logs. A batching callback this config registers is flushed by
-/// `flushes`, which keeps its sink for the next config that builds the same one.
+/// `flushes`, which keeps its sink for the next config that builds the same one. `metrics`, kept
+/// for the life of the process, records each call when the config names the Prometheus logger.
 #[expect(
     clippy::too_many_arguments,
     reason = "what a new config keeps of the previous one"
@@ -146,6 +150,7 @@ pub(crate) async fn inference_over(
     counters: Arc<RateLimits>,
     spend_log: Option<&SpendLog>,
     flushes: &FlushSupervisor,
+    metrics: Option<&Arc<Metrics>>,
 ) -> Result<Inference, Error> {
     let catalog = Catalog::parse(BUNDLED_REGISTRY)?.value;
     let router = boot::router(config).await?;
@@ -175,6 +180,11 @@ pub(crate) async fn inference_over(
                 )
             })
             .chain(s3_log.map(|s3_log| (litellm_callbacks_s3_log::NAME, s3_log)))
+            .chain(
+                metrics
+                    .filter(|_| callbacks::registration::PROMETHEUS.named(config) > 0)
+                    .map(|metrics| (prometheus::NAME, metrics.registered(router.clone()))),
+            )
             .collect(),
     );
     let callbacks = Callbacks::new(
@@ -200,7 +210,11 @@ pub(crate) async fn inference_over(
         &config.general_settings,
     ))
     .with_use_x_forwarded_for(config.general_settings.use_x_forwarded_for)
-    .with_max_base64_length_for_logging(variables.max_base64_length_for_logging);
+    .with_max_base64_length_for_logging(variables.max_base64_length_for_logging)
+    .with_cost_config(CostConfig {
+        discounts: Discounts::new(config.litellm_settings.cost_discount_config.iter().cloned()),
+        ..CostConfig::default()
+    });
     Ok(Inference {
         gateway: Arc::new(gateway),
         key_limiter,
@@ -254,7 +268,13 @@ pub fn router(state: AppState, config: &Config) -> Router {
         inference,
         middleware::request_allowlist::Settings::from_general(&config.general_settings),
     );
-    middleware::inference(inference).merge(health::router(state))
+    let metrics = (callbacks::registration::PROMETHEUS.named(config) > 0)
+        .then(|| prometheus::router(state.metrics.clone(), state.auth(config), config));
+    let app = middleware::inference(inference).merge(health::router(state));
+    match metrics {
+        Some(metrics) => app.merge(metrics),
+        None => app,
+    }
 }
 
 #[cfg(test)]
