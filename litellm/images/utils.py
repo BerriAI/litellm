@@ -142,6 +142,10 @@ class ImageEditRequestUtils:
         if additional_drop_params:
             for param in additional_drop_params:
                 filtered_optional_params.pop(param, None)
+        if filtered_optional_params.get("response_format") == image_edit_provider_config.get_native_response_format(
+            model
+        ):
+            filtered_optional_params.pop("response_format", None)
 
         unsupported_params: Final = [param for param in filtered_optional_params if param not in supported_params]
 

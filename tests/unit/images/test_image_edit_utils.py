@@ -755,3 +755,38 @@ class TestCustomLogger(CustomLogger):
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         self.standard_logging_payload = kwargs.get("standard_logging_object", None)
         pass
+
+
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model"),
+    [
+        ("gemini", "gemini-3.1-flash-image"),
+        ("vertex_ai", "gemini-3.1-flash-image"),
+        ("vertex_ai", "imagen-3.0-capability-001"),
+    ],
+)
+def test_image_edit_accepts_b64_json_from_providers_that_only_return_base64(
+    custom_llm_provider, model, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    provider_config = litellm.ProviderConfigManager.get_provider_image_edit_config(
+        model=model, provider=litellm.LlmProviders(custom_llm_provider)
+    )
+    assert provider_config is not None
+
+    with_b64_json = ImageEditRequestUtils.get_optional_params_image_edit(
+        model=model,
+        image_edit_provider_config=provider_config,
+        image_edit_optional_params={"n": 1, "response_format": "b64_json"},
+    )
+    without_response_format = ImageEditRequestUtils.get_optional_params_image_edit(
+        model=model, image_edit_provider_config=provider_config, image_edit_optional_params={"n": 1}
+    )
+    assert with_b64_json == without_response_format
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="response_format"):
+        ImageEditRequestUtils.get_optional_params_image_edit(
+            model=model,
+            image_edit_provider_config=provider_config,
+            image_edit_optional_params={"n": 1, "response_format": "url"},
+        )

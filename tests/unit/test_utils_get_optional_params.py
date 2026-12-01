@@ -1840,6 +1840,40 @@ def test_optional_params_image_gen_with_aspect_ratio():
     assert optional_params["aspect_ratio"] == "16:9"
 
 
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model"),
+    [
+        ("gemini", "gemini-3.1-flash-image"),
+        ("gemini", "imagen-4.0-generate-001"),
+        ("vertex_ai", "gemini-3.1-flash-image"),
+        ("vertex_ai", "imagen-4.0-generate-001"),
+    ],
+)
+def test_image_gen_accepts_b64_json_from_providers_that_only_return_base64(custom_llm_provider, model):
+    provider_config = litellm.ProviderConfigManager.get_provider_image_generation_config(
+        model=model, provider=litellm.LlmProviders(custom_llm_provider)
+    )
+    with_b64_json = get_optional_params_image_gen(
+        model=model,
+        n=2,
+        response_format="b64_json",
+        custom_llm_provider=custom_llm_provider,
+        provider_config=provider_config,
+    )
+    without_response_format = get_optional_params_image_gen(
+        model=model, n=2, custom_llm_provider=custom_llm_provider, provider_config=provider_config
+    )
+    assert with_b64_json == without_response_format
+
+    with pytest.raises(UnsupportedParamsError, match="response_format"):
+        get_optional_params_image_gen(
+            model=model,
+            response_format="url",
+            custom_llm_provider=custom_llm_provider,
+            provider_config=provider_config,
+        )
+
+
 def test_validate_openai_optional_params_stop_truncation():
     """
     Test that validate_openai_optional_params truncates stop sequences to 4 elements
