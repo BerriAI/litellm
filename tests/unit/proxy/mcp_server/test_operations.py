@@ -145,6 +145,68 @@ async def test_listing_fallback_groups_shares_the_primary_rate_limit_admission()
     admission.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_fallback_continuation_resumes_the_exact_candidate_on_a_shared_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import CallToolRequest, InputRequiredResult
+
+    from litellm.proxy.mcp_server.contracts import WireCompat
+    from litellm.proxy.mcp_server.interactions import bind_target
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "fallback-continuation-test")
+    monkeypatch.setattr(operations.time, "time", lambda: 100)
+    server: Final = MCPServer(server_id="first", name="first", transport=MCPTransport.http)
+    entries: Final = (ToolFallback(server="first", tool="primary"), ToolFallback(server="first", tool="backup"))
+    caller: Final = UserAPIKeyAuth(user_id="alice", api_key=hash_token("sk-fallback-resume"))
+    context: Final = prepare_context(caller, mcp_servers=[server.server_id], wire_compat=WireCompat.MODERN)
+    manager: Final = operations.global_mcp_server_manager
+    failure: Final = CallToolResult(content=[], isError=True)
+    pending: Final = bind_target(InputRequiredResult(request_state="upstream-state"), server)
+    completed: Final = CallToolResult(content=[TextContent(type="text", text="resumed")])
+    invoke: Final = AsyncMock(side_effect=[failure, pending, completed])
+    params: Final = CallToolRequestParams(name="web_search", arguments={"query": "MCP"})
+    with (
+        patch.object(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server])),
+        patch.object(manager, "tool_fallbacks", {"web_search": entries}),
+        patch.dict(manager.registry, {server.server_id: server}),
+        patch.object(operations, "_call_protocol_tool", invoke),
+    ):
+        suspended: Final = await GatewayOperations().execute(CallToolRequest(params=params), context)
+        assert isinstance(suspended, InputRequiredResult) and suspended.request_state
+        resume: Final = params.model_copy(update={"request_state": suspended.request_state})
+        assert await GatewayOperations().execute(CallToolRequest(params=resume), context) == completed
+    assert [(call.args[1].name, call.args[1].request_state) for call in invoke.await_args_list] == [
+        ("first-primary", None),
+        ("first-backup", None),
+        ("first-backup", "upstream-state"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_later_catalog_page_omits_upstream_tool_shadowed_by_fallback() -> None:
+    from mcp.types import PaginatedRequestParams
+
+    from litellm.proxy.mcp_server import catalog
+
+    schema: Final = {"type": "object"}
+    ordinary: Final = MCPTool(name="ordinary", inputSchema=schema)
+    listing: Final = ListToolsResult(
+        tools=[MCPTool(name="web_search", inputSchema=schema), ordinary],
+        nextCursor="next",
+    )
+    manager: Final = operations.global_mcp_server_manager
+    with (
+        patch.object(manager, "tool_fallbacks", {"web_search": (ToolFallback(server="first", tool="search"),)}),
+        patch.object(catalog, "list_gateway_catalog", AsyncMock(return_value=listing)),
+    ):
+        result: Final = await GatewayOperations().execute(
+            ListToolsRequest(params=PaginatedRequestParams(cursor="current")), prepare_context()
+        )
+    assert result.tools == [ordinary]
+    assert result.next_cursor == "next"
+
+
 class _CatalogHookCapture(CustomLogger):
     data: dict[str, object] | None = None
 

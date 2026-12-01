@@ -1684,6 +1684,9 @@ def consumes_caller_authorization(server: MCPServer) -> bool:
     )
 
 
+_consumes_caller_authorization: Final = consumes_caller_authorization
+
+
 _REGISTRY_DUMP_SECRET_FIELDS: Final = frozenset(
     {
         "authentication_token",

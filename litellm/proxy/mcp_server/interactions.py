@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, Valid
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.outbound_credentials.result import Error
 from litellm.proxy.mcp_server.state_tokens import StateTokenError, open_state, seal_state
+from litellm.proxy.mcp_server.tool_fallbacks import ToolFallback
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
@@ -58,6 +59,7 @@ class BoundInputRequiredResult(InputRequiredResult):
     target_id: str | None = Field(default=None, exclude=True)
     target_digest: str | None = Field(default=None, exclude=True)
     gateway_responses: InputResponses | None = Field(default=None, exclude=True)
+    fallback_candidate: ToolFallback | None = Field(default=None, exclude=True)
 
 
 class ContinuationState(BaseModel):
@@ -69,6 +71,7 @@ class ContinuationState(BaseModel):
     target_digest: str
     upstream_state: str | None
     gateway_responses: InputResponses | None = None
+    fallback_candidate: ToolFallback | None = None
     policy: Literal["repeatable"] = "repeatable"
     expires_at: int
     nonce: str
@@ -182,6 +185,7 @@ def seal_continuation(
         target_digest=result.target_digest,
         upstream_state=result.request_state,
         gateway_responses=result.gateway_responses,
+        fallback_candidate=result.fallback_candidate,
         expires_at=previous.expires_at if previous is not None else now + 600,
         nonce=previous.nonce if previous is not None else secrets.token_urlsafe(24),
     )

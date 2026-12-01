@@ -3664,8 +3664,8 @@ async def _execute_handle_list_tools(
             result: Final = await catalog.list(context, ListToolsRequest(params=params))
             assert isinstance(result, ListToolsResult)
             fallbacks: Final = await _list_fallback_tools(context) if params.cursor is None else ()
-        if fallbacks:
-            names: Final = frozenset(tool.name for tool in fallbacks)
+        names: Final = global_mcp_server_manager.tool_fallbacks.keys()
+        if names:
             return result.model_copy(
                 update={"tools": [*(tool for tool in result.tools if tool.name not in names), *fallbacks]}
             )
@@ -3793,27 +3793,33 @@ async def _call_fallback_tool(
     context: OperationContext,
     params: CallToolRequestParams,
     host_progress_callback: ProgressCallback | None,
+    continuation: ContinuationState | None = None,
 ) -> CallToolResult | InputRequiredResult:
     allowed: Final = await _get_allowed_mcp_servers(context.user_api_key_auth, context.mcp_servers, context.client_ip)
     targets: Final = tuple((entry, _fallback_server(entry, allowed)) for entry in entries)
     servers: Final = tuple(server for _, server in targets if server is not None)
-    arguments: Final = params.arguments or {}
+    if continuation is not None:
+        candidate: Final = continuation.fallback_candidate
+        resumed_server: Final = next(
+            (
+                target
+                for entry, target in targets
+                if entry == candidate and target is not None and target.server_id == continuation.target_id
+            ),
+            None,
+        )
+        if candidate is None or resumed_server is None:
+            raise MCPError(code=-32602, message="MCP continuation target changed; start a fresh request")
+        return await _invoke_fallback_candidate(
+            context, params, host_progress_callback, candidate, resumed_server, servers
+        )
     last_error: CallToolResult | None = None  # rebind-ok: retain last tool error
     last_exception: Exception | None = None  # rebind-ok: retain last retryable exception
     for entry, server in targets:
         if server is None:
             continue
-        target = params.model_copy(
-            update={
-                "name": add_server_prefix_to_name(entry.tool, get_server_prefix(server)),
-                "arguments": deepcopy(entry.map_arguments(arguments)),
-            }
-        )
-        token = virtual_tool_call.set(VirtualToolCall(params.name, arguments, server.server_id, entry))
         try:
-            result = await _call_protocol_tool(
-                _fallback_context(context, server, servers), target, host_progress_callback
-            )
+            result = await _invoke_fallback_candidate(context, params, host_progress_callback, entry, server, servers)
         except MCPToolPermissionDenied as exc:
             last_exception = exc
             continue
@@ -3822,8 +3828,6 @@ async def _call_fallback_tool(
                 raise
             last_exception = exc
             continue
-        finally:
-            virtual_tool_call.reset(token)
         if isinstance(result, InputRequiredResult) or not result.is_error:
             return result
         last_error = result
@@ -3834,6 +3838,33 @@ async def _call_fallback_tool(
     return CallToolResult(
         content=[TextContent(type="text", text="No MCP tool fallback could complete the call.")], is_error=True
     )
+
+
+async def _invoke_fallback_candidate(
+    context: OperationContext,
+    params: CallToolRequestParams,
+    host_progress_callback: ProgressCallback | None,
+    entry: ToolFallback,
+    server: MCPServer,
+    servers: Sequence[MCPServer],
+) -> CallToolResult | InputRequiredResult:
+    arguments: Final = params.arguments or {}
+    target: Final = params.model_copy(
+        update={
+            "name": add_server_prefix_to_name(entry.tool, get_server_prefix(server)),
+            "arguments": deepcopy(entry.map_arguments(arguments)),
+        }
+    )
+    token: Final = virtual_tool_call.set(VirtualToolCall(params.name, arguments, server.server_id, entry))
+    try:
+        result: Final = await _call_protocol_tool(
+            _fallback_context(context, server, servers), target, host_progress_callback
+        )
+    finally:
+        virtual_tool_call.reset(token)
+    if isinstance(result, BoundInputRequiredResult):
+        return result.model_copy(update={"fallback_candidate": entry})
+    return result
 
 
 async def _call_protocol_tool(
@@ -3897,7 +3928,10 @@ async def _call_protocol_tool(
 
 
 async def _execute_mcp_server_tool_call(
-    context: OperationContext, params: CallToolRequestParams, host_progress_callback: ProgressCallback | None = None
+    context: OperationContext,
+    params: CallToolRequestParams,
+    host_progress_callback: ProgressCallback | None = None,
+    continuation: ContinuationState | None = None,
 ) -> CallToolResult | InputRequiredResult:
     from mcp.types import CallToolResult
 
@@ -3941,7 +3975,7 @@ async def _execute_mcp_server_tool_call(
 
         entries: Final = global_mcp_server_manager.tool_fallbacks.get(params.name)
         if entries and not context.mcp_proxy_mode:
-            return await _call_fallback_tool(entries, context, params, host_progress_callback)
+            return await _call_fallback_tool(entries, context, params, host_progress_callback, continuation)
 
         return await _call_protocol_tool(context, params, host_progress_callback)
 
@@ -4311,15 +4345,27 @@ class GatewayOperations:
                 )
             }
         )
-        dispatch_context: Final = replace(context, mcp_servers=(state.target_id,)) if state is not None else context
-        result: Final = await self._execute(upstream, dispatch_context)
+        is_fallback_resume: Final = state is not None and state.fallback_candidate is not None
+        if is_fallback_resume:
+            if not isinstance(upstream, CallToolRequest):
+                raise MCPError(code=-32602, message="MCP continuation target changed; start a fresh request")
+            if context.mcp_proxy_mode or upstream.params.name not in global_mcp_server_manager.tool_fallbacks:
+                raise MCPError(code=-32602, message="MCP continuation target changed; start a fresh request")
+        dispatch_context: Final = (
+            replace(context, mcp_servers=(state.target_id,))
+            if state is not None and not is_fallback_resume
+            else context
+        )
+        result: Final = await self._execute(upstream, dispatch_context, continuation=state)
         if isinstance(result, BoundInputRequiredResult):
             return seal_continuation(result, operation, context, now=int(time.time()), previous=state)
         if isinstance(result, InputRequiredResult):
             raise MCPError(code=-32602, message="MCP continuation target is unavailable")
         return result
 
-    async def _execute(self, operation: GatewayOperation, context: OperationContext) -> GatewayResult:
+    async def _execute(
+        self, operation: GatewayOperation, context: OperationContext, *, continuation: ContinuationState | None = None
+    ) -> GatewayResult:
         match operation:
             case DiscoverRequest():
                 deadline: Final = time.monotonic() + MCP_TOOL_LISTING_TIMEOUT
@@ -4416,7 +4462,7 @@ class GatewayOperations:
                     context, params or PaginatedRequestParams(), self._host_progress_callback
                 )
             case CallToolRequest(params=params):
-                return await _execute_mcp_server_tool_call(context, params, self._host_progress_callback)
+                return await _execute_mcp_server_tool_call(context, params, self._host_progress_callback, continuation)
             case ListPromptsRequest(params=params):
                 return await _execute_list_prompts(
                     context, params or PaginatedRequestParams(), self._host_progress_callback
