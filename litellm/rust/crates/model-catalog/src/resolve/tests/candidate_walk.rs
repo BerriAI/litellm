@@ -345,13 +345,6 @@ fn a_custom_priced_deployment_row_comes_first_as_registered() {
     },
     RustRefusal::HiddenParams
 )]
-#[case::base_model_its_provider_cannot_price(
-    CallIdentity {
-        base_model: Some("claude-opus-9-9".to_owned()),
-        ..call("azure_ai", "prod-opus", "prod-opus")
-    },
-    RustRefusal::BaseModelProvider
-)]
 #[case::vertex_character_pricing(
     CallIdentity {
         custom_pricing: true,
@@ -370,6 +363,65 @@ fn calls_main_prices_another_way_are_deferred(
             rows: Vec::new(),
             then: AfterRows::Deferred(deferral),
         }
+    );
+}
+
+/// A table of anthropic rows: `claude-own-9` priced, `claude-served-9` priced, and no row for anything else
+fn anthropic_rows() -> Store<TestRows> {
+    let priced = || {
+        TestRow::new(
+            serde_json::from_value(
+                json!({"litellm_provider": "anthropic", "input_cost_per_token": 1e-6}),
+            )
+            .unwrap(),
+            BTreeSet::new(),
+        )
+    };
+    Store::new(TestRows(
+        [("claude-own-9", priced()), ("claude-served-9", priced())]
+            .into_iter()
+            .map(|(key, row)| (key.to_owned(), row))
+            .collect(),
+    ))
+}
+
+/// Python's `_base_model_pricing_provider` reroutes a call only when the base model's own provider's row has rates.
+/// A base model only another provider prices is left to Python, and so is a Bedrock ARN, which Python drops when the
+/// cost map does not price it. One no row prices falls through Python's candidate loop to the served model
+#[rstest]
+#[case::priced_only_by_its_own_provider("azure_ai", "claude-own-9", None)]
+#[case::priced_by_no_row("anthropic", "claude-unlisted-9", Some("claude-served-9"))]
+#[case::an_unpriced_bedrock_arn(
+    "anthropic",
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/unpriced",
+    None
+)]
+fn a_base_model_the_calls_provider_cannot_price(
+    #[case] provider: &str,
+    #[case] base_model: &str,
+    #[case] billed: Option<&str>,
+) {
+    let table = anthropic_rows();
+    let context = PricingContext {
+        rules: crate::CapabilityRules::default(),
+        names: names(&["anthropic", "azure_ai"]),
+        config: std::sync::Arc::default(),
+    };
+
+    let found = candidates(
+        &CostLookup::new(&table, &context),
+        &CallIdentity {
+            base_model: Some(base_model.to_owned()),
+            ..call(provider, "prod-claude", "claude-served-9")
+        },
+    );
+
+    assert_eq!(
+        (
+            found.rows.first().map(|tried| tried.row.key.as_str()),
+            found.then == AfterRows::Deferred(RustRefusal::BaseModelProvider),
+        ),
+        (billed, billed.is_none())
     );
 }
 

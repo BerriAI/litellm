@@ -506,6 +506,42 @@ def test_completion_cost_prices_rule_only_base_model_from_the_response_model(
     assert cost == pytest.approx(usage.prompt_tokens * 0.0000111 + usage.completion_tokens * 0.0000222)
 
 
+def test_completion_cost_bills_a_message_with_an_unlisted_base_model_at_the_served_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A base_model no cost map row prices leaves the candidate walk to the served model, as the Python loop does"""
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            "claude-served-9": {
+                "litellm_provider": "anthropic",
+                "mode": "chat",
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015,
+            }
+        },
+    )
+
+    cost: Final = completion_cost(
+        completion_response={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-served-9",
+            "content": [{"type": "text", "text": "hi"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 12, "output_tokens": 4},
+        },
+        model="claude-served-9",
+        custom_llm_provider="anthropic",
+        base_model="claude-unlisted-9",
+        call_type="anthropic_messages",
+    )
+
+    assert cost == pytest.approx(12 * 0.000003 + 4 * 0.000015)
+
+
 def _token_rates_cost(row: Mapping[str, object], usage: Usage) -> float:
     input_rate: Final = row["input_cost_per_token"]
     output_rate: Final = row["output_cost_per_token"]
