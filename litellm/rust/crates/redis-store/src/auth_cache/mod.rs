@@ -429,7 +429,7 @@ impl AuthCache {
     /// `UserApiKeyCache.async_delete_cache_keys` of wire keys. Both partitions drop every key
     /// before the first wait on Redis. A key deletes in one script with the write that voids its leases, all of them in one
     /// pipeline. Keys no generation can share a slot with go as `DualCache.async_delete_cache_keys`
-    /// per partition, split by `main`'s `is_user_key_cache_key` rule. Every part runs even when another fails.
+    /// per partition, split by Python's `is_user_key_cache_key` rule. Every part runs even when another fails.
     pub async fn delete(&self, keys: &[String]) -> Result<(), Error> {
         keys.iter().try_for_each(|key| self.delete_local(key))?;
         let Some(client) = self.redis.client() else {
@@ -542,7 +542,7 @@ fn new_generation() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// `is_user_key_cache_key`, which `main` split a raw eviction's `DEL`s by.
+/// `is_user_key_cache_key`, which Python split a raw eviction's `DEL`s by.
 fn is_user_key_cache_key(key: &str) -> bool {
     key.len() == 64
         && key

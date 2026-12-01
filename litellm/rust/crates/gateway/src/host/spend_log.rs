@@ -16,7 +16,7 @@ use std::sync::Arc;
 use futures_util::future::{BoxFuture, join_all};
 use litellm_callbacks::{HostCall, HostFault, HostReply};
 use litellm_callbacks_budgets::RowSpend;
-use litellm_callbacks_spend_logger::host::{
+use litellm_callbacks_spend_log::host::{
     AccountingContext, AfterCharge, AfterWrite, BatchAccounting, EnrichKeyIdentity,
     FailedTrackingAlert, IncrementSearchFreeTier, LoggedCost,
 };
@@ -288,7 +288,7 @@ impl Answers for RustSpendLogHost {
 mod tests {
     use litellm_callbacks::{ErasedCallback, Field, FieldSet, FieldValues, Hook, HookInput};
     use litellm_callbacks_budgets::Budgets;
-    use litellm_callbacks_spend_logger::{SpendLogCallback, SpendLogParts};
+    use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
     use litellm_redaction::TokenRedactor;
     use litellm_redis_store::spend_counters::SpendCounters;
     use litellm_repositories::SpendLogWrite;
