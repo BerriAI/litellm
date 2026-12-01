@@ -616,9 +616,10 @@ def _context_window_stream_fallback_error(
     model: object,
     llm_provider: str,
     has_output: bool,
+    received_message_start: bool = False,
 ) -> MidStreamFallbackError:
     if isinstance(error, litellm_exceptions.ContextWindowExceededError):
-        if has_output:
+        if has_output or received_message_start:
             raise error
         return _stream_pre_content_error(error, model if isinstance(model, str) else "", llm_provider)
     if isinstance(error.original_exception, litellm_exceptions.ContextWindowExceededError) and (
@@ -1068,6 +1069,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                     getattr(model_response, "model", ""),
                     model_response.custom_llm_provider or "",
                     _chat_has_output(model_response),
+                    model_response.received_message_start,
                 )
                 if _is_context_window(stream_error)
                 else cast("MidStreamFallbackError", stream_error)  # cast-ok: not a context window error
@@ -1158,6 +1160,7 @@ def wrap_chat_stream_sync(
                     getattr(model_response, "model", ""),
                     model_response.custom_llm_provider or "",
                     _chat_has_output(model_response),
+                    model_response.received_message_start,
                 )
                 if _is_context_window(stream_error)
                 else cast("MidStreamFallbackError", stream_error)  # cast-ok: not a context window error
