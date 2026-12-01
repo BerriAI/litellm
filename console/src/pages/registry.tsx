@@ -6,7 +6,7 @@ import { ChangePassword } from './custom/ChangePassword';
 import { FlagPage } from './custom/FlagPage';
 import { ModelList } from './custom/ModelList';
 import { Onboarding } from './custom/Onboarding';
-import { Playground } from './custom/Playground';
+import { Playground } from './custom/PlaygroundPage';
 import { SpecPage } from './kit/SpecPage';
 import type { PageSpec } from './kit/types';
 import { adminPanelSpecs } from './specs/adminPanel';

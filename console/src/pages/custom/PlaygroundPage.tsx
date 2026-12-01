@@ -6,8 +6,8 @@ import { Text } from '../../components/Text';
 import { Failure } from '../kit/Failure';
 import { PanelView } from '../kit/Panels';
 import { form, body, unavailable } from '../specs/helpers';
-import { ChatPane, usePlayground } from './playground';
-import type { Playground as Session } from './playground';
+import { ChatPane, usePlayground } from './playgroundState';
+import type { Playground as Session } from './playgroundState';
 
 const ENDPOINTS = [
   '/v1/chat/completions',
