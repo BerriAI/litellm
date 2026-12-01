@@ -12,9 +12,12 @@ Routes covered:
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
+from litellm.proxy import proxy_server
 
 from .conftest import normalize
 
@@ -347,7 +350,18 @@ def test_get_image_invalid_local_path_falls_back(client, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_get_favicon_returns_file(client):
+@pytest.fixture
+def runtime_favicon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> bytes:
+    ui_directory: Final = tmp_path / "runtime-ui"
+    content: Final = b"fixture favicon"
+    ui_directory.mkdir()
+    (ui_directory / "favicon.ico").write_bytes(content)
+    monkeypatch.setattr(proxy_server, "ui_path", str(ui_directory))
+    monkeypatch.delenv("LITELLM_FAVICON_URL", raising=False)
+    return content
+
+
+def test_get_favicon_returns_file(client, runtime_favicon: bytes):
     response = client.get("/get_favicon")
     assert response.status_code == 200
     shape = {
@@ -356,11 +370,14 @@ def test_get_favicon_returns_file(client):
         "content_type_set": bool(response.headers.get("content-type")),
     }
     assert shape == {"status": 200, "has_body": True, "content_type_set": True}
+    assert response.content == runtime_favicon
 
 
-def test_get_favicon_invalid_custom_path_falls_back(client, monkeypatch):
-    """Bad UI_FAVICON_PATH (error/edge path) falls back to default — still 200."""
-    monkeypatch.setenv("UI_FAVICON_PATH", "/nonexistent/favicon.ico")
+def test_get_favicon_invalid_custom_path_falls_back(
+    client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, runtime_favicon: bytes
+):
+    monkeypatch.setenv("LITELLM_FAVICON_URL", str(tmp_path / "missing.ico"))
     response = client.get("/get_favicon")
     assert response.status_code == 200
     assert len(response.content) > 0
+    assert response.content == runtime_favicon

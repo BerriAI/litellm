@@ -23,8 +23,8 @@ use crate::wire::Fields;
 impl<V: CatalogView + ?Sized> PricingTable for CostLookup<'_, V> {
     type Row = LoweredRow;
 
-    fn lowered(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
-        self.table.lowered(key, provider)
+    fn find_lowered_row(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
+        self.table.lower_row(key, provider)
     }
 
     fn row_at(&self, key: &str) -> Option<RowRef> {
@@ -68,7 +68,7 @@ impl PricedRow for LoweredRow {
     }
 }
 
-/// What pricing reads off a row besides its prices, as main's `get_model_info` and the auth checks read it
+/// What pricing reads off a row besides its prices, as Python's `get_model_info` and the auth checks read it
 pub(crate) fn row_facts(fields: &Fields) -> RowFacts {
     let count = |key: &str| {
         fields
@@ -86,7 +86,7 @@ pub(crate) fn row_facts(fields: &Fields) -> RowFacts {
         max_input_tokens: count("max_input_tokens"),
         max_output_tokens: count("max_output_tokens"),
         provider_entry: provider_entry(fields.get("provider_specific_entry")),
-        declared: declared(fields),
+        declared: declared_price_keys(fields),
     }
 }
 
@@ -112,7 +112,7 @@ fn provider_entry(entry: Option<&Value>) -> ProviderEntry {
     }
 }
 
-fn declared(fields: &Fields) -> Declared {
+fn declared_price_keys(fields: &Fields) -> Declared {
     let set = |key: &str| fields.get(key).is_some_and(|value| !value.is_null());
     let cost_per = || fields.iter().filter(|(key, _)| key.contains("cost_per"));
     Declared {
@@ -137,8 +137,8 @@ fn is_positive_cost(value: &Value) -> bool {
 mod tests {
     use litellm_cost::adjust::{Discounts, MarginRule, Margins};
     use litellm_cost::candidates::{
-        AdjustFacts, CallIdentity, Named, PricingRows, TokenCall, Tried, candidates, priced,
-        pricing_rows,
+        AdjustFacts, CallIdentity, Named, PricingRows, TokenCall, Tried, candidates,
+        price_token_call, pricing_rows,
     };
     use litellm_cost::query::{
         AdjustmentPolicy, Basis, Candidate, Header, Modalities, PriceQuery, PriceSource, Provider,
@@ -336,7 +336,7 @@ mod tests {
         let rate = |key: &str| row[key].as_f64().unwrap();
         let listed = 1000.0 * rate("input_cost_per_token") + 100.0 * rate("output_cost_per_token");
 
-        let receipt = priced(
+        let receipt = price_token_call(
             &lookup,
             TokenCall {
                 named: Named::Call(call),

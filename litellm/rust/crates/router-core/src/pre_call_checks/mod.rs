@@ -72,7 +72,7 @@ impl PreCallChecks {
     }
 
     /// `async_log_success_event` of each check.
-    pub(crate) async fn succeeded(
+    pub(crate) async fn log_success_event(
         &self,
         cache: &impl RouterCache,
         deployment: &Deployment,

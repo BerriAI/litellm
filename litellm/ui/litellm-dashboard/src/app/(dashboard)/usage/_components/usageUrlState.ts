@@ -9,7 +9,7 @@ import { USAGE_OPTIONS, type UsageOption } from "./components/UsageViewSelect/Us
 import { UsageClient } from "./components/overview/agentCatalog";
 
 export const DEFAULT_USAGE_VIEW: UsageOption = "global";
-export const USAGE_TABS = ["cost", "models", "keys", "users", "mcp", "endpoints", "errors"] as const;
+export const USAGE_TABS = ["cost", "models", "prompt-caching", "keys", "users", "mcp", "endpoints", "errors"] as const;
 export type UsageTab = (typeof USAGE_TABS)[number];
 export const DEFAULT_USAGE_TAB: UsageTab = "cost";
 

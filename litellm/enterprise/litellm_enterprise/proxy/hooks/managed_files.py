@@ -1989,6 +1989,29 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             await self.enforce_provider_file_access(retrieve_file_id, user_api_key_dict)
         return False
 
+    async def _model_routed_file_bucket(
+        self, file_id: object, litellm_parent_otel_span: Span | None
+    ) -> Mapping[str, str]:
+        """Restore storage context from an access-checked direct file's recorded mapping."""
+        if not isinstance(file_id, str):
+            return {}
+        model: Final = decode_model_from_file_id(file_id)
+        if model is None:
+            return {}
+        provider_id: Final = get_original_file_id(file_id)
+        if not provider_id.startswith("s3://"):
+            return {}
+        recorded_file: Final = await self.get_unified_file_id(file_id, litellm_parent_otel_span)
+        if recorded_file is None:
+            return {}
+        stored_provider_id: Final = recorded_file.model_mappings.get(model)
+        if stored_provider_id is None or canonical_provider_file_id(stored_provider_id) != canonical_provider_file_id(
+            provider_id
+        ):
+            return {}
+        # The caller's encoded URI is only an address; the matching server record grants bucket context.
+        return stored_s3_bucket_kwargs(stored_provider_id)
+
     async def check_image_edit_file_ids_access(
         self, file_ids: Sequence[str], user_api_key_dict: UserAPIKeyAuth
     ) -> None:
@@ -2051,6 +2074,11 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             or call_type == CallTypes.afile_content.value
         ):
             await self.check_managed_file_id_access(data, user_api_key_dict)
+            stored_bucket: Final = await self._model_routed_file_bucket(
+                _REQUEST_FIELDS.validate_python(data).get("file_id"), user_api_key_dict.parent_otel_span
+            )
+            if stored_bucket:
+                return {**data, **stored_bucket}
 
         ### HANDLE TRANSFORMATIONS ###
         # Check both completion and acompletion call types

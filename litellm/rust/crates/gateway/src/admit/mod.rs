@@ -1,12 +1,12 @@
 //! Which requests the gateway answers itself. In front of the Python proxy every other request
 //! goes to Python, and standalone answers it 501.
 //!
-//! [`Admit`] holds what the native app was built from, and each request is put to the three stages
+//! [`Admit`] holds what the Rust app was built from, and each request is put to the three stages
 //! of checks in `checks`. This is the only part that does IO: it authenticates the caller before
 //! the `CALLER` stage, reads the body with `body` before the `BODY` stage, or before it
 //! authenticates when the caller presents a JWT, and reads the end user the body names once every
 //! check has passed. A body that names a model id listed for Claude Code is read as naming the route
-//! the id stands for, so authentication, every check and the native call see that route.
+//! the id stands for, so authentication, every check and the Rust call see that route.
 
 mod body;
 mod checks;
@@ -26,7 +26,7 @@ use serde_json::Value;
 use crate::{
     AppState, Gateway, McpServers, StoredConfig,
     callbacks::{budgets, parallel_request_limiter, registration},
-    host::{self, NativeHost, NativeRows, auth::AuthStore},
+    host::{self, RustHost, RustRows, auth::AuthStore},
     middleware::{body_limit, request_allowlist, root_path},
 };
 use checks::Fields;
@@ -68,7 +68,7 @@ type Deployed = (String, Result<LlmProviders, String>);
 /// Admits the requests the gateway serves the way the Python proxy would, and refuses every other
 /// one, giving it back as the client sent it, with why.
 ///
-/// It is only right about the native app built from the same config, so a new config needs both
+/// It is only right about the Rust app built from the same config, so a new config needs both
 /// built again and replaced together.
 pub struct Admit {
     config: Config,
@@ -80,19 +80,19 @@ pub struct Admit {
     /// Each deployment the router built from `config`, since only the router knows which provider
     /// serves each one.
     deployed: Vec<Deployed>,
-    /// The router the native app serves through, which says where a request for a name can be
+    /// The router the Rust app serves through, which says where a request for a name can be
     /// served and what a call served there asks of its host.
     router: Router,
-    /// The native host, which says which of a model group's host steps it answers.
-    host: NativeHost,
+    /// The Rust host, which says which of a model group's host steps it answers.
+    host: RustHost,
     /// The proxy's address and route allowlists, read by the rule the Python proxy reads them with.
     allowlists: Allowlists,
-    auth: Auth<NativeRows>,
+    auth: Auth<RustRows>,
     end_users: EndUsers,
     /// How much of a body is read before its caller is authenticated: the proxy's
-    /// `max_request_size_mb` when it applies, and never more than the native route reads.
+    /// `max_request_size_mb` when it applies, and never more than the Rust route reads.
     unauthenticated_body_limit: usize,
-    /// The native app's inference, which tells whether a caller may call the model it asks for.
+    /// The Rust app's inference, which tells whether a caller may call the model it asks for.
     /// `None` leaves every caller with a model list to Python.
     inference: Option<Arc<Gateway>>,
     /// Whether a stored MCP server forwards a caller's header upstream.
@@ -110,7 +110,7 @@ enum EndUsers {
     Unread,
 }
 
-fn refused(request: Parts, body: Body, reason: Reason) -> (Box<Request>, Reason) {
+fn refuse(request: Parts, body: Body, reason: Reason) -> (Box<Request>, Reason) {
     tracing::debug!(why = %reason.why, over = %reason.over, "admit refused a request over this");
     (Box::new(Request::from_parts(request, body)), reason)
 }
@@ -118,7 +118,7 @@ fn refused(request: Parts, body: Body, reason: Reason) -> (Box<Request>, Reason)
 /// A key that counts tokens reserves what the body asks for before the call, and only Python's
 /// estimator reads a body that carries media, so that call goes to Python.
 fn token_estimate(
-    caller: &Authenticated<NativeRows>,
+    caller: &Authenticated<RustRows>,
     path: &str,
     fields: &mut Fields,
 ) -> Option<Reason> {
@@ -131,7 +131,7 @@ fn token_estimate(
 /// `get_model_from_request`, which splits `model` on commas, strips each name and reads
 /// `target_model_names` when `model` names nothing. So only a `model` that is one plain name is
 /// named here, and any other body is left unread, which declines a decision that needs it.
-fn named(fields: &Fields) -> Model<'_> {
+fn model_from_body(fields: &Fields) -> Model<'_> {
     match fields.get("model").and_then(Value::as_str) {
         Some(model) if !model.is_empty() && model.trim() == model && !model.contains(',') => {
             Model::Named(Some(model))
@@ -141,7 +141,7 @@ fn named(fields: &Fields) -> Model<'_> {
 }
 
 impl Admit {
-    /// By the `config` the native app `state` is built from, with its environment under it as
+    /// By the `config` the Rust app `state` is built from, with its environment under it as
     /// `load_config` leaves it, and whether `config` holds the config the proxy stores in its
     /// database.
     pub fn new(config: &Config, state: &AppState, stored: StoredConfig) -> Self {
@@ -181,16 +181,16 @@ impl Admit {
             host: state.inference.host().clone(),
             inference: Some(state.inference.clone()),
             mcp_servers: state.mcp_servers.clone(),
-            ..Self::built(config, state.inference.router.clone(), deployed)
+            ..Self::with_defaults(config, state.inference.router.clone(), deployed)
         }
     }
 
     #[cfg(test)]
     pub(crate) fn over(config: &Config, deployed: Vec<Deployed>) -> Self {
-        Self::built(config, crate::boot::unhosted(config), deployed)
+        Self::with_defaults(config, crate::boot::router_without_host(config), deployed)
     }
 
-    fn built(config: &Config, router: Router, deployed: Vec<Deployed>) -> Self {
+    fn with_defaults(config: &Config, router: Router, deployed: Vec<Deployed>) -> Self {
         Self {
             router,
             allowlists: Allowlists::new(&config.general_settings),
@@ -201,7 +201,7 @@ impl Admit {
             environment: Environment::default(),
             stored: StoredConfig::Unused,
             deployed,
-            host: NativeHost::default(),
+            host: RustHost::default(),
             inference: None,
             mcp_servers: McpServers::default(),
         }
@@ -212,7 +212,7 @@ impl Admit {
     /// routes it.
     fn is_scrape(&self, request: &Parts) -> bool {
         request.method == axum::http::Method::GET
-            && registration::PROMETHEUS.named(&self.config) > 0
+            && registration::PROMETHEUS.count_served_spellings(&self.config) > 0
             && matches!(
                 root_path::Settings::from_environment(&self.environment).route(request.uri.path()),
                 "/metrics" | "/metrics/"
@@ -220,9 +220,9 @@ impl Admit {
     }
 
     /// A caller whose model lists do not reach the model it asks for goes to Python, which
-    /// answers the refusal itself. The native route asks the same question of the same router,
+    /// answers the refusal itself. The Rust route asks the same question of the same router,
     /// and the auth core answers both.
-    fn model_access(&self, caller: &Authenticated<NativeRows>, fields: &Fields) -> Option<Reason> {
+    fn model_access(&self, caller: &Authenticated<RustRows>, fields: &Fields) -> Option<Reason> {
         let model = fields.get("model")?.as_str()?;
         let allowed = match &self.inference {
             Some(inference) => routing::allows(inference, caller, model),
@@ -235,7 +235,7 @@ impl Admit {
     /// budget the proxy's database may hold for that group (`_model_access_group_max_budget_check`).
     /// The gateway reads no group budget, so every group the router knows is taken as budgeted,
     /// even one that does not serve the model asked for.
-    fn access_group_budget(&self, caller: &Authenticated<NativeRows>) -> Option<Reason> {
+    fn access_group_budget(&self, caller: &Authenticated<RustRows>) -> Option<Reason> {
         let groups = self.router.registry().access_groups();
         host::auth::allowed_models(caller)
             .iter()
@@ -243,18 +243,18 @@ impl Admit {
             .then(|| Reason::new(Refused::Credential, "model_access_group_budget"))
     }
 
-    /// A caller with a budget is charged what the native route prices its call at, so a call the
+    /// A caller with a budget is charged what the Rust route prices its call at, so a call the
     /// route leaves unpriced would charge it nothing and never bring it nearer its budget. Such a
     /// call goes to Python, which prices it: a body asking for what the route leaves unpriced, or a
     /// model group the call can be served by, its fallbacks' too, with a deployment the route does
     /// not price the body at, such as one whose row has no search price for a body offering web
     /// search. One unpriced deployment anywhere in the group or its fallbacks sends the whole
     /// call to Python on purpose, since that is the safe direction for budgets.
-    fn unpriced(&self, caller: &Authenticated<NativeRows>, fields: &Fields) -> Option<Reason> {
+    fn unpriced_reason(&self, caller: &Authenticated<RustRows>, fields: &Fields) -> Option<Reason> {
         if budgets::counters(caller, budgets::Settings::default()).is_empty() {
             return None;
         }
-        if let Some(unpriced) = litellm_inference_messages::unpriced(fields) {
+        if let Some(unpriced) = litellm_inference_messages::detect_unpriced(fields) {
             let over = format!("unpriced {}", <&str>::from(unpriced));
             return Some(Reason::new(Refused::Body, over));
         }
@@ -281,14 +281,14 @@ impl Admit {
     }
 
     /// The caller with the end user its body names. The request goes to Python when that end
-    /// user's row holds what the native app does not apply, when the row could not be read, or when
+    /// user's row holds what the Rust app does not apply, when the row could not be read, or when
     /// the proxy reads a database the gateway cannot sign in to. One whose record holds a column
-    /// nothing native reads yet goes over that column, and any other over `end_user`.
+    /// nothing Rust reads yet goes over that column, and any other over `end_user`.
     async fn with_end_user(
         &self,
-        caller: Authenticated<NativeRows>,
+        caller: Authenticated<RustRows>,
         fields: &Fields,
-    ) -> Result<Authenticated<NativeRows>, Reason> {
+    ) -> Result<Authenticated<RustRows>, Reason> {
         let Some(end_user_id) = checks::end_user_id(fields) else {
             return Ok(caller);
         };
@@ -297,7 +297,7 @@ impl Admit {
             EndUsers::NoDatabase => None,
             EndUsers::Unread => return Err(Reason::new(Refused::Body, "end_user")),
         };
-        let Ok(end_user) = Box::pin(host::auth::end_user(store, end_user_id)).await else {
+        let Ok(end_user) = Box::pin(host::auth::find_end_user(store, end_user_id)).await else {
             return Err(Reason::new(Refused::Body, "end_user"));
         };
         if let Some(column) = host::auth::unserved_end_user(&end_user) {
@@ -311,7 +311,7 @@ impl Admit {
 
     /// [`body::parsed`], with a Claude Code model id read as the route it stands for.
     async fn fields(&self, parts: &Parts, body: Body, limit: usize) -> (Body, Option<Fields>) {
-        let (body, fields) = body::parsed(parts, body, limit).await;
+        let (body, fields) = body::read_json_fields(parts, body, limit).await;
         let Some(mut fields) = fields else {
             return (body, None);
         };
@@ -333,10 +333,10 @@ impl Admit {
     /// body is read before it is authenticated, since the core picks its team and judges its role
     /// and scopes by the model the body names. That read stops at the proxy's request size limit,
     /// so a caller nobody has verified cannot make the gateway hold more than Python would take,
-    /// and a larger body is sent on unread for the native limit or Python to refuse. The checks still run in the same order, so a JWT
+    /// and a larger body is sent on unread for the Rust limit or Python to refuse. The checks still run in the same order, so a JWT
     /// the core refuses goes to Python over that refusal whatever its body holds. A request the proxy's allowlists
     /// leave out is admitted as sent, before its caller or body is read, as Python refuses it before
-    /// it reads either, and `middleware::request_allowlist` refuses it in the native app. A sign-in the
+    /// it reads either, and `middleware::request_allowlist` refuses it in the Rust app. A sign-in the
     /// caller's user owes is made last, so a request any check sends to Python has written nothing here.
     /// A scrape of `/metrics` is put to the `SCRAPE` checks alone and admitted as sent, since the
     /// metrics app checks its allowlists and credential itself and reads no body.
@@ -347,14 +347,14 @@ impl Admit {
         let (mut parts, body) = request.into_parts();
         if self.is_scrape(&parts) {
             return match checks::SCRAPE.iter().find_map(|check| check(&self, &parts)) {
-                Some(reason) => Err(refused(parts, body, reason)),
+                Some(reason) => Err(refuse(parts, body, reason)),
                 None => Ok(Request::from_parts(parts, body)),
             };
         }
         if let Some(reason) = checks::HEAD.iter().find_map(|check| check(&self, &parts)) {
-            return Err(refused(parts, body, reason));
+            return Err(refuse(parts, body, reason));
         }
-        if request_allowlist::checked(
+        if request_allowlist::check_allowlists(
             &self.allowlists,
             parts.uri.path(),
             &parts.headers,
@@ -372,66 +372,68 @@ impl Admit {
             }
             false => (body, None),
         };
-        let model = read_first.as_ref().map_or(Model::Unread, named);
+        let model = read_first.as_ref().map_or(Model::Unread, model_from_body);
         let authenticated = self.auth.authenticate_parts(&parts, model).await;
         if let Some(reason) = checks::CALLER
             .iter()
             .find_map(|check| check(&self, &parts, &authenticated))
         {
-            return Err(refused(parts, body, reason));
+            return Err(refuse(parts, body, reason));
         }
         let (body, fields) = match read_first {
             Some(fields) => (body, Some(fields)),
             None => self.fields(&parts, body, MAX_BODY_BYTES).await,
         };
         let Some(mut fields) = fields else {
-            return Err(refused(
+            return Err(refuse(
                 parts,
                 body,
                 Reason::new(Refused::Body, "unreadable"),
             ));
         };
         if let Some(reason) = checks::body_fields(&self, &fields) {
-            return Err(refused(parts, body, reason));
+            return Err(refuse(parts, body, reason));
         }
         let caller = authenticated.as_ref().ok();
         let team_id =
             caller.and_then(|caller| caller.affiliation.holder.team().map(|team| team.id()));
         if let Some(team_id) = team_id
             && caller.is_some_and(|caller| matches!(caller.credential, Credential::Jwt { .. }))
-            && let Model::Named(Some(model)) = named(&fields)
+            && let Model::Named(Some(model)) = model_from_body(&fields)
             && host::auth::resolved_by_team(&self.router, team_id, model)
         {
-            return Err(refused(
+            return Err(refuse(
                 parts,
                 body,
                 Reason::new(Refused::Credential, "team_owned_deployment"),
             ));
         }
         if let Some(reason) = checks::model(&self, &fields, team_id) {
-            return Err(refused(parts, body, reason));
+            return Err(refuse(parts, body, reason));
         }
         let over_its_caller = caller.and_then(|caller| {
             self.model_access(caller, &fields)
                 .or_else(|| self.access_group_budget(caller))
-                .or_else(|| self.unpriced(caller, &fields))
+                .or_else(|| self.unpriced_reason(caller, &fields))
                 .or_else(|| token_estimate(caller, parts.uri.path(), &mut fields))
         });
         if let Some(reason) = over_its_caller {
-            return Err(refused(parts, body, reason));
+            return Err(refuse(parts, body, reason));
         }
         let authenticated = match authenticated {
             Ok(caller) => match self.with_end_user(caller, &fields).await {
                 Ok(caller) => Some(caller),
-                Err(reason) => return Err(refused(parts, body, reason)),
+                Err(reason) => return Err(refuse(parts, body, reason)),
             },
             Err(_) => None,
         };
-        if let Some(owed) = authenticated.as_ref().and_then(host::auth::owed)
+        if let Some(owed) = authenticated
+            .as_ref()
+            .and_then(host::auth::caller_owed_sign_in)
             && !Box::pin(owed.settle()).await
         {
             let reason = Reason::new(Refused::Credential, "sign_in");
-            return Err(refused(parts, body, reason));
+            return Err(refuse(parts, body, reason));
         }
         if let Some(caller) = authenticated {
             parts.extensions.insert(Preauthenticated(caller));
@@ -595,10 +597,10 @@ mod tests {
     #[rstest]
     #[case::active(Stored::Active, VIRTUAL_KEY, None)]
     #[case::revoked(Stored::Revoked, VIRTUAL_KEY, Some("invalid_token"))]
-    #[case::holding_what_the_native_app_does_not_serve(
+    #[case::holding_what_the_rust_app_does_not_serve(
         Stored::Unserved,
         VIRTUAL_KEY,
-        Some("not_native")
+        Some("needs_python")
     )]
     #[case::unreadable(Stored::Unreachable, VIRTUAL_KEY, Some("unavailable"))]
     #[case::unknown(
@@ -607,7 +609,7 @@ mod tests {
         Some("invalid_token")
     )]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_virtual_key_is_admitted_only_when_the_native_app_authenticates_it(
+    async fn a_virtual_key_is_admitted_only_when_the_rust_app_authenticates_it(
         #[case] stored: Stored,
         #[case] credential: (&str, &str),
         #[case] over: Option<&str>,
@@ -760,7 +762,7 @@ mod tests {
 
         let admitted = admit().admit(request).await.unwrap();
 
-        let caller = admitted.extensions().get::<Preauthenticated<NativeRows>>();
+        let caller = admitted.extensions().get::<Preauthenticated<RustRows>>();
         assert_eq!(
             caller.map(|caller| {
                 let end_user = caller.0.end_user.as_ref();
