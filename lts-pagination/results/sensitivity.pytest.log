@@ -1,0 +1,62 @@
+$ cd <sensitivity checkout> && /home/ubuntu/task-scratch/mcp-backports/venv/lts/bin/python -m pytest tests/unit/proxy/_experimental/mcp_server/test_headcopy_catalog.py -q -n 0 -p no:cacheprovider --timeout=300 -rf
+    result: Final = await list_tools_page(
+litellm/proxy/_experimental/mcp_server/catalog.py:723: in list_tools_page
+    pages, next_cursor, outcomes = await paginate_catalog(
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    async def paginate_catalog(
+        *,
+        method: str,
+        cursor: str | None,
+        caller_scope: str,
+        snapshot: str,
+        server_ids: tuple[str, ...],
+        fetch: Callable[[str, str | None], Awaitable[_Page]],
+        now: int,
+    ) -> tuple[tuple[_Page, ...], str | None, Mapping[str, JsonValue]]:
+        from mcp.shared.exceptions import MCPError
+        from mcp.types import INVALID_PARAMS
+        from pydantic import ValidationError
+    
+        from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES
+        from litellm.proxy._experimental.mcp_server.outbound_credentials.result import Error
+        from litellm.proxy._experimental.mcp_server.state_tokens import open_state, seal_state
+    
+        ordered: Final = tuple(sorted(server_ids))
+        purpose: Final = "mcp.catalog.list.v1:" + method
+        if cursor is None:
+            state = _ListingState(
+                caller_scope=caller_scope,
+                snapshot=snapshot,
+                expires_at=now + 600,
+                positions=tuple(_UpstreamPosition(server_id=server_id) for server_id in ordered),
+            )
+        else:
+            opened: Final = open_state(cursor, purpose=purpose, now=now)
+            if isinstance(opened, Error):
+                raise MCPError(code=INVALID_PARAMS, message=opened.error.value)
+            try:
+                state = _ListingState.model_validate_json(json.dumps(opened.ok))
+            except ValidationError as error:
+                raise MCPError(code=INVALID_PARAMS, message="Invalid pagination state; start a fresh listing") from error
+            if (
+                state.caller_scope != caller_scope
+                or state.snapshot != snapshot
+                or tuple(position.server_id for position in state.positions) != ordered
+                or state.expires_at <= now
+            ):
+>               raise MCPError(code=INVALID_PARAMS, message="Pagination scope or snapshot changed; start a fresh listing")
+E               mcp.shared.exceptions.MCPError: Pagination scope or snapshot changed; start a fresh listing
+
+litellm/proxy/_experimental/mcp_server/catalog.py:636: MCPError
+=========================== short test summary info ============================
+FAILED tests/unit/proxy/_experimental/mcp_server/test_headcopy_catalog.py::test_continuation_returns_the_next_page_while_the_client_ip_keeps_the_same_visible_servers[another-external-ip-prompts]
+FAILED tests/unit/proxy/_experimental/mcp_server/test_headcopy_catalog.py::test_continuation_returns_the_next_page_while_the_client_ip_keeps_the_same_visible_servers[another-external-ip-resources]
+FAILED tests/unit/proxy/_experimental/mcp_server/test_headcopy_catalog.py::test_continuation_returns_the_next_page_while_the_client_ip_keeps_the_same_visible_servers[another-external-ip-templates]
+FAILED tests/unit/proxy/_experimental/mcp_server/test_headcopy_catalog.py::test_continuation_returns_the_next_page_while_the_client_ip_keeps_the_same_visible_servers[another-external-ip-tools]
+FAILED tests/unit/proxy/_experimental/mcp_server/test_headcopy_catalog.py::test_continuation_returns_the_next_page_while_the_client_ip_keeps_the_same_visible_servers[another-internal-ip-prompts]
+FAILED tests/unit/proxy/_experimental/mcp_server/test_headcopy_catalog.py::test_continuation_returns_the_next_page_while_the_client_ip_keeps_the_same_visible_servers[another-internal-ip-resources]
+FAILED tests/unit/proxy/_experimental/mcp_server/test_headcopy_catalog.py::test_continuation_returns_the_next_page_while_the_client_ip_keeps_the_same_visible_servers[another-internal-ip-templates]
+FAILED tests/unit/proxy/_experimental/mcp_server/test_headcopy_catalog.py::test_continuation_returns_the_next_page_while_the_client_ip_keeps_the_same_visible_servers[another-internal-ip-tools]
+8 failed, 64 passed in 6.61s
+EXIT 1

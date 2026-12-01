@@ -1,0 +1,16 @@
+tools/list | full walk from A | 3 pages, 10 items, 10 unique
+tools/list | unchanged IP | 127.0.0.1 -> 127.0.0.1 | {"items": ["syn_int-int_tool2", "syn_int-int_tool3", "syn_pub-pub_tool2", "syn_pub-pub_tool3"], "has_next_cursor": true}
+tools/list | IP change, same server set | 127.0.0.1 -> 127.0.0.2 | {"items": ["syn_int-int_tool2", "syn_int-int_tool3", "syn_pub-pub_tool2", "syn_pub-pub_tool3"], "has_next_cursor": true}
+tools/list | IP change removes a server | 127.0.0.1 -> 127.0.0.3 | {"code": -32602, "message": "Pagination scope or snapshot changed; start a fresh listing"}
+prompts/list | full walk from A | 3 pages, 10 items, 10 unique
+prompts/list | unchanged IP | 127.0.0.1 -> 127.0.0.1 | {"items": ["syn_int-int_prompt2", "syn_int-int_prompt3", "syn_pub-pub_prompt2", "syn_pub-pub_prompt3"], "has_next_cursor": true}
+prompts/list | IP change, same server set | 127.0.0.1 -> 127.0.0.2 | {"items": ["syn_int-int_prompt2", "syn_int-int_prompt3", "syn_pub-pub_prompt2", "syn_pub-pub_prompt3"], "has_next_cursor": true}
+prompts/list | IP change removes a server | 127.0.0.1 -> 127.0.0.3 | {"code": -32602, "message": "Pagination scope or snapshot changed; start a fresh listing"}
+resources/list | full walk from A | 3 pages, 10 items, 10 unique
+resources/list | unchanged IP | 127.0.0.1 -> 127.0.0.1 | {"items": ["syn_int-int_resource2", "syn_int-int_resource3", "syn_pub-pub_resource2", "syn_pub-pub_resource3"], "has_next_cursor": true}
+resources/list | IP change, same server set | 127.0.0.1 -> 127.0.0.2 | {"items": ["syn_int-int_resource2", "syn_int-int_resource3", "syn_pub-pub_resource2", "syn_pub-pub_resource3"], "has_next_cursor": true}
+resources/list | IP change removes a server | 127.0.0.1 -> 127.0.0.3 | {"code": -32602, "message": "Pagination scope or snapshot changed; start a fresh listing"}
+resources/templates/list | full walk from A | 3 pages, 10 items, 10 unique
+resources/templates/list | unchanged IP | 127.0.0.1 -> 127.0.0.1 | {"items": ["syn_int-int_template2", "syn_int-int_template3", "syn_pub-pub_template2", "syn_pub-pub_template3"], "has_next_cursor": true}
+resources/templates/list | IP change, same server set | 127.0.0.1 -> 127.0.0.2 | {"items": ["syn_int-int_template2", "syn_int-int_template3", "syn_pub-pub_template2", "syn_pub-pub_template3"], "has_next_cursor": true}
+resources/templates/list | IP change removes a server | 127.0.0.1 -> 127.0.0.3 | {"code": -32602, "message": "Pagination scope or snapshot changed; start a fresh listing"}

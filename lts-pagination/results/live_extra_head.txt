@@ -1,0 +1,8 @@
+tools/list | another caller presents the cursor | 127.0.0.1 -> 127.0.0.1 | {"code": -32602, "message": "Pagination scope or snapshot changed; start a fresh listing"} | upstream list calls: 0
+tools/list | IP change gains a server | 127.0.0.3 -> 127.0.0.1 | {"code": -32602, "message": "Pagination scope or snapshot changed; start a fresh listing"} | upstream list calls: 0
+prompts/list | another caller presents the cursor | 127.0.0.1 -> 127.0.0.1 | {"code": -32602, "message": "Pagination scope or snapshot changed; start a fresh listing"} | upstream list calls: 0
+prompts/list | IP change gains a server | 127.0.0.3 -> 127.0.0.1 | {"code": -32602, "message": "Pagination scope or snapshot changed; start a fresh listing"} | upstream list calls: 0
+resources/list | another caller presents the cursor | 127.0.0.1 -> 127.0.0.1 | {"code": -32602, "message": "Pagination scope or snapshot changed; start a fresh listing"} | upstream list calls: 0
+resources/list | IP change gains a server | 127.0.0.3 -> 127.0.0.1 | {"code": -32602, "message": "Pagination scope or snapshot changed; start a fresh listing"} | upstream list calls: 0
+resources/templates/list | another caller presents the cursor | 127.0.0.1 -> 127.0.0.1 | {"code": -32602, "message": "Pagination scope or snapshot changed; start a fresh listing"} | upstream list calls: 0
+resources/templates/list | IP change gains a server | 127.0.0.3 -> 127.0.0.1 | {"code": -32602, "message": "Pagination scope or snapshot changed; start a fresh listing"} | upstream list calls: 0

@@ -1,0 +1,4 @@
+$ cd <base checkout> && /home/ubuntu/task-scratch/mcp-backports/venv/lts/bin/python -m pytest tests/unit/proxy/_experimental/mcp_server/test_catalog.py tests/unit/proxy/_experimental/mcp_server/test_state_tokens.py -q -n 0 -p no:cacheprovider --timeout=300
+........................................................................ [100%]
+72 passed in 6.23s
+EXIT 0

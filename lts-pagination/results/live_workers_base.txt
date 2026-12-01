@@ -1,0 +1,5 @@
+litellm from /home/ubuntu/task-scratch/mcp-backports/wt/lts_base/litellm/__init__.py
+3961ecf4edb94aebe06069afb3422c1d922ce155
+ignored-workers warnings: 0
+started server processes: [215993] [215994] 
+parent: 215499
