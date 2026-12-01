@@ -403,6 +403,22 @@ def test_decisions_cost_uses_litellm_token_pricing() -> None:
     assert cost == pytest.approx(expected_cost)
 
 
+async def test_small_static_key_decision_can_finish_with_the_default_executor_closed(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+    await asyncio.get_running_loop().shutdown_default_executor()
+    response: Final = await litellm.adecisions(
+        model="openai/gpt-6-luna",
+        input="The package arrived broken.",
+        questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        api_base="https://api.openai.com/v1",
+        api_key="caller-key",
+    )
+    assert route.calls.last.request.headers["authorization"] == "Bearer caller-key"
+    assert response.usage.input_tokens == _INPUT_TOKENS
+
+
 @pytest.mark.asyncio
 async def test_openai_decisions_uses_evaluation_pricing_and_explicit_base_model(
     respx_mock: respx.MockRouter,
