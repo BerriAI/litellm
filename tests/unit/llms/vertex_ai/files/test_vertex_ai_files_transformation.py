@@ -2689,7 +2689,6 @@ def test_a_json_schema_row_with_defs_holds_no_key_bigquery_refuses() -> None:
     ] == {"type": "object", "properties": {"capital": city, "largest": city}, "required": ["capital", "largest"]}
 
 
-
 def test_a_json_schema_row_builds_with_a_const_beside_a_union_whose_branch_is_a_ref() -> None:
     schema: Final = {
         "type": "object",
@@ -2705,6 +2704,7 @@ def test_a_json_schema_row_builds_with_a_const_beside_a_union_whose_branch_is_a_
         ]
     )
     assert not any("$" in key for key in _keys_anywhere(row))
+
 
 _GEMINI_DEPLOYMENT: Final = MappingProxyType({"gcs_bucket_name": "my-bucket", "model": "vertex_ai/gemini-2.5-flash"})
 _ANNOTATED_ANSWER_SCHEMA: Final = MappingProxyType(
@@ -2888,23 +2888,43 @@ def test_a_dollar_key_inside_a_json_schema_literal_answers_400_even_with_drop_pa
         "properties": {"answer": {"type": "object", **literal}},
         "$defs": {"City": {"type": "object", "properties": {"name": {"type": "string"}}}},
     }
-    with pytest.raises(VertexAIError, match=r"line 1 .*json_schema keys \['\$") as exc_info:
+    with pytest.raises(VertexAIError, match=r"line 1 .*keys \['\$") as exc_info:
         _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
     assert exc_info.value.status_code == 400
 
 
 @pytest.mark.parametrize(
     "name",
-    ["@type", "user.name", "a~b", "price(usd)", "tags[0]", "a/b", "price€", "price😀", "_TABLE_x", "__root__id", "n" * 301],
+    [
+        "@type",
+        "user.name",
+        "a~b",
+        "price(usd)",
+        "tags[0]",
+        "a/b",
+        "price€",
+        "price😀",
+        "_TABLE_x",
+        "__root__id",
+        "n" * 301,
+        "",
+        "a\tb",
+        "a\nb",
+        "a\u00a0b",
+        "_change_type",
+        "_CHANGE_TIMESTAMP_x",
+        "_adjusted_change_timestamp",
+        "_CHANGE_SEQUENCE_NUMBER",
+    ],
 )
 def test_a_json_schema_property_name_bigquery_refuses_answers_400_even_with_drop_params(config, name: str) -> None:
     """Vertex loads a batch file into BigQuery, so a property name that is not a BigQuery column name failed the
     whole batch at import with errors=None instead of answering 400 at upload. Rules per
-    https://cloud.google.com/bigquery/docs/schemas#column_names and Vertex's own job errors, checked 2026-11-25"""
+    https://cloud.google.com/bigquery/docs/schemas#column_names and Vertex's own job errors, checked 2026-11-30"""
     from litellm.llms.vertex_ai.common_utils import VertexAIError
 
     schema: Final = {"type": "object", "properties": {name: {"type": "string"}}, "required": [name]}
-    with pytest.raises(VertexAIError, match=rf"line 1 .*json_schema keys \[{re.escape(repr(name))}\]") as exc_info:
+    with pytest.raises(VertexAIError, match=rf"line 1 .*keys \[{re.escape(repr(name))}\]") as exc_info:
         _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
     assert exc_info.value.status_code == 400
 
@@ -2917,11 +2937,11 @@ def test_one_400_names_every_json_schema_key_bigquery_refuses(config: VertexAIFi
         "properties": {
             "$price": {"type": "number"},
             "item": {"type": "object", "properties": {"$sku": {"type": "string"}, "@type": {"type": "string"}}},
-            "note": {"type": "object", "default": {"user.name": "ada"}},
+            "note": {"type": "object", "default": {"user.name": "ada"}, "const": {"$id": "note"}},
         },
     }
 
-    with pytest.raises(VertexAIError, match=re.escape("json_schema keys ['$price', '$sku', '@type', 'user.name']")):
+    with pytest.raises(VertexAIError, match=re.escape("keys ['$id', '$price', '$sku', '@type', 'user.name']")):
         _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
 
 
@@ -2929,7 +2949,7 @@ def test_json_schema_keys_differing_only_in_case_answer_400(config: VertexAIFile
     from litellm.llms.vertex_ai.common_utils import VertexAIError
 
     schema: Final = {"type": "object", "properties": {"Name": {"type": "string"}, "name": {"type": "string"}}}
-    with pytest.raises(VertexAIError, match=re.escape("json_schema keys ['Name', 'name']")) as exc_info:
+    with pytest.raises(VertexAIError, match=re.escape("keys ['Name', 'name']")) as exc_info:
         _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
     assert "differ by more than case" in str(exc_info.value)
     assert exc_info.value.status_code == 400
@@ -2946,6 +2966,7 @@ def _nested_object_schema(depth: int, leaf: Mapping[str, object]) -> Mapping[str
     return functools.reduce(lambda inner, _: {"type": "object", "properties": {"a": inner}}, range(depth), leaf)
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="json's C encoder shares the recursion limit before 3.12")
 def test_refs_chained_deeper_than_the_python_recursion_limit_reach_vertex_inlined(config: VertexAIFilesConfig) -> None:
     depth: Final = sys.getrecursionlimit() // 6
     schema: Final = {
@@ -2970,9 +2991,153 @@ def test_the_drop_params_advice_names_only_the_keys_drop_params_would_drop(
     monkeypatch.setattr(litellm, "drop_params", False)
     schema: Final = {"type": "object", "$id": "answer", "properties": {"$price": {"type": "number"}}}
 
-    with pytest.raises(VertexAIError, match=re.escape("json_schema keys ['$id', '$price']")) as exc_info:
+    with pytest.raises(VertexAIError, match=re.escape("keys ['$id', '$price']")) as exc_info:
         _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
     assert "Remove ['$id'], or set drop_params to drop them" in str(exc_info.value)
+
+
+def test_json_schema_keys_differing_only_in_case_across_anyof_branches_answer_400(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    branches: Final = [
+        {"type": "object", "properties": {"Name": {"type": "string"}}},
+        {"type": "object", "properties": {"name": {"type": "string"}}},
+    ]
+    schema: Final = {"type": "object", "properties": {"who": {"anyOf": branches}}}
+
+    with pytest.raises(VertexAIError, match=re.escape("keys ['Name', 'name']")) as exc_info:
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
+    assert "differ by more than case" in str(exc_info.value)
+
+
+def test_json_schema_keys_differing_only_in_case_under_different_properties_reach_vertex_unchanged(
+    config: VertexAIFilesConfig,
+) -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {
+            "home": {"type": "object", "properties": {"Name": {"type": "string"}}},
+            "work": {"type": "object", "properties": {"name": {"type": "string"}}},
+        },
+    }
+
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
+
+
+def _chat_entry_with_tool(custom_id: str, name: str, parameters: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "custom_id": custom_id,
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "body": {
+            "model": "gemini-2.5-flash",
+            "messages": [{"role": "user", "content": "Look it up"}],
+            "tools": [{"type": "function", "function": {"name": name, "parameters": parameters}}],
+        },
+    }
+
+
+def _tool_history_entry(arguments: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "custom_id": "request-1",
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "body": {
+            "model": "gemini-2.5-flash",
+            "messages": [
+                {"role": "user", "content": "Who am I?"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": json.dumps(arguments)},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call-1", "content": "Ada"},
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}
+            ],
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        _chat_entry_with_tool("request-1", "lookup", {"type": "object", "properties": {"@type": {"type": "string"}}}),
+        _tool_history_entry({"@type": "person"}),
+    ],
+    ids=["tool_parameters", "tool_call_arguments"],
+)
+def test_a_tool_key_bigquery_refuses_answers_400(config: VertexAIFilesConfig, entry: Mapping[str, object]) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    with pytest.raises(VertexAIError, match=r"line 1 .*keys \['@type'\]") as exc_info:
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [entry])
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("drop_params", "capital", "ref_problem"),
+    [
+        (True, {"$ref": "#/properties/city"}, "json_schema refs ['#/properties/city']"),
+        (False, {"$ref": "#/$defs/City", "minLength": 2}, "json_schema keys ['minLength'] next to a $ref"),
+    ],
+    ids=["ref_not_into_defs", "constraint_next_to_a_ref"],
+)
+def test_one_400_names_a_json_schema_ref_problem_and_every_key_bigquery_refuses(
+    config: VertexAIFilesConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    drop_params: bool,
+    capital: Mapping[str, object],
+    ref_problem: str,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+    schema: Final = {
+        "type": "object",
+        "properties": {"capital": capital, "@type": {"type": "string"}},
+        "$defs": {"City": {"type": "string"}},
+    }
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": drop_params}, [_schema_entry(schema)])
+    assert ref_problem in str(exc_info.value)
+    assert "keys ['@type']" in str(exc_info.value)
+
+
+def test_one_400_names_every_json_schema_ref_not_into_defs(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    schema: Final = {
+        "type": "object",
+        "properties": {"a": {"$ref": "#/properties/b"}, "b": {"$ref": "https://example.com/schemas/City"}},
+    }
+
+    with pytest.raises(
+        VertexAIError, match=re.escape("json_schema refs ['#/properties/b', 'https://example.com/schemas/City']")
+    ):
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
+
+
+def test_rows_sharing_a_json_schema_each_follow_their_own_drop_params(
+    config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+    entries: Final = [
+        _schema_entry(_ANNOTATED_ANSWER_SCHEMA, drop_params=True),
+        _schema_entry(_ANNOTATED_ANSWER_SCHEMA),
+    ]
+
+    with pytest.raises(VertexAIError, match=r"line 2 .*\$id.*\$schema.*drop_params"):
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
 
 
 def test_drop_params_drops_annotations_inside_properties_named_like_json_schema_keywords(
