@@ -111,6 +111,10 @@ _CHAT_LAST: Final = _Seed(11, _KEY_A, _TEAM_X, "10.0.1.2", session=_CHAT, day=1)
 _CHAT_OTHER_KEY: Final = _Seed(12, _KEY_B, _TEAM_X, "10.0.1.3", session=_CHAT, day=1)
 _AFTER_CHAT: Final = _Seed(13, _KEY_A, _TEAM_Y, "10.0.1.4", day=1)
 _NEXT_DAY_SEEDS: Final = (_CHAT_FIRST, _CHAT_LAST, _CHAT_OTHER_KEY, _AFTER_CHAT)
+_THREAD: Final = "lit10593-thread"
+_THREAD_SEEDS: Final = tuple(
+    _Seed(index, _KEY_A, _TEAM_X, "10.0.2.1", session=_THREAD, day=2) for index in (20, 21, 22)
+)
 
 
 def _milliseconds(moment: datetime) -> int:
@@ -183,6 +187,7 @@ def _matches(row: Mapping[str, JsonValue], parameters: Mapping[str, str]) -> boo
     key: Final = parameters.get(_PARAM["key"], "")
     request: Final = parameters.get(_PARAM["request"], "")
     session: Final = parameters.get(_PARAM["session"], "")
+    search: Final = parameters.get("search", "") if parameters.get("has_search") == "1" else ""
     return (
         (start is None or int(start) <= _started(row))
         and (end is None or _started(row) <= int(end))
@@ -190,6 +195,7 @@ def _matches(row: Mapping[str, JsonValue], parameters: Mapping[str, str]) -> boo
         and key in ("", row["api_key"])
         and request in ("", row["request_id"], row["litellm_call_id"])
         and session in ("", row["session_id"])
+        and search in ("", row["request_id"], row["session_id"])
     )
 
 
@@ -315,7 +321,10 @@ class _FakeClickHouse:
         parameters: Final = {
             name.removeprefix("param_"): value for name, value in settings.items() if name.startswith("param_")
         }
-        stored: Final = (*(_clickhouse_row(seed) for seed in (*_SEEDS, *_NEXT_DAY_SEEDS)), *tuple(self.inserted))
+        stored: Final = (
+            *(_clickhouse_row(seed) for seed in (*_SEEDS, *_NEXT_DAY_SEEDS, *_THREAD_SEEDS)),
+            *tuple(self.inserted),
+        )
         matching: Final = sorted(
             (row for row in stored if _matches(row, parameters)),
             key=lambda row: (_started(row), string_value(row["request_id"])),
@@ -625,6 +634,31 @@ def test_logs_page_groups_a_session_stored_in_clickhouse_into_one_row_with_its_t
     )
     assert [read.settings.get("readonly") for read in reads] == ["1"] * len(reads), reads
     assert not [read.sql for read in reads if _CHAT in read.sql], f"A session id was written into the SQL: {reads}"
+
+
+def test_search_by_session_id_shows_each_request_with_the_totals_of_its_session(rig: _Rig) -> None:
+    third_day: Final = {
+        "start_date": (_DAY + timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S"),
+        "end_date": (_DAY + timedelta(days=2, hours=23, minutes=59, seconds=59)).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    mark: Final = rig.clickhouse.mark()
+
+    response: Final = rig.proxy.request("GET", _URL, params=_dashboard_query(search=_THREAD, **third_day))
+    reads: Final = rig.clickhouse.reads(mark)
+
+    assert response.status_code == 200, response.text
+    body: Final = _JSON_OBJECT.validate_json(response.content)
+    rows: Final = tuple(object_value(row) for row in _JSON.validate_python(body["data"]))
+    assert _request_ids(rows) == [seed.request_id for seed in reversed(_THREAD_SEEDS)], (
+        f"Searching the Logs page for a session id did not list the session's requests: {response.text}"
+    )
+    assert [
+        (row.get("session_total_count"), row.get("session_total_spend"), row.get("session_models")) for row in rows
+    ] == [(3, sum(seed.spend for seed in _THREAD_SEEDS), ["gpt-4o-mini"])] * 3, (
+        f"A request found by its session id did not carry its session's totals: {response.text}"
+    )
+    assert [read.settings.get("readonly") for read in reads] == ["1"] * len(reads), reads
+    assert not [read.sql for read in reads if _THREAD in read.sql], f"A session id was written into the SQL: {reads}"
 
 
 def test_internal_user_is_not_served_clickhouse_rows(rig: _Rig) -> None:

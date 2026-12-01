@@ -453,6 +453,62 @@ def test_filtered_session_gone_when_counted_keeps_the_count_of_its_filtered_requ
     assert [row["session_total_count"] for row in data] == [1, 1]
 
 
+def _counts_and_spend(body: Mapping[str, object]) -> Sequence[tuple[object, object, object]]:
+    data: Final = body["data"]
+    assert isinstance(data, list)
+    return [(row["request_id"], row["session_total_count"], row.get("session_total_spend")) for row in data]
+
+
+def test_page_of_requests_shows_each_request_with_the_totals_of_its_session_inside_the_window() -> None:
+    stored: Final = _chat()
+    body: Final = _read(stored, _request(session_totals=True, page_size=10, model="claude", status_filter="success"))
+    assert _counts_and_spend(body) == [("chat-3", 3, 2.5), ("chat-2", 3, 2.5)]
+    assert stored.picked_reads == [(_WHOLE, (("chat", "key-1"),))]
+    assert stored.picked_models == [""]
+
+
+def test_request_without_a_session_on_a_page_of_requests_counts_as_one_with_no_totals() -> None:
+    stored: Final = _chat()
+    body: Final = _read(stored, _request(session_totals=True, page_size=10))
+    assert _counts_and_spend(body)[-1] == ("lone", 1, None)
+    assert [pairs for _, pairs in stored.picked_reads] == [(("chat", "key-1"),)]
+
+
+def test_search_that_reads_any_time_totals_the_sessions_of_its_requests_over_all_time() -> None:
+    stored: Final = _chat()
+    body: Final = _read(
+        stored, _request(session_totals=True, page_size=10, search="chat", search_all_time=True), now=_END
+    )
+    assert _counts_and_spend(body)[0] == ("chat-3", 4, 3.5)
+    assert [window for window, _ in stored.picked_reads] == [(0, _END_MS + _DAY_MS)]
+
+
+def test_search_inside_the_window_totals_sessions_inside_the_window() -> None:
+    stored: Final = _chat()
+    body: Final = _read(stored, _request(session_totals=True, page_size=10, search="chat"))
+    assert _counts_and_spend(body)[0] == ("chat-3", 3, 2.5)
+    assert [window for window, _ in stored.picked_reads] == [_WHOLE]
+
+
+def test_page_of_requests_not_asked_for_session_totals_is_one_read() -> None:
+    stored: Final = _chat()
+    body: Final = _read(stored, _request(page_size=10))
+    assert _counts_and_spend(body)[0] == ("chat-3", 1, None)
+    assert stored.picked_reads == []
+
+
+def test_page_of_requests_without_sessions_reads_no_session_totals() -> None:
+    stored: Final = StoredLogs([_log("lone", _END_MS - 4)])
+    assert _counts_and_spend(_read(stored, _request(session_totals=True))) == [("lone", 1, None)]
+    assert stored.picked_reads == []
+
+
+def test_request_whose_session_is_gone_when_totalled_counts_as_one() -> None:
+    stored: Final = StoredLogs(_chat().logs, vanished=[("chat", "key-1")])
+    body: Final = _read(stored, _request(session_totals=True, page_size=10))
+    assert _counts_and_spend(body)[0] == ("chat-3", 1, None)
+
+
 @dataclass
 class NeverAnswers(StoredLogs):
     async def list_spend_logs(

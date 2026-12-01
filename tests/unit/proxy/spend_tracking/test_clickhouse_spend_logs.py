@@ -1182,3 +1182,27 @@ def test_setting_is_a_boolean_toggle_in_the_general_settings_list(
     fields: Final = {item["field_name"]: item for item in response.json()}
     assert fields["read_spend_logs_from_clickhouse"]["field_type"] == "Boolean"
     assert "ClickHouse spend_logs" in fields["read_spend_logs_from_clickhouse"]["field_description"]
+
+
+@pytest.mark.parametrize(
+    ("path", "params", "reads"),
+    [
+        pytest.param("/spend/logs/ui", {"search": "chat"}, 1, id="search"),
+        pytest.param("/spend/logs/ui", {"group_by_session": False}, 1, id="not-grouped"),
+        pytest.param("/spend/logs/v2", {}, 0, id="v2"),
+    ],
+)
+@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
+def test_requests_of_a_session_carry_its_totals_on_the_logs_page_alone(
+    client: TestClient, clickhouse: FakeClickHouse, path: str, params: Mapping[str, object], reads: int
+) -> None:
+    clickhouse.rows = [_clickhouse_row("req-1", session_id="chat"), _clickhouse_row("req-2", session_id="")]
+    clickhouse.session_rows = [_session_row("req-9", "chat", session_total_count="3", session_total_spend=1.5)]
+    body: Final = _get(client, path, **_WINDOW, **params).json()
+    assert [(row["session_total_count"], row.get("session_total_spend")) for row in body["data"]] == [
+        (3, 1.5) if reads else (1, None),
+        (1, None),
+    ]
+    assert [(read["picked_sessions"], read["picked_api_keys"]) for read in clickhouse.picked] == [
+        (("chat",), ("key-hash",))
+    ] * reads

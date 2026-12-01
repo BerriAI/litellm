@@ -42,6 +42,20 @@ _SLICE_GROWTHS: Final = 7
 _Read = TypeVar("_Read")
 _DATETIME64_MS: Final = (-2_208_988_800_000, 10_413_791_999_999)
 _INT64_MAX: Final = 2**63 - 1
+_SESSION_TOTALS: Final = (
+    "session_total_count",
+    "session_total_spend",
+    "session_total_duration_ms",
+    "mcp_tool_call_count",
+    "mcp_tool_call_spend",
+    "session_cache_hit_count",
+    "session_llm_count",
+    "session_agent_count",
+    "session_total_prompt_tokens",
+    "session_total_completion_tokens",
+    "session_total_tokens",
+    "session_models",
+)
 _NO_PAYLOAD: Final[tuple[object, ...]] = (None, "", {}, [])
 _CREDENTIAL_FILTER: Final[Mapping[bool | None, str]] = MappingProxyType({None: "", True: "true", False: "false"})
 _SESSION_MODELS_LIMIT: Final = 10
@@ -113,6 +127,7 @@ class SpendLogListRequest:
     sort_order: str | None = None
     group_by_session: bool = False
     session_cursor: str | None = None
+    session_totals: bool = False
 
 
 def quoted_literals(sql: str) -> tuple[str, ...]:
@@ -321,7 +336,7 @@ def page_response(
     total_is_capped: Final = counted > request.count_cap
     total: Final = min(counted, request.count_cap)
     return {
-        "data": [ui_row(row) for row in rows],
+        "data": [session_row(row) if "session_total_count" in row else ui_row(row) for row in rows],
         "total": total,
         "page": request.page,
         "page_size": request.page_size,
@@ -517,17 +532,23 @@ async def _read(
             )
         )
 
+    async def page_with_totals() -> Sequence[Mapping[str, object]]:
+        found: Final = await _grown(
+            slices(start_ms, end_ms, reach_ms, newest_first=descending)
+            if sliced and request.sort_by == "startTime"
+            else whole,
+            page,
+            lambda found: len(found) >= request.page_size,
+        )
+        if not request.session_totals:
+            return found
+        return await _with_session_totals(reader, session_filter(_session_scope(request), moment), found)
+
     try:
         reader: Final = storage or process_storage()
         rows, counted = await asyncio.wait_for(
             asyncio.gather(
-                _grown(
-                    slices(start_ms, end_ms, reach_ms, newest_first=descending)
-                    if sliced and request.sort_by == "startTime"
-                    else whole,
-                    page,
-                    lambda found: len(found) >= request.page_size,
-                ),
+                page_with_totals(),
                 _grown(
                     slices(start_ms, end_ms, reach_ms, newest_first=True) if sliced else whole,
                     count,
@@ -611,6 +632,37 @@ async def _with_membership(
         else row
         for row in rows
     )
+
+
+def _session_scope(request: SpendLogListRequest) -> SpendLogListRequest:
+    """Where the session of a request on a page of requests is totalled: the page's window with no other filter,
+    or all time for a search that finds a request outside the window."""
+    all_time: Final = request.search is not None and request.search_all_time
+    return replace(
+        _window_alone(request),
+        status_filter=None,
+        start=None if all_time else request.start,
+        end=None if all_time else request.end,
+    )
+
+
+async def _with_session_totals(
+    reader: SpendLogReader, scope: SessionFilter, rows: Sequence[Mapping[str, object]]
+) -> Sequence[Mapping[str, object]]:
+    """Each request that belongs to a session with the totals of that session, which the Postgres Logs page adds to
+    every page of requests. A request without a session, or whose session is gone, is left as it is."""
+    pairs: Final = tuple(dict.fromkeys(_session_pair(row) for row in rows if row.get("session_id")))
+    if not pairs:
+        return rows
+    whole: Final = await reader.list_picked_spend_log_sessions(
+        SpendLogPickedSessions(
+            **scope,
+            picked_sessions=tuple(session for session, _ in pairs),
+            picked_api_keys=tuple(api_key for _, api_key in pairs),
+        )
+    )
+    totals: Final = {_session_pair(row): {name: row.get(name) for name in _SESSION_TOTALS} for row in whole}
+    return tuple({**row, **totals.get(_session_pair(row), {})} if row.get("session_id") else row for row in rows)
 
 
 async def _read_sessions(
