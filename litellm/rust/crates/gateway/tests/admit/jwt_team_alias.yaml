@@ -1,5 +1,6 @@
 # A JWT naming its team by alias has the team read in Rust by that alias. The one team with it
-# is found, and its caller is served. A team that holds a budget needs Python, and an alias no
+# is found, and its caller is served. A team that holds a budget goes to Python while the budget
+# reservation is on, and an alias no
 # team or two teams hold is the core's to refuse.
 enterprise: true
 
@@ -31,8 +32,8 @@ requests:
     jwt: {claims: {sub: user-123, team_alias: capped}}
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
-    reason: credential
-    over: max_budget
+    reason: settings
+    over: general_settings.disable_budget_reservation
 
   - name: a JWT naming an alias no team holds
     jwt: {claims: {sub: user-123, team_alias: nobody}}

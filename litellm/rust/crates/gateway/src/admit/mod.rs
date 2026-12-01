@@ -20,9 +20,7 @@ use litellm_callbacks_prometheus::services::Services;
 use litellm_config::{Config, Environment};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_gateway_auth::{Auth, Authenticated, Error as AuthError, Preauthenticated};
-use litellm_gateway_auth_core::{
-    Allowlists, AuthzDenial, Caller, Credential, Model, authz::ModelList,
-};
+use litellm_gateway_auth_core::{Allowlists, AuthzDenial, Caller, Model, authz::ModelList};
 use litellm_gateway_inference::{JsonObject, MAX_BODY_BYTES, routing};
 use litellm_router_core::{Router, registry::DeploymentFilter};
 use serde_json::Value;
@@ -373,6 +371,21 @@ impl Admit {
         }
     }
 
+    /// Python holds a team's caller to the budget of the AI tool its user agent names, which it
+    /// keeps on a tag named for the team or for the user in it (`apply_ai_tool_budget_tags_pre_auth`).
+    /// The gateway checks and charges no such tag, so a caller whose team or user has one goes to
+    /// Python whatever its user agent is, and so does one whose tags could not be listed.
+    async fn ai_tool_budget(&self, caller: &Authenticated<RustRows>) -> Option<Reason> {
+        let EndUsers::Store(store) = &self.end_users else {
+            return None;
+        };
+        let holder = &caller.affiliation.holder;
+        let user_id = holder.user().map(|user| user.id());
+        Box::pin(store.has_ai_tool_tag(holder.team()?.id(), user_id))
+            .await
+            .then(|| Reason::new(Refused::Credential, "ai_tool_budget"))
+    }
+
     async fn with_end_user(
         &self,
         caller: Authenticated<RustRows>,
@@ -515,7 +528,6 @@ impl Admit {
         let team_id =
             caller.and_then(|caller| caller.affiliation.holder.team().map(|team| team.id()));
         if let Some(team_id) = team_id
-            && caller.is_some_and(|caller| matches!(caller.credential, Credential::Jwt { .. }))
             && let Model::Named(Some(model)) = model_from_body(&fields)
             && host::auth::resolved_by_team(&self.router, team_id, model)
         {
@@ -562,6 +574,11 @@ impl Admit {
         };
         if authenticated.is_some()
             && let Some(reason) = self.customer_apps().await
+        {
+            return Err(refuse(parts, body, reason));
+        }
+        if let Some(caller) = &authenticated
+            && let Some(reason) = self.ai_tool_budget(caller).await
         {
             return Err(refuse(parts, body, reason));
         }
