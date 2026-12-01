@@ -38,6 +38,11 @@ impl Default for PoolSizes {
     }
 }
 
+/// Connections of the request log writer pool (`postgres.pools.logging`, design §8.26.3); the writer
+/// has its own pool so a saturated admission pool never delays it and it never takes a connection
+/// from admission. The size is not yet a configuration key (recorded in the ledger).
+pub const LOGGING_POOL_SIZE: u32 = 4;
+
 /// Connection settings shared by all pools.
 #[derive(Debug, Clone)]
 pub struct PoolsConfig {
@@ -55,7 +60,7 @@ pub struct PoolsConfig {
     pub close_timeout: Duration,
 }
 
-/// The five isolated pools.
+/// The isolated pools: auth, admission, admin, jobs, analytics and logging.
 #[derive(Debug, Clone)]
 pub struct PgPools {
     close_timeout: Duration,
@@ -64,6 +69,7 @@ pub struct PgPools {
     admin: PgPool,
     jobs: PgPool,
     analytics: PgPool,
+    logging: PgPool,
 }
 
 impl PgPools {
@@ -104,6 +110,7 @@ impl PgPools {
             admin: open(&primary, cfg.sizes.admin).await?,
             jobs: open(&primary, cfg.sizes.jobs).await?,
             analytics: open(&analytics_opts, cfg.sizes.analytics).await?,
+            logging: open(&primary, LOGGING_POOL_SIZE).await?,
         })
     }
 
@@ -127,6 +134,11 @@ impl PgPools {
         &self.analytics
     }
 
+    /// The request log writer's pool.
+    pub fn logging(&self) -> &PgPool {
+        &self.logging
+    }
+
     /// Closes every pool, waiting at most `close_timeout` per pool for checked-out connections
     /// to come back (graceful drain, §5.3). A pool that does not drain is logged at WARN and
     /// reported as `PoolError::CloseTimeout`; the other pools are still closed.
@@ -138,6 +150,7 @@ impl PgPools {
             close_pool("admin", &self.admin, t),
             close_pool("jobs", &self.jobs, t),
             close_pool("analytics", &self.analytics, t),
+            close_pool("logging", &self.logging, t),
         );
         results
             .0
@@ -145,6 +158,7 @@ impl PgPools {
             .and(results.2)
             .and(results.3)
             .and(results.4)
+            .and(results.5)
     }
 }
 
