@@ -404,6 +404,10 @@ impl AdminRig {
             )),
             public_edge.clone(),
         );
+        let models_routes = super::admin_models::routes(&base, admin_auth.clone(), public_edge.clone());
+        let pricing_routes = super::admin_pricing::routes(&base, admin_auth.clone(), public_edge.clone());
+        let passthrough_routes =
+            super::admin_passthrough::routes(&base, admin_auth.clone(), public_edge.clone());
         let app = admin_router(state)
             .merge(playground_router(
                 admin_auth,
@@ -420,6 +424,9 @@ impl AdminRig {
             .merge(key_view_routes)
             .merge(team_routes)
             .merge(ui_config_routes)
+            .merge(models_routes)
+            .merge(pricing_routes)
+            .merge(passthrough_routes)
             .merge(public);
         AdminRig {
             base,

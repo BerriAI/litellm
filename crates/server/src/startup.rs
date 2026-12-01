@@ -165,6 +165,7 @@ use crate::config::{
 use crate::console_assets;
 use crate::hot_reload::ConfigWatcher;
 use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
+use crate::models_wiring;
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
 use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
 use crate::p9_wiring;
@@ -696,6 +697,16 @@ async fn start(
         providers: probe_providers,
         provider_credentials: probe_credentials,
     });
+    let model_routes = models_wiring::routes(models_wiring::ModelsParts {
+        cfg,
+        identity: &identity,
+        pools: &pools,
+        http: &boot.http,
+        credentials: &credential_service,
+        snapshot: &snapshot,
+        registry: &providers.registry,
+        aliases: &boot.aliases,
+    });
     let search_routes = serving.as_ref().map(|inference| {
         p9_wiring::search_routes(
             &pools,
@@ -723,7 +734,11 @@ async fn start(
             readiness.handle.clone(),
             serving,
             search_routes,
-            identity.surfaces().merge(p8.surfaces()).merge(admin_routes),
+            identity
+                .surfaces()
+                .merge(p8.surfaces())
+                .merge(admin_routes)
+                .merge(model_routes),
         )
         .await?,
     );
