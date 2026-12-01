@@ -60,6 +60,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             started: Instant::now(),
             upstream_cancel: CancellationToken::new(),
             path: vec![f.requested.group],
+            parts: None,
         };
         let success = self
             .open_stream(&f, &f.requested, upstream, live, &f.cancel)

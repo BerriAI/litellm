@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
+use litellm_infra_providers_agents::a2a::A2aDeps;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::BedrockDeps;
 use litellm_infra_providers_compat::adapter::CompatDeps;
@@ -61,6 +62,15 @@ fn rest_deps() -> RestDeps {
         http: http(),
         global_policy: loopback(),
         prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        ids: Arc::new(Ulids),
+    }
+}
+
+fn agents_deps() -> A2aDeps {
+    A2aDeps {
+        http: http(),
+        global_policy: loopback(),
         clock: Arc::new(FixedClock),
         ids: Arc::new(Ulids),
     }
@@ -123,6 +133,7 @@ fn every_family(specs: &SpecSet) -> Vec<ProviderPorts> {
     };
     [
         litellm_infra_providers_native::all(ollama_deps(), cohere_deps(), rest_deps()),
+        litellm_infra_providers_agents::all(agents_deps()),
         litellm_infra_providers_anthropic::all(anthropic, skills),
         litellm_infra_providers_openai::all(&deps, openai).unwrap(),
         litellm_infra_providers_google::all(google, google_native),
@@ -146,6 +157,7 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
     let specs = builtin_specs();
     let registry = ProviderRegistry::new(every_family(&specs)).unwrap();
     let native = [
+        litellm_infra_providers_agents::a2a::PROVIDER_ID,
         litellm_infra_providers_native::ollama::PROVIDER_ID,
         litellm_infra_providers_native::cohere::PROVIDER_ID,
         litellm_infra_providers_native::petals::PROVIDER_ID,

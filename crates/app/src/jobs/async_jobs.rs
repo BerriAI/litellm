@@ -34,7 +34,7 @@ use litellm_domain::state::async_job::AsyncJobState;
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::{ServiceUnit, Usage};
 use litellm_ports::async_jobs::{
-    AsyncJobRepo, AsyncJobRow, CancelRequest, JobStoreError, NewAsyncJob, Park,
+    AsyncJobRepo, AsyncJobRow, CancelRequest, JobStoreError, NewAsyncJob, Park, StreamedRun,
 };
 use litellm_ports::billing::{
     AdmitEffect, BillingError, BillingRepo, OperationKey, SettleEffect, SettleOutcome, Settled,
@@ -79,6 +79,17 @@ pub struct JobsConfig {
     /// How long an assistants run that stopped for tool outputs waits for them, unless the
     /// provider expires the run first.
     pub assistants_run_input_ttl: Duration,
+}
+
+impl JobsConfig {
+    /// When a run that stopped at `now` for the client's input is abandoned: after
+    /// `assistants_run_input_ttl`, or when the provider expires it, whichever is first.
+    pub fn abandon_at(&self, now: Timestamp, expires_at: Option<Timestamp>) -> Timestamp {
+        let ttl = jiff::SignedDuration::try_from(self.assistants_run_input_ttl)
+            .unwrap_or(jiff::SignedDuration::MAX);
+        let by_ttl = now.checked_add(ttl).unwrap_or(Timestamp::MAX);
+        expires_at.map_or(by_ttl, |expiry| expiry.min(by_ttl))
+    }
 }
 
 impl Default for JobsConfig {
@@ -796,6 +807,19 @@ struct HandOff<'a> {
     child_of: Option<ChildOf>,
 }
 
+/// What a streamed run is recorded with: whose it is, the id the client knows it by, where it ran and
+/// the provider's reference to it.
+pub struct StreamedRunSpec<'a> {
+    pub job: ManagedId,
+    pub internal_id: ulid::Ulid,
+    pub owner: litellm_domain::responses::Owner,
+    pub key: litellm_domain::ids::ApiKeyId,
+    pub deployment: DeploymentId,
+    pub group: ModelGroupId,
+    pub reference: &'a ProviderJobRef,
+    pub metadata: Value,
+}
+
 /// A job with what its provider currently says of it.
 #[derive(Debug)]
 pub struct JobView<S> {
@@ -1010,13 +1034,23 @@ impl AsyncJobService {
         endpoint: &E,
         c: Continuation<'_, E>,
     ) -> Result<(), AppError> {
-        let Continuation {
-            principal,
-            row,
-            open,
-            req,
-            phase,
-        } = c;
+        let target = c.open.target();
+        let submit = endpoint.submit(&target, c.req);
+        self.continue_with(c.principal, c.row, c.phase, submit)
+            .await
+            .map(drop)
+    }
+
+    /// [`AsyncJobService::continue_job`] for a provider call that answers with more than a job
+    /// reference (the stream of a continued run): `submit` is built by the caller but sent only
+    /// after the bound of the next phase is held, and its answer is returned.
+    pub(crate) async fn continue_with<T>(
+        &self,
+        principal: &Principal,
+        row: &AsyncJobRow,
+        phase: Result<UpperBound, Unboundable>,
+        submit: BoxFuture<'_, Result<T, UpstreamError>>,
+    ) -> Result<T, AppError> {
         let phase =
             phase.map_err(|reason| AppError::Admission(AdmissionFailure::Unboundable(reason)))?;
         let waiting = parked(row).ok_or(AppError::Internal(
@@ -1037,13 +1071,14 @@ impl AsyncJobService {
                 row.operation,
                 &row.job,
                 phase,
-                deadline::at(E::KIND, self.clock.now(), Duration::ZERO),
+                deadline::at(row.kind, self.clock.now(), Duration::ZERO),
                 self.cfg.first_poll_in,
             )
             .await
             .map_err(AppError::Admission)?;
-        let Err(error) = endpoint.submit(&open.target(), req).await else {
-            return Ok(());
+        let error = match submit.await {
+            Ok(answer) => return Ok(answer),
+            Err(error) => error,
         };
         tracing::warn!(event = "job_continue_refused", job = %row.job, class = ?error.class,
             status = ?error.status);
@@ -1058,6 +1093,51 @@ impl AsyncJobService {
                 error = %store),
         }
         Err(AppError::Upstream(error))
+    }
+
+    /// The job a streamed run is recorded as (§8.18.6.8 item 6): the row its client reads the run
+    /// by, with the provider reference sealed under the job id. The settlement transaction or the
+    /// hand-off writes it; nothing is written here.
+    pub(crate) async fn streamed_run(
+        &self,
+        spec: StreamedRunSpec<'_>,
+        provider_status: &str,
+    ) -> Result<StreamedRun, AppError> {
+        let sealed = self
+            .access
+            .seal(spec.owner.team, &spec.job, spec.reference)
+            .await?;
+        Ok(StreamedRun {
+            job: NewAsyncJob {
+                job: spec.job,
+                internal_id: spec.internal_id,
+                kind: JobKind::AssistantsRun,
+                owner: spec.owner,
+                key: spec.key,
+                deployment: spec.deployment,
+                placement: vec![spec.group],
+                metadata: spec.metadata,
+                provider_job_ref: sealed,
+                parent: None,
+                binding: None,
+                deadline_at: deadline::at(JobKind::AssistantsRun, self.clock.now(), Duration::ZERO),
+                first_poll_in: self.cfg.first_poll_in,
+            },
+            provider_status: sanitize_status(provider_status),
+        })
+    }
+
+    /// When the wait of a run that stopped for input now ends: the ttl, or the provider's own expiry
+    /// when that comes first.
+    pub(crate) fn input_deadline(&self, expires_at: Option<Timestamp>) -> Timestamp {
+        self.cfg.abandon_at(self.clock.now(), expires_at)
+    }
+
+    /// A new id for a run a stream starts: the job id the client will know the run by.
+    pub(crate) fn new_run_id(&self) -> Result<(ManagedId, ulid::Ulid), AppError> {
+        let job = ManagedId::generate("run", self.ids.ulid())
+            .map_err(|_| AppError::Internal("a job id could not be generated"))?;
+        Ok((job, self.ids.ulid()))
     }
 
     async fn hand_off<E: JobEndpoint>(&self, h: HandOff<'_>) -> Result<ManagedId, AppError> {
