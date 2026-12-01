@@ -108,6 +108,39 @@ async def test_options_move_to_the_top_level_and_quantiles_are_dropped(respx_moc
     assert response.answers["invoice_number"].span == (8, 16)
 
 
+def test_candidates_option_is_sent_at_the_top_level(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_URL).respond(json=_RESULT)
+
+    litellm.extraction(model="levanto/levanto-sage-2", state=_STATE, fields=_FIELDS, options={"candidates": True})
+
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "levanto-sage-2",
+        "state": _STATE,
+        "fields": _FIELDS,
+        "candidates": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "options",
+    (
+        {"state": "blocked content"},
+        {"fields": {"secret": {"type": "text", "instructions": "blocked instructions"}}},
+        {"model": "another-model"},
+        {"reference_date": "1999-01-01"},
+        {"return_state_text": True, "unknown_option": 1},
+    ),
+    ids=("state", "fields", "model", "reference_date", "unknown_option"),
+)
+def test_options_that_are_not_levanto_options_are_refused_before_http(
+    options: Mapping[str, object], respx_mock: respx.MockRouter
+) -> None:
+    with pytest.raises(litellm.BadRequestError, match="Levanto extraction does not support options"):
+        litellm.extraction(model="levanto/levanto-sage-2", state="safe", fields=_FIELDS, options=options)
+
+    assert len(respx_mock.calls) == 0
+
+
 def test_cost_bills_input_and_output_tokens_at_the_sage_row(respx_mock: respx.MockRouter) -> None:
     respx_mock.post(_URL).respond(json=_RESULT)
 

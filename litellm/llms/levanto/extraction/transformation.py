@@ -7,6 +7,7 @@ from litellm.llms.base_llm.extraction.transformation import BaseExtractionConfig
 from litellm.types.extraction import ExtractionRequestBody
 
 _PATH: Final = "/api/alpha/extractions"
+_SENT_OPTIONS: Final = frozenset({"return_state_text", "candidates"})
 _DROPPED_OPTIONS: Final = frozenset({"include_quantiles"})
 
 
@@ -29,8 +30,17 @@ class LevantoExtractionConfig(BaseExtractionConfig):
             )
         body: Final = request.model_dump(mode="json", exclude_unset=True, exclude={"images", "options"})
         options: Final = {} if request.options is None else request.options.model_dump(mode="json", exclude_none=True)
+        unknown: Final = sorted(options.keys() - _SENT_OPTIONS - _DROPPED_OPTIONS)
+        if unknown:
+            raise litellm.BadRequestError(
+                message=(
+                    f"Levanto extraction does not support options {unknown}. Supported options: {sorted(_SENT_OPTIONS)}"
+                ),
+                model=model,
+                llm_provider="levanto",
+            )
         return {
             **body,
-            **{name: value for name, value in options.items() if name not in _DROPPED_OPTIONS},
+            **{name: value for name, value in options.items() if name in _SENT_OPTIONS},
             "model": self.request_model(model),
         }
