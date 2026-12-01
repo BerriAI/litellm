@@ -325,7 +325,10 @@ async fn an_organizations_endpoint_must_be_an_official_agentcore_host_in_the_arn
 #[tokio::test]
 async fn an_organization_without_a_credential_never_falls_back_to_a_platform_one() {
     let fake = Fake::start(vec![answered()]).await;
-    let mut target = deployment(&fake.base, &with_arn(ARN, &[]));
+    let mut target = deployment(
+        "https://bedrock-agentcore.us-east-1.amazonaws.com",
+        &with_arn(ARN, &[]),
+    );
     organization(&mut target);
     let error = decide_plain(&target, &ResolvedCredentials::None)
         .await
