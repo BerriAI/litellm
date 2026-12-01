@@ -84,6 +84,9 @@ INPUTS_BY_BUILDER: Final[Mapping[str, BuilderInputs]] = MappingProxyType(
         "elevenlabs.text_to_speech.transformation.ElevenLabsTextToSpeechConfig": BuilderInputs(
             call={"litellm_params": {ElevenLabsTextToSpeechConfig.ELEVENLABS_VOICE_ID_KEY: "voice-id"}}
         ),
+        "litellm_proxy.search.transformation.LiteLLMProxySearchConfig": BuilderInputs(
+            call={"optional_params": {"search_tool_name": "web-search"}}
+        ),
         "meta.realtime.transformation.MetaRealtimeConfig": BuilderInputs(call={"model": MUSE_MODEL}),
         "openai.evals.transformation.OpenAIEvalsConfig": BuilderInputs(call={"endpoint": "evals"}),
         "openai_like.messages.transformation.JSONProviderAnthropicMessagesConfig": BuilderInputs(

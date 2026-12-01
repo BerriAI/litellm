@@ -1632,10 +1632,10 @@ async def test_a_proxy_search_tool_created_through_the_api_keeps_its_downstream_
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
     from litellm.proxy.proxy_server import ProxyConfig
 
-    proxy_config = ProxyConfig()
+    proxy_config: Final = ProxyConfig()
     proxy_config.update_config_state({})
-    router = Router(model_list=[], search_tools=[])
-    prisma_client = _prisma_client_over(_InMemorySearchToolsTable())
+    router: Final = Router(model_list=[], search_tools=[])
+    prisma_client: Final = _prisma_client_over(_InMemorySearchToolsTable())
     app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user"
     )
@@ -1645,7 +1645,7 @@ async def test_a_proxy_search_tool_created_through_the_api_keeps_its_downstream_
             patch("litellm.proxy.proxy_server.proxy_config", proxy_config),  # test-quality-ok: proxy globals are the only seam
             patch("litellm.proxy.proxy_server.llm_router", router),  # test-quality-ok: proxy globals are the only seam
         ):
-            response = TestClient(app).post(
+            response: Final = TestClient(app).post(
                 "/search_tools",
                 json={
                     "search_tool": {
@@ -1672,11 +1672,11 @@ def test_test_connection_on_a_proxy_search_tool_calls_the_downstream_tool_it_nam
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    route = respx_mock.post("https://proxy.example.com/search/remote-tavily").respond(
+    route: Final = respx_mock.post("https://proxy.example.com/search/remote-tavily").respond(
         json={"object": "search", "results": [{"title": "t", "url": "https://result.invalid", "snippet": "s"}]}
     )
     with _override_auth(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user")):
-        response = TestClient(app).post(
+        response: Final = TestClient(app).post(
             "/search_tools/test_connection",
             json={
                 "litellm_params": {

@@ -2515,7 +2515,7 @@
         "audio_speech": false,
         "rerank": false,
         "ocr": false,
-        "search": true,
+        "search": false,
         "moderations": false,
         "realtime": false,
         "video_generations": false,
