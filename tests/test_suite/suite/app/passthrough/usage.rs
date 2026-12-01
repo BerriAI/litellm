@@ -27,7 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{Reply, World, draft, principal_of, read_all, request, world, world_with};
 use crate::app::admission::e2e::{Setup, policy};
-use crate::app::inference::rig::{STUB_RESPONSES, closed_base};
+use crate::app::inference::rig::{STUB_RESPONSES, closed_base, offset_from_now, price_content};
 use crate::support::bounded;
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::error::AppError;
@@ -1111,6 +1111,161 @@ async fn anthropic_request_is_bounded_by_its_own_size_and_max_tokens() {
             "{error:?}"
         );
         assert_eq!(w.capture.seen().len(), before, "refused before it was sent");
+        w.close().await;
+    })
+    .await;
+}
+
+const ANTHROPIC_MODEL: &str = "claude-haiku-4-5-20251001";
+
+/// An Anthropic endpoint whose requests bound their own cost, on a world with a team budget.
+async fn anthropic_endpoint(case: &str) -> (World, Arc<PassthroughTarget>) {
+    use litellm_domain::limits::{Budget, BudgetPeriod};
+    use litellm_domain::money::Money;
+
+    let budget = Budget {
+        hard_limit: Some(Money::new(dec("5"))),
+        soft_limit: None,
+        period: BudgetPeriod::Month,
+    };
+    let setup = Setup {
+        team_policy: Some(policy(Some(budget), None)),
+        ..Setup::default()
+    };
+    let w = world_with(case, setup, 1000).await;
+    let target = target_with(&w, "/pt/anthropic", None, |t| {
+        t.usage = UsageSpec::Provider(Handler::Anthropic);
+    })
+    .await;
+    (w, target)
+}
+
+fn anthropic_payload() -> Value {
+    json!({
+        "model": ANTHROPIC_MODEL,
+        "max_tokens": 100,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+}
+
+fn anthropic_reply(input: u64, output: u64) -> Reply {
+    json_reply(
+        200,
+        &json!({
+            "id": "msg_01", "type": "message", "role": "assistant", "model": ANTHROPIC_MODEL,
+            "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": input, "output_tokens": output},
+        }),
+    )
+}
+
+/// What `usage` costs under the catalog row of `model`, with no cost adjustment.
+fn catalog_price(w: &World, item: &SettleItem, usage: &litellm_domain::usage::Usage) -> Decimal {
+    let snapshot = w.rig.svc.snapshot.load();
+    let entry = litellm_app::catalog::lookup(
+        snapshot.catalog.as_deref().expect("a catalog"),
+        "anthropic",
+        ANTHROPIC_MODEL,
+    )
+    .expect("a catalog entry");
+    let ctx = PricingContext {
+        at: jiff::Timestamp::now(),
+        explicit_cache: false,
+        price_version: item.cost.price_version,
+    };
+    apply(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        usage,
+        &ctx,
+    )
+    .unwrap()
+    .total
+    .amount()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_provider_margin_prices_the_passthrough_bound_and_settlement() {
+    bounded(async {
+        let (w, target) = anthropic_endpoint("pt_margin").await;
+        let payload = anthropic_payload();
+        w.rig
+            .publish_price_content(price_content(
+                Some(("anthropic", "1", (offset_from_now(3600), None))),
+                None,
+            ))
+            .await;
+        let url = "/pt/anthropic/v1/messages";
+
+        w.capture.reply_with(anthropic_reply(10, 20));
+        send(&w, &target, Post, url, &payload).await;
+        let item = last(&w);
+        assert_eq!(
+            item.cost.total.amount(),
+            catalog_price(&w, &item, &usage_of(&item)) * Decimal::TWO,
+            "a parsed response settles at the catalog price with the provider's margin"
+        );
+
+        // A response that reports more than the request allowed is charged the request's own
+        // bound, which therefore carries the margin too.
+        w.capture
+            .reply_with(anthropic_reply(100_000_000, 100_000_000));
+        send(&w, &target, Post, url, &payload).await;
+        let item = last(&w);
+        let bound_usage = litellm_domain::usage::Usage {
+            input_uncached: u64::try_from(payload.to_string().len()).unwrap(),
+            output_text: 100,
+            ..litellm_domain::usage::Usage::estimated()
+        };
+        assert_eq!(
+            item.cost.total.amount(),
+            catalog_price(&w, &item, &bound_usage) * Decimal::TWO + target.cost.per_request,
+            "the derived bound carries the provider's margin"
+        );
+        assert!(evidence(&item).get("capped_from").is_some());
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_margin_that_starts_after_admission_does_not_price_the_passthrough_settlement() {
+    bounded(async {
+        let (w, target) = anthropic_endpoint("pt_window_boundary").await;
+        w.rig
+            .publish_price_content(price_content(
+                Some(("anthropic", "1", (offset_from_now(-3), None))),
+                None,
+            ))
+            .await;
+        // The upstream answers after the margin has started; the request was admitted before.
+        w.capture.reply_with(Reply {
+            delay: std::time::Duration::from_secs(4),
+            ..anthropic_reply(10, 20)
+        });
+        send(
+            &w,
+            &target,
+            Post,
+            "/pt/anthropic/v1/messages",
+            &anthropic_payload(),
+        )
+        .await;
+        let snapshot = w.rig.svc.snapshot.load();
+        assert!(
+            snapshot
+                .adjustment_for("anthropic", None, jiff::Timestamp::now())
+                .is_some(),
+            "the margin is in force when the call settles"
+        );
+        let item = last(&w);
+        assert_eq!(
+            item.cost.total.amount(),
+            catalog_price(&w, &item, &usage_of(&item)),
+            "the settlement uses the instant the request was priced at, so no margin"
+        );
         w.close().await;
     })
     .await;

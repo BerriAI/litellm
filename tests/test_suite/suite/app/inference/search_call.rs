@@ -40,7 +40,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
-use super::rig::Rig;
+use super::rig::{Rig, offset_from_now, price_content};
 use crate::app::admission::e2e::Setup;
 
 const PRICED: &str = "tavily";
@@ -626,4 +626,42 @@ async fn an_org_private_tool_that_falls_back_to_an_internal_default_base_fails_t
         }
     );
     p.w.rig.close().await;
+}
+
+#[tokio::test]
+async fn a_provider_margin_prices_the_search_bound_and_settlement() {
+    let w = world("search_margin", Some(2)).await;
+    w.tool("web", PRICED).await;
+    let body = json!({"query": ["a", "b"]});
+    w.search(Some("web"), body.clone(), &w.principal)
+        .await
+        .unwrap();
+    w.rig
+        .publish_price_content(price_content(
+            Some((PRICED, "1", (offset_from_now(3600), None))),
+            None,
+        ))
+        .await;
+    w.search(Some("web"), body, &w.principal).await.unwrap();
+    let items = w.settled();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].cost.total.amount(), dec("0.016"));
+    assert_eq!(
+        items[1].cost.total.amount(),
+        dec("0.032"),
+        "the same search settles at twice the price under a margin of 100%"
+    );
+    let bounds =
+        sqlx::query_scalar!("SELECT upper_bound FROM billing_operations ORDER BY event_at")
+            .fetch_all(w.rig.pg())
+            .await
+            .unwrap();
+    assert_eq!(bounds.len(), 2);
+    assert_eq!(
+        bounds[1],
+        bounds[0] * Decimal::TWO,
+        "the bound carries the margin"
+    );
+    assert!(items[1].cost.total.amount() <= bounds[1]);
+    w.rig.close().await;
 }
