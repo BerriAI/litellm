@@ -156,5 +156,5 @@ def test_auto_update_config_defaults_on_and_can_be_turned_off():
 
 
 def test_uv_never_sees_the_proxy_credentials():
-    environ: Final = {"PATH": "/usr/bin", "LITELLM_PROXY_API_KEY": "sk-1234", "LITELLM_PROXY_URL": "http://proxy"}
+    environ: Final = {"PATH": "/usr/bin", "LITELLM_PROXY_API_KEY": "proxy-key", "LITELLM_PROXY_URL": "http://proxy"}
     assert package_manager_env(environ) == {"PATH": "/usr/bin"}
