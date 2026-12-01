@@ -291,8 +291,8 @@ export default function BulkGenerateKeysDialog({
                 <AlertDescription>
                   <ul className="list-disc pl-4">
                     {result.failed_members.map((failed) => (
-                      <li key={failed.user_id}>
-                        {failed.user_id}: {failed.failed_reason}
+                      <li key={failed.user_id ?? failed.user_email}>
+                        {failed.user_id ?? failed.user_email}: {failed.failed_reason}
                       </li>
                     ))}
                   </ul>

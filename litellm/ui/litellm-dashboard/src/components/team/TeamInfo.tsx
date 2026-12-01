@@ -1972,6 +1972,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         <TeamMembersComponent
           teamData={teamData}
           canEditTeam={canEditTeam}
+          canCreateMemberKeys={is_team_admin || is_proxy_admin}
           handleMemberDelete={handleMemberDelete}
           onMemberSpendReset={refreshTeamData}
           onMemberBudgetReset={refreshTeamData}

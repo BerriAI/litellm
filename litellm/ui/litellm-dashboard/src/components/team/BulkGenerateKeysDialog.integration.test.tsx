@@ -40,7 +40,10 @@ describe("BulkGenerateKeysDialog", () => {
           },
         ],
         skipped_members: [{ user_id: "carol", reason: "Member already has an active key in this team" }],
-        failed_members: [{ user_id: "dave", failed_reason: "Budget exceeded" }],
+        failed_members: [
+          { user_id: "dave", failed_reason: "Budget exceeded" },
+          { user_id: null, user_email: "erin@example.com", failed_reason: "Member has no user_id" },
+        ],
         members_remaining: 3,
       },
     });
@@ -62,11 +65,12 @@ describe("BulkGenerateKeysDialog", () => {
         key_fields: { rpm_limit: 60 },
       },
     });
-    expect(screen.getByText("2 created, 1 skipped because they already have a key, 1 failed")).toBeInTheDocument();
+    expect(screen.getByText("2 created, 1 skipped because they already have a key, 2 failed")).toBeInTheDocument();
     expect(screen.getByText("sk-bob-secret")).toBeInTheDocument();
     expect(screen.getByText("Email is not configured on this proxy")).toBeInTheDocument();
     expect(screen.getByText("1 key was not emailed")).toBeInTheDocument();
     expect(screen.getByText("dave: Budget exceeded")).toBeInTheDocument();
+    expect(screen.getByText("erin@example.com: Member has no user_id")).toBeInTheDocument();
     expect(screen.getByText("3 more members still have no key. Run this again to create them.")).toBeInTheDocument();
     expect(onKeysCreated).toHaveBeenCalledTimes(1);
   });

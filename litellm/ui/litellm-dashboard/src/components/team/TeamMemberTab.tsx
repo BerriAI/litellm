@@ -56,6 +56,7 @@ export const seedMemberBudgetFields = (
 interface TeamMemberTabProps {
   teamData: TeamData;
   canEditTeam: boolean;
+  canCreateMemberKeys: boolean;
   handleMemberDelete: (member: Member) => void;
   setSelectedEditMember: (member: Member) => void;
   setIsEditMemberModalVisible: (visible: boolean) => void;
@@ -68,6 +69,7 @@ interface TeamMemberTabProps {
 export default function TeamMemberTab({
   teamData,
   canEditTeam,
+  canCreateMemberKeys,
   handleMemberDelete,
   setSelectedEditMember,
   setIsEditMemberModalVisible,
@@ -353,7 +355,7 @@ export default function TeamMemberTab({
       <BulkGenerateKeysButton
         teamId={teamData.team_id}
         members={teamData.team_info.members_with_roles}
-        canEdit={canEditTeam}
+        canEdit={canCreateMemberKeys}
         onKeysCreated={onMemberKeysCreated}
       />
       <MemberTable

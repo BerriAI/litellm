@@ -128,6 +128,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -146,6 +147,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -167,6 +169,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -188,6 +191,7 @@ describe("TeamMembersComponent", () => {
   it("clears the member search when a different team is shown", () => {
     const props = {
       canEditTeam: false,
+      canCreateMemberKeys: false,
       handleMemberDelete: mockHandleMemberDelete,
       onMemberSpendReset: mockOnMemberSpendReset,
       onMemberBudgetReset: mockOnMemberBudgetReset,
@@ -214,6 +218,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={true}
+        canCreateMemberKeys={true}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -243,6 +248,7 @@ describe("TeamMembersComponent", () => {
           },
         })}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -272,6 +278,7 @@ describe("TeamMembersComponent", () => {
           },
         })}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -290,6 +297,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -314,6 +322,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -334,6 +343,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={teamData}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -358,6 +368,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={teamData}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -380,6 +391,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={teamData}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -422,6 +434,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={teamData}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -461,6 +474,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={teamData}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -485,6 +499,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -504,6 +519,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -526,6 +542,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={true}
+        canCreateMemberKeys={true}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -563,6 +580,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={teamData}
         canEditTeam={true}
+        canCreateMemberKeys={true}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -640,6 +658,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={true}
+        canCreateMemberKeys={true}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -673,6 +692,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={true}
+        canCreateMemberKeys={true}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -695,6 +715,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={true}
+        canCreateMemberKeys={true}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -714,6 +735,7 @@ describe("TeamMembersComponent", () => {
       <TeamMembersComponent
         teamData={createMockTeamData()}
         canEditTeam={false}
+        canCreateMemberKeys={false}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -734,6 +756,7 @@ describe("TeamMembersComponent", () => {
         <TeamMembersComponent
           teamData={createMockTeamData()}
           canEditTeam={true}
+          canCreateMemberKeys={true}
           handleMemberDelete={mockHandleMemberDelete}
           onMemberSpendReset={mockOnMemberSpendReset}
           onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -875,6 +898,7 @@ describe("TeamMembersComponent", () => {
         <TeamMembersComponent
           teamData={teamData}
           canEditTeam={canEditTeam}
+          canCreateMemberKeys={canEditTeam}
           handleMemberDelete={mockHandleMemberDelete}
           onMemberSpendReset={mockOnMemberSpendReset}
           onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -1008,11 +1032,12 @@ describe("TeamMembersComponent", () => {
 });
 
 describe("TeamMemberTab bulk key creation", () => {
-  const renderTab = (canEditTeam: boolean) =>
+  const renderTab = (canCreateMemberKeys: boolean) =>
     renderWithProviders(
       <TeamMembersComponent
         teamData={createMockTeamData()}
-        canEditTeam={canEditTeam}
+        canEditTeam={true}
+        canCreateMemberKeys={canCreateMemberKeys}
         handleMemberDelete={mockHandleMemberDelete}
         onMemberSpendReset={mockOnMemberSpendReset}
         onMemberBudgetReset={mockOnMemberBudgetReset}
@@ -1023,7 +1048,7 @@ describe("TeamMemberTab bulk key creation", () => {
       />,
     );
 
-  it("offers bulk key creation to someone who can edit the team and opens the form for this team", async () => {
+  it("offers bulk key creation to a team or proxy admin and opens the form for this team", async () => {
     renderTab(true);
 
     await userEvent.setup().click(screen.getByRole("button", { name: "Create keys for members" }));
@@ -1031,9 +1056,10 @@ describe("TeamMemberTab bulk key creation", () => {
     expect(await screen.findByRole("heading", { name: "Create a key for every member" })).toBeInTheDocument();
   });
 
-  it("hides bulk key creation from someone who cannot edit the team", () => {
+  it("hides bulk key creation from an editor the bulk route would refuse, such as an organization admin", () => {
     renderTab(false);
 
+    expect(screen.getByText("Add Member")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Create keys for members" })).not.toBeInTheDocument();
   });
 });
