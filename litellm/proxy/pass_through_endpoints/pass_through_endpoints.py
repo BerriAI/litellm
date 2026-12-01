@@ -2520,13 +2520,15 @@ async def pass_through_request(
                 builtin_provider_route=builtin_provider_route,
             )
             if logging_obj is not None:
+                guardrail_data: Final = post_call_guardrail_data or modified_response_payload
                 await queue_suppressed_failure_guardrail_metrics(
-                    post_call_guardrail_data or modified_response_payload, logging_obj.start_time, e
+                    {**guardrail_data, "litellm_logging_obj": logging_obj}, logging_obj.start_time, e
                 )
             await proxy_logging_obj.post_call_failure_hook(
                 user_api_key_dict=user_api_key_dict,
                 original_exception=e,
                 request_data=modified_response_payload,
+                record_guardrail_metrics=False,
             )
         except Exception:
             verbose_proxy_logger.warning(

@@ -57,30 +57,44 @@ def test_config_pass_through_endpoint_failure_writes_a_spend_row(gateway: Gatewa
 
 
 @pytest.mark.timeout(180)
-def test_passthrough_guardrail_block_counts_with_failure_logs_disabled(gateway: Gateway, tmp_path: Path) -> None:
-    (tmp_path / "output_guardrail.py").write_text(
+@pytest.mark.parametrize("scenario", ["post-call", "raw-pre-call", "rewritten-pre-call"])
+def test_passthrough_guardrail_block_counts_with_failure_logs_disabled(
+    gateway: Gateway, tmp_path: Path, scenario: str
+) -> None:
+    (tmp_path / "blocking_guardrail.py").write_text(
         """
-from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 
 
-class OutputGuardrail(CustomGuardrail):
+class RewriteGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        return {**data, "metadata": {**data["metadata"], "rewritten": True}}
+
+
+class BlockingGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        if data["search"] == "rewrite first":
+            assert data["metadata"]["rewritten"]
+        self.block(data)
+
     async def async_post_call_success_hook(self, data, user_api_key_dict, response):
         if response.get("result") != "restricted-result":
             return response
+        self.block(data)
+
+    def block(self, data):
         self.add_standard_logging_guardrail_information_to_request_data(
             guardrail_json_response={},
             request_data=data,
             guardrail_status="guardrail_intervened",
         )
-        raise ModifyResponseException(
-            message="Response blocked by policy.",
-            model="search",
+        self.raise_passthrough_exception(
+            violation_message="Response blocked by policy.",
             request_data=data,
-            guardrail_name=self.guardrail_name,
         )
 """
     )
+    guardrail_names: Final = ["rewrite", "search-review"] if scenario == "rewritten-pre-call" else ["search-review"]
 
     with wire_server(lambda _: Reply(body=b'{"result":"restricted-result"}')) as provider:
         config: Final = tmp_path / "guardrail-passthrough.yaml"
@@ -97,26 +111,35 @@ class OutputGuardrail(CustomGuardrail):
                             {
                                 "path": "/moderated-search",
                                 "target": provider.url,
-                                "guardrails": ["output-review"],
+                                "guardrails": guardrail_names,
                             }
                         ],
                     },
                     "guardrails": [
                         {
-                            "guardrail_name": "output-review",
+                            "guardrail_name": "rewrite",
                             "litellm_params": {
-                                "guardrail": "output_guardrail.OutputGuardrail",
-                                "mode": "post_call",
+                                "guardrail": "blocking_guardrail.RewriteGuardrail",
+                                "mode": "pre_call",
                             },
-                        }
+                        },
+                        {
+                            "guardrail_name": "search-review",
+                            "litellm_params": {
+                                "guardrail": "blocking_guardrail.BlockingGuardrail",
+                                "mode": "post_call" if scenario == "post-call" else "pre_call",
+                                "scan_raw_request": scenario == "raw-pre-call",
+                            },
+                        },
                     ],
                 }
             )
         )
         with owned_proxy(gateway, tmp_path, {}, config=config, state=OwnedState.PRIVATE) as candidate:
-            response: Final = candidate.request("POST", "/moderated-search", {"search": "hello"})
+            query: Final = "rewrite first" if scenario == "rewritten-pre-call" else "hello"
+            response: Final = candidate.request("POST", "/moderated-search", {"search": query})
             assert response.status_code == 200, response.text
-            assert response.json().get("error", {}).get("guardrail_name") == "output-review", response.text
+            assert response.json().get("error", {}).get("guardrail_name") == "search-review", response.text
             today: Final = datetime.now(timezone.utc).date()
             window: Final = {
                 "start_date": (today - timedelta(days=1)).isoformat(),
@@ -135,4 +158,4 @@ class OutputGuardrail(CustomGuardrail):
                 database_url=candidate.database_url,
             )
             assert failure_rows == []
-        assert len(provider.drain()) == 1
+        assert len(provider.drain()) == (1 if scenario == "post-call" else 0)

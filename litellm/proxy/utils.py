@@ -2123,8 +2123,13 @@ async def queue_suppressed_failure_guardrail_metrics(
     metadata: Final = _as_str_mapping(request.get(get_metadata_variable_name_from_kwargs(request)))
     await _queue_guardrail_evaluations(metadata.get("standard_logging_guardrail_information"), start_time)
     logging_obj: Final = request.get("litellm_logging_obj")
-    if isinstance(logging_obj, Logging):
-        await _queue_guardrail_evaluations(logging_obj.raw_guardrail_evaluations, start_time)
+    if isinstance(logging_obj, Logging) and logging_obj.raw_guardrail_evaluations:
+        # A response substitution can carry the raw snapshot with the same recorded entries.
+        recorded_ids: Final = frozenset(map(id, recorded_guardrail_information(request)))
+        await _queue_guardrail_evaluations(
+            tuple(entry for entry in logging_obj.raw_guardrail_evaluations if id(entry) not in recorded_ids),
+            start_time,
+        )
 
 
 def _proxy_only_error_logged_metadata_keys(*, authenticated: bool, past_pre_call: bool) -> frozenset[str]:
@@ -4721,6 +4726,7 @@ class ProxyLogging:
         traceback_str: str | None = None,
         dispatched_call_type: str | None = None,
         reply_logs_success: bool = False,
+        record_guardrail_metrics: bool = True,
     ) -> HTTPException | None:
         """
         Allows users to raise custom exceptions/log when a call fails, without having to deal with parsing Request body.
@@ -4739,6 +4745,7 @@ class ProxyLogging:
             - route: Optional[str] - The route.
             - traceback_str: Optional[str] - The traceback string, sometimes upstream endpoints might need to send the upstream traceback. In which case we use this
             - reply_logs_success: bool - True when the caller answers a guardrail's reply-style block through a stream that logs the reply as a success event, so the block is not also logged as a failure.
+            - record_guardrail_metrics: bool - False when the caller handles aggregate guardrail metrics.
 
         Returns:
             - Optional[HTTPException]: If any callback returns or raises an HTTPException, the first one found is returned.
@@ -4805,7 +4812,8 @@ class ProxyLogging:
             )
         )
 
-        if isinstance(logging_obj, Logging) and not reply_logs_success and error_type != ProxyErrorTypes.auth_error:
+        record_suppressed_metrics: Final = record_guardrail_metrics and not reply_logs_success
+        if isinstance(logging_obj, Logging) and record_suppressed_metrics and error_type != ProxyErrorTypes.auth_error:
             await queue_suppressed_failure_guardrail_metrics(
                 cast(Mapping[str, object], request_data),  # cast-ok: proxy request bodies have string keys
                 logging_obj.start_time,
