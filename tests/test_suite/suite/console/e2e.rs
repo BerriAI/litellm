@@ -93,6 +93,42 @@ async fn aria() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn api_keys_page() {
+    run_batch(
+        "console_e2e::api_keys_page",
+        "api-keys.spec.ts",
+        &[
+            "api_key_create_shows_the_secret_once_and_never_after_reload",
+            "api_key_rotate_shows_the_new_secret_once",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn change_password_page() {
+    run_batch(
+        "console_e2e::change_password_page",
+        "change-password.spec.ts",
+        &["change_password_with_real_cookies_and_back"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn prompts_page() {
+    run_batch(
+        "console_e2e::prompts_page",
+        "prompts.spec.ts",
+        &["prompt_page_offers_create_to_a_writer_only"],
+    )
+    .await;
+}
+
 #[test]
 fn missing_browser_skips_in_local_mode_and_fails_in_release_mode() {
     let missing = ["LITELLM_TEST_BROWSER", "playwright_browsers"];
