@@ -9802,6 +9802,46 @@ class TestTeamMemberAutoRouterWrites:
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
         assert row.litellm_params == stored_params
 
+    def _row_with_deployment_default(self, config: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        return self._row().model_copy(
+            update={
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": config,
+                    "complexity_router_default_model": "allowed",
+                }
+            }
+        )
+
+    @pytest.mark.asyncio
+    async def test_removing_the_only_default_model_is_rejected_before_persistence(self) -> None:
+        from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+        row: Final = self._row_with_deployment_default(self._defaultless_config())
+        stored_params: Final = copy.deepcopy(row.litellm_params)
+        database: Final = self._database(self._team(), row)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        removal: Final = PatchModelRequest(litellm_params_to_remove=("complexity_router_default_model",))
+        with self._environment(database, row), pytest.raises(ProxyException) as denied:
+            await patch_model(row.model_id, removal, actor)
+        assert denied.value.code == "400"
+        assert "complexity_router_default_model is required" in denied.value.message
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+        assert row.litellm_params == stored_params
+
+    @pytest.mark.asyncio
+    async def test_removing_the_deployment_default_model_is_accepted_when_the_config_has_one(self) -> None:
+        from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+        row: Final = self._row_with_deployment_default(self._defaultless_config(default_model="allowed"))
+        database: Final = self._database(self._team(), row)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        removal: Final = PatchModelRequest(litellm_params_to_remove=("complexity_router_default_model",))
+        with self._environment(database, row):
+            await patch_model(row.model_id, removal, actor)
+        written: Final = database.db.litellm_proxymodeltable.update.await_args.kwargs["data"]
+        assert "complexity_router_default_model" not in json.loads(written["litellm_params"])
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
     @pytest.mark.parametrize("default_source", ["deployment", "config"])

@@ -461,9 +461,13 @@ def _self_routing_violation(
     return None
 
 
+_COMPLEXITY_ROUTER_DEFAULT_SOURCES: Final = frozenset({"complexity_router_config", "complexity_router_default_model"})
+
+
 def _strategy_router_write_violation(
     incoming_params: GenericLiteLLMParams | None,
     existing_params: GenericLiteLLMParams | None,
+    removed_fields: frozenset[str] = frozenset(),
 ) -> str | None:
     """Reject writes that would corrupt a strategy router's pseudo-model.
 
@@ -515,7 +519,8 @@ def _strategy_router_write_violation(
         return model_violation
     if classify_strategy_router_model(effective_model) != "complexity":
         return None
-    if not carries_config and incoming_params.complexity_router_default_model is None:
+    clears_default: Final = bool(removed_fields & _COMPLEXITY_ROUTER_DEFAULT_SOURCES)
+    if not carries_config and not clears_default and incoming_params.complexity_router_default_model is None:
         return None
     stored_default_model: Final = _decrypted_stored_default_model(existing_params)
     default_model: Final = (
@@ -546,9 +551,12 @@ def _raise_on_strategy_router_write_violation(
     incoming_params: GenericLiteLLMParams | None,
     existing_params: GenericLiteLLMParams | None,
     model_name: str | None = None,
+    removed_fields: frozenset[str] = frozenset(),
 ) -> None:
     violation: Final = _self_routing_violation(model_name, incoming_params, existing_params) or (
-        _strategy_router_write_violation(incoming_params=incoming_params, existing_params=existing_params)
+        _strategy_router_write_violation(
+            incoming_params=incoming_params, existing_params=existing_params, removed_fields=removed_fields
+        )
     )
     if violation is None:
         return
@@ -2067,6 +2075,7 @@ async def patch_model(
             incoming_params=incoming_params,
             existing_params=remaining_params,
             model_name=patch_data.model_name or db_model.model_name,
+            removed_fields=frozenset(removals),
         )
 
         written_team_id: Final = (
