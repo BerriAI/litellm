@@ -5157,7 +5157,7 @@ class TestInteractionsPassthroughBackgroundCreatorBilling:
         logging_obj.model_call_details["custom_llm_provider"] = provider
 
         async def _events():
-            created = {"event_type": "interaction.created", "interaction": _interaction("in_progress", None)}
+            created: Final = {"event_type": "interaction.created", "interaction": _interaction("in_progress", None)}
             yield f"event: interaction.created\ndata: {json.dumps(created)}\n\n".encode()
             yield b'event: step.start\ndata: {"index": 0, "event_type": "step.start"}\n\n'
 
