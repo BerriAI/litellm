@@ -584,7 +584,7 @@ def rewrite_request_model(
         request._body = orjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
     except orjson.JSONEncodeError:
         exact_body: Final = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        request._body = exact_body  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+        request._body = exact_body  # pyright: ignore[reportPrivateUsage]  # rebind-ok: orjson cannot encode this body
 
 
 def safe_get_request_headers(request: Request | None) -> dict:
