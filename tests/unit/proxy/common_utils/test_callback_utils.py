@@ -825,6 +825,24 @@ def test_initialize_callbacks_on_proxy_keeps_previously_registered_callbacks(pro
     assert [type(cb).__name__ for cb in litellm.callbacks[1:]] == ["FloorMaxTokens"]
 
 
+def _loaded_callback_names() -> tuple[str, ...]:
+    return tuple(cb if isinstance(cb, str) else type(cb).__name__ for cb in litellm.callbacks)
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [("langsmith", ("langsmith",)), (f"{_PROBE_MODULE_NAME}.proxy_handler_instance", ("FloorMaxTokens",))],
+    ids=["built_in_name", "custom_module_path"],
+)
+@pytest.mark.parametrize("as_list", [False, True], ids=["string_value", "list_value"])
+def test_initialize_callbacks_on_proxy_loads_a_single_string_like_a_one_item_list(
+    probe_config_path: str, entry: str, expected: tuple[str, ...], as_list: bool
+):
+    _load_callbacks([entry] if as_list else entry, probe_config_path)
+
+    assert _loaded_callback_names() == expected
+
+
 def _credential(name: str, values: dict[str, object]) -> CredentialItem:
     return CredentialItem(credential_name=name, credential_values=values, credential_info={})
 
