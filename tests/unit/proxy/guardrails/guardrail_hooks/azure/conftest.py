@@ -33,7 +33,6 @@ def api_base() -> str:
 
 @pytest.fixture
 def capturing_handler() -> tuple[AsyncHTTPHandler, Sequence[httpx.Request]]:
-    """An HTTP handler answering every Content Safety call, paired with the requests it saw."""
     sent: Final[list[httpx.Request]] = []  # mutable-ok: callee-filled request log, handed back read-only
 
     def _record(request: httpx.Request) -> httpx.Response:

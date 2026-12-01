@@ -905,7 +905,6 @@ def test_update_in_memory_litellm_params_dead_env_credential_rejected_untouched(
 async def test_initialize_guardrail_without_api_key_authenticates_with_entra(
     api_base: str, capturing_handler: CapturingHandler
 ) -> None:
-    """A keyless config entry yields a guardrail that authenticates with Entra."""
     handler, sent = capturing_handler
 
     guardrail = initialize_guardrail(
