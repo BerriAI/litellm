@@ -226,7 +226,12 @@ def _bridge_session_principal(auth: UserAPIKeyAuth, method: str | None, provider
     user_id: Final = auth.user_id if auth.authenticated_by_custom_auth else None
     if method in ("message/send", "message/stream") and user_id and is_bedrock_agentcore(provider, model):
         principal: Final = json.dumps(["custom_auth", key or None, user_id]).encode("utf-8")
-        return hashlib.sha256(principal).hexdigest()
+        digest: Final = hashlib.sha256(principal).hexdigest()
+        if not key:
+            from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import KeylessAgentCoreSessionPrincipal
+
+            return KeylessAgentCoreSessionPrincipal(digest)
+        return digest
     return key
 
 
