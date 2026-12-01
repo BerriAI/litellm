@@ -381,6 +381,13 @@ logger = EnableErrorLogs()
             **({"SPEND_LOG_QUEUE_POLL_INTERVAL": "120"} if error_log_reload == "pulse" else {}),
         }
         with owned_proxy(gateway, tmp_path, env, config=path) as proxy:
+            def failure_logs() -> list[dict[str, JsonValue]]:
+                return read_rows(
+                    'SELECT status FROM "LiteLLM_SpendLogs" WHERE model_group = %s',
+                    (model,),
+                    database_url=database_url,
+                )
+
             logs_enabled: Final = not disable_error_logs or rebuild_outcome or error_log_reload == "enable"
             for prompt, guardrail in (("rejectinput", "input-filter"), ("hello", "output-filter")):
                 response: Final = proxy.request(
@@ -390,15 +397,7 @@ logger = EnableErrorLogs()
                 )
                 assert response.status_code == 400 and guardrail in response.text, response.text
                 if logs_enabled and error_log_reload is not None and guardrail == "input-filter":
-                    eventually(
-                        lambda: read_rows(
-                            'SELECT status FROM "LiteLLM_SpendLogs" WHERE model_group = %s',
-                            (model,),
-                            database_url=database_url,
-                        ),
-                        lambda rows: rows == [{"status": "failure"}],
-                        seconds=35,
-                    )
+                    eventually(failure_logs, lambda rows: rows == [{"status": "failure"}], seconds=35)
 
             expected: Final = (
                 (4, 3, 25.0)
@@ -424,15 +423,20 @@ logger = EnableErrorLogs()
                 )
                 assert canonical == [{"blocked": 0 if rebuild_outcome else 1}]
             assert len(upstream.drain()) == 1
-            logs: Final = read_rows(
-                'SELECT status FROM "LiteLLM_SpendLogs" WHERE model_group = %s',
-                (model,),
-                database_url=database_url,
-            )
-            assert logs == ([{"status": "failure"}] * 2 if logs_enabled else [])
+            if logs_enabled:
+                eventually(failure_logs, lambda rows: rows == [{"status": "failure"}] * 2, seconds=35)
+            else:
+                assert failure_logs() == []
             output_id: Final = string_value(listed_guardrail(proxy, "output-filter")["guardrail_id"])
-            indexed: Final = proxy.get("/guardrails/usage/logs", {"guardrail_id": output_id})
-            assert indexed["total"] == (1 if logs_enabled else 0), indexed
+            if logs_enabled:
+                eventually(
+                    lambda: proxy.get("/guardrails/usage/logs", {"guardrail_id": output_id}),
+                    lambda body: body["total"] == 1,
+                    seconds=35,
+                )
+            else:
+                indexed: Final = proxy.get("/guardrails/usage/logs", {"guardrail_id": output_id})
+                assert indexed["total"] == 0, indexed
 
 
 def test_copied_raw_policy_pipeline_blocks_are_counted_without_failure_logs(gateway: Gateway, tmp_path: Path) -> None:
