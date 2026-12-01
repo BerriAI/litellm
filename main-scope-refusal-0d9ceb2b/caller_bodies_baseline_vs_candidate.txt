@@ -1,0 +1,26 @@
+Caller response comparison, baseline f8d7ea42 vs candidate 0d9ceb2b, 2 gateway workers + Redis.
+Compared per operation, for the allowed call and the refused call: http_status, www_authenticate, content_type, parsed body.
+
+prompts/get                allowed                          status 200 -> 200 | IDENTICAL
+prompts/get                refused_403_insufficient_scope   status 200 -> 200 | IDENTICAL
+prompts/get                note after refusal: baseline [stored grant: scopes 3 | refresh token True | needs_scopes None] candidate [stored grant: scopes 3 | refresh token True | needs_scopes ['admin:x']]
+prompts/list               allowed                          status 200 -> 200 | IDENTICAL
+prompts/list               refused_403_insufficient_scope   status 200 -> 200 | IDENTICAL
+prompts/list               note after refusal: baseline [stored grant: scopes 3 | refresh token True | needs_scopes None] candidate [stored grant: scopes 3 | refresh token True | needs_scopes ['admin:x']]
+resources/list             allowed                          status 200 -> 200 | IDENTICAL
+resources/list             refused_403_insufficient_scope   status 200 -> 200 | IDENTICAL
+resources/list             note after refusal: baseline [stored grant: scopes 3 | refresh token True | needs_scopes None] candidate [stored grant: scopes 3 | refresh token True | needs_scopes ['admin:x']]
+resources/read             allowed                          status 200 -> 200 | IDENTICAL
+resources/read             refused_403_insufficient_scope   status 200 -> 200 | IDENTICAL
+resources/read             note after refusal: baseline [stored grant: scopes 3 | refresh token True | needs_scopes None] candidate [stored grant: scopes 3 | refresh token True | needs_scopes ['admin:x']]
+resources/templates/list   allowed                          status 200 -> 200 | IDENTICAL
+resources/templates/list   refused_403_insufficient_scope   status 200 -> 200 | IDENTICAL
+resources/templates/list   note after refusal: baseline [stored grant: scopes 3 | refresh token True | needs_scopes None] candidate [stored grant: scopes 3 | refresh token True | needs_scopes ['admin:x']]
+tools/call                 allowed                          status 200 -> 200 | IDENTICAL
+tools/call                 refused_403_insufficient_scope   status 403 -> 403 | IDENTICAL
+tools/call                 note after refusal: baseline [stored grant: scopes 3 | refresh token True | needs_scopes ['admin:x']] candidate [stored grant: scopes 3 | refresh token True | needs_scopes ['admin:x']]
+tools/list                 allowed                          status 200 -> 200 | IDENTICAL
+tools/list                 refused_403_insufficient_scope   status 200 -> 200 | IDENTICAL
+tools/list                 note after refusal: baseline [stored grant: scopes 3 | refresh token True | needs_scopes ['admin:x']] candidate [stored grant: scopes 3 | refresh token True | needs_scopes ['admin:x']]
+
+14 response pairs compared, 0 different

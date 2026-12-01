@@ -1,0 +1,1048 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.0.3, pluggy-1.6.0
+rootdir: /src
+configfile: pyproject.toml
+plugins: xdist-3.8.0, timeout-2.4.0, rerunfailures-15.1, recording-0.13.4, hypothesis-6.165.10, time-machine-2.19.0, respx-0.22.0, asyncio-1.3.0, mock-3.15.1, requests-mock-1.12.1, cov-5.0.0, socket-0.8.1, anyio-4.14.2
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=session, asyncio_default_test_loop_scope=function
+collected 1826 items / 1800 deselected / 26 selected
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py F.F.F.F.F.F.F.F.  [ 61%]
+tests/unit/proxy/mcp_server/test_db_credentials.py .....F.F..            [100%]
+
+=================================== FAILURES ===================================
+_ TestMCPToolsListAuthSurfacing.test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[get-prompt-insufficient-scope] _
+
+self = <tests.unit.proxy.mcp_server.test_mcp_server_manager.TestMCPToolsListAuthSurfacing object at 0x76f9b83b0d70>
+credentials_prisma = namespace(db=namespace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object a...pace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object at 0x76f9b86e4170>))
+challenge = 'Bearer error="insufficient_scope", scope="gist"', note = ['gist']
+refused_method = 'prompts/get'
+operation = <function TestMCPToolsListAuthSurfacing.<lambda> at 0x76f9aef21440>
+relays = True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("challenge", "note"),
+        [('Bearer error="insufficient_scope", scope="gist"', ["gist"]), ('Bearer realm="upstream"', None)],
+        ids=["insufficient-scope", "other-403"],
+    )
+    @pytest.mark.parametrize(
+        ("refused_method", "operation", "relays"),
+        [
+            ("prompts/get", lambda manager, server, caller: manager.get_prompt_from_server(server, caller, "p"), True),
+            (
+                "resources/read",
+                lambda manager, server, caller: manager.read_resource_from_server(server, caller, AnyUrl("file:///r")),
+                True,
+            ),
+            (
+                "prompts/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(server, ListPromptsRequest(), caller),
+                True,
+            ),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourcesRequest(), caller
+                ),
+                True,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourceTemplatesRequest(), caller
+                ),
+                True,
+            ),
+            ("prompts/list", lambda manager, server, caller: manager.get_prompts_from_server(server, caller), False),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_resources_from_server(server, caller),
+                False,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_resource_templates_from_server(server, caller),
+                False,
+            ),
+        ],
+        ids=[
+            "get-prompt",
+            "read-resource",
+            "prompts-page",
+            "resources-page",
+            "templates-page",
+            "prompt-listing",
+            "resource-listing",
+            "template-listing",
+        ],
+    )
+    async def test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant(
+        self,
+        credentials_prisma: SimpleNamespace,
+        challenge: str,
+        note: list[str] | None,
+        refused_method: str,
+        operation: Callable[[MCPServerManager, MCPServer, UserAPIKeyAuth], Awaitable[object]],
+        relays: bool,
+    ) -> None:
+        from litellm.proxy.mcp_server import db
+        from litellm.proxy.mcp_server.faults.list_outcomes import upstream_auth_challenge
+    
+        for user_id in ("alice", "bob"):
+            await db.store_user_oauth_credential(credentials_prisma, user_id, "managed-docs", f"vendor-{user_id}")
+        server: Final = MCPServer(
+            server_id="managed-docs",
+            name="managed-docs",
+            url="https://up.example.com/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="authorization_code",
+        )
+        authorizations: Final[list[str | None]] = []
+        manager: Final = MCPServerManager(
+            upstream_transport=httpx2.MockTransport(_upstream_refusing(refused_method, challenge, authorizations))
+        )
+        manager.registry[server.server_id] = server
+    
+        outcome: Final = await _outcome(operation(manager, server, UserAPIKeyAuth(user_id="alice")))
+    
+        assert authorizations == ["Bearer vendor-alice"]
+        if relays:
+            assert isinstance(outcome, Exception) and upstream_auth_challenge(outcome) == (403, challenge)
+        else:
+            assert outcome == []
+        alice: Final = await db.get_user_oauth_credential(credentials_prisma, "alice", "managed-docs")
+        bob: Final = await db.get_user_oauth_credential(credentials_prisma, "bob", "managed-docs")
+>       assert alice is not None and alice.get("needs_scopes") == note
+E       AssertionError: assert ({'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:15.138720+00:00', 'grant_id': 'ba6893e9-8bae-4451-ba1f-8ca32b90b8bf', 'type': 'oauth2'} is not None and None == ['gist'])
+E        +  where None = <built-in method get of dict object at 0x76f9aeffc780>('needs_scopes')
+E        +    where <built-in method get of dict object at 0x76f9aeffc780> = {'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:15.138720+00:00', 'grant_id': 'ba6893e9-8bae-4451-ba1f-8ca32b90b8bf', 'type': 'oauth2'}.get
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py:12376: AssertionError
+----------------------------- Captured stderr call -----------------------------
+20:04:15 - LiteLLM:WARNING: client.py:966 - MCP client run_with_session failed for https://up.example.com/mcp
+20:04:15 - LiteLLM:ERROR: client.py:1502 - MCP client get_prompt failed - Error Type: HTTPStatusError, Error: Client error '403 Forbidden' for url 'https://up.example.com/mcp'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403, Prompt: p, Server: https://up.example.com/mcp, Transport: MCPTransport.http
+------------------------------ Captured log call -------------------------------
+WARNING  LiteLLM:client.py:966 MCP client run_with_session failed for https://up.example.com/mcp
+ERROR    LiteLLM:client.py:1502 MCP client get_prompt failed - Error Type: HTTPStatusError, Error: Client error '403 Forbidden' for url 'https://up.example.com/mcp'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403, Prompt: p, Server: https://up.example.com/mcp, Transport: MCPTransport.http
+_ TestMCPToolsListAuthSurfacing.test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[prompt-listing-insufficient-scope] _
+
+self = <tests.unit.proxy.mcp_server.test_mcp_server_manager.TestMCPToolsListAuthSurfacing object at 0x76f9b83b1a60>
+credentials_prisma = namespace(db=namespace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object a...pace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object at 0x76f9aefb8260>))
+challenge = 'Bearer error="insufficient_scope", scope="gist"', note = ['gist']
+refused_method = 'prompts/list'
+operation = <function TestMCPToolsListAuthSurfacing.<lambda> at 0x76f9aef21760>
+relays = False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("challenge", "note"),
+        [('Bearer error="insufficient_scope", scope="gist"', ["gist"]), ('Bearer realm="upstream"', None)],
+        ids=["insufficient-scope", "other-403"],
+    )
+    @pytest.mark.parametrize(
+        ("refused_method", "operation", "relays"),
+        [
+            ("prompts/get", lambda manager, server, caller: manager.get_prompt_from_server(server, caller, "p"), True),
+            (
+                "resources/read",
+                lambda manager, server, caller: manager.read_resource_from_server(server, caller, AnyUrl("file:///r")),
+                True,
+            ),
+            (
+                "prompts/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(server, ListPromptsRequest(), caller),
+                True,
+            ),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourcesRequest(), caller
+                ),
+                True,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourceTemplatesRequest(), caller
+                ),
+                True,
+            ),
+            ("prompts/list", lambda manager, server, caller: manager.get_prompts_from_server(server, caller), False),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_resources_from_server(server, caller),
+                False,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_resource_templates_from_server(server, caller),
+                False,
+            ),
+        ],
+        ids=[
+            "get-prompt",
+            "read-resource",
+            "prompts-page",
+            "resources-page",
+            "templates-page",
+            "prompt-listing",
+            "resource-listing",
+            "template-listing",
+        ],
+    )
+    async def test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant(
+        self,
+        credentials_prisma: SimpleNamespace,
+        challenge: str,
+        note: list[str] | None,
+        refused_method: str,
+        operation: Callable[[MCPServerManager, MCPServer, UserAPIKeyAuth], Awaitable[object]],
+        relays: bool,
+    ) -> None:
+        from litellm.proxy.mcp_server import db
+        from litellm.proxy.mcp_server.faults.list_outcomes import upstream_auth_challenge
+    
+        for user_id in ("alice", "bob"):
+            await db.store_user_oauth_credential(credentials_prisma, user_id, "managed-docs", f"vendor-{user_id}")
+        server: Final = MCPServer(
+            server_id="managed-docs",
+            name="managed-docs",
+            url="https://up.example.com/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="authorization_code",
+        )
+        authorizations: Final[list[str | None]] = []
+        manager: Final = MCPServerManager(
+            upstream_transport=httpx2.MockTransport(_upstream_refusing(refused_method, challenge, authorizations))
+        )
+        manager.registry[server.server_id] = server
+    
+        outcome: Final = await _outcome(operation(manager, server, UserAPIKeyAuth(user_id="alice")))
+    
+        assert authorizations == ["Bearer vendor-alice"]
+        if relays:
+            assert isinstance(outcome, Exception) and upstream_auth_challenge(outcome) == (403, challenge)
+        else:
+            assert outcome == []
+        alice: Final = await db.get_user_oauth_credential(credentials_prisma, "alice", "managed-docs")
+        bob: Final = await db.get_user_oauth_credential(credentials_prisma, "bob", "managed-docs")
+>       assert alice is not None and alice.get("needs_scopes") == note
+E       AssertionError: assert ({'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:15.615346+00:00', 'grant_id': '4bdfc676-2af7-472c-a27b-0df8af790d1d', 'type': 'oauth2'} is not None and None == ['gist'])
+E        +  where None = <built-in method get of dict object at 0x76f9aec17000>('needs_scopes')
+E        +    where <built-in method get of dict object at 0x76f9aec17000> = {'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:15.615346+00:00', 'grant_id': '4bdfc676-2af7-472c-a27b-0df8af790d1d', 'type': 'oauth2'}.get
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py:12376: AssertionError
+----------------------------- Captured stderr call -----------------------------
+20:04:15 - LiteLLM:WARNING: client.py:966 - MCP client run_with_session failed for https://up.example.com/mcp
+20:04:15 - LiteLLM:WARNING: mcp_server_manager.py:5233 - Failed to get prompts from server managed-docs: Client error '403 Forbidden' for url 'https://up.example.com/mcp'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403
+------------------------------ Captured log call -------------------------------
+WARNING  LiteLLM:client.py:966 MCP client run_with_session failed for https://up.example.com/mcp
+WARNING  LiteLLM:mcp_server_manager.py:5233 Failed to get prompts from server managed-docs: Client error '403 Forbidden' for url 'https://up.example.com/mcp'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403
+_ TestMCPToolsListAuthSurfacing.test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[prompts-page-insufficient-scope] _
+
+self = <tests.unit.proxy.mcp_server.test_mcp_server_manager.TestMCPToolsListAuthSurfacing object at 0x76f9b83b15e0>
+credentials_prisma = namespace(db=namespace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object a...pace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object at 0x76f9b90a0830>))
+challenge = 'Bearer error="insufficient_scope", scope="gist"', note = ['gist']
+refused_method = 'prompts/list'
+operation = <function TestMCPToolsListAuthSurfacing.<lambda> at 0x76f9aef21580>
+relays = True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("challenge", "note"),
+        [('Bearer error="insufficient_scope", scope="gist"', ["gist"]), ('Bearer realm="upstream"', None)],
+        ids=["insufficient-scope", "other-403"],
+    )
+    @pytest.mark.parametrize(
+        ("refused_method", "operation", "relays"),
+        [
+            ("prompts/get", lambda manager, server, caller: manager.get_prompt_from_server(server, caller, "p"), True),
+            (
+                "resources/read",
+                lambda manager, server, caller: manager.read_resource_from_server(server, caller, AnyUrl("file:///r")),
+                True,
+            ),
+            (
+                "prompts/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(server, ListPromptsRequest(), caller),
+                True,
+            ),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourcesRequest(), caller
+                ),
+                True,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourceTemplatesRequest(), caller
+                ),
+                True,
+            ),
+            ("prompts/list", lambda manager, server, caller: manager.get_prompts_from_server(server, caller), False),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_resources_from_server(server, caller),
+                False,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_resource_templates_from_server(server, caller),
+                False,
+            ),
+        ],
+        ids=[
+            "get-prompt",
+            "read-resource",
+            "prompts-page",
+            "resources-page",
+            "templates-page",
+            "prompt-listing",
+            "resource-listing",
+            "template-listing",
+        ],
+    )
+    async def test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant(
+        self,
+        credentials_prisma: SimpleNamespace,
+        challenge: str,
+        note: list[str] | None,
+        refused_method: str,
+        operation: Callable[[MCPServerManager, MCPServer, UserAPIKeyAuth], Awaitable[object]],
+        relays: bool,
+    ) -> None:
+        from litellm.proxy.mcp_server import db
+        from litellm.proxy.mcp_server.faults.list_outcomes import upstream_auth_challenge
+    
+        for user_id in ("alice", "bob"):
+            await db.store_user_oauth_credential(credentials_prisma, user_id, "managed-docs", f"vendor-{user_id}")
+        server: Final = MCPServer(
+            server_id="managed-docs",
+            name="managed-docs",
+            url="https://up.example.com/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="authorization_code",
+        )
+        authorizations: Final[list[str | None]] = []
+        manager: Final = MCPServerManager(
+            upstream_transport=httpx2.MockTransport(_upstream_refusing(refused_method, challenge, authorizations))
+        )
+        manager.registry[server.server_id] = server
+    
+        outcome: Final = await _outcome(operation(manager, server, UserAPIKeyAuth(user_id="alice")))
+    
+        assert authorizations == ["Bearer vendor-alice"]
+        if relays:
+            assert isinstance(outcome, Exception) and upstream_auth_challenge(outcome) == (403, challenge)
+        else:
+            assert outcome == []
+        alice: Final = await db.get_user_oauth_credential(credentials_prisma, "alice", "managed-docs")
+        bob: Final = await db.get_user_oauth_credential(credentials_prisma, "bob", "managed-docs")
+>       assert alice is not None and alice.get("needs_scopes") == note
+E       AssertionError: assert ({'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:16.867153+00:00', 'grant_id': '46659fd1-4087-440d-b29d-5a4aa9b7e23e', 'type': 'oauth2'} is not None and None == ['gist'])
+E        +  where None = <built-in method get of dict object at 0x76f9af014d40>('needs_scopes')
+E        +    where <built-in method get of dict object at 0x76f9af014d40> = {'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:16.867153+00:00', 'grant_id': '46659fd1-4087-440d-b29d-5a4aa9b7e23e', 'type': 'oauth2'}.get
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py:12376: AssertionError
+_ TestMCPToolsListAuthSurfacing.test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[read-resource-insufficient-scope] _
+
+self = <tests.unit.proxy.mcp_server.test_mcp_server_manager.TestMCPToolsListAuthSurfacing object at 0x76f9b83b1100>
+credentials_prisma = namespace(db=namespace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object a...pace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object at 0x76f9b90e4440>))
+challenge = 'Bearer error="insufficient_scope", scope="gist"', note = ['gist']
+refused_method = 'resources/read'
+operation = <function TestMCPToolsListAuthSurfacing.<lambda> at 0x76f9aef214e0>
+relays = True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("challenge", "note"),
+        [('Bearer error="insufficient_scope", scope="gist"', ["gist"]), ('Bearer realm="upstream"', None)],
+        ids=["insufficient-scope", "other-403"],
+    )
+    @pytest.mark.parametrize(
+        ("refused_method", "operation", "relays"),
+        [
+            ("prompts/get", lambda manager, server, caller: manager.get_prompt_from_server(server, caller, "p"), True),
+            (
+                "resources/read",
+                lambda manager, server, caller: manager.read_resource_from_server(server, caller, AnyUrl("file:///r")),
+                True,
+            ),
+            (
+                "prompts/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(server, ListPromptsRequest(), caller),
+                True,
+            ),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourcesRequest(), caller
+                ),
+                True,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourceTemplatesRequest(), caller
+                ),
+                True,
+            ),
+            ("prompts/list", lambda manager, server, caller: manager.get_prompts_from_server(server, caller), False),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_resources_from_server(server, caller),
+                False,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_resource_templates_from_server(server, caller),
+                False,
+            ),
+        ],
+        ids=[
+            "get-prompt",
+            "read-resource",
+            "prompts-page",
+            "resources-page",
+            "templates-page",
+            "prompt-listing",
+            "resource-listing",
+            "template-listing",
+        ],
+    )
+    async def test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant(
+        self,
+        credentials_prisma: SimpleNamespace,
+        challenge: str,
+        note: list[str] | None,
+        refused_method: str,
+        operation: Callable[[MCPServerManager, MCPServer, UserAPIKeyAuth], Awaitable[object]],
+        relays: bool,
+    ) -> None:
+        from litellm.proxy.mcp_server import db
+        from litellm.proxy.mcp_server.faults.list_outcomes import upstream_auth_challenge
+    
+        for user_id in ("alice", "bob"):
+            await db.store_user_oauth_credential(credentials_prisma, user_id, "managed-docs", f"vendor-{user_id}")
+        server: Final = MCPServer(
+            server_id="managed-docs",
+            name="managed-docs",
+            url="https://up.example.com/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="authorization_code",
+        )
+        authorizations: Final[list[str | None]] = []
+        manager: Final = MCPServerManager(
+            upstream_transport=httpx2.MockTransport(_upstream_refusing(refused_method, challenge, authorizations))
+        )
+        manager.registry[server.server_id] = server
+    
+        outcome: Final = await _outcome(operation(manager, server, UserAPIKeyAuth(user_id="alice")))
+    
+        assert authorizations == ["Bearer vendor-alice"]
+        if relays:
+            assert isinstance(outcome, Exception) and upstream_auth_challenge(outcome) == (403, challenge)
+        else:
+            assert outcome == []
+        alice: Final = await db.get_user_oauth_credential(credentials_prisma, "alice", "managed-docs")
+        bob: Final = await db.get_user_oauth_credential(credentials_prisma, "bob", "managed-docs")
+>       assert alice is not None and alice.get("needs_scopes") == note
+E       AssertionError: assert ({'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:17.147242+00:00', 'grant_id': '1142075b-0891-446b-b3e2-8f239996b12c', 'type': 'oauth2'} is not None and None == ['gist'])
+E        +  where None = <built-in method get of dict object at 0x76f9aeb242c0>('needs_scopes')
+E        +    where <built-in method get of dict object at 0x76f9aeb242c0> = {'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:17.147242+00:00', 'grant_id': '1142075b-0891-446b-b3e2-8f239996b12c', 'type': 'oauth2'}.get
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py:12376: AssertionError
+----------------------------- Captured stderr call -----------------------------
+20:04:17 - LiteLLM:WARNING: client.py:966 - MCP client run_with_session failed for https://up.example.com/mcp
+20:04:17 - LiteLLM:ERROR: client.py:1699 - MCP client read_resource failed - Error Type: HTTPStatusError, Error: Client error '403 Forbidden' for url 'https://up.example.com/mcp'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403, Url: file:///r, Server: https://up.example.com/mcp, Transport: MCPTransport.http
+------------------------------ Captured log call -------------------------------
+WARNING  LiteLLM:client.py:966 MCP client run_with_session failed for https://up.example.com/mcp
+ERROR    LiteLLM:client.py:1699 MCP client read_resource failed - Error Type: HTTPStatusError, Error: Client error '403 Forbidden' for url 'https://up.example.com/mcp'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403, Url: file:///r, Server: https://up.example.com/mcp, Transport: MCPTransport.http
+_ TestMCPToolsListAuthSurfacing.test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[resource-listing-insufficient-scope] _
+
+self = <tests.unit.proxy.mcp_server.test_mcp_server_manager.TestMCPToolsListAuthSurfacing object at 0x76f9b83b1be0>
+credentials_prisma = namespace(db=namespace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object a...pace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object at 0x76f9b90e43b0>))
+challenge = 'Bearer error="insufficient_scope", scope="gist"', note = ['gist']
+refused_method = 'resources/list'
+operation = <function TestMCPToolsListAuthSurfacing.<lambda> at 0x76f9aef21800>
+relays = False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("challenge", "note"),
+        [('Bearer error="insufficient_scope", scope="gist"', ["gist"]), ('Bearer realm="upstream"', None)],
+        ids=["insufficient-scope", "other-403"],
+    )
+    @pytest.mark.parametrize(
+        ("refused_method", "operation", "relays"),
+        [
+            ("prompts/get", lambda manager, server, caller: manager.get_prompt_from_server(server, caller, "p"), True),
+            (
+                "resources/read",
+                lambda manager, server, caller: manager.read_resource_from_server(server, caller, AnyUrl("file:///r")),
+                True,
+            ),
+            (
+                "prompts/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(server, ListPromptsRequest(), caller),
+                True,
+            ),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourcesRequest(), caller
+                ),
+                True,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourceTemplatesRequest(), caller
+                ),
+                True,
+            ),
+            ("prompts/list", lambda manager, server, caller: manager.get_prompts_from_server(server, caller), False),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_resources_from_server(server, caller),
+                False,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_resource_templates_from_server(server, caller),
+                False,
+            ),
+        ],
+        ids=[
+            "get-prompt",
+            "read-resource",
+            "prompts-page",
+            "resources-page",
+            "templates-page",
+            "prompt-listing",
+            "resource-listing",
+            "template-listing",
+        ],
+    )
+    async def test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant(
+        self,
+        credentials_prisma: SimpleNamespace,
+        challenge: str,
+        note: list[str] | None,
+        refused_method: str,
+        operation: Callable[[MCPServerManager, MCPServer, UserAPIKeyAuth], Awaitable[object]],
+        relays: bool,
+    ) -> None:
+        from litellm.proxy.mcp_server import db
+        from litellm.proxy.mcp_server.faults.list_outcomes import upstream_auth_challenge
+    
+        for user_id in ("alice", "bob"):
+            await db.store_user_oauth_credential(credentials_prisma, user_id, "managed-docs", f"vendor-{user_id}")
+        server: Final = MCPServer(
+            server_id="managed-docs",
+            name="managed-docs",
+            url="https://up.example.com/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="authorization_code",
+        )
+        authorizations: Final[list[str | None]] = []
+        manager: Final = MCPServerManager(
+            upstream_transport=httpx2.MockTransport(_upstream_refusing(refused_method, challenge, authorizations))
+        )
+        manager.registry[server.server_id] = server
+    
+        outcome: Final = await _outcome(operation(manager, server, UserAPIKeyAuth(user_id="alice")))
+    
+        assert authorizations == ["Bearer vendor-alice"]
+        if relays:
+            assert isinstance(outcome, Exception) and upstream_auth_challenge(outcome) == (403, challenge)
+        else:
+            assert outcome == []
+        alice: Final = await db.get_user_oauth_credential(credentials_prisma, "alice", "managed-docs")
+        bob: Final = await db.get_user_oauth_credential(credentials_prisma, "bob", "managed-docs")
+>       assert alice is not None and alice.get("needs_scopes") == note
+E       AssertionError: assert ({'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:17.464609+00:00', 'grant_id': 'd1de9a04-1f8a-438e-83f6-e457b2383b1d', 'type': 'oauth2'} is not None and None == ['gist'])
+E        +  where None = <built-in method get of dict object at 0x76f9af0293c0>('needs_scopes')
+E        +    where <built-in method get of dict object at 0x76f9af0293c0> = {'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:17.464609+00:00', 'grant_id': 'd1de9a04-1f8a-438e-83f6-e457b2383b1d', 'type': 'oauth2'}.get
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py:12376: AssertionError
+----------------------------- Captured stderr call -----------------------------
+20:04:17 - LiteLLM:WARNING: client.py:966 - MCP client run_with_session failed for https://up.example.com/mcp
+20:04:17 - LiteLLM:WARNING: mcp_server_manager.py:5256 - Failed to get resources from server managed-docs: Client error '403 Forbidden' for url 'https://up.example.com/mcp'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403
+------------------------------ Captured log call -------------------------------
+WARNING  LiteLLM:client.py:966 MCP client run_with_session failed for https://up.example.com/mcp
+WARNING  LiteLLM:mcp_server_manager.py:5256 Failed to get resources from server managed-docs: Client error '403 Forbidden' for url 'https://up.example.com/mcp'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403
+_ TestMCPToolsListAuthSurfacing.test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[resources-page-insufficient-scope] _
+
+self = <tests.unit.proxy.mcp_server.test_mcp_server_manager.TestMCPToolsListAuthSurfacing object at 0x76f9b83b1760>
+credentials_prisma = namespace(db=namespace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object a...pace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object at 0x76f9b90e45f0>))
+challenge = 'Bearer error="insufficient_scope", scope="gist"', note = ['gist']
+refused_method = 'resources/list'
+operation = <function TestMCPToolsListAuthSurfacing.<lambda> at 0x76f9aef21620>
+relays = True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("challenge", "note"),
+        [('Bearer error="insufficient_scope", scope="gist"', ["gist"]), ('Bearer realm="upstream"', None)],
+        ids=["insufficient-scope", "other-403"],
+    )
+    @pytest.mark.parametrize(
+        ("refused_method", "operation", "relays"),
+        [
+            ("prompts/get", lambda manager, server, caller: manager.get_prompt_from_server(server, caller, "p"), True),
+            (
+                "resources/read",
+                lambda manager, server, caller: manager.read_resource_from_server(server, caller, AnyUrl("file:///r")),
+                True,
+            ),
+            (
+                "prompts/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(server, ListPromptsRequest(), caller),
+                True,
+            ),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourcesRequest(), caller
+                ),
+                True,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourceTemplatesRequest(), caller
+                ),
+                True,
+            ),
+            ("prompts/list", lambda manager, server, caller: manager.get_prompts_from_server(server, caller), False),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_resources_from_server(server, caller),
+                False,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_resource_templates_from_server(server, caller),
+                False,
+            ),
+        ],
+        ids=[
+            "get-prompt",
+            "read-resource",
+            "prompts-page",
+            "resources-page",
+            "templates-page",
+            "prompt-listing",
+            "resource-listing",
+            "template-listing",
+        ],
+    )
+    async def test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant(
+        self,
+        credentials_prisma: SimpleNamespace,
+        challenge: str,
+        note: list[str] | None,
+        refused_method: str,
+        operation: Callable[[MCPServerManager, MCPServer, UserAPIKeyAuth], Awaitable[object]],
+        relays: bool,
+    ) -> None:
+        from litellm.proxy.mcp_server import db
+        from litellm.proxy.mcp_server.faults.list_outcomes import upstream_auth_challenge
+    
+        for user_id in ("alice", "bob"):
+            await db.store_user_oauth_credential(credentials_prisma, user_id, "managed-docs", f"vendor-{user_id}")
+        server: Final = MCPServer(
+            server_id="managed-docs",
+            name="managed-docs",
+            url="https://up.example.com/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="authorization_code",
+        )
+        authorizations: Final[list[str | None]] = []
+        manager: Final = MCPServerManager(
+            upstream_transport=httpx2.MockTransport(_upstream_refusing(refused_method, challenge, authorizations))
+        )
+        manager.registry[server.server_id] = server
+    
+        outcome: Final = await _outcome(operation(manager, server, UserAPIKeyAuth(user_id="alice")))
+    
+        assert authorizations == ["Bearer vendor-alice"]
+        if relays:
+            assert isinstance(outcome, Exception) and upstream_auth_challenge(outcome) == (403, challenge)
+        else:
+            assert outcome == []
+        alice: Final = await db.get_user_oauth_credential(credentials_prisma, "alice", "managed-docs")
+        bob: Final = await db.get_user_oauth_credential(credentials_prisma, "bob", "managed-docs")
+>       assert alice is not None and alice.get("needs_scopes") == note
+E       AssertionError: assert ({'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:17.742421+00:00', 'grant_id': 'a4589d0d-2787-494f-a4b2-715c38a379e0', 'type': 'oauth2'} is not None and None == ['gist'])
+E        +  where None = <built-in method get of dict object at 0x76f9aec26300>('needs_scopes')
+E        +    where <built-in method get of dict object at 0x76f9aec26300> = {'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:17.742421+00:00', 'grant_id': 'a4589d0d-2787-494f-a4b2-715c38a379e0', 'type': 'oauth2'}.get
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py:12376: AssertionError
+_ TestMCPToolsListAuthSurfacing.test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[template-listing-insufficient-scope] _
+
+self = <tests.unit.proxy.mcp_server.test_mcp_server_manager.TestMCPToolsListAuthSurfacing object at 0x76f9b83b1d60>
+credentials_prisma = namespace(db=namespace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object a...pace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object at 0x76f9b8d476b0>))
+challenge = 'Bearer error="insufficient_scope", scope="gist"', note = ['gist']
+refused_method = 'resources/templates/list'
+operation = <function TestMCPToolsListAuthSurfacing.<lambda> at 0x76f9aef218a0>
+relays = False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("challenge", "note"),
+        [('Bearer error="insufficient_scope", scope="gist"', ["gist"]), ('Bearer realm="upstream"', None)],
+        ids=["insufficient-scope", "other-403"],
+    )
+    @pytest.mark.parametrize(
+        ("refused_method", "operation", "relays"),
+        [
+            ("prompts/get", lambda manager, server, caller: manager.get_prompt_from_server(server, caller, "p"), True),
+            (
+                "resources/read",
+                lambda manager, server, caller: manager.read_resource_from_server(server, caller, AnyUrl("file:///r")),
+                True,
+            ),
+            (
+                "prompts/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(server, ListPromptsRequest(), caller),
+                True,
+            ),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourcesRequest(), caller
+                ),
+                True,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourceTemplatesRequest(), caller
+                ),
+                True,
+            ),
+            ("prompts/list", lambda manager, server, caller: manager.get_prompts_from_server(server, caller), False),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_resources_from_server(server, caller),
+                False,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_resource_templates_from_server(server, caller),
+                False,
+            ),
+        ],
+        ids=[
+            "get-prompt",
+            "read-resource",
+            "prompts-page",
+            "resources-page",
+            "templates-page",
+            "prompt-listing",
+            "resource-listing",
+            "template-listing",
+        ],
+    )
+    async def test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant(
+        self,
+        credentials_prisma: SimpleNamespace,
+        challenge: str,
+        note: list[str] | None,
+        refused_method: str,
+        operation: Callable[[MCPServerManager, MCPServer, UserAPIKeyAuth], Awaitable[object]],
+        relays: bool,
+    ) -> None:
+        from litellm.proxy.mcp_server import db
+        from litellm.proxy.mcp_server.faults.list_outcomes import upstream_auth_challenge
+    
+        for user_id in ("alice", "bob"):
+            await db.store_user_oauth_credential(credentials_prisma, user_id, "managed-docs", f"vendor-{user_id}")
+        server: Final = MCPServer(
+            server_id="managed-docs",
+            name="managed-docs",
+            url="https://up.example.com/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="authorization_code",
+        )
+        authorizations: Final[list[str | None]] = []
+        manager: Final = MCPServerManager(
+            upstream_transport=httpx2.MockTransport(_upstream_refusing(refused_method, challenge, authorizations))
+        )
+        manager.registry[server.server_id] = server
+    
+        outcome: Final = await _outcome(operation(manager, server, UserAPIKeyAuth(user_id="alice")))
+    
+        assert authorizations == ["Bearer vendor-alice"]
+        if relays:
+            assert isinstance(outcome, Exception) and upstream_auth_challenge(outcome) == (403, challenge)
+        else:
+            assert outcome == []
+        alice: Final = await db.get_user_oauth_credential(credentials_prisma, "alice", "managed-docs")
+        bob: Final = await db.get_user_oauth_credential(credentials_prisma, "bob", "managed-docs")
+>       assert alice is not None and alice.get("needs_scopes") == note
+E       AssertionError: assert ({'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:18.016441+00:00', 'grant_id': '627ed2f4-0307-472a-8cd7-be6b2a016f30', 'type': 'oauth2'} is not None and None == ['gist'])
+E        +  where None = <built-in method get of dict object at 0x76f9af0c7f00>('needs_scopes')
+E        +    where <built-in method get of dict object at 0x76f9af0c7f00> = {'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:18.016441+00:00', 'grant_id': '627ed2f4-0307-472a-8cd7-be6b2a016f30', 'type': 'oauth2'}.get
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py:12376: AssertionError
+----------------------------- Captured stderr call -----------------------------
+20:04:18 - LiteLLM:WARNING: client.py:966 - MCP client run_with_session failed for https://up.example.com/mcp
+20:04:18 - LiteLLM:WARNING: mcp_server_manager.py:5372 - Failed to get resource_templates from server managed-docs: Client error '403 Forbidden' for url 'https://up.example.com/mcp'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403
+------------------------------ Captured log call -------------------------------
+WARNING  LiteLLM:client.py:966 MCP client run_with_session failed for https://up.example.com/mcp
+WARNING  LiteLLM:mcp_server_manager.py:5372 Failed to get resource_templates from server managed-docs: Client error '403 Forbidden' for url 'https://up.example.com/mcp'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403
+_ TestMCPToolsListAuthSurfacing.test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[templates-page-insufficient-scope] _
+
+self = <tests.unit.proxy.mcp_server.test_mcp_server_manager.TestMCPToolsListAuthSurfacing object at 0x76f9b83b18e0>
+credentials_prisma = namespace(db=namespace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object a...pace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object at 0x76f9ba1932f0>))
+challenge = 'Bearer error="insufficient_scope", scope="gist"', note = ['gist']
+refused_method = 'resources/templates/list'
+operation = <function TestMCPToolsListAuthSurfacing.<lambda> at 0x76f9aef216c0>
+relays = True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("challenge", "note"),
+        [('Bearer error="insufficient_scope", scope="gist"', ["gist"]), ('Bearer realm="upstream"', None)],
+        ids=["insufficient-scope", "other-403"],
+    )
+    @pytest.mark.parametrize(
+        ("refused_method", "operation", "relays"),
+        [
+            ("prompts/get", lambda manager, server, caller: manager.get_prompt_from_server(server, caller, "p"), True),
+            (
+                "resources/read",
+                lambda manager, server, caller: manager.read_resource_from_server(server, caller, AnyUrl("file:///r")),
+                True,
+            ),
+            (
+                "prompts/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(server, ListPromptsRequest(), caller),
+                True,
+            ),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourcesRequest(), caller
+                ),
+                True,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_optional_catalog_page(
+                    server, ListResourceTemplatesRequest(), caller
+                ),
+                True,
+            ),
+            ("prompts/list", lambda manager, server, caller: manager.get_prompts_from_server(server, caller), False),
+            (
+                "resources/list",
+                lambda manager, server, caller: manager.get_resources_from_server(server, caller),
+                False,
+            ),
+            (
+                "resources/templates/list",
+                lambda manager, server, caller: manager.get_resource_templates_from_server(server, caller),
+                False,
+            ),
+        ],
+        ids=[
+            "get-prompt",
+            "read-resource",
+            "prompts-page",
+            "resources-page",
+            "templates-page",
+            "prompt-listing",
+            "resource-listing",
+            "template-listing",
+        ],
+    )
+    async def test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant(
+        self,
+        credentials_prisma: SimpleNamespace,
+        challenge: str,
+        note: list[str] | None,
+        refused_method: str,
+        operation: Callable[[MCPServerManager, MCPServer, UserAPIKeyAuth], Awaitable[object]],
+        relays: bool,
+    ) -> None:
+        from litellm.proxy.mcp_server import db
+        from litellm.proxy.mcp_server.faults.list_outcomes import upstream_auth_challenge
+    
+        for user_id in ("alice", "bob"):
+            await db.store_user_oauth_credential(credentials_prisma, user_id, "managed-docs", f"vendor-{user_id}")
+        server: Final = MCPServer(
+            server_id="managed-docs",
+            name="managed-docs",
+            url="https://up.example.com/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="authorization_code",
+        )
+        authorizations: Final[list[str | None]] = []
+        manager: Final = MCPServerManager(
+            upstream_transport=httpx2.MockTransport(_upstream_refusing(refused_method, challenge, authorizations))
+        )
+        manager.registry[server.server_id] = server
+    
+        outcome: Final = await _outcome(operation(manager, server, UserAPIKeyAuth(user_id="alice")))
+    
+        assert authorizations == ["Bearer vendor-alice"]
+        if relays:
+            assert isinstance(outcome, Exception) and upstream_auth_challenge(outcome) == (403, challenge)
+        else:
+            assert outcome == []
+        alice: Final = await db.get_user_oauth_credential(credentials_prisma, "alice", "managed-docs")
+        bob: Final = await db.get_user_oauth_credential(credentials_prisma, "bob", "managed-docs")
+>       assert alice is not None and alice.get("needs_scopes") == note
+E       AssertionError: assert ({'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:18.289083+00:00', 'grant_id': 'c8db37c1-d6e8-4723-af98-e1136cc0d738', 'type': 'oauth2'} is not None and None == ['gist'])
+E        +  where None = <built-in method get of dict object at 0x76f9af3f7cc0>('needs_scopes')
+E        +    where <built-in method get of dict object at 0x76f9af3f7cc0> = {'access_token': 'vendor-alice', 'connected_at': '2026-12-01T20:04:18.289083+00:00', 'grant_id': 'c8db37c1-d6e8-4723-af98-e1136cc0d738', 'type': 'oauth2'}.get
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py:12376: AssertionError
+_ test_refusal_read_before_a_save_lands_only_on_the_same_grant[invalidate-expected2-True] _
+
+credentials_prisma = namespace(db=namespace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object a...pace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object at 0x76f9b8b0e870>))
+legacy = True, save = 'invalidate', expected = ('', ['gist'])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("legacy", [False, True])
+    @pytest.mark.parametrize(
+        ("save", "expected"),
+        [
+            ("signin", ("at-new", None)),
+            ("refresh", ("at-new", ["gist"])),
+            ("invalidate", ("", ["gist"])),
+            ("byok", "byok-secret"),
+            ("delete", None),
+        ],
+    )
+    async def test_refusal_read_before_a_save_lands_only_on_the_same_grant(
+        credentials_prisma: SimpleNamespace,
+        legacy: bool,
+        save: str,
+        expected: tuple[str, list[str] | None] | str | None,
+    ) -> None:
+        rows: Final = credentials_prisma.db.litellm_mcpusercredentials
+        await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-old", refresh_token="rt-old")
+        if legacy:
+            await _drop_grant_generation(credentials_prisma)
+        read_before_the_save: Final = rows.rows[("alice", "srv-1")]
+        if save == "signin":
+            await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-new", refresh_token="rt-new")
+        elif save == "refresh":
+            await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-new", refreshed_from="rt-old")
+        elif save == "invalidate":
+            await invalidate_user_oauth_credential_if_grant_matches(
+                credentials_prisma, "alice", "srv-1", "at-old", "rt-old"
+            )
+        elif save == "byok":
+            await store_user_credential(credentials_prisma, "alice", "srv-1", "byok-secret")
+        else:
+            rows.rows = {}
+        rows.find_unique = AsyncMock(side_effect=[read_before_the_save, rows.rows.get(("alice", "srv-1"))])
+        await record_oauth_scope_refusal(credentials_prisma, "alice", "srv-1", "gist")
+        del rows.find_unique
+        grant: Final = await get_user_oauth_credential(credentials_prisma, "alice", "srv-1", include_invalidated=True)
+        state: Final = (
+            (grant["access_token"], grant.get("needs_scopes"))
+            if grant is not None
+            else await get_user_credential(credentials_prisma, "alice", "srv-1")
+        )
+>       assert state == expected
+E       AssertionError: assert ('', None) == ('', ['gist'])
+E         
+E         At index 1 diff: None != ['gist']
+E         Use -v to get more diff
+
+tests/unit/proxy/mcp_server/test_db_credentials.py:999: AssertionError
+_ test_refusal_read_before_a_save_lands_only_on_the_same_grant[refresh-expected1-True] _
+
+credentials_prisma = namespace(db=namespace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object a...pace(litellm_mcpusercredentials=<tests.unit.proxy.mcp_server.conftest._UserCredentialsTable object at 0x76f9b90a2660>))
+legacy = True, save = 'refresh', expected = ('at-new', ['gist'])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("legacy", [False, True])
+    @pytest.mark.parametrize(
+        ("save", "expected"),
+        [
+            ("signin", ("at-new", None)),
+            ("refresh", ("at-new", ["gist"])),
+            ("invalidate", ("", ["gist"])),
+            ("byok", "byok-secret"),
+            ("delete", None),
+        ],
+    )
+    async def test_refusal_read_before_a_save_lands_only_on_the_same_grant(
+        credentials_prisma: SimpleNamespace,
+        legacy: bool,
+        save: str,
+        expected: tuple[str, list[str] | None] | str | None,
+    ) -> None:
+        rows: Final = credentials_prisma.db.litellm_mcpusercredentials
+        await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-old", refresh_token="rt-old")
+        if legacy:
+            await _drop_grant_generation(credentials_prisma)
+        read_before_the_save: Final = rows.rows[("alice", "srv-1")]
+        if save == "signin":
+            await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-new", refresh_token="rt-new")
+        elif save == "refresh":
+            await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-new", refreshed_from="rt-old")
+        elif save == "invalidate":
+            await invalidate_user_oauth_credential_if_grant_matches(
+                credentials_prisma, "alice", "srv-1", "at-old", "rt-old"
+            )
+        elif save == "byok":
+            await store_user_credential(credentials_prisma, "alice", "srv-1", "byok-secret")
+        else:
+            rows.rows = {}
+        rows.find_unique = AsyncMock(side_effect=[read_before_the_save, rows.rows.get(("alice", "srv-1"))])
+        await record_oauth_scope_refusal(credentials_prisma, "alice", "srv-1", "gist")
+        del rows.find_unique
+        grant: Final = await get_user_oauth_credential(credentials_prisma, "alice", "srv-1", include_invalidated=True)
+        state: Final = (
+            (grant["access_token"], grant.get("needs_scopes"))
+            if grant is not None
+            else await get_user_credential(credentials_prisma, "alice", "srv-1")
+        )
+>       assert state == expected
+E       AssertionError: assert ('at-new', None) == ('at-new', ['gist'])
+E         
+E         At index 1 diff: None != ['gist']
+E         Use -v to get more diff
+
+tests/unit/proxy/mcp_server/test_db_credentials.py:999: AssertionError
+=========================== short test summary info ============================
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[get-prompt-insufficient-scope]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[prompt-listing-insufficient-scope]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[prompts-page-insufficient-scope]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[read-resource-insufficient-scope]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[resource-listing-insufficient-scope]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[resources-page-insufficient-scope]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[template-listing-insufficient-scope]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_prompt_or_resource_refusal_notes_only_an_insufficient_scope_on_the_callers_grant[templates-page-insufficient-scope]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refusal_read_before_a_save_lands_only_on_the_same_grant[invalidate-expected2-True]
+FAILED tests/unit/proxy/mcp_server/test_db_credentials.py::test_refusal_read_before_a_save_lands_only_on_the_same_grant[refresh-expected1-True]
+================ 10 failed, 16 passed, 1800 deselected in 7.15s ================

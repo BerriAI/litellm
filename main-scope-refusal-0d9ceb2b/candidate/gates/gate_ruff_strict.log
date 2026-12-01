@@ -1,0 +1,4 @@
+### ruff_strict: python litellm/scripts/ruff_strict_gate.py --base f8d7ea422d124b5b25f1d6eba3c19578c5738ac8
+could not list CI artifacts named ruff-strict-counts-47b4375e1d862042; computing base counts locally
+OK: no strict rule grew past its merge-base count (base f8d7ea422d124b5b25f1d6eba3c19578c5738ac8)
+ruff_strict EXIT 0

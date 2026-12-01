@@ -1,0 +1,1 @@
+{"filesAnalyzed": 2, "errorCount": 83, "warningCount": 0, "informationCount": 0, "timeInSec": 11.321}

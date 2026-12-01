@@ -1,0 +1,3 @@
+coverage.py --cov-branch over tests/unit/proxy/mcp_server/test_db_credentials.py + test_mcp_server_manager.py at 0d9ceb2b; changed = lines added/modified vs f8d7ea42
+litellm/proxy/mcp_server/db.py: changed/added lines 1, executable 1, covered 1, missed []; branches from changed lines: covered 2, missed 0 []; file totals: 62% (lines 668/1023, branches 213/388)
+litellm/proxy/mcp_server/mcp_server_manager.py: changed/added lines 25, executable 18, covered 18, missed []; branches from changed lines: covered 0, missed 0 []; file totals: 88% (lines 2672/2964, branches 824/1008)

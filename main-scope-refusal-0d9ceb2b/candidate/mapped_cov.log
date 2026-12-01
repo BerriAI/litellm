@@ -1,0 +1,95 @@
+bringing up nodes...
+bringing up nodes...
+
+........................................................................ [  3%]
+........................................................................ [  7%]
+........................................................................ [ 11%]
+........................................................................ [ 15%]
+........................................................................ [ 19%]
+........................................................................ [ 23%]
+........................................................................ [ 27%]
+........................................................................ [ 31%]
+........................................................................ [ 35%]
+........................................................................ [ 39%]
+........................................................................ [ 43%]
+........................................................................ [ 47%]
+........................................................................ [ 51%]
+........................................................................ [ 55%]
+........................................................................ [ 59%]
+........................................................................ [ 63%]
+........................................................................ [ 67%]
+........................................................................ [ 70%]
+........................................................................ [ 74%]
+........................................................................ [ 78%]
+........................................................................ [ 82%]
+........................................................................ [ 86%]
+........................................................................ [ 90%]
+........................................................................ [ 94%]
+........................................................................ [ 98%]
+..........................                                               [100%]20:13:57 - LiteLLM Proxy:ERROR: proxy_server.py:3053 - Packaged UI at /src/litellm/proxy/_experimental/out is invalid or incomplete. UI may not function correctly.
+20:13:57 - LiteLLM Proxy:ERROR: proxy_server.py:3109 - Selected UI path /src/litellm/proxy/_experimental/out is invalid or incomplete. UI may not work correctly.
+
+=============================== warnings summary ===============================
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py: 4 warnings
+tests/unit/proxy/mcp_server/test_db_credentials.py: 6 warnings
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'dcr_issuer', 'dcr_server_url', 'id_jag_subject_source', 'id_jag_resource_client_id' on TypedDict class 'MCPCredentials' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_blocked_description_alert_fires_once_per_distinct_finding
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_a_recovery_during_a_slow_alert_send_is_not_undone_when_the_send_completes
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_description_override_is_scanned_before_it_is_served
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::test_cold_guarded_call_uses_the_callers_stored_legacy_oauth_token[alice-None]
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Items 'type', 'text' on TypedDict class '_SSETextDelta' are using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_blocked_description_alert_fires_once_per_distinct_finding
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_a_recovery_during_a_slow_alert_send_is_not_undone_when_the_send_completes
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_description_override_is_scanned_before_it_is_served
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::test_cold_guarded_call_uses_the_callers_stored_legacy_oauth_token[alice-None]
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'delta' on TypedDict class '_SSETextDeltaEvent' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_blocked_description_alert_fires_once_per_distinct_finding
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_a_recovery_during_a_slow_alert_send_is_not_undone_when_the_send_completes
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_description_override_is_scanned_before_it_is_served
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::test_cold_guarded_call_uses_the_callers_stored_legacy_oauth_token[alice-None]
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'stop_reason' on TypedDict class '_SSEStopDelta' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_blocked_description_alert_fires_once_per_distinct_finding
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_a_recovery_during_a_slow_alert_send_is_not_undone_when_the_send_completes
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestToolCatalogGuard::test_description_override_is_scanned_before_it_is_served
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::test_cold_guarded_call_uses_the_callers_stored_legacy_oauth_token[alice-None]
+  /venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:1480: UserWarning: Item 'delta' on TypedDict class '_SSEStopDeltaEvent' is using the `ReadOnly` qualifier. Pydantic will not protect items from any mutation on dictionary instances.
+    warnings.warn(
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+  /venv/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "104.20.23.154" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+  /venv/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "2606:4700:10::ac42:93f3" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+  /venv/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "172.66.147.243" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestMCPServerManager::test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_internal_delegate
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py::TestLegacyDelegateAuthWarningLog::test_build_mcp_server_logs_deprecation_for_public_delegate
+  /venv/lib/python3.12/site-packages/pytest_socket/__init__.py:365: UserWarning: A test tried to use socket.socket.connect() with host "2606:4700:10::6814:179a" (allowed: "127.0.0.1,::1,localhost (127.0.0.1)").
+    raise SocketConnectBlockedError(allowed_list, host)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+
+---------- coverage: platform linux, python 3.12.16-final-0 ----------
+Coverage JSON written to file /home/t/tmp/cov.json
+
+1826 passed, 38 warnings in 155.25s (0:02:35)

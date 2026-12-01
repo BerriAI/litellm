@@ -1,0 +1,2 @@
+#!/bin/bash
+exec docker run --rm --network none --user 1000:1000 -v ~/task-scratch/venv/main:/venv:ro -v ~/task-scratch/main_artifact:/art:ro -v ~/task-scratch/wt/lts_oauth:~/task-scratch/wt/lts_oauth -v ~/repos/litellm/.git:~/repos/litellm/.git -v /usr/bin/git:/hostgit/git:ro -v /usr/lib/git-core:/hostgit-core:ro -v ~/evidence/main_candidate/gates:/out -e LD_LIBRARY_PATH=/art/lib -e PYTHONPATH=~/task-scratch/wt/lts_oauth:/art/shim -w ~/task-scratch/wt/lts_oauth python:3.12-slim /art/gates_in.sh

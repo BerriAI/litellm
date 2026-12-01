@@ -1,0 +1,12 @@
+35c35
+< H1 refusal read, refresh completes, refusal write        -> {'access': 'refreshed-access-16', 'needs_scopes': None, 'has_connected_at': False, 'has_grant_id': False} | refresh ok True | FAIL
+---
+> H1 refusal read, refresh completes, refusal write        -> {'access': 'refreshed-access-16', 'needs_scopes': ['write:b'], 'has_connected_at': False, 'has_grant_id': False} | refresh ok True | PASS
+39c39
+< H5 two refusals, both read the same row first            -> {'access': 'old-access', 'needs_scopes': ['write:c', 'write:b'], 'has_connected_at': False, 'has_grant_id': False} | PASS
+---
+> H5 two refusals, both read the same row first            -> {'access': 'old-access', 'needs_scopes': ['write:b', 'write:c'], 'has_connected_at': False, 'has_grant_id': False} | PASS
+45c45
+< I2 refusal read, grant invalidated, refusal write        -> {'access': '', 'needs_scopes': None, 'has_connected_at': False, 'has_grant_id': False} | invalidated True | visible to callers False | PASS
+---
+> I2 refusal read, grant invalidated, refusal write        -> {'access': '', 'needs_scopes': ['write:b'], 'has_connected_at': False, 'has_grant_id': False} | invalidated True | visible to callers False | PASS

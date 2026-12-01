@@ -1,0 +1,4 @@
+### type_discipline: python litellm/scripts/type_discipline_gate.py --base f8d7ea422d124b5b25f1d6eba3c19578c5738ac8
+could not list CI artifacts named type-discipline-counts-6e3dbc2812bd552d; computing base counts locally
+OK: no LIT rule grew past its merge-base count (base f8d7ea422d124b5b25f1d6eba3c19578c5738ac8)
+type_discipline EXIT 0

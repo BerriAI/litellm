@@ -1,0 +1,292 @@
+{
+ "cases": {
+  "prompts/get": {
+   "allowed": {
+    "body": {
+     "id": 2,
+     "jsonrpc": "2.0",
+     "result": {
+      "messages": [
+       {
+        "content": {
+         "text": "hi",
+         "type": "text"
+        },
+        "role": "user"
+       }
+      ]
+     }
+    },
+    "content_type": "text/event-stream",
+    "http_status": 200,
+    "www_authenticate": null
+   },
+   "grant_after_allowed": "stored grant: scopes 3 | refresh token True | needs_scopes None",
+   "grant_after_refusal": "stored grant: scopes 3 | refresh token True | needs_scopes None",
+   "refused_403_insufficient_scope": {
+    "body": {
+     "error": {
+      "code": 0,
+      "message": "Client error '403 Forbidden' for url 'http://127.0.0.1:4430/mcp'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403"
+     },
+     "id": 2,
+     "jsonrpc": "2.0"
+    },
+    "content_type": "text/event-stream",
+    "http_status": 200,
+    "www_authenticate": null
+   }
+  },
+  "prompts/list": {
+   "allowed": {
+    "body": {
+     "id": 2,
+     "jsonrpc": "2.0",
+     "result": {
+      "prompts": [
+       {
+        "name": "scope_fixture-greet"
+       }
+      ]
+     }
+    },
+    "content_type": "text/event-stream",
+    "http_status": 200,
+    "www_authenticate": null
+   },
+   "grant_after_allowed": "stored grant: scopes 3 | refresh token True | needs_scopes None",
+   "grant_after_refusal": "stored grant: scopes 3 | refresh token True | needs_scopes None",
+   "refused_403_insufficient_scope": {
+    "body": {
+     "id": 2,
+     "jsonrpc": "2.0",
+     "result": {
+      "_meta": {
+       "litellm.ai/server_outcomes": {
+        "scope_fixture": {
+         "http_status": 403,
+         "status": "forbidden"
+        }
+       }
+      },
+      "prompts": []
+     }
+    },
+    "content_type": "text/event-stream",
+    "http_status": 200,
+    "www_authenticate": null
+   }
+  },
+  "resources/list": {
+   "allowed": {
+    "body": {
+     "id": 2,
+     "jsonrpc": "2.0",
+     "result": {
+      "resources": [
+       {
+        "name": "scope_fixture-doc",
+        "uri": "fx://doc"
+       }
+      ]
+     }
+    },
+    "content_type": "text/event-stream",
+    "http_status": 200,
+    "www_authenticate": null
+   },
+   "grant_after_allowed": "stored grant: scopes 3 | refresh token True | needs_scopes None",
+   "grant_after_refusal": "stored grant: scopes 3 | refresh token True | needs_scopes None",
+   "refused_403_insufficient_scope": {
+    "body": {
+     "id": 2,
+     "jsonrpc": "2.0",
+     "result": {
+      "_meta": {
+       "litellm.ai/server_outcomes": {
+        "scope_fixture": {
+         "http_status": 403,
+         "status": "forbidden"
+        }
+       }
+      },
+      "resources": []
+     }
+    },
+    "content_type": "text/event-stream",
+    "http_status": 200,
+    "www_authenticate": null
+   }
+  },
+  "resources/read": {
+   "allowed": {
+    "body": {
+     "id": 2,
+     "jsonrpc": "2.0",
+     "result": {
+      "contents": [
+       {
+        "text": "body",
+        "uri": "fx://doc"
+       }
+      ]
+     }
+    },
+    "content_type": "text/event-stream",
+    "http_status": 200,
+    "www_authenticate": null
+   },
+   "grant_after_allowed": "stored grant: scopes 3 | refresh token True | needs_scopes None",
+   "grant_after_refusal": "stored grant: scopes 3 | refresh token True | needs_scopes None",
+   "refused_403_insufficient_scope": {
+    "body": {
+     "error": {
+      "code": 0,
+      "message": "Client error '403 Forbidden' for url 'http://127.0.0.1:4430/mcp'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/403"
+     },
+     "id": 2,
+     "jsonrpc": "2.0"
+    },
+    "content_type": "text/event-stream",
+    "http_status": 200,
+    "www_authenticate": null
+   }
+  },
+  "resources/templates/list": {
+   "allowed": {
+    "body": {
+     "id": 2,
+     "jsonrpc": "2.0",
+     "result": {
+      "resourceTemplates": [
+       {
+        "name": "scope_fixture-tpl",
+        "uriTemplate": "fx://{item}"
+       }
+      ]
+     }
+    },
+    "content_type": "text/event-stream",
+    "http_status": 200,
+    "www_authenticate": null
+   },
+   "grant_after_allowed": "stored grant: scopes 3 | refresh token True | needs_scopes None",
+   "grant_after_refusal": "stored grant: scopes 3 | refresh token True | needs_scopes None",
+   "refused_403_insufficient_scope": {
+    "body": {
+     "id": 2,
+     "jsonrpc": "2.0",
+     "result": {
+      "_meta": {
+       "litellm.ai/server_outcomes": {
+        "scope_fixture": {
+         "http_status": 403,
+         "status": "forbidden"
+        }
+       }
+      },
+      "resourceTemplates": []
+     }
+    },
+    "content_type": "text/event-stream",
+    "http_status": 200,
+    "www_authenticate": null
+   }
+  },
+  "tools/call": {
+   "allowed": {
+    "body": {
+     "id": 2,
+     "jsonrpc": "2.0",
+     "result": {
+      "content": [
+       {
+        "text": "ok read_thing",
+        "type": "text"
+       }
+      ],
+      "isError": false
+     }
+    },
+    "content_type": "text/event-stream",
+    "http_status": 200,
+    "www_authenticate": null
+   },
+   "grant_after_allowed": "stored grant: scopes 3 | refresh token True | needs_scopes None",
+   "grant_after_refusal": "stored grant: scopes 3 | refresh token True | needs_scopes ['admin:x']",
+   "refused_403_insufficient_scope": {
+    "body": {
+     "detail": "Forbidden"
+    },
+    "content_type": "application/json",
+    "http_status": 403,
+    "www_authenticate": "Bearer resource_metadata=\"http://127.0.0.1:4422/.well-known/oauth-protected-resource/scope_fixture/mcp\", error=\"insufficient_scope\", scope=\"admin:x\""
+   }
+  },
+  "tools/list": {
+   "allowed": {
+    "body": {
+     "id": 2,
+     "jsonrpc": "2.0",
+     "result": {
+      "_meta": {
+       "litellm.ai/server_outcomes": {
+        "scope_fixture": {
+         "status": "ok",
+         "tool_count": 2
+        }
+       }
+      },
+      "tools": [
+       {
+        "annotations": {
+         "readOnlyHint": true
+        },
+        "description": "read",
+        "inputSchema": {
+         "properties": {},
+         "type": "object"
+        },
+        "name": "scope_fixture-read_thing"
+       },
+       {
+        "description": "write",
+        "inputSchema": {
+         "properties": {},
+         "type": "object"
+        },
+        "name": "scope_fixture-write_thing"
+       }
+      ]
+     }
+    },
+    "content_type": "text/event-stream",
+    "http_status": 200,
+    "www_authenticate": null
+   },
+   "grant_after_allowed": "stored grant: scopes 3 | refresh token True | needs_scopes None",
+   "grant_after_refusal": "stored grant: scopes 3 | refresh token True | needs_scopes ['admin:x']",
+   "refused_403_insufficient_scope": {
+    "body": {
+     "id": 2,
+     "jsonrpc": "2.0",
+     "result": {
+      "_meta": {
+       "litellm.ai/server_outcomes": {
+        "scope_fixture": {
+         "http_status": 403,
+         "status": "forbidden"
+        }
+       }
+      },
+      "tools": []
+     }
+    },
+    "content_type": "text/event-stream",
+    "http_status": 200,
+    "www_authenticate": null
+   }
+  }
+ },
+ "label": "main f8d7ea42, 2 workers + Redis"
+}

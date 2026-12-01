@@ -1,0 +1,12 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.0.3, pluggy-1.6.0
+rootdir: /src
+configfile: pyproject.toml
+plugins: xdist-3.8.0, timeout-2.4.0, rerunfailures-15.1, recording-0.13.4, hypothesis-6.165.10, time-machine-2.19.0, respx-0.22.0, asyncio-1.3.0, mock-3.15.1, requests-mock-1.12.1, cov-5.0.0, socket-0.8.1, anyio-4.14.2
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=session, asyncio_default_test_loop_scope=function
+collected 1826 items / 1800 deselected / 26 selected
+
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py ................  [ 61%]
+tests/unit/proxy/mcp_server/test_db_credentials.py ..........            [100%]
+
+===================== 26 passed, 1800 deselected in 4.97s ======================

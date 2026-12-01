@@ -1,0 +1,7 @@
+tools/list                 allowed http 200 | refused http 200 error null | stored grant: scopes 3 | refresh token True | needs_scopes ['admin:x']
+tools/call                 allowed http 200 | refused http 403 error null | stored grant: scopes 3 | refresh token True | needs_scopes ['admin:x']
+prompts/list               allowed http 200 | refused http 200 error null | stored grant: scopes 3 | refresh token True | needs_scopes None
+prompts/get                allowed http 200 | refused http 200 error {"code": 0, "message": "Client error '403 Forbidden' for url | stored grant: scopes 3 | refresh token True | needs_scopes None
+resources/list             allowed http 200 | refused http 200 error null | stored grant: scopes 3 | refresh token True | needs_scopes None
+resources/templates/list   allowed http 200 | refused http 200 error null | stored grant: scopes 3 | refresh token True | needs_scopes None
+resources/read             allowed http 200 | refused http 200 error {"code": 0, "message": "Client error '403 Forbidden' for url | stored grant: scopes 3 | refresh token True | needs_scopes None

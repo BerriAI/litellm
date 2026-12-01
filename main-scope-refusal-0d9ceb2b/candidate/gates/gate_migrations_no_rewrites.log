@@ -1,0 +1,3 @@
+### migrations_no_rewrites: python ./tests/code_coverage_tests/check_migrations_no_data_rewrites.py
+No data-rewriting statements in 269 migrations.
+migrations_no_rewrites EXIT 0
