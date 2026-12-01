@@ -347,6 +347,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.policy_engine.pipeline_executor import (
     PipelineExecutor,
+    carry_working_guardrail_information,
     pipeline_step_is_detect_only,
     recorded_guardrail_information,
 )
@@ -2347,7 +2348,7 @@ def _request_dict(value: object) -> dict[str, object] | None:  # mutable-ok: the
     return cast("dict[str, object] | None", value)  # cast-ok: legacy hooks carry the untyped request dict
 
 
-def _parallel_input(
+def _guardrail_input(
     callback: CustomGuardrail,
     data: dict[str, object],  # mutable-ok: the live proxy request dict
     raw_request_snapshot: dict[str, object] | None,  # mutable-ok: same request-payload shape as data
@@ -2368,17 +2369,19 @@ class _PreCallRun:
     latest: dict[str, object] | None  # mutable-ok: the request as the callbacks have left it so far
     pipeline_managed: frozenset[str] = frozenset()
     deferred: SensitiveDataRouteException | None = None
-    parallel: list[tuple[CustomGuardrail, list[object]]] = field(  # mutable-ok: parallel results in list order
-        default_factory=list
+    parallel: list[tuple[CustomGuardrail, list[object], Mapping[str, object] | None]] = (  # mutable-ok: result slots
+        field(default_factory=list)
     )
 
     def settle_parallel(self) -> None:
         data: Final = self.latest
         if data is None:
             return
-        for callback, slot in self.parallel:
+        for callback, slot, snapshot in self.parallel:
             if not slot:
                 continue
+            if snapshot is not None:
+                carry_working_guardrail_information(snapshot, data)
             result = slot[0]
             if callback.scan_raw_request and not isinstance(result, BaseException) and result is not None:
                 callback.mark_pre_call_hook_ran(data)
@@ -2387,7 +2390,7 @@ class _PreCallRun:
 
     def raise_parallel_flow_change(self) -> None:
         raised: Final = next(
-            (slot[0] for _, slot in self.parallel if slot and isinstance(slot[0], BaseException)), None
+            (slot[0] for _, slot, _ in self.parallel if slot and isinstance(slot[0], BaseException)), None
         )
         if raised is not None:
             raise raised
@@ -3459,8 +3462,7 @@ class ProxyLogging:
         is visible instead of silently forwarding unredacted content.
         """
         scans_raw_request: Final = callback.scan_raw_request
-        should_use_raw_snapshot: Final = scans_raw_request and raw_request_snapshot is not None
-        input_data: Final = independent_snapshot(raw_request_snapshot) if should_use_raw_snapshot else data
+        input_data: Final = _guardrail_input(callback, data, raw_request_snapshot)
         # _process_guardrail_callback always calls mark_pre_call_hook_ran on a
         # successful run, which unconditionally stamps bookkeeping metadata onto
         # the dict regardless of whether the guardrail's own hook mutated
@@ -3488,6 +3490,9 @@ class ProxyLogging:
         except Exception:
             _record_raising_guardrail(data, callback)
             raise
+        finally:
+            if input_data is not data:
+                carry_working_guardrail_information(input_data, data)
         if (
             scans_raw_request
             and expected_if_unmutated is not None
@@ -4087,8 +4092,9 @@ class ProxyLogging:
         if callback.guardrail_name and callback.guardrail_name in run.pipeline_managed:
             return None
         slot: Final[list[object]] = []  # mutable-ok: filled with this guardrail's result or exception
-        run.parallel.append((callback, slot))
-        return self._pre_call_parallel(run, callback, _parallel_input(callback, data, run.raw_request_snapshot), slot)
+        input_data: Final = _guardrail_input(callback, data, run.raw_request_snapshot)
+        run.parallel.append((callback, slot, input_data if input_data is not data else None))
+        return self._pre_call_parallel(run, callback, input_data, slot)
 
     async def _pre_call_parallel(
         self,
@@ -9558,6 +9564,7 @@ async def update_spend(
 
     ### UPDATE SPEND LOGS ###
     await recover_parked_spend_logs(prisma_client, proxy_logging_obj)
+    await _recover_guardrail_metrics(proxy_logging_obj)
     # Check queue size with lock protection
     queue_size: Final = await _total_queued_spend_transactions(prisma_client)
     verbose_proxy_logger.debug("Spend Logs transactions: %s", queue_size)
@@ -9618,6 +9625,23 @@ async def recover_parked_spend_logs(
         raise
     verbose_proxy_logger.info("Spend tracking - recovered %d parked spend log rows from Redis", len(rows))
     return len(rows)
+
+
+def _guardrail_metrics_redis(proxy_logging_obj: ProxyLogging) -> RedisCache | None:
+    buffer: Final = proxy_logging_obj.db_spend_update_writer.redis_update_buffer
+    return buffer.redis_cache if buffer.should_commit_spend_updates_to_redis() else None
+
+
+async def _recover_guardrail_metrics(proxy_logging_obj: ProxyLogging) -> None:
+    from litellm.proxy.guardrails.usage_tracking import recover_parked_guardrail_metrics
+
+    redis: Final = _guardrail_metrics_redis(proxy_logging_obj)
+    if redis is None:
+        return
+    try:
+        await recover_parked_guardrail_metrics(redis)
+    except Exception as e:  # noqa: BLE001  # Redis outages do not block local spend or metrics writes
+        verbose_proxy_logger.warning("Could not recover parked guardrail metrics: %s", e)
 
 
 async def _total_queued_spend_transactions(
@@ -9918,8 +9942,6 @@ async def drain_spend_logs_queue(
     db_writer_client: "AsyncHTTPHandler | None",
     proxy_logging_obj: ProxyLogging,
 ) -> None:
-    from litellm.proxy.guardrails.usage_tracking import pending_guardrail_metrics_count, retry_pending_guardrail_usage
-
     monitor_task: Final = prisma_client.spend_logs_queue_monitor_task
     if monitor_task is not None:
         monitor_task.cancel()
@@ -9933,13 +9955,33 @@ async def drain_spend_logs_queue(
         try:
             await _drain_spend_logs_queue_to_db(prisma_client, db_writer_client, proxy_logging_obj)
         finally:
-            await _park_remaining_spend_logs(prisma_client, proxy_logging_obj)
-        if pending_guardrail_metrics_count():
             try:
-                async with asyncio.timeout(5):
-                    await retry_pending_guardrail_usage(prisma_client)
-            except TimeoutError:
-                verbose_proxy_logger.warning("Guardrail metrics flush timed out during shutdown")
+                await _park_remaining_spend_logs(prisma_client, proxy_logging_obj)
+            finally:
+                await _drain_guardrail_metrics(prisma_client, proxy_logging_obj)
+
+
+async def _drain_guardrail_metrics(prisma_client: PrismaClient, proxy_logging_obj: ProxyLogging) -> None:
+    from litellm.proxy.guardrails.usage_tracking import (
+        park_pending_guardrail_metrics,
+        pending_guardrail_metrics_count,
+        retry_pending_guardrail_usage,
+    )
+
+    if not pending_guardrail_metrics_count():
+        return
+    try:
+        async with asyncio.timeout(5):
+            await retry_pending_guardrail_usage(prisma_client)
+    except Exception as e:  # noqa: BLE001  # try Redis even when the final database flush fails
+        verbose_proxy_logger.warning("Could not flush pending guardrail metrics during shutdown: %s", e)
+    redis: Final = _guardrail_metrics_redis(proxy_logging_obj)
+    if redis is not None and pending_guardrail_metrics_count():
+        try:
+            async with asyncio.timeout(5):
+                await park_pending_guardrail_metrics(redis)
+        except Exception as e:  # noqa: BLE001  # shutdown continues if the Redis buffer is unavailable
+            verbose_proxy_logger.warning("Could not park guardrail metrics during shutdown: %s", e)
 
 
 async def _drain_spend_logs_queue_to_db(
@@ -10007,6 +10049,7 @@ async def monitor_spend_logs_queue(
     while True:
         try:
             await recover_parked_spend_logs(prisma_client, proxy_logging_obj)
+            await _recover_guardrail_metrics(proxy_logging_obj)
             # Check queue sizes with lock protection; the tool usage queue keeps
             # the monitor firing when a prior failed run left it nonempty.
             queue_size = await _total_queued_spend_transactions(prisma_client)

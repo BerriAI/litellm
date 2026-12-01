@@ -195,10 +195,22 @@ def test_usage_detail_serves_the_stored_runs_of_a_guardrail_removed_from_config(
             assert missing.status_code == 404, missing.text
 
 
-@pytest.mark.parametrize("disable_error_logs", [True, False])
+@pytest.mark.parametrize(
+    ("disable_error_logs", "raw_input_mode"),
+    [
+        pytest.param(True, None, id="no-error-logs"),
+        pytest.param(False, None, id="error-logs"),
+        pytest.param(True, "sequential", id="raw-input"),
+        pytest.param(True, "parallel", id="parallel-raw-input"),
+    ],
+)
 @pytest.mark.parametrize("use_spend_logs_ledger", [True, False], ids=["rust-writer", "python-writer"])
 def test_blocked_guardrails_are_counted_with_or_without_error_logs(
-    gateway: Gateway, tmp_path: Path, disable_error_logs: bool, use_spend_logs_ledger: bool
+    gateway: Gateway,
+    tmp_path: Path,
+    disable_error_logs: bool,
+    use_spend_logs_ledger: bool,
+    raw_input_mode: str | None,
 ) -> None:
     reply: Final = Reply(
         body=json.dumps(
@@ -229,6 +241,11 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
                 "mode": mode,
                 "default_on": True,
                 "blocked_words": [{"keyword": keyword, "action": "BLOCK"}],
+                **(
+                    {"scan_raw_request": True, "run_in_parallel": raw_input_mode == "parallel"}
+                    if mode == "pre_call" and raw_input_mode is not None
+                    else {}
+                ),
             },
         }
         for name, mode, keyword in (
@@ -266,10 +283,11 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
 
             overview: Final = eventually(
                 lambda: proxy.get("/guardrails/usage/overview", window),
-                lambda body: body["totalBlocked"] == 2,
+                lambda body: (body["totalRequests"], body["totalBlocked"], body["passRate"]) == (3, 2, 33.3),
                 seconds=35,
+                return_last_on_timeout=True,
             )
-            assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (3, 2, 33.3)
+            assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (3, 2, 33.3), overview
             assert len(upstream.drain()) == 1
             logs: Final = read_rows(
                 'SELECT status FROM "LiteLLM_SpendLogs" WHERE model_group = %s',

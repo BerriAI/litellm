@@ -12,8 +12,10 @@ from litellm.proxy.guardrails.usage_tracking import (
     _MAX_PENDING_ROWS,
     PendingRollups,
     _capped,
+    park_pending_guardrail_metrics,
     process_spend_logs_guardrail_usage,
     queue_unlogged_guardrail_metrics,
+    recover_parked_guardrail_metrics,
 )
 
 
@@ -138,6 +140,7 @@ async def test_guardrail_evaluations_flush_without_spend_logs():
         [
             {"guardrail_id": "filter", "guardrail_status": "success"},
             {"guardrail_id": "filter", "guardrail_status": "guardrail_intervened", "guardrail_usage": {"units": 1}},
+            {"guardrail_id": "filter", "guardrail_status": "guardrail_intervened"},
             {"guardrail_id": "filter", "guardrail_status": "not_run"},
         ],
         start_time,
@@ -152,9 +155,9 @@ async def test_guardrail_evaluations_flush_without_spend_logs():
     assert upsert.call_args.kwargs["data"]["create"] == {
         "guardrail_id": "filter",
         "date": "2026-08-17",
-        "requests_evaluated": 2,
+        "requests_evaluated": 3,
         "passed_count": 1,
-        "blocked_count": 1,
+        "blocked_count": 2,
         "flagged_count": 0,
     }
     prisma.db.litellm_spendlogguardrailindex.create_many.assert_not_awaited()
@@ -242,6 +245,94 @@ async def test_cancelled_retry_preserves_unlogged_counts_after_a_pool_timeout():
     upsert = recovered.db.litellm_dailyguardrailmetrics.upsert
     upsert.assert_awaited_once()
     assert upsert.await_args.kwargs["data"]["create"]["blocked_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_metrics_flush_retries_unsent_and_unattempted_counts():
+    pending = PendingRollups()
+    interrupted = _prisma()
+    interrupted.db.litellm_dailyguardrailmetrics.upsert.side_effect = [
+        None,
+        httpx.ConnectError("db down"),
+        asyncio.CancelledError(),
+    ]
+    for name in ("a-written", "b-unsent", "c-interrupted", "d-unattempted"):
+        await queue_unlogged_guardrail_metrics(
+            [{"guardrail_id": name, "guardrail_status": "guardrail_intervened"}],
+            datetime(2026, 8, 17, tzinfo=timezone.utc),
+            pending=pending,
+        )
+
+    with pytest.raises(asyncio.CancelledError):
+        await process_spend_logs_guardrail_usage(interrupted, (), pending=pending)
+
+    recovered = _prisma()
+    await process_spend_logs_guardrail_usage(recovered, (), pending=pending)
+
+    assert {
+        call.kwargs["data"]["create"]["guardrail_id"]: call.kwargs["data"]["create"]["blocked_count"]
+        for call in recovered.db.litellm_dailyguardrailmetrics.upsert.await_args_list
+    } == {"b-unsent": 1, "d-unattempted": 1}
+
+
+@pytest.mark.asyncio
+async def test_restarted_worker_recovers_additive_metrics_without_spend_details():
+    redis = MagicMock()
+    parked = {}
+    popped = asyncio.Event()
+    return_rows = asyncio.Event()
+
+    async def rpush(*, key, values, max_len):
+        parked[key] = (*parked.get(key, ()), *values)[-max_len:]
+        return len(parked[key])
+
+    async def pop_batch(*, keys, args):
+        (key,), (count,) = keys, args
+        rows = parked.get(key, ())
+        parked[key] = rows[count:]
+        popped.set()
+        await return_rows.wait()
+        return list(rows[:count])
+
+    redis.async_rpush_and_trim = AsyncMock(side_effect=rpush)
+    redis.async_register_script.return_value = pop_batch
+    for _ in range(2):
+        worker = PendingRollups()
+        await queue_unlogged_guardrail_metrics(
+            [
+                {
+                    "guardrail_id": "input-filter",
+                    "guardrail_status": "guardrail_intervened",
+                    "guardrail_response": "text",
+                }
+            ],
+            datetime(2026, 8, 17, tzinfo=timezone.utc),
+            pending=worker,
+        )
+        await park_pending_guardrail_metrics(redis, pending=worker)
+
+    assert [json.loads(row) for rows in parked.values() for row in rows] == [
+        [
+            ["input-filter", "2026-08-17"],
+            {"requests_evaluated": 1, "passed_count": 0, "blocked_count": 1, "flagged_count": 0},
+        ]
+    ] * 2
+    restarted = PendingRollups()
+    recovery = asyncio.create_task(recover_parked_guardrail_metrics(redis, pending=restarted))
+    await popped.wait()
+    recovery.cancel()
+    return_rows.set()
+    with pytest.raises(asyncio.CancelledError):
+        await recovery
+    await recover_parked_guardrail_metrics(redis, pending=restarted)
+    database = _prisma()
+    await process_spend_logs_guardrail_usage(database, (), pending=restarted)
+
+    upsert = database.db.litellm_dailyguardrailmetrics.upsert
+    upsert.assert_awaited_once()
+    assert upsert.await_args.kwargs["data"]["create"]["blocked_count"] == 2
+    database.db.litellm_spendlogguardrailindex.create_many.assert_not_called()
+    database.db.litellm_dailyguardrailusageunits.upsert.assert_not_called()
 
 
 @pytest.mark.asyncio

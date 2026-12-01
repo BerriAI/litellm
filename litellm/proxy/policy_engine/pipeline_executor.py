@@ -523,7 +523,7 @@ class PipelineExecutor:
                 return _allow_result(step_results=step_results, working_data=working_data, request_data=data)
 
             if action == "block":
-                _carry_working_guardrail_information(working_data=working_data, request_data=data)
+                carry_working_guardrail_information(working_data=working_data, request_data=data)
                 return PipelineExecutionResult(
                     terminal_action="block",
                     step_results=step_results,
@@ -533,7 +533,7 @@ class PipelineExecutor:
                 )
 
             if action == "modify_response":
-                _carry_working_guardrail_information(working_data=working_data, request_data=data)
+                carry_working_guardrail_information(working_data=working_data, request_data=data)
                 return PipelineExecutionResult(
                     terminal_action="modify_response",
                     step_results=step_results,
@@ -831,7 +831,7 @@ def _append_guardrail_information(
     request_bucket[_GUARDRAIL_INFORMATION_KEY] = list(entries)
 
 
-def _carry_working_guardrail_information(
+def carry_working_guardrail_information(
     working_data: Mapping[str, object],
     request_data: dict[str, object],  # mutable-ok: same request-payload shape as execute_steps' data
 ) -> None:
