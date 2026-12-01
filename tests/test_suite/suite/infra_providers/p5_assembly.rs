@@ -178,6 +178,7 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_google::vertex::PROVIDER_ID,
         litellm_infra_providers_aws::PROVIDER_ID,
         litellm_infra_providers_aws::POLLY_ID,
+        litellm_infra_providers_aws::DECIDER_ID,
         litellm_infra_providers_aws::TEXTRACT_ID,
         litellm_infra_providers_azure_ai::PROVIDER_ID,
     ];

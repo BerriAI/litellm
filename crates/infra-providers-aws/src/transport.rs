@@ -21,6 +21,7 @@ use litellm_ports::provider::{
 };
 use url::Url;
 
+use crate::decider::runtime_arn_region;
 use crate::event_stream::{Dialect, events};
 use crate::{BedrockAdapter, refused};
 
@@ -96,6 +97,8 @@ pub(crate) struct Wire {
     pub(crate) accept: &'static str,
     /// The `x-amz-target` operation of a JSON-protocol service.
     pub(crate) target: Option<&'static str>,
+    /// Headers the adapter sets before the request is signed, so the signature covers them.
+    pub(crate) extra_headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 pub(crate) struct Outbound {
@@ -110,6 +113,7 @@ pub(crate) enum Host {
     BedrockRuntime,
     Polly,
     Textract,
+    AgentCore,
 }
 
 impl Host {
@@ -118,6 +122,7 @@ impl Host {
             Host::BedrockRuntime => ["bedrock-runtime", "bedrock-runtime-fips"],
             Host::Polly => ["polly", "polly-fips"],
             Host::Textract => ["textract", "textract-fips"],
+            Host::AgentCore => ["bedrock-agentcore", "bedrock-agentcore-fips"],
         }
     }
 
@@ -178,7 +183,10 @@ pub(crate) fn region_in(host: Host, d: &DeploymentView<'_>, model: &str) -> Opti
         .get(PARAM_REGION)
         .map(String::as_str)
         .or_else(|| d.base_url.host_str().and_then(|name| host.region_of(name)))
-        .or_else(|| region_of_arn(model))
+        .or_else(|| match host {
+            Host::AgentCore => runtime_arn_region(model),
+            Host::BedrockRuntime | Host::Polly | Host::Textract => region_of_arn(model),
+        })
         .filter(|region| is_valid_region(region))
         .map(str::to_owned)
 }
@@ -268,6 +276,7 @@ impl BedrockAdapter {
             content_type: Some(JSON),
             accept,
             target: None,
+            extra_headers: Vec::new(),
         };
         self.outbound_wire(attempt, url, service, model, body, call)
             .await
@@ -310,6 +319,9 @@ impl BedrockAdapter {
             request
                 .headers_mut()
                 .insert(HeaderName::from_static(TARGET_HEADER), target);
+        }
+        for (name, value) in wire.extra_headers {
+            request.headers_mut().insert(name, value);
         }
         self.authorize(&mut request, attempt, service, model)
             .await?;

@@ -1185,6 +1185,9 @@ gigachat 来自仓库当前 Python 实现（gigachat/chat/transformation.py、au
 
 第 91 节补记（测试缺口）：没有 TLS 测试夹具，`TrustRoots` 追加到 `TlsProfile::ExtraRoots` 之后，经自定义根证书完成真实 TLS 握手的路径没有自动化测试，只有 PEM 解析、大小上限与组织部署拒绝由测试覆盖。握手成功与证书不在额外根里时握手失败这两个分支由实机或后续带 TLS 夹具的测试补上。
 
+## 94. 提供方裁定批（2026-11-30，Python 参考，未录制）
+
+这一批没有读过厂商页或实机，四项都留给凭证到位后的真实核对。cohere 498（UD-39）：Python 参考把 498 归 BadRequest，Rust 同；待核对 498 是否真的出现在生成之后，才能决定它是否可以进零结算清单，在此之前保持不进。anthropic-version（UD-41）：适配器缺省发 `2023-06-01`，部署参数 `anthropic_version` 可改；待核对官方接受的版本清单，以及 `2026-10-21` 及之后的版本是否确实拒绝 `temperature`、`top_p`、`top_k`（现按参考提交 `4bc7b81139` 的说法在参数矩阵里去掉这三项，没有实机证据）。strands_decider：SystemOne 体、SigV4 服务 `bedrock-agentcore`、会话头与运行时自报错误的映射来自 Python 参考（`strands_decider/decisions/transformation.py`），待核对真实 AgentCore 运行时对该请求体的应答、是否要求最短会话 id 长度、是否接受图片与资产，以及自报错误是否出现在非 2xx 状态里（现按 2xx 体读取，非 2xx 走按状态分类）；价格目录只有 `strands-decider-2B-hobson-v19` 一个条目且单价为 0（自托管，基础设施费另付），其他模型名按 `price_missing` 拒绝。UD-43：azure_ai 的 Claude `count_tokens` 取原生，待用 Foundry 的 `count_tokens` 核对它免费且被接受。
 ## 93. A2A chat 适配器与 `a2a/<agent>` 入口（2026-11-30，Python 参考，未录制）
 
 `a2a` 适配器（`infra-providers-agents::a2a`）来自仓库当前 Python 实现（`litellm/llms/a2a/chat/transformation.py`、`common_utils.py`、`chat/streaming_iterator.py`），没有对任何真实 A2A agent 的核对，只有本地 `RecordingServer` 回放自写的应答。线上方法名是 `message/send` 与 `message/stream`（A2A 0.3，与 Python 一致，`SendMessage` 只作网关自己 A2A 路由的入站别名）。缺实机的分支：真实 agent 对 `configuration.blocking` 的处理（有的 agent 忽略它而先回 `submitted` 任务，此时取不到文本，调用以空文本完成），`message/stream` 的真实事件序列（`status-update` 的 `final` 位与 `artifact-update` 的拼接方式），`input-required` 与 `auth-required` 状态下的行为（适配器把它们当作未结束，流在其后断开按截断处理），以及带内联图片的 file part 是否被各 agent 接受。缺的是一个可调用的 A2A agent 端点，不需要云账号。
