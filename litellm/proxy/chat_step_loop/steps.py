@@ -2,10 +2,11 @@ import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Final, Never, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar
 
 from fastapi import Request, Response
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import Never
 
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import SpecialHeaders, UserAPIKeyAuth
