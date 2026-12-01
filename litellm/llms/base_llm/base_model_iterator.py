@@ -1,5 +1,7 @@
+import json
 from abc import abstractmethod
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, cast
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -7,7 +9,7 @@ from typing_extensions import TypedDict
 
 import litellm
 from litellm.constants import STREAM_SSE_DONE_STRING, VLLM_STREAM_PROMPT_FIELDS
-from litellm.litellm_core_utils.core_helpers import attribute_or_none, loads_json_object
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, loads_json_object
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute, stored_attribute
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.sse_lines import is_sse_payload_line
@@ -138,6 +140,29 @@ def raise_on_upstream_abort(chunk: object) -> None:
         return
     if any(choice.finish_reason == "abort" for choice in choices):
         raise upstream_abort_error()
+
+
+@dataclass(frozen=True, slots=True)
+class StreamErrorFrame:
+    status_code: int
+    message: str
+    body: Mapping[str, object] | None
+
+
+def stream_error_frame(chunk: Mapping[str, object]) -> StreamErrorFrame | None:
+    error: Final = chunk.get("error")
+    if not error:
+        return None
+    error_object: Final = as_str_mapping(error)
+    if error_object is None:
+        return StreamErrorFrame(status_code=500, message=str(error), body=None)
+    message: Final = error_object.get("message")
+    code: Final = error_object.get("code")
+    return StreamErrorFrame(
+        status_code=code if isinstance(code, int) and 400 <= code < 600 else 500,
+        message=message if isinstance(message, str) else json.dumps(error),
+        body=error_object,
+    )
 
 
 class BaseModelResponseIterator:
