@@ -568,12 +568,20 @@ MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
     }
 
     #[rstest]
-    fn an_openssl_key_whose_prf_defaults_to_hmac_with_sha1_decrypts_only_in_the_fips_build() {
+    fn an_openssl_key_whose_prf_defaults_to_hmac_with_sha1_is_refused() {
         let key = pem::parse(OPENSSL_HMAC_WITH_SHA1_KEY).unwrap();
 
-        let plaintext = decrypted(key.contents(), KEY_PASSWORD).ok();
+        let refused = decrypt(key.contents(), KEY_PASSWORD);
 
-        assert_eq!(plaintext, cfg!(feature = "fips").then(key_der));
+        assert!(
+            matches!(
+                &refused,
+                Err(KeyError::Decrypt(pkcs8::Error::EncryptedPrivateKey(
+                    pkcs5::Error::UnsupportedAlgorithm { oid }
+                ))) if *oid == pbes2::HMAC_WITH_SHA1_OID
+            ),
+            "{refused:?}"
+        );
     }
 
     #[rstest]

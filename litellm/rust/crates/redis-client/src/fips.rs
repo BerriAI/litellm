@@ -35,6 +35,14 @@ pub(crate) fn decrypt(der: &[u8], password: &str) -> Result<SecretDocument, KeyE
         other => return Err(unsupported(other.oid())),
     };
     let kdf = params.kdf.pbkdf2().ok_or(KeyError::NotApproved("scrypt"))?;
+    // HMAC-SHA1 is refused with the error the default build's `pkcs5` returns for it
+    let digest = match kdf.prf {
+        Pbkdf2Prf::HmacWithSha224 => MessageDigest::sha224(),
+        Pbkdf2Prf::HmacWithSha256 => MessageDigest::sha256(),
+        Pbkdf2Prf::HmacWithSha384 => MessageDigest::sha384(),
+        Pbkdf2Prf::HmacWithSha512 => MessageDigest::sha512(),
+        other => return Err(unsupported(other.oid())),
+    };
     if kdf.salt.len() < MIN_SALT_BYTES
         || kdf.iteration_count < MIN_ITERATIONS
         || password.len() < MIN_PASSWORD_BYTES
@@ -47,14 +55,6 @@ pub(crate) fn decrypt(der: &[u8], password: &str) -> Result<SecretDocument, KeyE
     {
         return Err(refused(params.kdf.to_alg_params_invalid()));
     }
-    let digest = match kdf.prf {
-        Pbkdf2Prf::HmacWithSha1 => MessageDigest::sha1(),
-        Pbkdf2Prf::HmacWithSha224 => MessageDigest::sha224(),
-        Pbkdf2Prf::HmacWithSha256 => MessageDigest::sha256(),
-        Pbkdf2Prf::HmacWithSha384 => MessageDigest::sha384(),
-        Pbkdf2Prf::HmacWithSha512 => MessageDigest::sha512(),
-        other => return Err(unsupported(other.oid())),
-    };
     let mut key = Zeroizing::new(vec![0; cipher.key_len()]);
     let iterations = kdf.iteration_count as usize;
     let plaintext = pbkdf2_hmac(password.as_bytes(), kdf.salt, iterations, digest, &mut key)
