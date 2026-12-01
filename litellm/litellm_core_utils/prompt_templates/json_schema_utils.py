@@ -337,7 +337,7 @@ _MAX_SCHEMA_NESTING: Final = 1024
 
 
 def drop_non_python_regex_patterns(
-    schema: Mapping[str, object], *, widen_typed_additional_properties: bool = False
+    schema: Mapping[str, object], *, preserve_valid_instances: bool = False
 ) -> Mapping[str, object]:
     """Drop every regex in a schema position that Python's ``re`` cannot compile.
 
@@ -356,9 +356,12 @@ def drop_non_python_regex_patterns(
     is level-order rather than recursive, rebuilt deepest level first, and stops
     at more schema levels than a JSON parser admits, so a cyclic schema built in
     code cannot spin it.
+
+    In preserve-valid-instances mode, drop a reference constraint when its
+    target can no longer be assumed unchanged after rewriting.
     """
     return _schema_without_rejected_regex(
-        schema, _is_not_python_regex, widen_typed_additional_properties=widen_typed_additional_properties
+        schema, _is_not_python_regex, preserve_valid_instances=preserve_valid_instances
     )
 
 
@@ -437,14 +440,24 @@ def _schema_without_rejected_regex(
     schema: Mapping[str, object],
     rejected: Callable[[str], bool],
     *,
-    widen_typed_additional_properties: bool = False,
+    preserve_valid_instances: bool = False,
 ) -> Mapping[str, object]:
     rewrite: Final = partial(
         _node_without_rejected_regex,
         rejected=rejected,
-        widen_typed_additional_properties=widen_typed_additional_properties,
+        preserve_valid_instances=preserve_valid_instances,
     )
-    return _schema_rebuilt(schema, rewrite, _subschemas)
+    rewritten: Final = _schema_rebuilt(schema, rewrite, _subschemas)
+    if preserve_valid_instances and rewritten is not schema and _has_schema_references(schema):
+        return _schema_rebuilt(schema, partial(rewrite, drop_references=True), _subschemas)
+    return rewritten
+
+
+def _has_schema_references(schema: Mapping[str, object]) -> bool:
+    return any(
+        not _REFERENCE_KEYWORDS.isdisjoint(node)
+        for node in chain.from_iterable(islice(_schema_levels(schema), _MAX_SCHEMA_NESTING))
+    )
 
 
 def _schema_rebuilt(
@@ -608,8 +621,11 @@ def _node_without_rejected_regex(
     rebuilt: Mapping[int, Mapping[str, object]],
     rejected: Callable[[str], bool],
     *,
-    widen_typed_additional_properties: bool,
+    preserve_valid_instances: bool,
+    drop_references: bool = False,
 ) -> Mapping[str, object]:
+    if drop_references and not _REFERENCE_KEYWORDS.isdisjoint(node):
+        return {}
     kept: Final = {
         key: _keyword_value_rebuilt(key, value, rebuilt, rejected)
         for key, value in node.items()
@@ -618,16 +634,30 @@ def _node_without_rejected_regex(
     if len(kept) == len(node) and all(kept[key] is node[key] for key in kept):
         return node
     dropped_pattern_properties: Final = _dropped_pattern_properties(node, kept, rebuilt)
+    relaxed: Final = _without_changed_non_monotone_constraints(node, kept) if preserve_valid_instances else kept
     if not dropped_pattern_properties:
-        return kept
-    if kept.get("additionalProperties") is False:
-        return {**kept, "additionalProperties": _any_of(dropped_pattern_properties)}
-    if (
-        widen_typed_additional_properties
-        and (additional_properties := _schema_at(kept, "additionalProperties")) is not None
-    ):
-        return {**kept, "additionalProperties": _any_of((additional_properties, *dropped_pattern_properties))}
-    return kept
+        return relaxed
+    if relaxed.get("additionalProperties") is False:
+        return {**relaxed, "additionalProperties": _any_of(dropped_pattern_properties)}
+    if preserve_valid_instances and (additional_properties := _schema_at(relaxed, "additionalProperties")) is not None:
+        return {**relaxed, "additionalProperties": _any_of((additional_properties, *dropped_pattern_properties))}
+    return relaxed
+
+
+def _without_changed_non_monotone_constraints(
+    original: Mapping[str, object], rewritten: Mapping[str, object]
+) -> Mapping[str, object]:
+    dropped: Final = (
+        {"unevaluatedProperties", "unevaluatedItems"}
+        | {key for key in ("not", "oneOf") if rewritten.get(key) is not original.get(key)}
+        | ({"if", "then", "else"} if rewritten.get("if") is not original.get("if") else set())
+        | (
+            {"contains", "minContains", "maxContains"}
+            if "maxContains" in original and rewritten.get("contains") is not original.get("contains")
+            else set()
+        )
+    )
+    return {key: value for key, value in rewritten.items() if key not in dropped}
 
 
 def _node_without_keywords(

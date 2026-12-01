@@ -34,9 +34,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding
 
 _DECODED_JSON: Final = TypeAdapter(object)
-_DROP_INCOMPATIBLE_SCHEMA_REGEXES: Final = partial(
-    drop_non_python_regex_patterns, widen_typed_additional_properties=True
-)
+_DROP_INCOMPATIBLE_SCHEMA_REGEXES: Final = partial(drop_non_python_regex_patterns, preserve_valid_instances=True)
 
 
 class GithubCopilotConfig(OpenAIConfig):
