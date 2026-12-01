@@ -594,6 +594,7 @@ class KeyManagementEventHooks:
                     if isinstance(email_logger, BaseEmailLogger):
                         await email_logger.send_key_created_email(
                             send_key_created_email_event=event,
+                            await_delivery=await_delivery,
                         )
                 return True
         except ImportError:

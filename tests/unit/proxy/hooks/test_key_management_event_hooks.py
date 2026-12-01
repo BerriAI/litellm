@@ -7,6 +7,7 @@ Validates that email and secret manager operations are independent and non-block
 import asyncio
 import json
 from collections.abc import Sequence
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,6 +18,7 @@ import litellm
 from litellm.proxy._types import (
     GenerateKeyRequest,
     GenerateKeyResponse,
+    LiteLLM_UserTable,
     LiteLLM_VerificationToken,
     UpdateKeyRequest,
     UserAPIKeyAuth,
@@ -894,3 +896,38 @@ async def test_awaited_legacy_key_created_email_reports_whether_it_was_delivered
     else:
         with pytest.raises(ValueError, match="could not deliver"):
             await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("await_delivery", [True, False])
+async def test_key_created_email_reports_a_refusing_mail_server_only_when_delivery_is_awaited(
+    await_delivery: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm_enterprise.enterprise_callbacks.send_emails.base_email import BaseEmailLogger
+
+    class _RefusingEmailLogger(BaseEmailLogger):
+        async def send_email(self, from_email: str, to_email: list[str], subject: str, html_body: str) -> None:
+            return None
+
+        async def send_email_and_confirm(
+            self, from_email: str, to_email: list[str], subject: str, html_body: str
+        ) -> None:
+            raise ValueError("The SMTP server did not accept the email, see the proxy logs")
+
+    class _UserTable:
+        async def find_unique(self, where: dict[str, str]) -> LiteLLM_UserTable:
+            return LiteLLM_UserTable(user_id=where["user_id"], user_email="alice@example.com")
+
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=SimpleNamespace(litellm_usertable=_UserTable()))
+    )
+    monkeypatch.setattr(
+        litellm.logging_callback_manager, "get_custom_loggers_for_type", lambda callback_type: [_RefusingEmailLogger()]
+    )
+    response: Final = GenerateKeyResponse(key="sk-smtp-email", token="hashed", user_id="alice")
+
+    if await_delivery:
+        with pytest.raises(ValueError, match="did not accept the email"):
+            await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True)
+    else:
+        assert await KeyManagementEventHooks.send_key_created_email(response) is True
