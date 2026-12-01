@@ -6201,7 +6201,7 @@ async def query_raw_within_statement_timeout(
             await transaction.execute_raw(f"SET LOCAL statement_timeout = {int(timeout / timedelta(milliseconds=1))}")
             return await transaction.query_raw(sql, *params)
     except Exception as e:
-        if not (PrismaDBExceptionHandler.is_statement_timeout_error(e) or isinstance(e, httpx.TimeoutException)):
+        if not (PrismaDBExceptionHandler.is_statement_timeout_error(e) or isinstance(e, httpx.ReadTimeout)):
             raise
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
