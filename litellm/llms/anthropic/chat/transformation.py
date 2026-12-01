@@ -2775,16 +2775,14 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
         drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
         deployment_params: Final = _REQUEST_PARAMS_ADAPTER.validate_python(litellm_params)
+        api_base: Final = optional_str(deployment_params.get("api_base")) or optional_str(litellm.api_base)
         keeps_unsigned_thinking: Final = chat_target_keeps_unsigned_thinking(
             self._resolved_provider,
             model,
             optional_str(deployment_params.get("base_model")),
-            optional_str(deployment_params.get("api_base")),
+            api_base,
         )
-        api_base: Final = litellm_params.get("api_base") or litellm.api_base
-        rewrites_tool_use_ids: Final = renames_tool_use_ids_up_front(
-            model, self._resolved_provider, api_base if isinstance(api_base, str) else None
-        )
+        rewrites_tool_use_ids: Final = renames_tool_use_ids_up_front(model, self._resolved_provider, api_base)
         translated_messages: Final = (
             list(
                 AnthropicCacheControlHook.prompt_cache_breakpoints_as_capped_cache_control(

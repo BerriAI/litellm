@@ -3365,10 +3365,21 @@ def _is_unsigned_thinking_with_text(block: ChatCompletionThinkingBlock | ChatCom
             return False
 
 
+def _has_replayable_thinking_block(message: AllMessageValues) -> bool:
+    blocks: Final = (
+        _as_thinking_block(item) for item in as_object_list(message_field(message, "thinking_blocks")) or ()
+    )
+    return any(
+        _is_replayable_thinking_block(block, drop_params=False, keeps_unsigned_thinking=True)
+        for block in blocks
+        if block is not None
+    )
+
+
 def with_reasoning_content_as_thinking_block(message: AllMessageValues) -> AllMessageValues:
     match message:
-        case {"role": "assistant", "reasoning_content": str() as reasoning} if reasoning.strip() and not message.get(
-            "thinking_blocks"
+        case {"role": "assistant", "reasoning_content": str() as reasoning} if reasoning.strip() and not (
+            _has_replayable_thinking_block(message)
         ):
             thinking_block: Final = ChatCompletionThinkingBlock(type="thinking", thinking=reasoning)
             return cast(  # cast-ok: the pattern matched an assistant message, which carries thinking_blocks
