@@ -53,6 +53,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     split_leading_system_run,
     string_field,
 )
+from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.common_utils import pop_vertex_caller_labels, pop_vertex_request_labels
 from litellm.llms.vertex_ai.request_labels import vertex_request_label_fields
@@ -1645,6 +1646,12 @@ def transform_request_body(
             merged_labels: Final = pop_vertex_request_labels({"labels": data.pop("labels", None)}, litellm_params)
             if merged_labels:
                 data["labels"] = merged_labels
+        if (
+            custom_llm_provider != LlmProviders.GEMINI
+            and "session_id" not in data
+            and (session_id := get_caller_session_id(request_params)) is not None
+        ):
+            data["session_id"] = session_id
         _rewrite_google_maps_response_format(data)
     except Exception as e:
         raise e

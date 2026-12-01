@@ -17,7 +17,12 @@ import respx
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
+from litellm.constants import (
+    CALLER_SESSION_ID_METADATA_KEY,
+    MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
+    SESSION_ID_FROM_TRACE_ID_PARAM_KEY,
+    SESSION_ID_GENERATED_METADATA_KEY,
+)
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
@@ -1409,3 +1414,203 @@ def test_tool_result_cannot_answer_a_call_from_an_earlier_assistant_turn() -> No
 
     with pytest.raises(Exception, match="Missing corresponding tool call"):
         transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-3.8-flash")
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "vertex_ai_beta"])
+@pytest.mark.parametrize(
+    ("litellm_params", "expected_session_id"),
+    [
+        ({"litellm_session_id": "sess-123"}, "sess-123"),
+        ({"metadata": {"session_id": "meta-sess"}}, "meta-sess"),
+        ({"litellm_metadata": {"session_id": "proxy-meta-sess"}}, "proxy-meta-sess"),
+        (
+            {
+                "litellm_session_id": "trace-only",
+                "litellm_metadata": {CALLER_SESSION_ID_METADATA_KEY: "caller-sess"},
+                "proxy_server_request": {"headers": {"x-litellm-trace-id": "trace-only"}},
+            },
+            "caller-sess",
+        ),
+    ],
+)
+def test_transform_request_body_forwards_caller_session_id_for_vertex(
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta"],
+    litellm_params: dict[str, object],
+    expected_session_id: str,
+) -> None:
+    body: Final = transformation.transform_request_body(
+        messages=[{"role": "user", "content": "hi"}],
+        model="gemini-2.5-flash",
+        optional_params={},
+        custom_llm_provider=custom_llm_provider,
+        litellm_params=dict(litellm_params),
+        cached_content=None,
+    )
+
+    assert body["session_id"] == expected_session_id
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        {},
+        {"litellm_trace_id": "trace-123"},
+        {
+            "litellm_session_id": "trace-123",
+            "proxy_server_request": {"headers": {"x-litellm-trace-id": "trace-123"}},
+        },
+        {
+            "litellm_session_id": "trace-123",
+            SESSION_ID_FROM_TRACE_ID_PARAM_KEY: True,
+        },
+        {
+            "litellm_session_id": "generated-123",
+            "metadata": {"session_id": "generated-123", SESSION_ID_GENERATED_METADATA_KEY: True},
+        },
+        {
+            "litellm_session_id": "generated-123",
+            "litellm_metadata": {"session_id": "generated-123", SESSION_ID_GENERATED_METADATA_KEY: True},
+        },
+    ],
+)
+def test_transform_request_body_omits_non_caller_session_ids_for_vertex(
+    litellm_params: dict[str, object],
+) -> None:
+    body: Final = transformation.transform_request_body(
+        messages=[{"role": "user", "content": "hi"}],
+        model="gemini-2.5-flash",
+        optional_params={},
+        custom_llm_provider="vertex_ai",
+        litellm_params=dict(litellm_params),
+        cached_content=None,
+    )
+
+    assert "session_id" not in body
+
+
+def test_transform_request_body_skips_session_id_for_google_ai_studio() -> None:
+    body: Final = transformation.transform_request_body(
+        messages=[{"role": "user", "content": "hi"}],
+        model="gemini-2.5-flash",
+        optional_params={},
+        custom_llm_provider="gemini",
+        litellm_params={"litellm_session_id": "sess-123"},
+        cached_content=None,
+    )
+
+    assert "session_id" not in body
+
+
+def test_transform_request_body_preserves_explicit_extra_body_session_id() -> None:
+    body: Final = transformation.transform_request_body(
+        messages=[{"role": "user", "content": "hi"}],
+        model="gemini-2.5-flash",
+        optional_params={"extra_body": {"session_id": "explicit-extra-body"}},
+        custom_llm_provider="vertex_ai",
+        litellm_params={"litellm_session_id": "sess-123"},
+        cached_content=None,
+    )
+
+    assert body["session_id"] == "explicit-extra-body"
+
+
+@pytest.mark.asyncio
+async def test_acompletion_vertex_gemini_sends_session_id_in_request_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import AsyncIterator
+
+    from litellm.llms.anthropic.messages.adapters.handler import (
+        LiteLLMMessagesToCompletionTransformationHandler,
+    )
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM
+
+    captured_bodies: list[dict[str, object]] = []
+
+    async def fake_post(
+        self: AsyncHTTPHandler,
+        url: str,
+        headers: dict[str, str] | None = None,
+        data: str | bytes | None = None,
+        **kwargs: object,
+    ) -> httpx.Response:
+        del self, headers
+        payload = cast(
+            dict[str, object],
+            kwargs["json"] if data is None else json.loads(data),
+        )
+        captured_bodies.append(payload)
+        if ":streamGenerateContent" in url:
+            sse_line = json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": [{"text": "ok"}]},
+                            "finishReason": "STOP",
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 1, "totalTokenCount": 6},
+                }
+            )
+            return httpx.Response(
+                status_code=200,
+                content=f"data: {sse_line}\n\n".encode(),
+                request=httpx.Request("POST", url),
+            )
+        return httpx.Response(
+            status_code=200,
+            json={
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": "ok"}]},
+                        "finishReason": "STOP",
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 1, "totalTokenCount": 6},
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    async def fake_ensure_access_token(self: VertexLLM, **kwargs: object) -> tuple[str, str]:
+        del self, kwargs
+        return ("token", "test-project")
+
+    monkeypatch.setattr(AsyncHTTPHandler, "post", fake_post)
+    monkeypatch.setattr(VertexLLM, "_ensure_access_token_async", fake_ensure_access_token)
+
+    await litellm.acompletion(
+        model="vertex_ai/gemini-2.5-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        vertex_project="test-project",
+        vertex_location="global",
+        litellm_session_id="chat-session-1",
+    )
+    stream = cast(
+        AsyncIterator[object],
+        await litellm.acompletion(
+            model="vertex_ai/gemini-2.5-flash",
+            messages=[{"role": "user", "content": "hi"}],
+            vertex_project="test-project",
+            vertex_location="global",
+            stream=True,
+            litellm_session_id="chat-stream-session-2",
+        ),
+    )
+    async for _ in stream:
+        pass
+    await LiteLLMMessagesToCompletionTransformationHandler.async_anthropic_messages_handler(
+        max_tokens=16,
+        messages=[{"role": "user", "content": "hi"}],
+        model="vertex_ai/gemini-2.5-flash",
+        custom_llm_provider="vertex_ai",
+        vertex_project="test-project",
+        vertex_location="global",
+        litellm_session_id="claude-code-session-3",
+        litellm_metadata={"session_id": "claude-code-session-3"},
+    )
+
+    assert [body["session_id"] for body in captured_bodies] == [
+        "chat-session-1",
+        "chat-stream-session-2",
+        "claude-code-session-3",
+    ]
