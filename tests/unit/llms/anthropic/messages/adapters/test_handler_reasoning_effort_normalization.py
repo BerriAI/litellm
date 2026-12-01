@@ -601,12 +601,12 @@ TOOL_RESULT_TURN: Final = [
     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "42"}]},
 ]
 OPENAI_CHAT_TARGETS: Final = ["openai/gpt-5.1", "openai/gpt-5-mini"]
-OTHER_PROVIDER_CHAT_TARGETS: Final = [
+REASONING_OTHER_PROVIDER_CHAT_TARGETS: Final = [
     ("databricks/databricks-qwen35-122b-a10b", "databricks"),
     ("fireworks_ai/kimi-k3", "fireworks_ai"),
     ("gemini/gemini-3.1-pro-preview", "gemini"),
-    ("hosted_vllm/unmapped-model", "hosted_vllm"),
 ]
+OTHER_PROVIDER_CHAT_TARGETS: Final = [*REASONING_OTHER_PROVIDER_CHAT_TARGETS, ("hosted_vllm/unmapped-model", "hosted_vllm")]
 
 
 def _chat_completion_kwargs(
@@ -764,7 +764,7 @@ class TestAnOpenAIChatRouteRequestGetsTheResponsesBridgeThinkingControls:
 
         assert "reasoning_effort" not in sent
 
-    @pytest.mark.parametrize("model, provider", OTHER_PROVIDER_CHAT_TARGETS)
+    @pytest.mark.parametrize("model, provider", REASONING_OTHER_PROVIDER_CHAT_TARGETS)
     def test_a_bare_output_effort_reaches_another_provider_that_takes_reasoning_effort(
         self, local_model_cost_map: None, model: str, provider: str
     ) -> None:
@@ -1234,6 +1234,26 @@ _MAX_EFFORT_TARGET: Final = pytest.param(
 )
 
 
+_GROQ_GPT_OSS: Final = {"model": "groq/openai/gpt-oss-20b", "api_key": "fake-key"}
+_GROQ_CHAT_URL: Final = r"https://api\.groq\.com/openai/v1/chat/completions"
+_GROQ_CHAT_COMPLETION: Final = {**_CHAT_COMPLETION, "service_tier": "on_demand"}
+_REFUSING_TARGETS: Final = [
+    pytest.param(_GROQ_GPT_OSS, _GROQ_CHAT_URL, _GROQ_CHAT_COMPLETION, id="groq-chat-bridge"),
+    pytest.param(
+        {"model": "gemini/gemini-2.5-pro", "api_key": "fake-key"},
+        r"https://generativelanguage\.googleapis\.com/.*",
+        _GEMINI_RESPONSE,
+        id="gemini-chat-bridge",
+    ),
+    pytest.param(
+        {"model": "openai/o3-mini", "api_key": "fake-key"},
+        r"https://api\.openai\.com/v1/responses",
+        _RESPONSE,
+        id="openai-responses-bridge",
+    ),
+]
+
+
 def _reasoning_in(body: Mapping[str, object]) -> object:
     generation_config: Final = body.get("generationConfig")
     if isinstance(generation_config, Mapping):
@@ -1432,20 +1452,68 @@ class TestTheEffortBesideThinkingReachesTheTarget:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("deployment_effort", ["turbo", "none"])
-    async def test_drop_params_drops_a_deployment_effort_the_model_cannot_take_for_anthropics_default(
-        self, respx_mock: respx.MockRouter, deployment_effort: str
+    @pytest.mark.parametrize("litellm_params, upstream_url, upstream_body", _REFUSING_TARGETS)
+    async def test_drop_params_leaves_the_target_at_its_own_default_when_it_cannot_take_the_deployment_effort(
+        self,
+        respx_mock: respx.MockRouter,
+        litellm_params: Mapping[str, object],
+        upstream_url: str,
+        upstream_body: Mapping[str, object],
+        deployment_effort: str,
     ) -> None:
-        deployment: Final = {"model": "gemini/gemini-2.5-pro", "api_key": "fake-key", "drop_params": True}
+        body: Final = await _body_sent_upstream(
+            respx_mock,
+            {**litellm_params, "drop_params": True, "reasoning_effort": deployment_effort},
+            {},
+            upstream_url,
+            upstream_body,
+            thinking={"type": "adaptive"},
+        )
 
-        async def sent(litellm_params: Mapping[str, object]) -> object:
-            body: Final = await _body_sent_upstream(
-                respx_mock,
-                litellm_params,
-                {},
-                r"https://generativelanguage\.googleapis\.com/.*",
-                _GEMINI_RESPONSE,
-                thinking={"type": "adaptive"},
-            )
-            return _reasoning_in(body)
+        assert _reasoning_in(body) is None
 
-        assert await sent({**deployment, "reasoning_effort": deployment_effort}) == await sent(deployment)
+    @pytest.mark.asyncio
+    async def test_without_drop_params_the_deployment_effort_is_sent_as_configured(
+        self, respx_mock: respx.MockRouter
+    ) -> None:
+        body: Final = await _body_sent_upstream(
+            respx_mock,
+            {**_GROQ_GPT_OSS, "reasoning_effort": "none"},
+            {},
+            _GROQ_CHAT_URL,
+            _GROQ_CHAT_COMPLETION,
+            thinking={"type": "adaptive"},
+        )
+
+        assert body.get("reasoning_effort") == "none"
+
+
+class TestABareEffortOnAModelTheCostMapDoesNotList:
+    @pytest.fixture(autouse=True)
+    def _httpx_transport(self, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None) -> None:
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+    @pytest.mark.parametrize(
+        "model_info, effort",
+        [({}, None), ({"supports_reasoning": True}, "high")],
+        ids=["undeclared", "declared-to-reason"],
+    )
+    async def test_it_is_sent_only_once_the_deployment_says_the_model_reasons(
+        self,
+        respx_mock: respx.MockRouter,
+        drop_params: bool,
+        model_info: Mapping[str, object],
+        effort: str | None,
+    ) -> None:
+        body: Final = await _body_sent_upstream(
+            respx_mock,
+            {**_SELF_HOSTED, "drop_params": drop_params},
+            model_info,
+            _VLLM_CHAT_URL,
+            _CHAT_COMPLETION,
+            output_config={"effort": "high"},
+        )
+
+        assert body.get("reasoning_effort") == effort
