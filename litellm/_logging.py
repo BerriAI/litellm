@@ -1,4 +1,6 @@
 import ast
+import asyncio
+import contextlib
 import contextvars
 import functools
 import inspect
@@ -8,11 +10,13 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Iterator, Mapping
+import threading
+import traceback
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from datetime import datetime
 from logging import Formatter
 from types import FrameType, MappingProxyType, TracebackType
-from typing import Final, Protocol, TextIO
+from typing import Final, Protocol, TextIO, TypeAlias
 from urllib.parse import unquote
 
 from pydantic import TypeAdapter
@@ -29,6 +33,7 @@ from litellm.constants import (
     MAX_BASE64_LENGTH_STDOUT_LOG,
     MAX_STRING_LENGTH_STDOUT_LOG,
     QUANTITY_FIELD_NAME_WORDS,
+    TRUNCATED_BASE64_MARKER,
 )
 from litellm.litellm_core_utils.env_utils import get_env_int
 from litellm.litellm_core_utils.safe_json_dumps import UNSERIALIZABLE_OBJECT, safe_dumps, safe_json_structure
@@ -168,11 +173,11 @@ def _names_a_credential_header(key: str | None) -> bool:
     return key is not None and key.strip().lower().replace("_", "-") in CREDENTIAL_HEADER_NAMES
 
 
-def _names_a_credential_field(key: str | None) -> bool:
+def _names_a_credential_field(key: str | None, value: object) -> bool:
     if key is None:
         return False
     words: Final = frozenset(_FIELD_NAME_BOUNDARY.sub(" ", key).lower().split())
-    if words & QUANTITY_FIELD_NAME_WORDS:
+    if words & QUANTITY_FIELD_NAME_WORDS and not isinstance(value, str):
         return False
     compact: Final = "".join(character for character in key.lower() if character.isalnum())
     return bool(words & CREDENTIAL_FIELD_NAME_WORDS) or any(
@@ -200,7 +205,7 @@ def _redacted_embedded_json(key: str | None, value: str, depth: int) -> str:
 
 
 def _redacted_client_field(key: str | None, value: object, depth: int = 0) -> object:
-    if _names_a_credential_header(key) or _names_a_credential_field(key):
+    if _names_a_credential_header(key) or _names_a_credential_field(key, value):
         return REDACTED
     if isinstance(value, str):
         return redact_internal_details(redact_structured_value(key, _redacted_embedded_json(key, value, depth)))
@@ -425,7 +430,7 @@ def _replace_base64_run(match: "re.Match[str]") -> str:
     run: Final = match.group(0)
     if not _looks_like_base64(run):
         return run
-    return f"[base64_data truncated: {format_base64_size(len(run))}]"
+    return f"{TRUNCATED_BASE64_MARKER}{format_base64_size(len(run))}]"
 
 
 def _collapse_base64_runs(text: str, limit: int) -> str:
@@ -920,6 +925,25 @@ RUST_FIELDS_RECORD_ATTR: Final = "rust_fields"
 _RUST_FIELDS: Final = TypeAdapter(dict[str, object])
 
 
+RUST_LOG_DRAIN_TIMEOUT_SECONDS: Final = 5.0
+
+
+def _rust_log_lines_delivered() -> Awaitable[None]:
+    from litellm.rust_bridge._native import rust_log_lines_delivered
+
+    return rust_log_lines_delivered()
+
+
+async def drain_rust_log_lines(
+    timeout: float, delivered: Callable[[], Awaitable[None]] = _rust_log_lines_delivered
+) -> None:
+    """Waits up to ``timeout`` seconds for every log line Rust queued so far to go through the handlers; for the
+    shutdown path."""
+    # A stalled handler holds its lock, so logging the timeout here would block on that handler too
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(delivered(), timeout=timeout)
+
+
 def _rust_fields_suffix(record: logging.LogRecord) -> str:
     """The fields as ``[name=value ...]``. Each value is JSON, so a newline or control code in it cannot start a
     line, and the fields together are held to the base64 and length limits a message is."""
@@ -960,29 +984,103 @@ class CorrelationPlainFormatter(logging.Formatter):
         return f"{formatted} [{' '.join(parts)}]"
 
 
+_ExcInfo: TypeAlias = tuple[type[BaseException], BaseException, TracebackType | None]
+
+
+def _raise_site(exc_info: _ExcInfo | None) -> tuple[str, int]:
+    frames: Final = traceback.extract_tb(exc_info[2]) if exc_info is not None else traceback.StackSummary()
+    if not frames:
+        return "", 0
+    return frames[-1].filename, frames[-1].lineno or 0
+
+
+def _exception_record(message: str, exc_info: _ExcInfo | None) -> logging.LogRecord:
+    pathname, lineno = _raise_site(exc_info)
+    return logging.LogRecord(
+        name="LiteLLM",
+        level=logging.ERROR,
+        pathname=pathname,
+        lineno=lineno,
+        msg=message,
+        args=(),
+        exc_info=exc_info,
+    )
+
+
+def _exc_info(
+    exc_type: type[BaseException], exc_value: BaseException | None, exc_traceback: TracebackType | None
+) -> _ExcInfo | None:
+    return None if exc_value is None else (exc_type, exc_value, exc_traceback)
+
+
+def _object_repr(obj: object) -> str:
+    try:
+        return repr(obj)
+    except Exception:  # noqa: BLE001  # mirrors CPython's default unraisablehook, which never lets a repr fail it
+        return "<object repr() failed>"
+
+
+def _unraisable_message(unraisable: "sys.UnraisableHookArgs") -> str:
+    err_msg: Final = unraisable.err_msg or "Exception ignored in"
+    return err_msg if unraisable.object is None else f"{err_msg}: {_object_repr(unraisable.object)}"
+
+
+def _thread_message(args: threading.ExceptHookArgs) -> str:
+    thread_name: Final = args.thread.name if args.thread is not None else str(threading.get_ident())
+    return f"Exception in thread {thread_name}"
+
+
+def _json_stream_handler(formatter: Formatter, *, correlate: bool) -> LevelRoutingStreamHandler:
+    json_handler: Final = LevelRoutingStreamHandler()
+    json_handler.setFormatter(formatter)
+    json_handler.addFilter(_diagnostic_filter)
+    json_handler.addFilter(_secret_filter)
+    if correlate:
+        json_handler.addFilter(_correlation_filter)
+    json_handler.setLevel(logging.WARNING)
+    return json_handler
+
+
+def _is_python_last_resort(last_resort: logging.Handler | None) -> bool:
+    return type(last_resort).__module__ == "logging" and type(last_resort).__qualname__ == "_StderrHandler"
+
+
 # Function to set up exception handlers for JSON logging
 def _setup_json_exception_handlers(formatter: Formatter):
-    # Create a handler with JSON formatting for exceptions
-    error_handler: Final = logging.StreamHandler()
-    error_handler.setFormatter(formatter)
-    error_handler.addFilter(_diagnostic_filter)
-    error_handler.addFilter(_secret_filter)
-    error_handler.addFilter(_correlation_filter)
+    error_handler: Final = _json_stream_handler(formatter, correlate=True)
+    python_unraisablehook: Final = sys.__unraisablehook__
+    is_finalizing: Final = sys.is_finalizing
 
     # Setup excepthook for uncaught exceptions
-    def json_excepthook(exc_type: type[BaseException], exc_value: BaseException, exc_traceback: TracebackType | None):
-        record: Final = logging.LogRecord(
-            name="LiteLLM",
-            level=logging.ERROR,
-            pathname="",
-            lineno=0,
-            msg=str(exc_value),
-            args=(),
-            exc_info=(exc_type, exc_value, exc_traceback),
+    def json_excepthook(
+        exc_type: type[BaseException], exc_value: BaseException, exc_traceback: TracebackType | None
+    ) -> None:
+        error_handler.handle(_exception_record(str(exc_value), (exc_type, exc_value, exc_traceback)))
+
+    def json_unraisablehook(unraisable: "sys.UnraisableHookArgs") -> None:
+        if is_finalizing():
+            python_unraisablehook(unraisable)
+            return
+        record: Final = _exception_record(
+            _unraisable_message(unraisable),
+            _exc_info(unraisable.exc_type, unraisable.exc_value, unraisable.exc_traceback),
         )
-        error_handler.handle(record)
+        contextvars.Context().run(error_handler.handle, record)
+
+    def json_thread_excepthook(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is SystemExit:
+            return
+        error_handler.handle(
+            _exception_record(_thread_message(args), _exc_info(args.exc_type, args.exc_value, args.exc_traceback))
+        )
 
     sys.excepthook = json_excepthook
+    if sys.unraisablehook is sys.__unraisablehook__:
+        sys.unraisablehook = json_unraisablehook
+    if threading.excepthook is threading.__excepthook__:
+        threading.excepthook = json_thread_excepthook
+    if _is_python_last_resort(logging.lastResort):
+        logging.lastResort = _json_stream_handler(formatter, correlate=False)
 
     # Configure asyncio exception handler if possible
     try:
@@ -991,17 +1089,9 @@ def _setup_json_exception_handlers(formatter: Formatter):
         def async_json_exception_handler(loop: asyncio.AbstractEventLoop, context):
             exception: Final = context.get("exception")
             if exception:
-                exc_type: Final = type(exception)
-                record: Final = logging.LogRecord(
-                    name="LiteLLM",
-                    level=logging.ERROR,
-                    pathname="",
-                    lineno=0,
-                    msg=str(exception),
-                    args=(),
-                    exc_info=(exc_type, exception, exception.__traceback__),
+                error_handler.handle(
+                    _exception_record(str(exception), (type(exception), exception, exception.__traceback__))
                 )
-                error_handler.handle(record)
             else:
                 loop.default_exception_handler(context)
 

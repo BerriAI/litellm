@@ -1,10 +1,10 @@
-//! A Rust-priced receipt as Python's logging reads it: the totals and the token-type breakdown main stores on the
-//! logging object, in main's field names. Both the pricing bridge and the route hand-off give Python this one object
+//! A Rust-priced receipt as Python's logging reads it: the totals and the token-type breakdown Python stores on the
+//! logging object, in Python's field names. Both the pricing bridge and the route hand-off give Python this one object
 
 use litellm_cost::receipt::{BilledRates, Receipt};
 use pyo3::prelude::*;
 
-/// The per-meter amounts and rates of a priced call, in the fields main stores in its cost breakdown
+/// The per-meter amounts and rates of a priced call, in the fields Python stores in its cost breakdown
 #[pyclass(
     frozen,
     get_all,
