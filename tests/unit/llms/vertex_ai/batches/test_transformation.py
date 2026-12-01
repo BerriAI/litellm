@@ -208,6 +208,17 @@ _MISSING_FILE: Final = "Failed to read gs://bucket/in-2.jsonl: object not found"
         ),
         pytest.param(
             {
+                "name": "x/y/6",
+                "state": "JOB_STATE_PARTIALLY_SUCCEEDED",
+                "createTime": _CREATE_TIME,
+                "partialFailures": [{}, {"code": 5, "message": _MISSING_FILE}],
+            },
+            "completed",
+            (("5", _MISSING_FILE),),
+            id="empty-partial-failure-skipped",
+        ),
+        pytest.param(
+            {
                 "name": "x/y/4",
                 "state": "JOB_STATE_CANCELLED",
                 "createTime": _CREATE_TIME,
@@ -238,6 +249,7 @@ def test_transform_vertex_response_surfaces_vertex_errors(
         pytest.param({}, id="no-error-fields"),
         pytest.param({"error": {}}, id="empty-error"),
         pytest.param({"partialFailures": []}, id="no-partial-failures"),
+        pytest.param({"error": {}, "partialFailures": [{}]}, id="only-empty-statuses"),
     ],
 )
 def test_transform_vertex_response_errors_none_without_vertex_error(vertex_errors: Mapping[str, object]) -> None:

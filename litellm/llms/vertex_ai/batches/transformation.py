@@ -260,8 +260,9 @@ class VertexAIBatchTransformation:
 
     @classmethod
     def _get_errors_from_vertex_ai_batch_response(cls, response: VertexBatchPredictionResponse) -> Errors | None:
-        job_error: Final = response.get("error")
-        statuses: Final = (*((job_error,) if job_error else ()), *(response.get("partialFailures") or ()))
+        statuses: Final = tuple(
+            status for status in (response.get("error"), *(response.get("partialFailures") or ())) if status
+        )
         if not statuses:
             return None
         return Errors(object="list", data=[_batch_error_from_vertex_status(status) for status in statuses])
