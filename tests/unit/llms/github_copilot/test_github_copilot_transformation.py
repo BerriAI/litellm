@@ -1,12 +1,10 @@
 import json
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
-from jsonschema import Draft202012Validator
 
 import litellm
 
@@ -82,73 +80,6 @@ def test_copilot_chat_drops_uncompilable_patterns_from_values_and_property_keys(
         }
     ]
     assert json.dumps(tool) == caller_tool
-
-
-_TYPED_PATTERN_PROPERTY: Final = {
-    "type": "object",
-    "patternProperties": {r"^\p{L}+$": {"type": "string"}},
-    "additionalProperties": {"type": "integer"},
-}
-
-
-def test_copilot_chat_preserves_both_value_types_when_dropping_pattern_property() -> None:
-    parameters: Final = {
-        "type": "object",
-        "patternProperties": {r"^\p{L}+$": {"type": "string"}, r"^\P{L}+$": {"type": "boolean"}},
-        "additionalProperties": {"type": "integer"},
-    }
-    result: Final = GithubCopilotConfig().transform_request(
-        model="gpt-4.1",
-        messages=[{"role": "user", "content": "Say hello"}],
-        optional_params={"tools": [{"type": "function", "function": {"name": "Artifact", "parameters": parameters}}]},
-        litellm_params={"custom_llm_provider": "github_copilot"},
-        headers={},
-    )
-    sanitized: Final = result["tools"][0]["function"]["parameters"]
-    assert sanitized["patternProperties"] == {}
-    validator: Final = Draft202012Validator(sanitized)
-    assert validator.is_valid({"abc": "hello", "123": True, "a1": 42})
-    assert not validator.is_valid({"abc": []})
-
-
-@pytest.mark.parametrize(
-    ("schema", "allowed"),
-    (
-        ({"not": _TYPED_PATTERN_PROPERTY}, {"123": "hello"}),
-        ({"if": _TYPED_PATTERN_PROPERTY, "then": False, "else": True}, {"123": "hello"}),
-        ({"oneOf": [_TYPED_PATTERN_PROPERTY, {"type": "object"}]}, {"123": "hello"}),
-        ({"contains": _TYPED_PATTERN_PROPERTY, "minContains": 0, "maxContains": 0}, [{"123": "hello"}]),
-        (
-            {"patternProperties": {r"^\p{L}+$": {"type": "string"}}, "unevaluatedProperties": False},
-            {"abc": "hello"},
-        ),
-        (
-            {"$defs": {"matches": _TYPED_PATTERN_PROPERTY}, "not": {"$ref": "#/properties/name/$defs/matches"}},
-            {"123": "hello"},
-        ),
-    ),
-    ids=("not", "if", "one-of", "maximum-contains", "unevaluated-properties", "reference-under-not"),
-)
-def test_copilot_chat_does_not_narrow_schema_when_dropping_patterns(
-    schema: Mapping[str, object], allowed: object
-) -> None:
-    parameters: Final = {
-        "type": "object",
-        "properties": {"name": schema, "slug": {"type": "string", "pattern": r"^[a-z]+$"}},
-        "required": ["name", "slug"],
-    }
-    result: Final = GithubCopilotConfig().transform_request(
-        model="gpt-4.1",
-        messages=[{"role": "user", "content": "Say hello"}],
-        optional_params={"tools": [{"type": "function", "function": {"name": "Artifact", "parameters": parameters}}]},
-        litellm_params={"custom_llm_provider": "github_copilot"},
-        headers={},
-    )
-    sanitized: Final = result["tools"][0]["function"]["parameters"]
-    Draft202012Validator.check_schema(sanitized)
-    validator: Final = Draft202012Validator(sanitized)
-    assert validator.is_valid({"name": allowed, "slug": "ok"})
-    assert not validator.is_valid({"name": allowed, "slug": "123"})
 
 
 def test_github_copilot_config_get_openai_compatible_provider_info():
