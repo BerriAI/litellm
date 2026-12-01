@@ -311,6 +311,93 @@ fn asking(body: &Value) -> Request<Body> {
         .unwrap()
 }
 
+#[cfg(feature = "python-logger")]
+#[rstest]
+#[tokio::test]
+async fn a_configured_python_logger_receives_both_completed_messages_on_the_same_instance() {
+    litellm_gateway::install_crypto_provider();
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(served_message())
+        .expect(2)
+        .mount(&upstream)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("custom.py"), r#"from datetime import datetime
+from pathlib import Path
+from litellm import ModelResponse
+from litellm.integrations.custom_logger import CustomLogger
+
+class Logger(CustomLogger):
+    def log_success_event(self, kwargs, response_obj, start_time, end_time):
+        assert isinstance(response_obj, ModelResponse)
+        assert isinstance(start_time, datetime) and isinstance(end_time, datetime) and start_time <= end_time
+        standard = kwargs["standard_logging_object"]
+        assert response_obj.id == standard["id"]
+        assert kwargs["litellm_call_id"] == standard["litellm_call_id"]
+        self.calls = getattr(self, "calls", 0) + 1
+        target = Path(__file__).with_name(standard["litellm_call_id"])
+        pending = target.with_suffix(".pending")
+        pending.write_text(f"{self.calls} {response_obj.choices[0].message.content}")
+        pending.replace(target)
+        if self.calls == 2:
+            raise RuntimeError("logger failed")
+
+instance = Logger()
+"#).unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(&path, format!(
+        "model_list:\n{}general_settings:\n  master_key: gateway-key\nlitellm_settings:\n  success_callback: [custom.instance]\n",
+        deployment("haiku", "haiku-1", &upstream)
+    )).unwrap();
+    let loaded = litellm_gateway::load_config(path).await.unwrap();
+    let state = AppState::build(&loaded.config, &Environment::default())
+        .await
+        .unwrap();
+    let admit = Arc::new(litellm_gateway::Admit::new(
+        &loaded.config,
+        &state,
+        loaded.stored,
+    ));
+    let app = global(litellm_gateway::router(state.clone(), &loaded.config));
+    let stream =
+        asking(&json!({"model": "haiku", "max_tokens": 8, "messages": [], "stream": true}));
+    let (_, refusal) = admit.clone().admit(stream).await.unwrap_err();
+    assert_eq!(refusal.over.as_ref(), "stream");
+    let send = |call_id: &'static str| {
+        let app = app.clone();
+        let admit = admit.clone();
+        async move {
+            let mut request = asking(
+                &json!({"model": "haiku", "max_tokens": 8, "messages": [{"role": "user", "content": "hello"}]}),
+            );
+            request
+                .headers_mut()
+                .insert("x-litellm-call-id", call_id.parse().unwrap());
+            let request = admit.admit(request).await.unwrap();
+            app.oneshot(request).await.unwrap().status()
+        }
+    };
+    let observed = |call_id: &str| {
+        let file = dir.path().join(call_id);
+        async move {
+            timeout(Duration::from_secs(15), async {
+                while !file.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                std::fs::read_to_string(file).unwrap()
+            })
+            .await
+            .expect("the logger writes the completed call")
+        }
+    };
+    assert_eq!(send("first").await, axum::http::StatusCode::OK);
+    assert_eq!(observed("first").await, "1 hi");
+    assert_eq!(send("second").await, axum::http::StatusCode::OK);
+    assert_eq!(observed("second").await, "2 hi");
+    state.close().await;
+}
+
 async fn app(config: &str) -> axum::Router {
     let config = Config::from_yaml(config).unwrap();
     global(litellm_gateway::router(

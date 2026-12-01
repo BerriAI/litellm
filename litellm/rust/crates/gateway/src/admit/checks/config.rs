@@ -125,6 +125,7 @@ fn unhonored<'a>(
         .chain(litellm(config))
         .chain(registration::unserved(config))
         .chain(s3_log::python_hosted(config, environment))
+        .chain(registration::renamed_mcp_header(config, environment))
         .chain(sections(config))
 }
 
@@ -502,6 +503,7 @@ fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         litellm_settings: _,
         environment_variables: _,
         include: _,
+        success_callback_config_file: _,
         origins: _,
         callback_settings,
         assistant_settings,

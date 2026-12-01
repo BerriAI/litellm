@@ -2,11 +2,11 @@
 //! spells it and whether that spelling is served here or by Python, the facts of the host its log
 //! reads, and how it batches. `admit` reads this one table, so a callback is named in no check.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use litellm_callbacks_model_capacity::NAME as MODEL_CAPACITY;
 use litellm_callbacks_s3_log::NAME as S3_LOG;
-use litellm_config::{Config, Value};
+use litellm_config::{Config, Environment, Value};
 
 use super::prometheus::NAME as PROMETHEUS_NAME;
 use strum::{IntoStaticStr, VariantArray};
@@ -149,7 +149,7 @@ pub(crate) const PROMETHEUS_SPELLINGS: &[Spelling] = &[
     },
 ];
 
-pub(crate) const S3_LOG_READS: &[HostFact] =
+pub(crate) const STANDARD_LOG_READS: &[HostFact] =
     &[HostFact::TrustedClientAddress, HostFact::McpHeaderNames];
 
 /// The Prometheus logger reads no fact of the host: its `client_ip` is the
@@ -171,7 +171,7 @@ const TABLE: &[Registration] = &[
     },
     Registration {
         spellings: S3_LOG_SPELLINGS,
-        reads: S3_LOG_READS,
+        reads: STANDARD_LOG_READS,
         batching: None,
     },
     PROMETHEUS,
@@ -184,24 +184,54 @@ fn spelling(list: List, written: &Value) -> Option<&'static Spelling> {
         .find(|spelling| spelling.is(list, written))
 }
 
+pub(crate) fn python_success_logger(config: &Config) -> Option<(&str, &Path)> {
+    if !cfg!(feature = "python-logger") {
+        return None;
+    }
+    let [entry] = config.litellm_settings.success_callback.as_deref()? else {
+        return None;
+    };
+    Some((
+        entry.as_str()?,
+        config.success_callback_config_file.as_deref()?,
+    ))
+}
+
 /// What `config` names that the gateway does not serve, each as the config spells it: a spelling
 /// the table leaves to Python by its own name, and anything the table does not hold by its list.
 pub(crate) fn unserved(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
-    List::VARIANTS.iter().flat_map(move |list| {
-        list.of(config)
-            .filter_map(move |written| match spelling(*list, written) {
-                Some(spelling) if spelling.serving == Serving::Rust => None,
-                Some(spelling) => Some(spelling.path()),
-                None => Some(format!("litellm_settings.{}", <&str>::from(*list)).into()),
-            })
-    })
+    let embedded = python_success_logger(config).is_some();
+    List::VARIANTS
+        .iter()
+        .copied()
+        .filter(move |list| *list != List::SuccessCallback || !embedded)
+        .flat_map(move |list| {
+            list.of(config)
+                .filter_map(move |written| match spelling(list, written) {
+                    Some(spelling) if spelling.serving == Serving::Rust => None,
+                    Some(spelling) => Some(spelling.path()),
+                    None => Some(format!("litellm_settings.{}", <&str>::from(list)).into()),
+                })
+        })
 }
 
 /// Whether a callback `config` names, and the gateway serves, reads `fact`.
 pub(crate) fn reads(config: &Config, fact: HostFact) -> bool {
-    TABLE
-        .iter()
-        .any(|registration| registration.reads.contains(&fact) && registration.named(config) > 0)
+    (python_success_logger(config).is_some() && STANDARD_LOG_READS.contains(&fact))
+        || TABLE.iter().any(|registration| {
+            registration.reads.contains(&fact) && registration.named(config) > 0
+        })
+}
+
+const MCP_CLIENT_SIDE_AUTH_HEADER_VARIABLE: &str = "LITELLM_MCP_CLIENT_SIDE_AUTH_HEADER_NAME";
+
+pub(crate) fn renamed_mcp_header(config: &Config, environment: &Environment) -> Option<Box<str>> {
+    (environment
+        .litellm_mcp_client_side_auth_header_name
+        .as_deref()
+        .is_some_and(|name| !name.is_empty())
+        && reads(config, HostFact::McpHeaderNames))
+    .then(|| MCP_CLIENT_SIDE_AUTH_HEADER_VARIABLE.into())
 }
 
 #[cfg(test)]
@@ -267,5 +297,23 @@ mod tests {
             &config("  callbacks: [prometheus]\n"),
             HostFact::TrustedClientAddress
         ));
+    }
+
+    #[rstest]
+    #[case::renamed(Some("x-upstream-auth"), Some(MCP_CLIENT_SIDE_AUTH_HEADER_VARIABLE))]
+    #[case::set_empty(Some(""), None)]
+    #[case::unset(None, None)]
+    fn a_renamed_mcp_credential_header_sends_s3_v2_to_python(
+        #[case] header_name: Option<&str>,
+        #[case] named: Option<&str>,
+    ) {
+        let environment = Environment {
+            litellm_mcp_client_side_auth_header_name: header_name.map(str::to_owned),
+            ..Environment::default()
+        };
+        assert_eq!(
+            renamed_mcp_header(&config("  callbacks: [s3_v2]\n"), &environment).as_deref(),
+            named
+        );
     }
 }
