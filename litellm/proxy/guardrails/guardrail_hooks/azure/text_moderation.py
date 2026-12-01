@@ -3,7 +3,7 @@
 Azure Text Moderation Native Guardrail Integrationfor LiteLLM
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, cast
 
 from fastapi import HTTPException
@@ -65,6 +65,7 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
         api_base: str | None = None,
         severity_threshold: int | None = None,
         severity_threshold_by_category: dict[str, int] | None = None,
+        entra_token_provider: Callable[[], str] | None = None,
         **kwargs,
     ):
         """Initialize Azure Text Moderation guardrail handler."""
@@ -78,6 +79,7 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
         super().__init__(
             api_key=api_key,
             api_base=api_base,
+            entra_token_provider=entra_token_provider,
             guardrail_name=guardrail_name,
             **kwargs,
         )

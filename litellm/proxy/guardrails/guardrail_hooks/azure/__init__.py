@@ -31,11 +31,11 @@ def initialize_guardrail(
             AzureContentSafetyPromptShieldGuardrail | AzureContentSafetyTextModerationGuardrail
         ) = AzureContentSafetyPromptShieldGuardrail(
             guardrail_name=guardrail_name,
+            entra_token_provider=entra_token_provider,
             **{
                 **litellm_params.model_dump(exclude_none=True),
                 "api_key": litellm_params.api_key,
                 "api_base": litellm_params.api_base,
-                "entra_token_provider": entra_token_provider,
                 "default_on": litellm_params.default_on,
                 "event_hook": litellm_params.mode,
             },
@@ -43,11 +43,11 @@ def initialize_guardrail(
     elif azure_guardrail == "text_moderations":
         azure_content_safety_guardrail = AzureContentSafetyTextModerationGuardrail(
             guardrail_name=guardrail_name,
+            entra_token_provider=entra_token_provider,
             **{
                 **litellm_params.model_dump(exclude_none=True),
                 "api_key": litellm_params.api_key,
                 "api_base": litellm_params.api_base,
-                "entra_token_provider": entra_token_provider,
                 "default_on": litellm_params.default_on,
                 "event_hook": litellm_params.mode,
             },

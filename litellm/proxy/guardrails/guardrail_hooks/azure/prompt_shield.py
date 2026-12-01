@@ -4,7 +4,7 @@ Azure Prompt Shield Native Guardrail Integrationfor LiteLLM
 """
 
 import math
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, cast
 
@@ -137,6 +137,7 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
         guardrail_name: str,
         api_key: str | None = None,
         api_base: str | None = None,
+        entra_token_provider: Callable[[], str] | None = None,
         **kwargs: object,
     ):
         """Initialize Azure Prompt Shield guardrail handler."""
@@ -145,6 +146,7 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
         super().__init__(
             api_key=api_key,
             api_base=api_base,
+            entra_token_provider=entra_token_provider,
             guardrail_name=guardrail_name,
             supported_event_hooks=list(self.get_supported_event_hooks()),
             **kwargs,
