@@ -39,7 +39,7 @@ use litellm_protocol::{assistants, containers, evals, skills};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use super::super::inference::rig::{Api, Rig, closed_base};
+use super::super::inference::rig::{Api, Rig, closed_base, offset_from_now, price_content};
 use super::{Kind, LEAK, leaky};
 use crate::app::admission::e2e::Setup;
 use crate::support::{bounded, capture_logs};
@@ -2491,6 +2491,70 @@ async fn upstream_failures_reach_the_client_without_their_text() {
             "{rows:?}"
         );
         assert!(!logs.text().contains("prov-asst"), "{}", logs.text());
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_margin_and_an_org_override_price_a_containers_bound_and_settlement() {
+    use litellm_domain::money::Money;
+    bounded(async {
+        let mut env = env("misc_container_margin_override").await;
+        let org = env.rig.org();
+        let private = env.rig.private_group(org, "misc-private").await;
+        env.rig
+            .deployment(private, PROVIDER, closed_base(), UPSTREAM_MODEL)
+            .await;
+        env.rig.bump_org(org).await;
+        env.rig.publish().await;
+        let session_rates = |per_session: f64| {
+            json!({
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+                "code_interpreter_cost_per_session": per_session,
+            })
+        };
+        let mut content = price_content(
+            Some((PROVIDER, "1", (offset_from_now(3600), None))),
+            Some((org, UPSTREAM_MODEL, session_rates(0.01))),
+        );
+        content["model_price_overrides"] = json!({ UPSTREAM_MODEL: session_rates(0.05) });
+        env.rig.publish_price_content(content).await;
+        let owner = env.owner().await;
+
+        env.misc
+            .create_container(&owner, MODEL, container_body())
+            .await
+            .unwrap();
+        env.misc
+            .create_container(&owner, "misc-private", container_body())
+            .await
+            .unwrap();
+        let dec = |text: &str| text.parse::<rust_decimal::Decimal>().unwrap();
+        let settled = locked(&env.rig.settled).clone();
+        assert_eq!(settled.len(), 2);
+        assert_eq!(
+            settled[0].cost.total,
+            Money::new(dec("0.10")),
+            "a gateway-wide deployment: the gateway price with the margin"
+        );
+        assert_eq!(
+            settled[1].cost.total,
+            Money::new(dec("0.02")),
+            "the organization's private deployment: its own price with the margin"
+        );
+        let bounds =
+            sqlx::query_scalar!("SELECT upper_bound FROM billing_operations ORDER BY event_at")
+                .fetch_all(&env.rig.stack.fx.h.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            bounds,
+            vec![dec("0.10"), dec("0.02")],
+            "the bounds carry both"
+        );
         env.close().await;
     })
     .await;

@@ -588,6 +588,8 @@ where
                     units: Default::default(),
                     price_version: target.version,
                 },
+                // A tool's price is a flat contract: no cost adjustment applies to it.
+                priced_at: jiff::Timestamp::now(),
             }],
         }
     }

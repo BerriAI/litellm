@@ -622,6 +622,7 @@ fn admission(data: &Dataset, p: &Plan) -> Result<AdmissionBatch, String> {
         },
         budgets: budgets(data, p),
         ops: vec![OperationSpec {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             key: OperationKey {
                 request_id: request,
                 attempt_index: 0,

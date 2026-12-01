@@ -640,7 +640,7 @@ impl CostBoundProvider for AnthropicAdapter {
         let entry = self
             .deps
             .prices
-            .model(price, &self.id(), &model)
+            .model_for(price, d.row, &self.id(), &model, req.priced_at)
             .ok_or(fail("cost", "price_missing"))?;
         let caps = &entry.capabilities;
         match &req.body {

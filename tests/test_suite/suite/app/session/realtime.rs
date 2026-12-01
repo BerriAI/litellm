@@ -39,6 +39,7 @@ use super::{
     user_text,
 };
 use crate::app::admission::e2e::{Setup, policy};
+use crate::app::inference::rig::price_content;
 use crate::support::bounded;
 
 const CAP: u32 = 512;
@@ -842,6 +843,72 @@ async fn without_an_inspecting_check_the_response_starts_at_the_commit() {
         assert_eq!(response_creates(w.stub()), 1);
         run.client.disconnect();
         run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+/// The settlement of window 0 of a session in which one turn of 100 text tokens in and 20 out is
+/// answered, and the bound the window was armed at.
+async fn first_window(w: &World, run: &mut super::Running) -> (Decimal, Decimal) {
+    w.stub().push_json(response_created());
+    w.stub().push_json(response_done(text_usage(100, 20)));
+    let rows = w
+        .until(run.request, "window 0 settled", |r| {
+            !r.is_empty() && r[0].settled_as("authoritative")
+        })
+        .await;
+    let bound = sqlx::query_scalar!(
+        "SELECT upper_bound FROM billing_operations WHERE request_id = $1 AND part_index = 0",
+        litellm_infra_postgres::ids::to_uuid(run.request.ulid())
+    )
+    .fetch_one(w.rig.pg())
+    .await
+    .unwrap();
+    run.client.disconnect();
+    run.finished().await.unwrap();
+    (rows[0].amount.unwrap(), bound)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_session_prices_under_the_margin_in_force_when_it_connected() {
+    bounded(async {
+        let w = open("rt_margin_anchor").await;
+        // This session connects before any margin exists.
+        let mut early = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(early.request, "window 0 armed", |r| {
+            r.len() == 1 && r[0].state == "dispatched"
+        })
+        .await;
+        w.rig
+            .publish_price_content(price_content(
+                Some((
+                    super::stub::STUB_REALTIME,
+                    "1",
+                    (jiff::Timestamp::now(), None),
+                )),
+                None,
+            ))
+            .await;
+        let (plain, plain_bound) = first_window(&w, &mut early).await;
+        assert!(plain > Decimal::ZERO);
+        assert!(plain <= plain_bound);
+
+        // This one connects under the margin: its bound and its settlement carry it.
+        let mut late = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(late.request, "window 0 armed", |r| {
+            r.len() == 1 && r[0].state == "dispatched"
+        })
+        .await;
+        let (marked, marked_bound) = first_window(&w, &mut late).await;
+        assert_eq!(
+            marked,
+            plain * Decimal::TWO,
+            "the first session settled without the margin that started after it connected"
+        );
+        assert_eq!(marked_bound, plain_bound * Decimal::TWO);
+        assert!(marked <= marked_bound);
         w.close().await;
     })
     .await;

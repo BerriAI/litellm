@@ -1215,6 +1215,8 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                     units: [(Meter::Input(InputUnit::Request), Quantity::from_u64(1))].into(),
                     price_version: version,
                 },
+                // A flat per-request price: no cost adjustment applies to it.
+                priced_at: jiff::Timestamp::now(),
             }],
         }
     }

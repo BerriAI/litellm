@@ -177,7 +177,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         for ((index, request), tokens) in (1u32..).zip(&requests).zip(counts) {
             let value = serde_json::to_value(request)
                 .map_err(|_| AppError::Internal("request encoding"))?;
-            let frozen = frozen_request::<E>(request, &value, tokens);
+            let frozen = frozen_request::<E>(request, &value, tokens, f.frozen.priced_at);
             let bound = self.bound_over(
                 &f.snapshot,
                 &frozen,
@@ -781,6 +781,8 @@ impl<R> Ran<R> {
 pub struct LineFacts {
     pub group: ModelGroupId,
     pub bound: UpperBound,
+    /// The instant the line's bound was priced at; its operation records it.
+    pub priced_at: jiff::Timestamp,
     pub unboundable: Option<Unboundable>,
     pub input: u64,
     pub max_output: u64,
@@ -846,6 +848,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> BatchLinePort for CallPipe
             let facts = LineFacts {
                 group: frozen.requested.group,
                 bound: frozen.bound.clone(),
+                priced_at: frozen.frozen.priced_at,
                 unboundable: frozen.unboundable,
                 input: frozen.input.uncached,
                 max_output: frozen

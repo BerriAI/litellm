@@ -5,11 +5,12 @@ use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{CredentialId, OrgId, UserId};
 use litellm_ports::config::{ConfigScope, CredentialRow};
 use litellm_ports::credentials::{
-    CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential, OauthCredentialRepo,
-    OauthRepoError,
+    AuditedCredentialRepo, CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential,
+    OauthCredentialRepo, OauthRepoError,
 };
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::secrets::{KekId, SealedRecord};
+use litellm_ports::tenancy::AuditEntry;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -17,6 +18,7 @@ use crate::ids::{from_uuid, to_uuid};
 use crate::jobs::fence;
 use crate::pools::PgPools;
 use crate::revision::bump;
+use crate::tenancy::{Audited, write_audit_details};
 
 const OWNER_NAME_INDEX: &str = "credentials_owner_name";
 
@@ -113,18 +115,95 @@ pub(crate) async fn insert_row(
     version(row.version)
 }
 
-impl CredentialRepo for PgCredentialRepo {
-    async fn insert(&self, c: &NewCredential) -> Result<u64, CredentialRepoError> {
+/// The audit row of a credential write; it names the credential, never its payload.
+async fn audit_credential(
+    conn: &mut PgConnection,
+    audit: &AuditEntry,
+    action: &str,
+    id: CredentialId,
+    org: Option<OrgId>,
+) -> Result<(), CredentialRepoError> {
+    write_audit_details(
+        conn,
+        audit,
+        Audited {
+            action,
+            target_kind: "credential",
+            target_id: id.to_string(),
+            org,
+            team: None,
+        },
+        &serde_json::json!({}),
+    )
+    .await
+    .map_err(db)
+}
+
+impl PgCredentialRepo {
+    async fn insert_with(
+        &self,
+        audit: Option<&AuditEntry>,
+        c: &NewCredential,
+    ) -> Result<u64, CredentialRepoError> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         require_active_kek(&mut tx, &c.sealed).await?;
         let version = insert_row(&mut tx, c).await?;
         bump(&mut tx, &c.scope).await.map_err(db)?;
+        if let Some(audit) = audit {
+            let org = match c.scope {
+                ConfigScope::Global => None,
+                ConfigScope::Org(org) => Some(org),
+            };
+            audit_credential(&mut tx, audit, "credential.create", c.id, org).await?;
+        }
         tx.commit().await.map_err(db)?;
         Ok(version)
+    }
+}
+
+impl AuditedCredentialRepo for PgCredentialRepo {
+    async fn insert_audited(
+        &self,
+        audit: &AuditEntry,
+        c: &NewCredential,
+    ) -> Result<u64, CredentialRepoError> {
+        self.insert_with(Some(audit), c).await
+    }
+
+    async fn replace_sealed_audited(
+        &self,
+        audit: &AuditEntry,
+        id: CredentialId,
+        expected_version: u64,
+        owner: &CredentialOwner,
+        sealed: &SealedRecord,
+    ) -> Result<u64, CredentialRepoError> {
+        self.replace_with(Some(audit), id, expected_version, owner, sealed)
+            .await
+    }
+}
+
+impl CredentialRepo for PgCredentialRepo {
+    async fn insert(&self, c: &NewCredential) -> Result<u64, CredentialRepoError> {
+        self.insert_with(None, c).await
     }
 
     async fn replace_sealed(
         &self,
+        id: CredentialId,
+        expected_version: u64,
+        owner: &CredentialOwner,
+        sealed: &SealedRecord,
+    ) -> Result<u64, CredentialRepoError> {
+        self.replace_with(None, id, expected_version, owner, sealed)
+            .await
+    }
+}
+
+impl PgCredentialRepo {
+    async fn replace_with(
+        &self,
+        audit: Option<&AuditEntry>,
         id: CredentialId,
         expected_version: u64,
         owner: &CredentialOwner,
@@ -157,6 +236,13 @@ impl CredentialRepo for PgCredentialRepo {
             Some(org) => ConfigScope::Org(OrgId::new(from_uuid(org))),
         };
         bump(&mut tx, &scope).await.map_err(db)?;
+        if let Some(audit) = audit {
+            let org = match scope {
+                ConfigScope::Global => None,
+                ConfigScope::Org(org) => Some(org),
+            };
+            audit_credential(&mut tx, audit, "credential.update_payload", id, org).await?;
+        }
         tx.commit().await.map_err(db)?;
         version(row.version)
     }

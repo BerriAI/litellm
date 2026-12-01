@@ -1139,6 +1139,7 @@ fn price() -> PriceVersion {
 
 fn frozen(body: FrozenBody, input_tokens: Option<u64>) -> FrozenRequest {
     FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body,
         raw: Bytes::new(),
         input_tokens,

@@ -317,6 +317,7 @@ async fn caps_declare_images_and_leave_box_questions_to_the_deployment() {
 
 fn frozen(request: IrRequest, input_tokens: Option<u64>) -> FrozenRequest {
     FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Media(MediaBody::Decisions(DecisionsCall { request })),
         raw: bytes::Bytes::new(),
         input_tokens,

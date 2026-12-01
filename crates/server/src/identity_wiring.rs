@@ -597,7 +597,10 @@ pub(crate) async fn build(
         gate.clone(),
         cfg.retention.body_retention_cap_days,
         cfg.request_log.pattern_limits(),
-    ));
+    )
+    .with_global_groups(Arc::new(
+        litellm_infra_postgres::admin_models::PgModelAdminRepo::new(parts.pools),
+    )));
     let settings_routes =
         admin::settings::router(admin_auth.clone(), Arc::clone(&settings), edge.clone())
             .merge(admin::settings::public_router(settings));
@@ -690,6 +693,8 @@ pub(crate) async fn build(
     .merge(tenancy_a_routes)
     .merge(tenancy_b_routes)
     .merge(audit_routes)
+    .merge(crate::pricing_wiring::routes(&parts, &admin_auth, &public_edge, &gate))
+    .merge(crate::passthrough_wiring::routes(&parts, &admin_auth, &public_edge, &gate))
     .merge(ui_config_routes);
     Ok(Identity {
         api,
@@ -726,6 +731,11 @@ impl Identity {
     /// The public and management routes; mounted on the roles that serve them (§4.1).
     pub(crate) fn surfaces(&self) -> Router {
         self.surfaces.clone()
+    }
+
+    /// The license handle, for the groups other phases mount.
+    pub(crate) fn license(&self) -> LicenseHandle {
+        self.license.clone()
     }
 
     /// The authentication of the management routes, for the groups other phases mount.

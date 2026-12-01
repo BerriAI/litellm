@@ -518,6 +518,16 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
                 "query_timeout",
                 "the query took too long; narrow the window or add a filter",
             ),
+            F::UpstreamUnavailable => AdminError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_unavailable",
+                "the upstream source is unavailable",
+            ),
+            F::KekRotating => AdminError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "kek_rotating",
+                "a key rotation is in progress, retry shortly",
+            ),
         }
     }
 }

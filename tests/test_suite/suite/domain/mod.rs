@@ -19,6 +19,7 @@ mod cost_backfill;
 mod cost_lower;
 mod cost_rate;
 mod credential;
+mod fallback_graph;
 mod detect;
 mod guardrails;
 mod identity;

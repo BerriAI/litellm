@@ -252,7 +252,7 @@ impl StoragePrices for FlatStoragePrice {
 /// The paths the gateway itself serves, so that a configured passthrough endpoint at one of them
 /// never answers instead of the route (design §8.18.9 rule 1). A path with a parameter cannot be
 /// named; the routes below a built-in wildcard are the operator's to override (rule 2).
-fn builtin_routes() -> Result<Vec<PassthroughRoute>, RouteError> {
+pub(crate) fn builtin_routes() -> Result<Vec<PassthroughRoute>, RouteError> {
     const PREFIXES: [&str; 3] = ["/v1", "", "/openai/v1"];
     const COLLECTIONS: [&str; 30] = [
         "/chat/completions",

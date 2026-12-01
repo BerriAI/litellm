@@ -974,12 +974,11 @@ impl JsonlTap {
         };
         group_row(&self.snapshot, &self.principal, resolved.group)?;
         let rows = group_deployments(&self.snapshot, &self.principal, resolved.group);
-        let catalog = self.snapshot.catalog.as_deref();
         let max_output = rows
             .iter()
             .filter_map(|row| {
                 let entry = lookup(
-                    catalog?,
+                    self.snapshot.catalog_for(row.owner_org)?,
                     &row.provider,
                     &upstream_model_of(row, resolved.captured.as_deref()),
                 )?;

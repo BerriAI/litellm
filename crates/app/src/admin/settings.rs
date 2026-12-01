@@ -185,6 +185,9 @@ pub struct SettingsAdmin<S, G, L> {
     retention_cap_days: u32,
     /// `[request_log]` limits of the extra redaction patterns.
     pattern_limits: PatternLimits,
+    /// The live global groups the routing defaults may name; unset, the defaults are not checked
+    /// against the groups.
+    global_groups: Option<std::sync::Arc<dyn litellm_ports::admin::GlobalGroups>>,
 }
 
 impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmin<S, G, L> {
@@ -201,7 +204,18 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
             gate,
             retention_cap_days,
             pattern_limits,
+            global_groups: None,
         }
+    }
+
+    /// Checks every write of the routing defaults against the live global groups, with the same
+    /// rule as `PUT /routing-defaults`.
+    pub fn with_global_groups(
+        mut self,
+        groups: std::sync::Arc<dyn litellm_ports::admin::GlobalGroups>,
+    ) -> Self {
+        self.global_groups = Some(groups);
+        self
     }
 
     /// Branding (theme, navigation, page access, banner, logo, favicon) is the `ui_customization`
@@ -351,6 +365,15 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
     ) -> Result<SettingView, AdminFailure> {
         Self::permit(actor, Action::Write(ns.resource()))?;
         let value = validated(ns, value, self.retention_cap_days, &self.pattern_limits)?;
+        if ns == Namespace::RoutingDefaults
+            && let Some(groups) = &self.global_groups
+        {
+            let live = groups.ids().await.map_err(|error| {
+                tracing::error!(%error, "the global groups could not be read");
+                AdminFailure::Persistence
+            })?;
+            super::routing::check_defaults_value(&live, &value)?;
+        }
         self.store(actor, ns, None, None, value, expected_version)
             .await
     }

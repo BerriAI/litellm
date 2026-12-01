@@ -212,10 +212,11 @@ pub(super) fn priced(
         ))
     };
     let entry = prices
-        .model(
+        .model_at(
             version,
             &ProviderId(tool.provider.clone()),
             SEARCH_PRICE_MODEL,
+            at,
         )
         .ok_or_else(|| unpriced("price_missing"))?;
     let ctx = PricingContext {
@@ -308,7 +309,12 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
             .map_err(tool_error)
     }
 
-    fn plan(&self, tool: &StoredSearchTool, key: OperationKey, bound: UpperBound) -> CallPlan {
+    fn plan(
+        &self,
+        tool: &StoredSearchTool,
+        key: OperationKey,
+        (bound, priced_at): (UpperBound, jiff::Timestamp),
+    ) -> CallPlan {
         CallPlan {
             captured_model: None,
             admit_effects: Vec::new(),
@@ -339,6 +345,7 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
                 bound,
+                priced_at,
             }],
         }
     }
@@ -382,13 +389,8 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
         }
         let version = price_version(&self.p.snapshot)?;
         let queries = request.query_count();
-        let (bound, pricing) = priced(
-            &*self.p.prices,
-            &tool,
-            &version,
-            queries,
-            self.p.clock.now(),
-        )?;
+        let priced_at = self.p.clock.now();
+        let (bound, pricing) = priced(&*self.p.prices, &tool, &version, queries, priced_at)?;
         let key = OperationKey {
             request_id,
             attempt_index: 0,
@@ -398,7 +400,11 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
         let mut ticket = self
             .p
             .admission
-            .admit(principal, SEARCH_SHAPE, self.plan(&tool, key, bound))
+            .admit(
+                principal,
+                SEARCH_SHAPE,
+                self.plan(&tool, key, (bound, priced_at)),
+            )
             .await?;
         let op = ticket
             .operations()

@@ -3,6 +3,7 @@
 //! Trait contracts and shared wire types between the application layer and infrastructure.
 
 pub mod a2a;
+pub mod admin;
 pub mod alerting;
 pub mod async_jobs;
 pub mod audit;
@@ -44,6 +45,7 @@ pub mod ops;
 pub mod partitions;
 pub mod passthrough;
 pub mod platform;
+pub mod pricing_admin;
 pub mod plugin;
 pub mod provider;
 pub mod provider_connections;

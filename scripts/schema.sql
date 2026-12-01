@@ -730,6 +730,7 @@ CREATE TABLE billing_operations (
   overrides_revision bigint NOT NULL REFERENCES price_override_versions (revision),
   upper_bound numeric NOT NULL CHECK (upper_bound >= 0), bound_units jsonb NOT NULL,
   period_anchor timestamptz NOT NULL, event_id uuid NOT NULL UNIQUE, event_at timestamptz NOT NULL,
+  priced_at timestamptz,                     -- 上界定价时刻：成本调整（margin/discount）在该时刻解析，结算、恢复与补价沿用同一时刻，保证上界不小于结算额；旧行为 NULL（按 event_at 解析）
   lease_owner uuid, lease_generation bigint NOT NULL DEFAULT 0 CHECK (lease_generation >= 0), lease_until timestamptz,
   -- 恢复领取时写入的下次尝试时刻（E-FR-1 ⑥）：处理失败的行在此之前不再被领取，不阻塞其他行
   recovery_retry_at timestamptz,
@@ -961,8 +962,10 @@ CREATE TABLE export_requests (
 );
 
 CREATE TABLE plugins (
-  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), kind text NOT NULL, enabled boolean NOT NULL DEFAULT true,
-  position integer NOT NULL, params jsonb NOT NULL DEFAULT '{}', credential_id uuid REFERENCES credentials (id)
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), kind text NOT NULL CHECK (kind ~ '^[a-z][a-z0-9_]*$'), enabled boolean NOT NULL DEFAULT true,
+  position integer NOT NULL CHECK (position >= 0), params jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(params) = 'object'), credential_id uuid REFERENCES credentials (id),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)   -- P10: plugin instance configuration is edited with If-Match
 );
 CREATE TABLE plugin_consents (
   org_id uuid NOT NULL REFERENCES organizations (id),

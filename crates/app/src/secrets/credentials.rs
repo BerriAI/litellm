@@ -10,10 +10,11 @@ use litellm_domain::credential::{
 use litellm_domain::ids::{CredentialId, UserId};
 use litellm_ports::config::{ConfigScope, CredentialRow};
 use litellm_ports::credentials::{
-    CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential, OauthTokenStore,
-    OauthTokenStoreError,
+    AuditedCredentialRepo, CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential,
+    OauthTokenStore, OauthTokenStoreError,
 };
 use litellm_ports::secrets::{Envelope, EnvelopeError, KekId, SealedRecord};
+use litellm_ports::tenancy::AuditEntry;
 use litellm_util::secret::SecretValue;
 use ulid::Ulid;
 use zeroize::Zeroizing;
@@ -71,6 +72,33 @@ impl<R: CredentialRepo, E: Envelope> CredentialService<R, E> {
         allowed_origins: Vec<String>,
         active_kek: &KekId,
     ) -> Result<CredentialId, CredentialServiceError> {
+        let new = self.prepare_new(
+            scope,
+            owner_user,
+            name,
+            kind,
+            payload_json,
+            None,
+            allowed_origins,
+            active_kek,
+        )?;
+        self.repo.insert(&new).await?;
+        Ok(new.id)
+    }
+
+    /// Validates and seals a credential for storage; nothing is written.
+    #[allow(clippy::too_many_arguments)] // the same inputs as `create` plus the provider binding
+    fn prepare_new(
+        &self,
+        scope: ConfigScope,
+        owner_user: Option<UserId>,
+        name: &str,
+        kind: CredentialKind,
+        payload_json: &[u8],
+        allowed_provider: Option<String>,
+        allowed_origins: Vec<String>,
+        active_kek: &KekId,
+    ) -> Result<NewCredential, CredentialServiceError> {
         validate(kind, payload_json, &scope, owner_user)?;
         validate_allowed_origins(kind, &allowed_origins)
             .map_err(CredentialServiceError::Validation)?;
@@ -78,19 +106,16 @@ impl<R: CredentialRepo, E: Envelope> CredentialService<R, E> {
         let sealed = self
             .envelope
             .seal(active_kek, &credential_aad(id), payload_json)?;
-        self.repo
-            .insert(&NewCredential {
-                id,
-                scope,
-                owner_user,
-                name: name.to_owned(),
-                kind,
-                allowed_provider: None,
-                allowed_origins,
-                sealed,
-            })
-            .await?;
-        Ok(id)
+        Ok(NewCredential {
+            id,
+            scope,
+            owner_user,
+            name: name.to_owned(),
+            kind,
+            allowed_provider,
+            allowed_origins,
+            sealed,
+        })
     }
 
     /// Replaces the payload of `id` if it is still at `expected_version` and stored with
@@ -150,6 +175,70 @@ impl<R: CredentialRepo, E: Envelope> CredentialService<R, E> {
             }
         };
         parse_payload(row.kind, &plaintext).map_err(CredentialServiceError::Payload)
+    }
+}
+
+impl<R: AuditedCredentialRepo, E: Envelope> CredentialService<R, E> {
+    /// [`CredentialService::create`] for the management API: the credential is bound to
+    /// `allowed_provider` and its audit row is written in the same transaction.
+    #[allow(clippy::too_many_arguments)] // the inputs of `create`, the provider binding and the audit record
+    pub async fn create_audited(
+        &self,
+        audit: &AuditEntry,
+        scope: ConfigScope,
+        name: &str,
+        kind: CredentialKind,
+        payload_json: &[u8],
+        allowed_provider: Option<String>,
+        allowed_origins: Vec<String>,
+        active_kek: &KekId,
+    ) -> Result<CredentialId, CredentialServiceError> {
+        let new = self.prepare_new(
+            scope,
+            None,
+            name,
+            kind,
+            payload_json,
+            allowed_provider,
+            allowed_origins,
+            active_kek,
+        )?;
+        self.repo.insert_audited(audit, &new).await?;
+        Ok(new.id)
+    }
+
+    /// [`CredentialService::update_payload`] with the audit row in the same transaction.
+    #[allow(clippy::too_many_arguments)] // the inputs of `update_payload` and the audit record
+    pub async fn update_payload_audited(
+        &self,
+        audit: &AuditEntry,
+        id: CredentialId,
+        expected_version: u64,
+        kind: CredentialKind,
+        scope: ConfigScope,
+        payload_json: &[u8],
+        active_kek: &KekId,
+    ) -> Result<u64, CredentialServiceError> {
+        validate(kind, payload_json, &scope, None)?;
+        let sealed = self
+            .envelope
+            .seal(active_kek, &credential_aad(id), payload_json)?;
+        let version = self
+            .repo
+            .replace_sealed_audited(
+                audit,
+                id,
+                expected_version,
+                &CredentialOwner {
+                    scope,
+                    owner_user: None,
+                    kind,
+                },
+                &sealed,
+            )
+            .await?;
+        self.cache.evict_credential(id).await;
+        Ok(version)
     }
 }
 

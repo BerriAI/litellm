@@ -142,3 +142,26 @@ impl SpecAttestationRepo for PgSpecAttestationRepo {
         Ok(flagged > 0)
     }
 }
+
+impl litellm_ports::spec_attestation::AttestationStates for PgSpecAttestationRepo {
+    async fn states(
+        &self,
+    ) -> Result<std::collections::BTreeMap<(String, [u8; 32]), bool>, AttestationError> {
+        let rows = sqlx::query!(
+            r#"SELECT spec_id, spec_hash, breach_flagged_at IS NOT NULL AS "breached!"
+               FROM provider_spec_attestations"#
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        rows.into_iter()
+            .map(|row| {
+                <[u8; 32]>::try_from(row.spec_hash.as_slice())
+                    .map(|hash| ((row.spec_id, hash), row.breached))
+                    .map_err(|_| {
+                        AttestationError::Persistence("stored spec_hash is not 32 bytes".to_owned())
+                    })
+            })
+            .collect()
+    }
+}
