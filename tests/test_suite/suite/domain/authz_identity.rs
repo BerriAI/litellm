@@ -1157,10 +1157,7 @@ fn session_terminate_org_admin_is_confined_to_own_org() {
     );
     for reach in [
         Some(OwnerReach::AlsoOtherOrgs),
-        Some(OwnerReach::NotInOrg),
-        Some(OwnerReach::Platform),
-        None,
-    ] {
+        Some(OwnerReach::NotInOrg), Some(OwnerReach::Platform), None] {
         assert_eq!(with(reach), vec![Who::PlatformAdmin], "{reach:?}");
     }
     assert_eq!(roles_at(term, At::OtherOrg), vec![Who::PlatformAdmin]);
@@ -1188,7 +1185,10 @@ fn user_credential_revoke_any_confined_to_own_org_users_and_servers() {
     );
     for reach in [
         Some(OwnerReach::AlsoOtherOrgs),
-        Some(OwnerReach::NotInOrg), Some(OwnerReach::Platform), None] {
+        Some(OwnerReach::NotInOrg),
+        Some(OwnerReach::Platform),
+        None,
+    ] {
         assert_eq!(
             with(At::OwnOrg, reach),
             vec![Who::PlatformAdmin],
@@ -1324,6 +1324,7 @@ fn gateway_oauth_method_is_exhaustively_handled() {
             AuthMethod::Webhook { .. } => "webhook",
             AuthMethod::TrustedHeader { .. } => "trusted_header",
             AuthMethod::GatewayOAuth { .. } => "gateway_oauth",
+            AuthMethod::BridgeEnvelope { .. } => "bridge_envelope",
             AuthMethod::System => "system",
         }
     }
