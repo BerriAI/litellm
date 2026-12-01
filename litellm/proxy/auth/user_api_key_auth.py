@@ -12,9 +12,9 @@ import base64
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial, reduce
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
 
 import anyio
 import fastapi
@@ -30,6 +30,7 @@ from litellm._internal_context import service_target, set_request_parent_otel_sp
 from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging
 from litellm.constants import (
+    BODY_READ_AHEAD_NS,
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
@@ -40,6 +41,7 @@ from litellm.integrations.otel.runtime import (
     phase_span,
     seed_request_identity,
 )
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.models.end_user import LiteLLM_EndUserTable
@@ -111,6 +113,7 @@ from litellm.proxy.auth.auth_object_prefetch import (
 )
 from litellm.proxy.auth.auth_utils import (
     abbreviate_api_key,
+    bearer_credential,
     checks_team_s3_buckets_in_handler,
     fallback_target_model_name,
     get_end_user_id_from_request_body,
@@ -121,10 +124,13 @@ from litellm.proxy.auth.auth_utils import (
     is_request_body_safe,
     iter_request_fallback_targets,
     log_model_access_denial,
+    mark_authentication_failure,
     normalize_request_route,
     pre_db_read_auth_checks,
+    refusals_fail_authentication,
     request_dispatched_to_pass_through_endpoint,
     request_dispatched_to_provider_pass_through,
+    request_fields_for_body_check,
     route_in_additonal_public_routes,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import (
@@ -171,7 +177,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
     safe_set_request_parsed_body,
 )
-from litellm.proxy.common_utils.model_listing_utils import claude_code_requested_group
+from litellm.proxy.common_utils.model_listing_utils import claude_code_looks_listed, claude_code_requested_group
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy module exports
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     realtime_request_body,
@@ -218,6 +224,7 @@ from litellm.router_api import (
 )
 from litellm.rust_bridge._native import RustAuth, RustDenial, RustIdentity, RustPlan
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+from litellm.types.semantic_cache import semantic_cache_params
 from litellm.types.services import ServiceTypes
 
 if TYPE_CHECKING:
@@ -294,6 +301,7 @@ def get_model_from_request_context(
 _CLAUDE_MODEL_ROUTES: Final = frozenset(
     f"/{prefix}{endpoint}" for prefix in ("", "v1/") for endpoint in ("messages", "chat/completions", "responses")
 )
+_FetchedT = TypeVar("_FetchedT")
 _CLAUDE_MODEL_NORMALIZED: Final = "litellm.claude_model_normalized"
 _GENERAL_SETTINGS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _KEY_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
@@ -301,7 +309,7 @@ _REQUEST_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 
 
 async def _normalize_claude_model(
-    request_data: dict, valid_token: UserAPIKeyAuth, request: Request | None, route: str
+    request_data: dict[str, object], valid_token: UserAPIKeyAuth, request: Request | None, route: str
 ) -> None:
     from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_config, proxy_logging_obj
 
@@ -312,7 +320,7 @@ async def _normalize_claude_model(
     requested: Final = get_model_from_request_context(request_data, route, request, llm_router, valid_token.team_id)
     if not isinstance(requested, str) or requested != request_data.get("model"):
         return
-    if not requested.startswith("claude-router-") and not requested.lower().endswith("[1m]"):
+    if not claude_code_looks_listed(requested):
         return
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
@@ -630,15 +638,33 @@ async def check_user_model_budget(
     Separate from the key check: a user's per-model budget caps every key they
     own, so a caller cannot escape it by minting another key.
     """
-    user_model_max_budget: Final = valid_token.user_model_max_budget
-    if valid_token.user_id is None or not isinstance(user_model_max_budget, Mapping) or not user_model_max_budget:
+    if valid_token.user_id is None:
+        return
+    await enforce_user_model_budget(
+        user_id=valid_token.user_id,
+        user_model_max_budget=valid_token.user_model_max_budget,
+        team_id=valid_token.team_id,
+        model_max_budget_limiter=model_max_budget_limiter,
+        models=models,
+    )
+
+
+async def enforce_user_model_budget(
+    *,
+    user_id: str,
+    user_model_max_budget: Mapping[str, object] | None,
+    team_id: str | None,
+    model_max_budget_limiter: _UserModelBudgetLimiter,
+    models: Sequence[str],
+) -> None:
+    if not isinstance(user_model_max_budget, Mapping) or not user_model_max_budget:
         return
     for model_name in models:
         await model_max_budget_limiter.is_user_within_model_budget(
-            user_id=valid_token.user_id,
+            user_id=user_id,
             user_model_max_budget=user_model_max_budget,
             model=model_name,
-            team_id=valid_token.team_id,
+            team_id=team_id,
         )
 
 
@@ -1191,6 +1217,12 @@ async def check_key_model_budget_with_fallback(
             request.scope["path_params"]["model"] = fallback_model  # rebind-ok: route handlers use the fallback model
 
 
+def _is_master_key(api_key: str) -> bool:
+    from litellm.proxy.proxy_server import master_key  # noqa: PLC0415  # runtime globals
+
+    return master_key is not None and secrets.compare_digest(api_key.encode(), master_key.encode())
+
+
 def _get_bearer_token_or_received_api_key(api_key: str) -> str:
     if api_key.startswith("Bearer "):  # ensure Bearer token passed in
         api_key = api_key.replace("Bearer ", "")  # extract the token
@@ -1198,6 +1230,8 @@ def _get_bearer_token_or_received_api_key(api_key: str) -> str:
         api_key = api_key.replace("Basic ", "")  # handle langfuse input
     elif api_key.startswith("bearer "):
         api_key = api_key.replace("bearer ", "")
+    elif (credential := bearer_credential(api_key)) is not None and not _is_master_key(api_key):
+        return credential
     elif api_key.startswith("AWS4-HMAC-SHA256"):
         # Handle AWS Signature V4 format from LangChain
         # Format: AWS4-HMAC-SHA256 Credential=Bearer $LITELLM_MASTER_KEY/date/region/service/aws4_request, SignedHeaders=..., Signature=...
@@ -1271,6 +1305,8 @@ def get_bearer_token(
         api_key = api_key.replace("Basic ", "")  # handle langfuse input
     elif api_key.startswith("bearer "):
         api_key = api_key.replace("bearer ", "")
+    elif (credential := bearer_credential(api_key)) is not None:
+        return credential
     elif api_key.startswith("AWS4-HMAC-SHA256"):
         # Handle AWS Signature V4 format from LangChain
         # Format: AWS4-HMAC-SHA256 Credential=Bearer $LITELLM_MASTER_KEY/date/region/service/aws4_request, SignedHeaders=..., Signature=...
@@ -1405,12 +1441,10 @@ async def user_api_key_auth_websocket_for_model(
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             raise HTTPException(status_code=403, detail="No API key provided")
     else:
-        # Extract the API key from the Bearer token
-        if not authorization.startswith("Bearer "):
+        api_key = bearer_credential(authorization)
+        if api_key is None:
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             raise HTTPException(status_code=403, detail="Invalid Authorization header format")
-
-        api_key = authorization[len("Bearer ") :].strip()
 
     # Call user_api_key_auth with the extracted API key
     # Note: You'll need to modify this to work with WebSocket context if needed
@@ -1585,7 +1619,7 @@ def get_api_key(
     elif pass_through_endpoints is not None:
         for endpoint in pass_through_endpoints:
             if endpoint.get("path", "") == route:
-                headers: dict | None = endpoint.get("headers", None)
+                headers: Mapping[str, object] | None = endpoint.get("headers", None)
                 if headers is not None:
                     header_key: str = headers.get("litellm_user_api_key", "")
                     if request.headers.get(header_key) is not None:
@@ -1595,7 +1629,7 @@ def get_api_key(
 
 
 def _route_pass_through_endpoints(
-    route: str, pass_through_endpoints: list[dict] | None
+    route: str, pass_through_endpoints: Sequence[object] | None
 ) -> tuple[Mapping[str, object], ...]:
     return tuple(
         endpoint
@@ -1604,7 +1638,7 @@ def _route_pass_through_endpoints(
     )
 
 
-def pass_through_auth_off(route: str, pass_through_endpoints: list[dict] | None) -> bool:
+def pass_through_auth_off(route: str, pass_through_endpoints: Sequence[object] | None) -> bool:
     """A configured pass-through endpoint on ``route`` turns auth off. ``auth`` defaults to on: a raw config
     dict without the key must never become an unauthenticated forwarder."""
     return any(
@@ -1623,7 +1657,7 @@ def _endpoint_key(key: str, endpoint: Mapping[str, object]) -> str:
 def pass_through_key(
     request: Request,
     route: str,
-    pass_through_endpoints: list[dict] | None,
+    pass_through_endpoints: Sequence[object] | None,
     api_key: str,
 ) -> str:
     """The key a pass-through route authenticates: a ``litellm_user_api_key`` header on a mapped provider
@@ -1645,7 +1679,8 @@ def pass_through_key(
 def _ensure_litellm_received_at_on_request_state(request: Request) -> datetime:
     """Idempotently stamp ``request.state.litellm_received_at`` with the moment
     litellm's own code started handling this request -- the first line of
-    ``user_api_key_auth``, before any auth/pre-call work runs. This is the
+    ``user_api_key_auth``, before any auth/pre-call work runs, less the time
+    OTel V2 spent reading the body ahead of it. This is the
     basis for the request-latency Prometheus metrics (see
     ``litellm/integrations/prometheus.py``), and unlike the OTEL SERVER span
     below, it is set unconditionally so those metrics don't depend on OTEL
@@ -1654,7 +1689,10 @@ def _ensure_litellm_received_at_on_request_state(request: Request) -> datetime:
     existing_received_at: Final[datetime | None] = getattr(request.state, "litellm_received_at", None)
     if existing_received_at is not None:
         return existing_received_at
-    received_at: Final = datetime.now(timezone.utc)
+    read_ahead_ns: Final[object] = getattr(request.state, BODY_READ_AHEAD_NS, 0)
+    received_at: Final = datetime.now(timezone.utc) - timedelta(
+        microseconds=read_ahead_ns / 1000 if isinstance(read_ahead_ns, int) else 0
+    )
     try:
         request.state.litellm_received_at = received_at
     except Exception:
@@ -1820,7 +1858,10 @@ async def _cached_team_fields_for_key(
         return MappingProxyType({})
     try:
         team: Final = await get_team_object_from_cache(
-            key=AuthObject.team(key.team_id), user_api_key_cache=user_api_key_cache, parent_otel_span=parent_otel_span
+            key=AuthObject.team(key.team_id),
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=parent_otel_span,
+            for_auth=True,
         )
         return None if team is None else _team_fields_newer_than_key(key, team)
     except Exception:  # noqa: BLE001  # an unreadable team entry is treated like a team cache miss
@@ -1871,13 +1912,15 @@ async def _reject_from_headers_before_reading_body(
     parent_otel_span: Final[Span | None] = getattr(request.state, "parent_otel_span", None)
     if cached_key.blocked is True:
         request_data: Final = dict(await _preflight_failure_request_data(request, route, cached_key))
+        blocked: Final = ProxyException(
+            message="Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.",
+            type=ProxyErrorTypes.auth_error,
+            param=None,
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
+        mark_authentication_failure(blocked)
         await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
-            e=ProxyException(
-                message="Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.",
-                type=ProxyErrorTypes.auth_error,
-                param=None,
-                code=status.HTTP_401_UNAUTHORIZED,
-            ),
+            e=blocked,
             request=request,
             request_data=request_data,
             route=route,
@@ -1951,12 +1994,9 @@ def _custom_auth_token_for_this_request(response: object) -> UserAPIKeyAuth:
 async def _custom_auth(
     request: Request,
     api_key: str,
-    request_data: dict[str, object],
-    route: str,
-    parent_otel_span: Span | None,
     user_custom_auth: Callable[..., Awaitable[object]] | None,
 ) -> UserAPIKeyAuth | str | None:
-    """The identity custom auth vouched for, a key it handed back to authenticate with instead, or ``None``
+    """The token custom auth vouched for, a key it handed back to authenticate with instead, or ``None``
     when enterprise custom auth declined and the request keeps its own token."""
     if enterprise_custom_auth is not None:
         with tracer.trace("litellm.proxy.auth.enterprise_custom_auth"):
@@ -1967,22 +2007,19 @@ async def _custom_auth(
             return response
         if not isinstance(response, UserAPIKeyAuth):
             return None
-        return await _custom_auth_identity(response, request, request_data, route, parent_otel_span)
+        return _custom_auth_token_for_this_request(response)
     if user_custom_auth is None:
         return None
-    return await _custom_auth_identity(
-        await user_custom_auth(request=request, api_key=api_key), request, request_data, route, parent_otel_span
-    )
+    return _custom_auth_token_for_this_request(await user_custom_auth(request=request, api_key=api_key))
 
 
 async def _custom_auth_identity(
-    response: object,
+    token: UserAPIKeyAuth,
     request: Request,
     request_data: dict[str, object],
     route: str,
     parent_otel_span: Span | None,
 ) -> UserAPIKeyAuth:
-    token: Final = _custom_auth_token_for_this_request(response)
     validated: Final = (
         await _run_post_custom_auth_checks(
             valid_token=token,
@@ -2005,15 +2042,16 @@ async def _core_outcome(
     settings: "RustAuthSettings",
     host: "PythonAuthHost",
     request: Request,
-    pass_through_endpoints: list[dict] | None,
+    pass_through_endpoints: Sequence[object] | None,
 ) -> "RustAuthOutcome":
     match path:
         case RustPlan.Key:
-            key: Final = (
-                api_key
-                if auth_request.from_custom_auth
-                else pass_through_key(request, auth_request.route, pass_through_endpoints, api_key)
-            )
+            with refusals_fail_authentication():
+                key: Final = (
+                    api_key
+                    if auth_request.from_custom_auth
+                    else pass_through_key(request, auth_request.route, pass_through_endpoints, api_key)
+                )
             return await core.drive(RustAuth.authenticate_key(auth_request, key, settings), host)
         case RustPlan.Jwt | RustPlan.JwtWithOperatorCode:
             return await core.drive(RustAuth.authenticate_jwt(auth_request, settings), host)
@@ -2024,7 +2062,7 @@ async def _core_outcome(
 async def user_api_key_auth_builder(
     request: Request,
     api_key: str,
-    azure_api_key_header: str,
+    azure_api_key_header: str | None,
     anthropic_api_key_header: str | None,
     google_ai_studio_api_key_header: str | None,
     azure_apim_header: str | None,
@@ -2040,60 +2078,54 @@ async def user_api_key_auth_builder(
     )
 
     parent_otel_span: Span | None = None
-    # Prefer the receive-instant stamped by the early helper in
-    # user_api_key_auth (before body parse) — overwriting it would shorten
-    # the preprocessing-duration measurement by the body-parse window.
-    start_time: Final = getattr(request.state, "litellm_received_at", None) or datetime.now(timezone.utc)
-    try:
-        request.state.litellm_received_at = start_time
-    except Exception:
-        pass
+    start_time: Final = _ensure_litellm_received_at_on_request_state(request)
     route: Final[str] = get_request_route(request=request)
     denied_key: UserAPIKeyAuth | None = None  # rebind-ok: the key a denied request had resolved, for the failure log
 
     try:
-        with tracer.trace("litellm.proxy.auth.pre_db_read_auth_checks"):
-            await pre_db_read_auth_checks(
-                request_data=request_data,
-                request=request,
+        with refusals_fail_authentication():
+            with tracer.trace("litellm.proxy.auth.pre_db_read_auth_checks"):
+                await pre_db_read_auth_checks(
+                    request_data=request_data,
+                    request=request,
+                    route=route,
+                    defer_team_checks=defer_team_checks,
+                )
+            pass_through_endpoints: Final[list[dict] | None] = general_settings.get("pass_through_endpoints", None)
+            ## CHECK IF X-LITELM-API-KEY IS PASSED IN - supercedes Authorization header
+            api_key, passed_in_key = get_api_key(
+                custom_litellm_key_header=custom_litellm_key_header,
+                api_key=api_key,
+                azure_api_key_header=azure_api_key_header,
+                anthropic_api_key_header=anthropic_api_key_header,
+                google_ai_studio_api_key_header=google_ai_studio_api_key_header,
+                azure_apim_header=azure_apim_header,
+                pass_through_endpoints=pass_through_endpoints,
                 route=route,
-                defer_team_checks=defer_team_checks,
-            )
-        pass_through_endpoints: Final[list[dict] | None] = general_settings.get("pass_through_endpoints", None)
-        ## CHECK IF X-LITELM-API-KEY IS PASSED IN - supercedes Authorization header
-        api_key, passed_in_key = get_api_key(
-            custom_litellm_key_header=custom_litellm_key_header,
-            api_key=api_key,
-            azure_api_key_header=azure_api_key_header,
-            anthropic_api_key_header=anthropic_api_key_header,
-            google_ai_studio_api_key_header=google_ai_studio_api_key_header,
-            azure_apim_header=azure_apim_header,
-            pass_through_endpoints=pass_through_endpoints,
-            route=route,
-            request=request,
-        )
-        custom_litellm_key_header_name: Final = general_settings.get("litellm_key_header_name")
-        if custom_litellm_key_header_name is not None and custom_litellm_key_header_name in request.headers:
-            api_key = get_api_key_from_custom_header(
                 request=request,
-                custom_litellm_key_header_name=custom_litellm_key_header_name,
             )
+            custom_litellm_key_header_name: Final = general_settings.get("litellm_key_header_name")
+            if custom_litellm_key_header_name is not None and custom_litellm_key_header_name in request.headers:
+                api_key = get_api_key_from_custom_header(
+                    request=request,
+                    custom_litellm_key_header_name=custom_litellm_key_header_name,
+                )
 
-        if open_telemetry_logger is not None:
-            # Reuse the span created by user_api_key_auth (before body parse)
-            # so it survives _read_request_body failures. For callers that
-            # bypass user_api_key_auth (e.g. MCP), create it lazily.
-            _ensure_parent_otel_span_on_request_state(request)
-            parent_otel_span = getattr(request.state, "parent_otel_span", None)
+            if open_telemetry_logger is not None:
+                # Reuse the span created by user_api_key_auth (before body parse)
+                # so it survives _read_request_body failures. For callers that
+                # bypass user_api_key_auth (e.g. MCP), create it lazily.
+                _ensure_parent_otel_span_on_request_state(request)
+                parent_otel_span = getattr(request.state, "parent_otel_span", None)
 
-        settings: Final = core.proxy_settings()
-        custom: Final = (
-            await _custom_auth(request, api_key, request_data, route, parent_otel_span, user_custom_auth)
-            if enterprise_custom_auth is not None or user_custom_auth is not None
-            else None
-        )
+            settings: Final = core.proxy_settings()
+            custom: Final = (
+                await _custom_auth(request, api_key, user_custom_auth)
+                if enterprise_custom_auth is not None or user_custom_auth is not None
+                else None
+            )
         if isinstance(custom, UserAPIKeyAuth):
-            return custom
+            return await _custom_auth_identity(custom, request, request_data, route, parent_otel_span)
         handed_key: Final = isinstance(custom, str)
         if isinstance(custom, str):
             api_key = custom  # rebind-ok: custom auth handed back the key to authenticate with
@@ -2108,13 +2140,16 @@ async def user_api_key_auth_builder(
         )
         match RustAuth.plan(auth_request, settings):
             case RustDenial() as denial:
-                raise auth_denial.denial_error(denial)
+                with refusals_fail_authentication():
+                    raise auth_denial.denial_error(denial)
             case RustPlan.Public:
                 return UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)
             case RustPlan.OAuth2Introspection:
-                return await Oauth2Handler.check_oauth2_token(token=api_key)
+                with refusals_fail_authentication():
+                    return await Oauth2Handler.check_oauth2_token(token=api_key)
             case RustPlan.OAuth2Proxy:
-                return await handle_oauth2_proxy_request(request=request)
+                with refusals_fail_authentication():
+                    return await handle_oauth2_proxy_request(request=request)
             case RustPlan.PassThroughOpen:
                 return UserAPIKeyAuth()
             case plan:
@@ -2299,7 +2334,7 @@ async def _impersonate_or_raise(
             )
 
 
-async def _safe_fetch(label: str, awaitable):
+async def _safe_fetch(label: str, awaitable: Awaitable[_FetchedT]) -> _FetchedT | None:
     """Run an awaitable and return its result. Re-raises authentication /
     authorization failures (HTTPException, ProxyException,
     BudgetExceededError) so they propagate to the caller.
@@ -2553,7 +2588,7 @@ async def run_centralized_common_checks(
     if not sub_call and getattr(request.state, "deferred_model_body_check", False) is True:
         body_model: Final = request_data.get("model")
         is_request_body_safe(
-            request_body=request_data,
+            request_body=request_fields_for_body_check(request, request_data),
             general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings),
             llm_router=llm_router,
             model=body_model if isinstance(body_model, str) else "",
@@ -2631,6 +2666,8 @@ async def run_centralized_common_checks(
                     user_api_key_cache=user_api_key_cache,
                     parent_otel_span=parent_otel_span,
                     proxy_logging_obj=proxy_logging_obj,
+                    for_auth=True,
+                    auth_user_id=user_api_key_auth_obj.user_id,
                 ),
             )
         )
@@ -2751,6 +2788,10 @@ async def run_centralized_common_checks(
         )
 
     user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
+    if user_object is not None:
+        user_api_key_auth_obj.apply_user_semantic_cache_params(
+            semantic_cache_params(attribute_or_none(user_object, "metadata"))
+        )
     project_object: Final[LiteLLM_ProjectTableCachedObj | None] = (
         None if isinstance(project_result, BaseException) else project_result
     )
@@ -3040,7 +3081,7 @@ async def _apply_key_end_user_default_budget_to_token(
 
 async def _reserve_budget_after_common_checks(
     user_api_key_auth_obj: UserAPIKeyAuth,
-    request_data: dict,
+    request_data: Mapping[str, object],
     route: str,
     llm_router: litellm.Router | None,
     team_object: LiteLLM_TeamTableCachedObj | None,
@@ -3049,7 +3090,7 @@ async def _reserve_budget_after_common_checks(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
     skip_budget_checks: bool,
-    general_settings: dict,
+    general_settings: Mapping[str, object],
     end_user_id: str | None = None,
     end_user_object: LiteLLM_EndUserTable | None = None,
     request: Request | None = None,
@@ -3239,7 +3280,7 @@ async def _authorize_authenticated_request_checks(
                     with tracer.trace("litellm.proxy.auth.resolve_customer_hierarchy"):  # pyright: ignore[reportUnknownMemberType]  # tracer is the untyped proxy tracer
                         hierarchy: Final = await resolve_registered_customer(
                             customer_identity,
-                            partial(registration_refusal, prisma_client, user_api_key_auth_obj),
+                            partial(registration_refusal, prisma_client, user_api_key_auth_obj, request, route),
                             lambda register, register_organization: resolve_customer_hierarchy(
                                 identity=customer_identity,
                                 prisma_client=prisma_client,
@@ -3466,11 +3507,36 @@ def _seed_request_destinations(user_api_key_dict: UserAPIKeyAuth, request: Reque
         verbose_proxy_logger.debug("OTel V2: tenant destination resolution failed: %s", exc)
 
 
+def _seed_request_user_id(
+    user_api_key_dict: UserAPIKeyAuth, request_data: Mapping[str, object], request: Request
+) -> None:
+    """Name the caller for the spans a backend that drops an unlabeled span receives.
+
+    Called inside the ``auth`` phase span so that span carries the id too. Best-effort:
+    trace labels must never fail auth.
+    """
+    try:
+        from litellm.integrations.otel.model.config import is_otel_v2_enabled
+        from litellm.integrations.otel.model.metadata import request_user_id
+        from litellm.integrations.otel.plumbing.context import inbound_user_id, set_request_user_id
+
+        if is_otel_v2_enabled():
+            headers: Final = cast(  # cast-ok: the helper returns an unparameterized dict
+                Mapping[str, object], safe_get_request_headers(request)
+            )
+            end_user_id: Final = user_api_key_dict.end_user_id or get_end_user_id_from_request_body(
+                request_data, headers
+            )
+            set_request_user_id(request_user_id(end_user_id, request_data, inbound_user_id()))
+    except Exception as exc:  # noqa: BLE001  # telemetry labels are best-effort and must never break authentication
+        verbose_proxy_logger.debug("OTel V2: request user id resolution failed: %s", exc)
+
+
 @tracer.wrap()
 async def user_api_key_auth(
     request: Request,
     api_key: str = fastapi.Security(api_key_header),
-    azure_api_key_header: str = fastapi.Security(azure_api_key_header),
+    azure_api_key_header: str | None = fastapi.Security(azure_api_key_header),
     anthropic_api_key_header: str | None = fastapi.Security(anthropic_api_key_header),
     google_ai_studio_api_key_header: str | None = fastapi.Security(google_ai_studio_api_key_header),
     azure_apim_header: str | None = fastapi.Security(azure_apim_header),
@@ -3531,6 +3597,11 @@ async def user_api_key_auth(
         request_auth.budget_reservation = None
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
         _seed_request_destinations(request_auth, request)
+        _seed_request_user_id(
+            request_auth,
+            cast(Mapping[str, object], request_data),  # cast-ok: request bodies are dynamically typed
+            request,
+        )
 
         # A body that never parsed is authenticated (so the trace carries identity
         # and this ``auth`` span) but not authorized: there is no model to check it
@@ -3620,8 +3691,9 @@ async def return_user_api_key_auth_obj(
             user_rpm_limit=user_obj.rpm_limit,
             user_email=user_obj.user_email,
             user_spend=getattr(user_obj, "spend", None),
-            user_max_budget=getattr(user_obj, "max_budget", None),
+            user_max_budget=user_obj.effective_max_budget(),
             user_model_max_budget=getattr(user_obj, "model_max_budget", None),
+            user_semantic_cache_params=semantic_cache_params(attribute_or_none(user_obj, "metadata")),
         )
     if user_obj is not None and is_user_proxy_admin(user_obj=user_obj):
         user_api_key_kwargs.update(
@@ -3694,8 +3766,8 @@ async def _lookup_end_user_and_apply_budget(
     route: str,
     parent_otel_span: Span | None,
     prisma_client,
-    user_api_key_cache,
-    proxy_logging_obj,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging | None,
 ):
     """Look up end_user from DB and apply budget limits to valid_token."""
     end_user_object = None
@@ -3754,10 +3826,10 @@ async def _lookup_end_user_and_apply_budget(
 async def enforce_key_and_fallback_model_access(
     *,
     valid_token: UserAPIKeyAuth,
-    request_data: dict,
+    request_data: dict[str, object],
     route: str,
     request: Request | None,
-    llm_model_list: list | None,
+    llm_model_list: Sequence[object] | None,
     llm_router: litellm.Router | None,
 ) -> None:
     """
@@ -3860,12 +3932,14 @@ async def _run_post_custom_auth_checks(
         if expiry_time.tzinfo is None or expiry_time.tzinfo.utcoffset(expiry_time) is None:
             expiry_time = expiry_time.replace(tzinfo=timezone.utc)
         if expiry_time < current_time:
-            raise ProxyException(
+            expired: Final = ProxyException(
                 message=f"Authentication Error - Expired Key. Key Expiry time {expiry_time} and current time {current_time}",
                 type=ProxyErrorTypes.expired_key,
                 code=status.HTTP_401_UNAUTHORIZED,
                 param=(abbreviate_api_key(api_key=valid_token.token) if valid_token.token else ""),
             )
+            mark_authentication_failure(expired)
+            raise expired
 
     if general_settings.get("custom_auth_run_common_checks", False):
         await normalize_model_for_auth(request_data, valid_token, request, route)

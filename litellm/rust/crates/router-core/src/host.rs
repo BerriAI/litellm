@@ -93,6 +93,11 @@ pub struct RouterRequest {
     /// cool down, are paused, or fail their health check, so the file never lands on a deployment
     /// that cannot run its batch.
     pub batch_upload: bool,
+    /// A batch, file, fine-tuning, vector store, or container call, which Azure scopes to the
+    /// resource rather than the deployment: the Azure deployments declared `model_info.mode: batch`
+    /// stay candidates. Every other call skips them while its group has any other deployment, since
+    /// they serve only batches, unless it is pinned to one ([`Self::pinned_deployment_id`]).
+    pub batch_api: bool,
     /// An embedding pick: the host keeps the candidates whose `max_embedding_batch_size` admits
     /// the input (`deployments_admitting_embedding_batch`).
     pub embedding_batch: bool,
@@ -251,15 +256,11 @@ pub enum ModelInfoLookup {
     /// The deployments a wildcard pattern routes `name` to: answered with `[{id, model}]`, or
     /// `None` when no pattern matches.
     PatternModels { name: String },
-    /// The base model a bedrock model id names (`get_bedrock_base_model`).
-    BedrockBase { model_id: String },
     /// The limits the background model-info refresh discovered for deployment `id`.
     Discovered { id: Value },
     /// The queried deployment's own `model_info`, read when the merge reaches it (a malformed one
     /// raises there).
     UserModelInfo,
-    /// A log record, emitted where the Python router logs it.
-    Log { level: LogLevel, message: String },
     /// Group info: deployment `index`'s validated params (`LiteLLM_Params(**litellm_params)`, which
     /// raises on bad params): answered with `{"model", "configurable_clientside_auth_params"}`.
     GroupParams { index: usize },
@@ -283,13 +284,6 @@ pub enum ModelInfoLookup {
     GroupSeed { info: Map<String, Value> },
     /// `intersect_supported_reasoning_efforts(current, resolved)`, in the host's advertisement order.
     ReasoningIntersect { current: Value, resolved: Value },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LogLevel {
-    Debug,
-    Error,
 }
 
 /// One attempt against one deployment.
@@ -323,6 +317,8 @@ pub struct Attempt {
     pub max_retries: u32,
     /// How many deployments `get_model_list` lists for the level's group (`model_group_size`).
     pub model_group_size: usize,
+    pub refused_ids: Vec<String>,
+    pub provider_refused_window: bool,
 }
 
 /// What a successful attempt returns: the host's own response, which the core hands back
@@ -592,6 +588,11 @@ pub enum RouterEvent {
         model: String,
         cause: RetryCause,
     },
+    ContextWindowRaised {
+        level: u32,
+        deployment_id: Option<String>,
+        stream_origin: bool,
+    },
     /// The first failure of a hop serving `model` read a request `num_retries` that raises
     /// ([`UncountedRetries::Raises`]): the hop ends with that error (the host raises it, from the
     /// failure `cause` names), and falls back as from any plain exception.
@@ -794,9 +795,12 @@ pub trait RouterHost: Send + Sync {
         target: &str,
     ) -> impl Future<Output = Result<bool, AttemptError>> + Send;
 
-    // TODO: a pure check of each dict target's keys, which moves into the core
-    /// Whether `run_async_fallback` refuses a chain for one of its dict `targets`, a server-owned
-    /// federation field or an `oidc/` api key. The chain is walked by `level`.
+    // TODO: decided by the host until the server-owned field names and the stored credentials a
+    // target names are facts the core reads
+    /// Whether `run_async_fallback` refuses a chain for one of its dict `targets`: a server-owned
+    /// federation field, an `oidc/` api key, or a `litellm_credential_name` naming a stored
+    /// credential that holds one. The host keeps the error it raises. The chain is walked by
+    /// `level`.
     fn refuses_fallbacks(
         &self,
         level: u32,

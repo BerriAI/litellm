@@ -16,7 +16,7 @@ import itertools
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from functools import partial
 from json import JSONDecodeError
@@ -147,8 +147,10 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
     STRATEGY_ROUTER_PARAM_FIELDS,
     GatedAutoRouterCapability,
+    StrategyRouterKind,
     capability_limit_violation,
     carries_complexity_router_settings,
+    classify_strategy_router_model,
     count_capability_routers,
     gated_capabilities_of,
     is_complexity_router_model,
@@ -275,7 +277,7 @@ def _raise_environment_reference_denied(denial: _EnvironmentReferenceDenied | No
             )
 
 
-async def update_team(*args, **kwargs):
+async def update_team(*args, **kwargs: object):
     """
     Backward-compatible shim for tests/legacy call sites that patch this symbol.
     Team model management now uses team_model_add/team_model_delete directly.
@@ -753,6 +755,106 @@ async def _claimed_capability_violation(
     return capability_limit_violation(capability=capability, held=held + 1, limit=limit)
 
 
+_UNIQUE_STRATEGY_ROUTER_LABELS: Final[Mapping[StrategyRouterKind, str]] = MappingProxyType(
+    {
+        "semantic": "Auto-router",
+        "complexity": "Complexity-router",
+        "quality": "Quality-router",
+        "switchyard": "Switchyard",
+        "adaptive": "Adaptive-router",
+    }
+)
+_ROUTER_TAGS: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
+_STRATEGY_ROUTER_IDENTITY_ROWS_SQL: Final = f"""
+SELECT model_id, model_name, {_STORED_LITELLM_PARAMS_SQL} ->> 'model' AS model,
+       ({_STORED_LITELLM_PARAMS_SQL} -> 'tags')::text AS tags
+FROM "LiteLLM_ProxyModelTable"
+WHERE model_id = $2
+   OR model_name = COALESCE($1::text, (SELECT model_name FROM "LiteLLM_ProxyModelTable" WHERE model_id = $2))
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class _StrategyRouterIdentity:
+    """The key the router's pre-routing registry holds only one router under. ``model_name`` is None
+    when the write keeps the row's stored name, which is read under the lock."""
+
+    model_name: str | None
+    kind: StrategyRouterKind
+    tags: tuple[str, ...]
+
+
+class _StoredRouterIdentityRow(BaseModel):
+    model_config = ConfigDict(frozen=True, protected_namespaces=())
+
+    model_id: str
+    model_name: str
+    model: str | None
+    tags: str | None
+
+
+def _strategy_router_identity(model_name: str | None, model: object, tags: object) -> _StrategyRouterIdentity | None:
+    kind: Final = classify_strategy_router_model(model) if isinstance(model, str) else None
+    if kind is None or kind not in _UNIQUE_STRATEGY_ROUTER_LABELS:
+        return None
+    return _StrategyRouterIdentity(model_name=model_name, kind=kind, tags=_ROUTER_TAGS.validate_python(tags) or ())
+
+
+def _stored_router_identity(row: _StoredRouterIdentityRow) -> _StrategyRouterIdentity | None:
+    tags: Final = None if row.tags is None else _ROUTER_TAGS.validate_json(row.tags)
+    return _strategy_router_identity(row.model_name, _decrypted_model(row.model), tags)
+
+
+def _deployment_router_identity(deployment: Deployment) -> _StrategyRouterIdentity | None:
+    return _strategy_router_identity(
+        deployment.model_name, deployment.litellm_params.model, deployment.litellm_params.tags
+    )
+
+
+async def _raise_on_duplicate_strategy_router(
+    tables: _TxModelTables,
+    *,
+    written: _StrategyRouterIdentity,
+    model_id: str,
+    config_rows: Sequence[Mapping[str, object]],
+) -> None:
+    """Refuse a write that would leave two rows the router registers under one name and tag tuple.
+
+    The router keeps only the first and drops the other after it is saved, so the second row would
+    be hidden until the first is deleted. A row that already has this identity keeps it, so edits to
+    duplicates saved before this check still go through.
+    """
+    rows: Final = tuple(
+        _StoredRouterIdentityRow.model_validate(row)
+        for row in await tables.query_raw(_STRATEGY_ROUTER_IDENTITY_ROWS_SQL, written.model_name, model_id)
+    )
+    current: Final = next((row for row in rows if row.model_id == model_id), None)
+    model_name: Final = written.model_name or (None if current is None else current.model_name)
+    if model_name is None:
+        return
+    identity: Final = replace(written, model_name=model_name)
+    if current is not None and _stored_router_identity(current) == identity:
+        return
+    stored_identities: Final = (_stored_router_identity(row) for row in rows if row.model_id != model_id)
+    config_deployments: Final = (
+        Deployment.model_validate(row) for row in config_rows if row.get("model_name") == model_name
+    )
+    config_identities: Final = (
+        _deployment_router_identity(deployment)
+        for deployment in config_deployments
+        if deployment.model_info.id != model_id
+    )
+    if identity not in (*stored_identities, *config_identities):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            f"{_UNIQUE_STRATEGY_ROUTER_LABELS[identity.kind]} deployment {model_name} with tags "
+            f"{list(identity.tags)} already exists. Please use a different model name or set different tags."
+        ),
+    )
+
+
 @asynccontextmanager
 async def _auto_router_capability_slot(
     prisma_client: PrismaClient,
@@ -761,6 +863,7 @@ async def _auto_router_capability_slot(
     model_id: str | None,
     member_write: MemberAutoRouterWrite | None = None,
     lock_model_row: bool = False,
+    router_identity: _StrategyRouterIdentity | None = None,
 ) -> AsyncGenerator[_ProxyModelTable, None]:
     """Hand out the model table to write through while the row's claim on a licensed capability is settled.
 
@@ -780,6 +883,9 @@ async def _auto_router_capability_slot(
 
     ``lock_model_row`` runs the write in a transaction holding the row's ``FOR UPDATE`` lock,
     so a caller that re-reads the row through the yielded table writes onto its committed state.
+
+    ``router_identity`` is the strategy router the write leaves on the row. It is checked for a
+    duplicate under the same advisory lock, so two pods cannot both save the same router.
     """
     from litellm.proxy.proxy_server import (
         _license_check,  # pyright: ignore[reportPrivateUsage]  # existing capability slot reads the proxy license singleton
@@ -794,7 +900,7 @@ async def _auto_router_capability_slot(
     tuning_candidate: Final = _tuning_candidate(effective_params, model_id=model_id)
     judges_tuning: Final = baselines is not None and is_mutable_tuned_candidate(tuning_candidate, baselines)
     checks_license: Final = member_write is not None or (limit is not None and (bool(capabilities) or judges_tuning))
-    if not checks_license and not lock_model_row:
+    if not checks_license and not lock_model_row and router_identity is None:
         yield _proxy_model_table(prisma_client)
         return
     transaction_client: Final = _ModelTransactionClient.model_validate(prisma_client.db)
@@ -805,7 +911,7 @@ async def _auto_router_capability_slot(
     )
     async with transaction as tx_ctx:
         tables: Final[_TxModelTables] = tx_ctx
-        if checks_license:
+        if checks_license or router_identity is not None:
             await tx_ctx.query_raw(_CAPABILITY_LOCK_SQL, AUTO_ROUTER_CAPABILITY_SLOT_LOCK_KEY)
         locked_model_id: Final = (
             member_write.model_id if member_write is not None else (model_id if lock_model_row else None)
@@ -884,6 +990,10 @@ async def _auto_router_capability_slot(
                 team=team,
                 prisma_client=pinned_client,
                 llm_router=llm_router,
+            )
+        if router_identity is not None:
+            await _raise_on_duplicate_strategy_router(
+                tables, written=router_identity, model_id=model_id or "", config_rows=config_rows
             )
         judged_capabilities: Final = capabilities if checks_license else ()
         for capability in judged_capabilities:
@@ -1440,6 +1550,20 @@ def _cost_map_entry(
     return MappingProxyType({}) if lookup is None else model_info_cost_map_entry(lookup)
 
 
+def _discovered_limits(
+    db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow
+) -> tuple[Mapping[str, object], ...]:
+    if listed_row.llm_router is None:
+        return ()
+    catalog_key: Final = incoming_model_info.get(COST_MAP_LOOKUP_KEY)
+    registry: Final = listed_row.llm_router.registry()
+    shown_as: Final = (
+        (model, registry.discovered_model_info(db_model.model_info.id, model))
+        for model in (_live_cost_map_model(db_model, listed_row), catalog_key if isinstance(catalog_key, str) else None)
+    )
+    return tuple(MappingProxyType({**limits, COST_MAP_LOOKUP_KEY: model}) for model, limits in shown_as if limits)
+
+
 def _routed_cost_map_entry(db_model: Deployment, listed_row: _ListedRow) -> Mapping[str, object]:
     stored_model: Final = _decrypted_model(db_model.litellm_params.model)
     if stored_model is None or "*" not in stored_model or listed_row.name is None or listed_row.llm_router is None:
@@ -1491,7 +1615,6 @@ _LEGACY_UPDATE_IGNORED_MODEL_INFO_FIELDS: Final = frozenset(
 def legacy_update_model_info_changes(
     db_model: Deployment,
     incoming_model_info: ModelInfo,
-    discovered_model_info: Mapping[str, object] = MappingProxyType({}),
     loaded_catalog: LoadedCatalog = GetModelCostMap.loaded_model_cost_map,
     listed_row: _ListedRow = _NO_LISTED_ROW,
 ) -> Mapping[str, object]:
@@ -1516,7 +1639,7 @@ def legacy_update_model_info_changes(
             _cost_map_entry(db_model, {**stored, **sent}, listed_row),
             _routed_cost_map_entry(db_model, listed_row),
             _loaded_catalog_entry(requested, loaded_catalog),
-            discovered_model_info,
+            *_discovered_limits(db_model, requested, listed_row),
         )
     )
     kept: Final[Mapping[str, object]] = without_server_derived_pricing(sent)
@@ -1531,12 +1654,11 @@ def legacy_update_model_info_changes(
 def _legacy_update_model_info_writes(
     current: Deployment,
     incoming_model_info: ModelInfo,
-    discovered_model_info: Mapping[str, object],
     member_marker: bool | None,
     listed_row: _ListedRow,
 ) -> Mapping[str, object]:
     changes: Final = {
-        **legacy_update_model_info_changes(current, incoming_model_info, discovered_model_info, listed_row=listed_row),
+        **legacy_update_model_info_changes(current, incoming_model_info, listed_row=listed_row),
         **({"member_auto_router": member_marker} if member_marker is not None else {}),
     }
     return MappingProxyType({k: v for k, v in changes.items() if getattr(current.model_info, k, None) != v})
@@ -1546,7 +1668,6 @@ async def _locked_legacy_update_model_info_json(
     table: _ProxyModelTable,
     model_id: str,
     incoming_model_info: ModelInfo,
-    discovered_model_info: Mapping[str, object],
     member_marker: bool | None,
     listed_row: _ListedRow,
 ) -> str | None:
@@ -1554,9 +1675,7 @@ async def _locked_legacy_update_model_info_json(
     if row is None:
         return None
     dumped: Final = _dump_model_row(row)
-    writes: Final = _legacy_update_model_info_writes(
-        dumped.deployment, incoming_model_info, discovered_model_info, member_marker, listed_row
-    )
+    writes: Final = _legacy_update_model_info_writes(dumped.deployment, incoming_model_info, member_marker, listed_row)
     if not writes:
         return None
     stored_model_info: Final[object] = dumped.fields.get("model_info")
@@ -1616,6 +1735,7 @@ def update_db_model(
             _cost_map_entry(db_model, incoming_model_info, listed_row),
             _routed_cost_map_entry(db_model, listed_row),
             _loaded_catalog_entry(incoming_model_info, loaded_catalog),
+            *_discovered_limits(db_model, incoming_model_info, listed_row),
         )
         stored_model_info_fields: Final[Mapping[str, object]] = without_server_derived_pricing(incoming_model_info)
         merged_model_info.update(
@@ -1952,11 +2072,17 @@ async def patch_model(
             stored_model_name = update_data.get("model_name")
             update_data["updated_by"] = user_api_key_dict.user_id or litellm_proxy_admin_name
             update_data["updated_at"] = cast(str, get_utc_datetime())
+            written_litellm_params: Final = _STR_OBJECT_DICT.validate_json(update_data.get("litellm_params") or "{}")
             async with _auto_router_capability_slot(
                 prisma_client,
                 effective_params=effective_params,
                 model_id=model_id,
                 member_write=member_write,
+                router_identity=_strategy_router_identity(
+                    update_data.get("model_name") or db_model.model_name,
+                    effective_params.get("model"),
+                    written_litellm_params.get("tags"),
+                ),
             ) as table:
                 return await table.update(where={"model_id": model_id}, data=update_data)
 
@@ -2512,7 +2638,7 @@ async def _get_team_deployments(
         return []
 
     # Confirm team_id in model_info (defensive check)
-    result: Final = []
+    result: Final[list[_ProxyModelRow]] = []
     for row in response:
         model_info = model_info_as_mapping(row.model_info)
         if model_info is not None and model_info.get("team_id") == team_id:
@@ -3392,6 +3518,11 @@ async def add_new_model(
                         ),
                         model_id=priced_model_params.model_info.id,
                         member_write=member_write,
+                        router_identity=(
+                            None
+                            if priced_model_params.model_info.team_id is not None
+                            else _deployment_router_identity(priced_model_params)
+                        ),
                     ),
                 )
                 reload_outcome = await proxy_config.add_deployment(
@@ -3607,16 +3738,11 @@ async def update_model(
             renamed_update: Final[PrismaCompatibleUpdateDBModel] = (
                 {**base_update, "model_name": renamed_to} if renamed_to is not None else base_update
             )
-            discovered_model_info: Final[Mapping[str, int]] = (
-                llm_router.registry().discovered_model_info(_model_id)
-                if llm_router is not None
-                else MappingProxyType({})
-            )
             listed_row: Final = _ListedRow(
                 model_params.model_name, llm_router, await request_caller_aliases(user_api_key_dict)
             )
             requested_model_info: Final = _legacy_update_model_info_writes(
-                deployment, _model_info, discovered_model_info, member_marker, listed_row
+                deployment, _model_info, member_marker, listed_row
             )
             _raise_if_access_groups_malformed(requested_model_info)
             async with _auto_router_capability_slot(
@@ -3625,10 +3751,13 @@ async def update_model(
                 model_id=_model_id,
                 member_write=member_write,
                 lock_model_row=bool(requested_model_info),
+                router_identity=_strategy_router_identity(
+                    renamed_to, effective_params.get("model"), merged_dictionary.get("tags")
+                ),
             ) as table:
                 model_info_json: Final = (
                     await _locked_legacy_update_model_info_json(
-                        table, _model_id, _model_info, discovered_model_info, member_marker, listed_row
+                        table, _model_id, _model_info, member_marker, listed_row
                     )
                     if requested_model_info
                     else None
@@ -3984,7 +4113,7 @@ async def get_auto_router_classifier_default_prompt(
     )
 
 
-def deduplicate_litellm_router_models(models: list[dict]) -> list[dict]:
+def deduplicate_litellm_router_models(models: list[dict]) -> list[dict[str, object]]:
     """
     Deduplicate models based on their model_info.id field.
     Returns a list of unique models keeping only the first occurrence of each model ID.
@@ -4180,8 +4309,8 @@ async def clear_cache() -> ReconcileOutcome:
 
             # Get current models and filter out DB models
             current_models: Final = llm_router.registry().all().copy()
-            config_models: Final = []
-            db_model_ids: Final = []
+            config_models: Final[list[object]] = []
+            db_model_ids: Final[list[object]] = []
 
             for model in as_object_list(current_models) or ():
                 deployment = decoded_json_object(model)

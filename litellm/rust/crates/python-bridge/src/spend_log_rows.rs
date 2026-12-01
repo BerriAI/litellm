@@ -5,14 +5,14 @@
 //! read straight off the Python objects. The GIL is released while a row or its ledger columns
 //! are built.
 
-use litellm_callbacks_spend_log::{
+use litellm_host_python::{from_py_argument, release_gil, to_py};
+use litellm_spend_log_row::{
     AccountingSavings, AccountingWindow, LedgerInput, RowConfig, RowError, RowInput, SpendLogRow,
     SpendLogRowBuilder,
 };
-use litellm_host_python::{from_py_argument, release_gil, to_py};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-use crate::logger::NativeTokenRedactor;
+use crate::redaction::NativeTokenRedactor;
 
 fn row_error(error: RowError) -> PyErr {
     PyValueError::new_err(error.to_string())

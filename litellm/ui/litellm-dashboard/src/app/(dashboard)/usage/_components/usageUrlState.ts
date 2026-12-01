@@ -2,14 +2,14 @@ import moment from "moment";
 import { parseAsNativeArrayOf, parseAsString, parseAsStringEnum, type inferParserType } from "nuqs";
 
 import type { EntityType } from "@/components/EntityUsageExport/types";
-import { relativeTimeOptions } from "@/components/shared/date_range_presets";
+import { getUsageTimeRangeOption, relativeTimeOptions } from "@/components/shared/date_range_presets";
 import type { DateRangePickerValue } from "@/components/shared/date_picker_types";
 import { uiHref } from "@/utils/uiHref";
 import { USAGE_OPTIONS, type UsageOption } from "./components/UsageViewSelect/UsageViewSelect";
 import { UsageClient } from "./components/overview/agentCatalog";
 
 export const DEFAULT_USAGE_VIEW: UsageOption = "global";
-export const USAGE_TABS = ["cost", "models", "keys", "users", "mcp", "endpoints", "errors"] as const;
+export const USAGE_TABS = ["cost", "models", "prompt-caching", "keys", "users", "mcp", "endpoints", "errors"] as const;
 export type UsageTab = (typeof USAGE_TABS)[number];
 export const DEFAULT_USAGE_TAB: UsageTab = "cost";
 
@@ -133,8 +133,8 @@ export const dateRangeFromParams = (params: DateParams): DateRangePickerValue | 
 };
 
 export const defaultUsageDateRange = (setting: unknown): { value: DateRangePickerValue; preset: string | null } => {
-  const option = relativeTimeOptions.find((candidate) => candidate.settingValue === setting);
-  if (!option || option.settingValue === "last_7_days") {
+  const option = getUsageTimeRangeOption(setting);
+  if (option.settingValue === "last_7_days") {
     const now = new Date();
     return { value: { from: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000), to: now }, preset: null };
   }
