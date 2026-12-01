@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 use http::header::RETRY_AFTER;
 use http::{HeaderValue, Method, Request, StatusCode};
 use ipnet::IpNet;
-use litellm_api_http::admin::{mcp_me, mcp_server_ops};
+use litellm_api_http::admin::{mcp_me, mcp_server_ops, mcp_stdio};
 use litellm_api_http::inference::AuthHeaderNames;
 use litellm_api_http::mcp::legacy::LegacySessions;
 use litellm_api_http::mcp::public::{self as mcp_public, IpLimiter, PublicRateLimit};
@@ -46,12 +46,15 @@ use litellm_app::mcp::features::{ProxyIds, ToolSearch};
 use litellm_app::mcp::me::CredentialAdminService;
 use litellm_app::mcp::openapi_specs::OpenApiSpecService;
 use litellm_app::mcp::public_registry::PublicRegistryService;
+use litellm_app::mcp::sandbox_instances::SandboxInstanceService;
 use litellm_app::mcp::server_credentials::{CredentialServerSecrets, ServerCredentialResolver};
 use litellm_app::mcp::server_ops::{
     ConnectorProbe, CredentialDraftTokens, ProbeLimits, ServerOps, ServerOpsConfig,
 };
 use litellm_app::mcp::session::{McpGateway, ToolSearchPresentation};
 use litellm_app::mcp::settings::SettingsService;
+use litellm_app::mcp::stdio_inputs::ServerStdioInputs;
+use litellm_app::mcp::stdio_specs::StdioSpecService;
 use litellm_app::secrets::{CredentialService, OrgSealer};
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::ids::{InstanceId, UserId};
@@ -69,8 +72,10 @@ use litellm_infra_mcp::oauth::{
 use litellm_infra_mcp::{
     ConnectorConfig, GatewaySessionConfig, GatewaySessionManager, GatewaySessionStore,
     InstanceChannel, McpUpstreamConnector, McpUpstreamHeaders, McpUpstreamTokens, OwnershipConfig,
-    OwnershipLayer, RedisLegacyRelay, spawn_listener,
+    OwnershipLayer, RedisLegacyRelay, RoutedConnector, StdioConnectorConfig,
+    StdioUpstreamConnector, spawn_listener,
 };
+use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::end_users::PgEndUserRepo;
@@ -83,9 +88,11 @@ use litellm_infra_postgres::mcp_directory::PgMcpDirectory;
 use litellm_infra_postgres::mcp_openapi_specs::PgOpenApiSpecRepo;
 use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
 use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
+use litellm_infra_postgres::mcp_stdio_specs::PgStdioSpecRepo;
 use litellm_infra_postgres::mcp_user_directory::{PgCredentialUsers, PgUpstreamOAuthClients};
 use litellm_infra_postgres::org_dek::PgOrgDeks;
 use litellm_infra_postgres::pools::PgPools;
+use litellm_infra_postgres::sandbox_view::SandboxInstancesView;
 use litellm_infra_redis::{
     KeySpace, RedisClient, RedisCredentialInvalidation, RedisFlowStore, RedisMcpDrafts,
     RedisMcpEvents, RedisMcpSessions, RedisTokenLock,
@@ -99,9 +106,9 @@ use zeroize::Zeroizing;
 use crate::config::BootstrapConfig;
 use crate::identity_wiring::{Identity, PgGate, public_base_url};
 use crate::mcp_adapters::{
-    CredentialByok, DirectoryIdpKinds, InstanceSink, LateDirectory, OidcAssertionRenewer, PgTeams,
-    Shared, SnapshotIdJagDirectory, SnapshotResources, UnconfiguredRunner, UpstreamConnect,
-    UserActors, UserOAuthAdapter,
+    CredentialByok, DirectoryIdpKinds, InstanceSink, LateDirectory, OidcAssertionRenewer,
+    OptionalRunner, PgTeams, ServerStdioInputs, Shared, SnapshotIdJagDirectory, SnapshotResources,
+    StoredSpecs, UpstreamConnect, UserActors, UserOAuthAdapter,
 };
 use crate::mcp_wiring::redis_config;
 use crate::startup::{Exit, SCHEDULER, StartupError, Tasks, fail};
@@ -394,7 +401,7 @@ macro_rules! user_stack {
         redis: $redis:ident, keys: $keys:ident, identity: $identity:ident,
         credentials: $credentials:ident, credential_service: $credential_service:ident,
         resolver: $resolver:ident, stop: $stop:ident, set: $set:ident,
-        clock: $clock:ident, ids: $ids:ident;
+        clock: $clock:ident, ids: $ids:ident, stdio: $stdio:ident;
         tokens: $tokens:ident, user_credentials: $user_credentials:ident,
         upstream_credentials: $upstream_credentials:ident, connector: $connector:ident
     ) => {
@@ -514,7 +521,7 @@ macro_rules! user_stack {
             subjects,
             PgCredentialUsers::new($pools),
         );
-        let $connector: Arc<dyn UpstreamConnector> = Arc::new(McpUpstreamConnector::new(
+        let remote = McpUpstreamConnector::new(
             $http.clone(),
             ConnectorConfig {
                 global_policy: $cfg.http.global_url_policy(),
@@ -528,7 +535,9 @@ macro_rules! user_stack {
                 max_pooled: UPSTREAM_MAX_POOLED,
                 idle_ttl: UPSTREAM_IDLE_TTL,
             },
-        ));
+        );
+        let $connector: Arc<dyn UpstreamConnector> =
+            Arc::new(RoutedConnector::new(remote, $stdio.clone()));
     };
 }
 
@@ -557,10 +566,20 @@ pub(crate) async fn gateway(
     let Tasks { stop, set } = tasks;
     let clock: Arc<dyn litellm_ports::clock::Clock> = Arc::new(SystemClock);
     let ids: Arc<dyn litellm_ports::clock::IdGen> = Arc::new(UlidGen);
+    let stdio = stdio_connector(StdioParts {
+        cfg,
+        pools,
+        snapshot,
+        resolver,
+        credential_service,
+        credentials: &credentials,
+        identity,
+    })
+    .await?;
     user_stack! {
         cfg: cfg, http: http, pools: pools, snapshot: snapshot, redis: redis, keys: keys,
         identity: identity, credentials: credentials, credential_service: credential_service,
-        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids;
+        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids, stdio: stdio;
         tokens: _tokens, user_credentials: _user_credentials,
         upstream_credentials: upstream_credentials, connector: connector
     }
@@ -867,10 +886,20 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
     let Tasks { stop, set } = tasks;
     let clock: Arc<dyn litellm_ports::clock::Clock> = Arc::new(SystemClock);
     let ids: Arc<dyn litellm_ports::clock::IdGen> = Arc::new(UlidGen);
+    let stdio = stdio_connector(StdioParts {
+        cfg,
+        pools,
+        snapshot,
+        resolver,
+        credential_service,
+        credentials: &credentials,
+        identity,
+    })
+    .await?;
     user_stack! {
         cfg: cfg, http: http, pools: pools, snapshot: snapshot, redis: redis, keys: keys,
         identity: identity, credentials: credentials, credential_service: credential_service,
-        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids;
+        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids, stdio: stdio;
         tokens: _tokens, user_credentials: user_credentials,
         upstream_credentials: upstream_credentials, connector: connector
     }
@@ -880,7 +909,7 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
     let probe = ConnectorProbe::new(
         connector,
         upstream_credentials,
-        UnconfiguredRunner,
+        OptionalRunner(stdio_runner(cfg, pools, resolver).await?),
         ProbeLimits {
             timeout: PROBE_TIMEOUT,
             max_pages: usize::try_from(cfg.mcp.page_cap).unwrap_or(usize::MAX),
@@ -938,7 +967,26 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
                 Arc::new(EmbeddedCatalogs),
                 edge(),
             ))
-            .merge(oauth),
+            .merge(oauth)
+            .merge(mcp_stdio::specs_router(
+                auth(),
+                Arc::new(StdioSpecService::new(
+                    PgStdioSpecRepo::new(pools),
+                    UlidGen,
+                    cfg.sandbox_client.spec_limits(),
+                )),
+                edge(),
+            ))
+            .merge(mcp_stdio::instances_router(
+                auth(),
+                Arc::new(SandboxInstanceService::new(
+                    SandboxInstancesView::new(pools),
+                    OptionalRunner(stdio_runner(cfg, pools, resolver).await?),
+                    PgAuditSink::new(pools),
+                    UlidGen,
+                )),
+                edge(),
+            )),
     )
 }
 
@@ -1236,4 +1284,83 @@ where
             Arc::clone(oauth_cfg),
         ),
     )))
+}
+
+/// The runner client of `[sandbox_client]`; `None` without a configured runner.
+async fn stdio_runner(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    resolver: &Arc<Resolver>,
+) -> Result<Option<litellm_infra_sandbox_client::client::SandboxClient>, StartupError> {
+    let Some(settings) = cfg.sandbox_client.runner() else {
+        return Ok(None);
+    };
+    crate::p9_wiring::runner_client(
+        settings,
+        resolver,
+        Arc::new(StoredSpecs(PgStdioSpecRepo::new(pools))),
+    )
+    .await
+    .map(Some)
+}
+
+/// What the stdio upstreams are assembled from.
+struct StdioParts<'a> {
+    cfg: &'a BootstrapConfig,
+    pools: &'a PgPools,
+    snapshot: &'a SnapshotHandle,
+    resolver: &'a Arc<Resolver>,
+    credential_service: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    credentials: &'a McpCredentials,
+    identity: &'a Identity,
+}
+
+/// The connector of stdio MCP servers (design §8.10.13): instances run in the sandbox runner,
+/// secrets reach it in one use envelopes, and MCP runs over the runner's bridge. `None` without
+/// `[sandbox_client]`: a stdio server is then unavailable and the gateway starts nothing itself.
+async fn stdio_connector(
+    parts: StdioParts<'_>,
+) -> Result<Option<Arc<dyn UpstreamConnector>>, StartupError> {
+    let StdioParts {
+        cfg,
+        pools,
+        snapshot,
+        resolver,
+        credential_service,
+        credentials,
+        identity,
+    } = parts;
+    let Some(runner) = stdio_runner(cfg, pools, resolver).await? else {
+        return Ok(None);
+    };
+    let ring = subkey_ring(
+        &identity.subkeys(),
+        SubkeyPurpose::StdioFingerprint,
+        "stdio_fingerprint_key_unavailable",
+    )?;
+    let fingerprint_key = ring
+        .first()
+        .map(|key| **key)
+        .ok_or_else(|| startup_failure("stdio_fingerprint_key_unavailable")(String::new()))?;
+    let inputs: Arc<dyn litellm_ports::mcp::StdioInputs> = Arc::new(ServerStdioInputs::new(
+        PgStdioSpecRepo::new(pools),
+        PgUserVariables::new(pools, credentials.sealer.clone()),
+        CredentialServerSecrets::new(
+            Arc::clone(credential_service),
+            Arc::clone(resolver),
+            snapshot.clone(),
+        ),
+        snapshot.clone(),
+    ));
+    tracing::info!("stdio_runner_configured");
+    Ok(Some(Arc::new(StdioUpstreamConnector::new(
+        Arc::new(runner),
+        inputs,
+        StdioConnectorConfig {
+            fingerprint_key,
+            request_timeout: cfg.sandbox_client.request_timeout(),
+            max_pooled: cfg.sandbox_client.max_pooled(),
+            idle_ttl: cfg.sandbox_client.idle_ttl(),
+        },
+    ))))
 }

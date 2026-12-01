@@ -249,6 +249,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) harness: HarnessSection,
     #[serde(default)]
+    pub(crate) sandbox_client: SandboxClientSection,
+    #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
     #[serde(default)]
     pub(crate) guardrails: GuardrailsSection,
@@ -380,6 +382,7 @@ impl BootstrapConfig {
         self.prompts.check()?;
         self.a2a.check()?;
         self.harness.check(self.server.public_base_url())?;
+        self.sandbox_client.check()?;
         self.mcp.check()?;
         self.oauth.check()?;
         if self.http.record.is_some() {
@@ -2761,6 +2764,173 @@ const MIN_HARNESS_SECONDS: u64 = 5;
 const MAX_HARNESS_REQUEST_SECONDS: u64 = 3600;
 const MIN_HARNESS_TTL_SECONDS: u64 = 60;
 const MAX_HARNESS_TTL_SECONDS: u64 = 7 * 24 * 3600;
+
+/// `[sandbox_client]` (plan P7 Task 36, design §8.10.13): how the gateway reaches the sandbox
+/// runner for stdio MCP servers. Without `runner_url` stdio servers cannot start: their
+/// `transport_available` is false and a call answers 503 `stdio_runner_unavailable`; the gateway
+/// never runs a process itself. The connection is mTLS plus a signed request token, like the
+/// harness runner's.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SandboxClientSection {
+    #[serde(deserialize_with = "de_opt_http_url")]
+    runner_url: Option<Url>,
+    #[serde(deserialize_with = "de_empty_path")]
+    runner_ca_file: Option<PathBuf>,
+    #[serde(deserialize_with = "de_empty_path")]
+    client_cert_file: Option<PathBuf>,
+    client_key: Option<SecretField>,
+    signing_key: Option<SecretField>,
+    signing_key_id: Option<String>,
+    #[serde(deserialize_with = "de_empty_path")]
+    envelope_public_key_file: Option<PathBuf>,
+    #[serde(deserialize_with = "de_duration")]
+    request_timeout: Duration,
+    /// How many stdio instance connections the gateway keeps, and how long an unused one lives.
+    max_pooled: u64,
+    #[serde(deserialize_with = "de_duration")]
+    idle_ttl: Duration,
+    /// What a stdio spec may name: the commands it may run (none by default, so no spec is
+    /// accepted) and the ceilings of the resources it may ask for.
+    allowed_commands: Vec<String>,
+    max_cpu_millis: u32,
+    max_memory_mib: u32,
+    max_pids: u32,
+    max_tmp_disk_mib: u32,
+    #[serde(deserialize_with = "de_duration")]
+    max_lifetime: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    max_idle_ttl: Duration,
+}
+
+impl Default for SandboxClientSection {
+    fn default() -> Self {
+        SandboxClientSection {
+            runner_url: None,
+            runner_ca_file: None,
+            client_cert_file: None,
+            client_key: None,
+            signing_key: None,
+            signing_key_id: None,
+            envelope_public_key_file: None,
+            request_timeout: Duration::from_secs(30),
+            max_pooled: 256,
+            idle_ttl: Duration::from_secs(300),
+            allowed_commands: Vec::new(),
+            max_cpu_millis: 2000,
+            max_memory_mib: 1024,
+            max_pids: 256,
+            max_tmp_disk_mib: 512,
+            max_lifetime: Duration::from_secs(24 * 3600),
+            max_idle_ttl: Duration::from_secs(3600),
+        }
+    }
+}
+
+const MAX_SANDBOX_POOLED: u64 = 100_000;
+
+impl SandboxClientSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        let Some(url) = &self.runner_url else {
+            return Ok(());
+        };
+        if url.scheme() != "https" {
+            return Err(invalid(
+                "sandbox_client.runner_url",
+                "the runner is reached over mTLS, so the scheme must be https",
+            ));
+        }
+        let required = [
+            (
+                "sandbox_client.runner_ca_file",
+                self.runner_ca_file.is_some(),
+            ),
+            (
+                "sandbox_client.client_cert_file",
+                self.client_cert_file.is_some(),
+            ),
+            ("sandbox_client.client_key", self.client_key.is_some()),
+            ("sandbox_client.signing_key", self.signing_key.is_some()),
+            (
+                "sandbox_client.envelope_public_key_file",
+                self.envelope_public_key_file.is_some(),
+            ),
+        ];
+        if let Some((key, _)) = required.into_iter().find(|(_, set)| !set) {
+            return Err(invalid(key, "is required with sandbox_client.runner_url"));
+        }
+        within(
+            "sandbox_client.request_timeout",
+            self.request_timeout.as_secs(),
+            MIN_HARNESS_SECONDS,
+            MAX_HARNESS_REQUEST_SECONDS,
+        )?;
+        within(
+            "sandbox_client.max_pooled",
+            self.max_pooled,
+            1,
+            MAX_SANDBOX_POOLED,
+        )?;
+        within(
+            "sandbox_client.idle_ttl",
+            self.idle_ttl.as_secs(),
+            MIN_HARNESS_SECONDS,
+            MAX_HARNESS_TTL_SECONDS,
+        )?;
+        if self
+            .allowed_commands
+            .iter()
+            .any(|command| command.trim().is_empty())
+        {
+            return Err(invalid(
+                "sandbox_client.allowed_commands",
+                "must not hold an empty entry",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The runner connection settings; `None` without `sandbox_client.runner_url`.
+    pub(crate) fn runner(&self) -> Option<RunnerSettings<'_>> {
+        Some(RunnerSettings {
+            url: self.runner_url.as_ref()?,
+            ca_file: self.runner_ca_file.as_deref()?,
+            cert_file: self.client_cert_file.as_deref()?,
+            client_key: self.client_key.as_ref()?,
+            signing_key: self.signing_key.as_ref()?,
+            signing_key_id: self.signing_key_id.as_deref(),
+            envelope_public_key_file: self.envelope_public_key_file.as_deref()?,
+            request_timeout: self.request_timeout,
+        })
+    }
+
+    pub(crate) fn max_pooled(&self) -> u64 {
+        self.max_pooled
+    }
+
+    /// The commands and resource ceilings a stdio spec is checked against when it is created.
+    pub(crate) fn spec_limits(&self) -> litellm_app::mcp::stdio_specs::StdioSpecLimits {
+        litellm_app::mcp::stdio_specs::StdioSpecLimits {
+            allowed_commands: self.allowed_commands.clone(),
+            max_resources: litellm_domain::mcp::stdio::Resources {
+                cpu_millis: self.max_cpu_millis,
+                memory_mib: self.max_memory_mib,
+                pids: self.max_pids,
+                tmp_disk_mib: self.max_tmp_disk_mib,
+                max_lifetime: self.max_lifetime,
+                idle_ttl: self.max_idle_ttl,
+            },
+        }
+    }
+
+    pub(crate) fn idle_ttl(&self) -> Duration {
+        self.idle_ttl
+    }
+
+    pub(crate) fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+}
 
 /// `[rag]` (plan P9 Task 54, design §8.23.8): how PDF text is extracted for a RAG ingest.
 /// `pdf_worker_path` names the `litellm-pdf-worker` program; with it a parse runs in a child that

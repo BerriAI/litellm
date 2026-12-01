@@ -380,6 +380,31 @@ pub struct CallContext {
     pub principal_ref: Option<String>,
     pub deadline: Duration,
     pub cancel: CancellationToken,
+    /// Who the call is made for, which the launch of a stdio server depends on.
+    pub caller: CallerScope,
+}
+
+/// Who a call is made for, as far as the launch of a stdio server depends on it: the organization
+/// the runner accounts the instance to, the user (per user variables and instance), the gateway
+/// session (per session instance) and the downstream request headers a `request_header` entry
+/// reads, by lower case name and without the headers that carried gateway credentials.
+#[derive(Clone, Default)]
+pub struct CallerScope {
+    pub org: Option<OrgId>,
+    pub user: Option<UserId>,
+    pub session: Option<String>,
+    pub headers: BTreeMap<String, SecretValue>,
+}
+
+impl fmt::Debug for CallerScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallerScope")
+            .field("org", &self.org)
+            .field("user", &self.user)
+            .field("session", &self.session)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 /// Header names and values for an upstream request. `Debug` shows names only.

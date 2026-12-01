@@ -17,7 +17,8 @@ use litellm_infra_mcp::{
     InboundHeaders, McpUpstreamConnector, ResolvedSecret, SigV4Signer,
 };
 use litellm_ports::mcp::{
-    CallContext, CredentialSource, RequestSigner, ResolvedCredential, UpstreamConnector,
+    CallContext, CallerScope, CredentialSource, RequestSigner, ResolvedCredential,
+    UpstreamConnector,
 };
 use litellm_test_suite::mcp_fixture::{FakeMcpConfig, FakeMcpUpstream};
 use litellm_util::secret::SecretValue;
@@ -639,6 +640,7 @@ fn ctx() -> CallContext {
         principal_ref: None,
         deadline: Duration::from_secs(5),
         cancel: CancellationToken::new(),
+        caller: CallerScope::default(),
     }
 }
 
