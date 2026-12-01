@@ -55,6 +55,11 @@ class GPTImageGenerationConfig(BaseImageGenerationConfig):
 
         return optional_params
 
+    def parse_image_generation_response(
+        self, model: str, raw_response: httpx.Response
+    ) -> dict[str, object]:  # mutable-ok: the image response converter normalizes usage in place
+        return _JSON_OBJECT.validate_python(raw_response.json())
+
     def transform_image_generation_response(
         self,
         model: str,
@@ -68,7 +73,7 @@ class GPTImageGenerationConfig(BaseImageGenerationConfig):
         api_key: str | None = None,
         json_mode: bool | None = None,
     ) -> ImageResponse:
-        response: Final = _JSON_OBJECT.validate_python(raw_response.json())
+        response: Final = self.parse_image_generation_response(model, raw_response)
 
         stringified_response: Final = response
         ## LOGGING
