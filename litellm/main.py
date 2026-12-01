@@ -216,6 +216,7 @@ from litellm.utils import (
 )
 
 from ._logging import verbose_logger
+from .batch_completion.main import acompletion_from_deployments, deployments_for
 from .caching.caching import disable_cache, enable_cache, update_cache
 from .litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
@@ -579,7 +580,8 @@ async def acompletion(
         - The `completion` function is called using `run_in_executor` to execute synchronously in the event loop.
         - If `stream` is True, the function returns an async generator that yields completion lines.
     """
-    fallbacks = kwargs.get("fallbacks", None)
+    fallbacks: Final = kwargs.get("fallbacks", None) or litellm.model_fallbacks
+    fails_over_model_list: Final = model_list is not None and fallbacks is None
     mock_timeout = kwargs.get("mock_timeout", None)
 
     if mock_timeout is True:
@@ -609,8 +611,10 @@ async def acompletion(
         api_base=kwargs.get("api_base") or base_url,
     )
 
-    if isinstance(litellm_logging_obj, LiteLLMLoggingObj) and (
-        litellm_logging_obj.should_run_prompt_management_hooks(
+    if (
+        not fails_over_model_list
+        and isinstance(litellm_logging_obj, LiteLLMLoggingObj)
+        and litellm_logging_obj.should_run_prompt_management_hooks(
             prompt_id=kwargs.get("prompt_id", None),
             non_default_params=kwargs,
             tools=tools,
@@ -698,6 +702,14 @@ async def acompletion(
         "shared_session": shared_session,
         "enable_json_schema_validation": enable_json_schema_validation,
     }
+    if model_list is not None and fallbacks is None:
+        batch_request: Final = cast("Mapping[str, object]", completion_kwargs)  # cast-ok: messages is an untyped list
+        batch_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: kwargs values are request-scoped objects
+        return await acompletion_from_deployments(
+            deployments=deployments_for(model_list, model),  # pyright: ignore[reportUnknownArgumentType]  # 1.108's acompletion() takes a bare list model_list
+            request={key: value for key, value in batch_request.items() if key not in ("model_list", "acompletion")},
+            nested_kwargs={key: value for key, value in batch_kwargs.items() if key != "acompletion"},
+        )
     if custom_llm_provider is None:
         _supplemental: Final = cast(  # cast-ok: kwargs values are request-scoped objects
             "dict[str, object]", {k: kwargs[k] for k in OPTIONAL_KWARGS_KEYS if k in kwargs}
@@ -712,7 +724,6 @@ async def acompletion(
             litellm_params=(GenericLiteLLMParams.model_validate(_supplemental) if _supplemental else None),
         )
 
-    fallbacks = fallbacks or litellm.model_fallbacks
     if fallbacks is not None:
         response = await async_completion_with_fallbacks(**completion_kwargs, kwargs={"fallbacks": fallbacks, **kwargs})
         if response is None:
@@ -1265,8 +1276,8 @@ def _provider_config_items(config: Mapping[str, object]) -> Iterable[tuple[str, 
     return config.items()
 
 
-def _locals_snapshot(values: Mapping[str, object]) -> Mapping[str, object]:
-    return values
+def _completion_arguments(values: Mapping[str, object]) -> Mapping[str, object]:
+    return {name: value for name, value in values.items() if name in _COMPLETION_PARAMETERS}
 
 
 def _build_custom_pricing_entry(
@@ -5543,7 +5554,7 @@ def completion(
     thinking = validate_and_fix_thinking_param(thinking=thinking)
 
     ######### unpacking kwargs #####################
-    args: Final = _locals_snapshot(locals())
+    args: Final = _completion_arguments(locals())
 
     # Set by the responses->completion fallback so completion() does not bridge
     # back to the Responses API: that round-trip mutually recurses forever for a
@@ -5760,9 +5771,9 @@ def completion(
                 **args
             )
         if model_list is not None:
-            deployments: Final = [m["litellm_params"] for m in model_list if m["model_name"] == model]
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType]  # batch path returns a list of responses, outside completion()'s single-response return type
-                deployments=deployments, **args
+                deployments=deployments_for(model_list, model),  # pyright: ignore[reportUnknownArgumentType]  # 1.108's completion() takes a bare list model_list
+                **args,
             )
         if litellm.model_alias_map and model in litellm.model_alias_map:
             model = litellm.model_alias_map[
@@ -6495,6 +6506,11 @@ def completion(
             completion_kwargs=args,
             extra_kwargs=kwargs,
         )
+
+
+_COMPLETION_PARAMETERS: Final = frozenset(
+    inspect.signature(completion).parameters  # pyright: ignore[reportUnknownArgumentType]  # bare list and dict params
+)
 
 
 def _is_not_resent_failure(error: BaseException) -> bool:
