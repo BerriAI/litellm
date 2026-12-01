@@ -1144,8 +1144,6 @@ if MCP_AVAILABLE:
         submissions: bool = False,
     ) -> tuple[tuple[MCPManagementServer, MCPManagementHealth], ...]:
         prisma: Final = get_prisma_client_or_throw("Database not connected")
-        if server_ids is not None and len(server_ids) > 500:
-            raise HTTPException(status_code=422, detail="Too many MCP server IDs")
         rows: Final = await get_mcp_management_rows(prisma, server_ids, submissions=submissions)
         include_config: Final = MCPManagementPermission.CONFIG_READ in permissions
         now: Final = datetime.now(timezone.utc)

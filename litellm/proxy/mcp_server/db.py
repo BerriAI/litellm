@@ -1039,6 +1039,8 @@ async def get_mcp_management_rows(
     *,
     submissions: bool = False,
 ) -> Sequence["prisma_db_models.LiteLLM_MCPServerTable"]:
+    if server_ids is not None and len(server_ids) > 500:
+        raise HTTPException(status_code=422, detail="Too many MCP server IDs")
     lifecycle: Final[prisma_db_types.LiteLLM_MCPServerTableWhereInput] = (
         {
             "submitted_at": {"not": None},
@@ -1049,7 +1051,9 @@ async def get_mcp_management_rows(
         else {"OR": [{"approval_status": None}, {"approval_status": {"in": ["active", "approved"]}}]}
     )
     where: Final[prisma_db_types.LiteLLM_MCPServerTableWhereInput] = (
-        lifecycle if server_ids is None else {"AND": [lifecycle, {"server_id": {"in": list(server_ids)}}]}
+        lifecycle
+        if server_ids is None
+        else {"AND": [lifecycle, {"server_id": {"in": list(server_ids)}}]}  # bounded-ok: at most 500 IDs checked above
     )
     return await MCPServerRepository(prisma_client, use_writer=True).table.find_many(
         where=where, order={"server_id": "asc"}, take=500

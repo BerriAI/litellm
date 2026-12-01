@@ -81,9 +81,7 @@ def _transition(value: object) -> MCPAuditTransition | None:
     return parsed
 
 
-def changed_audit_fields(
-    before: MCPAuditTransition | None, after: MCPAuditTransition | None
-) -> tuple[str, ...]:
+def changed_audit_fields(before: MCPAuditTransition | None, after: MCPAuditTransition | None) -> tuple[str, ...]:
     previous: Final[Mapping[str, object]] = before.model_dump(exclude_none=True) if before is not None else {}
     current: Final[Mapping[str, object]] = after.model_dump(exclude_none=True) if after is not None else {}
     return tuple(field for field in MCPAuditTransition.model_fields if previous.get(field) != current.get(field))
