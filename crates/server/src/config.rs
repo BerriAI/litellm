@@ -1239,7 +1239,7 @@ pub(crate) struct BillingSection {
     /// keeps serving and in-flight settlements finish. Set out of band for a point-in-time restore.
     pub(crate) maintenance: bool,
     /// Most records one ledger import batch (`billing-imports`, `billing-import`) may carry.
-    pub(crate) import_max_items: NonZeroU32,
+    import_max_items: NonZeroU32,
     /// UTC days a fixed-cost accrual may reach back: the PTU job's lookback and the ledger's
     /// accrual window are this one value (E-T22-1).
     pub(crate) accrual_lookback_days: u32,
@@ -1314,6 +1314,11 @@ impl BillingSection {
             lease_ttl: self.lease_ttl,
             accrual_lookback_days: self.accrual_lookback_days,
         }
+    }
+
+    /// The batch bound of the ledger import.
+    pub(crate) fn import_max_items(&self) -> usize {
+        usize::try_from(self.import_max_items.get()).unwrap_or(usize::MAX)
     }
 
     pub(crate) fn recovery_config(&self) -> RecoveryConfig {
