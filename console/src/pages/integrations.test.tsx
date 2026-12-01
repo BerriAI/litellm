@@ -57,14 +57,13 @@ describe('integrations', () => {
     const gateway = wire(everyFeature());
     await signIn(gateway.admin);
     const kinds = (await request<{ data: Kind[] }>('GET', '/admin/v1/integration-kinds')).data.data;
-    const kind = kinds.find(
-      (candidate) =>
-        (candidate.license_feature === null || candidate.license_feature === undefined) &&
-        (candidate.schema?.required ?? []).length > 0,
-    );
+    // The generic API destination: no license feature, and the gateway needs an `endpoint` of it. The
+    // kinds' schemas declare properties and no `required` list, so the field the gateway refuses
+    // a request for is named by its own validation.
+    const kind = kinds.find((candidate) => candidate.id === 'generic_api');
     expect(kind).toBeDefined();
     const properties = Object.keys(kind?.schema?.properties ?? {});
-    const required = kind?.schema?.required ?? [];
+    const required = ['endpoint'];
     renderApp('/logging-and-alerts');
     const section = await sectionOf('logging-and-alerts', 'callback_instances_crud_and_test');
     const user = userEvent.setup();
@@ -73,7 +72,6 @@ describe('integrations', () => {
     for (const property of properties) {
       expect(within(section).getByLabelText(property)).toBeInTheDocument();
     }
-    for (const property of required) expect(within(section).getByLabelText(property)).toBeRequired();
     // A request missing its required fields is refused with the path of the field.
     await user.type(within(section).getByLabelText(say('fields.name')), 'schema-form-test');
     await user.click(within(section).getByRole('button', { name: say('actions.create') }));

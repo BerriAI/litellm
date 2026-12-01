@@ -776,6 +776,7 @@ async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() 
                 writer: PLATFORM,
                 nobody: super::NOBODY,
                 accepted: &[StatusCode::CREATED],
+                refused: StatusCode::NOT_FOUND,
             },
         )
         .await;

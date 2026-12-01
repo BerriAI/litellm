@@ -2516,6 +2516,8 @@ async fn a_margin_and_an_org_override_price_a_containers_bound_and_settlement() 
             .await;
         env.rig.bump_org(org).await;
         env.rig.publish().await;
+        // A container is priced as the service `container` of its provider: the catalog's own key.
+        const CONTAINER_ENTRY: &str = "openai/container";
         let session_rates = |per_session: f64| {
             json!({
                 "input_cost_per_token": 0.0,
@@ -2525,9 +2527,9 @@ async fn a_margin_and_an_org_override_price_a_containers_bound_and_settlement() 
         };
         let mut content = price_content(
             Some((PROVIDER, "1", (offset_from_now(3600), None))),
-            Some((org, UPSTREAM_MODEL, session_rates(0.01))),
+            Some((org, CONTAINER_ENTRY, session_rates(0.01))),
         );
-        content["model_price_overrides"] = json!({ UPSTREAM_MODEL: session_rates(0.05) });
+        content["model_price_overrides"] = json!({ CONTAINER_ENTRY: session_rates(0.05) });
         env.rig.publish_price_content(content).await;
         let owner = env.owner().await;
         {

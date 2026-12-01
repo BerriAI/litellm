@@ -8,7 +8,7 @@ use litellm_app::license::LicenseHandle;
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{EventId, OrgId, TeamId, UserId};
 use litellm_infra_identity::Argon2Hasher;
-use litellm_infra_postgres::ids::from_uuid;
+use litellm_infra_postgres::ids::{from_uuid, to_uuid};
 use litellm_infra_postgres::logins::PgLoginRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
@@ -145,6 +145,18 @@ pub(crate) async fn seed(fx: &Fixture, server: &ServerProcess) -> String {
         membership(org_admin, None, Role::OrgAdmin),
     ] {
         tenancy.add_membership(&root, new).await.unwrap();
+    }
+    // A user's own MCP credentials belong to the organization they call home; an invitation or a
+    // sign-in sets it, so the seed sets it for the two users who hold a membership.
+    for user in [member, org_admin] {
+        sqlx::query!(
+            "UPDATE users SET home_org_id = $2 WHERE id = $1",
+            to_uuid(user.ulid()),
+            to_uuid(org.ulid())
+        )
+        .execute(pools.admin())
+        .await
+        .unwrap();
     }
     let seed: Value = json!({
         "base_url": server.base_url(),

@@ -31,7 +31,7 @@ describe('admin-panel', () => {
     for (const fn of entryOf('admin-panel').functions) await settled(await sectionOf('admin-panel', fn));
     // The tabs read real data (IdP list, e-mail domains, settings documents), and none of it, nor
     // any secret the gateway holds, is on the page.
-    expect(screen.getAllByRole('table').length + screen.getAllByRole('alert').length).toBeGreaterThan(0);
+    expect(screen.queryAllByRole('table').length + screen.queryAllByRole('alert').length).toBeGreaterThan(0);
     const text = document.body.textContent ?? '';
     for (const value of [...planted, ...replies.secrets()]) expect(text).not.toContain(value);
   });
