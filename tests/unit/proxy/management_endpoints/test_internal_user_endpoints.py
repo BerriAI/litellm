@@ -2196,6 +2196,33 @@ async def test_user_update_cannot_move_a_user_onto_another_users_email(
 
 
 @pytest.mark.asyncio
+async def test_user_update_by_email_alone_resolves_the_stored_row_case_insensitively(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    ann: Final = user_row("ann", "Ann@example.com")
+    table: Final = UserTable(ann)
+    prisma_client: Final = prisma_over(table)
+
+    async def update_data(user_id: str, data: Mapping[str, object], table_name: str) -> Mapping[str, object]:
+        return {"user_id": user_id, "data": await table.update({"user_id": user_id}, data)}
+
+    prisma_client.update_data = update_data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    result: Final = await _update_single_user_helper(
+        user_request=UpdateUserRequest(user_email="ann@example.com"),
+        user_api_key_dict=admin,
+    )
+    assert result["user_id"] == "ann"
+    assert table.row("ann").user_email == "ann@example.com"
+    assert len(table.rows) == 1
+
+
+@pytest.mark.asyncio
 async def test_check_duplicate_user_id(mocker):
     """
     Test that _check_duplicate_user_id detects duplicates and does not use case insensitive matching.
@@ -2666,7 +2693,7 @@ async def test_user_model_budget_update_by_email_refreshes_cached_user(mocker: M
     )
     prisma_client: Final = mocker.MagicMock()
     prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=saved_user)
-    prisma_client.get_data = mocker.AsyncMock(return_value=[saved_user])
+    prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=[saved_user])
     prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": saved_user.user_id, "data": saved_user})
     mocker.patch(
         "litellm.proxy.proxy_server.prisma_client", prisma_client
@@ -2709,7 +2736,7 @@ async def test_user_status_update_refreshes_cached_user(
     )
     prisma_client: Final = mocker.MagicMock()
     prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=saved_user)
-    prisma_client.get_data = mocker.AsyncMock(return_value=[saved_user])
+    prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=[saved_user])
     prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": saved_user.user_id, "data": saved_user})
     mocker.patch(
         "litellm.proxy.proxy_server.prisma_client", prisma_client
