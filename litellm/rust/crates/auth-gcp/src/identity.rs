@@ -336,27 +336,36 @@ struct SubjectTokenSource {
 
 #[derive(serde::Deserialize)]
 struct ExternalAccountSource {
+    #[serde(rename = "type")]
+    kind: Option<String>,
     credential_source: Option<SubjectTokenSource>,
 }
 
 #[derive(serde::Deserialize)]
 struct ImpersonatedSource {
+    #[serde(rename = "type")]
+    kind: Option<String>,
     source_credentials: Option<ExternalAccountSource>,
 }
 
 impl ExternalAccountSource {
+    /// An `external_account` the SDK builds, since it reads `credential_source` for no other type
     fn is_aws(&self) -> bool {
-        self.credential_source
-            .as_ref()
-            .is_some_and(|source| source.environment_id.is_some())
+        self.kind.as_deref() == Some("external_account")
+            && self
+                .credential_source
+                .as_ref()
+                .is_some_and(|source| source.environment_id.is_some())
     }
 }
 
 impl ImpersonatedSource {
     fn is_aws(&self) -> bool {
-        self.source_credentials
-            .as_ref()
-            .is_some_and(ExternalAccountSource::is_aws)
+        self.kind.as_deref() == Some("impersonated_service_account")
+            && self
+                .source_credentials
+                .as_ref()
+                .is_some_and(ExternalAccountSource::is_aws)
     }
 }
 
@@ -731,6 +740,42 @@ mod tests {
             )),
             false => assert!(loaded.is_ok()),
         }
+    }
+
+    #[rstest::rstest]
+    #[case::authorized_user(serde_json::json!({
+        "type": "authorized_user", "client_id": "user-client", "client_secret": "user-secret",
+        "refresh_token": "user-refresh", "credential_source": {"environment_id": "aws1"}
+    }))]
+    #[case::impersonated_authorized_user(serde_json::json!({
+        "type": "impersonated_service_account",
+        "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+        "credential_source": {"environment_id": "aws1"},
+        "source_credentials": {
+            "type": "authorized_user", "client_id": "user-client", "client_secret": "user-secret",
+            "refresh_token": "user-refresh", "credential_source": {"environment_id": "aws1"}
+        }
+    }))]
+    #[case::authorized_user_with_stray_source_credentials({
+        let mut account = serde_json::json!({
+            "type": "authorized_user", "client_id": "user-client", "client_secret": "user-secret",
+            "refresh_token": "user-refresh"
+        });
+        account["source_credentials"] = aws_sourced_external_account();
+        account
+    })]
+    #[tokio::test]
+    async fn both_builds_load_a_credential_whose_type_never_reads_credential_source(
+        #[case] configured: Value,
+    ) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let loaded = NativeProviderLoader
+            .load(CredentialSource::Trusted(SecretValue::new(
+                configured.to_string(),
+            )))
+            .await;
+
+        assert!(loaded.is_ok());
     }
 
     async fn trusted_load_error(configured: &str) -> String {
