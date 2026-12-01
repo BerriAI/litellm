@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::response::Response;
 use http::StatusCode;
-use litellm_app::agents::{AgentCalls, AgentChatRequest, AgentRequest};
+use litellm_app::agents::{AgentCalls, AgentRequest};
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
@@ -15,7 +15,7 @@ use ulid::Ulid;
 use url::Url;
 
 use super::A2aApi;
-use super::rpc::{render, render_chat};
+use super::rpc::render;
 use crate::auth::credentials;
 use crate::client_ip::request_context;
 use crate::error::ErrorProtocol;
@@ -148,45 +148,6 @@ where
     match finished {
         Ok(Ok(response)) => render(response, keepalive),
         Ok(Err(AppError::NotFound)) => not_found(),
-        Ok(Err(error)) | Err(error) => refused(error),
-    }
-}
-
-pub(super) async fn chat<A, S>(State(api): State<Arc<A2aApi<A, S>>>, req: Request) -> Response
-where
-    A: ApiAuthentication + 'static,
-    S: AgentCalls,
-{
-    let (parts, body) = req.into_parts();
-    let principal = match authenticate(&api, &parts).await {
-        Ok(principal) => principal,
-        Err(error) => return refused(error),
-    };
-    let limit = api.max_body_bytes;
-    let Ok(body) = axum::body::to_bytes(body, limit).await else {
-        return refused(AppError::PayloadTooLarge { limit_bytes: limit });
-    };
-    let Ok(chat) = serde_json::from_slice::<litellm_protocol::chat::Request>(&body) else {
-        return refused(AppError::InvalidRequest {
-            reason: "the body is not a chat completion request".to_owned(),
-        });
-    };
-    let cancel = api.shutdown.child_token();
-    let client_gone = cancel.clone().drop_guard();
-    let request = AgentChatRequest {
-        request: chat,
-        headers: headers_of(&parts),
-        request_id: RequestId::from_ulid(Ulid::new()),
-        cancel,
-    };
-    let service = Arc::clone(&api.service);
-    let finished = detached(&api.tasks, async move {
-        service.chat(&principal, request).await
-    })
-    .await;
-    drop(client_gone.disarm());
-    match finished {
-        Ok(Ok(response)) => render_chat(response),
         Ok(Err(error)) | Err(error) => refused(error),
     }
 }

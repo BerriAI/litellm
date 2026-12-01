@@ -1189,7 +1189,7 @@ gigachat 来自仓库当前 Python 实现（gigachat/chat/transformation.py、au
 
 `a2a` 适配器（`infra-providers-agents::a2a`）来自仓库当前 Python 实现（`litellm/llms/a2a/chat/transformation.py`、`common_utils.py`、`chat/streaming_iterator.py`），没有对任何真实 A2A agent 的核对，只有本地 `RecordingServer` 回放自写的应答。线上方法名是 `message/send` 与 `message/stream`（A2A 0.3，与 Python 一致，`SendMessage` 只作网关自己 A2A 路由的入站别名）。缺实机的分支：真实 agent 对 `configuration.blocking` 的处理（有的 agent 忽略它而先回 `submitted` 任务，此时取不到文本，调用以空文本完成），`message/stream` 的真实事件序列（`status-update` 的 `final` 位与 `artifact-update` 的拼接方式），`input-required` 与 `auth-required` 状态下的行为（适配器把它们当作未结束，流在其后断开按截断处理），以及带内联图片的 file part 是否被各 agent 接受。缺的是一个可调用的 A2A agent 端点，不需要云账号。
 
-`model=a2a/<agent>` 入口（`app::agents::call::AgentCaller::chat`，路由 `POST /a2a-chat/v1/chat/completions`）同样只经本地回放验证。共享的 `/v1/chat/completions` 路由只解析模型组，没有接入该前缀，所以普通聊天路由上的 `a2a/<agent>` 仍是 `model_not_found`，需要把前缀识别接到调用管道的模型解析点（与 UD-44、UD-36 同改 `inference/` 下的文件，另行排期）。
+`model=a2a/<agent>` 入口（`app::agents::call::AgentCaller::chat`，由共享的 `/v1/chat/completions` 在 `Edge.agents` 装配时接入）同样只经本地回放验证。
 
 ## 92. P11 Task 27 vsix 打包登记（2026-12-01）
 

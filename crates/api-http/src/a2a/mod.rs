@@ -3,7 +3,7 @@
 //! caller; the agent behind a path the caller may not reach does not exist for it.
 
 mod routes;
-mod rpc;
+pub(crate) mod rpc;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,10 +39,6 @@ const CARD_PATHS: [&str; 2] = [
     "/a2a/{agent}/.well-known/agent-card.json",
     "/a2a/{agent}/.well-known/agent.json",
 ];
-/// A chat completion request whose `model` is `a2a/<agent>`: it enters the agent path (the same
-/// lookup, authorization, admission and settlement as `message/send`). The shared `/v1/chat/completions`
-/// route resolves model groups only and does not carry it.
-const CHAT_PATH: &str = "/a2a-chat/v1/chat/completions";
 const INVOKE_PATHS: [&str; 3] = [
     "/a2a/{agent}",
     "/a2a/{agent}/message/send",
@@ -62,6 +58,5 @@ where
         .fold(router, |router, path| {
             router.route(path, post(routes::invoke::<A, S>))
         })
-        .route(CHAT_PATH, post(routes::chat::<A, S>))
         .with_state(Arc::new(api))
 }
