@@ -11,7 +11,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
+use futures_util::stream::BoxStream;
 use jiff::Timestamp;
 use litellm_domain::billing::SettlementBasis;
 use litellm_domain::cost::apply::PricingContext;
@@ -31,15 +34,18 @@ use litellm_ports::async_jobs::AsyncJobRow;
 use litellm_ports::clock::Clock;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
-    Call, CancelAck, DeploymentView, FamilyPorts, JobPoll, ProviderId, ProviderJobRef,
-    ProviderRegistry, ProviderResourceRef, UpstreamError, upstream_model_of,
+    Call, CancelAck, DeploymentView, FamilyPorts, JobPoll, Outcome, Protocol, ProviderId,
+    ProviderJobRef, ProviderRegistry, ProviderResourceRef, StreamItem, UpstreamError,
+    upstream_model_of,
 };
 use litellm_protocol::assistants::RunStage;
 use litellm_protocol::evals::RunPhase;
 use litellm_protocol::interactions::InteractionStage;
-use litellm_protocol::{Extra, Nullable, assistants, evals, interactions};
+use litellm_protocol::{Extra, Nullable, assistants, evals, interactions, sse};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use super::async_jobs::{
     AsyncJobService, Awaiting, ChildOf, Continuation, Finalized, JobAdmission, JobCreate,
@@ -50,11 +56,13 @@ use crate::auth::Principal;
 use crate::catalog::lookup;
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::error::AppError;
-use crate::inference::reject_interaction_pointers;
-use crate::resources::ManagedResourceService;
+use crate::inference::{
+    DONE_FRAME, RunShown, RunStart, post_commit_error_frames, reject_interaction_pointers,
+};
 use crate::resources::files::{base_url, gateway_fault, view_of};
 use crate::resources::misc::{ASSISTANT, EVAL, EVAL_RUN, THREAD, references, rewritten};
-use crate::router::group_deployments;
+use crate::resources::{ManagedResourceService, ResourceRefSet};
+use crate::router::{group_deployments, group_row};
 
 const FILE: &str = "file";
 const BYTES_PER_TOKEN_FLOOR: u64 = 1;
@@ -561,6 +569,10 @@ impl EvalRunsService {
     }
 }
 
+/// The events of a streamed run as the provider sends them.
+pub(crate) type ProviderEvents =
+    BoxStream<'static, Result<StreamItem<assistants::RunEvent>, UpstreamError>>;
+
 /// How a run call reaches the provider: a new run, or the continuation of one that stopped for
 /// tool outputs.
 pub enum RunCreate {
@@ -597,6 +609,30 @@ impl AssistantsRunsEndpoint {
 
     fn serves(&self, row: &DeploymentRow) -> bool {
         self.up.serves(row, |f| f.assistants.is_some())
+    }
+
+    /// Opens the stream of a run that goes on with the client's tool outputs. Nothing is sent
+    /// before the returned future is awaited.
+    pub(crate) fn open_stream<'a>(
+        &'a self,
+        target: &'a JobTarget<'a>,
+        thread: &'a ProviderResourceRef,
+        run: &'a ProviderJobRef,
+        body: assistants::SubmitToolOutputsRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ProviderEvents, UpstreamError>> {
+        Box::pin(async move {
+            let port = self.up.port(target.deployment, |f| f.assistants.as_ref())?;
+            let base = base_url(target.deployment)?;
+            let view = view_of(target.deployment, &base);
+            let span = tracing::info_span!("provider.assistants.stream", deployment = %target.deployment.id);
+            let mut call = self.up.call(body, target, &view, &span);
+            call.cancel = cancel;
+            match port.stream_tool_outputs(thread, run, call).await? {
+                Outcome::Stream(events) => Ok(events),
+                Outcome::Complete(..) => Err(gateway_fault(UpstreamErrorClass::Server)),
+            }
+        })
     }
 }
 
@@ -794,7 +830,16 @@ const RUN_FIELDS: [&str; 19] = [
     "response_format",
 ];
 
-fn run_view(row: &AsyncJobRow, live: Option<&assistants::Run>) -> assistants::Run {
+/// A run as a client sees it: the ids the gateway gave, and of what the provider reports only the
+/// fields that carry no provider id. `live` is what the provider says now; without it the run is
+/// shown as created at `created_at`.
+pub(crate) fn shown_run(
+    id: String,
+    status: String,
+    (thread, assistant): (Option<String>, Option<String>),
+    live: Option<&assistants::Run>,
+    created_at: i64,
+) -> assistants::Run {
     let mut extra = Extra::new();
     match live {
         Some(run) => {
@@ -811,25 +856,38 @@ fn run_view(row: &AsyncJobRow, live: Option<&assistants::Run>) -> assistants::Ru
             }
         }
         None => {
-            extra.insert("created_at".to_owned(), json!(row.created_at.as_second()));
+            extra.insert("created_at".to_owned(), json!(created_at));
         }
     }
     assistants::Run {
-        id: row.job.to_string(),
-        status: status_label(live.map(|run| run.status.as_str()), row),
+        id,
+        status,
         object: Some("thread.run".to_owned()),
-        thread_id: meta_text(row, "thread").map(str::to_owned),
-        assistant_id: meta_text(row, "assistant").map(str::to_owned),
+        thread_id: thread,
+        assistant_id: assistant,
         usage: live.map_or(Nullable::Null, |run| run.usage.clone()),
         required_action: live.map_or(Nullable::Null, |run| run.required_action.clone()),
         extra,
     }
 }
 
+fn run_view(row: &AsyncJobRow, live: Option<&assistants::Run>) -> assistants::Run {
+    shown_run(
+        row.job.to_string(),
+        status_label(live.map(|run| run.status.as_str()), row),
+        (
+            meta_text(row, "thread").map(str::to_owned),
+            meta_text(row, "assistant").map(str::to_owned),
+        ),
+        live,
+        row.created_at.as_second(),
+    )
+}
+
 const TOOL_OUTPUT_KEYS: [&str; 2] = ["tool_call_id", "output"];
 
 fn check_tool_outputs(body: &assistants::SubmitToolOutputsRequest) -> Result<(), AppError> {
-    if !body.extra.is_empty() || body.stream == Some(true) {
+    if !body.extra.is_empty() {
         return Err(invalid("the request has a field tool outputs do not take"));
     }
     let well_formed = body.tool_outputs.iter().all(|item| {
@@ -845,6 +903,88 @@ fn check_tool_outputs(body: &assistants::SubmitToolOutputsRequest) -> Result<(),
         ));
     }
     Ok(())
+}
+
+/// The upper bound of one phase of a run on `deployment` (§8.18.6.8 item 3): the context capacity
+/// of its model as input and `max_completion` as output, with that input and output as the token
+/// reservation. A model whose capacity the catalog does not give, or a run without an output cap,
+/// cannot be bounded.
+pub(crate) fn run_bound(
+    snapshot: &Snapshot,
+    deployment: &DeploymentRow,
+    max_completion: Option<u64>,
+    version: PriceVersion,
+    now: Timestamp,
+) -> (Result<UpperBound, Unboundable>, u64, u64) {
+    let input = catalog_caps(snapshot, deployment, &deployment.upstream_model)
+        .and_then(|caps| caps.max_input_tokens);
+    let bound = match (input, max_completion) {
+        (Some(input), Some(output)) => token_bound(
+            snapshot,
+            deployment,
+            &deployment.upstream_model,
+            input,
+            output,
+            version,
+            now,
+        ),
+        (None, _) => Err(Unboundable {
+            unit: "input_uncached",
+            reason: "context_capacity_missing",
+        }),
+        (_, None) => Err(Unboundable {
+            unit: "output_text",
+            reason: "max_completion_tokens_missing",
+        }),
+    };
+    (bound, input.unwrap_or(0), max_completion.unwrap_or(0))
+}
+
+/// What a run names, resolved and authorized for its caller: the refs of its thread, assistant and
+/// files, the assistant's id as the client wrote it and the groups the assistant is placed in.
+/// Everything the caller may not see is one `NotFound`, as if it did not exist.
+pub(crate) struct RunRefs {
+    pub refs: ResourceRefSet,
+    pub assistant: String,
+    pub placement: Vec<ModelGroupId>,
+}
+
+pub(crate) async fn run_refs(
+    resources: &ManagedResourceService,
+    principal: &Principal,
+    thread_raw: &str,
+    body: &assistants::CreateRunRequest,
+) -> Result<RunRefs, AppError> {
+    if body.thread.is_some() {
+        return Err(invalid("a run is started on a thread that already exists"));
+    }
+    let assistant_raw = body.assistant_id.clone();
+    let mut ids = vec![thread_raw.to_owned()];
+    ids.extend(references(body)?);
+    let refs = resources.resolve_refs(&ids, principal).await?;
+    let kind_of = |raw: &str| {
+        let id = ManagedId::parse(raw).ok()?;
+        refs.refs()
+            .iter()
+            .find(|found| found.id == id)
+            .map(|found| found.kind.as_str())
+    };
+    if kind_of(thread_raw) != Some(THREAD) || kind_of(&assistant_raw) != Some(ASSISTANT) {
+        return Err(AppError::NotFound);
+    }
+    if refs
+        .refs()
+        .iter()
+        .any(|found| !matches!(found.kind.as_str(), THREAD | ASSISTANT | FILE))
+    {
+        return Err(AppError::NotFound);
+    }
+    let assistant = resources.get(&assistant_raw, principal).await?;
+    Ok(RunRefs {
+        refs,
+        assistant: assistant_raw,
+        placement: assistant.placement,
+    })
 }
 
 pub struct AssistantsRunsService {
@@ -879,28 +1019,13 @@ impl AssistantsRunsService {
         max_completion: Option<u64>,
         version: PriceVersion,
     ) -> (Result<UpperBound, Unboundable>, u64, u64) {
-        let input = catalog_caps(snapshot, deployment, &deployment.upstream_model)
-            .and_then(|caps| caps.max_input_tokens);
-        let bound = match (input, max_completion) {
-            (Some(input), Some(output)) => token_bound(
-                snapshot,
-                deployment,
-                &deployment.upstream_model,
-                input,
-                output,
-                version,
-                self.clock.now(),
-            ),
-            (None, _) => Err(Unboundable {
-                unit: "input_uncached",
-                reason: "context_capacity_missing",
-            }),
-            (_, None) => Err(Unboundable {
-                unit: "output_text",
-                reason: "max_completion_tokens_missing",
-            }),
-        };
-        (bound, input.unwrap_or(0), max_completion.unwrap_or(0))
+        run_bound(
+            snapshot,
+            deployment,
+            max_completion,
+            version,
+            self.clock.now(),
+        )
     }
 
     /// Starts a run of an assistant on a thread (`POST /v1/threads/{id}/runs`).
@@ -912,36 +1037,17 @@ impl AssistantsRunsService {
         body: assistants::CreateRunRequest,
     ) -> Result<assistants::Run, AppError> {
         if body.stream == Some(true) {
-            return Err(invalid("streaming runs are not supported"));
+            return Err(invalid(
+                "a streamed run is started through the call route, not as a job",
+            ));
         }
-        if body.thread.is_some() {
-            return Err(invalid("a run is started on a thread that already exists"));
-        }
-        let assistant_raw = body.assistant_id.clone();
-        let mut ids = vec![thread_raw.to_owned()];
-        ids.extend(references(&body)?);
-        let refs = self.resources.resolve_refs(&ids, principal).await?;
-        let kind_of = |raw: &str| {
-            let id = ManagedId::parse(raw).ok()?;
-            refs.refs()
-                .iter()
-                .find(|found| found.id == id)
-                .map(|found| found.kind.as_str())
-        };
-        if kind_of(thread_raw) != Some(THREAD) || kind_of(&assistant_raw) != Some(ASSISTANT) {
-            return Err(AppError::NotFound);
-        }
-        if refs
-            .refs()
-            .iter()
-            .any(|found| !matches!(found.kind.as_str(), THREAD | ASSISTANT | FILE))
-        {
-            return Err(AppError::NotFound);
-        }
-        let assistant = self.resources.get(&assistant_raw, principal).await?;
+        let RunRefs {
+            refs,
+            assistant: assistant_raw,
+            placement,
+        } = run_refs(&self.resources, principal, thread_raw, &body).await?;
         let snapshot = self.snapshot.load();
-        let deployment = assistant
-            .placement
+        let deployment = placement
             .iter()
             .flat_map(|group| group_deployments(&snapshot, principal, *group))
             .find(|d| refs.allows(d.id) && self.endpoint.serves(d))
@@ -1048,36 +1154,20 @@ impl AssistantsRunsService {
         run_raw: &str,
         body: assistants::SubmitToolOutputsRequest,
     ) -> Result<assistants::Run, AppError> {
-        check_tool_outputs(&body)?;
-        let (row, open) = self
-            .jobs
-            .opened(JobKind::AssistantsRun, run_raw, principal)
-            .await?;
-        Self::on_thread(&row, thread_raw)?;
-        match row.state {
-            AsyncJobState::AwaitingInput => {}
-            state if running_states(state) => return Err(AppError::ResourceNotReady),
-            _ => return Err(invalid("the run is not waiting for tool outputs")),
+        if body.stream == Some(true) {
+            return Err(invalid(
+                "a streamed continuation is opened through submit_tool_outputs_stream",
+            ));
         }
-        let run = self.resources.get(run_raw, principal).await?;
-        let group = run.placement.first().copied().ok_or(AppError::NotFound)?;
-        let snapshot = self.snapshot.load();
-        authorize_deployment(&snapshot, principal, group, open.deployment.id)?;
-        let refs = self
-            .resources
-            .resolve_refs(&[thread_raw.to_owned()], principal)
+        let waiting = self
+            .waiting_run(principal, thread_raw, run_raw, &body)
             .await?;
-        let provider_thread = refs
-            .rewriter_for(open.deployment.id)
-            .to_provider(thread_raw)
-            .map_err(|_| AppError::NotFound)?
-            .clone();
-        let version = current_price_version(&snapshot)?;
-        let max_completion = open
-            .metadata
-            .get("max_completion_tokens")
-            .and_then(Value::as_u64);
-        let (phase, _, _) = self.bound(&snapshot, &open.deployment, max_completion, version);
+        let Waiting {
+            row,
+            open,
+            thread: provider_thread,
+            phase,
+        } = waiting;
         let created = RunCreate::Continue {
             thread: provider_thread,
             run: open.reference.clone(),
@@ -1098,7 +1188,242 @@ impl AssistantsRunsService {
         let resumed = self.jobs.get(&*self.endpoint, run_raw, principal).await?;
         Ok(run_view(&resumed.row, resumed.live.as_ref()))
     }
+
+    /// The run that waits for the answer, and what the answer is bounded and sent with: the checks
+    /// both ways of answering share (the shape of the answer, the run's owner and state, the
+    /// deployment, the thread of that deployment and the bound of the next phase).
+    async fn waiting_run(
+        &self,
+        principal: &Principal,
+        thread_raw: &str,
+        run_raw: &str,
+        body: &assistants::SubmitToolOutputsRequest,
+    ) -> Result<Waiting, AppError> {
+        check_tool_outputs(body)?;
+        let (row, open) = self
+            .jobs
+            .opened(JobKind::AssistantsRun, run_raw, principal)
+            .await?;
+        Self::on_thread(&row, thread_raw)?;
+        match row.state {
+            AsyncJobState::AwaitingInput => {}
+            state if running_states(state) => return Err(AppError::ResourceNotReady),
+            _ => return Err(invalid("the run is not waiting for tool outputs")),
+        }
+        let run = self.resources.get(run_raw, principal).await?;
+        let group = run.placement.first().copied().ok_or(AppError::NotFound)?;
+        let snapshot = self.snapshot.load();
+        authorize_deployment(&snapshot, principal, group, open.deployment.id)?;
+        let refs = self
+            .resources
+            .resolve_refs(&[thread_raw.to_owned()], principal)
+            .await?;
+        let thread = refs
+            .rewriter_for(open.deployment.id)
+            .to_provider(thread_raw)
+            .map_err(|_| AppError::NotFound)?
+            .clone();
+        let version = current_price_version(&snapshot)?;
+        let max_completion = open
+            .metadata
+            .get("max_completion_tokens")
+            .and_then(Value::as_u64);
+        let (phase, _, _) = self.bound(&snapshot, &open.deployment, max_completion, version);
+        Ok(Waiting {
+            row,
+            open,
+            thread,
+            phase,
+        })
+    }
+
+    /// The call a streamed run is (`POST /v1/threads/{id}/runs` with `stream=true`): the thread and
+    /// the body the client sent, with the group its assistant is placed in on a deployment that
+    /// holds the thread too. Everything is judged again by the pipeline's `prepare`; this only
+    /// chooses the group the pipeline routes in.
+    pub async fn stream_start(
+        &self,
+        principal: &Principal,
+        thread_raw: &str,
+        body: assistants::CreateRunRequest,
+    ) -> Result<RunStart, AppError> {
+        let RunRefs {
+            refs, placement, ..
+        } = run_refs(&self.resources, principal, thread_raw, &body).await?;
+        let snapshot = self.snapshot.load();
+        let group = placement
+            .iter()
+            .copied()
+            .find(|group| {
+                group_deployments(&snapshot, principal, *group)
+                    .iter()
+                    .any(|d| refs.allows(d.id) && self.endpoint.serves(d))
+            })
+            .ok_or_else(|| {
+                invalid("the thread and the assistant are not on the same deployment")
+            })?;
+        let model = group_row(&snapshot, principal, group)
+            .map(|row| row.name.clone())
+            .ok_or(AppError::NotFound)?;
+        Ok(RunStart {
+            model,
+            thread: thread_raw.to_owned(),
+            body,
+        })
+    }
+
+    /// Answers the tool calls of a run that stopped and streams its continuation
+    /// (`POST /v1/threads/{id}/runs/{run}/submit_tool_outputs` with `stream=true`). The run is
+    /// still one operation: the bound of the next phase is held before the provider hears of the
+    /// answer, as for the plain answer, and the poller settles the run when its stream is over.
+    /// The continuation is not a call of the pipeline, which would admit a second operation.
+    pub async fn submit_tool_outputs_stream(
+        &self,
+        principal: &Principal,
+        thread_raw: &str,
+        run_raw: &str,
+        body: assistants::SubmitToolOutputsRequest,
+    ) -> Result<ContinuedRun, AppError> {
+        if body.stream != Some(true) {
+            return Err(invalid("a continuation that is not streamed is a job"));
+        }
+        let Waiting {
+            row,
+            open,
+            thread,
+            phase,
+        } = self
+            .waiting_run(principal, thread_raw, run_raw, &body)
+            .await?;
+        let cancel = CancellationToken::new();
+        let target = open.target();
+        let opened =
+            self.endpoint
+                .open_stream(&target, &thread, &open.reference, body, cancel.clone());
+        let events = self
+            .jobs
+            .continue_with(principal, &row, phase, opened)
+            .await?;
+        Ok(ContinuedRun {
+            events,
+            cancel,
+            shown: RunShown::new(
+                &row.job,
+                thread_raw,
+                meta_text(&row, "assistant").unwrap_or_default(),
+            ),
+        })
+    }
+
+    /// The frames of a continued run's stream. The task that carries them runs on `tasks`, so that
+    /// shutdown waits for it; a client that leaves cancels the upstream stream and the run (the
+    /// poller then settles what the run used), and an upstream that fails ends the stream with the
+    /// protocol's error event.
+    pub fn serve_continued(
+        self: &Arc<Self>,
+        tasks: &TaskTracker,
+        principal: Arc<Principal>,
+        (thread_raw, run_raw): (String, String),
+        run: ContinuedRun,
+    ) -> BoxStream<'static, Bytes> {
+        let (tx, rx) = mpsc::channel(CONTINUED_BACKLOG);
+        let service = Arc::clone(self);
+        tasks.spawn(async move {
+            service
+                .carry_continued(&principal, (&thread_raw, &run_raw), run, tx)
+                .await;
+        });
+        futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|frame| (frame, rx))
+        })
+        .boxed()
+    }
+
+    async fn carry_continued(
+        &self,
+        principal: &Principal,
+        (thread_raw, run_raw): (&str, &str),
+        mut run: ContinuedRun,
+        tx: mpsc::Sender<Bytes>,
+    ) {
+        loop {
+            let item = tokio::select! {
+                biased;
+                () = tx.closed() => {
+                    self.cut_continued(principal, thread_raw, run_raw, &run.cancel)
+                        .await;
+                    return;
+                }
+                item = run.events.next() => item,
+            };
+            let (frames, over) = match item {
+                Some(Ok(StreamItem::Event(mut event))) => {
+                    run.shown.restamp(&mut event);
+                    match sse::encode_event(Some(event.event.as_str()), &event.data.to_string()) {
+                        Ok(frame) => (vec![frame], false),
+                        Err(_) => (
+                            post_commit_error_frames(
+                                Protocol::AssistantsRuns,
+                                &AppError::Internal("chunk framing"),
+                            ),
+                            true,
+                        ),
+                    }
+                }
+                Some(Ok(StreamItem::Usage(_))) => continue,
+                Some(Err(error)) => (
+                    post_commit_error_frames(Protocol::AssistantsRuns, &AppError::Upstream(error)),
+                    true,
+                ),
+                None => (vec![Bytes::from_static(DONE_FRAME)], true),
+            };
+            for frame in frames {
+                if tx.send(frame).await.is_err() {
+                    self.cut_continued(principal, thread_raw, run_raw, &run.cancel)
+                        .await;
+                    return;
+                }
+            }
+            if over {
+                return;
+            }
+        }
+    }
+
+    /// The client of a continued stream left: the upstream stream is dropped and the run is asked
+    /// to stop, which the poller settles (`cancelling`).
+    async fn cut_continued(
+        &self,
+        principal: &Principal,
+        thread_raw: &str,
+        run_raw: &str,
+        cancel: &CancellationToken,
+    ) {
+        cancel.cancel();
+        if let Err(error) = self.cancel(principal, thread_raw, run_raw).await {
+            tracing::warn!(event = "continued_run_cancel_failed", %error);
+        }
+    }
 }
+
+/// The run that waits for tool outputs and what its answer is sent with.
+struct Waiting {
+    row: AsyncJobRow,
+    open: super::async_jobs::OpenJob,
+    thread: ProviderResourceRef,
+    phase: Result<UpperBound, Unboundable>,
+}
+
+/// The events of a continued run and what turns them into the client's.
+pub struct ContinuedRun {
+    events: BoxStream<'static, Result<StreamItem<assistants::RunEvent>, UpstreamError>>,
+    cancel: CancellationToken,
+    shown: RunShown,
+}
+
+/// How many frames may wait for a slow client of a continued run before the upstream is no longer
+/// read.
+const CONTINUED_BACKLOG: usize = 32;
 
 /// A background interaction's request as the provider is to see it.
 pub struct InteractionCreate {

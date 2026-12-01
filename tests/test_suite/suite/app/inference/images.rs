@@ -758,6 +758,7 @@ pub(crate) fn config() -> litellm_app::inference::InferenceConfig {
         stream_write_timeout: Duration::from_secs(5),
         embeddings_max_inputs: 2048,
         part_concurrency: std::num::NonZeroUsize::MIN,
+        part_buffer: std::num::NonZeroUsize::MIN,
         settle_retries: 3,
     }
 }
