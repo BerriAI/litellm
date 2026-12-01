@@ -2570,6 +2570,28 @@ impl Rig {
 }
 
 impl Rig {
+    /// The secret of a new inference key whose route ACL is exactly `routes`.
+    pub(crate) async fn routed_key(&mut self, idem: &str, routes: &[&str]) -> SecretValue {
+        use litellm_app::admin::keys::OwnerRef;
+
+        use crate::app::keys::{body, request};
+
+        let fx = &self.stack.fx;
+        let issuing = litellm_app::admin::keys::KeyRequest {
+            allowed_routes: Some(routes.iter().map(|route| (*route).to_owned()).collect()),
+            ..request(fx.team, OwnerRef::User(fx.owner))
+        };
+        let issued = fx
+            .keys
+            .create(&fx.admin, issuing, idem, &body(idem))
+            .await
+            .unwrap();
+        self.publish().await;
+        issued.secret
+    }
+}
+
+impl Rig {
     /// The secret of a new key issued with a harness session. With `confined` it carries the route
     /// ACL the session service gives it; without, only its kind says what it may call.
     pub(crate) async fn session_key(&mut self, idem: &str, confined: bool) -> SecretValue {

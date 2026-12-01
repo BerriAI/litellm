@@ -66,6 +66,7 @@ const X_REQUEST_ID: &str = "x-request-id";
 const TRACEPARENT: &str = "traceparent";
 const TRACESTATE: &str = "tracestate";
 const EVENT_LOGGING_PATH: &str = "/api/event_logging/batch";
+const CHAT_PATH: &str = "/v1/chat/completions";
 const MODELS_PATH: &str = "/v1/models";
 const MODEL_PATH: &str = "/v1/models/{id}";
 const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
@@ -201,8 +202,8 @@ pub fn router<A: ApiAuthentication + 'static>(
     });
     Router::new()
         .route(
-            "/v1/chat/completions",
-            call_route::<ChatEndpoint, A>(ErrorProtocol::OpenAi, "/v1/chat/completions"),
+            CHAT_PATH,
+            call_route::<ChatEndpoint, A>(ErrorProtocol::OpenAi, CHAT_PATH),
         )
         .route(
             "/v1/completions",
@@ -747,7 +748,6 @@ async fn serve<E: CallEndpoint, A: ApiAuthentication + 'static>(
 /// What the edge hands a pipeline once the request is admitted to the instance: the call, the
 /// slot that counts it as in flight, and the guard that cancels it when the client goes away.
 struct Arrival {
-    principal: Arc<Principal>,
     inbound: Inbound,
     in_flight: InFlightGuard,
     client_gone: DropGuard,
@@ -766,8 +766,7 @@ async fn arrive<A: ApiAuthentication + 'static>(
     let in_flight = http.edge.drain.enter().ok_or(AppError::ShuttingDown)?;
     let creds = credentials(&parts.headers)?.ok_or(AppError::Auth(AuthError::Unauthenticated))?;
     let ctx = http.context(parts, route.pattern)?;
-    let principal = http
-        .svc
+    http.svc
         .auth
         .authenticate_inference(Some(&creds), &ctx)
         .await?;
@@ -789,7 +788,6 @@ async fn arrive<A: ApiAuthentication + 'static>(
     let cancel = http.edge.shutdown.child_token();
     let client_gone = cancel.clone().drop_guard();
     Ok(Arrival {
-        principal,
         inbound: Inbound {
             creds: Some(creds),
             ctx,
@@ -840,9 +838,18 @@ fn chat_for_agent<E: CallEndpoint>(body: &[u8]) -> bool {
 async fn chat_agent<A: ApiAuthentication + 'static>(
     http: &Arc<Http<A>>,
     agents: &Arc<dyn AgentChatEntry>,
-    principal: Arc<Principal>,
+    parts: &Parts,
     inbound: Inbound,
 ) -> Result<AgentChatResponse, AppError> {
+    // The call is a call to an agent, so it is admitted as one: the key's route allowlist, the
+    // admin-only routes and the harness rule are judged against the A2A route again, exactly as the
+    // `/a2a` routes do, and a refusal is the same refusal.
+    let ctx = http.context(parts, crate::a2a::ROUTE)?;
+    let principal = http
+        .svc
+        .auth
+        .authenticate_inference(inbound.creds.as_ref(), &ctx)
+        .await?;
     let request = serde_json::from_slice::<chat::Request>(&inbound.body).map_err(|_| {
         AppError::InvalidRequest {
             reason: "the body is not a chat completion request".to_owned(),
@@ -869,8 +876,8 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
     parts: &Parts,
     body: Body,
 ) -> Response {
+    let bound = path_model.is_some();
     let Arrival {
-        principal,
         inbound,
         in_flight,
         client_gone,
@@ -882,9 +889,9 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
         .edge
         .agents
         .as_ref()
-        .filter(|_| chat_for_agent::<E>(&inbound.body))
+        .filter(|_| route.pattern == CHAT_PATH && !bound && chat_for_agent::<E>(&inbound.body))
     {
-        let finished = chat_agent(http, agents, principal, inbound).await;
+        let finished = chat_agent(http, agents, parts, inbound).await;
         drop(client_gone.disarm());
         drop(in_flight);
         return match finished {
@@ -999,7 +1006,6 @@ async fn count<A: ApiAuthentication + 'static>(
         inbound,
         in_flight,
         client_gone,
-        ..
     } = match arrive(http, &entry, route, binding, parts, body).await {
         Ok(arrival) => arrival,
         Err(error) => return fail(&error, route.protocol),
@@ -1204,7 +1210,6 @@ async fn utils_supported_params<A: ApiAuthentication + 'static>(
             inbound,
             in_flight: _in_flight,
             client_gone,
-            ..
         } = match arrive(http, &entry, route, None, parts, body).await {
             Ok(arrival) => arrival,
             Err(error) => return fail(&error, route.protocol),
@@ -1247,7 +1252,6 @@ async fn utils_transform_request<A: ApiAuthentication + 'static>(
             inbound,
             in_flight: _in_flight,
             client_gone,
-            ..
         } = match arrive(http, &entry, route, None, parts, body).await {
             Ok(arrival) => arrival,
             Err(error) => return fail(&error, route.protocol),
