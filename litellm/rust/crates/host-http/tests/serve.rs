@@ -70,7 +70,7 @@ impl ResponseEncoder for Adapter {
     }
 }
 
-impl litellm_host_native::services::HostCallHandler<TestProtocol> for Adapter {
+impl litellm_host_rust::services::HostCallHandler<TestProtocol> for Adapter {
     async fn handle_host_call(&self, reply: Reply<&'static str>) -> Result<(), TestError> {
         if self.0 == Rejection::Custom {
             return Err(TestError::Adapter);
@@ -211,6 +211,7 @@ async fn projection_custom_operations_and_hooks_feed_the_http_response(intercept
                         optional_params: json!({}),
                         secret_fields: Vec::new(),
                         api_key: None,
+                        host_transport: false,
                     },
                 )
                 .await?;
@@ -515,6 +516,7 @@ async fn hook_rejection_stops_execution_and_is_reported_once(
                             optional_params: json!({}),
                             secret_fields: Vec::new(),
                             api_key: None,
+                            host_transport: false,
                         },
                     )
                     .await?;
@@ -629,6 +631,7 @@ async fn unary_calls_use_into_response_after_hooks_and_before_success(intercepto
                         optional_params: json!({}),
                         secret_fields: Vec::new(),
                         api_key: None,
+                        host_transport: false,
                     },
                 )
                 .await?;
@@ -778,7 +781,7 @@ impl ResponseEncoder for CustomUnaryAdapter {
 
 struct Credentials(bool);
 
-impl litellm_host_native::services::HostCallHandler<CustomUnaryProtocol> for Credentials {
+impl litellm_host_rust::services::HostCallHandler<CustomUnaryProtocol> for Credentials {
     async fn handle_host_call(&self, reply: Reply<&'static str>) -> Result<(), TestError> {
         if self.0 {
             return Err(TestError::Adapter);

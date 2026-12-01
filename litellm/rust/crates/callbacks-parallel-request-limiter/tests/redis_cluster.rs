@@ -329,7 +329,7 @@ async fn a_team_tpm_reservation_is_shared_across_pods(#[future(awt)] cluster: Re
 }
 
 #[rstest]
-#[case::plain_pipeline(false)]
+#[case::immediate(false)]
 #[case::post_call_batch(true)]
 #[tokio::test]
 async fn team_tokens_settled_on_one_pod_count_on_another(
@@ -348,20 +348,16 @@ async fn team_tokens_settled_on_one_pod_count_on_another(
         )
     });
 
-    if post_call {
-        first
-            .increment_with_ttl_preservation(
-                &usage,
-                Ctx {
-                    request: Some(&request),
-                    ..ctx(true)
-                },
-            )
-            .await;
-        request.flush_post().await;
-    } else {
-        first.increment_many(&usage).await;
-    }
+    first
+        .increment_with_ttl_preservation(
+            &usage,
+            Ctx {
+                request: post_call.then_some(&request),
+                ..ctx(true)
+            },
+        )
+        .await;
+    request.flush_post().await;
 
     litellm_redis_testing::eventually(async || {
         (reserve_tokens(&second, &key_and_team_tpm("key-2"), 20).await == Code::OverLimit)

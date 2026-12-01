@@ -7,7 +7,7 @@ use litellm_llms_types::{
             MessagesOptionalParams, MessagesRequest, OutputConfig, ThinkingConfig, ThinkingDisplay,
         },
     },
-    recognized::Recognized,
+    recognized::{Recognized, is_one, python_str},
 };
 use litellm_python_compat::{
     BigInt, Value as PythonValue,
@@ -15,11 +15,11 @@ use litellm_python_compat::{
     number,
     repr::repr,
     reprlib::reprlib,
+    scalar::{python_number, python_value},
     truthy::truthy,
 };
 use serde_json::Value;
 
-use super::scalar::{is_one, python_number, python_str, python_value};
 use crate::base_llm::messages::context::{
     MessagesModelCapabilities, ThinkingBudgets, ThinkingContext,
 };
@@ -90,7 +90,7 @@ fn warn_dropped_reasoning(
     } else {
         ""
     };
-    litellm_tracing::warn!(
+    tracing::warn!(
         "Dropping {param}={} for model={}{gate} because {reason}",
         reprlib(value),
         repr(&PythonValue::Str(model.to_owned()))
@@ -191,7 +191,11 @@ fn fit_budget_to_python_number(
 }
 
 fn known_thinking(request: &MessagesRequest) -> Option<&ThinkingConfig> {
-    request.params.thinking.as_ref().and_then(Recognized::known)
+    request
+        .params
+        .thinking
+        .as_ref()
+        .and_then(Recognized::as_known)
 }
 
 fn known_effort(request: &MessagesRequest) -> Option<&Recognized<EffortLevel>> {
@@ -199,7 +203,7 @@ fn known_effort(request: &MessagesRequest) -> Option<&Recognized<EffortLevel>> {
         .params
         .output_config
         .as_ref()
-        .and_then(Recognized::known)
+        .and_then(Recognized::as_known)
         .and_then(|config| config.effort.as_ref())
         .filter(|effort| !matches!(effort, Recognized::Unrecognized(Value::Null)))
 }
@@ -313,7 +317,7 @@ fn translate_reasoning_effort(
         });
     }
     let Some(budget) = fit_budget_to_max_tokens(budget, request.params.max_tokens.as_ref())? else {
-        litellm_tracing::warn!(
+        tracing::warn!(
             "Dropping `thinking` mapped from reasoning_effort={} for model={}: max_tokens={} is too small to fit the minimum thinking budget.",
             <&'static str>::from(effort),
             request.model,
@@ -347,7 +351,7 @@ fn drop_disabled_thinking(request: MessagesRequest, context: &ThinkingContext) -
         return request;
     }
     if context.warns_dropped_disabled_thinking {
-        litellm_tracing::warn!(
+        tracing::warn!(
             "Dropping `thinking={{'type': 'disabled'}}` for model={}: thinking is always on for this model and cannot be disabled (the alternative is a provider 400). The model will still think adaptively, its response can contain thinking blocks, and those thinking tokens are billed as output tokens.",
             request.model
         );
@@ -372,13 +376,13 @@ fn numeric_budget_tokens(budget: &Recognized<u64>) -> Option<i64> {
         Value::Number(number) => number
             .as_i64()
             .or_else(|| number.as_f64().map(|float| float.trunc() as i64)),
-        Value::String(text) => python_int(text),
+        Value::String(text) => saturating_int(text),
         Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
     }
 }
 
 /// Python's `int(str)`, saturating at the `i64` bounds.
-fn python_int(text: &str) -> Option<i64> {
+fn saturating_int(text: &str) -> Option<i64> {
     let value = number::int(text)?;
     Some(i64::try_from(&value).unwrap_or(if value < BigInt::from(0) {
         i64::MIN
@@ -511,7 +515,7 @@ fn translate_adaptive_effort_for_non_adaptive_model(
         None => None,
     };
     if thinking.is_none() {
-        litellm_tracing::warn!(
+        tracing::warn!(
             "Dropping adaptive `thinking`/`output_config.effort` for model={}: the model does not support extended thinking, or max_tokens is too small to fit the minimum thinking budget.",
             request.model
         );

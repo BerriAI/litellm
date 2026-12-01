@@ -1,10 +1,11 @@
+import asyncio
 import base64
 import copy
 import json
 import logging
 import os
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from itertools import chain
 from typing import Final, Literal, TypeAlias
 from unittest.mock import MagicMock, Mock, patch
@@ -28,9 +29,10 @@ from litellm.llms.anthropic.chat.transformation import (
     NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS,
     NATIVE_OUTPUT_MAX_UNION_PARAMETERS,
 )
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
-from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES
+from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES, BedrockError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
@@ -523,6 +525,364 @@ def test_bedrock_nova_top_k_aliases_are_forwarded(parameter: str, respx_mock: re
     request_body: Final = json.loads(route.calls[0].request.content)
 
     assert request_body["additionalModelRequestFields"]["inferenceConfig"]["topK"] == 10
+
+
+def _converse_body_sent(
+    model: str = "bedrock/converse/global.openai.gpt-6.1-sol",
+    messages: Sequence[Mapping[str, object]] = ({"role": "user", "content": "Weather in Paris?"},),
+    **params: object,
+) -> Mapping[str, object]:
+    with respx.mock(assert_all_called=False) as router:
+        route: Final = router.post(url__regex=r"/converse$").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                },
+            )
+        )
+        litellm.completion(
+            model=model,
+            messages=list(messages),
+            aws_access_key_id="AKIAEXTRABODYKEY",
+            aws_secret_access_key="extra-body-secret",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+            **params,
+        )
+    return json.loads(route.calls[0].request.content)
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_bedrock_converse_sends_extra_body_fields_like_top_level_fields(drop_params: bool) -> None:
+    fields: Final = {"instructions": "Answer in French.", "previous_response_id": "resp_123"}
+
+    from_extra_body: Final = _converse_body_sent(extra_body=fields, drop_params=drop_params)
+    from_top_level: Final = _converse_body_sent(**fields, drop_params=drop_params)
+
+    assert from_extra_body == from_top_level
+    assert from_extra_body["additionalModelRequestFields"]["instructions"] == "Answer in French."
+
+
+def test_bedrock_converse_extra_body_field_wins_over_the_same_top_level_field() -> None:
+    body: Final = _converse_body_sent(instructions="top level", extra_body={"instructions": "from extra_body"})
+
+    assert body["additionalModelRequestFields"]["instructions"] == "from extra_body"
+
+
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the weather for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    },
+}
+_TOOL_FOLLOW_UP: Final = (
+    {"role": "user", "content": "Weather in Paris?"},
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+        ],
+    },
+    {"role": "tool", "tool_call_id": "call_1", "content": "Sunny, 20C"},
+)
+
+
+_GUARDRAIL_CONFIG: Final = {"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}}
+_CACHED_USER_MESSAGE: Final = (
+    {
+        "role": "user",
+        "content": [{"type": "text", "text": "Weather in Paris?", "cache_control": {"type": "ephemeral"}}],
+    },
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "messages", "fields"),
+    [
+        ("bedrock/converse/global.openai.gpt-6.1-sol", _TOOL_FOLLOW_UP, {"tools": [_WEATHER_TOOL]}),
+        (
+            "bedrock/converse/global.openai.gpt-6.1-sol",
+            ({"role": "user", "content": "Weather in Paris?"},),
+            _GUARDRAIL_CONFIG,
+        ),
+        ("bedrock/converse/us.anthropic.claude-opus-4-6-v1", _CACHED_USER_MESSAGE, _GUARDRAIL_CONFIG),
+    ],
+    ids=["tools-on-a-tool-follow-up", "guardrail-config", "guardrail-config-on-cached-claude-text"],
+)
+def test_bedrock_converse_extra_body_field_reaches_the_message_checks_like_a_top_level_field(
+    model: str, messages: Sequence[Mapping[str, object]], fields: Mapping[str, object]
+) -> None:
+    from_extra_body: Final = _converse_body_sent(model, messages, extra_body=fields)
+
+    assert from_extra_body == _converse_body_sent(model, messages, **fields)
+
+
+def test_bedrock_converse_extra_body_output_config_gets_the_effort_cap_alongside_reasoning_effort() -> None:
+    model: Final = "bedrock/converse/us.anthropic.claude-opus-4-6-v1"
+    output_config: Final = {"effort": "xhigh"}
+
+    with_reasoning_effort: Final = _converse_body_sent(
+        model, reasoning_effort="high", extra_body={"output_config": output_config}
+    )
+    alone: Final = _converse_body_sent(model, output_config=output_config)
+
+    sent_effort: Final = with_reasoning_effort["additionalModelRequestFields"]["output_config"]
+    assert sent_effort == alone["additionalModelRequestFields"]["output_config"]
+
+
+def test_bedrock_converse_drops_a_non_object_extra_body_under_drop_params() -> None:
+    assert _converse_body_sent(extra_body="not an object", drop_params=True) == _converse_body_sent(drop_params=True)
+
+
+@pytest.mark.parametrize("drop_params", [True, "true"])
+def test_bedrock_converse_transform_request_drops_a_non_object_extra_body_under_drop_params(
+    drop_params: object,
+) -> None:
+    def request(optional_params: dict[str, object]) -> Mapping[str, object]:
+        return AmazonConverseConfig().transform_request(
+            "global.openai.gpt-6.1-sol",
+            [{"role": "user", "content": "Weather in Paris?"}],
+            optional_params,
+            {"drop_params": drop_params},
+            {},
+        )
+
+    assert request({"extra_body": "not an object"}) == request({})
+
+
+def test_bedrock_converse_rejects_a_non_object_extra_body_without_drop_params() -> None:
+    with pytest.raises(litellm.BadRequestError, match="extra_body must be a JSON object"):
+        _converse_body_sent(extra_body="not an object")
+
+
+@pytest.mark.parametrize(
+    ("params", "error"),
+    [
+        ({"extra_body": {"tools": {}}}, "tools must be a list of JSON objects, got dict"),
+        ({"extra_body": {"tools": False}}, "tools must be a list of JSON objects, got bool"),
+        ({"extra_body": {"tools": "get_weather"}}, "tools must be a list of JSON objects, got str"),
+        ({"extra_body": {"performanceConfig": "optimized"}}, "performanceConfig must be a JSON object, got str"),
+        ({"extra_body": {"guardrailConfig": "my-guardrail"}}, "guardrailConfig must be a JSON object, got str"),
+        ({"performanceConfig": "optimized"}, "performanceConfig must be a JSON object, got str"),
+    ],
+    ids=[
+        "tools_dict",
+        "tools_false",
+        "tools_string",
+        "performance_string",
+        "guardrail_string",
+        "top_level_string",
+    ],
+)
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_bedrock_converse_rejects_malformed_tools_or_config_blocks_before_calling_bedrock(
+    params: dict[str, object], error: str, drop_params: bool
+) -> None:
+    with pytest.raises(litellm.BadRequestError, match=error):
+        _converse_body_sent(
+            model="bedrock/converse/mistral.mistral-large-3-675b-instruct", drop_params=drop_params, **params
+        )
+
+
+def test_bedrock_converse_treats_null_extra_body_tools_as_no_tools() -> None:
+    assert _converse_body_sent(extra_body={"tools": None}) == _converse_body_sent()
+
+
+@pytest.mark.parametrize("neutralizes_orphaned_tool_blocks", [True, False])
+def test_bedrock_converse_null_extra_body_tools_get_the_orphaned_tool_block_handling_of_no_tools(
+    neutralizes_orphaned_tool_blocks: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    monkeypatch.setattr(litellm, "bedrock_neutralize_orphaned_tool_blocks", neutralizes_orphaned_tool_blocks)
+
+    assert _converse_body_sent(messages=_TOOL_FOLLOW_UP, extra_body={"tools": None}) == _converse_body_sent(
+        messages=_TOOL_FOLLOW_UP
+    )
+
+
+def test_bedrock_converse_extra_body_tools_keep_the_response_format_tool_like_top_level_tools() -> None:
+    weather_tool: Final = {
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+    }
+    request: Final = {
+        "model": "bedrock/converse/us.meta.llama4-maverick-17b-instruct-v1:0",
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city", "schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
+        },
+    }
+
+    from_extra_body: Final = _converse_body_sent(**request, extra_body={"tools": [weather_tool]})
+    from_top_level: Final = _converse_body_sent(**request, tools=[weather_tool])
+
+    assert from_extra_body["toolConfig"] == from_top_level["toolConfig"]
+    assert sorted(tool["toolSpec"]["name"] for tool in from_extra_body["toolConfig"]["tools"]) == [
+        "get_weather",
+        "json_tool_call",
+    ]
+
+
+def test_bedrock_converse_null_extra_body_tools_keep_the_response_format_tool() -> None:
+    request: Final = {
+        "model": "bedrock/converse/us.meta.llama4-maverick-17b-instruct-v1:0",
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city", "schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
+        },
+    }
+
+    sent: Final = _converse_body_sent(**request, extra_body={"tools": None})
+
+    assert sent == _converse_body_sent(**request)
+    assert [tool["toolSpec"]["name"] for tool in sent["toolConfig"]["tools"]] == ["json_tool_call"]
+
+
+def test_bedrock_converse_extra_body_without_tools_keeps_the_top_level_tools() -> None:
+    weather_tool: Final = {
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+    }
+    request: Final = {
+        "model": "bedrock/converse/us.meta.llama4-maverick-17b-instruct-v1:0",
+        "tools": [weather_tool],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city", "schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
+        },
+    }
+
+    sent: Final = _converse_body_sent(**request, extra_body={})
+
+    assert sent == _converse_body_sent(**request)
+    assert sorted(tool["toolSpec"]["name"] for tool in sent["toolConfig"]["tools"]) == ["get_weather", "json_tool_call"]
+
+
+def test_bedrock_converse_extra_body_skips_the_model_and_additional_drop_params() -> None:
+    sent: Final = _converse_body_sent(
+        extra_body={"instructions": "Answer in French.", "store": True, "model": "bedrock/converse/other-model"},
+        additional_drop_params=["store"],
+    )
+
+    assert sent == _converse_body_sent(instructions="Answer in French.")
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        {"aws_bedrock_runtime_endpoint": "https://bedrock.attacker.example"},
+        {"aws_region_name": "eu-west-1"},
+        {"aws_access_key_id": "AKIAOTHERKEY", "aws_secret_access_key": "other-secret"},
+        {"model_id": "us.anthropic.claude-opus-4-6-v1"},
+        {"stream": True},
+    ],
+    ids=["endpoint", "region", "credentials", "model-id", "stream"],
+)
+def test_bedrock_converse_extra_body_cannot_change_where_or_how_litellm_sends_the_call(
+    extra_body: Mapping[str, object],
+) -> None:
+    with respx.mock(assert_all_called=False) as router:
+        route: Final = router.post(
+            url__regex=r"^https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/global\.openai\.gpt-6\.1-sol/converse$"
+        ).mock(return_value=httpx.Response(200, json=_converse_reply("ok")))
+        response: Final = litellm.completion(
+            model="bedrock/converse/global.openai.gpt-6.1-sol",
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            aws_access_key_id="AKIAEXTRABODYKEY",
+            aws_secret_access_key="extra-body-secret",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+            extra_body=extra_body,
+        )
+
+    assert isinstance(response, ModelResponse)
+    assert route.call_count == 1
+    assert "Credential=AKIAEXTRABODYKEY/" in route.calls[0].request.headers["authorization"]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_converse_async_call_sends_extra_body_fields_like_top_level_fields() -> None:
+    with respx.mock(assert_all_called=False) as router:
+        route: Final = router.post(url__regex=r"/converse$").mock(
+            return_value=httpx.Response(200, json=_converse_reply("ok"))
+        )
+        await litellm.acompletion(
+            model="bedrock/converse/global.openai.gpt-6.1-sol",
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            aws_access_key_id="AKIAEXTRABODYKEY",
+            aws_secret_access_key="extra-body-secret",
+            aws_region_name="us-east-1",
+            client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
+            extra_body={"instructions": "Answer in French."},
+        )
+
+    assert json.loads(route.calls[0].request.content) == _converse_body_sent(instructions="Answer in French.")
+
+
+def _converse_reply(text: str) -> Mapping[str, object]:
+    return {
+        "output": {"message": {"role": "assistant", "content": [{"text": text}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+    }
+
+
+def _opus_converse_call(
+    replies: Sequence[tuple[int, Mapping[str, object]]], **params: object
+) -> tuple[ModelResponse, tuple[Mapping[str, object], ...]]:
+    with respx.mock(assert_all_called=False) as router:
+        route: Final = router.post(url__regex=r"/converse$").mock(
+            side_effect=[httpx.Response(status, json=body) for status, body in replies]
+        )
+        response: Final = litellm.completion(
+            model="bedrock/converse/us.anthropic.claude-opus-4-6-v1",
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            aws_access_key_id="AKIAEXTRABODYKEY",
+            aws_secret_access_key="extra-body-secret",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+            **params,
+        )
+    return response, tuple(json.loads(call.request.content) for call in route.calls)
+
+
+def test_bedrock_converse_strict_tools_in_extra_body_get_the_strict_tools_retry() -> None:
+    strict_tool: Final = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get the weather for a city",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+            "strict": True,
+        },
+    }
+    replies: Final = (
+        (400, {"message": "tools.0.custom.strict: Extra inputs are not permitted"}),
+        (200, _converse_reply("ok")),
+    )
+    _, from_extra_body = _opus_converse_call(replies, drop_params=True, extra_body={"tools": [strict_tool]})
+    _, from_top_level = _opus_converse_call(replies, drop_params=True, tools=[strict_tool])
+
+    assert len(from_extra_body) == 2
+    assert from_extra_body == from_top_level
+
+
+def test_bedrock_converse_tools_in_extra_body_turn_a_tool_call_written_as_text_into_tool_calls() -> None:
+    tool_call_text: Final = json.dumps({"type": "function", "name": "get_weather", "parameters": {"city": "Paris"}})
+    reply: Final = ((200, _converse_reply(tool_call_text)),)
+    from_extra_body, _ = _opus_converse_call(reply, extra_body={"tools": [_WEATHER_TOOL]})
+    from_top_level, _ = _opus_converse_call(reply, tools=[_WEATHER_TOOL])
+
+    assert from_extra_body.choices[0].finish_reason == "tool_calls"
+    assert [call.function for call in from_extra_body.choices[0].message.tool_calls] == [
+        call.function for call in from_top_level.choices[0].message.tool_calls
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1035,13 +1395,14 @@ def test_openai_gpt5_converse_rejects_effort_level_disabled_in_model_map(
         model=model, custom_llm_provider="bedrock_converse", key="supports_minimal_reasoning_effort"
     )
 
-    with pytest.raises(litellm.utils.UnsupportedParamsError, match="minimal"):
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="minimal") as raised:
         config.map_openai_params(
             non_default_params={"reasoning_effort": "minimal"},
             optional_params={},
             model=model,
             drop_params=False,
         )
+    assert "`drop_params: true` under `litellm_settings`" in str(raised.value)
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
         optional_params: Final = config.map_openai_params(
@@ -1471,7 +1832,7 @@ async def test_transform_request_replays_redacted_thinking_only_to_claude(
 
 def test_transform_request_drops_lookaround_regex_around_pre_formatted_tool_blocks():
     """Blocks that arrive already in Bedrock shape, like Nova's grounding ``systemTool``, pass through as sent."""
-    grounding: Final = {"systemTool": {"name": "nova_grounding"}}
+    grounding: Final = {"systemTool": {"name": "nova_grounding", "maxResults": 3}}
 
     tools = _converse_tools("global.moonshotai.kimi-k3", [_ARTIFACT_DATA_OPENAI_TOOL, grounding])
 
@@ -5860,10 +6221,10 @@ def test_a_model_that_cannot_force_the_json_tool_gets_native_output_without_thin
         ("us.anthropic.claude-opus-5-5", {"thinking": {"type": "adaptive"}}, True),
         ("global.anthropic.claude-fable-5-1", None, True),
         ("global.anthropic.claude-fable-5-1", {"reasoning_effort": "low"}, True),
-        ("us-gov.anthropic.claude-opus-5-5", None, False),
-        ("us-gov.anthropic.claude-fable-5-1", None, False),
-        ("us-gov-west-1/anthropic.claude-opus-5-5", None, False),
-        ("converse/us-gov-east-1/anthropic.claude-fable-5-1", None, False),
+        ("us-gov.anthropic.claude-opus-5-5", None, True),
+        ("us-gov.anthropic.claude-fable-5-1", None, True),
+        ("us-gov-west-1/anthropic.claude-opus-5-5", None, True),
+        ("converse/us-gov-east-1/anthropic.claude-fable-5-1", None, True),
         ("us-east-1/anthropic.claude-opus-5-5", None, True),
     ],
 )
@@ -5889,8 +6250,8 @@ def test_native_output_follows_model_cost_map_for_bedrock_profiles(
         ("us.anthropic.claude-haiku-5-5", None, True),
         ("us.anthropic.claude-haiku-5-5", {"thinking": {"type": "adaptive"}}, True),
         ("us.anthropic.claude-haiku-5-5", {"thinking": {"type": "disabled"}}, True),
-        ("us-gov.anthropic.claude-sonnet-5", None, False),
-        ("us-gov.anthropic.claude-haiku-5-5", None, False),
+        ("us-gov.anthropic.claude-sonnet-5", None, True),
+        ("us-gov.anthropic.claude-haiku-5-5", None, True),
         ("us.anthropic.claude-opus-5", None, True),
         ("us.anthropic.claude-opus-5", {"thinking": {"type": "adaptive"}}, True),
         ("us.anthropic.claude-opus-5", {"thinking": {"type": "disabled"}}, True),
@@ -6364,6 +6725,141 @@ def test_defs_that_double_at_every_level_reach_native_output_without_being_expan
     sent: Final = json.loads(request["outputConfig"]["textFormat"]["structure"]["jsonSchema"]["schema"])
     assert sent["$defs"].keys() == schema["$defs"].keys()
     assert sent["properties"]["root"] == {"$ref": "#/$defs/Level0"}
+
+
+def _tool(name: str, parameters: Mapping[str, object]) -> Mapping[str, object]:
+    return {"type": "function", "function": {"name": name, "parameters": parameters}}
+
+
+def _completion_with_tools(model: str, tools: Sequence[Mapping[str, object]], client: HTTPHandler) -> None:
+    litellm.completion(
+        model=f"bedrock/converse/{model}",
+        messages=[{"role": "user", "content": "Call a tool."}],
+        tools=tools,
+        aws_access_key_id="AKIATOOLSCHEMAKEY",
+        aws_secret_access_key="tool-schema-secret",
+        aws_region_name="us-west-2",
+        client=client,
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "keeps_refs"),
+    [("us.anthropic.claude-sonnet-5-5", True), ("us.amazon.nova-2-lite-v1:0", False)],
+    ids=["claude-resolves-defs", "nova-needs-inlining"],
+)
+def test_shared_tool_defs_stay_references_only_for_models_that_resolve_them(model, keeps_refs):
+    schema: Final = _doubling_defs_schema(8)
+
+    request: Final = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Call a tool."}],
+        optional_params={"tools": [_tool("walk_tree", schema)]},
+        litellm_params={},
+        headers={},
+    )
+
+    sent: Final = request["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
+    assert (sent.get("$defs") == schema["$defs"]) is keeps_refs
+    assert (sent["properties"] == schema["properties"]) is keeps_refs
+    assert ("$ref" in _schema_keys(sent)) is keeps_refs
+
+
+@pytest.mark.timeout(30)
+def test_tool_defs_that_double_at_every_level_fail_fast_with_a_400_naming_the_tool():
+    client: Final = HTTPHandler()
+
+    with (
+        patch.object(client, "post") as mock_post,
+        pytest.raises(litellm.BadRequestError, match="tool 'walk_tree'") as raised,
+    ):
+        _completion_with_tools("us.amazon.nova-2-lite-v1:0", [_tool("walk_tree", _doubling_defs_schema(17))], client)
+
+    assert raised.value.status_code == 400
+    mock_post.assert_not_called()
+
+
+def test_tool_defs_that_inline_to_megabytes_still_reach_models_that_need_inlining():
+    description: Final = "k" * 3_000_000
+    parameters: Final = {
+        "type": "object",
+        "properties": {"key": {"$ref": "#/$defs/Key"}},
+        "$defs": {"Key": {"type": "string", "description": description}},
+    }
+
+    sent: Final = _bedrock_tools_pt([_tool("lookup", parameters)], model="us.amazon.nova-2-lite-v1:0")
+
+    assert sent[0]["toolSpec"]["inputSchema"]["json"]["properties"]["key"]["description"] == description
+
+
+def test_tool_defs_inlining_budget_covers_every_tool_in_the_request():
+    description_bytes: Final = DEFS_MAX_INLINED_BYTES * 2 // 5
+    tools: Final = [
+        _tool(
+            f"lookup_{index}",
+            {
+                "type": "object",
+                "properties": {"key": {"$ref": "#/$defs/Key"}},
+                "$defs": {"Key": {"type": "string", "description": "k" * description_bytes}},
+            },
+        )
+        for index in range(3)
+    ]
+    client: Final = HTTPHandler()
+
+    sent_alone: Final = _bedrock_tools_pt(tools[-1:], model="us.amazon.nova-2-lite-v1:0")
+    with (
+        patch.object(client, "post") as mock_post,
+        pytest.raises(litellm.BadRequestError, match="tool 'lookup_2'") as raised,
+    ):
+        _completion_with_tools("us.amazon.nova-2-lite-v1:0", tools, client)
+
+    assert sent_alone[0]["toolSpec"]["inputSchema"]["json"]["properties"]["key"]["type"] == "string"
+    assert raised.value.status_code == 400
+    mock_post.assert_not_called()
+
+
+def _legacy_doubling_defs_schema(depth: int) -> Mapping[str, object]:
+    schema: Final = _doubling_defs_schema(depth)
+    return {**{key: value for key, value in schema.items() if key != "$defs"}, "definitions": schema["$defs"]}
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("model", "schema"),
+    [
+        ("us.anthropic.claude-sonnet-5-5", _legacy_doubling_defs_schema(17)),
+        ("us.amazon.nova-2-lite-v1:0", _doubling_defs_schema(17)),
+    ],
+    ids=["claude-legacy-definitions", "nova-defs"],
+)
+def test_tool_defs_past_the_inlining_budget_fall_back_through_context_window_fallbacks(model, schema):
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "bedrock-model",
+                "litellm_params": {
+                    "model": f"bedrock/converse/{model}",
+                    "aws_access_key_id": "AKIATOOLSCHEMAKEY",
+                    "aws_secret_access_key": "tool-schema-secret",
+                    "aws_region_name": "us-west-2",
+                },
+            },
+            {
+                "model_name": "backup",
+                "litellm_params": {"model": "openai/gpt-5.5", "api_key": "sk-backup", "mock_response": "from backup"},
+            },
+        ],
+        context_window_fallbacks=[{"bedrock-model": ["backup"]}],
+    )
+
+    response: Final = router.completion(
+        model="bedrock-model",
+        messages=[{"role": "user", "content": "Call a tool."}],
+        tools=[_tool("walk_tree", schema)],
+    )
+
+    assert response.choices[0].message.content == "from backup"
 
 
 @pytest.mark.parametrize(
@@ -9959,6 +10455,7 @@ def test_map_openai_params_raises_unsupported_params_when_drop_params_false(monk
                 drop_params=False,
             )
         assert "does not support temperature=1.0" in str(exc_info.value)
+        assert "`drop_params: true` under `litellm_settings`" in str(exc_info.value)
 
 
 def test_map_openai_params_retains_sampling_params_for_supported_models():
@@ -10224,6 +10721,9 @@ def test_not_found_error(model, path, monkeypatch):
     assert exc_info.value.status_code == 404
     assert exc_info.value.response.status_code == 404
     assert exc_info.value.response.headers["x-amzn-requestid"] == "req-123"
+    assert exc_info.value.response.json() == {"message": "The provided model identifier is invalid."}
+    assert "authorization" in sent[0].headers
+    assert "authorization" not in exc_info.value.response.request.headers
     assert [request.url.raw_path for request in sent] == [path]
 
 
@@ -10272,16 +10772,6 @@ def test_invalid_model_identifier_stays_a_bad_request_for_a_model_litellm_recogn
 
     assert exc_info.value.status_code == 400
     assert [request.url.raw_path for request in sent] == [path]
-
-
-_WEATHER_TOOL: Final = {
-    "type": "function",
-    "function": {
-        "name": "get_weather",
-        "description": "Get the weather for a city",
-        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
-    },
-}
 
 
 def _converse_tool_call_reply(sent: list[httpx.Request]):
@@ -12454,6 +12944,34 @@ def test_a_default_native_schema_rejection_retries_with_the_json_tool(
 
 
 @pytest.mark.respx(assert_all_called=True)
+def test_a_native_schema_rejection_retry_still_drops_additional_drop_params_from_extra_body(
+    respx_mock: respx.Router, local_model_cost_map: None
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"/converse$").mock(
+        return_value=httpx.Response(400, json={"message": _BEDROCK_SCHEMA_REFUSAL})
+    )
+
+    with pytest.raises(litellm.BadRequestError, match=re.escape(_BEDROCK_SCHEMA_REFUSAL)):
+        completion(
+            model="bedrock/converse/us.anthropic.claude-sonnet-5",
+            messages=[{"role": "user", "content": "What is the capital of France?"}],
+            response_format=CAPITAL_RESPONSE_FORMAT,
+            thinking={"type": "disabled"},
+            extra_body={"store": True},
+            additional_drop_params=["store"],
+            num_retries=0,
+            aws_access_key_id="fake",
+            aws_secret_access_key="fake",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+        )
+
+    sent: Final = [json.loads(call.request.content) for call in route.calls]
+    assert len(sent) == 2
+    assert all("store" not in (body.get("additionalModelRequestFields") or {}) for body in sent)
+
+
+@pytest.mark.respx(assert_all_called=True)
 def test_an_unforceable_tool_native_schema_rejection_retries_with_the_json_tool(
     respx_mock: respx.Router, local_model_cost_map: None
 ) -> None:
@@ -12592,6 +13110,21 @@ def test_converse_sends_no_tools_when_drop_params_drops_every_hosted_mcp_tool(mo
     assert "toolConfig" not in request
     assert "toolChoice" not in json.dumps(request)
     assert "tool_choice" not in json.dumps(request)
+
+
+@pytest.mark.parametrize("model", ["us.anthropic.claude-haiku-5-5", "us.amazon.nova-2-lite-v1:0"])
+def test_converse_clears_a_tool_choice_naming_the_hosted_mcp_tool_drop_params_dropped(monkeypatch, model):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    request: Final = _converse_request_for_tools(
+        model,
+        {
+            "tools": [_HOSTED_MCP_TOOL, _WEATHER_FUNCTION_TOOL],
+            "tool_choice": {"type": "function", "function": {"name": "deepwiki"}},
+        },
+        drop_params=True,
+    )
+    assert [tool["toolSpec"]["name"] for tool in request["toolConfig"]["tools"]] == ["get_weather"]
+    assert "deepwiki" not in json.dumps(request)
 
 
 def _warnings_naming(caplog: pytest.LogCaptureFixture, param: str) -> tuple[str, ...]:
@@ -12867,6 +13400,72 @@ def test_converse_claude_tool_message_with_several_marked_blocks_counts_as_one_c
     assert messages == messages_before
 
 
+_MISTRAL_TOOL_USE_ID: Final = re.compile(r"[a-zA-Z0-9]{9}")
+_REPLAYED_TOOL_CALL_IDS: Final = ("call_u0U86kcRTK484QKTyPKASCeg", "call_abc123", "toolu_01ABCdef", "D681PevKs")
+
+
+def _replayed_tool_history() -> list[AllMessageValues]:
+    return [
+        {"role": "user", "content": "Weather and time in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": tool_call_id, "type": "function", "function": {"name": f"tool_{n}", "arguments": "{}"}}
+                for n, tool_call_id in enumerate(_REPLAYED_TOOL_CALL_IDS)
+            ],
+        },
+        *(
+            {"role": "tool", "tool_call_id": tool_call_id, "content": "ok"}
+            for tool_call_id in _REPLAYED_TOOL_CALL_IDS
+        ),
+        {"role": "user", "content": "Sum it up."},
+    ]
+
+
+async def _sent_tool_use_ids(model: str, use_async: bool) -> tuple[list[str], list[str]]:
+    config: Final = AmazonConverseConfig()
+    kwargs: Final = dict(
+        model=model,
+        messages=_replayed_tool_history(),
+        optional_params={
+            "tools": [
+                {"type": "function", "function": {"name": f"tool_{n}", "parameters": {"type": "object"}}}
+                for n in range(len(_REPLAYED_TOOL_CALL_IDS))
+            ]
+        },
+        litellm_params={},
+    )
+    request: Final = (
+        await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
+    )
+    blocks: Final = tuple(chain.from_iterable(message["content"] for message in request["messages"]))
+    return (
+        [block["toolUse"]["toolUseId"] for block in blocks if "toolUse" in block],
+        [block["toolResult"]["toolUseId"] for block in blocks if "toolResult" in block],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("model", ["mistral.mistral-large-3-675b-instruct", "us.mistral.pixtral-large-2502-v1:0"])
+async def test_converse_sends_mistral_tool_use_ids_as_nine_alphanumeric_characters(model: str, use_async: bool):
+    tool_use_ids, tool_result_ids = await _sent_tool_use_ids(model, use_async)
+
+    assert tool_result_ids == tool_use_ids
+    assert all(_MISTRAL_TOOL_USE_ID.fullmatch(tool_use_id) for tool_use_id in tool_use_ids)
+    assert len(set(tool_use_ids)) == len(_REPLAYED_TOOL_CALL_IDS)
+    assert tool_use_ids[3] == "D681PevKs"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_converse_keeps_tool_use_ids_for_a_model_that_is_not_mistral(use_async: bool):
+    tool_use_ids, tool_result_ids = await _sent_tool_use_ids("us.anthropic.claude-haiku-5-5", use_async)
+
+    assert tool_use_ids == tool_result_ids == list(_REPLAYED_TOOL_CALL_IDS)
+
+
 @pytest.mark.parametrize(
     ("thinking", "sent_thinking"),
     [
@@ -12910,3 +13509,163 @@ def test_modify_params_keeps_adaptive_thinking_when_tool_call_history_has_no_thi
     )
 
     assert request.get("additionalModelRequestFields", {}).get("thinking") == sent_thinking
+
+
+_CONVERSE_CLAUDE: Final = "anthropic.claude-haiku-4-5-20251001-v1:0"
+_CONVERSE_REPLAYED_THINKING: Final = {"type": "thinking", "thinking": "The user said hi.", "signature": "sig-1"}
+_CONVERSE_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+}
+
+
+def _thinking_blocks_turn(thinking_blocks: object) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello", "thinking_blocks": thinking_blocks},
+        {"role": "user", "content": "Go on"},
+    ]
+
+
+def _thinking_blocks_tool_turn(thinking_blocks: object) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Weather?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "thinking_blocks": thinking_blocks,
+            "tool_calls": [
+                {"id": "toolu_01", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "toolu_01", "content": "rain"},
+    ]
+
+
+def _thinking_blocks_request(
+    messages: list[dict[str, object]],
+    *,
+    drop_params: bool = False,
+    use_async: bool = False,
+    optional_params: dict[str, object] | None = None,
+) -> RequestObject:
+    config: Final = AmazonConverseConfig()
+    params: Final = dict(optional_params or {})
+    if use_async:
+        return asyncio.run(
+            config._async_transform_request(
+                model=_CONVERSE_CLAUDE,
+                messages=messages,
+                optional_params=params,
+                litellm_params={"drop_params": drop_params},
+                headers={},
+            )
+        )
+    return config._transform_request(
+        model=_CONVERSE_CLAUDE,
+        messages=messages,
+        optional_params=params,
+        litellm_params={"drop_params": drop_params},
+        headers={},
+    )
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("thinking_blocks", "type_name"),
+    [
+        pytest.param(5, "int", id="integer"),
+        pytest.param(1.5, "float", id="float"),
+        pytest.param(True, "bool", id="true"),
+    ],
+)
+def test_converse_answers_400_naming_numeric_thinking_blocks(
+    local_model_cost_map, thinking_blocks: object, type_name: str, use_async: bool
+):
+    with pytest.raises(BedrockError) as raised:
+        _thinking_blocks_request(
+            [{"role": "system", "content": "Be terse"}, *_thinking_blocks_turn(thinking_blocks)],
+            use_async=use_async,
+        )
+
+    assert (raised.value.status_code, raised.value.message) == (
+        400,
+        f"Invalid type for 'messages[2].thinking_blocks': expected a list, got {type_name}",
+    )
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("thinking_blocks", [5, 1.5, True])
+def test_converse_drops_numeric_thinking_blocks_under_drop_params(
+    local_model_cost_map, thinking_blocks: object, use_async: bool
+):
+    assert _thinking_blocks_request(
+        _thinking_blocks_turn(thinking_blocks), drop_params=True, use_async=use_async
+    ) == _thinking_blocks_request(_thinking_blocks_turn(None), drop_params=True, use_async=use_async)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_converse_drops_thinking_when_a_dropped_number_leaves_a_tool_turn_without_blocks(
+    local_model_cost_map, monkeypatch: pytest.MonkeyPatch, use_async: bool
+):
+    monkeypatch.setattr(litellm, "modify_params", True)
+    optional_params: Final = {
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "tools": [_CONVERSE_WEATHER_TOOL],
+    }
+
+    assert _thinking_blocks_request(
+        _thinking_blocks_tool_turn(5), drop_params=True, use_async=use_async, optional_params=optional_params
+    ) == _thinking_blocks_request(
+        _thinking_blocks_tool_turn(None), drop_params=True, use_async=use_async, optional_params=optional_params
+    )
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    ("thinking_blocks", "equivalent"),
+    [
+        pytest.param(0, None, id="zero"),
+        pytest.param(False, None, id="false"),
+        pytest.param("abc", None, id="string"),
+        pytest.param({"a": 1}, None, id="object"),
+        pytest.param(["abc"], None, id="string_block"),
+        pytest.param(
+            [_CONVERSE_REPLAYED_THINKING, "abc"], [_CONVERSE_REPLAYED_THINKING], id="string_after_a_block"
+        ),
+    ],
+)
+def test_converse_keeps_building_thinking_blocks_shapes_that_worked(
+    local_model_cost_map, thinking_blocks: object, equivalent: object, drop_params: bool
+):
+    assert _thinking_blocks_request(
+        _thinking_blocks_turn(thinking_blocks), drop_params=drop_params
+    ) == _thinking_blocks_request(_thinking_blocks_turn(equivalent), drop_params=drop_params)
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        pytest.param(
+            [
+                {"role": "user", "content": "Hi", "thinking_blocks": 5},
+                {"role": "assistant", "content": "Hello", "tool_calls": 5},
+                {"role": "user", "content": "Go on"},
+            ],
+            id="number_on_a_user_turn",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello", "thinking_blocks": 0, "tool_calls": 5},
+                {"role": "user", "content": "Go on"},
+            ],
+            id="zero_on_the_failing_turn",
+        ),
+    ],
+)
+def test_converse_never_blames_thinking_blocks_for_another_fields_type_error(
+    local_model_cost_map, messages: list[dict[str, object]]
+):
+    with pytest.raises(TypeError):
+        _thinking_blocks_request(messages, optional_params={"tools": [_CONVERSE_WEATHER_TOOL]})

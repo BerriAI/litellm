@@ -1,11 +1,12 @@
-from collections.abc import Mapping
-from typing import Final
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from openai import OpenAI
 
 import litellm
+from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.azure_ai.common_utils import (
     OPENAI_V1_PATH,
@@ -23,6 +24,9 @@ from litellm.types.utils import EmbeddingResponse
 from litellm.utils import convert_to_model_response_object
 
 from .cohere_transformation import AzureAICohereConfig
+
+if TYPE_CHECKING:
+    from aiohttp import ClientSession
 
 
 def _foundry_models_route_base(api_base: str | None) -> str | None:
@@ -47,13 +51,13 @@ def _embedding_api_base(api_base: str | None) -> str | None:
 class AzureAIEmbedding(OpenAIChatCompletion):
     def _process_response(
         self,
-        image_embedding_responses: list | None,
-        text_embedding_responses: list | None,
+        image_embedding_responses: list[object] | None,
+        text_embedding_responses: list[object] | None,
         image_embeddings_idx: list[int],
         model_response: EmbeddingResponse,
-        input: list,
-    ):
-        combined_responses: Final = []
+        input: Sequence[object],
+    ) -> EmbeddingResponse:
+        combined_responses: Final[list[object]] = []
         if image_embedding_responses is not None and text_embedding_responses is not None:
             # Combine and order the results
             text_idx = 0
@@ -82,9 +86,9 @@ class AzureAIEmbedding(OpenAIChatCompletion):
         model: str,
         data: ImageEmbeddingRequest,
         timeout: float,
-        logging_obj,
+        logging_obj: object,
         model_response: EmbeddingResponse,
-        optional_params: dict,
+        optional_params: Mapping[str, object],
         api_key: str | None,
         api_base: str | None,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
@@ -108,7 +112,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
             headers={"Authorization": f"Bearer {api_key}"},
         )
 
-        embedding_response: Final = response.json()
+        embedding_response: Final = decoded_json(response)
         embedding_headers: Final = dict(response.headers)
         returned_response: Final[EmbeddingResponse] = convert_to_model_response_object(
             response_object=embedding_response,
@@ -124,9 +128,9 @@ class AzureAIEmbedding(OpenAIChatCompletion):
         model: str,
         data: ImageEmbeddingRequest,
         timeout: float,
-        logging_obj,
+        logging_obj: object,
         model_response: EmbeddingResponse,
-        optional_params: dict,
+        optional_params: Mapping[str, object],
         api_key: str | None,
         api_base: str | None,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
@@ -151,7 +155,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
             headers={"Authorization": f"Bearer {api_key}"},
         )
 
-        embedding_response: Final = response.json()
+        embedding_response: Final = decoded_json(response)
         embedding_headers: Final = dict(response.headers)
         returned_response: Final[EmbeddingResponse] = convert_to_model_response_object(
             response_object=embedding_response,
@@ -165,11 +169,11 @@ class AzureAIEmbedding(OpenAIChatCompletion):
     async def async_embedding(
         self,
         model: str,
-        input: list,
+        input: list[str],
         timeout: float,
-        logging_obj,
+        logging_obj: object,
         model_response: EmbeddingResponse,
-        optional_params: dict,
+        optional_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
         client=None,
@@ -180,8 +184,8 @@ class AzureAIEmbedding(OpenAIChatCompletion):
             image_embeddings_idx,
         ) = AzureAICohereConfig().transform_request(input=input, optional_params=optional_params, model=model)
 
-        image_embedding_responses: list | None = None
-        text_embedding_responses: list | None = None
+        image_embedding_responses: list[object] | None = None
+        text_embedding_responses: list[object] | None = None
 
         if image_embeddings_request["input"]:
             image_response: Final = await self.async_image_embedding(
@@ -228,17 +232,17 @@ class AzureAIEmbedding(OpenAIChatCompletion):
     def embedding(
         self,
         model: str,
-        input: list,
+        input: list[str],
         timeout: float,
-        logging_obj,
+        logging_obj: object,
         model_response: EmbeddingResponse,
-        optional_params: dict,
+        optional_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
         client=None,
-        aembedding=None,
+        aembedding: object = None,
         max_retries: int | None = None,
-        shared_session=None,
+        shared_session: "ClientSession | None" = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> EmbeddingResponse:
         """
@@ -267,8 +271,8 @@ class AzureAIEmbedding(OpenAIChatCompletion):
             image_embeddings_idx,
         ) = AzureAICohereConfig().transform_request(input=input, optional_params=optional_params, model=model)
 
-        image_embedding_responses: list | None = None
-        text_embedding_responses: list | None = None
+        image_embedding_responses: list[object] | None = None
+        text_embedding_responses: list[object] | None = None
 
         if image_embeddings_request["input"]:
             image_response: Final = self.image_embedding(

@@ -161,7 +161,7 @@ pub async fn verify(
         };
         return decode(token, &key, &checks)
             .map(|payload| Claims(apply_issuer_claim_mappings(&payload, issuer)))
-            .map_err(rejected);
+            .map_err(verify_error);
     }
 
     let key = match global_key(host, header.kid.as_deref(), settings, now).await? {
@@ -177,10 +177,10 @@ pub async fn verify(
     };
     decode(token, &key, &checks)
         .map(|payload| Claims(without_internal_claims(&payload)))
-        .map_err(rejected)
+        .map_err(verify_error)
 }
 
-fn rejected(error: TokenError) -> Error {
+fn verify_error(error: TokenError) -> Error {
     match error {
         TokenError::Expired => VerifyDenial::Expired.into(),
         error => VerifyDenial::Invalid(error).into(),
@@ -328,7 +328,8 @@ async fn issuer_key(
     key_from_jwks_url(host, &jwks_url_for_issuer(issuer), kid, settings, now).await
 }
 
-/// `get_public_key`: the first of the `JWT_PUBLIC_KEY_URL` endpoints that holds the kid.
+/// `get_public_key`: the first of the global JWKS endpoints (`litellm_jwtauth.public_key_url`, else
+/// `JWT_PUBLIC_KEY_URL`) that holds the kid.
 async fn global_key(
     host: &impl AuthHost,
     kid: Option<&str>,

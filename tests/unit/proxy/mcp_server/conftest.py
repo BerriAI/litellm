@@ -58,9 +58,7 @@ async def drain_logging_worker():
 
 def pytest_collection_modifyitems(config, items):
     # Separate tests in 'test_amazing_proxy_custom_logger.py' and other tests
-    custom_logger_tests = [
-        item for item in items if "custom_logger" in item.parent.name
-    ]
+    custom_logger_tests = [item for item in items if "custom_logger" in item.parent.name]
     other_tests = [item for item in items if "custom_logger" not in item.parent.name]
 
     # Sort tests based on their names
@@ -169,6 +167,14 @@ class _UserCredentialsTable:
         self.rows = {**self.rows, (pair["user_id"], pair["server_id"]): row}
         return row
 
+    async def delete_many(self, where: Mapping[str, str]) -> int:
+        key: Final = (where["user_id"], where["server_id"])
+        existing: Final = self.rows.get(key)
+        if existing is None or existing.credential_b64 != where["credential_b64"]:
+            return 0
+        self.rows = {pair: row for pair, row in self.rows.items() if pair != key}
+        return 1
+
     async def update_many(self, data: Mapping[str, object], where: Mapping[str, str]) -> int:
         key: Final = (where["user_id"], where["server_id"])
         existing: Final = self.rows.get(key)
@@ -185,6 +191,7 @@ def credentials_prisma(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     from litellm.proxy import proxy_server
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "per-user-credential-test-salt")
-    prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_mcpusercredentials=_UserCredentialsTable()))
+    database: Final = SimpleNamespace(litellm_mcpusercredentials=_UserCredentialsTable())
+    prisma: Final = SimpleNamespace(db=database, writer_db=database)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     return prisma
