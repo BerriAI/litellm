@@ -360,9 +360,10 @@ impl GuardrailApplier {
         let chars = instance.scan.max_input_chars.map_or(chars, |max| {
             chars.min(u64::try_from(max).unwrap_or(u64::MAX))
         });
+        let priced_at = self.p.clock.now();
         let (bound, unboundable) = match priced_bound(
             &snapshot,
-            (price, self.p.clock.now()),
+            (price, priced_at),
             &metering,
             (chars, 0),
         ) {
@@ -394,6 +395,7 @@ impl GuardrailApplier {
                 ChargePolicy::MeteredOnly
             },
             bound: bound.clone(),
+            priced_at,
         };
         let mut ticket = self
             .p
@@ -427,12 +429,12 @@ impl GuardrailApplier {
     ) -> Option<SettleItem> {
         let metered = books.metered.as_ref()?;
         let op = books.ticket.operation(&metered.key)?;
-        let event_at = books
+        let admitted = books
             .ticket
             .operations()
             .iter()
-            .find(|admitted| admitted.key == metered.key)?
-            .event_at;
+            .find(|admitted| admitted.key == metered.key)?;
+        let event_at = admitted.event_at;
         let run = settled(
             (ResourceRef::Guardrail(id), &metered.bound),
             id,
@@ -441,7 +443,7 @@ impl GuardrailApplier {
         );
         let snapshot = self.p.snapshot.load();
         let entry = run.priced_as.as_ref().and_then(|priced| {
-            let markup = snapshot.adjustment_for(&priced.provider, None, event_at);
+            let markup = snapshot.adjustment_for(&priced.provider, None, admitted.pricing_instant());
             snapshot.entry_for(None, &priced.provider, &priced.model, markup)
         });
         let prices = entry

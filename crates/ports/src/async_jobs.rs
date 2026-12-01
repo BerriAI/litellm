@@ -79,6 +79,9 @@ pub struct NewDerivedResource {
 pub struct OperationFacts {
     pub operation: OperationId,
     pub event_at: Timestamp,
+    /// The instant the operation's bound was priced at, where the settlement resolves the cost
+    /// adjustment; `None` for an operation admitted before it was recorded (it settles at `event_at`).
+    pub priced_at: Option<Timestamp>,
     pub price_version: PriceVersion,
     pub provider: Option<String>,
     /// What the operation reserves now: the sum of the bounds of its phases.

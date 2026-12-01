@@ -135,6 +135,9 @@ struct Live {
     price: PriceVersion,
     prices: Prices,
     adjustments: Adjustments,
+    /// The instant the session's prices were resolved at (its open): every window is bounded and
+    /// settled under them, and records it.
+    priced_at: jiff::Timestamp,
     context_tokens: Option<u64>,
     bound: UpperBound,
     unboundable: Option<Unboundable>,
@@ -230,10 +233,11 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
         let (deployment, in_flight, probe) =
             (decision.deployment, decision.in_flight, decision.probe);
         let overrides = S::session_overrides(&deployment, &inbound.query);
+        let priced_at = self.svc.clock.now();
         let entry = snapshot.priced_entry(
             &deployment,
             &upstream_model_of(&deployment, requested.captured.as_deref()),
-            self.svc.clock.now(),
+            priced_at,
         );
         let prices = entry
             .as_ref()
@@ -253,6 +257,7 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
             price,
             prices,
             adjustments,
+            priced_at,
             context_tokens,
             bound: zero_bound(price),
             unboundable: None,
@@ -492,6 +497,7 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
             contract: SettlementContract::Metered,
             charge: ChargePolicy::Billable,
             bound: live.bound.clone(),
+            priced_at: live.priced_at,
         };
         self.plan(
             live,

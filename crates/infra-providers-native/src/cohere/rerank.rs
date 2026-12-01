@@ -232,6 +232,7 @@ impl CohereAdapter {
         d: &DeploymentView<'_>,
         body: &MediaBody,
         price: &PriceVersion,
+        priced_at: jiff::Timestamp,
     ) -> Result<UpperBound, Unboundable> {
         let MediaBody::Rerank(_) = body else {
             return Err(fail("media", "protocol_not_served"));
@@ -240,7 +241,7 @@ impl CohereAdapter {
         let entry = self
             .deps
             .prices
-            .model_for(price, d.row, &self.id(), &model)
+            .model_for(price, d.row, &self.id(), &model, priced_at)
             .ok_or(fail("cost", "price_missing"))?;
         let inputs = bound_inputs(body);
         let mut usage = Usage {

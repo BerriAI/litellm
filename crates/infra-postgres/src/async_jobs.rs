@@ -161,6 +161,7 @@ impl RawJob {
 struct RawClaim {
     job: RawJob,
     event_us: i64,
+    priced_us: Option<i64>,
     catalog_version_id: Uuid,
     overrides_revision: i64,
     provider: Option<String>,
@@ -174,6 +175,7 @@ impl RawClaim {
             facts: OperationFacts {
                 operation: row.operation,
                 event_at: ts(self.event_us)?,
+                priced_at: self.priced_us.map(ts).transpose()?,
                 price_version: PriceVersion {
                     catalog: CatalogVersionId::new(from_uuid(self.catalog_version_id)),
                     overrides: OverridesRevision(
@@ -491,6 +493,7 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                           (extract(epoch from up.created_at) * 1000000)::bigint AS "created_us!",
                           (extract(epoch from up.finalized_at) * 1000000)::bigint AS "finalized_us",
                           (extract(epoch from o.event_at) * 1000000)::bigint AS "event_us!",
+                          (extract(epoch from o.priced_at) * 1000000)::bigint AS "priced_us",
                           o.catalog_version_id AS "catalog_version_id!",
                           o.overrides_revision AS "overrides_revision!", o.provider,
                           o.upper_bound AS "reserved!"
@@ -534,6 +537,7 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                             finalized_us: r.finalized_us,
                         },
                         event_us: r.event_us,
+                        priced_us: r.priced_us,
                         catalog_version_id: r.catalog_version_id,
                         overrides_revision: r.overrides_revision,
                         provider: r.provider,

@@ -82,7 +82,7 @@ impl CostBoundProvider for BedrockAdapter {
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
         match &req.body {
-            FrozenBody::Media(body) => return self.media_bound(d, body, price),
+            FrozenBody::Media(body) => return self.media_bound(d, body, price, req.priced_at),
             FrozenBody::Responses(_) => {
                 let model = upstream_model_of(d.row, d.captured_model);
                 if !responses::serves(&model) {
@@ -96,7 +96,7 @@ impl CostBoundProvider for BedrockAdapter {
         let entry = self
             .deps
             .prices
-            .model_for(price, d.row, &self.id(), &model)
+            .model_for(price, d.row, &self.id(), &model, req.priced_at)
             .ok_or(fail("cost", "price_missing"))?;
         let caps = &entry.capabilities;
         let claude = is_claude(d);
@@ -154,12 +154,13 @@ impl BedrockAdapter {
         d: &DeploymentView<'_>,
         body: &MediaBody,
         price: &PriceVersion,
+        priced_at: jiff::Timestamp,
     ) -> Result<UpperBound, Unboundable> {
         let model = upstream_model_of(d.row, d.captured_model);
         let entry = self
             .deps
             .prices
-            .model_for(price, d.row, &self.id(), &model)
+            .model_for(price, d.row, &self.id(), &model, priced_at)
             .ok_or(fail("cost", "price_missing"))?;
         let prices = &entry.lowered.prices;
         let usage = match body {

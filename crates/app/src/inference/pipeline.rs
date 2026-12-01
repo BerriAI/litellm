@@ -97,9 +97,6 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) max_output: u64,
     pub(super) input: InputTokens,
     pub(super) price: PriceVersion,
-    /// The instant the call's cost adjustment is resolved at, for the bound and the settlement
-    /// alike: one adjustment per call whatever happens to its window in between (§8.8).
-    pub(super) priced_at: jiff::Timestamp,
     /// The snapshot the price version and the catalog rows of this call come from.
     pub(super) snapshot: Arc<Snapshot>,
     pub(super) fallbacks: RequestFallbacks,
@@ -621,13 +618,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let input = self.estimate_input(&req).await;
         let value =
             serde_json::to_value(&req).map_err(|_| AppError::Internal("request encoding"))?;
-        let frozen = frozen_request::<E>(&req, &value, input);
+        // One instant per call: the bound resolves the cost adjustment there, the operation keeps
+        // it, and the settlement reads it back (§8.8).
         let priced_at = svc.clock.now();
+        let frozen = frozen_request::<E>(&req, &value, input, priced_at);
         let Bound { bound, unboundable } = self.bound_over(
             &snapshot,
             &frozen,
             price,
-            priced_at,
             &rows,
             requested.captured.as_deref(),
         );
@@ -640,7 +638,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 requested.group,
                 &value,
                 &guardrails,
-                (&snapshot, price, max_output),
+                (&snapshot, price, max_output, priced_at),
             )
             .await?;
         let frozen = Frozen {
@@ -682,7 +680,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             frozen,
             max_output,
             price,
-            priced_at,
             snapshot: Arc::clone(&snapshot),
             fallbacks,
             continuity,
@@ -864,13 +861,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         snapshot: &Snapshot,
         frozen: &FrozenRequest,
         price: PriceVersion,
-        at: jiff::Timestamp,
         rows: &[DeploymentRow],
         captured: Option<&str>,
     ) -> Bound {
         let bounds: Result<Vec<UpperBound>, Unboundable> = rows
             .iter()
-            .map(|row| self.bound_of(snapshot, frozen, price, at, row, captured))
+            .map(|row| self.bound_of(snapshot, frozen, price, row, captured))
             .collect();
         let unbounded = |reason: Unboundable| Bound {
             bound: zero_bound(price),
@@ -897,11 +893,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         snapshot: &Snapshot,
         frozen: &FrozenRequest,
         price: PriceVersion,
-        at: jiff::Timestamp,
         row: &DeploymentRow,
         captured: Option<&str>,
     ) -> Result<UpperBound, Unboundable> {
-        if let Some(own) = E::own_bound(snapshot, frozen, row, price, at) {
+        if let Some(own) = E::own_bound(snapshot, frozen, row, price, frozen.priced_at) {
             return own;
         }
         let unregistered = Unboundable {
@@ -921,7 +916,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             provider_params: &row.params.provider,
             flags: None,
         };
-        litellm_ports::provider::with_priced_at(at, || ports.bound.bound(&view, frozen, &price))
+        ports.bound.bound(&view, frozen, &price)
     }
 }
 
@@ -1084,6 +1079,7 @@ pub(super) fn frozen_request<E: CallEndpoint>(
     req: &E::Req,
     value: &Value,
     input: u64,
+    priced_at: jiff::Timestamp,
 ) -> FrozenRequest {
     let images = count_images(value);
     FrozenRequest {
@@ -1098,6 +1094,7 @@ pub(super) fn frozen_request<E: CallEndpoint>(
             .and_then(|tools| serde_json::to_vec(tools).ok())
             .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
         streaming: E::stream(req),
+        priced_at,
     }
 }
 
@@ -1223,6 +1220,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
                 bound,
+                priced_at: f.frozen.priced_at,
             }],
         }
     }

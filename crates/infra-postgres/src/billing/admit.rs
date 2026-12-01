@@ -61,6 +61,7 @@ struct OpColumns {
     overrides: Vec<i64>,
     upper_bound: Vec<Decimal>,
     bound_units: Vec<serde_json::Value>,
+    priced_us: Vec<i64>,
 }
 
 impl OpColumns {
@@ -99,6 +100,7 @@ impl OpColumns {
             c.upper_bound.push(op.bound.amount.amount());
             c.bound_units
                 .push(serde_json::to_value(&op.bound).map_err(persistence)?);
+            c.priced_us.push(op.priced_at.as_microsecond());
         }
         Ok(c)
     }
@@ -371,18 +373,18 @@ async fn s1(
                     u.attached_role, u.p_request, u.p_attempt, u.p_part, u.p_slot, u.charge_policy,
                     u.origin, u.settlement_contract, u.resource_kind, u.resource_id, u.deployment_id,
                     u.provider, u.catalog_version_id, u.overrides_revision, u.upper_bound,
-                    u.bound_units, u.captured_model
+                    u.bound_units, u.captured_model, u.priced_us
                FROM unnest($2::uuid[], $3::uuid[], $4::int4[], $5::int8[], $6::int4[], $7::text[],
                            $8::text[], $9::uuid[], $10::int4[], $11::int8[], $12::int4[],
                            $13::text[], $14::text[], $15::text[], $16::text[], $17::uuid[],
                            $18::uuid[], $19::text[], $20::uuid[], $21::int8[], $22::numeric[],
-                           $23::jsonb[], $36::text[])
+                           $23::jsonb[], $36::text[], $37::int8[])
                     WITH ORDINALITY AS u(id, event_id, attempt_index, part_index, slot, role,
                                          attached_role, p_request, p_attempt, p_part, p_slot,
                                          charge_policy, origin, settlement_contract, resource_kind,
                                          resource_id, deployment_id, provider, catalog_version_id,
                                          overrides_revision, upper_bound, bound_units, captured_model,
-                                         ord)),
+                                         priced_us, ord)),
            root AS (
              SELECT period_anchor FROM billing_operations
               WHERE request_id = $1 ORDER BY created_at, id LIMIT 1),
@@ -420,14 +422,15 @@ async fn s1(
                 org_id, team_id, project_id, key_id, user_id, end_user_id, membership_id, tags,
                 tag_ids, resource_kind, resource_id, deployment_id, provider, catalog_version_id,
                 overrides_revision, upper_bound, bound_units, period_anchor, event_id, event_at,
-                lease_until, captured_model)
+                lease_until, captured_model, priced_at)
              SELECT w.id, $1, w.attempt_index, w.part_index, w.slot, w.role, w.attached_role,
                     p.parent_id, w.charge_policy, w.origin, w.settlement_contract, 'reserved',
                     $26, $27, $28, $29, $30, $31, $32, $33, $34, w.resource_kind, w.resource_id,
                     w.deployment_id, w.provider, w.catalog_version_id, w.overrides_revision,
                     w.upper_bound, w.bound_units, anchor.at, w.event_id, transaction_timestamp(),
                     clock_timestamp() + $35::bigint * interval '1 microsecond',
-                    w.captured_model
+                    w.captured_model,
+                    timestamptz 'epoch' + w.priced_us * interval '1 microsecond'
                FROM want w JOIN parents p ON p.ord = w.ord CROSS JOIN anchor
               WHERE anchor.at IS NOT NULL
                 AND EXISTS (SELECT 1 FROM team_live)
@@ -435,10 +438,12 @@ async fn s1(
                 AND NOT EXISTS (SELECT 1 FROM parents WHERE orphan)
               ORDER BY w.attempt_index, w.part_index, w.slot
              ON CONFLICT (request_id, attempt_index, part_index, slot) DO NOTHING
-             RETURNING id, attempt_index, part_index, slot, event_at)
+             RETURNING id, attempt_index, part_index, slot, event_at, priced_at)
            SELECT COALESCE(i.id, e.id) AS id, (i.id IS NOT NULL) AS "inserted!",
                   (extract(epoch FROM COALESCE(i.event_at, e.event_at)) * 1000000)::bigint
                     AS event_at_us,
+                  (extract(epoch FROM COALESCE(i.priced_at, e.priced_at)) * 1000000)::bigint
+                    AS priced_at_us,
                   (SELECT count(*) FROM fenced) AS "fenced!",
                   (SELECT count(*) FROM parents WHERE orphan) AS "orphans!",
                   (SELECT count(*) FROM team_live) AS "team_live!",
@@ -486,7 +491,8 @@ async fn s1(
         &tags,
         &tag_ids,
         ttl_us,
-        &c.captured as &[Option<String>]
+        &c.captured as &[Option<String>],
+        &c.priced_us
     )
     .fetch_all(&mut **tx)
     .await
@@ -519,6 +525,11 @@ async fn s1(
             key: spec.key,
             id: OperationId::new(from_uuid(id)),
             event_at: ts_from_micros(event_at_us).map_err(persistence)?,
+            priced_at: row
+                .priced_at_us
+                .map(ts_from_micros)
+                .transpose()
+                .map_err(persistence)?,
             replayed: !row.inserted,
         });
     }

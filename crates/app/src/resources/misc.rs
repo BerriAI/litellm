@@ -2443,7 +2443,9 @@ impl<A: ApiAuthentication + 'static> MiscResources<A> {
             catalog: catalog.id,
             overrides: OverridesRevision(snapshot.global.overrides_revision),
         };
-        let entry = snapshot.priced_entry(&row, CONTAINER_SERVICE, svc.clock.now());
+        // One instant prices the call: the entry the bound and the settlement share is resolved at it.
+        let now = svc.clock.now();
+        let entry = snapshot.priced_entry(&row, CONTAINER_SERVICE, now);
         let prices = entry
             .as_ref()
             .map(|e| e.lowered.prices.clone())
@@ -2452,7 +2454,6 @@ impl<A: ApiAuthentication + 'static> MiscResources<A> {
             .as_ref()
             .map(|e| e.lowered.adjustments.clone())
             .unwrap_or_default();
-        let now = svc.clock.now();
         let session = session_usage();
         let ctx = PricingContext {
             at: now,
@@ -2469,7 +2470,7 @@ impl<A: ApiAuthentication + 'static> MiscResources<A> {
             part_index: 0,
             slot: Slot::PRIMARY,
         };
-        let plan = container_plan(group, &row, key, bound, unboundable);
+        let plan = container_plan(group, &row, key, (bound, now), unboundable);
         let mut ticket = svc.admission.admit(p, AdmissionShape::CALL, plan).await?;
         let ratelimit = ticket.headers().clone();
         let admitted = ticket
@@ -2614,7 +2615,7 @@ fn container_plan(
     group: ModelGroupId,
     row: &DeploymentRow,
     key: OperationKey,
-    bound: UpperBound,
+    (bound, priced_at): (UpperBound, jiff::Timestamp),
     unboundable: Option<Unboundable>,
 ) -> CallPlan {
     CallPlan {
@@ -2647,6 +2648,7 @@ fn container_plan(
             contract: SettlementContract::Metered,
             charge: ChargePolicy::Billable,
             bound,
+            priced_at,
         }],
     }
 }

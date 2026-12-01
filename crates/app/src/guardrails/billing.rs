@@ -67,7 +67,7 @@ impl GuardrailAttached {
     ) -> Result<UpperBound, Unboundable> {
         priced_bound(
             &call.snapshot,
-            (call.price, self.clock.now()),
+            (call.price, call.priced_at),
             metering,
             (chars, images),
         )

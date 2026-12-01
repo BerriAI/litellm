@@ -94,6 +94,10 @@ pub struct OperationSpec {
     pub contract: SettlementContract,
     pub charge: ChargePolicy,
     pub bound: UpperBound,
+    /// The instant the bound was priced at, persisted as `billing_operations.priced_at`: the
+    /// settlement, the recovery and the price backfill resolve the cost adjustment at it, so a
+    /// window that opens or closes in between never makes the settled cost exceed the bound (§8.8).
+    pub priced_at: jiff::Timestamp,
 }
 
 /// A write the admission transaction makes together with the operations (design §8.15, §8.18.1).
@@ -266,8 +270,19 @@ pub struct AdmittedOp {
     pub key: OperationKey,
     pub id: OperationId,
     pub event_at: jiff::Timestamp,
+    /// The instant the operation was priced at; `None` for an operation admitted before it was
+    /// recorded, which settles at its `event_at`.
+    pub priced_at: Option<jiff::Timestamp>,
     /// The operation already existed: nothing was reserved again.
     pub replayed: bool,
+}
+
+impl AdmittedOp {
+    /// The instant the operation's cost adjustment is resolved at: the one recorded at
+    /// admission, else (an operation admitted before it was recorded) its `event_at`.
+    pub fn pricing_instant(&self) -> jiff::Timestamp {
+        self.priced_at.unwrap_or(self.event_at)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -919,6 +934,9 @@ pub struct BackfillCandidate {
     pub owner_org: Option<OrgId>,
     /// The model group of the event's deployment, which selects the cost adjustment.
     pub model_group: Option<ModelGroupId>,
+    /// The instant the event's operation was priced at, where settlement resolved the cost
+    /// adjustment; `None` once the operation is archived (the event's own time then stands in).
+    pub priced_at: Option<jiff::Timestamp>,
     /// What earlier adjustments of the event added.
     pub adjusted: Money,
 }
