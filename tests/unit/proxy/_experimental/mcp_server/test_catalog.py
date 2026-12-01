@@ -1,6 +1,6 @@
 import asyncio
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Final, Literal
