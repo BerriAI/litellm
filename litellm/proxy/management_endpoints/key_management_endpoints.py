@@ -585,7 +585,9 @@ def _effective_key_for_generate(data: GenerateKeyRequest, now: datetime) -> Lite
         else {**preset_columns, "allowed_routes": list(default_allowed_routes)}
     )
     expires: Final = (
-        now + timedelta(seconds=duration_in_seconds(duration=data.duration)) if data.duration is not None else None
+        now + timedelta(seconds=duration_in_seconds(duration=data.duration))
+        if data.duration is not None
+        else data.expires
     )
     budget_reset_at: Final = (
         get_budget_reset_time(budget_duration=data.budget_duration) if data.budget_duration is not None else None
@@ -1471,9 +1473,25 @@ async def validate_team_id_used_in_service_account_request(
     return True
 
 
+def _key_expiration_exceeds_limit(
+    data: GenerateKeyRequest | UpdateKeyRequest, maximum_duration: str, fill_defaults: bool, now: datetime
+) -> bool:
+    if data.duration:
+        return False
+    if not fill_defaults and data.duration is None and "duration" in data.model_fields_set:
+        return True
+    if data.expires is None:
+        return not fill_defaults and "expires" in data.model_fields_set
+    expires: Final = data.expires if data.expires.tzinfo is not None else data.expires.replace(tzinfo=timezone.utc)
+    maximum_expiration: Final = now + timedelta(seconds=duration_in_seconds(maximum_duration))
+    return expires > maximum_expiration
+
+
 def _enforce_upperbound_key_params(
     data: GenerateKeyRequest | UpdateKeyRequest,
     fill_defaults: bool = True,
+    *,
+    now: datetime | None = None,
 ) -> None:
     """
     Enforce upperbound limits on key parameters.
@@ -1505,7 +1523,22 @@ def _enforce_upperbound_key_params(
     if upperbound is None:
         return
 
-    _enforce_duration_upperbound(data, "duration", data.duration, upperbound.duration, fill_defaults=fill_defaults)
+    maximum_duration: Final = upperbound.duration
+    if maximum_duration is not None and _key_expiration_exceeds_limit(
+        data, maximum_duration, fill_defaults, now if now is not None else datetime.now(timezone.utc)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"expires is over max limit set in config - max_duration={maximum_duration}"},
+        )
+
+    _enforce_duration_upperbound(
+        data,
+        "duration",
+        data.duration,
+        maximum_duration,
+        fill_defaults=fill_defaults and data.expires is None,
+    )
     _enforce_numeric_upperbound(data, "max_budget", data.max_budget, upperbound.max_budget, fill_defaults=fill_defaults)
     _enforce_numeric_upperbound(
         data,
@@ -1622,6 +1655,8 @@ async def _common_key_generation_helper(
     litellm_changed_by: str | None,
     team_table: LiteLLM_TeamTableCachedObj | None,
     key_writer: KeyWriter | None = None,
+    *,
+    now: datetime | None = None,
 ) -> GenerateKeyResponse:
     from litellm.proxy import proxy_server
     from litellm.proxy.proxy_server import (
@@ -1728,6 +1763,7 @@ async def _common_key_generation_helper(
                     or key not in data.model_fields_set
                     or user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
                 )
+                and (key != "duration" or data.expires is None)
                 and key
                 in [
                     "max_budget",
@@ -1749,7 +1785,7 @@ async def _common_key_generation_helper(
                 setattr(data, key, litellm.default_key_generate_params.get(key, {}))
 
     # check if user set upperbound key/generate params on config.yaml
-    _enforce_upperbound_key_params(data, fill_defaults=True)
+    _enforce_upperbound_key_params(data, fill_defaults=True, now=now)
 
     _enforce_budget_delegation_ceiling(
         requested_max_budget=_requested_max_budget,
@@ -2008,7 +2044,8 @@ async def _common_key_generation_helper(
         )
         response = await generate_key_helper_fn(
             request_type="key",
-            **data_json,
+            expires=data.expires,
+            **{key: value for key, value in data_json.items() if key != "expires"},
             table_name="key",
             llm_router=llm_router,
             actor=user_api_key_dict,
@@ -4545,6 +4582,7 @@ async def update_key_fn(
     - rpm_limit_type: Optional[str] - RPM rate limit type - "best_effort_throughput", "guaranteed_throughput", or "dynamic"
     - allowed_cache_controls: Optional[list] - List of allowed cache control values
     - duration: Optional[str] - Key validity duration ("30d", "1h", etc.), null to never expire, or "-1" to never expire (deprecated, use null)
+    - expires: Optional[datetime] - Absolute expiration timestamp, read as UTC when it carries no timezone. An explicitly supplied duration takes precedence
     - permissions: Optional[dict] - Key-specific permissions
     - send_invite_email: Optional[bool] - Send invite email to user_id
     - guardrails: Optional[List[str]] - List of active guardrails for the key
@@ -5773,6 +5811,7 @@ async def generate_key_helper_fn(
     actor: UserAPIKeyAuth | None = None,
     rollover_max_budget: object = None,
     key_writer: KeyWriter | None = None,
+    expires: datetime | None = None,
 ):
     customer_metadata: Final = validated_customer_key_metadata(_DECODED_JSON.validate_python(metadata), None, actor)
     from litellm.proxy.proxy_server import premium_user, prisma_client
@@ -5793,12 +5832,11 @@ async def generate_key_helper_fn(
         else:
             token = f"sk-{secrets.token_urlsafe(LENGTH_OF_LITELLM_GENERATED_KEY)}"
 
-    if duration is None:  # allow tokens that never expire
-        expires = None
-    else:
-        # Add duration to current time for exact expiration (not standardized reset time)
-        duration_seconds: Final = duration_in_seconds(duration)
-        expires = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
+    resolved_expires: Final = (
+        datetime.now(timezone.utc) + timedelta(seconds=duration_in_seconds(duration))
+        if duration is not None
+        else (expires if expires is None or expires.tzinfo is not None else expires.replace(tzinfo=timezone.utc))
+    )
 
     if key_budget_duration is None:  # one-time budget
         key_reset_at = None
@@ -5879,7 +5917,7 @@ async def generate_key_helper_fn(
         key_data: Final = {
             "token": token,
             "key_alias": key_alias,
-            "expires": expires,
+            "expires": resolved_expires,
             "models": models,
             "aliases": aliases_json,
             "config": config_json,
@@ -6776,6 +6814,7 @@ async def _execute_virtual_key_regeneration(
     litellm_changed_by: str | None,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
+    now: datetime | None = None,
 ) -> GenerateKeyResponse:
     """Generate new token, update DB, invalidate cache, and return response."""
     from litellm.proxy import proxy_server
@@ -6844,7 +6883,7 @@ async def _execute_virtual_key_regeneration(
         if update_request is not None:
             await _enforce_custom_key_update_policy(hook=_custom_key_update_hook(proxy_server), data=update_request)
         # Enforce upperbound key params on regenerate (don't fill defaults)
-        _enforce_upperbound_key_params(data, fill_defaults=False)
+        _enforce_upperbound_key_params(data, fill_defaults=False, now=now)
         non_default_values = await prepare_key_update_data(
             data=data,
             existing_key_row=key_in_db,
