@@ -101,6 +101,7 @@ from litellm.types.utils import (
     CallTypes,
     LiteLLMBatch,
     StandardLoggingMCPToolCall,
+    StandardLoggingMetadata,
     StandardLoggingPayload,
     StandardLoggingPayloadErrorInformation,
     batch_chat_usage,
@@ -784,8 +785,9 @@ def logging_payload(
 
     id = get_spend_logs_id(call_type or "acompletion", response_obj_dict, kwargs, metadata)
     standard_logging_payload: Final = cast(StandardLoggingPayload | None, kwargs.get("standard_logging_object", None))
-    standard_logging_metadata: Final[Mapping[str, object]] = _OBJECT_MAPPING.validate_python(
-        (standard_logging_payload.get("metadata") if standard_logging_payload is not None else None) or {}
+    standard_logging_metadata: Final = cast(
+        StandardLoggingMetadata,
+        (standard_logging_payload.get("metadata") if standard_logging_payload is not None else None) or {},
     )
 
     end_user_id = get_end_user_id_for_cost_tracking(
