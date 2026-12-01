@@ -147,7 +147,7 @@ pub(crate) fn azure_spillover(input: &RowInput) -> Value {
     let additional = input
         .payload
         .as_ref()
-        .map(|payload| payload.hidden("additional_headers"))
+        .map(|payload| payload.hidden_param("additional_headers"))
         .filter(|headers| matches!(headers, Value::Dict(_)));
     for (headers, prefix) in [
         (input.kwargs.response_headers.as_ref(), ""),

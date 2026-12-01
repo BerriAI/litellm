@@ -113,7 +113,7 @@ impl<V: Clone + FromValue + std::marker::Send + Sync + 'static> DualCache<V, Bat
         else {
             return self.read_memory(&keys);
         };
-        let fetched = replies.settled().await;
+        let fetched = replies.await_reply().await;
         let local = self.read_memory(&keys)?;
         let fetched = match fetched {
             Ok(fetched) => fetched,

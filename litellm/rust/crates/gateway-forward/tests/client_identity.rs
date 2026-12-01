@@ -231,14 +231,14 @@ async fn each_request_carries_its_own_peer_over_a_shared_upstream_connection() {
     assert_eq!(connections.load(Ordering::SeqCst), 1);
 }
 
-/// The native app reads the client's address the way axum hands it over standalone.
+/// The Rust app reads the client's address the way axum hands it over standalone.
 #[rstest]
 #[tokio::test]
-async fn the_native_app_sees_the_tcp_peer_as_connect_info() {
+async fn the_rust_app_sees_the_tcp_peer_as_connect_info() {
     async fn admit(request: Request) -> Result<Request, (Box<Request>, &'static str)> {
         Ok(request)
     }
-    let native = Router::new().route(
+    let rust = Router::new().route(
         "/v1/messages",
         post(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
     );
@@ -251,7 +251,7 @@ async fn the_native_app_sees_the_tcp_peer_as_connect_info() {
             .unwrap(),
         UVICORN_KEEPALIVE,
         UVICORN_KEEPALIVE,
-        native,
+        rust,
         admit,
         std::future::pending(),
     ));

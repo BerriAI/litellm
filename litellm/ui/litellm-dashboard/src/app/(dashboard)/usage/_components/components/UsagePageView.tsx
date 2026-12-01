@@ -6,7 +6,7 @@
  * Works at 1m+ spend logs, by querying an aggregate table instead.
  */
 
-import { BarChart3, Download, Link2, Search, X } from "lucide-react";
+import { AlertTriangle, BarChart3, Download, Link2, Search, X } from "lucide-react";
 import { useQueryStates } from "nuqs";
 import type { DateRangePickerValue } from "@/components/shared/date_picker_types";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -17,6 +17,8 @@ import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/s
 import { ErrorState } from "@/components/shared/ErrorState";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
+import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -106,8 +108,10 @@ import ClientUsageSelect from "./ClientUsageSelect";
 import SpendByProvider from "./EntityUsage/SpendByProvider";
 import SubscriptionCosts from "./SubscriptionCost/SubscriptionCosts";
 import { useTagSummary } from "@/app/(dashboard)/hooks/tags/useTagSummary";
-import { Panel } from "./overview/Primitives";
+import { Panel, Segmented } from "./overview/Primitives";
 import UsageOverview from "./overview/UsageOverview";
+import PromptCachingTab from "./promptCaching/PromptCachingTab";
+import { computePromptCachingAnalytics } from "./promptCaching/promptCachingData";
 
 const GATEWAY_ENDPOINT_COLORS = ["#2b3fd6", "#ef4444"];
 
@@ -158,6 +162,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
 
   const [modelViewType, setModelViewType] = useState<ModelViewType>("groups");
   const [modelQuery, setModelQuery] = useState("");
+  const [cacheAlertThreshold, setCacheAlertThreshold] = useState<number>(20);
   const [isCloudZeroModalOpen, setIsCloudZeroModalOpen] = useState(false);
   const [isGlobalExportModalOpen, setIsGlobalExportModalOpen] = useState(false);
   const selectedUsageView = usageViewFromParams(urlParams);
@@ -415,6 +420,15 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     () => processActivityData(userSpendData, "mcp_servers", teams),
     [userSpendData, teams],
   );
+  const promptCachingAnalytics = useMemo(
+    () =>
+      computePromptCachingAnalytics(
+        sortedDailyResults,
+        modelViewType === "groups" ? "model_groups" : "models",
+        cacheAlertThreshold,
+      ),
+    [sortedDailyResults, modelViewType, cacheAlertThreshold],
+  );
 
   const fetchTopApiKeys = useCallback(
     (model: string) =>
@@ -529,6 +543,18 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       <TabsTrigger value="models" className="flex-none px-3">
                         {t("usage.pageView.tabs.modelActivity")}
                       </TabsTrigger>
+                      <TabsTrigger value="prompt-caching" className="flex-none px-3">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span>{t("usage.pageView.tabs.promptCaching")}</span>
+                          {!loading && promptCachingAnalytics.flaggedRows.length > 0 && (
+                            <Badge variant="destructive" className="h-4 px-1.5 text-[10px]">
+                              {t("usage.pageView.promptCaching.lowBadge", {
+                                count: promptCachingAnalytics.flaggedRows.length,
+                              })}
+                            </Badge>
+                          )}
+                        </span>
+                      </TabsTrigger>
                       <TabsTrigger value="keys" className="flex-none px-3">
                         {t("usage.pageView.tabs.keyActivity")}
                       </TabsTrigger>
@@ -562,6 +588,51 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       loading={loading}
                       requestCountsPending={requestCountsPending}
                       budget={currentUser?.max_budget ?? null}
+                      promptCachingAlert={
+                        !loading && promptCachingAnalytics.flaggedRows.length > 0 ? (
+                          <Alert
+                            variant="warning"
+                            className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
+                          >
+                            <div className="flex items-start gap-2.5">
+                              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                              <div className="space-y-1">
+                                <AlertTitle>
+                                  {t("usage.pageView.promptCaching.overviewAlertTitle", {
+                                    count: promptCachingAnalytics.flaggedRows.length,
+                                    threshold: cacheAlertThreshold,
+                                  })}
+                                </AlertTitle>
+                                <AlertDescription className="flex flex-wrap items-center gap-2">
+                                  {promptCachingAnalytics.flaggedRows.slice(0, 3).map((row) => (
+                                    <span
+                                      key={row.model}
+                                      className="inline-flex items-center gap-1.5 rounded-md border bg-background/80 px-2 py-0.5 text-xs text-foreground"
+                                    >
+                                      <ProviderLogo provider={row.provider} className="size-3.5 rounded-[3px]" />
+                                      <span className="font-mono font-medium">{row.model}</span>
+                                      <span className="font-semibold text-destructive tabular-nums">
+                                        {`${row.hitRate.toFixed(1)}%`}
+                                        {!row.isLow && row.isRegression && row.deltaPct !== null
+                                          ? ` (${t("usage.pageView.promptCaching.deltaPp", { delta: row.deltaPct.toFixed(0) })})`
+                                          : ""}
+                                      </span>
+                                    </span>
+                                  ))}
+                                </AlertDescription>
+                              </div>
+                            </div>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="shrink-0"
+                              onClick={() => void setUrlParams(usageTabPatch("prompt-caching"))}
+                            >
+                              {t("usage.pageView.promptCaching.openTab")}
+                            </Button>
+                          </Alert>
+                        ) : null
+                      }
                       subscriptionCosts={
                         <SubscriptionCosts
                           accessToken={accessToken}
@@ -663,6 +734,38 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                         fetchTopApiKeys={dailyActivityRequest ? fetchTopApiKeys : undefined}
                       />
                     )}
+                  </TabsContent>
+                  <TabsContent value="prompt-caching">
+                    <div className="mt-2 mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-medium text-muted-foreground">
+                          {t("usage.pageView.promptCaching.alertThreshold")}
+                        </span>
+                        <Segmented
+                          label={t("usage.pageView.promptCaching.alertThresholdLabel")}
+                          value={String(cacheAlertThreshold)}
+                          options={[10, 20, 30, 40].map((threshold) => ({
+                            value: String(threshold),
+                            label: t("usage.pageView.promptCaching.thresholdOption", { threshold }),
+                          }))}
+                          onChange={(val) => setCacheAlertThreshold(Number(val))}
+                        />
+                        {![10, 20, 30, 40].includes(cacheAlertThreshold) && (
+                          <Badge variant="outline" className="font-mono text-xs tabular-nums">
+                            {t("usage.pageView.promptCaching.customThreshold", {
+                              threshold: cacheAlertThreshold,
+                            })}
+                          </Badge>
+                        )}
+                      </div>
+                      <ModelViewToggle value={modelViewType} onChange={setModelViewType} />
+                    </div>
+                    <PromptCachingTab
+                      analytics={promptCachingAnalytics}
+                      loading={loading}
+                      thresholdPct={cacheAlertThreshold}
+                      onThresholdChange={setCacheAlertThreshold}
+                    />
                   </TabsContent>
                   <TabsContent value="keys" keepMounted>
                     <KeyActivityPanel
