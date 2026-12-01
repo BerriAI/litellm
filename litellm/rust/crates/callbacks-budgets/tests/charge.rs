@@ -8,7 +8,7 @@ use std::{
 };
 
 use litellm_callbacks::{
-    BudgetReservation, HostException, HostFault, HostRequest, ReservationEntry, hosted,
+    BudgetReservation, HostException, HostFault, HostRequest, ReservationEntry, hosted_coroutine,
 };
 use litellm_callbacks_budgets::{
     CounterError, CounterOutcome, CounterStep, CustomerScopeSpend, CustomerWindow, charge_counters,
@@ -130,7 +130,7 @@ async fn run(
     request: Option<RequestRedis>,
 ) -> Run {
     let store = Arc::clone(store);
-    let mut body = hosted(move |host| async move {
+    let mut body = hosted_coroutine(move |host| async move {
         charge_counters(&store, &host, request.as_ref(), &step, reservation.as_ref()).await
     });
     let mut calls = Vec::new();

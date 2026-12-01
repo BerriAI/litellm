@@ -43,7 +43,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
 use super::Registered;
-use crate::host::NativeRows;
+use crate::host::RustRows;
 
 /// The name Python registers the hook under.
 pub(crate) const NAME: &str = "parallel_request_limiter";
@@ -126,7 +126,7 @@ impl Settings {
 
 /// The tokens a call asks for, input and output, as the proxy estimates them before it runs. `Err`
 /// for a body only Python's estimator reads, one that carries media.
-fn estimated(
+fn estimate_tokens(
     body: &Value,
     call_type: &str,
     min_tpm_limit: Option<i64>,
@@ -148,7 +148,7 @@ fn estimated(
 /// Whether only Python's estimator tells the tokens the body sent to `path` asks for.
 pub(crate) fn python_estimates(body: &mut Map<String, Value>, path: &str) -> bool {
     let mut sent = Value::Object(std::mem::take(body));
-    let python = estimated(
+    let python = estimate_tokens(
         &sent,
         call_type(path).map_or("", <&str>::from),
         None,
@@ -163,7 +163,7 @@ pub(crate) fn python_estimates(body: &mut Map<String, Value>, path: &str) -> boo
 
 /// What a call reserves from a token limit, after the output cap the proxy writes into a body
 /// that sets none, so one unbounded answer cannot overshoot the smallest limit.
-fn reserved(
+fn cap_and_estimate_tokens(
     body: &mut Value,
     call_type: &str,
     min_tpm_limit: i64,
@@ -185,7 +185,7 @@ fn reserved(
     if let Some(implicit) = implicit {
         write_output_cap(body, call_type, implicit);
     }
-    estimated(body, call_type, Some(min_tpm_limit), cap)
+    estimate_tokens(body, call_type, Some(min_tpm_limit), cap)
 }
 
 fn unix_now() -> f64 {
@@ -198,7 +198,7 @@ fn unix_now() -> f64 {
 pub type ModelLimits = Arc<BTreeMap<String, i64>>;
 
 /// The limits a virtual key holds, which the limiter enforces after authentication. The key's
-/// row carries them, read once where the native host reads the key.
+/// row carries them, read once where the Rust host reads the key.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct KeyLimits {
     pub rpm: Option<i64>,
@@ -240,7 +240,7 @@ impl Caller {
     /// A key is named by the hash its row is stored under, as Python's `api_key` is, and the
     /// master key by Python's alias for it. The master key holds no limit. A limit is only read
     /// from a stored row: a key copy of a team holds none here.
-    pub(crate) fn of(identity: &Authenticated<NativeRows>) -> Self {
+    pub(crate) fn of(identity: &Authenticated<RustRows>) -> Self {
         let auth_core::Caller {
             credential,
             affiliation:
@@ -277,7 +277,7 @@ impl Caller {
                 .and_then(|end_user| end_user.end_user_id.clone()),
             limits,
             user: user
-                .and_then(Named::stored)
+                .and_then(Named::as_stored)
                 .map(|user| user.record.limits)
                 .unwrap_or_default(),
             team: match team {
@@ -294,7 +294,7 @@ impl Caller {
                 .unwrap_or_default(),
             org: org
                 .as_ref()
-                .and_then(Named::stored)
+                .and_then(Named::as_stored)
                 .map(|org| org.limits)
                 .unwrap_or_default(),
         }
@@ -363,7 +363,7 @@ impl Caller {
 
 /// The tokens Python charges a served call: those `token_type` counts, less the prompt tokens read
 /// from cache.
-fn charged(used: &UsageRecord, token_type: TokenRateLimitType) -> i64 {
+fn tokens_to_charge(used: &UsageRecord, token_type: TokenRateLimitType) -> i64 {
     let count = |tokens: &Option<Scalar>| match tokens {
         Some(Scalar::Int(tokens)) => Value::from(i64::try_from(*tokens).unwrap_or(i64::MAX)),
         _ => Value::from(0),
@@ -415,7 +415,7 @@ fn manifest() -> Manifest {
     Manifest {
         selection: Selection {
             activation: Activation::Required,
-            ..Selection::named(NAME)
+            ..Selection::with_name(NAME)
         },
         subscriptions: vec![
             Subscription {
@@ -446,7 +446,7 @@ fn manifest() -> Manifest {
 
 /// The members of `capped` that `sent` does not hold the same, which is the output cap the
 /// limiter wrote.
-fn written(sent: &Map<String, Value>, capped: Map<String, Value>) -> Map<String, Value> {
+fn written_output_cap(sent: &Map<String, Value>, capped: Map<String, Value>) -> Map<String, Value> {
     capped
         .into_iter()
         .filter(|(name, value)| sent.get(name) != Some(value))
@@ -469,7 +469,7 @@ impl KeyLimiter {
     }
 
     /// The limiter as the stage registers it, with each request's admission made from its caller.
-    pub(crate) fn registered(self: &Arc<Self>) -> Registered {
+    pub(crate) fn to_registered(self: &Arc<Self>) -> Registered {
         let limiter = self.clone();
         Registered::for_caller(self.clone(), move |identity| Admission {
             limiter: limiter.clone(),
@@ -547,9 +547,13 @@ impl KeyLimiter {
             .min();
         let reserves = self.limiter.engine().settings().tpm_reservation_enabled;
         let estimated_tokens = match (min_tpm_limit, body) {
-            (Some(min_tpm_limit), Some(body)) if reserves => {
-                reserved(body, call_type, min_tpm_limit, &self.limiter.cap_settings()).ok()
-            }
+            (Some(min_tpm_limit), Some(body)) if reserves => cap_and_estimate_tokens(
+                body,
+                call_type,
+                min_tpm_limit,
+                &self.limiter.cap_settings(),
+            )
+            .ok(),
             _ => None,
         };
         PreCallFacts {
@@ -597,7 +601,7 @@ impl KeyLimiter {
         }
         *admission.phase.lock() = Phase::Admitted;
         let cap = match (sent, capped) {
-            (Some(sent), Some(Value::Object(capped))) => written(sent, capped),
+            (Some(sent), Some(Value::Object(capped))) => written_output_cap(sent, capped),
             _ => Map::new(),
         };
         Ok((!cap.is_empty())
@@ -629,7 +633,7 @@ impl KeyLimiter {
             .zip(group)
             .map(|(requested, group)| RateLimitedModel { requested, group });
         let facts = SuccessFacts {
-            total_tokens: charged(&used, self.token_type),
+            total_tokens: tokens_to_charge(&used, self.token_type),
             targets: admission.caller.targets(),
             served_model,
             ..SuccessFacts::default()
@@ -644,7 +648,7 @@ impl KeyLimiter {
 #[cfg(feature = "test-support")]
 impl KeyLimiter {
     /// What this process's memory holds of a counter, for a test to read what was counted.
-    pub fn counted(&self, kind: &str, descriptor: &str, value: &str) -> Option<f64> {
+    pub fn local_counter_value(&self, kind: &str, descriptor: &str, value: &str) -> Option<f64> {
         use litellm_redis_store::{
             Number,
             rate_limits::{Entry, Local, Scope},
@@ -773,13 +777,13 @@ mod tests {
         KeyLimiter::new(
             Settings::default(),
             counters(None),
-            crate::boot::unhosted(&Config::default()),
+            crate::boot::router_without_host(&Config::default()),
         )
     }
 
     /// Each descriptor's kind, the value it counts under and its request and token limits.
     fn described(
-        identity: &Authenticated<NativeRows>,
+        identity: &Authenticated<RustRows>,
     ) -> Vec<(String, String, Option<i64>, Option<i64>)> {
         limiter()
             .descriptors(&Caller::of(identity), None)
@@ -798,7 +802,7 @@ mod tests {
 
     /// A user in a team in an organization, each with its own limits, called for an end user
     /// with its own.
-    fn member() -> Authenticated<NativeRows> {
+    fn member() -> Authenticated<RustRows> {
         key(
             "stored",
             None,
@@ -853,7 +857,7 @@ mod tests {
     }
 
     /// The same names with no row stored behind any of them.
-    fn unstored() -> Authenticated<NativeRows> {
+    fn unstored() -> Authenticated<RustRows> {
         key(
             "stored",
             None,
@@ -915,7 +919,7 @@ mod tests {
     #[case::named_with_no_row(unstored())]
     #[case::the_master_key(master())]
     fn a_caller_with_no_stored_row_holds_no_limit_beyond_its_keys(
-        #[case] identity: Authenticated<NativeRows>,
+        #[case] identity: Authenticated<RustRows>,
     ) {
         assert_eq!(described(&identity), []);
     }
@@ -924,7 +928,7 @@ mod tests {
     #[case::stored(member(), Some("e1"))]
     #[case::unstored(unstored(), None)]
     fn a_settled_call_is_charged_to_every_name_the_caller_has(
-        #[case] identity: Authenticated<NativeRows>,
+        #[case] identity: Authenticated<RustRows>,
         #[case] end_user_id: Option<&str>,
     ) {
         assert_eq!(

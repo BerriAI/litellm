@@ -1,5 +1,5 @@
-//! Each check reads the config the native app was built from and one part of a request, and names
-//! why the native app would not answer that request as Python does, or `None`. The checks run in
+//! Each check reads the config the Rust app was built from and one part of a request, and names
+//! why the Rust app would not answer that request as Python does, or `None`. The checks run in
 //! three stages, each named for what its checks read and each in order, cheapest first. `mod.rs`
 //! authenticates the caller before `CALLER` and reads the body before `BODY`, so neither happens
 //! for a request an earlier stage sent to Python. A JWT's body is read before it is authenticated,
@@ -20,7 +20,7 @@ use litellm_gateway_auth::Authenticated;
 use serde_json::{Map, Value};
 
 use super::{Admit, Refused};
-use crate::host::NativeRows;
+use crate::host::RustRows;
 
 pub(super) use body::{end_user_id, fields as body_fields};
 pub(super) use model::model;
@@ -42,7 +42,7 @@ impl Reason {
     }
 }
 
-pub(super) type Authentication = Result<Authenticated<NativeRows>, litellm_gateway_auth::Error>;
+pub(super) type Authentication = Result<Authenticated<RustRows>, litellm_gateway_auth::Error>;
 pub(super) type Fields = Map<String, Value>;
 
 type CallerCheck = fn(&Admit, &Parts, &Authentication) -> Option<Reason>;

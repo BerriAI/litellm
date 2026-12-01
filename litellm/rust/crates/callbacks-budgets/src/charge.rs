@@ -32,8 +32,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     counters::{
-        self, CustomerScopeSpend, CustomerWindow, Scope, Task, WindowedEntity, charged,
-        entity_label, plan,
+        self, CustomerScopeSpend, CustomerWindow, Scope, Task, WindowedEntity, entity_label,
+        nonzero_cost, plan,
     },
     engine::{self, Settle},
     window::{self, Moment},
@@ -207,7 +207,7 @@ enum Unit {
 }
 
 impl Unit {
-    fn warmed(&self) -> &SpendCounter {
+    fn counter(&self) -> &SpendCounter {
         match self {
             Self::Counter { counter, .. }
             | Self::Window { counter, .. }
@@ -255,7 +255,7 @@ impl Named {
     fn counters(&self) -> Vec<SpendCounter> {
         self.units
             .iter()
-            .map(|unit| unit.warmed().clone())
+            .map(|unit| unit.counter().clone())
             .collect()
     }
 }
@@ -314,7 +314,7 @@ pub async fn charge_counters(
         store,
         host,
         step,
-        cost: charged(step.response_cost),
+        cost: nonzero_cost(step.response_cost),
         held: held.iter().map(|(_, counter)| counter.clone()).collect(),
     };
     match run.phases(request, open, &held, &mut outcome).await {
@@ -750,7 +750,7 @@ async fn ensure_warmed_counters(
     let mut warmed: Vec<Option<Warmed>> = units
         .iter()
         .map(|unit| {
-            let counter = unit.warmed();
+            let counter = unit.counter();
             if reserved.contains(&counter.key()) {
                 return Some(Warmed::Skip);
             }
@@ -764,20 +764,20 @@ async fn ensure_warmed_counters(
         .iter()
         .zip(&warmed)
         .filter(|(_, warmed)| warmed.is_none())
-        .map(|(unit, _)| unit.warmed().clone())
+        .map(|(unit, _)| unit.counter().clone())
         .collect();
     if cold.is_empty() {
-        return settled(warmed);
+        return skip_undecided(warmed);
     }
     let fallback = {
         let seeding = store.lock_seeds(&cold).await;
         let reread;
-        let reads = if seeding.waited() {
+        let reads = if seeding.has_waited() {
             reread = read_counters(store, &cold).await;
             for (unit, warmed) in units.iter().zip(warmed.iter_mut()) {
                 if warmed.is_none()
                     && reread
-                        .get(unit.warmed())
+                        .get(unit.counter())
                         .is_some_and(|read| read.value.is_some())
                 {
                     *warmed = Some(Warmed::Charge);
@@ -790,10 +790,10 @@ async fn ensure_warmed_counters(
         seed_cold_counters(store, host, units, reads, &mut warmed).await
     };
     charge_from_cached_spend(store, host, units, fallback, &mut warmed).await;
-    settled(warmed)
+    skip_undecided(warmed)
 }
 
-fn settled(warmed: Vec<Option<Warmed>>) -> Vec<Warmed> {
+fn skip_undecided(warmed: Vec<Option<Warmed>>) -> Vec<Warmed> {
     warmed
         .into_iter()
         .map(|warmed| warmed.unwrap_or(Warmed::Skip))
@@ -1003,7 +1003,7 @@ async fn charge_from_cached_spend(
                 .iter()
                 .zip(spends.into_iter().chain(std::iter::repeat(0.0)))
                 .map(|(index, spend)| async move {
-                    let counter = units[*index].warmed();
+                    let counter = units[*index].counter();
                     if spend > 0.0 {
                         raise_to_cached_spend(store, counter, spend).await?;
                     }
@@ -1075,7 +1075,7 @@ fn increments(named: Named, warmed: &[Warmed], cost: f64) -> Charged {
             for index in task.units {
                 match &warmed[index] {
                     Warmed::Charge => {
-                        task_pending.push((units[index].warmed().clone(), Number::Float(cost)));
+                        task_pending.push((units[index].counter().clone(), Number::Float(cost)));
                     }
                     Warmed::Skip => {}
                     Warmed::Failed(failure) if units[index].fails_task() => {

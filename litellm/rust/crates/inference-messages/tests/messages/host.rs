@@ -57,8 +57,8 @@ impl RecordingHost {
     pub fn request(&self) -> Result<MessagesCall, Error> {
         self.call.request()
     }
-    pub fn runtime(&self) -> litellm_host_native::in_process::Host<'_, (), Self, ()> {
-        litellm_host_native::in_process::Host {
+    pub fn runtime(&self) -> litellm_host_rust::in_process::Host<'_, (), Self, ()> {
+        litellm_host_rust::in_process::Host {
             services: &(),
             interceptors: self,
             stream: &(),
@@ -166,7 +166,7 @@ async fn rejected_results_are_not_delivered_or_cached(
         }
     }
     let result = if hosted {
-        litellm_host_native::in_process::run_hosted(
+        litellm_host_rust::in_process::run_hosted(
             route.clone().machine(host.request().unwrap(), None),
             host.runtime(),
         )
@@ -179,8 +179,8 @@ async fn rejected_results_are_not_delivered_or_cached(
             .map(|_| ())
     };
     let error = result.unwrap_err();
-    assert_eq!(error.declined().is_some(), cached);
-    assert_eq!(error.dispatched(), !cached);
+    assert_eq!(error.as_declined().is_some(), cached);
+    assert_eq!(error.may_have_reached_provider(), !cached);
     assert!(
         litellm_error::Report::new(&error)
             .to_string()
@@ -214,7 +214,7 @@ async fn response_hook_declines_are_terminal(call: MessagesCall, #[case] hosted:
     };
     let route = messages_route(no_secrets());
     let result = if hosted {
-        litellm_host_native::in_process::run_hosted(
+        litellm_host_rust::in_process::run_hosted(
             route.machine(host.request().unwrap(), None),
             host.runtime(),
         )
@@ -227,8 +227,8 @@ async fn response_hook_declines_are_terminal(call: MessagesCall, #[case] hosted:
             .map(|_| ())
     };
     let error = result.unwrap_err();
-    assert!(error.declined().is_none());
-    assert!(error.dispatched());
+    assert!(error.as_declined().is_none());
+    assert!(error.may_have_reached_provider());
     assert!(
         litellm_error::Report::new(&error)
             .to_string()
@@ -238,7 +238,7 @@ async fn response_hook_declines_are_terminal(call: MessagesCall, #[case] hosted:
 }
 
 async fn run_through(host: &RecordingHost) -> Result<MessagesOutput, Error> {
-    litellm_host_native::in_process::run_hosted(
+    litellm_host_rust::in_process::run_hosted(
         machine(Arc::new(RecordingSecrets::empty()))(host.request()?),
         host.runtime(),
     )

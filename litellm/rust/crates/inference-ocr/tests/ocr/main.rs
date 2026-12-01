@@ -63,7 +63,7 @@ async fn perform(request: LiteLLMOcrRequest) -> Result<LiteLLMOcrResponse, Error
 }
 
 async fn perform_with(host: LocalOcrHost) -> Result<LiteLLMOcrResponse, Error> {
-    let result = litellm_host_native::in_process::run_hosted(
+    let result = litellm_host_rust::in_process::run_hosted(
         ocr_route().machine(host.request()?, None),
         host.runtime(),
     )
@@ -212,8 +212,8 @@ impl LocalOcrHost {
             })
             .ok_or(Error::MissingField("OCR request"))
     }
-    pub fn runtime(&self) -> litellm_host_native::in_process::Host<'_, Self, Self, ()> {
-        litellm_host_native::in_process::Host {
+    pub fn runtime(&self) -> litellm_host_rust::in_process::Host<'_, Self, Self, ()> {
+        litellm_host_rust::in_process::Host {
             services: self,
             interceptors: self,
             stream: &(),
@@ -221,7 +221,7 @@ impl LocalOcrHost {
         }
     }
 }
-impl litellm_host_native::services::HostCallHandler<Ocr> for LocalOcrHost {
+impl litellm_host_rust::services::HostCallHandler<Ocr> for LocalOcrHost {
     async fn handle_host_call(&self, op: OcrOp) -> Result<(), Error> {
         match op {
             OcrOp::AcquireAzureAdToken(_) => Err(Error::Auth(

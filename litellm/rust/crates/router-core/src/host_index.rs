@@ -128,7 +128,12 @@ impl HostIndexes {
 
     /// A deployment joined the list at `position` (`_add_deployment` then
     /// `_add_model_to_list_and_index_map`); `add` is `add_deployment`, which also names its group.
-    pub fn added(&mut self, entry: &Map<String, Value>, position: usize, add: bool) {
+    pub fn index_added_deployment(
+        &mut self,
+        entry: &Map<String, Value>,
+        position: usize,
+        add: bool,
+    ) {
         let params = entry.get("litellm_params").and_then(Value::as_object);
         let info = entry.get("model_info").and_then(Value::as_object);
         let model_name = entry.get("model_name").and_then(Value::as_str);
@@ -214,7 +219,11 @@ impl HostIndexes {
     }
 
     /// The deployment `id` left the list from `position` (`_update_deployment_indices_after_removal`).
-    pub fn removed(&mut self, id: &str, position: usize) -> Result<(), RemovalError> {
+    pub fn update_deployment_indices_after_removal(
+        &mut self,
+        id: &str,
+        position: usize,
+    ) -> Result<(), RemovalError> {
         let mut id_map = Map::new();
         for (key, held) in std::mem::take(&mut self.id_map) {
             if key == id {
@@ -278,7 +287,7 @@ impl HostIndexes {
     }
 
     /// What the name index holds for `name`, as written.
-    pub fn named(&self, name: &str) -> Option<&Value> {
+    pub fn name_entry(&self, name: &str) -> Option<&Value> {
         self.model_name.get(name)
     }
 
@@ -621,17 +630,21 @@ mod tests {
     #[test]
     fn removal_shifts_every_index_and_drops_emptied_names() {
         let mut indexes = HostIndexes::default();
-        indexes.added(&entry("gpt", "a", "openai/a"), 0, false);
-        indexes.added(&entry("gpt", "b", "openai/b"), 1, false);
-        indexes.added(&entry("claude", "c", "anthropic/c"), 2, false);
+        indexes.index_added_deployment(&entry("gpt", "a", "openai/a"), 0, false);
+        indexes.index_added_deployment(&entry("gpt", "b", "openai/b"), 1, false);
+        indexes.index_added_deployment(&entry("claude", "c", "anthropic/c"), 2, false);
         indexes.set_model_names(vec!["gpt".into(), "claude".into(), "broken".into()]);
-        indexes.removed("a", 0).unwrap();
+        indexes
+            .update_deployment_indices_after_removal("a", 0)
+            .unwrap();
         assert_eq!(
             indexes.id_map,
             json!({"b": 0, "c": 1}).as_object().unwrap().clone()
         );
         assert_eq!(indexes.model_name["gpt"], json!([0]));
-        indexes.removed("c", 1).unwrap();
+        indexes
+            .update_deployment_indices_after_removal("c", 1)
+            .unwrap();
         assert!(!indexes.model_name.contains_key("claude"));
         assert_eq!(indexes.model_names, vec![json!("gpt"), json!("broken")]);
         assert_eq!(indexes.deployment_names.len(), 3);

@@ -29,10 +29,10 @@ impl TagRepository {
     }
 
     /// Up to `limit` tag names.
-    pub async fn names(&self, limit: i64) -> Result<Vec<String>, litellm_db::Error> {
+    pub async fn find_names(&self, limit: i64) -> Result<Vec<String>, litellm_db::Error> {
         self.database
             .run(TAG_NAMES, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_tag_names(session.executor(), limit).await
             })
             .await
@@ -48,7 +48,7 @@ impl TagRepository {
         }
         self.database
             .run(FIND_TAGS, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_tags(session.executor(), names).await
             })
             .await

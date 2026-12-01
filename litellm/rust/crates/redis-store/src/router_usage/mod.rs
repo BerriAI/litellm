@@ -241,7 +241,7 @@ impl RouterUsage {
         if local.is_some_and(|local| local.as_f64() >= limit.as_f64()) {
             return Ok(local);
         }
-        Ok(match self.shared(counter).await {
+        Ok(match self.get_shared(counter).await {
             Shared::Unasked => local,
             Shared::Failed => None,
             Shared::Read(count) => count,
@@ -252,7 +252,7 @@ impl RouterUsage {
     /// count when Redis has none, is absent, refuses or fails.
     pub async fn shared_or_local(&self, counter: &Counter) -> Result<Option<Number>, Error> {
         let local = self.get_local(counter)?;
-        Ok(match self.shared(counter).await {
+        Ok(match self.get_shared(counter).await {
             Shared::Read(Some(count)) => Some(count),
             Shared::Unasked | Shared::Failed | Shared::Read(None) => local,
         })
@@ -276,7 +276,7 @@ impl RouterUsage {
 
     /// `redis_cache.get_cache` of one counter, which `RedisCache` answers with `None` on a failure
     /// and its breaker refuses.
-    async fn shared(&self, counter: &Counter) -> Shared {
+    async fn get_shared(&self, counter: &Counter) -> Shared {
         let Some(client) = self.usage.redis().client() else {
             return Shared::Unasked;
         };

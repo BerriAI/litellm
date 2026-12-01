@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use litellm_http::{
     Phases,
-    outbound::{json, json_bytes, signed},
+    outbound::{json, json_bytes, sign_request},
 };
 use litellm_llms::base_llm::auth::Authenticated;
 use serde_json::Value;
@@ -61,7 +61,7 @@ pub fn outbound_request(
     let request = json(url, &headers, body, timeout)?;
     match signer {
         None => Ok(request),
-        Some(signer) => signed(request, &signer),
+        Some(signer) => sign_request(request, &signer),
     }
 }
 
@@ -81,7 +81,7 @@ pub fn serialized_outbound_request(
     let request = json_bytes(url, &headers, body, timeout)?;
     match signer {
         None => Ok(request),
-        Some(signer) => signed(request, &signer),
+        Some(signer) => sign_request(request, &signer),
     }
 }
 
