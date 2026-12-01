@@ -1,8 +1,10 @@
+from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
+from litellm.proxy.mcp_server.management_views import management_origin
 from litellm.repositories.table_repositories import AuditLogRepository
 
 if TYPE_CHECKING:
@@ -19,6 +21,21 @@ class MCPAuditTransition(BaseModel):
 
     approval_status: Literal["active", "approved", "pending_review", "rejected"] | None = None
     transport: Literal["http", "sse", "stdio"] | None = None
+    server_name: str | None = None
+    alias: str | None = None
+    description: str | None = None
+    origin: str | None = None
+    allowed_tools: tuple[str, ...] | None = None
+    timeout: float | None = None
+    rpm: int | None = None
+    max_concurrent_requests: int | None = None
+    available_on_public_internet: bool | None = None
+    allow_all_keys: bool | None = None
+
+    @field_validator("origin")
+    @classmethod
+    def _safe_origin(cls, value: str | None) -> str | None:
+        return management_origin(value)
 
 
 class MCPAuditEvent(BaseModel):
@@ -60,12 +77,27 @@ def _transition(value: object) -> MCPAuditTransition | None:
         )
     except ValidationError:
         return None
-    return parsed if parsed.approval_status is not None or parsed.transport is not None else None
+    return parsed
+
+
+def changed_audit_fields(
+    before: MCPAuditTransition | None, after: MCPAuditTransition | None
+) -> tuple[str, ...]:
+    previous: Final[Mapping[str, object]] = before.model_dump(exclude_none=True) if before is not None else {}
+    current: Final[Mapping[str, object]] = after.model_dump(exclude_none=True) if after is not None else {}
+    return tuple(field for field in MCPAuditTransition.model_fields if previous.get(field) != current.get(field))
+
+
+def _changed_values(snapshot: MCPAuditTransition | None, fields: tuple[str, ...]) -> MCPAuditTransition | None:
+    if snapshot is None or not fields:
+        return None
+    return MCPAuditTransition.model_validate(snapshot.model_dump(include=frozenset(fields)))
 
 
 def _event(row: "LiteLLM_AuditLog") -> MCPAuditEvent:
     before: Final = _transition(row.before_value)
     after: Final = _transition(row.updated_values)
+    changed: Final = changed_audit_fields(before, after)
     return MCPAuditEvent(
         id=row.id,
         updated_at=row.updated_at,
@@ -76,13 +108,9 @@ def _event(row: "LiteLLM_AuditLog") -> MCPAuditEvent:
         table_name=row.table_name,
         object_id=row.object_id,
         action="created" if row.action == "created" else "deleted" if row.action == "deleted" else "updated",
-        before=before,
-        after=after,
-        changed_fields=tuple(
-            field
-            for field in ("approval_status", "transport")
-            if getattr(before, field, None) != getattr(after, field, None)
-        ),
+        before=_changed_values(before, changed),
+        after=_changed_values(after, changed),
+        changed_fields=changed,
     )
 
 
@@ -102,10 +130,9 @@ class _AuditStoredValue(MCPAuditTransition):
     effective_subject: str | None = None
 
 
-def audit_snapshot(snapshot: MCPAuditTransition, principal: MCPAuditPrincipal) -> str:
-    return _AuditStoredValue(
-        approval_status=snapshot.approval_status, transport=snapshot.transport, effective_subject=principal.subject
-    ).model_dump_json(exclude_none=True)
+def audit_snapshot(snapshot: MCPAuditTransition, principal: MCPAuditPrincipal, fields: tuple[str, ...]) -> str:
+    value: Final = _AuditStoredValue(effective_subject=principal.subject)
+    return value.model_copy(update=snapshot.model_dump(include=frozenset(fields))).model_dump_json(exclude_none=True)
 
 
 async def list_mcp_audit_events(prisma: "PrismaClient", *, limit: int, offset: int) -> MCPAuditPage:

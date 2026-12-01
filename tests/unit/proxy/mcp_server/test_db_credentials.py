@@ -59,6 +59,7 @@ from litellm.proxy.mcp_server.db import (
     store_user_oauth_credential,
     update_mcp_server,
 )
+from litellm.proxy.mcp_server.management_audit import MCPAuditPrincipal, get_mcp_audit_event
 from litellm.types.mcp import MCPAuth, MCPTransport
 
 if TYPE_CHECKING:
@@ -132,6 +133,71 @@ async def test_reviewer_rejection_commits_only_pending_submissions_with_audit(
         assert committed.audit["object_id"] == "server-1"
         assert json.loads(committed.audit["before_value"]) == {"approval_status": "pending_review"}
         assert json.loads(committed.audit["updated_values"]) == {"approval_status": "rejected"}
+
+
+async def test_registry_audit_records_only_changed_safe_metadata() -> None:
+    from prisma.models import LiteLLM_AuditLog
+
+    before = PrismaMCPServer.model_validate(
+        {
+            "server_id": "server-1",
+            "transport": "http",
+            "allow_all_keys": False,
+            "available_on_public_internet": False,
+            "delegate_auth_to_upstream": False,
+            "oauth_passthrough": False,
+            "per_server_oauth_discovery": False,
+            "is_byok": False,
+            "mcp_access_groups": [],
+            "allowed_tools": ["lookup"],
+            "extra_headers": [],
+            "args": [],
+            "byok_description": [],
+            "description": "Previous description",
+            "timeout": 10,
+            "url": "https://example.test/mcp?token=private",
+            "credentials": '{"token":"private"}',
+        }
+    )
+    after = before.model_copy(update={"description": "New description", "timeout": None})
+    audit = AsyncMock()
+    audit.find_first.side_effect = lambda **_: LiteLLM_AuditLog.model_validate(
+        {
+            **audit.create.call_args.kwargs["data"],
+            "updated_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+            "changed_by_api_key": "",
+        }
+    )
+
+    @asynccontextmanager
+    async def transaction():
+        yield SimpleNamespace(
+            execute_raw=AsyncMock(),
+            litellm_mcpservertable=SimpleNamespace(
+                find_unique=AsyncMock(return_value=before), update=AsyncMock(return_value=after)
+            ),
+            litellm_auditlog=audit,
+        )
+
+    prisma = MagicMock(writer_db=SimpleNamespace(tx=transaction, litellm_auditlog=audit))
+    await update_mcp_server(
+        prisma,
+        UpdateMCPServerRequest(server_id="server-1", description="New description", timeout=None),
+        touched_by="subject",
+        audit=MCPAuditPrincipal(actor="actor", subject="subject"),
+    )
+    recorded = audit.create.call_args.kwargs["data"]
+    assert json.loads(recorded["before_value"]) == {
+        "description": "Previous description",
+        "timeout": 10,
+        "effective_subject": "subject",
+    }
+    assert json.loads(recorded["updated_values"]) == {"description": "New description", "effective_subject": "subject"}
+    event = await get_mcp_audit_event(prisma, recorded["id"])
+    assert event is not None
+    assert event.changed_fields == ("description", "timeout")
+    assert event.actor == "actor"
+    assert event.effective_subject == "subject"
 
 
 @pytest.fixture(autouse=True)

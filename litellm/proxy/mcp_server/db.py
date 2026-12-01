@@ -41,6 +41,7 @@ from litellm.proxy.mcp_server.management_audit import (
     MCPAuditPrincipal,
     MCPAuditTransition,
     audit_snapshot,
+    changed_audit_fields,
 )
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshTokenPresented,
@@ -796,15 +797,22 @@ async def _lock_mcp_server_row(tx: _UserEnvVarsTransactionClient, server_id: str
     await tx.execute_raw('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', server_id)
 
 
-def _registry_audit_snapshot(row: "prisma_db_models.LiteLLM_MCPServerTable", audit: MCPAuditPrincipal) -> str:
+def _registry_audit_snapshot(row: "prisma_db_models.LiteLLM_MCPServerTable") -> MCPAuditTransition:
     approval: Final = row.approval_status
     transport: Final = row.transport
-    return audit_snapshot(
-        MCPAuditTransition(
-            approval_status=approval if approval in ("active", "approved", "pending_review", "rejected") else None,
-            transport=transport if transport in ("http", "sse", "stdio") else None,
-        ),
-        audit,
+    return MCPAuditTransition(
+        approval_status=approval if approval in ("active", "approved", "pending_review", "rejected") else None,
+        transport=transport if transport in ("http", "sse", "stdio") else None,
+        server_name=row.server_name,
+        alias=row.alias,
+        description=row.description,
+        origin=row.url,
+        allowed_tools=tuple(row.allowed_tools),
+        timeout=row.timeout,
+        rpm=row.rpm,
+        max_concurrent_requests=row.max_concurrent_requests,
+        available_on_public_internet=row.available_on_public_internet,
+        allow_all_keys=row.allow_all_keys,
     )
 
 
@@ -818,6 +826,9 @@ async def _write_registry_audit(
     row: Final = after or before
     if row is None:
         raise RuntimeError("Missing MCP registry change")
+    old_values: Final = _registry_audit_snapshot(before) if before is not None else None
+    new_values: Final = _registry_audit_snapshot(after) if after is not None else None
+    fields: Final = changed_audit_fields(old_values, new_values)
     await tx.litellm_auditlog.create(
         data={
             "id": str(uuid.uuid4()),
@@ -825,8 +836,8 @@ async def _write_registry_audit(
             "action": action,
             "table_name": MCP_AUDIT_SERVER_TABLE,
             "object_id": row.server_id,
-            **({"before_value": _registry_audit_snapshot(before, audit)} if before is not None else {}),
-            **({"updated_values": _registry_audit_snapshot(after, audit)} if after is not None else {}),
+            **({"before_value": audit_snapshot(old_values, audit, fields)} if old_values is not None else {}),
+            **({"updated_values": audit_snapshot(new_values, audit, fields)} if new_values is not None else {}),
         }
     )
 
