@@ -8532,13 +8532,13 @@ _STORED_BODIES: Final = {
 }
 
 
-def _spend_log_row(messages="{}", response="{}"):
+def _spend_log_row(messages="{}", response="{}", metadata="{}"):
     return {
         "request_id": "resp-stored",
         "messages": messages,
         "response": response,
         "proxy_server_request": "{}",
-        "metadata": "{}",
+        "metadata": metadata,
         "user": "user_a",
         "team_id": None,
         "start_time_utc": "2026-11-30T23:10:05",
@@ -8576,6 +8576,15 @@ def test_row_scoped_reader_is_not_asked_when_postgres_holds_the_bodies(client, m
         "response": row["response"],
         "proxy_server_request": "{}",
     }
+    assert reader.requested_ids == []
+
+
+def test_row_scoped_reader_is_not_asked_for_a_row_that_names_a_cold_storage_object(client, monkeypatch):
+    """A row offloaded to cold storage keeps being answered from that object, as before the reader existed."""
+    reader = _RowScopedLoggingUtils(_STORED_PAYLOAD)
+    row = _spend_log_row(metadata=json.dumps({"cold_storage_object_key": "2026-11-30/resp-stored.json"}))
+    response = _open_drawer_as_admin(client, monkeypatch, [row], reader)
+    assert response.status_code == 200
     assert reader.requested_ids == []
 
 

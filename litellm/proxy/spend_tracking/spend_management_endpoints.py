@@ -3449,11 +3449,11 @@ async def ui_view_request_response_for_request_id(
         )
     )
     stored_request_id: Final = _stored_request_id(spend_log_row, request_id)
-    row_has_stored_bodies: Final = _row_has_stored_bodies(spend_log_row)
+    row_resolves_without_a_logger: Final = _row_resolves_without_a_logger(spend_log_row)
     row_start_time: Final = _row_start_time(spend_log_row)
 
     for custom_logger in custom_loggers:
-        if custom_logger.reads_only_rows_without_stored_bodies and row_has_stored_bodies:
+        if custom_logger.reads_only_rows_without_stored_bodies and row_resolves_without_a_logger:
             continue
         payload = await custom_logger.get_request_response_payload(
             request_id=stored_request_id,
@@ -5235,9 +5235,11 @@ def _row_start_time(row: Mapping[str, object] | None) -> datetime | None:
     return datetime.strptime(stored, _ROW_START_TIME_FORMAT).replace(tzinfo=timezone.utc)
 
 
-def _row_has_stored_bodies(row: Mapping[str, object] | None) -> bool:
-    return row is not None and any(
-        _spend_log_field_has_content(row.get(field)) for field in ("messages", "response", "proxy_server_request")
+def _row_resolves_without_a_logger(row: Mapping[str, object] | None) -> bool:
+    """True when the row's request and response are in Postgres or in the cold storage object it names"""
+    return row is not None and (
+        any(_spend_log_field_has_content(row.get(field)) for field in ("messages", "response", "proxy_server_request"))
+        or _cold_storage_object_key_from_metadata(row.get("metadata")) is not None
     )
 
 

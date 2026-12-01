@@ -15,7 +15,7 @@ from litellm.types.integrations.base_health_check import IntegrationHealthCheckS
 class AdditionalLoggingUtils(ABC):
     reads_only_rows_without_stored_bodies: ClassVar[bool] = False
     """When True, the Logs page asks this logger only for a spend log row whose request and response are not
-    in Postgres, passes that row's own start time as `start_time_utc`, and returns only the `messages` and
+    in Postgres or in a cold storage object the row names, passes that row's own start time as `start_time_utc`, and returns only the `messages` and
     `response` of the payload it gets back"""
 
     def __init__(self):

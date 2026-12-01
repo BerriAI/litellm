@@ -843,6 +843,7 @@ class _FakeDataLake:
         self.files: Final[dict[str, bytes]] = {}
         self.download_attempts: Final[list[str]] = []
         self.download_error: Final = download_error
+        self.clients: Final[list[MagicMock]] = []
 
     def file_client_for(self, file_path: str) -> MagicMock:
         file_client: Final = MagicMock()
@@ -862,12 +863,16 @@ class _FakeDataLake:
         file_client.download_file = download_file
         return file_client
 
-    def aio_module(self) -> MagicMock:
+    def _new_client(self, **_account: str) -> MagicMock:
         file_system_client: Final = MagicMock()
         file_system_client.get_file_client = MagicMock(side_effect=self.file_client_for)
-        service_client: Final = MagicMock()
+        service_client: Final = MagicMock(close=AsyncMock())
         service_client.get_file_system_client = MagicMock(return_value=file_system_client)
-        return MagicMock(DataLakeServiceClient=MagicMock(return_value=service_client))
+        self.clients.append(service_client)
+        return service_client
+
+    def aio_module(self) -> MagicMock:
+        return MagicMock(DataLakeServiceClient=MagicMock(side_effect=self._new_client))
 
 
 @pytest.fixture
@@ -964,13 +969,13 @@ async def test_reader_gives_up_when_storage_does_not_answer_in_time(mock_env_var
     never_answers: Final = asyncio.Event()
     started: Final = asyncio.Event()
 
-    async def hang(file_path: str) -> bytes | None:
+    async def hang(file_paths: tuple[str, ...]) -> bytes | None:
         started.set()
         await never_answers.wait()
         return None
 
     logger = AzureBlobStorageLogger()
-    monkeypatch.setattr(logger, "_download_bytes", hang)
+    monkeypatch.setattr(logger, "_first_log_file", hang)
 
     assert await logger.get_request_response_payload("req-1", _STARTED_AT, None) is None
     assert started.is_set()
@@ -1064,25 +1069,26 @@ def test_azure_storage_is_asked_only_for_rows_without_stored_bodies(mock_env_var
 
 
 @pytest.mark.asyncio
-async def test_account_key_reader_leaves_an_expired_client_open_for_the_upload_using_it(mock_env_vars, monkeypatch):
-    """The uploader replaces the Data Lake client once it is past its lifetime. A read must not do that, because
-    closing the client would fail an upload that is still using it."""
+@pytest.mark.parametrize("stored", [True, False])
+async def test_account_key_reader_uses_and_closes_its_own_client_and_leaves_the_uploaders_open(
+    mock_env_vars, monkeypatch, stored
+):
+    """The uploader closes and replaces its Data Lake client once it is old. A read that shared that client could
+    have it closed mid-download, or close it under an upload, so each read opens one client and closes it."""
     monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
     lake: Final = _FakeDataLake()
-    aio_module: Final = lake.aio_module()
-    now = 1_000.0
 
-    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": aio_module}):
-        logger = AzureBlobStorageLogger(clock=lambda: now)
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": lake.aio_module()}):
+        logger = AzureBlobStorageLogger()
         await logger.async_upload_payload_to_azure_blob_storage({"id": "req-1"})
-        client_in_use: Final = aio_module.DataLakeServiceClient.return_value
-        client_in_use.close = AsyncMock()
-        now += _DEFAULT_TTL_FOR_HTTPX_CLIENTS + 1
-        found = await logger.get_request_response_payload("req-1", datetime.now(timezone.utc), None)
+        found = await logger.get_request_response_payload(
+            "req-1" if stored else "req-missing", datetime.now(timezone.utc), None
+        )
 
-    assert found == {"id": "req-1"}
-    client_in_use.close.assert_not_awaited()
-    assert aio_module.DataLakeServiceClient.call_count == 1
+    uploader_client, reader_client = lake.clients
+    assert found == ({"id": "req-1"} if stored else None)
+    uploader_client.close.assert_not_awaited()
+    reader_client.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio

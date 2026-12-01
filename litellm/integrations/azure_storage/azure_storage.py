@@ -1,7 +1,7 @@
 import asyncio
 import os
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cache
@@ -125,6 +125,14 @@ def _cached_credential_chain_token_provider() -> Callable[[], str]:
         azure_scope=AZURE_STORAGE_TOKEN_SCOPE,
         azure_credential=AzureCredentialType.DeploymentIdentityCredential,
     )
+
+
+async def _first_found(download: Callable[[str], Awaitable[bytes | None]], file_paths: tuple[str, ...]) -> bytes | None:
+    for file_path in file_paths:
+        content = await download(file_path)
+        if content is not None:
+            return content
+    return None
 
 
 class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
@@ -402,28 +410,36 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
         )
 
     async def _first_log_file(self, file_paths: tuple[str, ...]) -> bytes | None:
-        for file_path in file_paths:
-            content = await self._download_bytes(file_path)
-            if content is not None:
-                return content
-        return None
+        """The bytes of the first of `file_paths` that exists in the file system, or None"""
+        if not self.azure_storage_account_key:
+            return await _first_found(self._download_bytes_with_azure_ad, file_paths)
 
-    async def _download_bytes(self, file_path: str) -> bytes | None:
-        """The file's bytes, or None when the file system has no file at `file_path`"""
-        if self.azure_storage_account_key:
-            # a read never rotates the shared client, so it cannot close it under an upload in flight
-            service_client: Final = self._service_client or await self.get_service_client()
-            file_client: Final = service_client.get_file_system_client(
-                file_system=self.azure_storage_file_system
-            ).get_file_client(file_path)
+        from azure.storage.filedatalake.aio import DataLakeServiceClient
+
+        # a read gets its own client: the uploader closes and replaces the shared one when it gets old, and
+        # sharing it would let an upload close it under a read, or a read under an upload
+        service_client: Final[_DataLakeServiceClient] = DataLakeServiceClient(
+            account_url=self.azure_storage_dfs_endpoint,
+            credential=self.azure_storage_account_key,
+        )
+        file_system_client: Final = service_client.get_file_system_client(file_system=self.azure_storage_file_system)
+
+        async def download(file_path: str) -> bytes | None:
             try:
-                download: Final = await file_client.download_file()
+                stored: Final = await file_system_client.get_file_client(file_path).download_file()
             except Exception as e:
                 if isinstance(e, _HasStatusCode) and e.status_code == _FILE_NOT_FOUND:
                     return None
                 raise
-            return await download.readall()
+            return await stored.readall()
 
+        try:
+            return await _first_found(download, file_paths)
+        finally:
+            await service_client.close()
+
+    async def _download_bytes_with_azure_ad(self, file_path: str) -> bytes | None:
+        """The file's bytes, or None when the file system has no file at `file_path`"""
         await self.set_valid_azure_ad_token()
         async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
         response: Final = await async_client.get(
