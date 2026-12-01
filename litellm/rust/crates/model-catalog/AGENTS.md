@@ -64,7 +64,7 @@ Catalog errors use one opaque `Error` with typed causes and JSON Pointer accesso
 - `mod.rs` has `lookup`, the `get_model_info` walk over a `CatalogView`: the first name whose row's provider matches, else a capability rule when no name is a key
 - Bedrock model id spellings (routing prefixes, cross-region profiles, region paths, ARNs, base model) live in `litellm_llms_types::providers::bedrock`, which the billing walk, the routes and these lookups all read
 - `tests/candidate_walk.rs` tests litellm-cost's walk over this catalog against `cost_candidates.json`. The walk cannot see a catalog from litellm-cost, so its parity tests run here
-- `tests/cost_candidates.json` (marked generated) is main's answer for each test case, captured once from `completion_cost` with `NativePrices` spied. Recapture it when main's selection changes on purpose, never to make a Rust change pass
+- `tests/cost_candidates.json` (marked generated) is main's answer for each test case, captured once from `completion_cost` with `RustPrices` spied. Recapture it when main's selection changes on purpose, never to make a Rust change pass
 
 `view.rs` is everything resolving and pricing read from a host. `CostLookup` is the table and the context of one call, and it implements litellm-cost's `CandidateTable` with row facts (which key a name finds, whether a row declares a rate, what `register_model` wrote) and name spellings (`name_forms`, `is_cross_region_profile_of`), so litellm-cost holds no Bedrock id rule
 
@@ -72,7 +72,7 @@ Catalog errors use one opaque `Error` with typed causes and JSON Pointer accesso
 - `PricingContext` is the immutable rest: the capability rules, `KnownNames` (the two lists only Python has, every provider name and the model names `get_model_info` renames) and litellm-cost's `CostConfig`, the discount and margin config
 - Nothing here versions, caches or swaps a table. A host whose table can change under it (python-bridge over `litellm.model_cost`) does that itself and hands in one view per call
 - `Catalog` is a `CatalogView` with no registrations, which is how the Rust host prices through the same path
-- A row is lowered with `litellm_provider` replaced by the billed provider, as `NativePrices` does
+- A row is lowered with `litellm_provider` replaced by the billed provider, as `RustPrices` does
 
 `pricing.rs` makes `CostLookup` litellm-cost's `PricingTable`: each row lowered for its billed provider, `row_at` and the context's `CostConfig`. `LoweredRow` is the core's `LoweredRow`, and its `RowFacts` (mode, max tokens, how main's `float()` reads `provider_specific_entry`, the raw keys the auth checks read) are read off the fields when the row is lowered. Which rows a query reads, and how they bill, is litellm-cost's (`candidates::priced`, `PricingRows`)
 

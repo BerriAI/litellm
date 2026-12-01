@@ -69,7 +69,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
 from litellm.redis.stores.spend_counters import SpendCounterStore
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._native import RedisStoreError
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
@@ -9725,7 +9725,7 @@ async def test_increment_spend_counter_invalidates_stale_cache_on_redis_failure(
     spend = FakeSpendCounters(memory={"spend:team:redis-fail": 4.0}, fail=True)
     monkeypatch.setattr(ps, "spend_counter_store", spend.store())
 
-    with pytest.raises(NativeRedisStoreError):
+    with pytest.raises(RedisStoreError):
         await ps.increment_spend_counter_cache(counter_key="spend:team:redis-fail", increment=0.5)
 
     assert spend.memory == {}

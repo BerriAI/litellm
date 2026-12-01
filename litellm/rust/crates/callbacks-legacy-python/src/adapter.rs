@@ -95,7 +95,7 @@ fn record_route_cost(
     priced: Option<&PricedCost>,
 ) -> PyResult<()> {
     let receipt = priced
-        .map(|priced| crate::NativeReceipt::new(py, &priced.receipt))
+        .map(|priced| crate::RustReceipt::new(py, &priced.receipt))
         .transpose()?;
     Logging::RecordRouteCost.call(
         py,

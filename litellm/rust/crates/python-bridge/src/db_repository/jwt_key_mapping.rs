@@ -3,7 +3,7 @@ use std::sync::Arc;
 use litellm_repositories::{Inserted, JwtKeyMappingRepository, NewKeyMapping};
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The JWT key mapping repository.
 #[pyclass(frozen)]
@@ -12,7 +12,7 @@ pub(crate) struct RustJwtKeyMappingRepository(Arc<JwtKeyMappingRepository>);
 #[pymethods]
 impl RustJwtKeyMappingRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(JwtKeyMappingRepository::new(
             database.repository_database()?,
         ))))

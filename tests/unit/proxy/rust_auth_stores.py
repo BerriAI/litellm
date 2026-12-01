@@ -25,11 +25,11 @@ from litellm.proxy._types import (
 )
 from litellm.repositories import rust_database
 from litellm.rust_bridge._native import (
-    NativeDatabaseFailure,
     RustAccessGroupRepository,
     RustAgentIdentityRepository,
     RustAuditLogRepository,
     RustBudgetRepository,
+    RustDatabaseFailure,
     RustEndUserRepository,
     RustJwtKeyMappingRepository,
     RustKeyOwnersRepository,
@@ -46,8 +46,8 @@ from litellm.rust_bridge._native import (
 )
 
 
-def native_database_failure(kind: Literal["unreachable", "capacity", "other"]) -> NativeDatabaseFailure:
-    failure: Final = NativeDatabaseFailure(f"database query failed: {kind}")
+def native_database_failure(kind: Literal["unreachable", "capacity", "other"]) -> RustDatabaseFailure:
+    failure: Final = RustDatabaseFailure(f"database query failed: {kind}")
     failure.kind = kind
     failure.unavailable = kind != "other"
     failure.requeue_safe = False

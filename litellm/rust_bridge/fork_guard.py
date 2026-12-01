@@ -1,7 +1,7 @@
 """Fork safety of the Rust extension.
 
 Its runtime threads do not survive ``fork``, so a child forked after the first native call
-cannot run native routes: it raises ``ForkedAfterNativeRuntimeStarted`` instead of hanging.
+cannot run native routes: it raises ``ForkedAfterRustRuntimeStarted`` instead of hanging.
 Fork before the first native call, or start workers with ``spawn`` / ``forkserver``.
 
 A process whose job is to fork workers (the gunicorn master under ``preload``) reserves itself:
@@ -21,7 +21,7 @@ class NativeStateStartedBeforeFork(RuntimeError):
     pass
 
 
-ForkedAfterNativeRuntimeStarted: Final = _native.ForkedAfterNativeRuntimeStarted
+ForkedAfterRustRuntimeStarted: Final = _native.ForkedAfterRustRuntimeStarted
 ProcessReservedForForking: Final = _native.ProcessReservedForForking
 
 

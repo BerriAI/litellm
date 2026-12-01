@@ -123,7 +123,7 @@ impl Process {
     }
 }
 
-/// The native runtime, when this thread is running one of its tasks. `block_on` on a Python thread is not a task, so
+/// The Rust runtime, when this thread is running one of its tasks. `block_on` on a Python thread is not a task, so
 /// a sync call logs on its own thread. Asking for the runtime claims nothing new: a task means it already started.
 fn runtime_task() -> Option<Handle> {
     (tokio::task::try_id().is_some() && litellm_host_python::runtime_started())
@@ -281,7 +281,7 @@ mod tests {
     #[pyfunction]
     fn warning(py: Python<'_>) {
         super::capture(py).scope(|| {
-            tracing::warn!(attempt = 3, retry = true, "native warning");
+            tracing::warn!(attempt = 3, retry = true, "rust warning");
         });
     }
 
@@ -435,7 +435,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn native_events_reach_python_with_levels_context_reentry_and_http_deduplication() {
+    fn rust_events_reach_python_with_levels_context_reentry_and_http_deduplication() {
         if std::env::var_os("LITELLM_LOGGER_TEST_PROCESS").is_none() {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -520,7 +520,7 @@ mod tests {
             locals
                 .set_item("http_warning", wrap_pyfunction!(http_warning, py).unwrap())
                 .unwrap();
-            locals.set_item("native", crate::native_module(py)).unwrap();
+            locals.set_item("rust", crate::native_module(py)).unwrap();
             let importable = py
                 .eval(
                     c"__import__('importlib.util', fromlist=['util']).find_spec('dotenv') is not None",
@@ -542,7 +542,7 @@ import logging
 import sys
 import time
 sys.path.insert(0, repo_root)
-sys.modules['litellm.rust_bridge._native'] = native
+sys.modules['litellm.rust_bridge._native'] = rust
 import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger, session_id_var, trace_id_var
 
@@ -603,7 +603,7 @@ try:
     warning()
     assert len(capture.records) == 1
     record = capture.records[0]
-    assert record.getMessage() == 'native warning'
+    assert record.getMessage() == 'rust warning'
     assert record.levelno == logging.WARNING
     assert record.rust_fields == {'attempt': 3, 'retry': True}
     assert record.pathname.endswith('logger/process.rs')

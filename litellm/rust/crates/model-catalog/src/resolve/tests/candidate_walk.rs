@@ -3,7 +3,7 @@
 //!
 //! `cost_candidates.json` is generated and has no generator in the tree. It was captured once from
 //! `litellm.completion_cost(call_type="anthropic_messages")` at commit 532df6ef85 plus #51566, with
-//! `LITELLM_LOCAL_MODEL_COST_MAP=True` and `NativePrices` spied for the row billed and, with every pricing attempt
+//! `LITELLM_LOCAL_MODEL_COST_MAP=True` and `RustPrices` spied for the row billed and, with every pricing attempt
 //! forced to fail, each row tried in order. Recapture it only against Python's own walk: from #52484 up,
 //! completion_cost goes through this walk, so a capture there would record Rust's answers
 

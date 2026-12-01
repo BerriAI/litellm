@@ -9,7 +9,7 @@ pub(crate) mod store;
 
 static HOSTS: LazyLock<RedisHosts> = LazyLock::new(RedisHosts::default);
 
-/// The Redis servers this process talks to, shared by every `RedisCache` and native store in it.
+/// The Redis servers this process talks to, shared by every `RedisCache` and Rust store in it.
 pub(crate) fn hosts() -> &'static RedisHosts {
     &HOSTS
 }

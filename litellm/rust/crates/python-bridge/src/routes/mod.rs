@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 /// The public call as Python bound it: `base` holds the positional arguments by name plus
 /// the signature defaults, `kwargs` the caller's keyword dict.
 #[derive(FromPyObject)]
-pub(crate) struct NativeCall<'py> {
+pub(crate) struct RustCall<'py> {
     #[pyo3(attribute)]
     args: Bound<'py, PyTuple>,
     #[pyo3(attribute, from_py_with = mapping_dict)]
@@ -35,7 +35,7 @@ pub(crate) struct NativeCall<'py> {
     base: Bound<'py, PyDict>,
 }
 
-impl<'py> NativeCall<'py> {
+impl<'py> RustCall<'py> {
     /// The call before any hook ran, for the reads that admit or decline it.
     fn resolved(&self) -> PyResult<Bound<'py, PyDict>> {
         effective_py_args(&self.base, &self.kwargs)
@@ -136,7 +136,7 @@ fn mapping_dict<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> 
 fn call_hooks(
     py: Python<'_>,
     operation: LoggingOperation,
-    call: &NativeCall<'_>,
+    call: &RustCall<'_>,
     asynchronous: bool,
 ) -> PyResult<(Py<PyDict>, LegacyLogging)> {
     let call = PublicCall::capture(&call.base, &call.args, &call.kwargs)?;
