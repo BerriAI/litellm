@@ -5,11 +5,12 @@ Contains default keyword lists, weights, tier boundaries, and configuration clas
 All values are configurable via proxy config.yaml.
 """
 
+import dataclasses
 import math
 import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, NamedTuple
@@ -823,7 +824,7 @@ JevClassifierConfig = OpenSourceClassifierConfig
 class OpenSourceClassifierConnection:
     provider: Literal["jev", "laya", "bespoke", "databricks"]
     api_base: str
-    api_key: str | None = field(repr=False)
+    api_key: str | None = dataclasses.field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)

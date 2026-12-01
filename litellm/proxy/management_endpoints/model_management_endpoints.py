@@ -144,6 +144,7 @@ from litellm.repositories.team_repository import TeamRepository
 from litellm.router import Router
 from litellm.router_api import ChangeSet
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
+    COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED,
     GATED_AUTO_ROUTER_CAPABILITIES,
     STRATEGY_ROUTER_PARAM_FIELDS,
     GatedAutoRouterCapability,
@@ -154,6 +155,7 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import (
     count_capability_routers,
     gated_capabilities_of,
     is_complexity_router_model,
+    resolve_complexity_router_default_model,
     strategy_router_dependencies,
     validate_complexity_router_config_placement,
     validate_complexity_router_config_write,
@@ -507,9 +509,29 @@ def _strategy_router_write_violation(
         placement_violation: Final = validate_complexity_router_config_placement(incoming_params.model_extra)
         if placement_violation is not None:
             return placement_violation
-    return validate_strategy_router_model_write(
+    model_violation: Final = validate_strategy_router_model_write(
         model=effective_model if isinstance(effective_model, str) else "",
         present_fields=present_fields,
+    )
+    if (
+        model_violation is not None
+        or incoming_params.complexity_router_config is None
+        or not isinstance(effective_model, str)
+        or classify_strategy_router_model(effective_model) != "complexity"
+    ):
+        return model_violation
+    stored_default_model: Final = None if existing_params is None else existing_params.complexity_router_default_model
+    default_model: Final = (
+        incoming_params.complexity_router_default_model
+        if incoming_params.complexity_router_default_model is not None
+        else stored_default_model
+    )
+    effective_config: Final = _effective_complexity_router_config(incoming_params, existing_params)
+    if resolve_complexity_router_default_model(effective_config, default_model) is not None:
+        return None
+    return (
+        f"{COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED}. "
+        "The router could not load this deployment, so the write is rejected instead."
     )
 
 

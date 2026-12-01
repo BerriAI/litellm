@@ -415,6 +415,24 @@ def validate_complexity_router_config_write(complexity_router_config: Mapping[st
     )
 
 
+COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED: Final = (
+    "complexity_router_default_model is required for complexity-router deployments, "
+    "or configure tiers in complexity_router_config. Please set it in the litellm_params"
+)
+
+
+def resolve_complexity_router_default_model(
+    complexity_router_config: Mapping[str, object] | None, default_model: str | None
+) -> str | None:
+    """The model a complexity router falls back to, resolved the way the router registers it:
+    the deployment's own default, then the config's ``default_model``, then one derived from the tiers."""
+    from litellm.router_strategy.complexity_router.config import ComplexityRouterConfig
+
+    if not complexity_router_config:
+        return default_model
+    return ComplexityRouterConfig.model_validate(complexity_router_config).resolve_default_model(default_model)
+
+
 _COMPLEXITY_ROUTER_FIELDS: Final[frozenset[str]] = frozenset(
     field for group in _REQUIRED_FIELD_GROUPS["complexity"] for field in group
 )
