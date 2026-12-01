@@ -60,7 +60,10 @@ pub enum AdminFailure {
     RateLimited { retry_after: u64 },
     /// 409 `lockout_warning`: the write would lock the caller out; it needs confirmation.
     #[error("the change would lock the caller out")]
-    Lockout,
+    Lockout {
+        client_ip: String,
+        allowlist: Vec<String>,
+    },
     /// 503 `persistence_unavailable`; the text never names the cause (logged instead).
     #[error("persistence is unavailable")]
     Persistence,
