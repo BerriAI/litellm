@@ -1043,7 +1043,7 @@ class PrometheusLogger(CustomLogger):
                 "litellm_provider_ratelimit_utilization",
                 "Fraction of the upstream provider rate limit used, per response",
                 labelnames=self.get_labels_for_metric("litellm_provider_ratelimit_utilization"),
-                buckets=(0.5, 0.75, 0.9, 0.95, 0.99, 1.0),
+                buckets=(0.25, 0.5, 0.7, 0.8, 0.9, 0.95, 0.99, 1.0),
             )
 
             self.litellm_overhead_latency_metric = self._histogram_factory(

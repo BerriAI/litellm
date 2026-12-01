@@ -108,7 +108,7 @@ def test_provider_quota_keeps_peak_utilization_between_scrapes_and_combines_call
         for sample in _samples(f"{_UTILIZATION}_bucket")
         if sample.labels["quota_type"] == "tokens"
     }
-    assert buckets == {"0.5": 1, "0.75": 1, "0.9": 1, "0.95": 1, "0.99": 1, "1.0": 2, "+Inf": 2}
+    assert buckets == {"0.25": 1, "0.5": 1, "0.7": 1, "0.8": 1, "0.9": 1, "0.95": 1, "0.99": 1, "1.0": 2, "+Inf": 2}
 
 
 @pytest.mark.parametrize(
