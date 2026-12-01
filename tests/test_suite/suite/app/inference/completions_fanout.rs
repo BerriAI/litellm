@@ -134,7 +134,12 @@ async fn streamed_part_failing_before_the_commit_after_another_part_finished_is_
 
     bounded(async {
         let mut rig = Rig::open("cmp_fan_noretry", Setup::default()).await;
-        chat_only_group(&mut rig).await;
+        let group = rig.group("cmp", ModelGroupKind::Exact, quick(|_| {})).await;
+        for _ in 0..2 {
+            rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+                .await;
+        }
+        rig.publish().await;
         let usage = rig.stub.usage.clone();
         let silent_part = vec![
             delta(json!({"role": "assistant", "content": ""})),
@@ -149,6 +154,7 @@ async fn streamed_part_failing_before_the_commit_after_another_part_finished_is_
         rig.stub.scripts.lock().unwrap().extend([
             silent_part,
             failing_part,
+            default_script(&usage),
             default_script(&usage),
         ]);
         let outcome = rig
@@ -175,7 +181,7 @@ async fn streamed_part_failing_before_the_commit_after_another_part_finished_is_
         assert_eq!(
             rig.stub.calls.load(Ordering::SeqCst),
             2,
-            "no attempt follows one that already billed a part"
+            "no attempt on the group's other deployment follows one that already billed a part"
         );
         let billed = written(&rig)
             .iter()
