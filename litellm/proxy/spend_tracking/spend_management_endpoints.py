@@ -5244,11 +5244,17 @@ def _row_has_stored_bodies(row: Mapping[str, object] | None) -> bool:
 def _row_bodies_from_logger_payload(
     payload: Mapping[str, object], row: Mapping[str, object] | None
 ) -> Mapping[str, object]:
-    """The three fields the Logs page reads for a row, with the request and response taken from `payload`"""
+    """
+    The three fields the Logs page reads for a row, with the request and response taken from `payload`
+
+    The page shows `proxy_server_request` in place of `messages` whenever it is not empty, and an empty object
+    counts as not empty there, so a row without a stored request body gets null
+    """
+    stored_request: Final = None if row is None else row.get("proxy_server_request")
     return {
         "messages": payload.get("messages"),
         "response": payload.get("response"),
-        "proxy_server_request": {} if row is None else row.get("proxy_server_request"),
+        "proxy_server_request": stored_request if _spend_log_field_has_content(stored_request) else None,
     }
 
 

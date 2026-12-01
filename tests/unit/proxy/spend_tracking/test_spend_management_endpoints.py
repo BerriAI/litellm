@@ -8528,7 +8528,7 @@ _STORED_PAYLOAD: Final = {
 _STORED_BODIES: Final = {
     "messages": _STORED_PAYLOAD["messages"],
     "response": _STORED_PAYLOAD["response"],
-    "proxy_server_request": "{}",
+    "proxy_server_request": None,
 }
 
 
@@ -8548,7 +8548,9 @@ def _spend_log_row(messages="{}", response="{}"):
 def test_row_scoped_reader_gets_the_rows_own_start_time_when_postgres_holds_no_bodies(client, monkeypatch):
     """The Logs page sends the start of its time filter, days before the request. A reader that finds its file by
     the request's date is handed the row's stored start time and stored request id instead. The answer keeps the
-    three fields the row itself would have given, so nothing else in the stored payload reaches the caller."""
+    three fields the row itself would have given, so nothing else in the stored payload reaches the caller. The
+    row's empty `proxy_server_request` comes back as null, because the page would show an empty object in place
+    of the messages."""
     reader = _RowScopedLoggingUtils(_STORED_PAYLOAD)
     response = _open_drawer_as_admin(client, monkeypatch, [_spend_log_row()], reader, request_id="call-id-1")
     assert response.status_code == 200
@@ -8580,7 +8582,7 @@ def test_row_scoped_reader_is_not_asked_when_postgres_holds_the_bodies(client, m
 def test_row_scoped_reader_falls_back_to_the_page_filter_start_when_the_row_is_gone(client, monkeypatch):
     reader = _RowScopedLoggingUtils(_STORED_PAYLOAD)
     response = _open_drawer_as_admin(client, monkeypatch, [], reader, request_id="resp-stored")
-    assert response.json() == {**_STORED_BODIES, "proxy_server_request": {}}
+    assert response.json() == _STORED_BODIES
     assert (reader.requested_ids, reader.start_times) == (["resp-stored"], [_PAGE_FILTER_START])
 
 
