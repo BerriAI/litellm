@@ -622,6 +622,7 @@ def paged_catalog_upstream(
     dispatches: "queue.SimpleQueue[tuple[str, str, str | None]]",
 ) -> Callable[[httpx2.Request], httpx2.Response]:
     def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.host in ("public.example", "internal.example"), f"unexpected upstream {request.url}"
         if request.method != "POST":
             return httpx2.Response(200)
         payload: Final = json.loads(request.content)
@@ -666,12 +667,8 @@ def ip_filtered_catalog_setup(monkeypatch: pytest.MonkeyPatch) -> "queue.SimpleQ
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "catalog-ip-test-key")
     dispatches: Final[queue.SimpleQueue[tuple[str, str, str | None]]] = queue.SimpleQueue()
-    upstream: Final = httpx2.MockTransport(paged_catalog_upstream(dispatches))
-    monkeypatch.setattr(
-        httpx2.AsyncHTTPTransport,
-        "handle_async_request",
-        lambda _transport, request: upstream.handle_async_request(request),
-    )
+    respond: Final = paged_catalog_upstream(dispatches)
+    monkeypatch.setattr("httpx2._client.AsyncHTTPTransport", lambda **_options: httpx2.MockTransport(respond))
     manager: Final = MCPServerManager()
     for reach in ("public", "internal"):
         monkeypatch.setitem(
