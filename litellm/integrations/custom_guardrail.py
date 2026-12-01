@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import secrets
+from collections import deque
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
@@ -20,6 +21,7 @@ from litellm._uuid import uuid
 from litellm.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
     redact_nested_match_and_regex_keys,
@@ -111,11 +113,47 @@ def guardrail_evaluation_identity(entry: Mapping[str, object]) -> str | int:
 
 
 def guardrail_response_matches_annotation(original: object, rebuilt: object) -> bool:
-    if not isinstance(original, dict) or not isinstance(rebuilt, dict):
+    previous: Final = as_str_mapping(original)
+    current: Final = as_str_mapping(rebuilt)
+    if previous is None or current is None:
         return original == rebuilt
-    previous: Final = cast(Mapping[object, object], original)
-    current: Final = cast(Mapping[object, object], rebuilt)
     return all(key in current and current[key] == value for key, value in previous.items())
+
+
+class GuardrailEvaluationMatches:
+    def __init__(self, candidates: Sequence[Sequence[int]]) -> None:
+        self._candidates: Final = candidates
+        self._originals: Final[dict[int, int]] = {}  # mutable-ok: update assignments along an augmenting path
+        self._owners: Final[dict[int, int]] = {}  # mutable-ok: index the same assignments by original position
+
+    @property
+    def matched_originals(self) -> tuple[int, ...]:
+        return tuple(self._originals.values())
+
+    def match(self, evaluation: int) -> bool:
+        pending: Final = deque((evaluation,))
+        visited: Final[dict[int, int]] = {}  # mutable-ok: track the path to each compatible original
+        while pending:
+            current: Final = pending.popleft()
+            for original in self._candidates[current]:
+                if original in visited:
+                    continue
+                visited[original] = current
+                owner: Final = self._owners.get(original)
+                if owner is None:
+                    self._assign_path(original, visited)
+                    return True
+                pending.append(owner)
+        return False
+
+    def _assign_path(self, original: int, visited: Mapping[int, int]) -> None:
+        available: int | None = original
+        while available is not None:
+            evaluation: Final = visited[available]
+            previous: Final = self._originals.get(evaluation)
+            self._originals[evaluation] = available
+            self._owners[available] = evaluation
+            available = previous
 
 
 @contextlib.contextmanager

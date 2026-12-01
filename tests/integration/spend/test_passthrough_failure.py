@@ -71,6 +71,8 @@ def test_config_pass_through_endpoint_failure_writes_a_spend_row(gateway: Gatewa
         ("reload-annotated-copied-raw-pre-call", 1),
         ("reload-annotated-rebuilt-raw-pre-call", 1),
         ("independent-response-raw-pre-call", 2),
+        ("reversed-annotated-rebuilt-raw-pre-call", 2),
+        ("reload-reversed-annotated-rebuilt-raw-pre-call", 2),
         ("copied-http-pre-call", 1),
         ("copied-http-pre-call-tuple", 1),
         ("copied-raw-pre-call", 1),
@@ -159,10 +161,13 @@ class BlockingGuardrail(CustomGuardrail):
         raise HTTPException(status_code=400, detail="Response blocked by policy.")
 
     def block(self, data):
+        reverse_verdicts = "reversed-annotated-rebuilt" in data["search"]
         responses_differ = data["search"] == "independent-response-raw-pre-call"
         response = {"check": "first"} if responses_differ or "annotated" in data["search"] else {}
         for _ in range(2 if data["search"] == "repeated-copied-raw-pre-call" else 1):
             self.record_block(data, response)
+        if reverse_verdicts:
+            self.record_block(data, {**response, "detail": "second verdict"})
         if "copied-raw" in data["search"]:
             data = {**data, "metadata": deepcopy(data["metadata"])}
         key = "standard_logging_guardrail_information"
@@ -173,7 +178,11 @@ class BlockingGuardrail(CustomGuardrail):
             second = {**metadata[key][0], "guardrail_response": {"check": "second"}}
             data = {**data, "metadata": {**metadata, key: [second]}}
         evaluations = data["metadata"][key]
-        if "annotated" in data["search"]:
+        if reverse_verdicts:
+            for index, evaluation in enumerate(evaluations):
+                evaluation["guardrail_response"][f"annotation-{index}"] = "reviewed"
+            evaluations.reverse()
+        elif "annotated" in data["search"]:
             evaluations[-1]["guardrail_response"] = {**evaluations[-1]["guardrail_response"], "annotation": "reviewed"}
         if "tuple-raw" in data["search"]:
             data["metadata"]["standard_logging_guardrail_information"] = tuple(evaluations)

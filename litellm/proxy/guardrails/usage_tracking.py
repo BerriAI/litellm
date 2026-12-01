@@ -19,7 +19,11 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
-from litellm.integrations.custom_guardrail import guardrail_evaluation_identity, guardrail_response_matches_annotation
+from litellm.integrations.custom_guardrail import (
+    GuardrailEvaluationMatches,
+    guardrail_evaluation_identity,
+    guardrail_response_matches_annotation,
+)
 from litellm.litellm_core_utils.core_helpers import as_object_list, require_attributes
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import billed_guardrail_cost_by_unit
 from litellm.proxy.db.exception_handler import db_write_never_sent, prisma_parser_failed_on_unreachable_database
@@ -631,27 +635,30 @@ def covered_guardrail_actions(
             replaced.append(originals.pop(index).action)
         elif isinstance(identity, int):
             rebuilt.append(snapshot)
-    for snapshot in rebuilt:
-        if kept[snapshot.action] <= 0:
-            continue
-        index = min(
-            (
-                i
-                for i, original in originals.items()
-                if original.rebuild_key == snapshot.rebuild_key
-                and guardrail_response_matches_annotation(original.response, snapshot.response)
-            ),
-            key=lambda i: (
-                originals[i].action[1] != snapshot.action[1],
-                originals[i].response != snapshot.response,
-                originals[i].action[0] != snapshot.action[0],
-            ),
-            default=None,
+    matches: Final = GuardrailEvaluationMatches(
+        tuple(
+            tuple(
+                sorted(
+                    (
+                        i
+                        for i, original in originals.items()
+                        if original.rebuild_key == snapshot.rebuild_key
+                        and guardrail_response_matches_annotation(original.response, snapshot.response)
+                    ),
+                    key=lambda i: (
+                        originals[i].action[1] != snapshot.action[1],
+                        originals[i].response != snapshot.response,
+                        originals[i].action[0] != snapshot.action[0],
+                    ),
+                )
+            )
+            for snapshot in rebuilt
         )
-        if index is not None:
+    )
+    for position, snapshot in enumerate(rebuilt):
+        if kept[snapshot.action] > 0 and matches.match(position):
             kept[snapshot.action] -= 1
-            replaced.append(originals.pop(index).action)
-    return (*kept.elements(), *replaced)
+    return (*kept.elements(), *replaced, *(originals[i].action for i in matches.matched_originals))
 
 
 async def queue_suppressed_spend_log_guardrail_metrics(rows: Sequence[Mapping[str, object]]) -> None:

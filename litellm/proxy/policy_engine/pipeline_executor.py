@@ -19,6 +19,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import LOGS_GUARDRAIL_INFORMATION_MARKER
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
+    GuardrailEvaluationMatches,
     ModifyResponseException,
     guardrail_evaluation_identity,
     guardrail_response_matches_annotation,
@@ -846,7 +847,9 @@ def merge_guardrail_evaluation_copies(
     allow_response_annotation: bool = False,
 ) -> tuple[StandardLoggingGuardrailInformation, ...]:
     unmatched: Final = dict(enumerate(original))
-    additional: Final[list[StandardLoggingGuardrailInformation]] = []  # mutable-ok: collect unmatched occurrences
+    remaining: Final[
+        list[StandardLoggingGuardrailInformation]
+    ] = []  # mutable-ok: collect entries without identity matches
     for entry in copy:
         identity = guardrail_evaluation_identity(entry)
         index = next(
@@ -854,32 +857,46 @@ def merge_guardrail_evaluation_copies(
             None,
         )
         if index is None:
-            index = next(
-                (
-                    i
-                    for i, candidate in unmatched.items()
-                    if (isinstance(identity, int) or isinstance(guardrail_evaluation_identity(candidate), int))
-                    and (
-                        candidate == entry
-                        or (
-                            allow_response_annotation
-                            and not isinstance(identity, int)
-                            and isinstance(guardrail_evaluation_identity(candidate), int)
-                            and guardrail_response_matches_annotation(
-                                entry.get("guardrail_response"), candidate.get("guardrail_response")
-                            )
-                            and {key: value for key, value in candidate.items() if key != "guardrail_response"}
-                            == {key: value for key, value in entry.items() if key != "guardrail_response"}
-                        )
-                    )
-                ),
-                None,
-            )
-        if index is None:
-            additional.append(entry)
+            remaining.append(entry)
         else:
             unmatched.pop(index)
-    return (*original, *additional)
+    if not remaining or not unmatched:
+        return (*original, *remaining)
+    matches: Final = GuardrailEvaluationMatches(
+        tuple(
+            tuple(
+                sorted(
+                    (
+                        i
+                        for i, candidate in unmatched.items()
+                        if _guardrail_evaluation_could_be_copy(entry, candidate, allow_response_annotation)
+                    ),
+                    key=lambda i: original[i] != entry,
+                )
+            )
+            for entry in remaining
+        )
+    )
+    return (*original, *(entry for i, entry in enumerate(remaining) if not matches.match(i)))
+
+
+def _guardrail_evaluation_could_be_copy(
+    observed: StandardLoggingGuardrailInformation,
+    carried: StandardLoggingGuardrailInformation,
+    allow_response_annotation: bool,
+) -> bool:
+    observed_plain: Final = isinstance(guardrail_evaluation_identity(observed), int)
+    carried_plain: Final = isinstance(guardrail_evaluation_identity(carried), int)
+    if not (observed_plain or carried_plain):
+        return False
+    return observed == carried or (
+        allow_response_annotation
+        and carried_plain
+        and not observed_plain
+        and guardrail_response_matches_annotation(observed.get("guardrail_response"), carried.get("guardrail_response"))
+        and {key: value for key, value in observed.items() if key != "guardrail_response"}
+        == {key: value for key, value in carried.items() if key != "guardrail_response"}
+    )
 
 
 def _append_guardrail_information(
