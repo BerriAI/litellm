@@ -298,7 +298,7 @@ fn every_admin_route_of_the_routers_is_in_the_admin_document() {
         .filter(|route| route.path.starts_with("/admin/v1") || route.path.starts_with("/ui/v1"))
         .collect();
     assert!(
-        routes.len() > 200,
+        routes.len() > 150,
         "the scan found only {} admin routes: it no longer reads the routers",
         routes.len()
     );

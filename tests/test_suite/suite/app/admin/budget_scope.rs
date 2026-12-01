@@ -8,7 +8,7 @@ use std::time::Duration;
 use litellm_app::admin::budgets::BudgetAdmin;
 use litellm_app::admin::failure::AdminFailure;
 use litellm_app::{SystemClock, UlidGen};
-use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::authz::{AuthMethod, Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{ApiKeyId, OrgId, TeamId, UserId};
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::budgets::PgBudgetReadRepo;
@@ -76,7 +76,7 @@ async fn a_key_sees_only_its_own_scope_an_external_principal_is_refused_and_a_ro
     // The owner's key, a second key of the same owner, and the team's own account.
     let key = ApiKeyId::new(ids.key);
     let other_key = Ulid::new();
-    sqlx::query("INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, state, owner_user_id, scopes, name) VALUES ($1, $1, $2, $3, 'active', $4, '{inference}', 'second')")
+    sqlx::query("INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, state, owner_user_id, scopes, name, key_hash, key_prefix, issued_at) VALUES ($1, $1, $2, $3, 'active', $4, '{inference}', 'second', sha256(convert_to($1::text, 'UTF8')), 'second00', now())")
         .bind(uuid::Uuid::from_u128(other_key.0))
         .bind(to_uuid(org.ulid()))
         .bind(to_uuid(team.ulid()))
@@ -122,6 +122,7 @@ async fn a_key_sees_only_its_own_scope_an_external_principal_is_refused_and_a_ro
     let external = actor(
         Caller::External {
             user: Some(owner),
+            method: AuthMethod::VirtualKey,
             scopes: BTreeSet::from([KeyScope::AdminRead]),
         },
         Vec::new(),

@@ -6,7 +6,7 @@ use litellm_ports::budgets::{BalanceReach, BalanceRow, BudgetReadRepo};
 use litellm_ports::tenancy::TenancyError;
 use sqlx::PgPool;
 
-use crate::ids::to_uuid;
+use crate::ids::{from_uuid, to_uuid};
 use crate::pools::PgPools;
 use crate::tenancy::persistence;
 
@@ -75,13 +75,24 @@ impl BudgetReadRepo for PgBudgetReadRepo {
         key: ApiKeyId,
         resource_kind: Option<&str>,
     ) -> Result<Vec<BalanceRow>, TenancyError> {
+        // `scope_id` is the owner's id as text (ULID form): the lineage root is read first.
+        let root = sqlx::query_scalar!(
+            "SELECT lineage_root_id FROM api_keys WHERE id = $1",
+            to_uuid(key.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persistence)?;
+        let Some(root) = root else {
+            return Ok(Vec::new());
+        };
         let rows = sqlx::query!(
             r#"SELECT a.scope_kind, a.scope_id, a.resource_kind, a.resource_id::text AS resource_id,
                       a.period_type, a.period_start::text AS "period_start!",
                       a.hard_limit, a.soft_limit, a.settled, a.reserved, a.adjustments
                  FROM budget_accounts a
                 WHERE a.scope_kind = 'key'
-                  AND a.scope_id = (SELECT lineage_root_id::text FROM api_keys WHERE id = $1)
+                  AND a.scope_id = $1
                   AND ($2::text IS NULL
                        OR ($2 = '-' AND a.resource_kind IS NULL) OR a.resource_kind = $2)
                   AND a.period_start = CASE a.period_type
@@ -90,7 +101,7 @@ impl BudgetReadRepo for PgBudgetReadRepo {
                         WHEN 'month' THEN date_trunc('month', now() AT TIME ZONE 'UTC')::date
                         ELSE DATE '1970-01-01' END
                 ORDER BY a.period_type, a.resource_kind NULLS FIRST"#,
-            to_uuid(key.ulid()),
+            from_uuid(root).to_string(),
             resource_kind
         )
         .fetch_all(&self.pool)
@@ -122,35 +133,51 @@ impl BudgetReadRepo for PgBudgetReadRepo {
     ) -> Result<Vec<BalanceRow>, TenancyError> {
         let orgs: Vec<uuid::Uuid> = reach.orgs.iter().map(|o| to_uuid(o.ulid())).collect();
         let teams: Vec<uuid::Uuid> = reach.teams.iter().map(|t| to_uuid(t.ulid())).collect();
-        // A key's accounts belong to its lineage root; a membership's to the membership row.
+        // A key's accounts belong to its lineage root; a membership's to the membership row. Both
+        // are stored under the owner's id as text (ULID form), so the owners are read first.
+        let owners = sqlx::query!(
+            r#"SELECT 'membership' AS "kind!", id AS "id!" FROM memberships
+                WHERE user_id = $1 AND ($2 OR org_id = ANY($3) OR team_id = ANY($4))
+               UNION
+               SELECT 'key', lineage_root_id FROM api_keys
+                WHERE owner_user_id = $1 AND deleted_at IS NULL
+                  AND ($2 OR org_id = ANY($3) OR team_id = ANY($4))"#,
+            to_uuid(user.ulid()),
+            reach.all,
+            &orgs,
+            &teams
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        let owned = |kind: &str| -> Vec<String> {
+            owners
+                .iter()
+                .filter(|owner| owner.kind == kind)
+                .map(|owner| from_uuid(owner.id).to_string())
+                .collect()
+        };
+        let (memberships, keys) = (owned("membership"), owned("key"));
         let rows = sqlx::query!(
             r#"SELECT a.scope_kind, a.scope_id, a.resource_kind, a.resource_id::text AS resource_id,
                       a.period_type, a.period_start::text AS "period_start!",
                       a.hard_limit, a.soft_limit, a.settled, a.reserved, a.adjustments
                  FROM budget_accounts a
                 WHERE (
-                      (a.scope_kind = 'membership' AND a.scope_id IN
-                         (SELECT id::text FROM memberships
-                           WHERE user_id = $1
-                             AND ($3 OR org_id = ANY($4) OR team_id = ANY($5))))
-                   OR (a.scope_kind = 'key' AND a.scope_id IN
-                         (SELECT lineage_root_id::text FROM api_keys
-                           WHERE owner_user_id = $1 AND deleted_at IS NULL
-                             AND ($3 OR org_id = ANY($4) OR team_id = ANY($5))))
+                      (a.scope_kind = 'membership' AND a.scope_id = ANY($1))
+                   OR (a.scope_kind = 'key' AND a.scope_id = ANY($2))
                       )
-                  AND ($2::text IS NULL
-                       OR ($2 = '-' AND a.resource_kind IS NULL) OR a.resource_kind = $2)
+                  AND ($3::text IS NULL
+                       OR ($3 = '-' AND a.resource_kind IS NULL) OR a.resource_kind = $3)
                   AND a.period_start = CASE a.period_type
                         WHEN 'day' THEN (now() AT TIME ZONE 'UTC')::date
                         WHEN 'week' THEN date_trunc('week', now() AT TIME ZONE 'UTC')::date
                         WHEN 'month' THEN date_trunc('month', now() AT TIME ZONE 'UTC')::date
                         ELSE DATE '1970-01-01' END
                 ORDER BY a.scope_kind, a.scope_id, a.period_type, a.resource_kind NULLS FIRST"#,
-            to_uuid(user.ulid()),
-            resource_kind,
-            reach.all,
-            &orgs,
-            &teams
+            &memberships,
+            &keys,
+            resource_kind
         )
         .fetch_all(&self.pool)
         .await

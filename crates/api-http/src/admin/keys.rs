@@ -301,7 +301,7 @@ fn key_json(key: &KeyRow) -> Value {
     })
 }
 
-#[utoipa::path(get, path = "/admin/v1/keys", tag = "keys", params(("q" = Option<String>, Query), ("state" = Option<String>, Query, description = "deleted"), ("owner" = Option<String>, Query, description = "me"), ("project_id" = Option<String>, Query), ("cursor" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = crate::admin::openapi::KeyPage), (status = 400, body = crate::admin::openapi::ErrorEnvelope)))]
+#[utoipa::path(get, path = "/admin/v1/keys", tag = "keys", operation_id = "keys_list", params(("q" = Option<String>, Query), ("state" = Option<String>, Query, description = "deleted"), ("owner" = Option<String>, Query, description = "me"), ("project_id" = Option<String>, Query), ("cursor" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = crate::admin::openapi::KeyPage), (status = 400, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn list<Au: AdminAuthority, V: KeyViewFlows>(
     State(st): State<Group<Au, V>>,
     caller: AdminCaller,
@@ -347,7 +347,7 @@ async fn list<Au: AdminAuthority, V: KeyViewFlows>(
     })))
 }
 
-#[utoipa::path(get, path = "/admin/v1/keys/{id}", tag = "keys", params(("id" = String, Path)), responses((status = 200, description = "The key; ETag is its version", body = crate::admin::openapi::KeyView), (status = 404, body = crate::admin::openapi::ErrorEnvelope)))]
+#[utoipa::path(get, path = "/admin/v1/keys/{id}", tag = "keys", operation_id = "keys_read", params(("id" = String, Path)), responses((status = 200, description = "The key; ETag is its version", body = crate::admin::openapi::KeyView), (status = 404, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn read<Au: AdminAuthority, V: KeyViewFlows>(
     State(st): State<Group<Au, V>>,
     caller: AdminCaller,

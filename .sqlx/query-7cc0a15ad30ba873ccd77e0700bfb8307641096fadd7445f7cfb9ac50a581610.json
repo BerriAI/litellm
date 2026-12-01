@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT name AS \"name!\" FROM model_groups\n                WHERE deleted_at IS NULL AND (owner_org IS NULL OR owner_org = $1)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7cc0a15ad30ba873ccd77e0700bfb8307641096fadd7445f7cfb9ac50a581610"
+}

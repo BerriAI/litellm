@@ -101,6 +101,7 @@ fn mixed_grants_are_scoped_and_no_grants_see_nothing() {
         VisibleScope::Scoped {
             orgs: BTreeSet::from([org]),
             teams: BTreeSet::new(),
+            projects: BTreeSet::new(),
             own: Some((UserId::new(u(100)), BTreeSet::from([team]))),
         }
     );
@@ -140,6 +141,7 @@ fn own_object_scope_is_limited_to_the_teams_whose_grants_allow_it() {
         VisibleScope::Scoped {
             orgs: BTreeSet::new(),
             teams: BTreeSet::from([team_b]),
+            projects: BTreeSet::new(),
             own: Some((UserId::new(u(100)), BTreeSet::from([team_a]))),
         }
     );

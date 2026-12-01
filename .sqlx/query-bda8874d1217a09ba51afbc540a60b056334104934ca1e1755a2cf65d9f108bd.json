@@ -1,0 +1,82 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT org_id, team_id, name, version, allowed_models, priority_class, policies,\n                      allowed_prompts, allowed_plugins, allowed_search_tools, allowed_harnesses\n                 FROM projects WHERE id = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "allowed_models",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 5,
+        "name": "priority_class",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "policies",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 7,
+        "name": "allowed_prompts",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 8,
+        "name": "allowed_plugins",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 9,
+        "name": "allowed_search_tools",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 10,
+        "name": "allowed_harnesses",
+        "type_info": "TextArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "bda8874d1217a09ba51afbc540a60b056334104934ca1e1755a2cf65d9f108bd"
+}

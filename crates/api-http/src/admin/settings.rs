@@ -90,7 +90,7 @@ fn view(ns: Namespace, setting: &SettingView) -> Response {
     resp
 }
 
-#[utoipa::path(get, path = "/admin/v1/settings/{namespace}", tag = "settings", params(("namespace" = String, Path, description = "pricing, routing-defaults, request-logging, websearch-interception, observability, release-check, ui-settings, hub")), responses((status = 200, body = crate::admin::openapi::SettingReply), (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 404, body = crate::admin::openapi::ErrorEnvelope)))]
+#[utoipa::path(get, path = "/admin/v1/settings/{namespace}", tag = "settings", operation_id = "settings_read", params(("namespace" = String, Path, description = "pricing, routing-defaults, request-logging, websearch-interception, observability, release-check, ui-settings, hub")), responses((status = 200, body = crate::admin::openapi::SettingReply), (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 404, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn read<Au: AdminAuthority, S: SettingsFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
