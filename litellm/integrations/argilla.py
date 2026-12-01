@@ -160,15 +160,12 @@ class ArgillaLogger(CustomBatchLogger):
 
         if isinstance(response, str):
             return response
-        elif isinstance(response, dict):
-            choices: Final = response.get("choices", [{}])
-            first_choice: Final = as_str_mapping(choices[0]) if isinstance(choices, list) else None
-            message: Final = as_str_mapping(first_choice.get("message", {})) if first_choice is not None else None
-            if message is None:
-                raise Exception(f"Invalid response format: {response}")
-            return message.get("content", "")
-        else:
+        choices: Final = response.get("choices", [{}]) if isinstance(response, dict) else None
+        first_choice: Final = as_str_mapping(choices[0]) if isinstance(choices, list) else None
+        message: Final = as_str_mapping(first_choice.get("message", {})) if first_choice is not None else None
+        if message is None:
             raise Exception(f"Invalid response format: {response}")
+        return message.get("content", "")
 
     def _prepare_log_data(
         self, kwargs: _ArgillaLoggingKwargs, response_obj: object, start_time: object, end_time: object
