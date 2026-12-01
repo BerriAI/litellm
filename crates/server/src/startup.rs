@@ -717,6 +717,8 @@ async fn start(
         providers: ops_providers,
         credentials: ops_credentials,
         kek_ids: secrets.keyring.kek_ids(),
+        credential_service: Arc::clone(&credential_service),
+        team_sealer: Arc::clone(&team_sealer),
     })?;
     let search_routes = serving.as_ref().map(|inference| {
         p9_wiring::search_routes(

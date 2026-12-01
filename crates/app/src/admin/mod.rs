@@ -13,6 +13,7 @@ pub mod scope;
 pub mod settings;
 pub mod system;
 pub mod me;
+pub mod provider_connections;
 pub mod tenancy;
 
 pub use litellm_ports::tenancy::Actor;

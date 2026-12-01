@@ -1365,6 +1365,25 @@ const TABLE_ROUTES: &[(&str, &str, &str, &str)] = &[
     ("GET", "/admin/v1/cache/info", "cache", "info"),
     ("POST", "/admin/v1/cache/keys:delete", "cache", "delete_key"),
     ("POST", "/admin/v1/cache/flush", "cache", "flush"),
+    ("GET", "/admin/v1/me/provider-connections", "me", "provider_connections"),
+    (
+        "POST",
+        "/admin/v1/me/provider-connections/{credential_name}/start",
+        "me",
+        "provider_connection_start",
+    ),
+    (
+        "POST",
+        "/admin/v1/me/provider-connections/{credential_name}/poll",
+        "me",
+        "provider_connection_poll",
+    ),
+    (
+        "DELETE",
+        "/admin/v1/me/provider-connections/{credential_name}",
+        "me",
+        "provider_connection_delete",
+    ),
 ];
 
 /// The document, as pretty JSON with a trailing newline (the committed file's exact form).

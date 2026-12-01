@@ -10,30 +10,45 @@ use std::time::Duration;
 use axum::Router;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_api_http::admin::{cache, health, system};
+use litellm_api_http::admin::{cache, health, provider_connections, system};
 use litellm_app::admin::cache::CacheAdminService;
 use litellm_app::admin::health::{HealthAdmin, HealthParts, PodLookup};
+use litellm_app::admin::provider_connections::ProviderConnections;
 use litellm_app::admin::system::SystemService;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::inference::CredentialResolver;
 use litellm_app::jobs::{ActiveProbe, ProbeServices};
 use litellm_app::license::LicenseHandle;
 use litellm_app::ops::ReadinessHandle;
+use litellm_app::secrets::CredentialService;
 use litellm_app::{SystemClock, UlidGen};
+use litellm_domain::credential::CredentialPayload;
 use litellm_domain::ids::{DeploymentId, InstanceId};
 use litellm_domain::router::policy::K8sEndpoint;
-use litellm_infra_http::HttpClients;
+use litellm_infra_cloud_auth::device_flow::{
+    COPILOT_TOKEN_URL, CopilotTokenExchange, DeviceFlow, GithubIdentity, GithubPersonalFlow,
+};
+use litellm_infra_cloud_auth::token_http::TokenEgress;
+use litellm_infra_http::{Egress, HttpClients};
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::health_checks::PgHealthChecks;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::pools::PgPools;
+use litellm_infra_postgres::provider_connections::PgPersonalConnections;
 use litellm_infra_postgres::system_admin::PgSystemRepo;
+use litellm_infra_postgres::team_deks::PgTeamDekRepo;
+use litellm_infra_redis::RedisPersonalTokens;
 use litellm_infra_redis::{KeySpace, RedisCacheAdmin, RedisClient, RedisManualCheckGate};
+use litellm_infra_secrets::KeyRing;
 use litellm_ports::health::HealthStore;
 use litellm_ports::provider::ProviderRegistry;
+use litellm_ports::provider_connections::{
+    FlowError, PersonalCredential, PersonalFlow, PersonalFlows,
+};
 use litellm_ports::secrets::KekId;
 use litellm_ports::system_admin::{DependencyStatus, SystemProbe};
 use litellm_util::redaction::{DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH, SecretRedactor};
@@ -60,6 +75,8 @@ pub(crate) struct OpsParts<'a> {
     pub(crate) providers: Arc<ProviderRegistry>,
     pub(crate) credentials: Arc<dyn CredentialResolver>,
     pub(crate) kek_ids: BTreeSet<KekId>,
+    pub(crate) credential_service: Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    pub(crate) team_sealer: Arc<PgTeamSealer>,
 }
 
 /// K8s pod discovery of the outbound clients, asked afresh.
@@ -220,12 +237,18 @@ pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
         providers,
         credentials,
         kek_ids,
+        credential_service,
+        team_sealer,
     } = parts;
     let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).map_err(fail(
         OPS_ROUTES,
         Exit::Config,
         "redactor_invalid",
     ))?;
+    let connection_snapshot = snapshot.clone();
+    let connection_http = http.clone();
+    let connection_redis = redis.clone();
+    let connection_keys = keys.clone();
     let checks = Arc::new(PgHealthChecks::new(pools));
     let probe = ActiveProbe::new(ProbeServices {
         snapshot,
@@ -287,5 +310,134 @@ pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
         )),
         identity.edge(),
     );
-    Ok(health_routes.merge(system_routes).merge(cache_routes))
+    let copilot_url = match &cfg.oauth.copilot_token_url {
+        Some(url) => url.clone(),
+        None => {
+            COPILOT_TOKEN_URL
+                .parse()
+                .map_err(fail(OPS_ROUTES, Exit::Config, "config_invalid"))?
+        }
+    };
+    let connection_routes = provider_connections::router(
+        identity.admin_auth(),
+        Arc::new(ProviderConnections::new(
+            PgPersonalConnections::new(pools),
+            GithubFlows {
+                snapshot: connection_snapshot,
+                credentials: credential_service,
+                egress: TokenEgress::new(
+                    connection_http,
+                    cfg.http.global_url_policy(),
+                    Egress::Direct,
+                ),
+                copilot_url,
+            },
+            SharedSealer(team_sealer),
+            RedisPersonalTokens::new(connection_redis, connection_keys),
+            SystemClock,
+            UlidGen,
+        )),
+        identity.edge(),
+    );
+    Ok(health_routes
+        .merge(system_routes)
+        .merge(cache_routes)
+        .merge(connection_routes))
+}
+
+/// Delegates sealing to the shared team sealer.
+struct SharedSealer(Arc<PgTeamSealer>);
+
+pub(crate) type PgTeamSealer =
+    litellm_app::secrets::TeamSealer<Arc<litellm_infra_secrets::KeyRing>, PgTeamDekRepo>;
+
+impl litellm_ports::blob::ChunkSealer for SharedSealer {
+    fn seal<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+        aad: &'a [u8],
+        plain: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>> {
+        litellm_ports::blob::ChunkSealer::seal(self.0.as_ref(), team, aad, plain)
+    }
+
+    fn open<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+        aad: &'a [u8],
+        sealed: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>> {
+        litellm_ports::blob::ChunkSealer::open(self.0.as_ref(), team, aad, sealed)
+    }
+}
+
+/// The GitHub device flow of a `per_user_oauth` credential, built from its sealed settings
+/// (client id, token endpoint, scopes). The device endpoint is the token endpoint's origin with
+/// GitHub's device path, so a settings change of the token endpoint moves both.
+struct GithubFlows {
+    snapshot: SnapshotHandle,
+    credentials: Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    egress: TokenEgress,
+    copilot_url: url::Url,
+}
+
+const GITHUB_TOKEN_PATH: &str = "/login/oauth/access_token";
+const GITHUB_DEVICE_PATH: &str = "/login/device/code";
+const GITHUB_HOST: &str = "github.com";
+
+impl PersonalFlows for GithubFlows {
+    fn flow<'a>(
+        &'a self,
+        credential: &'a PersonalCredential,
+    ) -> BoxFuture<'a, Result<Arc<dyn PersonalFlow>, FlowError>> {
+        Box::pin(async move {
+            let snapshot = self.snapshot.load();
+            let row = snapshot
+                .global
+                .credentials
+                .iter()
+                .chain(snapshot.orgs.values().flat_map(|org| &org.credentials))
+                .find(|row| row.id == credential.id)
+                .ok_or(FlowError::NotConfigured)?;
+            let CredentialPayload::OauthDevice(settings) = self
+                .credentials
+                .open(row)
+                .await
+                .map_err(|_| FlowError::NotConfigured)?
+            else {
+                return Err(FlowError::NotConfigured);
+            };
+            if settings.token_endpoint.path() != GITHUB_TOKEN_PATH {
+                return Err(FlowError::NotConfigured);
+            }
+            let mut device_endpoint = settings.token_endpoint.clone();
+            device_endpoint.set_path(GITHUB_DEVICE_PATH);
+            let host = settings
+                .token_endpoint
+                .host_str()
+                .ok_or(FlowError::NotConfigured)?
+                .to_owned();
+            let device = DeviceFlow::new(
+                self.egress.clone(),
+                device_endpoint,
+                settings.token_endpoint.clone(),
+                settings.client_id.clone(),
+                settings.scopes.clone(),
+            )
+            .map_err(|_| FlowError::NotConfigured)?;
+            let seat = CopilotTokenExchange::new(self.egress.clone(), self.copilot_url.clone())
+                .map_err(|_| FlowError::NotConfigured)?;
+            let identity = if host == GITHUB_HOST {
+                GithubIdentity::github_url()
+                    .and_then(|url| GithubIdentity::new(self.egress.clone(), url))
+                    .ok()
+            } else {
+                None
+            };
+            Ok(
+                Arc::new(GithubPersonalFlow::new(device, seat, identity, host))
+                    as Arc<dyn PersonalFlow>,
+            )
+        })
+    }
 }

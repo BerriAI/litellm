@@ -43,6 +43,7 @@ pub mod passthrough;
 pub mod platform;
 pub mod plugin;
 pub mod provider;
+pub mod provider_connections;
 pub mod resources;
 pub mod responses;
 pub mod router_embeddings;

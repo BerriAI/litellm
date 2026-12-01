@@ -28,6 +28,7 @@ pub mod openapi;
 pub mod policies;
 pub mod policy_templates;
 pub mod prompts;
+pub mod provider_connections;
 pub mod sandbox;
 pub mod search_tools;
 pub mod settings;
