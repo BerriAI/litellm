@@ -104,6 +104,7 @@ from litellm.proxy.mcp_server.exceptions import (
 )
 from litellm.proxy.mcp_server.faults.list_outcomes import (
     AggregateToolListing,
+    ServerListFault,
     ServerListOk,
     ServerOutcome,
     classify_list_exception,
@@ -2189,7 +2190,7 @@ async def _list_tools_before_first_call(
     if all(allowed.server_id != server.server_id for allowed in allowed_mcp_servers):
         return
     try:
-        await _get_tools_from_mcp_servers(
+        listing: Final = await _get_tools_from_mcp_servers(
             user_api_key_auth=user_api_key_auth,
             mcp_auth_header=mcp_auth_header,
             mcp_servers=[server.server_id],
@@ -2203,6 +2204,14 @@ async def _list_tools_before_first_call(
         )
     except Exception as e:  # noqa: BLE001  # best effort: resolution below answers as it did before
         verbose_logger.debug("MCP tools/call: listing %s before its first call failed: %s", server.name, e)
+        if virtual_tool_call.get() is not None and _retryable_fallback_error(e):
+            raise
+        return
+
+    if virtual_tool_call.get() is not None:
+        outcome: Final = listing.outcomes.get(_aggregate_server_key(server))
+        if isinstance(outcome, ServerListFault) and _retryable_listing_fault(outcome):
+            raise HTTPException(status_code=503, detail="MCP server unavailable while discovering tool")
 
 
 async def execute_mcp_tool(
@@ -3723,6 +3732,12 @@ async def _list_fallback_tools(context: OperationContext) -> Sequence[MCPTool]:
         if source is not None:
             result.append(MCPTool(name=name, description=source.description, input_schema=source.input_schema))
     return result
+
+
+def _retryable_listing_fault(fault: ServerListFault) -> bool:
+    if fault.tag in ("timeout", "unreachable"):
+        return True
+    return fault.status_code is not None and 500 <= fault.status_code < 600
 
 
 def _retryable_fallback_error(error: Exception) -> bool:
