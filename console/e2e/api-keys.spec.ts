@@ -17,12 +17,14 @@ async function secretShown(page: import('@playwright/test').Page, section: strin
   return secret;
 }
 
+// A key's owner must be a member of its team: the keys are made by the organization administrator,
+// who is one; the platform administrator holds no membership.
 test('api_key_create_shows_the_secret_once_and_never_after_reload', async ({ page }) => {
-  await signIn(page, seed().admin);
+  await signIn(page, seed().org_admin);
   await page.goto(consoleUrl('/api-keys'));
   const section = page.getByRole('region', { name: CREATE });
   await section.getByLabel('Name').fill('e2e-secret-once');
-  await section.getByLabel('Team').fill(seed().member.team_id);
+  await section.getByLabel('Team').fill(seed().org_admin.team_id);
   await section.getByLabel('Scopes (comma separated)').fill('inference');
   await section.getByRole('button', { name: 'Create' }).click();
   const secret = await secretShown(page, CREATE);
@@ -32,10 +34,10 @@ test('api_key_create_shows_the_secret_once_and_never_after_reload', async ({ pag
 });
 
 test('api_key_rotate_shows_the_new_secret_once', async ({ page }) => {
-  await signIn(page, seed().admin);
+  await signIn(page, seed().org_admin);
   const csrf = (await page.context().cookies()).find((cookie) => cookie.name === 'litellm_csrf');
   const made = await page.request.post(`${seed().base_url}/admin/v1/keys`, {
-    data: { team_id: seed().member.team_id, name: 'e2e-rotate', scopes: ['inference'] },
+    data: { team_id: seed().org_admin.team_id, name: 'e2e-rotate', scopes: ['inference'] },
     headers: { 'x-csrf-token': csrf?.value ?? '', 'idempotency-key': `e2e-${Date.now()}` },
   });
   expect(made.status()).toBe(201);

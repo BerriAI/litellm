@@ -40,6 +40,16 @@ function useOffered() {
     (submit.widens === undefined || licensed(submit.widens));
 }
 
+/** The notice that a control is withheld for want of a licensed feature. It depends on the license
+ * only, so it is shown before the page asks for the path values and whatever the read answers. */
+function LicenseNotice({ feature }: { feature: string | undefined }) {
+  const { t } = useTranslation();
+  const { licensed } = useMe();
+  return feature === undefined || licensed(feature) ? null : (
+    <p data-gated={feature}>{t('kit.licenseLocked', { feature })}</p>
+  );
+}
+
 /** `path` with the filled-in query values added to whatever query it already has. */
 function withQuery(path: string, query: Values): string {
   const params = new URLSearchParams();
@@ -561,7 +571,12 @@ function RowDetailView({
 }
 
 function ListView({ panel }: { panel: ListPanel }) {
-  return <ParamGate path={panel.path}>{(context) => <ListData panel={panel} context={context} />}</ParamGate>;
+  return (
+    <>
+      <LicenseNotice feature={panel.create?.widens} />
+      <ParamGate path={panel.path}>{(context) => <ListData panel={panel} context={context} />}</ParamGate>
+    </>
+  );
 }
 
 /** The cursor a reply names for its next page. */
@@ -684,9 +699,6 @@ function ListData({ panel, context }: { panel: ListPanel; context: Readonly<Reco
       {panel.create === undefined || !offered(panel.create) ? null : (
         <WriteForm actionKey="create" submit={panel.create} onDone={reload} context={context} />
       )}
-      {panel.create?.widens !== undefined && !offered({ widens: panel.create.widens }) ? (
-        <p data-gated={panel.create.widens}>{t('kit.licenseLocked', { feature: panel.create.widens })}</p>
-      ) : null}
       {secret === undefined ? null : <SecretOnce secret={secret} onDismiss={() => setSecret(undefined)} />}
       {body}
     </>
@@ -722,7 +734,12 @@ function ReportData({ panel, context }: { panel: ReportPanel; context: Readonly<
 }
 
 function SettingView({ panel }: { panel: SettingPanel }) {
-  return <ParamGate path={panel.path}>{(context) => <SettingData panel={panel} path={fillPath(panel.path, context)} />}</ParamGate>;
+  return (
+    <>
+      <LicenseNotice feature={panel.widens} />
+      <ParamGate path={panel.path}>{(context) => <SettingData panel={panel} path={fillPath(panel.path, context)} />}</ParamGate>
+    </>
+  );
 }
 
 function SettingData({ panel, path }: { panel: SettingPanel; path: string }) {
@@ -784,14 +801,7 @@ function SettingData({ panel, path }: { panel: SettingPanel; path: string }) {
   }
 
   if (!writable) {
-    return (
-      <>
-        <ReplyDocument data={held} />
-        {panel.widens === undefined || offered({ widens: panel.widens }) ? null : (
-          <p data-gated={panel.widens}>{t('kit.licenseLocked', { feature: panel.widens })}</p>
-        )}
-      </>
-    );
+    return <ReplyDocument data={held} />;
   }
   return (
     <form onSubmit={(event) => void save(event)} aria-label={t('actions.save')}>

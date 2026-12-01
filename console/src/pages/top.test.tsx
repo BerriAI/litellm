@@ -42,9 +42,11 @@ async function ask(user: ReturnType<typeof userEvent.setup>, text: string) {
 }
 
 describe('top', () => {
-  for (const id of ['chat-api-keys', 'chat-usage', 'chat-integrations', 'chat-logs', 'chat-credentials', 'connect', 'mcp-oauth-callback']) {
+  for (const id of ['chat-api-keys', 'chat-usage', 'chat-integrations', 'chat-logs', 'chat-credentials', 'mcp-oauth-callback']) {
     describe(id, () => definePageCases(id));
   }
+  // The credentials are a user's own inside an organization: a user without one has none to show.
+  describe('connect', () => definePageCases('connect', 'member'));
   for (const id of ['model_hub', 'model_hub_table']) {
     describe(id, () => definePageCases(id, 'public'));
   }
@@ -295,8 +297,7 @@ describe('top', () => {
   });
 
   it('pages_top::mcp_keys_and_variables_are_typed_into_masked_fields_and_never_shown', async () => {
-    const { gateway } = await openAs('admin', 'connect');
-    expect(gateway.admin.email).not.toBe('');
+    await openAs('member', 'connect');
     const section = await sectionOf('connect', 'per_server_oauth_or_byok');
     const typed = 'mcp-key-never-shown-0123456789';
     const input = await within(section).findByLabelText(say('fields.mcp_key'));
@@ -477,7 +478,7 @@ describe('top', () => {
   it('change-password::wrong_current_password_is_refused_by_the_server', async () => {
     const { gateway } = await openAs('member', 'change-password');
     const user = userEvent.setup();
-    await user.type(screen.getByLabelText(say('fields.current_password')), 'not-my-password');
+    await user.type(await screen.findByLabelText(say('fields.current_password')), 'not-my-password');
     await user.type(screen.getByLabelText(say('fields.new_password')), 'a-new-password-for-the-test-1');
     await user.type(screen.getByLabelText(say('fields.confirm_password')), 'a-new-password-for-the-test-1');
     await user.click(screen.getByRole('button', { name: say('actions.change_password') }));
@@ -497,7 +498,7 @@ describe('top', () => {
       return live(input, init);
     };
     const user = userEvent.setup();
-    await user.type(screen.getByLabelText(say('fields.current_password')), 'x');
+    await user.type(await screen.findByLabelText(say('fields.current_password')), 'x');
     await user.type(screen.getByLabelText(say('fields.new_password')), 'one-password');
     await user.type(screen.getByLabelText(say('fields.confirm_password')), 'another-password');
     await user.click(screen.getByRole('button', { name: say('actions.change_password') }));
@@ -511,7 +512,7 @@ describe('top', () => {
     const { gateway } = await openAs('org_admin', 'change-password');
     const next = 'a-different-console-test-password-2';
     const user = userEvent.setup();
-    await user.type(screen.getByLabelText(say('fields.current_password')), gateway.org_admin.password);
+    await user.type(await screen.findByLabelText(say('fields.current_password')), gateway.org_admin.password);
     await user.type(screen.getByLabelText(say('fields.new_password')), next);
     await user.type(screen.getByLabelText(say('fields.confirm_password')), next);
     await user.click(screen.getByRole('button', { name: say('actions.change_password') }));

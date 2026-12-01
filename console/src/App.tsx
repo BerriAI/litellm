@@ -6,8 +6,8 @@ import { loginPath } from './auth/session';
 import { Aria } from './aria/Aria';
 import { Layout } from './shell/Layout';
 import { Login } from './shell/Login';
-import { pageElement, publicPageIds } from './pages/registry';
-import { landingPath, pages } from './routes';
+import { pageElement } from './pages/registry';
+import { landingPath, pages, publicPageIds } from './routes';
 import { legacyPageRedirect } from './routes/legacy';
 
 function PageStub({ id }: { id: string }) {

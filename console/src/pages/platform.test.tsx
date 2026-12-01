@@ -6,7 +6,7 @@ import { runtime } from '../api/request';
 import { clearBrowserCookies, connectGateway } from '../test/gateway';
 import { FakeModel, wireModel } from '../test/fakeModel';
 import { renderApp, signIn, strictI18n } from '../test/harness';
-import { definePageCases, entryOf, openAs, say, sectionOf } from '../test/pages';
+import { definePageCases, entryOf, openAs, say, sectionOf, settled } from '../test/pages';
 
 let model: FakeModel;
 
@@ -27,7 +27,8 @@ const SPEC_PAGES = ['agents', 'memory', 'skills', 'workflows', 'search-tools', '
 async function openPlayground() {
   const gateway = connectGateway();
   wireModel(model, gateway);
-  await signIn(gateway.admin);
+  // The playground mints a key for the caller's team: the member has one, the administrator none.
+  await signIn(gateway.member);
   renderApp('/playground');
   await screen.findByRole('heading', { level: 1, name: say('nav.playground') });
   return userEvent.setup();
@@ -148,13 +149,17 @@ describe('platform', () => {
     const section = await sectionOf('ui-theme', 'theme_color_logo_favicon');
     const user = userEvent.setup({ applyAccept: false });
     const input = await within(section).findByLabelText(say('uploads.logo'));
+    // The settings document of the section may itself have failed to read: only an alert that an
+    // upload adds counts.
+    await settled(section);
+    const before = within(section).queryAllByRole('alert').length;
     const svg = new File(['<svg xmlns="http://www.w3.org/2000/svg"></svg>'], 'logo.svg', { type: 'image/svg+xml' });
     await user.upload(input, svg);
-    await within(section).findByRole('alert');
+    await waitFor(() => expect(within(section).queryAllByRole('alert').length).toBeGreaterThan(before));
     expect(within(section).queryByText(say('kit.uploaded'))).toBeNull();
     const big = new File([new Uint8Array(600 * 1024)], 'big.png', { type: 'image/png' });
     await user.upload(input, big);
-    await waitFor(() => expect(within(section).queryAllByRole('alert').length).toBeGreaterThan(0));
+    await waitFor(() => expect(within(section).queryAllByRole('alert').length).toBeGreaterThan(before));
     expect(within(section).queryByText(say('kit.uploaded'))).toBeNull();
   });
 });

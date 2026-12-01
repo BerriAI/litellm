@@ -6,6 +6,7 @@ import { getMe, login as loginCall, logout as logoutCall } from '../api/client';
 import type { Me } from '../api/client';
 import { ApiError } from '../api/errors';
 import { runtime } from '../api/request';
+import { isPublicPath } from '../routes';
 import { loginPath } from './session';
 
 type Status = 'loading' | 'anonymous' | 'authenticated' | 'error';
@@ -32,7 +33,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     runtime.onUnauthorized = () => {
       setMe(undefined);
       setStatus('anonymous');
-      if (location.pathname !== '/login') navigate(loginPath(here), { replace: true });
+      if (location.pathname !== '/login' && !isPublicPath(location.pathname)) {
+        navigate(loginPath(here), { replace: true });
+      }
     };
     return () => {
       runtime.onUnauthorized = undefined;
