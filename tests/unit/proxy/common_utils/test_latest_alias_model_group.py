@@ -13,7 +13,7 @@ from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_sett
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 
-ALIAS = "gemini/gemini-flash-latest"
+ALIAS = "anthropic/claude-opus-latest"
 VERSIONED = expand_model_latest_alias(ALIAS)[1]
 
 
@@ -69,12 +69,12 @@ async def _model_auth_sees(
         pytest.param(
             (("flash-latest", ALIAS), ("flash-pinned", VERSIONED)), "flash-pinned", (), id="versioned config model"
         ),
-        pytest.param((("gemini/*", "gemini/*"),), ALIAS, (VERSIONED,), id="provider name through a wildcard"),
+        pytest.param((("anthropic/*", "anthropic/*"),), ALIAS, (VERSIONED,), id="provider name through a wildcard"),
         pytest.param(
             (("flash-latest", ALIAS), ("a", VERSIONED), ("b", VERSIONED)), "flash-latest", ("a", "b"), id="config order"
         ),
         pytest.param(
-            (("flash-latest", ALIAS), ("mixed", VERSIONED), ("mixed", "gemini/gemini-other")),
+            (("flash-latest", ALIAS), ("mixed", VERSIONED), ("mixed", "anthropic/claude-other")),
             "flash-latest",
             (),
             id="a config model that also serves another model is not a target",
