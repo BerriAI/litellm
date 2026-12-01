@@ -1,4 +1,4 @@
-//! Python binding for the Rust spend log callback (`litellm-callbacks-spend-logger`). The proxy
+//! Python binding for the Rust spend log callback (`litellm-callbacks-spend-log`). The proxy
 //! builds one [`RustSpendLog`] over the installed Rust spend log writer, the shared spend counters
 //! and the process's token redactor, and registers its `.callback()` as a Rust `CustomLoggerV2`.
 
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use litellm_callbacks::{Callback, ErasedCallback};
 use litellm_callbacks_budgets::Budgets;
 use litellm_callbacks_python::{RustCallback, hook_input, run_hosted_hook};
-use litellm_callbacks_spend_logger::{SpendLogCallback, SpendLogParts};
+use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
 use litellm_host_python::Execution;
 use litellm_spend_log_writer::PgLedgerStore;
 use pyo3::{prelude::*, types::PyDict};
