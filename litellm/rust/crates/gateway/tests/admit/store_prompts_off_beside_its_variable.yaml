@@ -1,0 +1,21 @@
+# Python stores prompts when STORE_PROMPTS_IN_SPEND_LOGS is on whatever the config says, so the
+# variable sends every request to Python.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    store_prompts_in_spend_logs: false
+  environment_variables:
+    STORE_PROMPTS_IN_SPEND_LOGS: "true"
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: settings
+    over: STORE_PROMPTS_IN_SPEND_LOGS
