@@ -64,6 +64,7 @@ from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_h
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
+from litellm.llms.anthropic.chat.transformation import admitted_extra_body, request_extra_body
 from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     AnthropicModelInfo,
@@ -282,6 +283,26 @@ def _refuse_unsupported_diagnostics(request: Mapping[str, object], asynchronous:
     raise refusal
 
 
+def _admitted_extra_body(request: Mapping[str, object]) -> Mapping[str, object] | AnthropicError:
+    extra_body: Final = request_extra_body(request.get("extra_body"))
+    if isinstance(extra_body, AnthropicError):
+        return extra_body
+    return admitted_extra_body(extra_body, request, drops_unsupported_params(request.get("drop_params")))
+
+
+def _with_extra_body(fields: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:
+    admitted: Final = _admitted_extra_body(request)
+    return fields if isinstance(admitted, AnthropicError) else {**fields, **admitted}
+
+
+def _refuse_unadmitted_extra_body(request: Mapping[str, object], asynchronous: bool) -> None:
+    admitted: Final = _admitted_extra_body(request)
+    if not isinstance(admitted, AnthropicError):
+        return
+    _flag_messages_call(request.get("litellm_logging_obj"), asynchronous)
+    _raise_provider_refusal(admitted, request, _messages_config(request)[0])
+
+
 def _dropped_thread(request: Mapping[str, object]) -> tuple[str, ...]:
     return () if _thread_provider(request) is None else ("thread",)
 
@@ -376,7 +397,7 @@ def body_params(
 ) -> Mapping[str, object]:
     """`shapes_invoke_tools` is set by Rust for a Bedrock invoke call, whose Python transform shapes the caller's
     own tool dicts in place."""
-    fields: Final = _body_fields(request)
+    fields: Final = _with_extra_body(_body_fields(request), request)
     if shapes_invoke_tools:
         _shape_bedrock_tools(fields.get("tools"), str(request["model"]).removeprefix("bedrock/"))
     if not detectors.cache_control_injection(NativeCall(args=(), kwargs=request, base={})):
@@ -1545,6 +1566,7 @@ def settings(
         _refuse_unsupported_thread(request, asynchronous)
         _refuse_unsupported_diagnostics(request, asynchronous)
         _refuse_unusable_deferred_tools(request, asynchronous)
+        _refuse_unadmitted_extra_body(request, asynchronous)
     return asdict(call_settings)
 
 

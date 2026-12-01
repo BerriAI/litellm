@@ -24,11 +24,13 @@ const TOOL_CHANGE_BLOCK_TYPES: [&str; 2] = ["tool_addition", "tool_removal"];
 const BLOCK_BINDING: &str = "block_binding";
 const DISPLAY: &str = "display";
 const DISPLAY_UPDATES: &str = "updates";
+const FALLBACKS: &str = "fallbacks";
 
 /// The fields of Python's `BETA_GATED_FIELDS`, named as Python's warning names them and declared
 /// in the order it sorts those names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum GatedField {
+    Fallbacks,
     Emptied,
     ClearAt,
     ToolChanges,
@@ -40,6 +42,7 @@ enum GatedField {
 impl GatedField {
     fn name(self) -> &'static str {
         match self {
+            Self::Fallbacks => FALLBACKS,
             Self::Emptied => "messages[].system (emptied by the strip)",
             Self::ClearAt => "messages[].system.clear_at",
             Self::ToolChanges => "messages[].system.content[].tool_addition|tool_removal",
@@ -51,6 +54,10 @@ impl GatedField {
 
     fn betas(self) -> &'static [AnthropicBeta] {
         match self {
+            Self::Fallbacks => &[
+                AnthropicBeta::ServerSideFallback20260601,
+                AnthropicBeta::ServerSideFallback20260701,
+            ],
             Self::Emptied => &[],
             Self::ClearAt => &[AnthropicBeta::MidConversationSystemClearAt20260821],
             Self::ToolChanges => &[
@@ -107,8 +114,9 @@ pub fn strip_beta_gated_system_messages(
 }
 
 /// Python's `strip_beta_gated_native_request` and `log_beta_gated_strips`, run once the final
-/// `anthropic-beta` values are known: under drop_params the `thinking` fields and the system
-/// message fields no beta in `active` unlocks are dropped, and one warning names them all.
+/// `anthropic-beta` values are known: under drop_params the `thinking` fields, the system
+/// message fields and `fallbacks` that no beta in `active` unlocks are dropped, and one warning
+/// names them all.
 pub fn strip_beta_gated_request(
     request: MessagesRequest,
     active: &BetaSet,
@@ -120,8 +128,14 @@ pub fn strip_beta_gated_request(
     }
     let (thinking, thinking_gated) = stripped_thinking(request.params.thinking, active);
     let (messages, messages_gated) = stripped_system_messages(request.messages, active);
+    let fallbacks_gated =
+        request.params.extra.contains_key(FALLBACKS) && GatedField::Fallbacks.gated(active);
     log_beta_gated_strips(
-        &thinking_gated.union(&messages_gated).copied().collect(),
+        &thinking_gated
+            .union(&messages_gated)
+            .copied()
+            .chain(fallbacks_gated.then_some(GatedField::Fallbacks))
+            .collect(),
         &request.model,
         provider,
     );
@@ -129,6 +143,12 @@ pub fn strip_beta_gated_request(
         messages,
         params: MessagesOptionalParams {
             thinking,
+            extra: request
+                .params
+                .extra
+                .into_iter()
+                .filter(|(name, _)| !(fallbacks_gated && name == FALLBACKS))
+                .collect(),
             ..request.params
         },
         ..request
@@ -361,7 +381,7 @@ mod tests {
         recognized::Recognized,
     };
     use rstest::rstest;
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
 
     use super::{strip_beta_gated_request, strip_beta_gated_system_messages};
 
@@ -616,6 +636,52 @@ mod tests {
                 json!({"type": "adaptive"}),
                 messages(conversation(json!({"role": "system", "content": "note"})))
             )
+        );
+    }
+
+    fn fallbacks_request(fallbacks: Option<Value>) -> MessagesRequest {
+        let body = json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "top_k": 5,
+        });
+        let body: Map<String, Value> = body
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .chain(fallbacks.map(|fallbacks| ("fallbacks".to_owned(), fallbacks)))
+            .collect();
+        serde_json::from_value(Value::Object(body)).unwrap()
+    }
+
+    #[rstest]
+    #[case::without_a_fallback_beta("context-1m-2025-08-07", false)]
+    #[case::with_the_2026_06_01_beta("server-side-fallback-2026-06-01", true)]
+    #[case::with_the_2026_07_01_beta("server-side-fallback-2026-07-01", true)]
+    fn fallbacks_are_dropped_on_a_leg_without_a_fallback_beta(
+        #[case] active: &str,
+        #[case] kept: bool,
+    ) {
+        let fallbacks = json!([{"model": "claude-fallback"}]);
+        assert_eq!(
+            strip_beta_gated_request(
+                fallbacks_request(Some(fallbacks.clone())),
+                &betas(active),
+                true,
+                "test"
+            ),
+            fallbacks_request(kept.then_some(fallbacks))
+        );
+    }
+
+    #[rstest]
+    fn without_drop_params_fallbacks_are_sent_as_is() {
+        let sent = fallbacks_request(Some(json!([{"model": "claude-fallback"}])));
+        assert_eq!(
+            strip_beta_gated_request(sent.clone(), &BetaSet::default(), false, "test"),
+            sent
         );
     }
 
