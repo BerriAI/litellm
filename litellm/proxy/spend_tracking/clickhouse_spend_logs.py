@@ -3,7 +3,7 @@
 import asyncio
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from itertools import chain
@@ -71,7 +71,7 @@ class SpendLogListRequest:
     error_message: str | None = None
     excluded_api_keys: Sequence[str] = ()
     span_type: str | None = None
-    span_call_types: Mapping[str, Sequence[str]] = MappingProxyType({})
+    span_call_types: Mapping[str, Sequence[str]] = field(default_factory=lambda: MappingProxyType({}))
     search: str | None = None
     search_all_time: bool = False
     used_client_oauth_token: bool | None = None
