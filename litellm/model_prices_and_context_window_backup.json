@@ -41874,41 +41874,19 @@
         "output_cost_per_token": 4e-08,
         "source": "https://console.groq.com/docs/model/meta-llama/llama-prompt-guard-2-86m"
     },
-    "groq/llama-3.1-8b-instant": {
-        "litellm_provider": "groq",
-        "max_input_tokens": 131072,
-        "max_output_tokens": 131072,
-        "mode": "chat",
-        "source": "https://console.groq.com/docs/model/llama-3.1-8b-instant",
-        "supported_endpoints": [
-            "/v1/chat/completions"
-        ],
-        "supports_function_calling": true
-    },
-    "groq/llama-3.3-70b-versatile": {
-        "litellm_provider": "groq",
-        "max_input_tokens": 131072,
-        "max_output_tokens": 32768,
-        "mode": "chat",
-        "source": "https://console.groq.com/docs/model/llama-3.3-70b-versatile",
-        "supported_endpoints": [
-            "/v1/chat/completions"
-        ]
-    },
     "groq/openai/gpt-oss-120b": {
-        "cache_read_input_token_cost": 1.7e-07,
-        "input_cost_per_token": 3.3e-07,
+        "cache_read_input_token_cost": 7.5e-08,
+        "input_cost_per_token": 1.5e-07,
         "litellm_provider": "groq",
         "max_input_tokens": 131072,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "output_cost_per_token": 7.1e-07,
+        "output_cost_per_token": 6e-07,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.005,
             "search_context_size_low": 0.005,
             "search_context_size_medium": 0.005
         },
-        "source": "https://console.groq.com/docs/model/openai/gpt-oss-120b",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
@@ -41918,19 +41896,18 @@
         "supports_web_search": true
     },
     "groq/openai/gpt-oss-20b": {
-        "cache_read_input_token_cost": 9e-08,
-        "input_cost_per_token": 1.7e-07,
+        "cache_read_input_token_cost": 3.75e-08,
+        "input_cost_per_token": 7.5e-08,
         "litellm_provider": "groq",
         "max_input_tokens": 131072,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "output_cost_per_token": 3.6e-07,
+        "output_cost_per_token": 3e-07,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.005,
             "search_context_size_low": 0.005,
             "search_context_size_medium": 0.005
         },
-        "source": "https://console.groq.com/docs/model/openai/gpt-oss-20b",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
@@ -41940,19 +41917,18 @@
         "supports_web_search": true
     },
     "groq/openai/gpt-oss-safeguard-20b": {
-        "cache_read_input_token_cost": 9e-08,
-        "input_cost_per_token": 1.7e-07,
+        "cache_read_input_token_cost": 3.75e-08,
+        "input_cost_per_token": 7.5e-08,
         "litellm_provider": "groq",
         "max_input_tokens": 131072,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "output_cost_per_token": 3.6e-07,
+        "output_cost_per_token": 3e-07,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.005,
             "search_context_size_low": 0.005,
             "search_context_size_medium": 0.005
         },
-        "source": "https://console.groq.com/docs/model/openai/gpt-oss-safeguard-20b",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
