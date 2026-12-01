@@ -1663,8 +1663,12 @@ async fn purge_org_mcp_state(conn: &mut PgConnection, org: Uuid) -> Result<(), T
 }
 
 /// The per-user MCP state of one user in every organization: a disabled user keeps no stored
-/// upstream secret.
-async fn purge_user_mcp_state(conn: &mut PgConnection, user: Uuid) -> Result<(), TenancyError> {
+/// upstream secret and no authorization server grant (CLI, MCP clients), so a refresh token the
+/// user holds stops working in the same transaction that disables the user.
+pub(crate) async fn purge_user_mcp_state(
+    conn: &mut PgConnection,
+    user: Uuid,
+) -> Result<(), TenancyError> {
     sqlx::query!("DELETE FROM mcp_user_variables WHERE user_id = $1", user)
         .execute(&mut *conn)
         .await
@@ -1674,9 +1678,16 @@ async fn purge_user_mcp_state(conn: &mut PgConnection, user: Uuid) -> Result<(),
         .await
         .map_err(persistence)?;
     sqlx::query!("DELETE FROM mcp_user_credentials WHERE user_id = $1", user)
-        .execute(conn)
+        .execute(&mut *conn)
         .await
         .map_err(persistence)?;
+    sqlx::query!(
+        "UPDATE oauth_grants SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+        user
+    )
+    .execute(conn)
+    .await
+    .map_err(persistence)?;
     Ok(())
 }
 

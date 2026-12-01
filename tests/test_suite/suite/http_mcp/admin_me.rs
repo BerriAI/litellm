@@ -25,7 +25,7 @@ use litellm_app::mcp::me::CredentialAdminService;
 use litellm_app::mcp::public_registry::{PublicCatalogSwitch, PublicRegistryService};
 use litellm_app::mcp::settings::SettingsService;
 use litellm_domain::authz::{Role, RoleGrant, RoleScope};
-use litellm_domain::ids::{McpServerId, OrgId, UserId};
+use litellm_domain::ids::{GrantId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::auth::{DcrMode, DiscoveryMode, StaticScheme, UpstreamAuth};
 use litellm_domain::mcp::exposure::{
     AllowedClient, ClientAllowlist, ClientAllowlistOverride, ToolSearchOverride, ToolSearchSettings,
@@ -38,7 +38,7 @@ use litellm_domain::mcp::server::{
 use litellm_domain::mcp::variable::{McpVariable, Resolved, VarScope};
 use litellm_infra_postgres::mcp_directory::PgMcpDirectory;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
-use litellm_ports::config::McpServerRow;
+use litellm_ports::config::{Grantee, McpServerRow};
 use litellm_ports::mcp::{
     CredentialInvalidation, CredentialInvalidationError, CredentialUser, CredentialUsers,
     DirectoryError, McpServerRepo, McpSettingsRepo, McpSettingsRepoError, NewUserCredential,
@@ -47,6 +47,7 @@ use litellm_ports::mcp::{
     UserCredentialKind, UserCredentialMeta, UserOAuth, UserOAuthError, UserRoles,
     UserVariableStore,
 };
+use litellm_ports::mcp_catalog::{CatalogRepoError, GrantAdminRepo, GrantResource, GrantRow};
 use litellm_ports::tenancy::AuditEntry;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
@@ -60,7 +61,10 @@ use super::admin::MasterOnly;
 type CredKey = (UserId, McpServerId, &'static str);
 
 #[derive(Clone, Default)]
-struct Creds(Arc<Mutex<HashMap<CredKey, (StoredUserCredential, Timestamp)>>>);
+struct Creds(
+    Arc<Mutex<HashMap<CredKey, (StoredUserCredential, Timestamp)>>>,
+    Arc<Mutex<Vec<AuditEntry>>>,
+);
 
 impl Creds {
     fn seed(&self, user: UserId, org: OrgId, server: McpServerId, kind: UserCredentialKind) {
@@ -81,6 +85,10 @@ impl Creds {
             .lock()
             .unwrap()
             .insert((user, server, kind.name()), (credential, Timestamp::now()));
+    }
+
+    fn audits(&self) -> Vec<AuditEntry> {
+        self.1.lock().unwrap().clone()
     }
 
     fn holds(&self, user: UserId, server: McpServerId, kind: UserCredentialKind) -> bool {
@@ -106,7 +114,12 @@ impl UpstreamCredentialStore for Creds {
             .map(|(credential, _)| credential.clone()))
     }
 
-    async fn put(&self, credential: &NewUserCredential) -> Result<u64, UserCredentialError> {
+    async fn put(
+        &self,
+        credential: &NewUserCredential,
+        audit: &AuditEntry,
+    ) -> Result<u64, UserCredentialError> {
+        self.1.lock().unwrap().push(audit.clone());
         let stored = StoredUserCredential {
             user: credential.user,
             org: credential.org,
@@ -140,13 +153,18 @@ impl UpstreamCredentialStore for Creds {
         user: UserId,
         server: McpServerId,
         kind: UserCredentialKind,
+        audit: &AuditEntry,
     ) -> Result<bool, UserCredentialError> {
-        Ok(self
+        let removed = self
             .0
             .lock()
             .unwrap()
             .remove(&(user, server, kind.name()))
-            .is_some())
+            .is_some();
+        if removed {
+            self.1.lock().unwrap().push(audit.clone());
+        }
+        Ok(removed)
     }
 
     async fn list_for_server(
@@ -194,6 +212,7 @@ impl UserVariableStore for Vars {
         _: OrgId,
         server: McpServerId,
         values: &Resolved,
+        _: &AuditEntry,
     ) -> Result<u64, UserCredentialError> {
         self.0.lock().unwrap().insert(
             (user, server),
@@ -205,7 +224,12 @@ impl UserVariableStore for Vars {
         Ok(1)
     }
 
-    async fn delete(&self, user: UserId, server: McpServerId) -> Result<bool, UserCredentialError> {
+    async fn delete(
+        &self,
+        user: UserId,
+        server: McpServerId,
+        _: &AuditEntry,
+    ) -> Result<bool, UserCredentialError> {
         Ok(self.0.lock().unwrap().remove(&(user, server)).is_some())
     }
 }
@@ -441,8 +465,59 @@ async fn send(
     )
 }
 
+#[derive(Clone)]
+struct Grants(Arc<Vec<GrantRow>>);
+
+impl GrantAdminRepo for Grants {
+    async fn resource_owner(
+        &self,
+        _: GrantResource,
+    ) -> Result<Option<Option<OrgId>>, CatalogRepoError> {
+        Ok(None)
+    }
+
+    async fn grantee_org(&self, _: Grantee) -> Result<Option<OrgId>, CatalogRepoError> {
+        Ok(None)
+    }
+
+    async fn get(&self, id: GrantId) -> Result<Option<GrantRow>, CatalogRepoError> {
+        Ok(self.0.iter().find(|grant| grant.id == id).copied())
+    }
+
+    async fn list(
+        &self,
+        resource: Option<GrantResource>,
+        grantee_org: Option<OrgId>,
+    ) -> Result<Vec<GrantRow>, CatalogRepoError> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|grant| resource.is_none_or(|wanted| grant.resource == wanted))
+            .filter(|grant| grantee_org.is_none_or(|org| grant.grantee_org == org))
+            .copied()
+            .collect())
+    }
+
+    async fn create(
+        &self,
+        _: &AuditEntry,
+        _: GrantId,
+        _: GrantResource,
+        _: Grantee,
+        _: UserId,
+    ) -> Result<(), CatalogRepoError> {
+        Err(CatalogRepoError::NotFound)
+    }
+
+    async fn delete(&self, _: &AuditEntry, _: GrantId) -> Result<(), CatalogRepoError> {
+        Err(CatalogRepoError::NotFound)
+    }
+}
+
 struct Rig {
     me: Router,
+    granted: McpServerId,
+    ungranted: McpServerId,
     creds: Creds,
     vars: Vars,
     bus: Bus,
@@ -503,6 +578,12 @@ fn rig() -> Rig {
         row.def.auth = byok();
         row.def.approval_status = ApprovalStatus::PendingReview;
     });
+    let granted_row = server_row("granted_server", |row| {
+        row.def.visibility = Visibility::Granted;
+    });
+    let ungranted_row = server_row("ungranted_server", |row| {
+        row.def.visibility = Visibility::Granted;
+    });
     let ids = (
         byok_row.id,
         oauth_row.id,
@@ -510,12 +591,22 @@ fn rig() -> Rig {
         vars_row.id,
         pending_row.id,
     );
+    let (granted, ungranted) = (granted_row.id, ungranted_row.id);
+    let grants = Grants(Arc::new(vec![GrantRow {
+        id: GrantId::new(Ulid::new()),
+        resource: GrantResource::Server(granted),
+        grantee: Grantee::Org(org_a),
+        grantee_org: org_a,
+        resource_owner: None,
+    }]));
     let servers = Servers(Arc::new(vec![
         byok_row,
         oauth_row,
         org_row,
         vars_row,
         pending_row,
+        granted_row,
+        ungranted_row,
     ]));
     let (creds, vars, bus) = (Creds::default(), Vars::default(), Bus::default());
     let service = Arc::new(UserCredentialService::new(
@@ -538,11 +629,15 @@ fn rig() -> Rig {
             users,
             roles,
             servers,
+            grants,
+            UlidGen,
         )),
         edge,
     );
     Rig {
         me,
+        granted,
+        ungranted,
         creds,
         vars,
         bus,
@@ -601,6 +696,87 @@ impl Rig {
         )
         .await
     }
+}
+
+fn visible_ids(body: &Value) -> Vec<String> {
+    body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["server_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn me_servers_lists_only_the_servers_visible_to_the_user_without_credentials() {
+    let r = rig();
+    let key = "sk-live-ALICE-VISIBLE-5150";
+    let (status, _) = r
+        .as_user(
+            r.alice,
+            "PUT",
+            &format!("/admin/v1/me/mcp-servers/{}/credential", r.byok),
+            Some(json!({"key": key})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, body) = r
+        .as_user(r.alice, "GET", "/admin/v1/me/mcp-servers", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains(key), "{body}");
+    let ids = visible_ids(&body);
+    for expected in [r.byok, r.oauth, r.org_server, r.vars_server, r.granted] {
+        assert!(ids.contains(&expected.to_string()), "{ids:?}");
+    }
+    // Pending review and a granted-only server without a grant are not visible.
+    for hidden in [r.pending, r.ungranted] {
+        assert!(!ids.contains(&hidden.to_string()), "{ids:?}");
+    }
+    let mine = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["server_id"] == r.byok.to_string())
+        .unwrap();
+    assert_eq!(mine["credential"]["kind"], "api_key");
+
+    // A user of another organization sees neither the first organization's own server nor
+    // the server granted to that organization.
+    let (status, body) = r
+        .as_user(r.carol, "GET", "/admin/v1/me/mcp-servers", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids = visible_ids(&body);
+    for hidden in [r.org_server, r.granted, r.ungranted, r.pending] {
+        assert!(!ids.contains(&hidden.to_string()), "{ids:?}");
+    }
+    assert!(ids.contains(&r.byok.to_string()), "{ids:?}");
+}
+
+#[tokio::test]
+async fn credential_writes_carry_their_own_audit_entry_and_no_secret() {
+    let r = rig();
+    let key = "sk-live-AUDITED-0451";
+    let path = format!("/admin/v1/me/mcp-servers/{}/credential", r.byok);
+    let (status, _) = r
+        .as_user(r.alice, "PUT", &path, Some(json!({"key": key})))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = r.as_user(r.alice, "DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // One entry for the write and one for the removed key; the OAuth kind held no row.
+    let audits = r.creds.audits();
+    assert_eq!(audits.len(), 2, "{audits:?}");
+    assert_ne!(audits[0].id, audits[1].id, "each write is its own audit row");
+    assert!(
+        audits
+            .iter()
+            .all(|entry| !format!("{entry:?}").contains(key)),
+        "{audits:?}"
+    );
 }
 
 #[tokio::test]

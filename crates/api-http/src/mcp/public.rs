@@ -45,7 +45,7 @@ impl IpLimiter {
         }
     }
 
-    fn admit(&self, ip: IpAddr, now: Instant) -> bool {
+    pub(crate) fn admit(&self, ip: IpAddr, now: Instant) -> bool {
         let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
         if windows.len() >= self.capacity {
             windows.retain(|_, (start, _)| now.duration_since(*start) < self.limit.window);

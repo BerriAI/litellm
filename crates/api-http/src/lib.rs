@@ -26,6 +26,7 @@ pub mod ops;
 mod session_summary;
 pub mod jobs;
 pub mod mcp;
+pub mod oauth;
 pub mod media;
 pub mod memory;
 pub mod onboarding;
