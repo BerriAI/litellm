@@ -165,7 +165,6 @@ pub enum AdminResource {
     McpOpenapiSpecs,
     McpStdioSpecs,
     McpToolsets,
-    McpAccessGroups,
     McpGrants,
     McpSubmissions,
     McpSessions,
@@ -672,7 +671,6 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::Guardrails
         | AdminResource::McpOpenapiSpecs
         | AdminResource::McpToolsets
-        | AdminResource::McpAccessGroups
         | AdminResource::McpGrants
         | AdminResource::McpSubmissions
         | AdminResource::McpSessions
