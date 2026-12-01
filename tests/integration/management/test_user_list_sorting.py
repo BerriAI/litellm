@@ -84,6 +84,39 @@ def test_user_list_sorts_all_pages(field: str, direction: str, gateway: Gateway,
     assert tuple(user["user_id"] for user in chain.from_iterable(page.json()["users"] for page in pages)) == expected
 
 
+@pytest.mark.parametrize(
+    ("direction", "expected"),
+    (("asc", ("a", "b", "c", "d")), ("desc", ("d", "a", "b", "c"))),
+)
+def test_user_list_keeps_spend_ties_stable_across_pages(
+    direction: str, expected: tuple[str, ...], gateway: Gateway, scenario: Scenario
+) -> None:
+    prefix: Final = f"spend-tie-{uuid4().hex}"
+    for suffix, spend in (("d", 5), ("c", 0), ("b", 0), ("a", 0)):
+        scenario.user(user_id=f"{prefix}-{suffix}", user_role="internal_user", spend=spend)
+
+    pages: Final = tuple(
+        gateway.request(
+            "GET",
+            "/user/list",
+            params={
+                "search": prefix,
+                "sort_by": "spend",
+                "sort_order": direction,
+                "page_size": "2",
+                "page": str(page),
+            },
+        )
+        for page in (1, 2)
+    )
+
+    assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
+    assert all(page.json()["total"] == len(expected) for page in pages)
+    assert tuple(user["user_id"] for user in chain.from_iterable(page.json()["users"] for page in pages)) == tuple(
+        f"{prefix}-{suffix}" for suffix in expected
+    )
+
+
 @pytest.mark.parametrize("field", ("status", "key_count"))
 def test_computed_user_sorts_preserve_filters(field: str, gateway: Gateway, scenario: Scenario) -> None:
     team: Final = scenario.team()
