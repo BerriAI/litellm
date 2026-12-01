@@ -281,8 +281,8 @@ pub(crate) fn identity(
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
     Some(PricingIdentity {
         deployment_id: Some(deployment.id.clone()),
-        base_model: text(params.extra.get("base_model"))
-            .or_else(|| text(model_info.get("base_model"))),
+        base_model: text(model_info.get("base_model"))
+            .or_else(|| text(params.extra.get("base_model"))),
         region: match regional {
             Some(Regional::Mantle) => {
                 mantle::cost_region(deployment.provider(), &params.model, params, env_lookup)
@@ -526,6 +526,7 @@ mod tests {
     #[case::a_cost_map_priced_deployment(json!({}), json!({}), Some(None))]
     #[case::a_base_model_in_its_params(json!({"base_model": "claude-opus-5-5"}), json!({}), Some(Some("claude-opus-5-5")))]
     #[case::a_base_model_in_its_model_info(json!({}), json!({"base_model": "claude-opus-5-5"}), Some(Some("claude-opus-5-5")))]
+    #[case::a_base_model_in_both_takes_its_model_infos(json!({"base_model": "claude-haiku-5-5"}), json!({"base_model": "claude-opus-5-5"}), Some(Some("claude-opus-5-5")))]
     #[case::custom_pricing_in_its_params(json!({"input_cost_per_token": 0.000001}), json!({}), None)]
     #[case::custom_pricing_in_its_model_info(json!({}), json!({"output_cost_per_token": 0.000002}), None)]
     #[case::off_peak_pricing_in_its_model_info(json!({}), json!({"off_peak_pricing": {}}), None)]
