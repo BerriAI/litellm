@@ -31,8 +31,8 @@ use crate::tenancy::{Audited, grantee_columns, lock_live_grantee, write_audit_de
 
 const PROFILE_NAME_INDEX: &str = "sandbox_profiles_owner_name_live";
 const TOOL_NAME_INDEX: &str = "sandbox_tools_owner_name_live";
-const OVERRIDES_KEY: &str = "model_price_overrides";
-const PRICE_LOCK: &str = "litellm.price_override_versions";
+pub(crate) const OVERRIDES_KEY: &str = "model_price_overrides";
+pub(crate) const PRICE_LOCK: &str = "litellm.price_override_versions";
 
 #[derive(Clone)]
 pub struct PgSandboxProfileRepo {
