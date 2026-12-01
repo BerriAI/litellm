@@ -7,20 +7,26 @@
 import copy
 import json
 import sys
-from datetime import datetime, timedelta
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import Mock
 
+import httpx
 import pytest
+from fakeredis import FakeRedis as FakeSyncRedis
+from fakeredis import FakeServer
+from fakeredis.aioredis import FakeRedis as FakeAsyncRedis
 from pydantic import ValidationError
 
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching.redis_cache import RedisCache
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.router import Router
 from litellm.router_strategy.lowest_latency import LowestLatencyLoggingHandler, RoutingArgs
-from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
+from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponseAPIUsage, ResponsesAPIResponse
 
 DEPLOYMENT_ID = "9876"
 KWARGS = {
@@ -1716,3 +1722,307 @@ async def test_timeout_penalty_updates_normalized_latency_and_avoids_failed_depl
         healthy_deployments=[{"model_info": {"id": name}, "litellm_params": {}} for name in ("native", "bridge")],
     )
     assert selected["model_info"]["id"] == "bridge"
+
+
+async def _log_speech_clip(
+    handler: LowestLatencyLoggingHandler, sync_mode: bool, seconds: float, metadata: Mapping[str, object]
+) -> None:
+    kwargs: Final = {
+        "litellm_params": {"metadata": {"model_group": "tts", **metadata}, "model_info": {"id": DEPLOYMENT_ID}}
+    }
+    clip: Final = HttpxBinaryResponseContent(httpx.Response(status_code=200, content=b"audio"))
+    if sync_mode:
+        handler.log_success_event(kwargs, clip, 0.0, seconds)
+    else:
+        await handler.async_log_success_event(kwargs, clip, 0.0, seconds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_speech_clip_the_caller_hung_up_on_counts_its_request_but_not_its_latency(sync_mode: bool) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
+    await _log_speech_clip(handler, sync_mode, seconds=6.0, metadata={})
+    await _log_speech_clip(handler, sync_mode, seconds=1.0, metadata={"client_disconnected": True})
+
+    recorded: Final = cache.get_cache(key="tts_map")[DEPLOYMENT_ID]
+    assert recorded["latency_normalized"] == [pytest.approx(6.0)]
+    assert sum(minute["rpm"] for minute in recorded.values() if isinstance(minute, dict)) == 2
+
+
+CAPPED_GROUP: Final = "capped-latency-group"
+FAST_CAPPED_ID: Final = "fast-capped"
+SLOW_SPARE_ID: Final = "slow-spare"
+CAPPED_MINUTE: Final = datetime(2026, 3, 2, 9, 15, 30)
+SUCCESS_TOKENS: Final = 20
+
+
+class _MinuteClock:
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+@pytest.fixture
+def outage_redis() -> tuple[RedisCache, FakeServer]:
+    server: Final = FakeServer()
+    redis_cache: Final = RedisCache(
+        host="latency-outage-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
+    )
+    litellm.in_memory_llm_clients_cache.set_cache(
+        key=redis_cache._get_async_client_cache_key(), value=FakeAsyncRedis(server=server)
+    )
+    return redis_cache, server
+
+
+def _capped_deployments(limits: Mapping[str, int]) -> tuple[Mapping[str, object], ...]:
+    return (
+        {
+            "model_name": CAPPED_GROUP,
+            "litellm_params": {"model": "openai/fast", **limits},
+            "model_info": {"id": FAST_CAPPED_ID},
+        },
+        {"model_name": CAPPED_GROUP, "litellm_params": {"model": "openai/slow"}, "model_info": {"id": SLOW_SPARE_ID}},
+    )
+
+
+def _capped_kwargs(deployment_id: str) -> Mapping[str, object]:
+    return {"litellm_params": {"metadata": {"model_group": CAPPED_GROUP}, "model_info": {"id": deployment_id}}}
+
+
+async def _log_successes(
+    handler: LowestLatencyLoggingHandler,
+    deployment_id: str,
+    count: int,
+    seconds: float,
+    sync_mode: bool,
+    total_tokens: int = SUCCESS_TOKENS,
+) -> None:
+    response: Final = litellm.ModelResponse(
+        model="gpt-4o-mini",
+        choices=[
+            litellm.Choices(finish_reason="stop", index=0, message=litellm.Message(content="hi", role="assistant"))
+        ],
+        usage=litellm.Usage(prompt_tokens=10, completion_tokens=10, total_tokens=total_tokens),
+    )
+    for _ in range(count):
+        if sync_mode:
+            handler.log_success_event(_capped_kwargs(deployment_id), response, 0.0, seconds)
+        else:
+            await handler.async_log_success_event(_capped_kwargs(deployment_id), response, 0.0, seconds)
+
+
+async def _picked(
+    handler: LowestLatencyLoggingHandler, deployments: Sequence[Mapping[str, object]], sync_mode: bool
+) -> str | None:
+    picked: Final = (
+        handler.get_available_deployments(model_group=CAPPED_GROUP, healthy_deployments=list(deployments))
+        if sync_mode
+        else await handler.async_get_available_deployments(
+            model_group=CAPPED_GROUP, healthy_deployments=list(deployments)
+        )
+    )
+    return None if picked is None else picked["model_info"]["id"]
+
+
+def _worker(redis_cache: RedisCache | None, clock: _MinuteClock) -> LowestLatencyLoggingHandler:
+    return LowestLatencyLoggingHandler(
+        router_cache=DualCache(redis_cache=redis_cache, in_memory_cache=InMemoryCache()), clock=clock
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("shared", [True, False], ids=["shared-redis", "no-redis"])
+async def test_workers_sharing_redis_skip_a_deployment_their_successes_filled_together(
+    router_redis: tuple[RedisCache, object], sync_mode: bool, shared: bool
+) -> None:
+    redis_cache: Final = router_redis[0] if shared else None
+    clock: Final = _MinuteClock(CAPPED_MINUTE)
+    first: Final = _worker(redis_cache, clock)
+    second: Final = _worker(redis_cache, clock)
+    deployments: Final = _capped_deployments({"rpm": 3})
+    await _log_successes(second, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    await _log_successes(first, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    await _log_successes(first, FAST_CAPPED_ID, 2, seconds=1.0, sync_mode=sync_mode)
+    await _log_successes(second, FAST_CAPPED_ID, 1, seconds=1.0, sync_mode=sync_mode)
+
+    expected: Final = SLOW_SPARE_ID if shared else FAST_CAPPED_ID
+    assert await _picked(first, deployments, sync_mode) == expected
+    assert await _picked(second, deployments, sync_mode) == expected
+
+    await _log_successes(first, FAST_CAPPED_ID, 1, seconds=1.0, sync_mode=sync_mode)
+
+    assert await _picked(first, deployments, sync_mode) == SLOW_SPARE_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("limits", "expected"),
+    [
+        ({"rpm": 3}, SLOW_SPARE_ID),
+        ({"rpm": 4}, FAST_CAPPED_ID),
+        ({"tpm": 3 * SUCCESS_TOKENS - 1}, SLOW_SPARE_ID),
+        ({"tpm": 3 * SUCCESS_TOKENS}, FAST_CAPPED_ID),
+    ],
+    ids=["rpm-at-cap", "rpm-under-cap", "tpm-over-cap", "tpm-at-cap"],
+)
+async def test_another_workers_successes_count_against_limits_at_the_same_boundary_as_local_ones(
+    router_redis: tuple[RedisCache, object], sync_mode: bool, limits: Mapping[str, int], expected: str
+) -> None:
+    clock: Final = _MinuteClock(CAPPED_MINUTE)
+    serving: Final = _worker(router_redis[0], clock)
+    routing: Final = _worker(router_redis[0], clock)
+    deployments: Final = _capped_deployments(limits)
+    await _log_successes(routing, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    await _log_successes(serving, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode)
+
+    assert await _picked(routing, deployments, sync_mode) == expected
+
+
+@pytest.mark.asyncio
+async def test_failed_calls_on_another_worker_do_not_count_against_limits(
+    router_redis: tuple[RedisCache, object],
+) -> None:
+    clock: Final = _MinuteClock(CAPPED_MINUTE)
+    failing: Final = _worker(router_redis[0], clock)
+    routing: Final = _worker(router_redis[0], clock)
+    await _log_successes(routing, FAST_CAPPED_ID, 1, seconds=1.0, sync_mode=False)
+    await _log_successes(routing, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=False)
+    for _ in range(3):
+        await failing.async_log_failure_event(
+            kwargs={
+                **_capped_kwargs(FAST_CAPPED_ID),
+                "exception": litellm.Timeout(message="request timed out", model="fast", llm_provider="openai"),
+            },
+            response_obj=None,
+            start_time=0.0,
+            end_time=3.0,
+        )
+
+    assert await _picked(routing, _capped_deployments({"rpm": 2}), sync_mode=False) == FAST_CAPPED_ID
+
+
+@pytest.mark.asyncio
+async def test_shared_counts_start_over_when_the_minute_rolls(router_redis: tuple[RedisCache, object]) -> None:
+    clock: Final = _MinuteClock(CAPPED_MINUTE)
+    serving: Final = _worker(router_redis[0], clock)
+    routing: Final = _worker(router_redis[0], clock)
+    deployments: Final = _capped_deployments({"rpm": 3})
+    await _log_successes(routing, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=False)
+    await _log_successes(serving, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=False)
+    assert await _picked(routing, deployments, sync_mode=False) == SLOW_SPARE_ID
+
+    clock.now = CAPPED_MINUTE + timedelta(minutes=1)
+
+    assert await _picked(routing, deployments, sync_mode=False) == FAST_CAPPED_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("connected_while_counting", "connected_while_routing"),
+    [(True, False), (False, True)],
+    ids=["read-outage", "write-outage"],
+)
+async def test_a_redis_outage_keeps_enforcing_this_workers_own_counts(
+    outage_redis: tuple[RedisCache, FakeServer],
+    sync_mode: bool,
+    connected_while_counting: bool,
+    connected_while_routing: bool,
+) -> None:
+    redis_cache, server = outage_redis
+    handler: Final = _worker(redis_cache, _MinuteClock(CAPPED_MINUTE))
+    server.connected = connected_while_counting
+    await _log_successes(handler, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode)
+    await _log_successes(handler, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    server.connected = connected_while_routing
+
+    assert await _picked(handler, _capped_deployments({"rpm": 3}), sync_mode) == SLOW_SPARE_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_zero_token_successes_on_another_worker_still_count_against_rpm(
+    router_redis: tuple[RedisCache, object], sync_mode: bool
+) -> None:
+    clock: Final = _MinuteClock(CAPPED_MINUTE)
+    serving: Final = _worker(router_redis[0], clock)
+    routing: Final = _worker(router_redis[0], clock)
+    await _log_successes(routing, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    await _log_successes(serving, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode, total_tokens=0)
+
+    assert await _picked(routing, _capped_deployments({"rpm": 3, "tpm": 1}), sync_mode) == SLOW_SPARE_ID
+    assert await _picked(routing, _capped_deployments({"rpm": 4, "tpm": 1}), sync_mode) == FAST_CAPPED_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_signed_token_counts_add_up_across_workers_as_they_do_locally(
+    router_redis: tuple[RedisCache, object], sync_mode: bool
+) -> None:
+    clock: Final = _MinuteClock(CAPPED_MINUTE)
+    serving: Final = _worker(router_redis[0], clock)
+    routing: Final = _worker(router_redis[0], clock)
+    deployments: Final = _capped_deployments({"tpm": 3 * SUCCESS_TOKENS - 1})
+    await _log_successes(routing, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    await _log_successes(serving, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    await _log_successes(serving, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode)
+    assert await _picked(routing, deployments, sync_mode) == SLOW_SPARE_ID
+
+    await _log_successes(serving, FAST_CAPPED_ID, 1, seconds=1.0, sync_mode=sync_mode, total_tokens=-SUCCESS_TOKENS)
+
+    assert await _picked(serving, deployments, sync_mode) == FAST_CAPPED_ID
+    assert await _picked(routing, deployments, sync_mode) == FAST_CAPPED_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_unreadable_shared_counts_leave_each_worker_on_its_own_count(
+    router_redis: tuple[RedisCache, object], sync_mode: bool
+) -> None:
+    redis_cache: Final = router_redis[0]
+    clock: Final = _MinuteClock(CAPPED_MINUTE)
+    serving: Final = _worker(redis_cache, clock)
+    fresh: Final = _worker(redis_cache, clock)
+    deployments: Final = _capped_deployments({"rpm": 3})
+    await _log_successes(fresh, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    await _log_successes(serving, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    await _log_successes(serving, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode)
+    shared_keys: Final = await redis_cache.async_scan_iter("lowest_latency_usage")
+    assert shared_keys
+    for key in shared_keys:
+        await redis_cache.async_set_cache(key.decode() if isinstance(key, bytes) else key, "not-a-count")
+
+    assert await _picked(serving, deployments, sync_mode) == SLOW_SPARE_ID
+    assert await _picked(fresh, deployments, sync_mode) == FAST_CAPPED_ID
+
+
+SHARED_INSTANT: Final = datetime(2026, 3, 2, 9, 15, 30, tzinfo=timezone.utc)
+FIVE_THIRTY_AHEAD: Final = timezone(timedelta(hours=5, minutes=30))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("limits", "expected"),
+    [
+        ({"rpm": 3}, SLOW_SPARE_ID),
+        ({"rpm": 4}, FAST_CAPPED_ID),
+        ({"tpm": 3 * SUCCESS_TOKENS - 1}, SLOW_SPARE_ID),
+        ({"tpm": 3 * SUCCESS_TOKENS}, FAST_CAPPED_ID),
+    ],
+    ids=["rpm-at-cap", "rpm-under-cap", "tpm-over-cap", "tpm-at-cap"],
+)
+async def test_workers_in_different_timezones_share_one_count_for_the_same_minute(
+    router_redis: tuple[RedisCache, object], sync_mode: bool, limits: Mapping[str, int], expected: str
+) -> None:
+    serving: Final = _worker(router_redis[0], _MinuteClock(SHARED_INSTANT))
+    routing: Final = _worker(router_redis[0], _MinuteClock(SHARED_INSTANT.astimezone(FIVE_THIRTY_AHEAD)))
+    await _log_successes(routing, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    await _log_successes(serving, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode)
+
+    assert await _picked(routing, _capped_deployments(limits), sync_mode) == expected

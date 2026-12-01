@@ -9,7 +9,7 @@ tool through a ``tool_use`` content block, and results are fed back as
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Final, NamedTuple
+from typing import Final, NamedTuple
 
 from litellm._logging import verbose_logger
 from litellm.responses.mcp.request_context import MCPRequestContext
@@ -46,6 +46,10 @@ def _get_stop_reason(response: AnthropicMessagesResponse) -> str | None:
     return stop_reason if isinstance(stop_reason, str) else None
 
 
+def _requests_stream(kwargs: Mapping[str, object]) -> bool:
+    return bool(kwargs.get("stream", False))
+
+
 def _build_tool_result_message(tool_results: Sequence[Mapping[str, object]]) -> AnthropicMessagesUserMessageParam:
     """Turn executed tool results into the user message Anthropic expects."""
     return AnthropicMessagesUserMessageParam(
@@ -66,7 +70,7 @@ async def anthropic_messages_with_mcp(
     messages: Sequence[Mapping[str, object]],
     model: str,
     tools: Sequence[Mapping[str, object]] | None = None,
-    **kwargs: Any,  # kwargs-ok: forwarded verbatim to litellm.anthropic_messages, which owns the param contract
+    **kwargs: object,  # kwargs-ok: forwarded verbatim to litellm.anthropic_messages, which owns the param contract
 ) -> AnthropicMessagesResponse | Iterator[bytes] | AsyncIterator[object]:
     """
     Expand litellm_proxy MCP references for `/v1/messages` and run the tool loop.
@@ -120,7 +124,8 @@ async def anthropic_messages_with_mcp(
     should_auto_execute: Final = LiteLLM_Proxy_MCP_Handler.should_auto_execute_tools(
         mcp_tools_with_litellm_proxy=mcp_references
     )
-    stream: Final = bool(kwargs.pop("stream", False))
+    stream: Final = _requests_stream(kwargs)
+    kwargs.pop("stream", None)
 
     base_call_args: Final[Mapping[str, object]] = {
         "max_tokens": max_tokens,

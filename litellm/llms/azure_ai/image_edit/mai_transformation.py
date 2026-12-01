@@ -1,8 +1,11 @@
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 from httpx._types import RequestFiles
 
+from litellm.litellm_core_utils.core_helpers import json_contains, require_get, set_item
+from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
 from litellm.llms.azure_ai.common_utils import (
     AzureFoundryModelInfo,
     get_azure_ai_auth_headers,
@@ -25,17 +28,24 @@ if TYPE_CHECKING:
 class AzureFoundryMAIImageEditConfig(OpenAIImageEditConfig):
     """Azure AI Foundry MAI image editing (e.g. MAI-Image-2.5)."""
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         return ["prompt", "image", "model", "n"]
+
+    def uses_json_body(
+        self,
+        image: FileTypes | Sequence[FileTypes | None] | None,
+        image_edit_optional_request_params: Mapping[str, object],
+    ) -> bool:
+        return False
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         api_key: str | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: Mapping[str, object] | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         headers.update(
             get_azure_ai_auth_headers(
                 api_key=AzureFoundryModelInfo.get_api_key(api_key),
@@ -69,12 +79,12 @@ class AzureFoundryMAIImageEditConfig(OpenAIImageEditConfig):
         self,
         model: str,
         prompt: str | None,
-        image: FileTypes | None,
-        image_edit_optional_request_params: dict,
+        image: FileTypes | Sequence[FileTypes | None] | None,
+        image_edit_optional_request_params: Mapping[str, object],
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> tuple[dict, RequestFiles]:
-        request_params: Final = {
+        headers: Mapping[str, object],
+    ) -> tuple[dict[str, object], RequestFiles]:
+        request_params: Final[dict[str, object]] = {
             "model": model,
             **image_edit_optional_request_params,
         }
@@ -104,12 +114,16 @@ class AzureFoundryMAIImageEditConfig(OpenAIImageEditConfig):
         logging_obj: "LiteLLMLoggingObj",
     ) -> ImageResponse:
         try:
-            response: Final = raw_response.json()
+            response: Final = decoded_json(raw_response)
         except Exception:
             raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
 
-        if "usage" in response:
-            response["usage"] = AzureFoundryMAIImageGenerationConfig.normalize_mai_image_usage(response.get("usage"))
+        if json_contains(response, "usage"):
+            set_item(
+                response,
+                "usage",
+                AzureFoundryMAIImageGenerationConfig.normalize_mai_image_usage(require_get(response).get("usage")),
+            )
 
         logging_obj.post_call(
             input="",
