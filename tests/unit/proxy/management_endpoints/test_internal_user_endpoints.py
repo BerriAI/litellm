@@ -2126,6 +2126,76 @@ async def test_check_duplicate_user_email_matches_the_whole_address_exactly(new_
 
 
 @pytest.mark.asyncio
+async def test_check_duplicate_user_field_allows_the_excluded_users_own_address() -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _check_duplicate_user_field
+
+    table: Final = UserTable(user_row("ann", "ann.lee@example.com"))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _check_duplicate_user_field(
+            "user_email",
+            "ann.lee@example.com",
+            prisma_over(table),
+            case_insensitive=True,
+            exclude_user_id="someone-else",
+        )
+    assert exc_info.value.status_code == 409
+
+    assert (
+        await _check_duplicate_user_field(
+            "user_email",
+            "ANN.LEE@example.com",
+            prisma_over(table),
+            case_insensitive=True,
+            exclude_user_id="ann",
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_user_update_cannot_move_a_user_onto_another_users_email(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    ann: Final = user_row("ann", "ann@example.com")
+    bob: Final = user_row("bob", "bob@example.com")
+    table: Final = UserTable(ann, bob)
+    prisma_client: Final = prisma_over(table)
+
+    async def update_data(user_id: str, data: Mapping[str, object], table_name: str) -> Mapping[str, object]:
+        return {"user_id": user_id, "data": await table.update({"user_id": user_id}, data)}
+
+    prisma_client.update_data = update_data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    with pytest.raises(HTTPException) as taken:
+        await _update_single_user_helper(
+            user_request=UpdateUserRequest(user_id="ann", user_email="bob@example.com"),
+            user_api_key_dict=admin,
+        )
+    assert taken.value.status_code == 409
+
+    with pytest.raises(HTTPException) as case_variant:
+        await _update_single_user_helper(
+            user_request=UpdateUserRequest(user_id="ann", user_email="BOB@example.com"),
+            user_api_key_dict=admin,
+        )
+    assert case_variant.value.status_code == 409
+
+    result: Final = await _update_single_user_helper(
+        user_request=UpdateUserRequest(user_id="ann", user_email="ANN@example.com"),
+        user_api_key_dict=admin,
+    )
+    assert result["user_id"] == "ann"
+
+
+@pytest.mark.asyncio
 async def test_check_duplicate_user_id(mocker):
     """
     Test that _check_duplicate_user_id detects duplicates and does not use case insensitive matching.
@@ -6071,7 +6141,13 @@ async def test_user_update_without_password_revokes_nothing(_admin_prisma, mocke
     existing_user = mocker.MagicMock()
     existing_user.model_dump.return_value = {"user_id": "target-user"}
     existing_user.user_id = "target-user"
-    mock_prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=existing_user)
+    existing_user.user_email = "target@example.com"
+
+    async def find_first(**kwargs: object) -> object:
+        where: Final = cast(Mapping[str, object], kwargs.get("where", {}))
+        return existing_user if where.get("user_id") == "target-user" else None
+
+    mock_prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(side_effect=find_first)
     mock_prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": "target-user"})
     mock_prisma_client.jsonify_object = mocker.MagicMock(side_effect=lambda x: x)
 
