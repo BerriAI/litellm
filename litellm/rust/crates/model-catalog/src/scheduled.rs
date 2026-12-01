@@ -67,70 +67,19 @@ pub fn changes_at(scheduled: &Value, at: Timestamp) -> Fields {
         .collect()
 }
 
-/// The switch at or before `at` and the first one after it, between which `changes_at` answers the same
-pub fn window_at(scheduled: &Value, at: Timestamp) -> (Option<Timestamp>, Option<Timestamp>) {
-    let switches = switches(scheduled);
-    (
-        switches
-            .iter()
-            .copied()
-            .filter(|switch| *switch <= at)
-            .max(),
-        switches.iter().copied().filter(|switch| *switch > at).min(),
-    )
-}
-
-/// Every moment `scheduled` changes a price, in the order written
-pub fn switches(scheduled: &Value) -> Vec<Timestamp> {
-    scheduled
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| effective_at(entry.get(EFFECTIVE_AT)?.as_str()?))
-        .collect()
-}
-
-/// A row as it prices from `since` until `until`, the entries of its schedule on either side of one moment. A host
-/// keeps it and reads the schedule again only once a call falls outside the window
-#[derive(Clone, Debug)]
-pub struct PricedWindow {
-    pub fields: Arc<Fields>,
-    since: Option<Timestamp>,
-    until: Option<Timestamp>,
-}
-
-impl PricedWindow {
-    pub fn holds(&self, at: Timestamp) -> bool {
-        self.since.is_none_or(|since| since <= at) && self.until.is_none_or(|until| at < until)
-    }
-}
-
 /// The row as it prices at `at`. A price `register_model` wrote is the customer's and stays, unless the customer
 /// registered the schedule too
-pub fn priced_window(
-    fields: Arc<Fields>,
-    registered: &BTreeSet<String>,
-    at: Timestamp,
-) -> PricedWindow {
+pub fn priced_at(fields: Arc<Fields>, registered: &BTreeSet<String>, at: Timestamp) -> Arc<Fields> {
     let Some(scheduled) = fields.get(SCHEDULED_PRICING) else {
-        return PricedWindow {
-            fields,
-            since: None,
-            until: None,
-        };
+        return fields;
     };
-    let (since, until) = window_at(scheduled, at);
     let own_schedule = registered.contains(SCHEDULED_PRICING);
     let changes: Vec<(String, Value)> = changes_at(scheduled, at)
         .into_iter()
         .filter(|(key, _)| own_schedule || !registered.contains(key))
         .collect();
     if changes.is_empty() {
-        return PricedWindow {
-            fields,
-            since,
-            until,
-        };
+        return fields;
     }
     let mut priced = Fields::clone(&fields);
     for (key, value) in changes {
@@ -139,15 +88,7 @@ pub fn priced_window(
             value => priced.insert(key, value),
         };
     }
-    PricedWindow {
-        fields: Arc::new(priced),
-        since,
-        until,
-    }
-}
-
-pub fn priced_at(fields: Arc<Fields>, registered: &BTreeSet<String>, at: Timestamp) -> Arc<Fields> {
-    priced_window(fields, registered, at).fields
+    Arc::new(priced)
 }
 
 /// A host table read at one moment, for a host that keeps no view per call of its own
@@ -294,48 +235,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::before_every_entry(
-        "2026-06-01T00:00:00Z",
-        "2020-01-01T00:00:00Z",
-        "2027-01-01T07:59:59Z",
-        "2027-01-01T08:00:00Z"
-    )]
-    #[case::between_two_entries(
-        "2027-01-15T00:00:00Z",
-        "2027-01-01T08:00:00Z",
-        "2027-01-31T23:59:59Z",
-        "2027-02-01T00:00:00Z"
-    )]
-    #[case::after_every_entry(
-        "2027-03-01T00:00:00Z",
-        "2027-02-01T00:00:00Z",
-        "2040-01-01T00:00:00Z",
-        "2027-01-31T23:59:59Z"
-    )]
-    fn a_window_holds_from_the_entry_before_a_moment_until_the_entry_after_it(
-        promo: Arc<Fields>,
-        #[case] resolved: &str,
-        #[case] first: &str,
-        #[case] last: &str,
-        #[case] outside: &str,
-    ) {
-        let window = priced_window(promo, &BTreeSet::new(), at(resolved));
-        assert!(window.holds(at(first)));
-        assert!(window.holds(at(last)));
-        assert!(!window.holds(at(outside)));
-    }
-
-    #[rstest]
-    fn a_row_without_a_schedule_holds_forever() {
+    fn a_row_without_a_schedule_is_the_same_row() {
         let row = fields(json!({"input_cost_per_token": 1e-6}));
-        let window = priced_window(
+        let priced = priced_at(
             Arc::clone(&row),
             &BTreeSet::new(),
             at("2027-01-01T00:00:00Z"),
         );
-        assert!(Arc::ptr_eq(&window.fields, &row));
-        assert!(window.holds(at("1990-01-01T00:00:00Z")));
-        assert!(window.holds(at("2090-01-01T00:00:00Z")));
+        assert!(Arc::ptr_eq(&priced, &row));
     }
 
     #[rstest]

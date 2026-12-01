@@ -79,7 +79,7 @@ mod _rust {
         AdjustedCost, RateCard, RustCallContext, RustPriced, RustPrices, RustQuote, RustTokenUsage,
     };
     #[pymodule_export]
-    use crate::cost::{billable_service_tier, scheduled_prices, scheduled_switches};
+    use crate::cost::{billable_service_tier, scheduled_prices};
     #[pymodule_export]
     use crate::db::{DatabaseEndpoint, RustDatabase, RustDatabaseFailure};
     #[pymodule_export]
@@ -343,7 +343,6 @@ mod tests {
                 "billable_route_passthrough_prefixes",
                 "billable_service_tier",
                 "scheduled_prices",
-                "scheduled_switches",
                 "classify_billable_route",
                 "claude_code_listed_id",
                 "claude_code_looks_listed",

@@ -9,8 +9,7 @@ use jiff::Timestamp;
 use litellm_cost::adjust::CostConfig;
 use litellm_model_catalog::wire::Fields;
 use litellm_model_catalog::{
-    CatalogView, CostLookup, LoweredRow, PricedWindow, PricingContext, Rows, SCHEDULED_PRICING,
-    Store, priced_window,
+    CatalogView, CostLookup, LoweredRow, PricingContext, Rows, SCHEDULED_PRICING, Store, priced_at,
 };
 
 use super::live::LiveDict;
@@ -123,16 +122,20 @@ impl LoweredRows {
     }
 }
 
+/// How long a row with `scheduled_pricing` is reused before its schedule is read again
+const SCHEDULED_ROW_SECONDS: i64 = 60;
+
 /// Rows with `scheduled_pricing` as they price now, by row key. One is reused while the row reads exactly the fields
-/// and registered keys it was resolved from and the call falls before the row's next `effective_at`, so the schedule's
-/// dates are read once per switch
+/// and registered keys it was resolved from and the call falls in the minute it was resolved in, so a price switches
+/// at most `SCHEDULED_ROW_SECONDS` after its `effective_at`, and on it when that is a whole minute
 #[derive(Default)]
 struct ScheduledRows(Mutex<HashMap<String, ScheduledRow>>);
 
 struct ScheduledRow {
     written: Arc<Fields>,
     registered: BTreeSet<String>,
-    priced: PricedWindow,
+    minute: i64,
+    priced: Arc<Fields>,
 }
 
 impl ScheduledRows {
@@ -143,13 +146,13 @@ impl ScheduledRows {
         registered: BTreeSet<String>,
         at: Timestamp,
     ) -> Arc<Fields> {
+        let minute = at.as_second().div_euclid(SCHEDULED_ROW_SECONDS);
         if let Some(kept) = lock(&self.0).get(key).filter(|kept| {
-            kept.priced.holds(at) && kept.registered == registered && kept.written == written
+            kept.minute == minute && kept.registered == registered && kept.written == written
         }) {
-            return Arc::clone(&kept.priced.fields);
+            return Arc::clone(&kept.priced);
         }
-        let priced = priced_window(Arc::clone(&written), &registered, at);
-        let fields = Arc::clone(&priced.fields);
+        let priced = priced_at(Arc::clone(&written), &registered, at);
         let mut kept = lock(&self.0);
         if kept.len() >= LOWERED_ROWS {
             kept.clear();
@@ -159,10 +162,11 @@ impl ScheduledRows {
             ScheduledRow {
                 written,
                 registered,
-                priced,
+                minute,
+                priced: Arc::clone(&priced),
             },
         );
-        fields
+        priced
     }
 }
 

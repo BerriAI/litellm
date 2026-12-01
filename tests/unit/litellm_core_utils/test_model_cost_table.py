@@ -218,15 +218,31 @@ def test_a_row_without_a_schedule_is_handed_back_as_it_is() -> None:
     assert priced_now(row) is row
 
 
-def test_a_scheduled_row_is_resolved_once_until_its_next_switch() -> None:
+def test_a_scheduled_row_is_resolved_once_a_minute() -> None:
     row: Final = _scheduled_row()
-    with pinned_billing_time(_SWITCH - timedelta(days=2)):
+    minute: Final = _SWITCH - timedelta(days=1)
+    with pinned_billing_time(minute):
         before: Final = priced_now(row)
-    with pinned_billing_time(_SWITCH - timedelta(days=1)):
+    with pinned_billing_time(minute + timedelta(seconds=59)):
         assert priced_now(row) is before
+    with pinned_billing_time(minute + timedelta(seconds=60)):
+        assert priced_now(row) is not before
 
     with pinned_billing_time(_SWITCH):
-        assert priced_now(row) is not before
+        assert priced_now(row)["input_cost_per_token"] == _REGULAR
+
+
+def test_a_switch_inside_a_minute_is_read_by_the_next_minute() -> None:
+    row: Final = {
+        **_row(_PROMO),
+        "scheduled_pricing": [{"effective_at": "2026-12-01T00:00:30Z", "input_cost_per_token": _REGULAR}],
+    }
+
+    with pinned_billing_time(_SWITCH + timedelta(seconds=10)):
+        assert priced_now(row)["input_cost_per_token"] == _PROMO
+    with pinned_billing_time(_SWITCH + timedelta(seconds=45)):
+        assert priced_now(row)["input_cost_per_token"] == _PROMO
+    with pinned_billing_time(_SWITCH + timedelta(seconds=60)):
         assert priced_now(row)["input_cost_per_token"] == _REGULAR
 
 

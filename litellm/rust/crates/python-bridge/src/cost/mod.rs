@@ -28,7 +28,7 @@ use litellm_cost::usage::Usage;
 use litellm_host_python::{from_py_argument, json_from_py, to_py};
 use litellm_model_catalog::wire::{EntryWire, Fields};
 use litellm_model_catalog::{
-    BilledPrices, SCHEDULED_PRICING, billed_prices, changes_at, priced_at, switches, window_at,
+    BilledPrices, SCHEDULED_PRICING, billed_prices, changes_at, priced_at,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
@@ -49,25 +49,17 @@ pub(crate) fn billable_service_tier(
 }
 
 /// What a row's `scheduled_pricing` changes at `at`: the prices every entry in effect replaces, `None` for one it
-/// removes, then the switch at or before `at` and the first one after it. The answer holds between those two
+/// removes
 #[pyfunction]
 pub(crate) fn scheduled_prices(
     py: Python<'_>,
     scheduled: &Bound<'_, PyAny>,
     at: Timestamp,
-) -> PyResult<(Py<PyAny>, Option<Timestamp>, Option<Timestamp>)> {
-    let scheduled = json_from_py(scheduled).unwrap_or_default();
-    let (since, until) = window_at(&scheduled, at);
-    Ok((to_py(py, &changes_at(&scheduled, at))?, since, until))
-}
-
-/// Every moment a row's `scheduled_pricing` changes a price, oldest first
-#[pyfunction]
-pub(crate) fn scheduled_switches(scheduled: &Bound<'_, PyAny>) -> Vec<Timestamp> {
-    let scheduled = json_from_py(scheduled).unwrap_or_default();
-    let mut switches = switches(&scheduled);
-    switches.sort();
-    switches
+) -> PyResult<Py<PyAny>> {
+    to_py(
+        py,
+        &changes_at(&json_from_py(scheduled).unwrap_or_default(), at),
+    )
 }
 
 #[pyclass(frozen, name = "RustPrices", module = "litellm.rust_bridge._rust")]
