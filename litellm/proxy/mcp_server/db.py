@@ -755,6 +755,7 @@ async def _mcp_server_write_if_identifier_free(
     write: "Callable[[TableActions[prisma_db_models.LiteLLM_MCPServerTable]], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | None]]",
     lock_server_id: str | None = None,
     audit: MCPAuditPrincipal | None = None,
+    check_stored: "Callable[[prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None" = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | None":
     """Run ``write`` only when no other live row owns ``server_name``/``alias``.
 
@@ -785,6 +786,10 @@ async def _mcp_server_write_if_identifier_free(
             if audit is not None and locked_id is not None
             else None
         )
+        if check_stored is not None:
+            if before is None:
+                raise HTTPException(status_code=404, detail="MCP server not found")
+            await check_stored(before)
         written: Final = await write(tx.litellm_mcpservertable)
         if audit is not None and written is not None:
             await _write_registry_audit(
@@ -1168,9 +1173,18 @@ async def delete_mcp_server_from_virtualkey():
 
 
 async def _delete_audited_mcp_server(
-    prisma_client: PrismaClient, server_id: str, audit: MCPAuditPrincipal
+    prisma_client: PrismaClient,
+    server_id: str,
+    audit: MCPAuditPrincipal,
+    check_stored: "Callable[[prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None" = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
     async with prisma_client.writer_db.tx() as tx:
+        if check_stored is not None:
+            await _lock_mcp_server_row(tx, server_id)
+            stored: Final = await tx.litellm_mcpservertable.find_unique(where={"server_id": server_id})
+            if stored is None:
+                return None
+            await check_stored(stored)
         deleted: Final = await tx.litellm_mcpservertable.delete(where={"server_id": server_id})
         if deleted is not None:
             await _write_registry_audit(tx, audit, "deleted", deleted, None)
@@ -1183,6 +1197,7 @@ async def delete_mcp_server(
     invalidate_token_cache: Callable[[str, str], Awaitable[None]] | None = None,
     *,
     audit: MCPAuditPrincipal | None = None,
+    check_stored: "Callable[[prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None" = None,
 ) -> LiteLLM_MCPServerTable | None:
     """
     Delete the mcp server from the db by server_id
@@ -1205,7 +1220,7 @@ async def delete_mcp_server(
     deleted_server: Final = (
         await MCPServerRepository(prisma_client).table.delete(where={"server_id": server_id})
         if audit is None
-        else await _delete_audited_mcp_server(prisma_client, server_id, audit)
+        else await _delete_audited_mcp_server(prisma_client, server_id, audit, check_stored)
     )
     if deleted_server is not None:
         credential_user_ids: list[str] = []
@@ -1430,6 +1445,7 @@ async def _update_mcp_server_row(
     data_dict: Mapping[str, object],
     expected_updated_at: datetime | None = None,
     audit: MCPAuditPrincipal | None = None,
+    check_stored: "Callable[[prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None" = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | None":
     identifier_write: Final = any(field in data_dict for field in ("server_name", "alias"))
     protocol_write: Final = bool({"transport", "mcp_info"}.intersection(data_dict))
@@ -1468,6 +1484,7 @@ async def _update_mcp_server_row(
             write=_update,
             lock_server_id=server_id if protocol_write else None,
             audit=audit,
+            check_stored=check_stored,
         )
     return await _mcp_server_write_if_identifier_free(
         prisma_client,
@@ -1477,6 +1494,7 @@ async def _update_mcp_server_row(
         write=_update,
         lock_server_id=server_id if protocol_write else None,
         audit=audit,
+        check_stored=check_stored,
     )
 
 
@@ -1488,6 +1506,7 @@ async def update_mcp_server(
     expected_updated_at: datetime | None = None,
     *,
     audit: MCPAuditPrincipal | None = None,
+    check_stored: "Callable[[prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None" = None,
 ) -> LiteLLM_MCPServerTable | McpIdentifierConflict | None:
     """
     Update a new mcp server record in the db
@@ -1644,6 +1663,7 @@ async def update_mcp_server(
         data_dict=data_dict,
         expected_updated_at=expected_updated_at,
         audit=audit,
+        check_stored=check_stored,
     )
 
     if isinstance(updated_mcp_server, McpIdentifierConflict):

@@ -199,6 +199,38 @@ def test_scoped_mcp_detail_returns_only_the_role_projection(
     assert response.json() == expected
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        {"transport": "stdio"},
+        {"headers": {"Authorization": "private"}},
+        {"available_on_public_internet": True},
+        {"allow_all_keys": True},
+        {"approval_status": "active"},
+        {"url": "https://unapproved.example/mcp"},
+    ],
+)
+def test_delegated_mcp_create_rejects_forbidden_fields_and_unapproved_destinations(
+    monkeypatch: pytest.MonkeyPatch, field: dict[str, object]
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_mcp_management_rbac": True})
+    monkeypatch.setattr(litellm, "provider_url_destination_allowed_hosts", [])
+    client = create_mcp_router_test_client()
+    role = LitellmUserRoles.MCP_ADMIN
+    client.app.dependency_overrides[mgmt_endpoints.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=role, user_id="mcp-admin"
+    ).with_verified_mcp_management_session(role)
+
+    response = client.post(
+        "/v1/mcp/server", json={"server_name": "managed_server", "url": "https://approved.example/mcp", **field}
+    )
+
+    assert response.status_code == (403 if "url" in field else 422), response.text
+
+
 def test_mcp_audit_scopes_before_pagination_and_redacts_old_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     from prisma.models import LiteLLM_AuditLog
 

@@ -46,7 +46,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import JSONResponse
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
@@ -267,6 +267,14 @@ if MCP_AVAILABLE:
         get_mcp_audit_event,
         list_mcp_audit_events,
     )
+    from litellm.proxy.mcp_server.management_registry import (
+        delegated_create,
+        delegated_import_entries,
+        delegated_import_entry,
+        delegated_update,
+        require_eligible_remote_server,
+        require_narrower_tools,
+    )
     from litellm.proxy.mcp_server.management_views import (
         MCPManagementConfig,
         MCPManagementHealth,
@@ -290,6 +298,7 @@ if MCP_AVAILABLE:
         granted_toolset_ids,
         is_ui_session_credential,
     )
+    from litellm.proxy.mcp_server.utils import normalize_server_name
     from litellm.types.mcp import (
         MCP_ADMIN_CONFIG_CREDENTIAL_KEYS,
         MCPAuth,
@@ -1224,6 +1233,83 @@ if MCP_AVAILABLE:
             return {}
         subject: Final = auth.user_id or LITELLM_PROXY_ADMIN_NAME
         return {"audit": MCPAuditPrincipal(actor=auth.impersonated_by or subject, subject=subject)}
+
+    def _protected_mcp_identifiers() -> frozenset[str]:
+        names: Final = chain.from_iterable(
+            (server.server_id, server.server_name, server.name, server.alias)
+            for server in global_mcp_server_manager.config_mcp_servers.values()
+        )
+        return frozenset(normalize_server_name(name).lower() for name in names if name)
+
+    async def _delegated_registry_body(
+        request: Request, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+    ) -> object:
+        if _management_permissions(auth, MCPManagementPermission.REGISTRY_WRITE) is None:
+            return None
+        try:
+            return _CACHED_VALUE.validate_json(await request.body())
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail="Invalid delegated MCP payload") from exc
+
+    async def _refresh_delegated_registry() -> None:
+        try:
+            await global_mcp_server_manager.reload_servers_from_database()
+        except Exception:  # noqa: BLE001  # refresh cannot roll back the committed registry change
+            verbose_proxy_logger.warning("MCP registry change committed but refresh failed")
+
+    async def _import_delegated_servers(
+        prisma: "PrismaClient", auth: UserAPIKeyAuth, data: object
+    ) -> MCPConnectorImportResponse:
+        entries: Final = delegated_import_entries(data)
+        if len(entries) > 50:
+            raise HTTPException(status_code=422, detail="Too many MCP connectors")
+        protected: Final = _protected_mcp_identifiers()
+
+        async def import_entry(
+            index: int, name: str | None, value: object
+        ) -> MCPConnectorImportResult | MCPConnectorImportSkipped | MCPConnectorImportFailure:
+            label: Final = name or f"entry {index + 1}"
+            try:
+                payload: Final = await delegated_import_entry(name, value, protected)
+            except (HTTPException, ValidationError):
+                return MCPConnectorImportFailure(name=label, error="Connector does not meet delegated MCP policy")
+            try:
+                created: Final = await create_mcp_server_if_identifier_free(
+                    prisma, payload, touched_by=auth.user_id or LITELLM_PROXY_ADMIN_NAME, **_registry_audit_args(auth)
+                )
+            except Exception:  # noqa: BLE001  # an uncommitted entry must not hide other entries' outcomes
+                return MCPConnectorImportFailure(name=label, error="MCP server could not be registered")
+            if isinstance(created, McpIdentifierConflict):
+                return MCPConnectorImportSkipped(name=label, reason=mcp_identifier_conflict_message(created))
+            return MCPConnectorImportResult(name=label, server_id=created.server_id, alias=created.alias or "")
+
+        outcomes: Final = tuple([await import_entry(i, *entry) for i, entry in enumerate(entries)])
+        imported: Final = tuple(entry for entry in outcomes if isinstance(entry, MCPConnectorImportResult))
+        if imported:
+            await _refresh_delegated_registry()
+        return MCPConnectorImportResponse(
+            imported=imported,
+            skipped=tuple(entry for entry in outcomes if isinstance(entry, MCPConnectorImportSkipped)),
+            errors=tuple(entry for entry in outcomes if isinstance(entry, MCPConnectorImportFailure)),
+        )
+
+    def _delegated_server_response(server: LiteLLM_MCPServerTable, status_code: int) -> JSONResponse:
+        view: Final = MCPManagementServer(
+            server_id=server.server_id,
+            server_name=server.server_name,
+            description=server.description,
+            transport=server.transport,
+            source="database",
+            approval_status="active",
+            config=MCPManagementConfig(
+                origin=management_origin(server.url),
+                allowed_tools=tuple(server.allowed_tools or ()),
+                timeout=server.timeout,
+                rpm=server.rpm,
+                max_concurrent_requests=server.max_concurrent_requests,
+            ),
+        )
+        return JSONResponse(view.model_dump(mode="json", exclude_none=True), status_code=status_code)
 
     @router.get("/audit", description="List MCP change events", response_model_exclude_none=True)
     async def list_mcp_audit(
@@ -2257,11 +2343,25 @@ if MCP_AVAILABLE:
             None,
             description="The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability",
         ),
+        delegated_body: Annotated[object, Depends(_delegated_registry_body)] = None,
     ):
         """
         Allow users to add a new external mcp server.
         """
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+
+        if _management_permissions(user_api_key_dict, MCPManagementPermission.REGISTRY_WRITE) is not None:
+            delegated: Final = await delegated_create(delegated_body, _protected_mcp_identifiers())
+            created: Final = await create_mcp_server_if_identifier_free(
+                prisma_client,
+                delegated,
+                touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+                **_registry_audit_args(user_api_key_dict),
+            )
+            if isinstance(created, McpIdentifierConflict):
+                raise_mcp_identifier_conflict(created)
+            await _refresh_delegated_registry()
+            return _delegated_server_response(created, status.HTTP_201_CREATED)
 
         # Validate and normalize payload fields
         validate_and_normalize_mcp_server_payload(payload)
@@ -2352,6 +2452,7 @@ if MCP_AVAILABLE:
     async def import_mcp_servers(
         payload: MCPConnectorImportRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # noqa: B008  # FastAPI dependency injection
+        delegated_body: Annotated[object, Depends(_delegated_registry_body)] = None,
     ):
         """
         Bulk-import MCP connectors. Accepts the Claude Desktop / Claude Code
@@ -2360,6 +2461,9 @@ if MCP_AVAILABLE:
         per-entry results so partial imports are visible to the caller.
         """
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+
+        if _management_permissions(user_api_key_dict, MCPManagementPermission.REGISTRY_WRITE) is not None:
+            return await _import_delegated_servers(prisma_client, user_api_key_dict, delegated_body)
 
         if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
             raise HTTPException(
@@ -2846,8 +2950,10 @@ if MCP_AVAILABLE:
             "Database not connected. Connect a database to your proxy - https://docs.litellm.ai/docs/simple_proxy#managing-auth---virtual-keys"
         )
 
-        # Authz - restrict only admins to delete mcp servers
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+        delegated: Final = (
+            _management_permissions(user_api_key_dict, MCPManagementPermission.REGISTRY_WRITE) is not None
+        )
+        if not delegated and LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
@@ -2857,9 +2963,16 @@ if MCP_AVAILABLE:
                 },
             )
 
-        # try to delete the mcp server
+        async def check_stored(row: "prisma_models.LiteLLM_MCPServerTable") -> None:
+            await require_eligible_remote_server(row, _protected_mcp_identifiers(), status=MCPApprovalStatus.active)
+
+        if delegated and normalize_server_name(server_id).lower() in _protected_mcp_identifiers():
+            raise HTTPException(status_code=403, detail="MCP server identifier is protected")
         mcp_server_record_deleted: Final = await delete_mcp_server(
-            prisma_client, server_id, **_registry_audit_args(user_api_key_dict)
+            prisma_client,
+            server_id,
+            **({"check_stored": check_stored} if delegated else {}),
+            **_registry_audit_args(user_api_key_dict),
         )
 
         if mcp_server_record_deleted is None:
@@ -3459,6 +3572,7 @@ if MCP_AVAILABLE:
             None,
             description="The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability",
         ),
+        delegated_body: Annotated[object, Depends(_delegated_registry_body)] = None,
     ):
         """
         Updates the MCP Server in the db.
@@ -3475,6 +3589,30 @@ if MCP_AVAILABLE:
         prisma_client: Final = get_prisma_client_or_throw(
             "Database not connected. Connect a database to your proxy - https://docs.litellm.ai/docs/simple_proxy#managing-auth---virtual-keys"
         )
+
+        if _management_permissions(user_api_key_dict, MCPManagementPermission.REGISTRY_WRITE) is not None:
+            protected: Final = _protected_mcp_identifiers()
+            delegated: Final = delegated_update(delegated_body, protected)
+            if normalize_server_name(delegated.server_id).lower() in protected:
+                raise HTTPException(status_code=403, detail="MCP server identifier is protected")
+
+            async def check_stored(row: "prisma_models.LiteLLM_MCPServerTable") -> None:
+                await require_eligible_remote_server(row, protected, status=MCPApprovalStatus.active)
+                require_narrower_tools(row, delegated)
+
+            updated: Final = await update_mcp_server(
+                prisma_client,
+                delegated,
+                touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+                check_stored=check_stored,
+                **_registry_audit_args(user_api_key_dict),
+            )
+            if isinstance(updated, McpIdentifierConflict):
+                raise_mcp_identifier_conflict(updated)
+            if updated is None:
+                raise HTTPException(status_code=404, detail="MCP server not found")
+            await _refresh_delegated_registry()
+            return _delegated_server_response(updated, status.HTTP_202_ACCEPTED)
 
         payload_fields_set: Final = set(payload.fields_set())
 

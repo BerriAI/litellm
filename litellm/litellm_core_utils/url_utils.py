@@ -341,7 +341,7 @@ def _is_host_allowlisted(hostname: str, effective_port: int) -> bool:
     return bool(candidates & allowlist)
 
 
-def validate_url(url: str) -> tuple[str, str]:
+def validate_url(url: str, *, pin_https: bool = False) -> tuple[str, str]:
     """
     Validate a user-supplied URL and rewrite it to connect to a validated IP.
 
@@ -406,7 +406,7 @@ def validate_url(url: str) -> tuple[str, str]:
     # When SSL verification is disabled, this defense doesn't apply, so
     # we rewrite to the validated IP like HTTP.
     ssl_verify: Final = getattr(litellm, "ssl_verify", True)
-    if parsed.scheme == "https" and ssl_verify is not False:
+    if parsed.scheme == "https" and ssl_verify is not False and not pin_https:
         return url, host_header
 
     # For HTTP, rewrite URL to connect to the validated IP directly
