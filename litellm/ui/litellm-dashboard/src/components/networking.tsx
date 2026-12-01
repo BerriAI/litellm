@@ -1958,6 +1958,7 @@ interface UiSpendLogsCallOptions {
   page?: number;
   page_size?: number;
   params?: UiSpendLogsParams;
+  signal?: AbortSignal;
 }
 
 export const uiSpendLogsCall = async ({
@@ -1967,6 +1968,7 @@ export const uiSpendLogsCall = async ({
   page = 1,
   page_size = 50,
   params = {},
+  signal,
 }: UiSpendLogsCallOptions) => {
   try {
     // Construct base URL
@@ -2001,6 +2003,7 @@ export const uiSpendLogsCall = async ({
         [globalLitellmHeaderName]: `Bearer ${accessToken}`,
         "Content-Type": "application/json",
       },
+      signal,
     });
 
     if (!response.ok) {

@@ -319,7 +319,7 @@ impl Basis {
 
 impl TokenUsage {
     /// The quantities `calculate` bills
-    pub fn billed(&self) -> Usage {
+    pub fn to_billed_usage(&self) -> Usage {
         let nonzero = |pairs: Vec<(TokenKind, u64)>| -> BTreeMap<TokenKind, u64> {
             pairs
                 .into_iter()
@@ -479,7 +479,7 @@ mod tests {
             },
             ..TokenUsage::default()
         };
-        let billed = usage.billed();
+        let billed = usage.to_billed_usage();
 
         assert_eq!(billed.tokens.input, BTreeMap::from([(TokenKind::Text, 10)]));
         assert_eq!(
