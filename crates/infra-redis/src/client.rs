@@ -590,3 +590,59 @@ impl BlockingReader {
         }
     }
 }
+
+impl RedisClient {
+    /// The text of `INFO <section>` (in cluster mode, of the node that answers).
+    pub async fn info(&self, section: &str) -> Result<String, RedisError> {
+        let (mut connection, generation) = self.connection()?;
+        let reply: RedisResult<String> = redis::cmd("INFO")
+            .arg(section)
+            .query_async(&mut connection)
+            .await;
+        reply.map_err(|error| self.fail(&error, generation))
+    }
+
+    /// Number of keys of the database (`DBSIZE`; in cluster mode, of the node that answers).
+    pub async fn db_size(&self) -> Result<u64, RedisError> {
+        let (mut connection, generation) = self.connection()?;
+        let reply: RedisResult<u64> = redis::cmd("DBSIZE").query_async(&mut connection).await;
+        reply.map_err(|error| self.fail(&error, generation))
+    }
+}
+
+impl RedisClient {
+    /// `SET key 1 NX PX ttl`: `true` when this call created the key, `false` when it exists.
+    pub async fn set_if_absent(&self, key: &str, ttl: Duration) -> Result<bool, RedisError> {
+        let (mut connection, generation) = self.connection()?;
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX).max(1);
+        let reply: RedisResult<Option<String>> = redis::cmd("SET")
+            .arg(key)
+            .arg(1)
+            .arg("NX")
+            .arg("PX")
+            .arg(ttl_ms)
+            .query_async(&mut connection)
+            .await;
+        reply
+            .map(|set| set.is_some())
+            .map_err(|error| self.fail(&error, generation))
+    }
+
+    /// Milliseconds the key still lives (`PTTL`); `None` when it is absent or has no expiry.
+    pub async fn remaining_ms(&self, key: &str) -> Result<Option<u64>, RedisError> {
+        let (mut connection, generation) = self.connection()?;
+        let reply: RedisResult<i64> = redis::cmd("PTTL").arg(key).query_async(&mut connection).await;
+        reply
+            .map(|ms| u64::try_from(ms).ok())
+            .map_err(|error| self.fail(&error, generation))
+    }
+}
+
+impl RedisClient {
+    /// `DEL key`: how many keys went (0 or 1).
+    pub async fn del(&self, key: &str) -> Result<u64, RedisError> {
+        let (mut connection, generation) = self.connection()?;
+        let reply: RedisResult<u64> = redis::cmd("DEL").arg(key).query_async(&mut connection).await;
+        reply.map_err(|error| self.fail(&error, generation))
+    }
+}

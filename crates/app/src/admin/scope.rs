@@ -67,3 +67,16 @@ pub fn failure(error: TenancyError) -> AdminFailure {
         }
     }
 }
+
+/// Allows `action` at `target` for the actor or says `Forbidden`: the answer of a use case whose
+/// target needs no row (a platform resource) or has been built from rows already.
+pub fn permit(
+    actor: &litellm_ports::tenancy::Actor,
+    action: &litellm_domain::authz::Action,
+    target: &Target,
+) -> Result<(), AdminFailure> {
+    match litellm_domain::authz::authorize(&actor.subject, action, target) {
+        litellm_domain::authz::Decision::Allow => Ok(()),
+        litellm_domain::authz::Decision::Deny(_) => Err(AdminFailure::Forbidden),
+    }
+}

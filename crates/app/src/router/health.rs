@@ -16,6 +16,7 @@ use litellm_domain::router::cooldown::{AllowedFails, FailureClass, MinuteStats};
 use litellm_domain::router::health::HealthState;
 use litellm_ports::alerting::{AlertWindows, OpsAlert, OpsAlertWriter, WindowKind};
 use litellm_ports::clock::Clock;
+use litellm_ports::health_log::{CheckSource, HealthCheckEntry, HealthCheckLog};
 use litellm_ports::health::{
     BreakerScope, CooldownOpened, FailureSample, HealthError, HealthKey, HealthReport, HealthStore,
     MinuteUsage, ProbeResult,
@@ -125,6 +126,7 @@ pub struct HealthView {
     notify_recovery: bool,
     feed: Option<AlertFeed>,
     window_counts: Mutex<WindowCounts>,
+    history: Option<(Arc<dyn HealthCheckLog>, litellm_domain::ids::InstanceId)>,
 }
 
 impl HealthView {
@@ -141,6 +143,45 @@ impl HealthView {
             notify_recovery: false,
             feed: None,
             window_counts: Mutex::new(HashMap::new()),
+            history: None,
+        }
+    }
+
+    /// Writes a `circuit` health check row for each breaker transition this instance performs
+    /// (`open` when a report opens a cooldown, `closed` when a probe it ran succeeded). Best
+    /// effort: a failed write is a WARN and never changes the breaker.
+    pub fn with_health_history(
+        mut self,
+        log: Arc<dyn HealthCheckLog>,
+        instance: litellm_domain::ids::InstanceId,
+    ) -> HealthView {
+        self.history = Some((log, instance));
+        self
+    }
+
+    /// Writes the `half_open` circuit row of a deployment whose probe right this instance took.
+    pub async fn record_half_open(&self, key: &HealthKey) {
+        self.record_circuit(key, "half_open").await;
+    }
+
+    async fn record_circuit(&self, key: &HealthKey, status: &str) {
+        let Some((log, instance)) = &self.history else {
+            return;
+        };
+        let entry = HealthCheckEntry {
+            deployment_id: key.deployment,
+            model_group_id: None,
+            checked_at: self.clock.now(),
+            source: CheckSource::Circuit,
+            status: status.to_owned(),
+            latency_ms: None,
+            error_class: None,
+            error_message: None,
+            checked_by: None,
+            instance_id: Some(*instance),
+        };
+        if let Err(error) = log.record(entry).await {
+            tracing::warn!(%error, deployment = %key.deployment, "a circuit transition row was not written");
         }
     }
 
@@ -460,6 +501,15 @@ impl HealthView {
                 }
                 if let Some(cooldowns) = &self.cooldowns {
                     opened.iter().for_each(|opened| cooldowns.opened(opened));
+                }
+                for opened in &opened {
+                    self.record_circuit(&opened.key, "open").await;
+                }
+                for report in batch
+                    .iter()
+                    .filter(|r| r.probe == Some(ProbeResult::Succeeded))
+                {
+                    self.record_circuit(&report.key, "closed").await;
                 }
                 if let Some(alerts) = &self.alerts {
                     for opened in &opened {

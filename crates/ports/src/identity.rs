@@ -1442,8 +1442,63 @@ pub enum ClaimError {
     Persistence(String),
 }
 
+/// An existing account accepting an invitation addressed to it (plan P10 Task 15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingAcceptance {
+    pub invitation: InvitationId,
+    pub user: UserId,
+    pub membership: MembershipId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AcceptError {
+    /// Missing, accepted, revoked or expired, or its organization or team is gone: one answer
+    /// for all of them, so the caller learns nothing about which.
+    #[error("the invitation cannot be accepted")]
+    NotAcceptable,
+    /// The account already holds this membership; the invitation stays pending.
+    #[error("the account is already a member")]
+    AlreadyMember,
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+}
+
+/// Why a link token is replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenRotation {
+    /// An administrator re-sent the invitation.
+    Resend,
+    /// The new link could not be delivered: the previous token is put back.
+    UndoResend,
+}
+
 /// Invitations (design §8.23.23): every write is one transaction with its audit row.
 pub trait InvitationRepo: Send + Sync {
+    /// One transaction: while the invitation is neither accepted, revoked nor expired at `now`
+    /// and its organization and team are live, and `a.user` is not yet a member there, marks it
+    /// accepted, grants the invited membership, bumps the organization's revision and audits
+    /// `invitation.accept_existing`. No user is created or changed. Of any number of concurrent
+    /// acceptances of one invitation exactly one succeeds.
+    fn accept_existing(
+        &self,
+        audit: &AuditEntry,
+        now: Timestamp,
+        a: &ExistingAcceptance,
+    ) -> impl Future<Output = Result<(), AcceptError>> + Send;
+
+    /// Replaces the link token hash of a pending invitation by `new`, so the old link stops
+    /// working at once, and returns the hash it replaced. With `expect`, only a pending invitation
+    /// whose current hash is `expect` is changed (`NotFound` otherwise), so an undo never
+    /// overwrites a later rotation.
+    fn rotate_token(
+        &self,
+        audit: &AuditEntry,
+        id: InvitationId,
+        expect: Option<&[u8; 32]>,
+        new: &[u8; 32],
+        why: TokenRotation,
+    ) -> impl Future<Output = Result<[u8; 32], IdentityRepoError>> + Send;
+
     /// Creates the invitation. Neither the address nor any account is looked at.
     fn create(
         &self,

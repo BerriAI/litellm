@@ -1549,3 +1549,164 @@ async fn a_provider_without_chat_is_probed_with_an_embedding() {
     })
     .await;
 }
+
+/// A health check log that keeps its rows, or refuses every write.
+#[derive(Default)]
+struct RecordingLog {
+    rows: Mutex<Vec<litellm_ports::health_log::HealthCheckEntry>>,
+    refuse: AtomicBool,
+}
+
+impl litellm_ports::health_log::HealthCheckLog for RecordingLog {
+    fn record(
+        &self,
+        e: litellm_ports::health_log::HealthCheckEntry,
+    ) -> BoxFuture<'_, Result<(), litellm_ports::health_log::HealthLogError>> {
+        Box::pin(async move {
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(litellm_ports::health_log::HealthLogError::Unavailable);
+            }
+            self.rows
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(e);
+            Ok(())
+        })
+    }
+}
+
+impl RecordingLog {
+    fn rows(&self) -> Vec<(String, String)> {
+        self.rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|row| (row.source.name().to_owned(), row.status.clone()))
+            .collect()
+    }
+}
+
+fn circuit_view(
+    world: &ProbeWorld,
+    log: &Arc<RecordingLog>,
+) -> litellm_app::router::health::HealthView {
+    litellm_app::router::health::HealthView::new(
+        Arc::clone(&world.store) as Arc<dyn HealthStore>,
+        Arc::clone(&world.clock) as Arc<dyn Clock>,
+    )
+    .with_health_history(
+        Arc::clone(log) as Arc<dyn litellm_ports::health_log::HealthCheckLog>,
+        InstanceId::new(Ulid::new()),
+    )
+}
+
+fn rate_limited() -> litellm_app::router::health::Outcome {
+    litellm_app::router::health::Outcome::Failure {
+        failure: litellm_app::router::health::Failure {
+            status: 429,
+            class: litellm_domain::router::UpstreamErrorClass::RateLimited,
+            single: false,
+            lone: false,
+            allowed_fails: None,
+            cooldown_ms: NonZeroU64::new(1).unwrap(),
+        },
+        probe: false,
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn manual_check_creates_an_operation_billed_to_the_system_team() {
+    bounded(async {
+        let world = probe_world("jobs_p3_manual_bills", None, answer(Some((4, 1)))).await;
+        let (platform_org, platform_team) = insert_system_team(&world.rig).await;
+        let log = Arc::new(RecordingLog::default());
+        let job = world.job().with_health_log(Arc::clone(&log) as Arc<_>);
+        let entry = job
+            .check_now(world.deployment, "user:admin".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(entry.status, "healthy");
+        assert_eq!(entry.checked_by.as_deref(), Some("user:admin"));
+        let events = world.events().await;
+        assert_eq!(events.len(), 1, "the check is one billed operation");
+        assert_eq!(events[0].origin, "system");
+        assert_eq!(events[0].team_id, to_uuid(platform_team.ulid()));
+        assert_eq!(events[0].org_id, to_uuid(platform_org.ulid()));
+        assert_eq!(world.tenant_events().await, 0, "no tenant pays");
+        assert_eq!(log.rows(), [("manual".to_owned(), "healthy".to_owned())]);
+        assert_eq!(
+            world.state().await,
+            HealthState::Healthy,
+            "a manual check takes no probe right and reports nothing to the breaker"
+        );
+        world.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn probe_and_circuit_transitions_write_rows_best_effort() {
+    bounded(async {
+        let world = probe_world("jobs_p3_rows", Some(30), answer(Some((4, 1)))).await;
+        insert_system_team(&world.rig).await;
+        let log = Arc::new(RecordingLog::default());
+        let job = world.job().with_health_log(Arc::clone(&log) as Arc<_>);
+        let lease = lease_of(&world.rig, PROBE, 1).await;
+        world.cool().await;
+        job.run_once(&lease).await.unwrap();
+        assert_eq!(
+            log.rows(),
+            [
+                ("circuit".to_owned(), "half_open".to_owned()),
+                ("probe".to_owned(), "healthy".to_owned())
+            ],
+            "the probe takes the right (half open) and then reports its result"
+        );
+        let view = circuit_view(&world, &log);
+        view.record(&world.key(), rate_limited());
+        view.flush().await;
+        view.record(
+            &world.key(),
+            litellm_app::router::health::Outcome::Success { probe: true },
+        );
+        view.flush().await;
+        let rows = log.rows();
+        assert_eq!(rows[2], ("circuit".to_owned(), "open".to_owned()));
+        assert_eq!(rows[3], ("circuit".to_owned(), "closed".to_owned()));
+        world.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn write_failure_does_not_change_breaker_state_or_probe_result() {
+    bounded(async {
+        let world = probe_world("jobs_p3_rows_refused", Some(30), answer(Some((4, 1)))).await;
+        insert_system_team(&world.rig).await;
+        let log = Arc::new(RecordingLog::default());
+        log.refuse.store(true, Ordering::SeqCst);
+        let job = world.job().with_health_log(Arc::clone(&log) as Arc<_>);
+        let lease = lease_of(&world.rig, PROBE, 1).await;
+        world.cool().await;
+        job.run_once(&lease).await.unwrap();
+        assert_eq!(
+            world.state().await,
+            HealthState::Healthy,
+            "the probe succeeded and closed the breaker although its rows were refused"
+        );
+        assert_eq!(world.events().await.len(), 1, "and it was billed");
+        let view = circuit_view(&world, &log);
+        view.record(&world.key(), rate_limited());
+        view.flush().await;
+        assert!(
+            matches!(world.state().await, HealthState::CoolingDown { .. }),
+            "an opened cooldown stands although its row was refused"
+        );
+        assert!(log.rows().is_empty());
+        world.rig.close().await;
+    })
+    .await;
+}

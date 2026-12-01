@@ -77,7 +77,7 @@ pub enum AdminFailure {
     /// 503 `persistence_unavailable`; the text never names the cause (logged instead).
     #[error("persistence is unavailable")]
     Persistence,
-    /// 409 `state_conflict`: the resource is not in a state the action needs (P10 spend area).
+    /// 409 `state_conflict`: the resource is not in a state the action needs (billing resolution, KEK rotation).
     #[error("{reason}")]
     StateConflict { reason: &'static str },
 }

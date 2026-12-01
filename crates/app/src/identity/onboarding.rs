@@ -20,7 +20,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::{SignedDuration, Timestamp};
 use litellm_domain::authz::{
-    Action, AdminResource, Decision, Role, Target, authorize, role_ceiling_allows,
+    Action, AdminResource, Caller, Decision, Role, Subject, Target, authorize,
+    role_ceiling_allows,
 };
 use litellm_domain::identity::login::{InviteEmailRejection, invitable_role, invite_email};
 use litellm_domain::identity::password::{PasswordRejection, check_password};
@@ -30,8 +31,9 @@ use litellm_domain::license::limits::LimitPoint;
 use litellm_ports::clock::{Clock, IdGen};
 pub use litellm_ports::identity::InvitationRow;
 use litellm_ports::identity::{
-    BreachedPasswords, ClaimError, IdentityRepo, IdentityRepoError, InvitationClaim,
-    InvitationDelivery, InvitationRepo, LoginRepo, NewInvitation, PasswordHasher,
+    AcceptError, BreachedPasswords, ClaimError, ExistingAcceptance, IdentityRepo,
+    IdentityRepoError, InvitationClaim, InvitationDelivery, InvitationRepo, LoginRepo,
+    NewInvitation, PasswordHasher, TokenRotation,
 };
 use litellm_ports::license::LimitContext;
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
@@ -114,6 +116,26 @@ impl From<ClaimError> for OnboardingError {
             ClaimError::Persistence(error) => unavailable(error),
         }
     }
+}
+
+/// Why an existing account could not accept an invitation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AcceptExistingError {
+    /// The caller is not a console session.
+    #[error("not permitted")]
+    Forbidden,
+    /// Unknown, expired, used, foreign or unprovable: one answer for all.
+    #[error("invalid token")]
+    InvalidToken,
+    #[error("the account is already a member")]
+    AlreadyMember,
+    #[error("onboarding is unavailable")]
+    Unavailable,
+}
+
+fn accept_unavailable(error: impl std::fmt::Display) -> AcceptExistingError {
+    tracing::error!(%error, "invitation acceptance dependency failed");
+    AcceptExistingError::Unavailable
 }
 
 fn repo_error(e: IdentityRepoError) -> OnboardingError {
@@ -368,6 +390,150 @@ where
             .issue(user_id, None, ctx)
             .await
             .map_err(unavailable)
+    }
+
+    /// An existing account accepts an invitation addressed to it (plan P10 Task 15, OD-5). The
+    /// caller is a console session whose single sign-on provider asserted the invited address as
+    /// verified (`sso_verified_email`, never set for a password session); the invitation must be
+    /// pending with a live organization and team, and its issuer must still be allowed to grant
+    /// the role. The result is the membership only: no user is created, no password or session
+    /// epoch changes, no other membership is touched. Every refusal about the token, the address
+    /// or the issuer is the same `InvalidToken`, so nothing says which invitations exist.
+    pub async fn accept_existing(
+        &self,
+        actor: &Actor,
+        session_id: &SecretValue,
+        link: &SecretValue,
+    ) -> Result<(), AcceptExistingError> {
+        let Caller::Session { user } = actor.subject.caller else {
+            return Err(AcceptExistingError::Forbidden);
+        };
+        if !well_formed(link) {
+            return Err(AcceptExistingError::InvalidToken);
+        }
+        let row = self
+            .invitations
+            .get_by_token(&token_hash(link).0)
+            .await
+            .map_err(accept_unavailable)?
+            .ok_or(AcceptExistingError::InvalidToken)?;
+        let now = self.clock.now();
+        require_pending(&row, now).map_err(|_| AcceptExistingError::InvalidToken)?;
+        let verified = self
+            .sessions
+            .verified_email(session_id)
+            .await
+            .ok_or(AcceptExistingError::InvalidToken)?;
+        if verified != row.email {
+            return Err(AcceptExistingError::InvalidToken);
+        }
+        self.require_issuer_ceiling(&row).await?;
+        let audit = AuditEntry {
+            id: EventId::new(self.ids.ulid()),
+            actor_kind: AuditActorKind::User,
+            actor_id: user.to_string(),
+        };
+        let acceptance = ExistingAcceptance {
+            invitation: row.id,
+            user,
+            membership: MembershipId::new(self.ids.ulid()),
+        };
+        self.invitations
+            .accept_existing(&audit, now, &acceptance)
+            .await
+            .map_err(|error| match error {
+                AcceptError::NotAcceptable => AcceptExistingError::InvalidToken,
+                AcceptError::AlreadyMember => AcceptExistingError::AlreadyMember,
+                AcceptError::Persistence(text) => accept_unavailable(text),
+            })?;
+        tracing::info!(event = "invitation_accepted_by_existing_account", user = %user, invitation = %row.id);
+        Ok(())
+    }
+
+    /// The issuer's roles are read again: the invitation grants a role only while the person who
+    /// created it could still grant it and still writes invitations there.
+    async fn require_issuer_ceiling(
+        &self,
+        row: &InvitationRow,
+    ) -> Result<(), AcceptExistingError> {
+        let issuer =
+            UserId::from_str(&row.created_by).map_err(|_| AcceptExistingError::InvalidToken)?;
+        let grants = match self.tenancy.member_grants(issuer, row.org).await {
+            Ok(grants) => grants,
+            Err(TenancyError::NotFound) => return Err(AcceptExistingError::InvalidToken),
+            Err(other) => return Err(accept_unavailable(other)),
+        };
+        let scope = row.team.map_or(LimitTarget::Org(row.org), LimitTarget::Team);
+        let target = match self.tenancy.load_target(scope).await {
+            Ok(target) => target,
+            Err(TenancyError::NotFound) => return Err(AcceptExistingError::InvalidToken),
+            Err(other) => return Err(accept_unavailable(other)),
+        };
+        let subject = Subject {
+            caller: Caller::Session { user: issuer },
+            grants,
+        };
+        let allowed = authorize(
+            &subject,
+            &Action::Write(AdminResource::Invitations),
+            &target,
+        ) == Decision::Allow
+            && role_ceiling_allows(&subject.grants, row.role, &target);
+        if allowed {
+            Ok(())
+        } else {
+            Err(AcceptExistingError::InvalidToken)
+        }
+    }
+
+    /// Re-sends a pending invitation: its link token is replaced (the old link stops working at
+    /// once) and the new link goes to the invited address through the delivery port. When the
+    /// delivery fails the previous token is put back and the call fails, so a failed re-send
+    /// leaves the invitation as it was. The link is never returned.
+    pub async fn resend(
+        &self,
+        actor: &Actor,
+        id: InvitationId,
+    ) -> Result<InvitationRow, OnboardingError> {
+        let row = self.writable(actor, id).await?;
+        require_pending(&row, self.clock.now())?;
+        let sign_in = self.sign_in_url(row.org)?;
+        let token = random_token();
+        let new_hash = token_hash(&token).0;
+        let link = match sign_in {
+            Some(url) => url,
+            None => self.page_url("invite", &token)?,
+        };
+        let previous = self
+            .invitations
+            .rotate_token(
+                &audit_entry(actor, EventId::new(self.ids.ulid())),
+                row.id,
+                None,
+                &new_hash,
+                TokenRotation::Resend,
+            )
+            .await
+            .map_err(repo_error)?;
+        if let Err(error) = self.delivery.deliver(&row.email, link).await {
+            tracing::error!(%error, invitation = %row.id, "invitation re-send failed; restoring the previous link");
+            let restored = self
+                .invitations
+                .rotate_token(
+                    &audit_entry(actor, EventId::new(self.ids.ulid())),
+                    row.id,
+                    Some(&new_hash),
+                    &previous,
+                    TokenRotation::UndoResend,
+                )
+                .await;
+            match restored {
+                Ok(_) | Err(IdentityRepoError::NotFound) => {}
+                Err(other) => return Err(unavailable(other)),
+            }
+            return Err(OnboardingError::DeliveryFailed);
+        }
+        Ok(row)
     }
 
     /// The invitations of `org` the actor may read, newest first.
@@ -693,6 +859,19 @@ pub trait InvitationAdminFlows: Send + Sync + 'static {
         expires_at: Timestamp,
         role: Role,
     ) -> impl Future<Output = Result<(), OnboardingError>> + Send;
+
+    fn resend(
+        &self,
+        actor: &Actor,
+        id: InvitationId,
+    ) -> impl Future<Output = Result<InvitationRow, OnboardingError>> + Send;
+
+    fn accept_existing(
+        &self,
+        actor: &Actor,
+        session_id: &SecretValue,
+        link: &SecretValue,
+    ) -> impl Future<Output = Result<(), AcceptExistingError>> + Send;
 }
 
 impl<R, T, L, H, B, S, C, I, G, K, D> InvitationAdminFlows
@@ -743,5 +922,22 @@ where
         role: Role,
     ) -> impl Future<Output = Result<(), OnboardingError>> + Send {
         Onboarding::update(self, actor, id, expires_at, role)
+    }
+
+    fn resend(
+        &self,
+        actor: &Actor,
+        id: InvitationId,
+    ) -> impl Future<Output = Result<InvitationRow, OnboardingError>> + Send {
+        Onboarding::resend(self, actor, id)
+    }
+
+    fn accept_existing(
+        &self,
+        actor: &Actor,
+        session_id: &SecretValue,
+        link: &SecretValue,
+    ) -> impl Future<Output = Result<(), AcceptExistingError>> + Send {
+        Onboarding::accept_existing(self, actor, session_id, link)
     }
 }
