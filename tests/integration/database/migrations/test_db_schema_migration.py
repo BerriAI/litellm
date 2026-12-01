@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Final
@@ -8,7 +9,54 @@ from urllib.parse import urlsplit, urlunsplit
 import pytest
 from litellm_proxy_extras import sql_migrations
 from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout
-from litellm_proxy_extras.request_log_indexes import filter_request_log_index_diff
+
+from litellm.rust_bridge._native import migration_request_log_indexes
+
+_CREATE_INDEX_STATEMENT: Final = re.compile(
+    r'^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"(?P<index>[^"]+)"\s+ON\b',
+    re.IGNORECASE,
+)
+_DROP_INDEX_STATEMENT: Final = re.compile(
+    r'^\s*DROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(?:"[^"]+"\.)?"(?P<index>[^"]+)"\s*(?:CASCADE|RESTRICT)?\s*$',
+    re.IGNORECASE,
+)
+
+
+def _filter_request_log_index_diff(diff_sql: str) -> str:
+    """Remove creates of the indexes the migration job builds, and drops of the partial ones Prisma cannot declare."""
+    indexes: Final = migration_request_log_indexes()
+    names: Final = frozenset(name for _, name, _, _ in indexes)
+    partial_names: Final = frozenset(name for _, name, _, partial in indexes if partial)
+    kept: Final = tuple(
+        statement for statement in diff_sql.split(";") if not _changes_owned_index(statement, names, partial_names)
+    )
+    return ";".join(kept) if any(part.strip() for part in kept) else ""
+
+
+def _changes_owned_index(statement: str, names: frozenset[str], partial_names: frozenset[str]) -> bool:
+    sql: Final = "\n".join(line for line in statement.splitlines() if not line.lstrip().startswith("--"))
+    create: Final = _CREATE_INDEX_STATEMENT.match(sql)
+    drop: Final = _DROP_INDEX_STATEMENT.match(sql)
+    return (create is not None and create["index"] in names) or (drop is not None and drop["index"] in partial_names)
+
+
+@pytest.mark.parametrize(
+    ("diff", "drift"),
+    (
+        ('CREATE INDEX "LiteLLM_SpendLogs_litellm_call_id_idx" ON "LiteLLM_SpendLogs"("litellm_call_id");\n', ""),
+        ('DROP INDEX IF EXISTS "LiteLLM_EndUserTable_restricted_idx";', ""),
+        (
+            'ALTER TABLE "LiteLLM_BudgetTable" ADD COLUMN "updated_by" TEXT;'
+            'CREATE INDEX "LiteLLM_SpendLogs_session_id_idx" ON "LiteLLM_SpendLogs"("session_id");',
+            'ALTER TABLE "LiteLLM_BudgetTable" ADD COLUMN "updated_by" TEXT;',
+        ),
+        ('DROP INDEX "LiteLLM_SpendLogs_litellm_call_id_idx";', 'DROP INDEX "LiteLLM_SpendLogs_litellm_call_id_idx";'),
+        ('CREATE INDEX "LiteLLM_SpendLogs_end_user_idx" ON "LiteLLM_SpendLogs"("end_user");', None),
+    ),
+    ids=("job-index-create", "partial-index-drop", "other-drift-kept", "job-index-drop-kept", "other-index-kept"),
+)
+def test_only_the_migration_job_indexes_are_filtered_from_the_schema_diff(diff: str, drift: str | None) -> None:
+    assert _filter_request_log_index_diff(diff) == (diff if drift is None else drift)
 
 
 @pytest.mark.skipif(
@@ -46,7 +94,7 @@ def test_schema_migration_in_sync():
     )
 
     if diff.returncode == 2:
-        drift = filter_request_log_index_diff(diff.stdout)
+        drift = _filter_request_log_index_diff(diff.stdout)
         if drift.strip():
             pytest.fail(
                 "Schema changes detected that no migration captures. Run "

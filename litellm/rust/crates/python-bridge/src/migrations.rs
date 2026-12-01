@@ -6,7 +6,8 @@ use std::{future::Future, path::PathBuf, time::Duration};
 
 use litellm_db::ClientIdentity;
 use litellm_db_migrate::{
-    Error, IndexCheck, PrismaFolder, Resolution, SqlxConnector, Target, check_report, policy,
+    BuildSettings, Error, PrismaFolder, REQUEST_LOG_INDEXES, Resolution, SqlxConnector, Target,
+    policy,
 };
 use litellm_db_resolve::{Limits, Overlay, Rule, WRITER_URL};
 use litellm_env::ProcessEnvironment;
@@ -355,23 +356,85 @@ pub(crate) fn migration_dry_run(
     })
 }
 
-/// The refusal naming the rows whose entry would not fit `index` on `schema.table`, `None` when every row fits.
+/// The indexes the migration job builds after the migrations: `(table, name, definition, partial)` each, where the
+/// definition is what follows `ON <table>`.
 #[pyfunction]
-#[pyo3(signature = (database_url, direct_url, schema, table, index, columns, timeout, client_identity=None))]
-#[expect(clippy::too_many_arguments, reason = "one Python argument each")]
-pub(crate) fn migration_index_entries_report(
+pub(crate) fn migration_request_log_indexes() -> Vec<(&'static str, &'static str, String, bool)> {
+    REQUEST_LOG_INDEXES
+        .iter()
+        .map(|index| {
+            (
+                index.table,
+                index.name,
+                index.definition(),
+                index.predicate().is_some(),
+            )
+        })
+        .collect()
+}
+
+/// Builds the request-log indexes that are missing or invalid. Logs each failure instead of raising: whether every
+/// index is in place.
+#[pyfunction]
+#[pyo3(signature = (database_url, direct_url, data_check_timeout, client_identity=None))]
+pub(crate) fn migration_build_request_log_indexes(
     py: Python<'_>,
     database_url: String,
     direct_url: Option<String>,
-    schema: String,
-    table: String,
-    index: String,
-    columns: Vec<String>,
+    data_check_timeout: f64,
+    #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
+        ClientIdentity,
+    >,
+) -> PyResult<bool> {
+    let settings = BuildSettings::new(seconds(data_check_timeout)?);
+    let database = Database {
+        url: database_url,
+        direct_url,
+        client_identity,
+    };
+    run(py, async move {
+        let (connector, schema, _) = database.connect().await?;
+        Ok(litellm_db_migrate::build_all_request_log_indexes(&connector, &schema, settings).await)
+    })
+}
+
+/// Rebuilds the LiteLLM indexes an interrupted concurrent build left invalid. Logs each failure instead of raising:
+/// whether no invalid index remains.
+#[pyfunction]
+#[pyo3(signature = (database_url, direct_url, lock_timeout, client_identity=None))]
+pub(crate) fn migration_repair_invalid_indexes(
+    py: Python<'_>,
+    database_url: String,
+    direct_url: Option<String>,
+    lock_timeout: f64,
+    #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
+        ClientIdentity,
+    >,
+) -> PyResult<bool> {
+    let lock_timeout = seconds(lock_timeout)?;
+    let database = Database {
+        url: database_url,
+        direct_url,
+        client_identity,
+    };
+    run(py, async move {
+        let (connector, schema, _) = database.connect().await?;
+        Ok(litellm_db_migrate::repair_invalid_indexes(&connector, &schema, lock_timeout).await)
+    })
+}
+
+/// Sets REPLICA IDENTITY FULL on the LiteLLM tables. Logs a failure instead of raising: whether it applied.
+#[pyfunction]
+#[pyo3(signature = (database_url, direct_url, timeout, client_identity=None))]
+pub(crate) fn migration_apply_replica_identity_full(
+    py: Python<'_>,
+    database_url: String,
+    direct_url: Option<String>,
     timeout: f64,
     #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
         ClientIdentity,
     >,
-) -> PyResult<Option<String>> {
+) -> PyResult<bool> {
     let timeout = seconds(timeout)?;
     let database = Database {
         url: database_url,
@@ -379,17 +442,8 @@ pub(crate) fn migration_index_entries_report(
         client_identity,
     };
     run(py, async move {
-        let (connector, _, database_name) = database.connect().await?;
-        let check = IndexCheck {
-            schema: &schema,
-            table: &table,
-            index: &index,
-            columns: &columns,
-        };
-        litellm_db_migrate::check_index(&connector, &check, timeout)
-            .await
-            .map(|finding| finding.map(|finding| check_report(&check, &finding)))
-            .map_err(|error| Failure::Engine(error, Some(database_name)))
+        let (connector, schema, _) = database.connect().await?;
+        Ok(litellm_db_migrate::apply_replica_identity_full(&connector, &schema, timeout).await)
     })
 }
 

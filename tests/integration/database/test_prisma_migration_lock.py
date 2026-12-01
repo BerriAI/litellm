@@ -5,9 +5,11 @@ from typing import Final
 import psycopg
 import pytest
 from litellm_proxy_extras import sql_migrations
-from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY, PRISMA_ADVISORY_LOCK_KEY
 
 from tests.integration._support.database import scratch_database
+
+PRISMA_ADVISORY_LOCK_KEY: Final = 72707369
+MIGRATION_LOCK_KEY: Final = int.from_bytes(b"llm_mig2", "big")
 
 pytestmark = pytest.mark.skipif("DATABASE_URL" not in os.environ, reason="needs a live Postgres")
 

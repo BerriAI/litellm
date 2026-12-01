@@ -15,12 +15,14 @@ from uuid import uuid4
 import psycopg
 import pytest
 from litellm_proxy_extras import sql_migrations
-from litellm_proxy_extras.migration_lock import PRISMA_ADVISORY_LOCK_KEY, MigrationConnectionError, migration_lock
+from litellm_proxy_extras.migration_lock import MigrationConnectionError
 from psycopg import sql
 
 from tests.integration._support.client import eventually
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.tls import server_context, write_self_signed_cert
+
+PRISMA_LOCK_KEY: Final = 72707369
 
 
 def _url(base: str, *, user: str | None = None, password: str | None = None, **params: str) -> str:
@@ -308,7 +310,7 @@ def test_recovery_cannot_replay_sql_while_a_writer_that_lost_its_lock_is_still_r
             assert admin.execute(
                 "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND objid = %s "
                 "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND granted",
-                (PRISMA_ADVISORY_LOCK_KEY,),
+                (PRISMA_LOCK_KEY,),
             ).fetchall() == [(True,)]
             assert started is not None and isinstance(started[0], str)
             retry: Final = workers.submit(recover, started[0])
@@ -430,8 +432,7 @@ def test_concurrent_index_build_observes_new_history_under_repeatable_read(tmp_p
     url: Final = _url(database_url, options=r"-cdefault_transaction_isolation=repeatable\ read")
     _migration(tmp_path, "001_init", "CREATE TABLE events (id int)")
     _migration(tmp_path, "002_index", "CREATE INDEX CONCURRENTLY by_event ON events (id)")
-    with migration_lock(url):
-        assert sql_migrations.deploy(url, tmp_path, 5) == 2
+    assert sql_migrations.deploy(url, tmp_path, 5) == 2
     with psycopg.connect(database_url) as connection:
         assert connection.execute(
             "SELECT indisvalid FROM pg_index WHERE indexrelid = 'by_event'::regclass"

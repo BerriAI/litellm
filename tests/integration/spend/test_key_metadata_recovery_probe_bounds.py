@@ -5,7 +5,6 @@ from typing import Final
 
 import psycopg
 import pytest
-from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES
 from psycopg.types.json import Jsonb
 from pydantic import JsonValue
 
@@ -14,6 +13,7 @@ from litellm.constants import SPEND_LOG_KEY_METADATA_ROWS_PER_PROBE
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.spend_tracking.key_metadata_recovery import recover_key_metadata_from_spend_logs
 from litellm.proxy.utils import PrismaClient, ProxyLogging, hash_token
+from litellm.rust_bridge._native import migration_request_log_indexes
 from tests.integration._support.client import eventually
 from tests.integration._support.database import scratch_database, write_rows
 
@@ -28,8 +28,10 @@ _SPEND_LOGS_DDL: Final = """
     )
 """
 
-_API_KEY_START_TIME_INDEX: Final = next(
-    index for index in REQUEST_LOG_INDEXES if index.name == "LiteLLM_SpendLogs_api_key_startTime_idx"
+_API_KEY_START_TIME_DEFINITION: Final = next(
+    definition
+    for _, name, definition, _ in migration_request_log_indexes()
+    if name == "LiteLLM_SpendLogs_api_key_startTime_idx"
 )
 
 _STATS_SQL: Final = """
@@ -53,8 +55,8 @@ class _Settle:
 def _create_spend_logs_table(database_url: str) -> None:
     write_rows(_SPEND_LOGS_DDL, (), database_url=database_url)
     write_rows(
-        f'CREATE INDEX "{_API_KEY_START_TIME_INDEX.name}" ON "{_API_KEY_START_TIME_INDEX.table}" '  # pyright: ignore[reportArgumentType]  # DDL from the migration job index list
-        f"{_API_KEY_START_TIME_INDEX.definition}",
+        'CREATE INDEX "LiteLLM_SpendLogs_api_key_startTime_idx" ON "LiteLLM_SpendLogs" '  # pyright: ignore[reportArgumentType]  # DDL from the migration job index list
+        f"{_API_KEY_START_TIME_DEFINITION}",
         (),
         database_url=database_url,
     )

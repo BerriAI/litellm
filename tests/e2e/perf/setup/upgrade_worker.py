@@ -91,8 +91,10 @@ def wait_for_traffic(connection: psycopg.Connection[tuple[object, ...]], deadlin
 def main() -> int:
     assert os.environ.get("E2E_DATABASE_UPGRADE") == "1", "Only run against a disposable restored baseline"
     assert os.environ.get("DATABASE_PERF_CONFIRM_DISPOSABLE") == "1", "Disposable database confirmation required"
-    from litellm_proxy_extras import request_log_indexes
+    import litellm_proxy_extras
     from litellm_proxy_extras.utils import ProxyExtrasDBManager
+
+    from litellm.rust_bridge._native import migration_request_log_indexes
 
     with connect() as connection:
         _ = connection.execute("""CREATE TABLE "_LiteLLMPerfUpgrade" (
@@ -102,8 +104,8 @@ def main() -> int:
             UNION (SELECT request_id FROM "LiteLLM_SpendLogs" ORDER BY request_id DESC LIMIT 32)""").fetchall()
         ids: Final = tuple(row[0] for row in _STRINGS.validate_python(sample))
         assert ids, "Restored baseline has no spend logs"
-        names: Final = tuple(index.name for index in request_log_indexes.REQUEST_LOG_INDEXES)
-        migrations: Final = Path(request_log_indexes.__file__).parent / "migrations"
+        names: Final = tuple(name for _, name, _, _ in migration_request_log_indexes())
+        migrations: Final = Path(litellm_proxy_extras.__file__).parent / "migrations"
         initial: Final = UpgradeState(
             phase="schema",
             started_at=time.time(),

@@ -168,20 +168,33 @@ def dry_run(
         )
 
 
-def index_entries_report(
-    database_url: str, direct_url: str | None, schema: str, table: str, index: str, columns: tuple[str, ...]
-) -> str | None:
-    """Why existing rows would make building `index` fail, or None when every row's entry fits."""
+def build_request_log_indexes(database_url: str, direct_url: str | None) -> bool:
+    """Build the request-log indexes that are missing or invalid. Failures are logged, not raised: whether every
+    index is in place."""
     from litellm.rust_bridge import _native
 
     with _migration_errors():
-        return _native.migration_index_entries_report(
-            database_url,
-            direct_url,
-            schema,
-            table,
-            index,
-            columns,
-            migration_data_check_timeout(),
-            _client_identity(direct_url or database_url),
+        return _native.migration_build_request_log_indexes(
+            database_url, direct_url, migration_data_check_timeout(), _client_identity(direct_url or database_url)
+        )
+
+
+def repair_invalid_indexes(database_url: str, direct_url: str | None, lock_timeout: float) -> bool:
+    """Rebuild the indexes an interrupted concurrent build left invalid. Failures are logged, not raised: whether
+    no invalid index remains."""
+    from litellm.rust_bridge import _native
+
+    with _migration_errors():
+        return _native.migration_repair_invalid_indexes(
+            database_url, direct_url, lock_timeout, _client_identity(direct_url or database_url)
+        )
+
+
+def apply_replica_identity_full(database_url: str, direct_url: str | None, timeout: float) -> bool:
+    """Set REPLICA IDENTITY FULL on the LiteLLM tables. A failure is logged, not raised: whether it applied."""
+    from litellm.rust_bridge import _native
+
+    with _migration_errors():
+        return _native.migration_apply_replica_identity_full(
+            database_url, direct_url, timeout, _client_identity(direct_url or database_url)
         )
