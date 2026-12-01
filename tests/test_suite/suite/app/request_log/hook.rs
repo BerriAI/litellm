@@ -257,3 +257,72 @@ fn guardrail_runs_accumulate_and_a_block_keeps_every_body_out() {
     assert_eq!(records[0].0.guardrails.len(), 2, "both runs are in the record");
     assert!(!records[0].0.body_stored);
 }
+
+fn priced_item(total: &str) -> litellm_ports::billing::SettleItem {
+    use litellm_domain::billing::{BillingEvent, SettlementBasis};
+    use litellm_domain::cost::apply::CostBreakdown;
+    use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+    use litellm_domain::ids::{CatalogVersionId, DeploymentId, ModelGroupId, OperationId};
+    use litellm_domain::money::Money;
+    use litellm_domain::usage::Usage;
+    use litellm_domain::usage::detail::UsageDetail;
+    let group = ModelGroupId::new(Ulid::new());
+    litellm_ports::billing::SettleItem {
+        op: OperationId::new(Ulid::new()),
+        event: BillingEvent::Settle {
+            basis: SettlementBasis::Authoritative,
+        },
+        usage_detail: UsageDetail::Llm {
+            requested_group: group,
+            served_group: group,
+            deployment: DeploymentId::new(Ulid::new()),
+            provider: "openai".to_owned(),
+            captured_model: None,
+            usage: Usage::default(),
+            cache_hit: false,
+        },
+        cost: CostBreakdown {
+            total: Money::new(total.parse().expect("decimal")),
+            lines: Vec::new(),
+            price_missing: std::collections::BTreeSet::new(),
+            price_tier_fallback: std::collections::BTreeSet::new(),
+            price_version: PriceVersion {
+                catalog: CatalogVersionId::new(Ulid::new()),
+                overrides: OverridesRevision(0),
+            },
+        },
+        evidence: None,
+        meta: Default::default(),
+        free_quota: None,
+    }
+}
+
+#[test]
+fn a_response_cost_never_overrides_the_settlements_and_fills_in_only_when_nothing_settled() {
+    use litellm_app::request_log::ResponseFacts;
+    use litellm_domain::money::Money;
+    let money = |text: &str| Money::new(text.parse().expect("decimal"));
+    let sink = Arc::new(Recorder::default());
+    let hook = hook(sink.clone(), 20);
+
+    let settled = begin(&hook);
+    settled.note_settlement(&[priced_item("3")]);
+    settled.note_response(ResponseFacts {
+        deployment: None,
+        fallback: false,
+        cost: Some(money("7")),
+    });
+    settled.finish(end(200, Some(id()), false));
+
+    let unsettled = begin(&hook);
+    unsettled.note_response(ResponseFacts {
+        deployment: None,
+        fallback: false,
+        cost: Some(money("7")),
+    });
+    unsettled.finish(end(200, Some(id()), false));
+
+    let records = sink.0.lock().expect("records");
+    assert_eq!(records[0].0.cost_display, Some(money("3")), "the ledger's figure wins");
+    assert_eq!(records[1].0.cost_display, Some(money("7")), "without a settlement the response's figure shows");
+}

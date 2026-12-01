@@ -7,7 +7,7 @@ use std::time::Duration;
 use litellm_domain::admin::VisibleScope;
 use litellm_ports::request_log::{
     AnalyticsQuery, CacheRate, ClientActivity, ClientUser, DailyCount, DayWindow, ErrorReport,
-    GuardrailStat, Insight, LeakyKey, RequestGrouping, RequestLogError, StatusCount, ToolStat,
+    DailyCacheTokens, GuardrailStat, Insight, LeakyKey, RequestGrouping, RequestLogError, StatusCount, ToolStat,
     TopEntry,
 };
 use sqlx::PgPool;
@@ -534,6 +534,54 @@ impl AnalyticsQuery for PgAnalytics {
                 key_id: from_uuid(r.key_id),
                 cache_write_tokens: r.writes,
                 requests: r.requests,
+            })
+            .collect())
+    }
+
+    async fn prompt_caching(
+        &self,
+        scope: &VisibleScope,
+        w: DayWindow,
+    ) -> Result<Vec<DailyCacheTokens>, RequestLogError> {
+        let Some(s) = scope_params(scope) else {
+            return Ok(Vec::new());
+        };
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query!(
+            r#"SELECT (started_at AT TIME ZONE 'UTC')::date::text AS "day!",
+                      sum(sample_weight)::bigint AS "requests!",
+                      sum(sample_weight * COALESCE((usage_summary->>'input_uncached')::bigint, 0))::bigint AS "uncached!",
+                      sum(sample_weight * COALESCE((usage_summary->>'cache_read')::bigint, 0))::bigint AS "reads!",
+                      sum(sample_weight * (COALESCE((usage_summary->>'cache_write_5m')::bigint, 0)
+                          + COALESCE((usage_summary->>'cache_write_1h')::bigint, 0)
+                          + COALESCE((usage_summary->>'cache_write_12h')::bigint, 0)))::bigint AS "writes!"
+                 FROM request_logs
+                WHERE started_at >= ($1::text || ' 00:00:00+00')::timestamptz
+                  AND started_at < ($2::text || ' 00:00:00+00')::timestamptz
+                  AND usage_summary IS NOT NULL AND sample_weight > 0
+                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)
+                       OR (user_id = $7 AND team_id = ANY($8)))
+                GROUP BY 1 ORDER BY 1"#,
+            day(w.from),
+            day(w.to),
+            s.platform,
+            &s.orgs,
+            &s.teams,
+            &s.projects,
+            s.own_user,
+            &s.own_teams
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(query_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| DailyCacheTokens {
+                day: r.day,
+                requests: r.requests,
+                input_uncached_tokens: r.uncached,
+                cache_read_tokens: r.reads,
+                cache_write_tokens: r.writes,
             })
             .collect())
     }

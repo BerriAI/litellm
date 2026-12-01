@@ -4,7 +4,7 @@
 use http::{Method, StatusCode};
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{OrgId, TeamId, UserId};
-use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::ids::{from_uuid, to_uuid};
 use litellm_ports::tenancy::{NewMembership, NewOrg, NewTeam};
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -276,4 +276,168 @@ async fn analytics_money_comes_from_the_ledger_and_windows_are_bounded() {
     assert_eq!(leaky.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let requests = body_json(admin.get(&format!("/admin/v1/analytics/requests?{q}")).send(&rig.app).await).await;
     assert_eq!(requests["items"][0]["requests"], 4);
+}
+
+#[tokio::test]
+async fn each_documented_list_filter_selects_exactly_the_rows_that_match() {
+    let rig = AdminRig::new("rl_http_filters").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let admin = rig.admin_browser().await;
+    let uuid = || uuid::Uuid::new_v4();
+    let (org, team) = (to_uuid(base.org.ulid()), to_uuid(base.team.ulid()));
+    let (project, key, user, end_user, agent, group, deployment, guardrail, server) =
+        (uuid(), uuid(), uuid(), uuid(), uuid(), uuid(), uuid(), uuid(), uuid());
+    // (query parameter, value, the assignment that makes a row match it)
+    let cases: Vec<(&str, String, String)> = vec![
+        ("org_id", from_uuid(org).to_string(), format!("org_id = '{org}'")),
+        ("team_id", from_uuid(team).to_string(), format!("team_id = '{team}'")),
+        ("project_id", from_uuid(project).to_string(), format!("project_id = '{project}'")),
+        ("key_id", from_uuid(key).to_string(), format!("key_id = '{key}'")),
+        ("user_id", from_uuid(user).to_string(), format!("user_id = '{user}'")),
+        ("end_user_id", from_uuid(end_user).to_string(), format!("end_user_id = '{end_user}'")),
+        ("agent_id", from_uuid(agent).to_string(), format!("agent_id = '{agent}'")),
+        ("model_group_id", from_uuid(group).to_string(), format!("served_group_id = '{group}'")),
+        ("deployment_id", from_uuid(deployment).to_string(), format!("deployment_id = '{deployment}'")),
+        ("provider", "anthropic".to_owned(), "provider = 'anthropic'".to_owned()),
+        ("route_family", "messages".to_owned(), "route_family = 'messages'".to_owned()),
+        ("outcome", "upstream_error".to_owned(), "outcome = 'upstream_error'".to_owned()),
+        ("http_status", "502".to_owned(), "http_status = 502".to_owned()),
+        ("session_id", "session-xyz".to_owned(), "session_id = 'session-xyz'".to_owned()),
+        ("tag", "blue".to_owned(), "tags = ARRAY['blue','green']".to_owned()),
+        ("guardrail_id", from_uuid(guardrail).to_string(), format!("guardrail_ids = ARRAY['{guardrail}']::uuid[]")),
+        ("mcp_server_id", from_uuid(server).to_string(), format!("mcp_server_id = '{server}'")),
+        ("tool", "search_docs".to_owned(), "tool_name = 'search_docs'".to_owned()),
+        ("min_duration_ms", "500".to_owned(), "duration_ms = 900".to_owned()),
+        ("request_id_prefix", "req_AAAA".to_owned(), "duration_ms = 20".to_owned()),
+        ("trace_id", "0af7651916cd43dd8448eb211c80319c".to_owned(), "trace_id = '0af7651916cd43dd8448eb211c80319c'".to_owned()),
+    ];
+    assert_eq!(cases.len(), 21, "the 20 documented filters and the trace id");
+    for (param, value, assignment) in &cases {
+        let target = if *param == "request_id_prefix" {
+            format!("req_AAAA{}", Ulid::new())
+        } else {
+            format!("req_{}", Ulid::new())
+        };
+        for (id, set) in [(&target, assignment.as_str()), (&format!("req_{}", Ulid::new()), "duration_ms = 10")] {
+            sqlx::query(
+                "INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome) \
+                 VALUES ($1, now(), 'inference', 'chat', 'success')",
+            )
+            .bind(id)
+            .execute(&base.pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("UPDATE request_logs SET {set} WHERE request_id = $1"))
+                .bind(id)
+                .execute(&base.pool)
+                .await
+                .unwrap();
+        }
+        let page = body_json(
+            admin
+                .get(&format!("/admin/v1/request-logs?{}&{param}={value}", window()))
+                .send(&rig.app)
+                .await,
+        )
+        .await;
+        assert_eq!(ids(&page), vec![target], "filter {param}={value}");
+    }
+}
+
+async fn rollup_row(rig: &AdminRig, org: Option<OrgId>, team: Option<TeamId>, status: i16, requests: i64) {
+    sqlx::query!(
+        r#"INSERT INTO request_rollups (day, org_id, team_id, route_family, http_status, cache_hit, client_kind, requests, errors)
+           VALUES (current_date, $1, $2, 'chat', $3, false, 'curl', $4, 0)"#,
+        org.map(|o| to_uuid(o.ulid())),
+        team.map(|t| to_uuid(t.ulid())),
+        status,
+        requests
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+}
+
+fn total(report: &Value) -> i64 {
+    report["items"].as_array().unwrap().iter().map(|i| i["requests"].as_i64().unwrap()).sum()
+}
+
+#[tokio::test]
+async fn analytics_follow_the_scope_of_each_role_and_the_tenantless_bucket_is_platform_only() {
+    let rig = AdminRig::new("rl_http_analytics_scope").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let other = base.tenancy.create_org(&base.root, NewOrg { name: "other".into() }).await.unwrap();
+    let other_team = base
+        .tenancy
+        .create_team(&base.root, NewTeam { org: other, name: "t".into() })
+        .await
+        .unwrap();
+    rollup_row(&rig, Some(base.org), Some(base.team), 200, 4).await;
+    rollup_row(&rig, Some(other), Some(other_team), 200, 5).await;
+    // An authentication failure belongs to no tenant.
+    rollup_row(&rig, None, None, 401, 3).await;
+    let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
+    let (_, team_admin) = member_of(&rig, "ta@example.test", Role::TeamAdmin, base.org, Some(base.team)).await;
+    let (_, member) = member_of(&rig, "m@example.test", Role::Member, base.org, Some(base.team)).await;
+    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+    let uri = format!("/admin/v1/analytics/requests?from={today}&to={today}");
+    let admin = rig.admin_browser().await;
+    assert_eq!(total(&body_json(admin.get(&uri).send(&rig.app).await).await), 12, "the platform sees everything, tenantless included");
+    assert_eq!(total(&body_json(org_admin.get(&uri).send(&rig.app).await).await), 4, "an organization admin sees its organization");
+    assert_eq!(total(&body_json(team_admin.get(&uri).send(&rig.app).await).await), 4, "a team admin sees its team");
+    assert_eq!(member.get(&uri).send(&rig.app).await.status(), StatusCode::FORBIDDEN, "a member has no analytics");
+}
+
+#[tokio::test]
+async fn prompt_caching_reports_cache_tokens_per_day_weighted_by_the_sample() {
+    let rig = AdminRig::new("rl_http_prompt_caching").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let row = |weight: i32, at: &'static str, usage: Value| {
+        let pool = base.pool.clone();
+        let org = to_uuid(base.org.ulid());
+        async move {
+            sqlx::query!(
+                r#"INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome, org_id, usage_summary, sample_weight)
+                   VALUES ($1, now() - $2::text::interval, 'inference', 'chat', 'success', $3, $4, $5)"#,
+                format!("req_{}", Ulid::new()),
+                at,
+                org,
+                usage,
+                weight
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    row(1, "0 seconds", json!({"input_uncached": 10, "cache_read": 100, "cache_write_5m": 50})).await;
+    // A sampled success stands for three requests.
+    row(3, "1 second", json!({"input_uncached": 1, "cache_read": 0, "cache_write_1h": 7})).await;
+    // Outside the window of the request.
+    row(1, "5 days", json!({"input_uncached": 999, "cache_read": 999})).await;
+    let admin = rig.admin_browser().await;
+    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+    let report = body_json(
+        admin
+            .get(&format!("/admin/v1/analytics/prompt-caching?from={today}&to={today}"))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    let days = report["items"].as_array().unwrap();
+    assert_eq!(days.len(), 1);
+    let day = &days[0];
+    assert_eq!(day["day"], today.to_string());
+    assert_eq!(day["requests"], 4);
+    assert_eq!(day["input_uncached_tokens"], 13, "10 + 3 x 1");
+    assert_eq!(day["cache_read_tokens"], 100);
+    assert_eq!(day["cache_write_tokens"], 71, "50 + 3 x 7");
+    let wide = admin
+        .get(&format!("/admin/v1/analytics/prompt-caching?from={}&to={today}", today.checked_sub(jiff::Span::new().days(40)).unwrap()))
+        .send(&rig.app)
+        .await;
+    assert_eq!(wide.status(), StatusCode::UNPROCESSABLE_ENTITY, "the report reads detail rows, so the window is 31 days");
 }

@@ -452,3 +452,20 @@ fn cost_display_is_never_aggregated() {
         }
     }
 }
+
+#[test]
+fn retention_days_use_the_retention_cap_minimum() {
+    let layer = |days: u32| RetentionPolicy {
+        body_retention_days: days,
+        ..RetentionPolicy::default()
+    };
+    let (platform, org, team) = (layer(30), layer(14), layer(60));
+    let effective = RetentionPolicy::tighten(&platform, Some(&org), Some(&team));
+    assert_eq!(effective.body_retention_days, 14, "the smallest layer wins, a team cannot widen");
+    assert_eq!(RetentionPolicy::tighten(&platform, None, Some(&team)).body_retention_days, 30);
+    let limits = PatternLimits::default();
+    assert!(layer(14).validate(14, &limits).is_ok(), "the cap itself is allowed");
+    let above = layer(15).validate(14, &limits).expect_err("one day above the cap");
+    assert_eq!(above.path, "body_retention_days");
+    assert!(layer(0).validate(14, &limits).is_err(), "zero days is no retention, not unlimited");
+}

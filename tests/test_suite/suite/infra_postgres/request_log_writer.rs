@@ -350,3 +350,128 @@ async fn shutdown_flushes_rollups_then_details() {
     assert_eq!(n, 4);
     assert_eq!(r.metrics.shutdown.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn writer_transactions_run_with_synchronous_commit_off() {
+    let r = rig("rl_writer_sync_commit", 100, fast()).await;
+    // A trigger records the setting the writing transaction ran under, for details and rollups.
+    for statement in [
+        "CREATE TABLE commit_seen (source text NOT NULL, setting text NOT NULL)",
+        "CREATE FUNCTION note_commit() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN INSERT INTO commit_seen VALUES (TG_TABLE_NAME, current_setting('synchronous_commit')); RETURN NEW; END $$",
+        "CREATE TRIGGER seen_logs AFTER INSERT ON request_logs FOR EACH ROW EXECUTE FUNCTION note_commit()",
+        "CREATE TRIGGER seen_rollups AFTER INSERT OR UPDATE ON request_rollups FOR EACH ROW EXECUTE FUNCTION note_commit()",
+    ] {
+        sqlx::query(statement).execute(&r.pool).await.unwrap();
+    }
+    let session = sqlx::query_scalar::<_, String>("SELECT current_setting('synchronous_commit')")
+        .fetch_one(&r.pool)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        r.sink.try_record(record(Outcome::Success, 200), None);
+    }
+    wait_for(|| async {
+        let sources = sqlx::query_scalar::<_, String>("SELECT DISTINCT source FROM commit_seen ORDER BY 1")
+            .fetch_all(&r.pool)
+            .await
+            .unwrap();
+        sources.len() == 2
+    })
+    .await;
+    let settings = sqlx::query_scalar::<_, String>("SELECT DISTINCT setting FROM commit_seen")
+        .fetch_all(&r.pool)
+        .await
+        .unwrap();
+    assert_eq!(settings, vec!["off".to_owned()], "details and rollups commit asynchronously");
+    assert_ne!(session, "off", "the session default is not what made them fast");
+    r.stop.cancel();
+    r.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_logging_pool_is_separate_from_the_admission_pool() {
+    use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
+    use litellm_util::secret::SecretValue;
+    let db = TestDb::fresh("rl_separate_pool").unwrap();
+    let cfg = PoolsConfig {
+        url: SecretValue::new(db.url()),
+        read_replica_url: None,
+        sizes: PoolSizes {
+            auth: 1,
+            admission: 2,
+            admin: 1,
+            jobs: 1,
+            analytics: 1,
+            logging: 1,
+        },
+        acquire_timeout: Duration::from_millis(300),
+        analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
+        application_name: "litellm-test-logging-pool".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    };
+    let pools = PgPools::connect(&cfg).await.unwrap();
+    // The logging pool is exhausted by one held connection...
+    let held = pools.logging().acquire().await.unwrap();
+    assert!(
+        pools.logging().acquire().await.is_err(),
+        "a second writer connection waits and times out"
+    );
+    // ...and admission statements are not affected.
+    let one = sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(pools.admission()).await.unwrap();
+    assert_eq!(one, 1);
+    drop(held);
+    pools.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn analytics_and_log_queries_read_the_replica_when_one_is_configured() {
+    use litellm_domain::admin::VisibleScope;
+    use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+    use litellm_infra_postgres::request_log::PgAnalytics;
+    use litellm_ports::request_log::{AnalyticsQuery, DayWindow, RequestGrouping};
+    use litellm_test_suite::pg::test_pool_sizes;
+    use litellm_util::secret::SecretValue;
+    let (primary, replica) = (
+        TestDb::fresh("rl_replica_primary").unwrap(),
+        TestDb::fresh("rl_replica_standby").unwrap(),
+    );
+    // Only the replica holds the rollup row, so a read that reaches the primary sees nothing.
+    let replica_pool = replica.pool().await.unwrap();
+    sqlx::query!(
+        "INSERT INTO request_rollups (day, route_family, http_status, requests) VALUES (current_date, 'chat', 200, 9)"
+    )
+    .execute(&replica_pool)
+    .await
+    .unwrap();
+    let config = |read_replica_url: Option<SecretValue>| PoolsConfig {
+        url: SecretValue::new(primary.url()),
+        read_replica_url,
+        sizes: test_pool_sizes(),
+        acquire_timeout: Duration::from_secs(5),
+        analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
+        application_name: "litellm-test-replica".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    };
+    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+    let window = DayWindow {
+        from: today,
+        to: today.tomorrow().unwrap(),
+    };
+    let with_replica = PgPools::connect(&config(Some(SecretValue::new(replica.url())))).await.unwrap();
+    let rows = PgAnalytics::new(&with_replica, Duration::from_secs(5))
+        .requests(&VisibleScope::Platform, window, RequestGrouping::None)
+        .await
+        .unwrap();
+    assert_eq!(rows.iter().map(|r| r.requests).sum::<i64>(), 9, "the configured replica answered");
+    let without = PgPools::connect(&config(None)).await.unwrap();
+    let rows = PgAnalytics::new(&without, Duration::from_secs(5))
+        .requests(&VisibleScope::Platform, window, RequestGrouping::None)
+        .await
+        .unwrap();
+    assert!(rows.is_empty(), "without a replica the primary answers");
+    with_replica.close().await.unwrap();
+    without.close().await.unwrap();
+}

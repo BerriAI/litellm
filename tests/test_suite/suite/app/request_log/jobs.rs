@@ -349,3 +349,98 @@ async fn jobs_are_fenced_by_leader_epoch() {
     assert!(matches!(error, litellm_ports::jobs::JobError::Fenced { .. }), "{error:?}");
     assert_eq!(count(&r.pool, short).await, 1);
 }
+
+#[tokio::test]
+async fn erasure_nulls_the_key_of_a_key_the_subject_owns_and_keeps_other_keys() {
+    let r = rig("rl_jobs_erasure_keys").await;
+    let a = org(&r.pool, "a", None).await;
+    let team = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, 't')",
+        to_uuid(team),
+        to_uuid(a.ulid())
+    )
+    .execute(&r.pool)
+    .await
+    .unwrap();
+    let (subject, colleague) = (UserId::new(Ulid::new()), UserId::new(Ulid::new()));
+    for (user, mail) in [(subject, "s@example.test"), (colleague, "c@example.test")] {
+        sqlx::query!(
+            "INSERT INTO users (id, email) VALUES ($1, $2)",
+            to_uuid(user.ulid()),
+            mail
+        )
+        .execute(&r.pool)
+        .await
+        .unwrap();
+    }
+    let key_of = |owner: UserId, prefix: &'static str| {
+        let pool = r.pool.clone();
+        async move {
+            let id = Ulid::new();
+            sqlx::query!(
+                "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, state, owner_user_id, scopes, name, key_hash, key_prefix, issued_at) \
+                 VALUES ($1::uuid, $1::uuid, $2, $3, 'active', $4, '{inference}', 'k', sha256(convert_to($1::uuid::text, 'UTF8')), $5, now())",
+                uuid::Uuid::from_u128(id.0),
+                to_uuid(a.ulid()),
+                to_uuid(team),
+                to_uuid(owner.ulid()),
+                prefix
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let (own_key, other_key) = (key_of(subject, "ownkey00").await, key_of(colleague, "othkey00").await);
+    // One row names the subject only through the key it owns (a service call under that key),
+    // one belongs to the colleague and the colleague's key.
+    let through_key = log_row(&r.pool, Some(a), None, 0, false).await;
+    let colleague_row = log_row(&r.pool, Some(a), Some(colleague), 0, false).await;
+    for (id, key) in [(&through_key, own_key), (&colleague_row, other_key)] {
+        sqlx::query!(
+            "UPDATE request_logs SET key_id = $2 WHERE request_id = $1",
+            id,
+            uuid::Uuid::from_u128(key.0)
+        )
+        .execute(&r.pool)
+        .await
+        .unwrap();
+    }
+    let request = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO request_log_erasures (id, requested_by, org_id, user_id, state) VALUES ($1, 'tester', $2, $3, 'pending')",
+        to_uuid(request),
+        to_uuid(a.ulid()),
+        to_uuid(subject.ulid())
+    )
+    .execute(&r.pool)
+    .await
+    .unwrap();
+    let job = RequestLogErasure {
+        repo: PgRequestLogMaintenance::new(&r.pools),
+        ids: UlidGen,
+    };
+    let lease = lease(&r, &job).await;
+    job.run_once(&lease).await.unwrap();
+    job.run_once(&lease).await.unwrap();
+    let key_of_row = |id: String| {
+        let pool = r.pool.clone();
+        async move {
+            sqlx::query_scalar!(
+                r#"SELECT key_id FROM request_logs WHERE request_id = $1"#,
+                id
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(key_of_row(through_key).await, None, "the subject's own key is gone from the row");
+    assert_eq!(
+        key_of_row(colleague_row).await,
+        Some(uuid::Uuid::from_u128(other_key.0)),
+        "another user's key is untouched"
+    );
+}
