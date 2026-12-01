@@ -55,6 +55,7 @@ _IN_MEMORY_ONLY_CALLERS: Final = frozenset(
         "litellm/litellm_core_utils/prompt_templates/image_handling.py",
         "litellm/litellm_core_utils/specialty_caches/dynamic_logging_cache.py",
         "litellm/litellm_core_utils/specialty_caches/service_trace_id_cache.py",
+        "litellm/llms/anthropic/chat/handler.py",
         "litellm/llms/azure/common_utils.py",
         "litellm/llms/base_llm/auth/provider_oauth.py",
         "litellm/llms/bedrock/base_aws_llm.py",
