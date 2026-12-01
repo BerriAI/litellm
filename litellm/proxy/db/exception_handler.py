@@ -2,6 +2,7 @@ import asyncio
 import re
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from http import HTTPStatus
+from traceback import walk_tb
 from typing import Final, Protocol, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
@@ -833,3 +834,15 @@ def db_write_never_sent(e: Exception) -> bool:
         return False
     error_message: Final = str(e).lower()
     return any(phrase in error_message for phrase in _UNREACHABLE_PHRASES)
+
+
+def prisma_parser_failed_on_unreachable_database(error: Exception) -> bool:
+    if not isinstance(error, AttributeError):
+        return False
+    # prisma-client-py can crash decoding null meta after extracting the engine's P1001 code.
+    return any(
+        frame.f_code.co_name == "handle_response_errors"
+        and frame.f_globals.get("__name__") == "prisma.engine.utils"
+        and frame.f_locals.get("code") == _UNREACHABLE_PRISMA_CODE
+        for frame, _ in walk_tb(error.__traceback__)
+    )

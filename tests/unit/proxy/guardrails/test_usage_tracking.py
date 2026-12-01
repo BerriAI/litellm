@@ -219,14 +219,21 @@ async def test_transient_upsert_failure_is_retried_with_backoff_for_failed_rows_
 
 
 @pytest.mark.asyncio
-async def test_cancelled_retry_preserves_unlogged_counts_after_a_pool_timeout():
+@pytest.mark.parametrize("error_code", ["P2024", "P1001"])
+async def test_cancelled_retry_preserves_unlogged_counts_after_an_unsent_write(error_code: str):
+    from prisma.engine.utils import handle_response_errors
     from prisma.errors import DataError
 
+    error = {"user_facing_error": {"error_code": error_code, "message": "Database unavailable", "meta": None}}
+    if error_code == "P1001":
+        with pytest.raises(AttributeError) as malformed:
+            handle_response_errors(None, [error])
+        outage = malformed.value
+    else:
+        outage = DataError(data=error)
     pending = PendingRollups()
     down = _prisma()
-    down.db.litellm_dailyguardrailmetrics.upsert.side_effect = DataError(
-        data={"user_facing_error": {"error_code": "P2024"}, "error": "Timed out acquiring a connection"}
-    )
+    down.db.litellm_dailyguardrailmetrics.upsert.side_effect = outage
     await queue_unlogged_guardrail_metrics(
         [{"guardrail_id": "local-filter", "guardrail_status": "guardrail_intervened"}],
         datetime(2026, 8, 17, tzinfo=timezone.utc),

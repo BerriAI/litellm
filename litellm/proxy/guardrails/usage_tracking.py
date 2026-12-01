@@ -19,7 +19,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
 from litellm.litellm_core_utils.core_helpers import as_object_list, require_attributes
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import billed_guardrail_cost_by_unit
-from litellm.proxy.db.exception_handler import db_write_never_sent
+from litellm.proxy.db.exception_handler import db_write_never_sent, prisma_parser_failed_on_unreachable_database
 from litellm.proxy.db.spend_log_batching import spend_log_write_batches
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.prisma_protocols import TableActions
@@ -197,7 +197,7 @@ async def _retryable_upsert_outcomes(
             yield key, cancelled
             return
         except Exception as error:
-            if db_write_never_sent(error):
+            if db_write_never_sent(error) or prisma_parser_failed_on_unreachable_database(error):
                 yield key, error
             else:
                 verbose_proxy_logger.warning(
