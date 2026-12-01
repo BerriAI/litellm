@@ -1,11 +1,12 @@
 import os
+import re
 from pathlib import Path
 from typing import Final, cast
 
 import pytest
 
 import litellm
-from litellm.scripts.lint_config import format_finding, lint_file, main
+from litellm.proxy.lint_config import format_finding, lint_file, main
 
 VALID: Final = """\
 model_list:
@@ -110,6 +111,10 @@ def test_malformed_yaml_is_one_error_with_a_line(tmp_path: Path) -> None:
     assert findings[0].startswith("config.yaml:15: error: <root>: invalid YAML: "), findings[0]
 
 
+def test_yaml_alias_that_contains_itself_is_linted_instead_of_crashing(tmp_path: Path) -> None:
+    assert _lint(tmp_path, VALID + "loop: &loop [*loop]\n") == ["config.yaml:20: warning: loop: unknown key"]
+
+
 def test_unset_environment_variable_is_reported_unless_declared_in_config(tmp_path: Path) -> None:
     assert _lint(tmp_path, VALID, {"LITELLM_MASTER_KEY": "sk-test", "ANTHROPIC_API_KEY": "sk-test"}) == [
         "config.yaml:5: warning: model_list[0].litellm_params.api_key: environment variable OPENAI_API_KEY is not set"
@@ -155,6 +160,15 @@ def test_litellm_setting_under_general_settings_is_reported(tmp_path: Path) -> N
         "config.yaml:17: warning: general_settings.drop_params: "
         "not read from general_settings, move it to litellm_settings"
     ]
+
+
+def test_every_general_setting_the_rust_gateway_reads_is_known(tmp_path: Path) -> None:
+    settings: Final = Path(__file__).parents[3] / "litellm/rust/crates/config/src/settings.rs"
+    fields: Final = settings.read_text(encoding="utf-8").split("pub struct GeneralSettings {", 1)[1].split("\n}\n")[0]
+    keys: Final = [name for name in re.findall(r"pub (\w+):", fields) if name != "additional_fields"]
+    assert len(keys) > 50
+    findings: Final = _lint(tmp_path, "general_settings:\n" + "".join(f"  {key}: null\n" for key in keys))
+    assert [finding for finding in findings if ": unexpected value: " not in finding] == []
 
 
 def test_fallback_targets_that_are_not_a_list_are_an_error(tmp_path: Path) -> None:

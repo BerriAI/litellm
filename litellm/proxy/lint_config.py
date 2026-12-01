@@ -1,6 +1,6 @@
 """Lint a LiteLLM proxy config.yaml without starting the proxy.
 
-Usage: python -m litellm.scripts.lint_config path/to/config.yaml [--strict]
+Usage: python -m litellm.proxy.lint_config path/to/config.yaml [--strict] [--require-explicit-prices]
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import os
 import re
 import sys
 from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from functools import cache, reduce
 from pathlib import Path
@@ -25,17 +26,92 @@ from typing import Final, Literal, TypeAlias, get_args
 from unittest.mock import patch
 
 import yaml
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 
 PathKey: TypeAlias = "tuple[str | int, ...]"
 Severity: TypeAlias = Literal["error", "warning"]
 
+_OBJECT: Final = TypeAdapter(object)
 _MAPPING: Final = TypeAdapter(dict[str, object])
 _SEQUENCE: Final = TypeAdapter(list[object])
+_STRINGS: Final = TypeAdapter(tuple[str, ...])
+_OPTIONAL_NODE: Final[TypeAdapter[yaml.Node | None]] = TypeAdapter(
+    yaml.Node | None, config=ConfigDict(arbitrary_types_allowed=True)
+)
 _ENV_PREFIX: Final = "os.environ/"
 _TYPO_CUTOFF: Final = 0.8
 _FALLBACK_KEYS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 _MODEL_ENTRY_KEYS: Final = frozenset({"model_name", "litellm_params", "model_info"})
+_GATEWAY_GENERAL_SETTINGS: Final = frozenset(
+    {
+        "admission_queue_timeout_seconds",
+        "allow_client_side_credentials",
+        "allow_requests_on_db_unavailable",
+        "allow_user_auth",
+        "allowed_ips",
+        "allowed_routes",
+        "background_health_checks",
+        "cancel_on_disconnect",
+        "completion_model",
+        "coordination_redis",
+        "custom_auth",
+        "dangerously_permit_weak_or_unset_master_key",
+        "database_connect_timeout",
+        "database_connection_pool_limit",
+        "database_connection_pool_timeout",
+        "database_connection_timeout",
+        "database_disable_prepared_statements",
+        "database_idle_in_transaction_session_timeout",
+        "database_lock_timeout",
+        "database_max_idle_connection_lifetime",
+        "database_socket_timeout",
+        "database_statement_timeout",
+        "database_url",
+        "disable_budget_reservation",
+        "disable_error_logs",
+        "enable_jwt_auth",
+        "enable_oauth2_auth",
+        "enable_oauth2_proxy_auth",
+        "enable_public_model_hub",
+        "enforce_rbac",
+        "forward_client_headers_to_llm_api",
+        "global_max_parallel_requests",
+        "health_check_concurrency",
+        "health_check_interval",
+        "infer_model_from_keys",
+        "litellm_jwtauth",
+        "litellm_key_header_name",
+        "litellm_license",
+        "master_key",
+        "max_in_flight_requests_per_worker",
+        "max_parallel_requests",
+        "max_queued_requests_per_worker",
+        "max_request_size_mb",
+        "max_response_size_mb",
+        "maximum_spend_logs_retention_interval",
+        "maximum_spend_logs_retention_period",
+        "mcp_allowed_hosts",
+        "mcp_allowed_origins",
+        "pass_through_endpoints",
+        "plugins",
+        "proxy_batch_write_at",
+        "proxy_config_reload_interval_seconds",
+        "public_routes",
+        "required_customer_headers",
+        "role_permissions",
+        "store_model_in_db",
+        "store_prompts_in_spend_logs",
+        "token_rate_limit_type",
+        "tracing",
+        "use_x_forwarded_for",
+        "user_api_key_cache_max_size",
+        "user_api_key_cache_ttl",
+        "user_header_mappings",
+        "user_header_name",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -44,6 +120,38 @@ class Finding:
     path: PathKey
     message: str
     line: int | None = None
+
+
+class _MappingNodeItems(BaseModel):
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True, from_attributes=True)
+
+    value: tuple[tuple[yaml.Node, yaml.Node], ...]
+
+
+class _SequenceNodeItems(BaseModel):
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True, from_attributes=True)
+
+    value: tuple[yaml.Node, ...]
+
+
+class _NodeValue(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    value: object
+
+
+class _Arguments(argparse.Namespace):
+    config: Path
+    strict: bool
+    require_explicit_prices: bool
+
+
+def _yaml_value(text: str) -> object:
+    return _OBJECT.validate_python(yaml.safe_load(text))
+
+
+def _compose(text: str) -> yaml.Node | None:
+    return _OPTIONAL_NODE.validate_python(yaml.compose(text, Loader=yaml.SafeLoader))  # pyright: ignore[reportUnknownMemberType]  # PyYAML's stubs leave compose unannotated
 
 
 def _mapping(value: object) -> Mapping[str, object] | None:
@@ -66,9 +174,12 @@ def _dotted(path: PathKey) -> str:
 
 def _node_events(node: yaml.Node, path: PathKey) -> Iterator[tuple[PathKey, int] | Finding]:
     yield (path, node.start_mark.line + 1)
+    if len(path) >= DEFAULT_MAX_RECURSE_DEPTH:
+        return
     if isinstance(node, yaml.MappingNode):
-        keys: Final = tuple(str(key_node.value) for key_node, _ in node.value)
-        for index, (key_node, value_node) in enumerate(node.value):
+        items: Final = _MappingNodeItems.model_validate(node).value
+        keys: Final = tuple(str(_NodeValue.model_validate(key_node).value) for key_node, _ in items)
+        for index, (key_node, value_node) in enumerate(items):
             key = keys[index]
             line = key_node.start_mark.line + 1
             if key in keys[:index]:
@@ -76,7 +187,7 @@ def _node_events(node: yaml.Node, path: PathKey) -> Iterator[tuple[PathKey, int]
             yield ((*path, key), line)
             yield from itertools.islice(_node_events(value_node, (*path, key)), 1, None)
     elif isinstance(node, yaml.SequenceNode):
-        for index, item in enumerate(node.value):
+        for index, item in enumerate(_SequenceNodeItems.model_validate(node).value):
             yield from _node_events(item, (*path, index))
 
 
@@ -119,7 +230,7 @@ def _is_general_setting(key: str) -> bool:
     return (
         key in _known_general_settings()
         or key in _quoted_names("proxy/**/*.py", "router.py")
-        or key in _source_keys(r"pub (\w+):", "rust/crates/config/src/settings.rs")
+        or key in _GATEWAY_GENERAL_SETTINGS
     )
 
 
@@ -178,7 +289,7 @@ def _type_findings(model: type[BaseModel], section: Mapping[str, object], path: 
         model.model_validate({key: value for key, value in section.items() if key in model.model_fields})
     except ValidationError as error:
         for detail in error.errors():
-            value = detail["input"]
+            value = _OBJECT.validate_python(detail["input"])
             if isinstance(value, str) and value.startswith(_ENV_PREFIX):
                 continue
             yield Finding("warning", (*path, *detail["loc"]), f"unexpected value: {detail['msg']}")
@@ -187,6 +298,8 @@ def _type_findings(model: type[BaseModel], section: Mapping[str, object], path: 
 def _strings(value: object, path: PathKey) -> Iterator[tuple[PathKey, str]]:
     if isinstance(value, str):
         yield (path, value)
+        return
+    if len(path) >= DEFAULT_MAX_RECURSE_DEPTH:
         return
     as_mapping: Final = _mapping(value)
     if as_mapping is not None:
@@ -210,13 +323,18 @@ _SECRET_NAME: Final = re.compile(r"KEY|SECRET|TOKEN")
 _UNMAPPED_MODEL_KEYS: Final = ("input_cost_per_token", "output_cost_per_token", "max_input_tokens", "max_output_tokens")
 
 
+def _cost_map() -> Mapping[str, object]:
+    import litellm
+
+    return _MAPPING.validate_python(litellm.model_cost)  # pyright: ignore[reportUnknownMemberType]  # the cost map is untyped JSON, validated here
+
+
 @cache
 def _model_info_types() -> Mapping[str, frozenset[type]]:
-    import litellm
     from litellm.types.router import ModelInfo as RouterModelInfo
     from litellm.types.utils import ModelInfo
 
-    entries: Final = [entry for name, entry in litellm.model_cost.items() if name != "sample_spec"]
+    entries: Final = [_mapping(entry) or {} for name, entry in _cost_map().items() if name != "sample_spec"]
     names: Final = (
         frozenset(itertools.chain.from_iterable(entries))
         | frozenset(ModelInfo.__annotations__)
@@ -242,6 +360,38 @@ def _is_price_key(key: str) -> bool:
     return "cost" in key or "_multiplier" in key or key.endswith("_pricing")
 
 
+def _model_info_value_findings(key: str, value: object, seen: frozenset[type], path: PathKey) -> Iterator[Finding]:
+    from litellm.types.router import ModelInfo as RouterModelInfo
+
+    if isinstance(value, str) and value.startswith(_ENV_PREFIX):
+        return
+    if seen == frozenset({bool}) and key not in RouterModelInfo.model_fields:
+        if not isinstance(value, bool):
+            shown: Final = "null, remove the key to leave it unset" if value is None else repr(value)
+            yield Finding("warning", path, f"unexpected value: expected true or false, got {shown}")
+        return
+    if not seen or not seen <= {int, float} or value is None:
+        return
+    number: Final = _number(value, parse_text=key in RouterModelInfo.model_fields)
+    if number is None:
+        if key not in RouterModelInfo.model_fields:
+            yield Finding("warning", path, f"unexpected value: expected a number, got {value!r}")
+    elif isinstance(number, float) and not math.isfinite(number):
+        yield Finding("warning", path, f"unexpected value: must be a finite number, got {value!r}")
+    elif number < 0:
+        yield Finding("warning", path, f"unexpected value: must not be negative, got {value!r}")
+
+
+def _mapped_model(model: str) -> Mapping[str, object] | None:
+    from litellm.utils import get_model_info_helper
+
+    try:
+        key: Final = get_model_info_helper(model=model, catalog_only=True)["key"]
+    except Exception:  # noqa: BLE001  # get_model_info_helper raises a bare Exception for unmapped models
+        return None
+    return _mapping(_cost_map().get(key))
+
+
 def _model_info_findings(
     model: str,
     params: Mapping[str, object],
@@ -250,43 +400,20 @@ def _model_info_findings(
     *,
     require_explicit_prices: bool,
 ) -> Iterator[Finding]:
-    import litellm
     from litellm.types.router import ModelInfo as RouterModelInfo
     from litellm.types.utils import CustomPricingLiteLLMParams
-    from litellm.utils import get_model_info_helper
 
     info_path: Final = (*path, "model_info")
     types: Final = _model_info_types()
     yield from _unknown_keys(model_info, info_path, frozenset(types), only_typos=True)
     yield from _type_findings(RouterModelInfo, model_info, info_path)
     for key, value in model_info.items():
-        seen: Final = types.get(key, frozenset())
-        if isinstance(value, str) and value.startswith(_ENV_PREFIX):
-            continue
-        if seen == {bool} and key not in RouterModelInfo.model_fields:
-            if not isinstance(value, bool):
-                shown = "null, remove the key to leave it unset" if value is None else repr(value)
-                yield Finding("warning", (*info_path, key), f"unexpected value: expected true or false, got {shown}")
-            continue
-        if not seen or not seen <= {int, float} or value is None:
-            continue
-        number: Final = _number(value, parse_text=key in RouterModelInfo.model_fields)
-        if number is None:
-            if key not in RouterModelInfo.model_fields:
-                yield Finding("warning", (*info_path, key), f"unexpected value: expected a number, got {value!r}")
-        elif isinstance(number, float) and not math.isfinite(number):
-            yield Finding("warning", (*info_path, key), f"unexpected value: must be a finite number, got {value!r}")
-        elif number < 0:
-            yield Finding("warning", (*info_path, key), f"unexpected value: must not be negative, got {value!r}")
+        yield from _model_info_value_findings(key, value, types.get(key, frozenset()), (*info_path, key))
     base_model: Final = model_info.get("base_model")
     lookup: Final = base_model if isinstance(base_model, str) and base_model else model
     if "*" in lookup:
         return
-    mapped: Mapping[str, object] | None
-    try:
-        mapped = litellm.model_cost.get(get_model_info_helper(model=lookup, catalog_only=True)["key"])
-    except Exception:  # noqa: BLE001  # get_model_info_helper raises a bare Exception for unmapped models
-        mapped = None
+    mapped: Final = _mapped_model(lookup)
     if mapped is None:
         missing: Final = [
             key
@@ -332,7 +459,7 @@ _PROVIDER_LOGINS: Final = {
         ("openai_identity_token_file", "OPENAI_IDENTITY_TOKEN_FILE"),
     ),
 }
-_LOGIN_PARAMS: Final = frozenset(param for login in _PROVIDER_LOGINS.values() for param, _ in login)
+_LOGIN_PARAMS: Final = frozenset(param for param, _ in itertools.chain.from_iterable(_PROVIDER_LOGINS.values()))
 
 
 def _with_declared(environ: Mapping[str, str], item: tuple[object, object]) -> Mapping[str, str]:
@@ -352,12 +479,22 @@ def _provider_model(params: Mapping[str, object], model: str) -> str:
     return f"{provider}/{model}"
 
 
+def _supplied_another_way(
+    name: str, names: Sequence[str], set_params: AbstractSet[str], *, has_other_auth: bool
+) -> bool:
+    if not set_params.isdisjoint(names):
+        return True
+    if has_other_auth and _SECRET_NAME.search(name):
+        return True
+    return name.endswith("_TOKEN") and "api_key" in set_params
+
+
 def _credential_findings(
     model: str, params: Mapping[str, object], path: PathKey, environ: Mapping[str, str]
 ) -> Iterator[Finding]:
-    import litellm
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
     from litellm.types.router import GenericLiteLLMParams
+    from litellm.utils import validate_environment  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict
 
     if declared_authenticating_provider(model) is not None or params.get("litellm_credential_name") is not None:
         return
@@ -367,9 +504,11 @@ def _credential_findings(
 
     with patch.dict(os.environ, {name: value for name, value in environ.items() if value}, clear=True):
         try:
-            required: Final[list[str]] = litellm.validate_environment(
-                model=model, api_key=given("api_key"), api_base=given("api_base"), api_version=given("api_version")
-            )["missing_keys"]
+            required: Final = _STRINGS.validate_python(
+                validate_environment(
+                    model=model, api_key=given("api_key"), api_base=given("api_base"), api_version=given("api_version")
+                )["missing_keys"]
+            )
         except Exception:  # noqa: BLE001  # an unrecognized provider has no known requirements
             return
     missing: Final = [name for name in required if not environ.get(name)]
@@ -384,15 +523,11 @@ def _credential_findings(
         for name, login in _PROVIDER_LOGINS.items()
     )
     for name in missing:
-        setting: Final = name.lower().partition("_")[2]
-        names: Final = [field for field in fields if setting in (field, field.partition("_")[2])]
-        if (
-            set_params.intersection(names)
-            or (has_other_auth and _SECRET_NAME.search(name))
-            or (name.endswith("_TOKEN") and "api_key" in set_params)
-        ):
+        setting = name.lower().partition("_")[2]
+        names = [field for field in fields if setting in (field, field.partition("_")[2])]
+        if _supplied_another_way(name, names, set_params, has_other_auth=has_other_auth):
             continue
-        hint: Final = f" or litellm_params.{names[0]}" if names else ""
+        hint = f" or litellm_params.{names[0]}" if names else ""
         yield Finding("warning", path, f"{model} needs {name} in the environment{hint}")
 
 
@@ -430,7 +565,7 @@ def _model_list_findings(
         if not isinstance(model, str) or not model:
             yield Finding("error", (*path, "litellm_params"), "missing model")
             continue
-        provider_model: Final = _provider_model(params, model)
+        provider_model = _provider_model(params, model)
         yield from _credential_findings(provider_model, params, (*path, "litellm_params"), environ)
         if entry.get("model_info") is None:
             model_info: Mapping[str, object] = {}
@@ -500,7 +635,7 @@ def _section_findings(config: Mapping[str, object], known_models: frozenset[str]
 
     litellm_settings: Final = parsed.get("litellm_settings")
     if litellm_settings is not None:
-        candidates = _known_litellm_settings()
+        candidates: Final = _known_litellm_settings()
         for key in litellm_settings:
             if not _is_litellm_setting(key):
                 yield Finding("warning", ("litellm_settings", key), f"unknown key{_suggestion(key, candidates)}")
@@ -508,7 +643,7 @@ def _section_findings(config: Mapping[str, object], known_models: frozenset[str]
 
     general_settings: Final = parsed.get("general_settings")
     if general_settings is not None:
-        general_candidates = _known_general_settings()
+        general_candidates: Final = _known_general_settings()
         for key in general_settings:
             if key not in general_candidates and _is_module_setting(key):
                 yield Finding(
@@ -524,9 +659,9 @@ def _section_findings(config: Mapping[str, object], known_models: frozenset[str]
     if router_settings is not None:
         yield from _unknown_keys(router_settings, ("router_settings",), _known_router_settings())
         yield from _type_findings(UpdateRouterConfig, router_settings, ("router_settings",))
-        strategy = router_settings.get("routing_strategy")
+        strategy: Final = router_settings.get("routing_strategy")
         if isinstance(strategy, str) and strategy not in _known_routing_strategies():
-            hint = _suggestion(strategy, _known_routing_strategies())
+            hint: Final = _suggestion(strategy, _known_routing_strategies())
             yield Finding("error", ("router_settings", "routing_strategy"), f'unknown strategy "{strategy}"{hint}')
         yield from _fallback_findings(router_settings, ("router_settings",), known_models)
 
@@ -569,13 +704,13 @@ def _included_files(pending: tuple[tuple[str, str], ...], seen: frozenset[str], 
     location: Final = resolve_include_file_path(entry, declared_in, root)
     if location in seen:
         return _included_files(pending[1:], seen, root)
-    included: Final = _mapping(yaml.safe_load(Path(location).read_text(encoding="utf-8"))) or {}
+    included: Final = _mapping(_yaml_value(Path(location).read_text(encoding="utf-8"))) or {}
     nested: Final = tuple((nested_entry, location) for nested_entry in include_entries(included))
     return (location, *_included_files((*pending[1:], *nested), seen | {location}, root))
 
 
 def _included_duplicates(location: str, line: int | None) -> Iterator[Finding]:
-    node: Final = yaml.compose(Path(location).read_text(encoding="utf-8"), Loader=yaml.SafeLoader)
+    node: Final = _compose(Path(location).read_text(encoding="utf-8"))
     for event in _node_events(node, ()) if node is not None else ():
         if isinstance(event, Finding):
             yield Finding(
@@ -591,8 +726,8 @@ def lint_file(
 ) -> tuple[Finding, ...]:
     try:
         text: Final = config_path.read_text(encoding="utf-8")
-        root_node: Final = yaml.compose(text, Loader=yaml.SafeLoader)
-        loaded: Final[object] = yaml.safe_load(text)
+        root_node: Final = _compose(text)
+        loaded: Final = _yaml_value(text)
     except OSError as error:
         return (Finding("error", (), f"cannot read file: {error.strerror}"),)
     except yaml.MarkedYAMLError as error:
@@ -631,11 +766,15 @@ def lint_file(
 
 
 def _included_items(location: str) -> tuple[tuple[str, object], ...]:
-    return tuple((_mapping(yaml.safe_load(Path(location).read_text(encoding="utf-8"))) or {}).items())
+    return tuple((_mapping(_yaml_value(Path(location).read_text(encoding="utf-8"))) or {}).items())
+
+
+def _is_from_include(path: PathKey, lines: Mapping[PathKey, int], replaced: frozenset[str]) -> bool:
+    return bool(path) and (path not in lines or path[0] in replaced)
 
 
 def _located(found: Finding, lines: Mapping[PathKey, int], replaced: frozenset[str], has_includes: bool) -> Finding:
-    if has_includes and found.path and (found.path not in lines or found.path[0] in replaced):
+    if has_includes and _is_from_include(found.path, lines, replaced):
         return Finding(found.severity, found.path, f"{found.message} (in an included file)", lines.get(("include",)))
     return Finding(found.severity, found.path, found.message, _nearest_line(found.path, lines))
 
@@ -658,7 +797,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Exit 1 when a model leaves out a price that LiteLLM's model cost map has for it",
     )
-    args: Final = parser.parse_args(argv)
+    args: Final = parser.parse_args(argv, namespace=_Arguments())
     config_path: Final[Path] = args.config
     strict: Final[bool] = args.strict
     require_explicit_prices: Final[bool] = args.require_explicit_prices

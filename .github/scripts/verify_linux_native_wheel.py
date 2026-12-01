@@ -15,6 +15,7 @@ from typing import Final, Protocol
 EXPECTED_PYTHON_TAG: Final = "cp310"
 EXPECTED_ABI_TAG: Final = "abi3"
 EXPECTED_PLATFORM_TAG: Final = "linux_x86_64"
+REQUIRED_MEMBERS: Final = ("litellm/proxy/lint_config.py",)
 
 
 class CommandRunner(Protocol):
@@ -144,6 +145,8 @@ def main(
             )
             or any(part.endswith(".dSYM") for part in PurePosixPath(member.filename).parts)
         )
+        member_names: Final = frozenset(member.filename for member in wheel_members)
+        missing_members: Final = tuple(member for member in REQUIRED_MEMBERS if member not in member_names)
         native_member: Final = native_members[0]
         uncompressed_wheel_size: Final = sum(member.file_size for member in wheel_members)
         native_path: Final = wheel.parent / "native" / Path(native_member.filename).name
@@ -248,6 +251,7 @@ def main(
         (f"Native extension does not exceed {native_size_limit / 1_000_000:.0f} MB", native_size_within_limit),
         ("Tokenizer vocabularies are not duplicated in the native extension", not duplicated_vocabularies),
         ("Wheel contents are valid", not unexpected_members),
+        ("Required package files are present", not missing_members),
     )
 
     verified_report: Final = size_report + "\n".join(
@@ -295,6 +299,7 @@ def main(
                 f"{native_member.file_size / 1_000_000:.2f} MB",
             ),
             (bool(unexpected_members), f"wheel contains unexpected build artifacts: {', '.join(unexpected_members)}"),
+            (bool(missing_members), f"wheel is missing required files: {', '.join(missing_members)}"),
         )
         if failed
     )

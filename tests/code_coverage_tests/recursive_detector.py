@@ -122,6 +122,9 @@ IGNORE_FUNCTIONS = [
     "_context_chain",  # router_rust core: max depth set (_LONGEST_CONTEXT_CHAIN links of __context__).
     "_schema_rejection",  # cohere v2 response_format schema check: max depth set (_SCHEMA_DEPTH_CHECKED); returns a rejection at the cap.
     "_without_token_data",  # guardrail fingerprint: max depth set (DEFAULT_MAX_RECURSE_DEPTH); hashes the subtree as is at the cap.
+    "_node_events",  # config linter: max depth set (DEFAULT_MAX_RECURSE_DEPTH), which also stops a YAML alias that contains itself.
+    "_strings",  # config linter: max depth set (DEFAULT_MAX_RECURSE_DEPTH), which also stops a YAML alias that contains itself.
+    "_included_files",  # config linter: one call per include entry, each file read once, the list resolve_includes already walked.
 ]
 
 
