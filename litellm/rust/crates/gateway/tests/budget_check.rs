@@ -1,7 +1,8 @@
-//! A key's own budget, served in Rust while `general_settings.disable_budget_reservation` is on:
-//! `admit` admits the key, and the read-time check refuses a call over its budget with Python's
-//! budget error before anything reaches the provider. A served call charges the key the cost its
-//! route settled, thinking and web search included, so the key's own calls spend it past its budget,
+//! A key's own budget, served in Rust: `admit` admits the key, the read-time check refuses a call
+//! over its budget with Python's budget error before anything reaches the provider, and with the
+//! budget reservation on a call whose hold would take the key over its budget is refused too, and
+//! a call that fails gives its hold back. A served call charges the key the cost its route
+//! settled, thinking and web search included, so the key's own calls spend it past its budget,
 //! and so does a streamed call its client drops or its provider cuts short, as Python charges it. A
 //! call to a model the route cannot price goes to Python, which prices it. Beside Python, a web
 //! search needs a search price whoever calls.
@@ -31,7 +32,7 @@ const UNKNOWN: &str = "anthropic/claude-unlisted-9";
 const NO_SEARCH_PRICE: &str = "anthropic/claude-haiku-4-5-20251001";
 
 /// Who answered a request: Python, over the reason `admit` gave, or the Rust app.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Outcome {
     Python(String),
     Rust(u16, String),
@@ -322,15 +323,211 @@ async fn a_call_requiring_python_pricing_goes_to_python(
     );
 }
 
-#[rstest]
-#[case::under_its_budget(json!({"max_budget": 10.0, "spend": 9.5}))]
-#[case::over_its_budget(json!({"max_budget": 10.0, "spend": 12.5}))]
+/// With the reservation on, a call holds what it may cost against the key's budget before it
+/// runs, up to what is left of it. A call made while that hold takes the rest is refused with
+/// Python's budget error before anything reaches the provider, and once the first call settles at
+/// what it cost, the next is served.
 #[tokio::test(flavor = "multi_thread")]
-async fn with_the_reservation_on_a_key_with_a_budget_goes_to_python(#[case] columns: Value) {
+async fn with_the_reservation_on_a_call_in_flight_holds_the_rest_of_the_budget() {
+    let gateway = Gateway::start(
+        json!({"max_budget": 10.0, "spend": 9.99}),
+        PRICED,
+        json!({"input_tokens": 1, "output_tokens": 1}),
+        false,
+    )
+    .await;
+    gateway.upstream.reset().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({
+                    "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+                    "content": text(), "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                }))
+                .set_delay(std::time::Duration::from_millis(500)),
+        )
+        .mount(&gateway.upstream)
+        .await;
+    let large = json!({"max_tokens": 64000});
+
+    let in_flight = gateway.send_with(large.clone());
+    let behind = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        gateway.send_with(large.clone()).await
+    };
+    let (first, second) = tokio::join!(in_flight, behind);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let after = gateway.send_with(large.clone()).await;
+    let sent = gateway.close().await;
+
     assert_eq!(
-        outcome_of(columns, PRICED, false).await,
-        (Outcome::Python("credential".to_owned()), 0)
+        (refusal(&first), refusal(&second), refusal(&after), sent),
+        (
+            Some((200, None)),
+            Some((422, Some("budget_exceeded".to_owned()))),
+            Some((200, None)),
+            2
+        )
     );
+}
+
+/// A served call settles its hold at what it cost, so the key's next calls are held against its
+/// spend alone, not against the holds of the calls before them.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_the_reservation_on_a_served_call_gives_its_hold_back() {
+    let gateway = Gateway::start(
+        json!({"max_budget": 10.0, "spend": 9.99}),
+        PRICED,
+        json!({"input_tokens": 1, "output_tokens": 1}),
+        false,
+    )
+    .await;
+    let mut answers = Vec::new();
+    for _ in 0..20 {
+        answers.push(refusal(
+            &gateway.send_with(json!({"max_tokens": 1000})).await,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let sent = gateway.close().await;
+
+    assert_eq!((answers, sent), (vec![Some((200, None)); 20], 20));
+}
+
+/// A call its provider fails is released to nothing, as Python's failure hook releases it, so the
+/// prompt it sent is not charged to the key. Each call's prompt costs more than the key has left,
+/// so a failed call settled at its input cost would take the key over its budget and refuse the
+/// next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_the_reservation_on_a_call_the_provider_fails_gives_its_whole_hold_back() {
+    let gateway = Gateway::start(
+        json!({"max_budget": 10.0, "spend": 9.9999}),
+        PRICED,
+        json!({"input_tokens": 1, "output_tokens": 1}),
+        false,
+    )
+    .await;
+    gateway.upstream.reset().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "refused upstream"}
+        })))
+        .mount(&gateway.upstream)
+        .await;
+    let long_prompt = json!({
+        "max_tokens": 1000,
+        "messages": [{"role": "user", "content": "hello ".repeat(3000)}],
+    });
+    let mut statuses = Vec::new();
+    for _ in 0..3 {
+        statuses
+            .push(refusal(&gateway.send_with(long_prompt.clone()).await).map(|(status, _)| status));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let sent = gateway.close().await;
+
+    assert_eq!((statuses, sent), (vec![Some(400); 3], 3));
+}
+
+/// Sends a call with `extra` and leaves it once it reached the provider, before its answer.
+async fn leave_before_the_answer(gateway: &Gateway, extra: Value) {
+    let received = || async { gateway.upstream.received_requests().await.unwrap().len() };
+    let before = received().await;
+    tokio::select! {
+        answered = gateway.send_with(extra) => {
+            panic!("answered before the client left: {answered:?}")
+        }
+        () = async {
+            while received().await == before {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
+}
+
+/// A provider that answers its first `calls` calls slowly, reporting `usage`, and the others at
+/// once, reporting no tokens.
+async fn answers_slowly(gateway: &Gateway, calls: u64, usage: Value) {
+    let answer = |usage: Value| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+            "content": text(), "stop_reason": "end_turn", "usage": usage
+        }))
+    };
+    gateway.upstream.reset().await;
+    Mock::given(method("POST"))
+        .respond_with(answer(usage).set_delay(std::time::Duration::from_secs(1)))
+        .up_to_n_times(calls)
+        .mount(&gateway.upstream)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(answer(json!({"input_tokens": 0, "output_tokens": 0})))
+        .mount(&gateway.upstream)
+        .await;
+}
+
+/// A call its client leaves before the provider answers holds its budget while it runs on, as in
+/// Python, and once it is charged what it cost the rest of its hold is given back.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_the_reservation_on_a_call_its_client_leaves_holds_its_budget_until_it_ends() {
+    let usage = json!({"input_tokens": 1, "output_tokens": 1});
+    let gateway = Gateway::start(
+        json!({"max_budget": 10.0, "spend": 9.99}),
+        PRICED,
+        usage.clone(),
+        false,
+    )
+    .await;
+    answers_slowly(&gateway, 1, usage).await;
+    let large = json!({"max_tokens": 64000});
+
+    leave_before_the_answer(&gateway, large.clone()).await;
+    let while_it_runs = gateway.send_with(large.clone()).await;
+    let mut once_it_ended = while_it_runs.clone();
+    for _ in 0..250 {
+        if matches!(once_it_ended, Outcome::Rust(200, _)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        once_it_ended = gateway.send_with(large.clone()).await;
+    }
+    gateway.close().await;
+
+    assert!(
+        matches!(while_it_runs, Outcome::Rust(422, _)),
+        "{while_it_runs:?}"
+    );
+    assert!(
+        matches!(once_it_ended, Outcome::Rust(200, _)),
+        "{once_it_ended:?}"
+    );
+}
+
+/// Two calls whose clients leave before the answer spend a budget of one and a half answers, so
+/// a client that gives up early cannot spend past it.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_the_reservation_on_calls_their_clients_leave_spend_the_keys_budget() {
+    let usage = json!({"input_tokens": INPUT_TOKENS, "output_tokens": CUT_TEXT_TOKENS});
+    let budget = 1.5 * whole_response_cost();
+    let gateway = Gateway::start(
+        json!({"max_budget": budget, "spend": 0.0}),
+        PRICED,
+        usage.clone(),
+        false,
+    )
+    .await;
+    answers_slowly(&gateway, 2, usage).await;
+
+    for _ in 0..2 {
+        leave_before_the_answer(&gateway, json!({})).await;
+    }
+    let spent = 2.0 * whole_response_cost();
+    let charged = spend_once_charged(&gateway, &json!({}), None, spent).await;
+    gateway.close().await;
+
+    assert!((charged - spent).abs() < 1e-12, "{charged} is not {spent}");
 }
 
 /// The calls a gateway serves before it answers one any other way, and that answer. The spend log

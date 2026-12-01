@@ -50,6 +50,19 @@ impl TryFrom<BudgetPlanCounter> for PlannedCounter {
     }
 }
 
+impl From<&PlannedCounter> for BudgetPlanCounter {
+    fn from(counter: &PlannedCounter) -> Self {
+        Self {
+            counter_key: Some(counter.counter_key.clone()),
+            max_budget: Some(counter.max_budget),
+            fallback_spend: Some(counter.fallback_spend),
+            entity_type: Some(counter.entity_type.clone()),
+            entity_id: Some(counter.entity_id.clone()),
+            spend_log_entity_id: counter.spend_log_entity_id.clone(),
+        }
+    }
+}
+
 impl TryFrom<BudgetPlan> for Plan {
     type Error = MissingMember;
 

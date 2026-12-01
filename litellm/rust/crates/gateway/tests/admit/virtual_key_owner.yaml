@@ -1,6 +1,6 @@
 # A virtual key that names a user has that owner read in Rust. An owner whose row holds only
 # what describes it, or that has no row, is served, and the Rust spend log charges the owner. An
-# owner with a budget goes to Python while the budget reservation is on. An owner that holds a
+# owner with a budget is served, its call's hold reserved in Rust. An owner that holds a
 # limit goes to Python over that column, and one whose metadata holds anything but SCIM's flag
 # needs Python.
 config:
@@ -40,9 +40,7 @@ requests:
   - name: a key whose owner has a budget
     headers: {authorization: Bearer sk-capped}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: settings
-    over: general_settings.disable_budget_reservation
+    expect: rust
 
   - name: a key whose owner has a rate limit
     headers: {authorization: Bearer sk-limited}
