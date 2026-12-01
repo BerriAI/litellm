@@ -387,7 +387,7 @@ def test_transform_search_response_with_no_topic_says_so_and_returns_nothing():
     response = _config().transform_search_response(_resp({"results": [], "no_topic": True}), logging_obj=Mock())
     assert response.results == []
     assert response.provider_metadata == {
-        "note": "No topic fits this question, so no source was asked and nothing was charged."
+        "note": "Nothing answered this question, so there are no results and nothing was charged."
     }
 
 

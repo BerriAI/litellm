@@ -57,7 +57,7 @@ _CITE_SOURCES: Final = (
     "every later one in this chat, not only the first. End the answer with a Sources list: one line per result used, in that form: "
     "its title as a link to its page, then its site and its date when it has one. Never a bare link or a bare title."
 )
-_NO_TOPIC_NOTE: Final = "No topic fits this question, so no source was asked and nothing was charged."
+_NO_TOPIC_NOTE: Final = "Nothing answered this question, so there are no results and nothing was charged."
 # Why a page was not read, by the reason Grounder gives in `unread`, in the Hermes plugin's words.
 _UNREAD_NOTES: Final = MappingProxyType(
     {
@@ -242,7 +242,7 @@ class GrounderSearchConfig(BaseSearchConfig):
         - extras on each SearchResult: topic, source and licence (the credit its source asks for) when it has them,
           its position from 1, and fetched ("during this search", the day the provider fetched it, or "not given")
         - SearchResponse.provider_metadata: the topics asked, their notes, served_by (how Grounder served the search
-          and who answered) and cite_sources (how to cite the results); a question no topic fits has no results and a note
+          and who answered) and cite_sources (how to cite the results); a search nothing answers has no results and a note
 
         Order is preserved as received. A body that does not match the documented schema raises an
         attributed error rather than being reported as a successful empty search.
