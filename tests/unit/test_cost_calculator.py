@@ -2392,7 +2392,8 @@ def _priced_test_reranker(_local_model_cost_map: None, monkeypatch: pytest.Monke
         ({"input_cost_per_query": 0.002, "input_cost_per_token": None}, 0.002),
         ({"input_cost_per_token": 0.00005}, 42 * 0.00005),
         ({"input_cost_per_query": 0.002, "input_cost_per_token": 0.00005}, 42 * 0.00005),
-        ({"input_cost_per_query": 0.002, "input_cost_per_token": 0.0}, 0.0),
+        ({"input_cost_per_query": 0.002, "input_cost_per_token": 0.0}, 0.002),
+        ({"input_cost_per_query": 0.0, "input_cost_per_token": 0.0}, 0.0),
     ],
 )
 def test_hosted_vllm_rerank_cost_preserves_configured_pricing_mode(
