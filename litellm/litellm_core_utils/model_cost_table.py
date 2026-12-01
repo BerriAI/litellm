@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Mapping
@@ -192,49 +193,59 @@ class VersionCached(Generic[P, R]):
     __slots__ = ("_call", "cache_clear", "cache_info")
 
     def __init__(self, function: Callable[P, R | FailedLookup[R]]) -> None:
-        lasting: Final = OrderedDict[Hashable, _Kept[R]]()
-        failures: Final = OrderedDict[Hashable, _Failure[R]]()
+        lasting: Final = OrderedDict[Hashable, _Kept[R]]()  # mutable-ok: the cache itself, changed under ``lock``
+        failures: Final = OrderedDict[Hashable, _Failure[R]]()  # mutable-ok: the cache itself, changed under ``lock``
         counts: Final = _Hits()
+        lock: Final = threading.Lock()
+
+        def kept_value(key: Hashable) -> _Kept[R] | None:
+            with lock:
+                kept: Final = lasting.get(key)
+                if kept is not None and (kept.epoch is None or kept.epoch == pricing_epoch()):
+                    counts.hits += 1
+                    lasting.move_to_end(key)
+                    return kept
+                recent: Final = failures.get(key)
+                if recent is not None and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS:
+                    return _Kept(recent.value, None)
+                counts.misses += 1
+                return None
 
         def call(*args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
             key: Final = (model_cost_version(), args, tuple(sorted(kwargs.items())))
-            kept: Final = lasting.get(key)
-            if kept is not None and kept.epoch is None:
-                counts.hits += 1
-                lasting.move_to_end(key)
+            kept: Final = kept_value(key)
+            if kept is not None:
+                if kept.epoch is not None:
+                    _SCHEDULED_READS.record()
                 return kept.value
-            if kept is not None and kept.epoch == pricing_epoch():
-                counts.hits += 1
-                lasting.move_to_end(key)
-                _SCHEDULED_READS.record()
-                return kept.value
-            recent: Final = failures.get(key)
-            if recent is not None and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS:
-                return recent.value
-            counts.misses += 1
             epoch: Final = pricing_epoch()
             reads_before: Final = _SCHEDULED_READS.count
             result: Final = function(*args, **kwargs)
             if isinstance(result, FailedLookup):
                 failure: Final[_Failure[R]] = _Failure(result.value, time.monotonic())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # isinstance loses the FailedLookup parameter
-                failures.pop(key, None)
-                failures[key] = failure
-                if len(failures) > DEFAULT_MAX_LRU_CACHE_SIZE:
-                    failures.popitem(last=False)
+                with lock:
+                    failures.pop(key, None)
+                    failures[key] = failure
+                    if len(failures) > DEFAULT_MAX_LRU_CACHE_SIZE:
+                        failures.popitem(last=False)
                 return failure.value
-            lasting.pop(key, None)
-            lasting[key] = _Kept(result, epoch if _SCHEDULED_READS.count != reads_before else None)
-            if len(lasting) > DEFAULT_MAX_LRU_CACHE_SIZE:
-                lasting.popitem(last=False)
+            scheduled: Final = _SCHEDULED_READS.count != reads_before
+            with lock:
+                lasting.pop(key, None)
+                lasting[key] = _Kept(result, epoch if scheduled else None)
+                if len(lasting) > DEFAULT_MAX_LRU_CACHE_SIZE:
+                    lasting.popitem(last=False)
             return result
 
         def cache_clear() -> None:
-            lasting.clear()
-            failures.clear()
-            counts.hits = counts.misses = 0
+            with lock:
+                lasting.clear()
+                failures.clear()
+                counts.hits = counts.misses = 0
 
         def cache_info() -> CacheInfo:
-            return CacheInfo(counts.hits, counts.misses, DEFAULT_MAX_LRU_CACHE_SIZE, len(lasting))
+            with lock:
+                return CacheInfo(counts.hits, counts.misses, DEFAULT_MAX_LRU_CACHE_SIZE, len(lasting))
 
         self._call: Final = call
         self.cache_clear: Final = cache_clear
