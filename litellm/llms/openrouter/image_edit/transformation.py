@@ -418,3 +418,180 @@ class OpenRouterImageEditConfig(BaseImageEditConfig):
             image.seek(current_pos)
             return data
         raise ValueError("Unsupported image type for OpenRouter image edit.")
+
+
+class OpenRouterImagesAPIImageEditConfig(BaseImageEditConfig):
+    """
+    Configuration for OpenRouter dedicated image-only models using POST /api/v1/images
+    with `input_references` for image-to-image / editing requests.
+    """
+
+    def get_supported_openai_params(self, model: str) -> list[str]:
+        return ["size", "quality", "n", "response_format", "background"]
+
+    def map_openai_params(
+        self,
+        image_edit_optional_params: ImageEditOptionalRequestParams,
+        model: str,
+        drop_params: bool,
+    ) -> dict[str, object]:
+        supported_params: Final = self.get_supported_openai_params(model)
+        mapped_params: Final[dict[str, object]] = {}
+        for key, value in image_edit_optional_params.items():
+            if key in supported_params and value is not None:
+                mapped_params[key] = value
+        return mapped_params
+
+    def validate_environment(
+        self,
+        headers: dict[str, object],
+        model: str,
+        api_key: str | None = None,
+        litellm_params: dict[str, object] | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, object]:
+        api_key = api_key or litellm.api_key or get_secret_str("OPENROUTER_API_KEY")
+        if not api_key:
+            raise ValueError("OPENROUTER_API_KEY is not set")
+        headers.update({"Authorization": f"Bearer {api_key}"})
+        return headers
+
+    def use_multipart_form_data(self) -> bool:
+        return False
+
+    def get_complete_url(
+        self,
+        model: str,
+        api_base: str | None,
+        litellm_params: dict[str, object],
+    ) -> str:
+        base_url: Final = api_base or get_secret_str("OPENROUTER_API_BASE") or "https://openrouter.ai/api/v1"
+        return ensure_api_route(base_url, "images")
+
+    def transform_image_edit_request(
+        self,
+        model: str,
+        prompt: str | None,
+        image: FileTypes | Sequence[FileTypes | None] | None,
+        image_edit_optional_request_params: Mapping[str, object],
+        litellm_params: GenericLiteLLMParams,
+        headers: dict[str, object],
+    ) -> tuple[dict[str, object], RequestFiles]:
+        request_body: Final[dict[str, object]] = {"model": model}
+        if prompt is not None:
+            request_body["prompt"] = prompt
+
+        if image is not None:
+            images: Final = (
+                image
+                if isinstance(image, Sequence) and not isinstance(image, (bytes, bytearray, str, tuple))
+                else [image]
+            )
+            input_references: Final[list[dict[str, object]]] = []
+            for img in images:
+                if img is None:
+                    continue
+                if isinstance(img, str) and (
+                    img.startswith(("http://", "https://", "data:"))
+                ):
+                    url_value = img
+                else:
+                    mime_type = ImageEditRequestUtils.get_image_content_type(img)
+                    image_bytes = self._read_image_bytes(img)
+                    b64_data = base64.b64encode(image_bytes).decode("utf-8")
+                    url_value = f"data:{mime_type};base64,{b64_data}"
+                input_references.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": url_value},
+                    }
+                )
+            if input_references:
+                request_body["input_references"] = input_references
+
+        for key, value in image_edit_optional_request_params.items():
+            if key not in ("model", "prompt", "image"):
+                request_body[key] = value
+
+        empty_files: Final = cast(RequestFiles, [])
+        return request_body, empty_files
+
+    def transform_image_edit_response(
+        self,
+        model: str,
+        raw_response: httpx.Response,
+        logging_obj: LiteLLMLoggingObj,
+    ) -> ImageResponse:
+        try:
+            response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
+        except ValueError as e:
+            raise OpenRouterException(
+                message=f"Error parsing OpenRouter response: {e}",
+                status_code=raw_response.status_code,
+                headers=raw_response.headers,
+            )
+
+        model_response: Final = ImageResponse()
+        model_response.data = []
+
+        if not isinstance(response_json, Mapping):
+            raise OpenRouterException(
+                message="Invalid response format from OpenRouter images endpoint",
+                status_code=500,
+                headers={},
+            )
+
+        data_items = response_json.get("data", [])
+        if isinstance(data_items, list):
+            for item in data_items:
+                if not isinstance(item, Mapping):
+                    continue
+                b64_json = item.get("b64_json") if isinstance(item.get("b64_json"), str) else None
+                url = item.get("url") if isinstance(item.get("url"), str) else None
+                revised_prompt = (
+                    item.get("revised_prompt") if isinstance(item.get("revised_prompt"), str) else None
+                )
+                if b64_json or url:
+                    model_response.data.append(
+                        ImageObject(
+                            b64_json=b64_json,
+                            url=url,
+                            revised_prompt=revised_prompt,
+                        )
+                    )
+
+        usage_data = response_json.get("usage")
+        if isinstance(usage_data, Mapping):
+            cost = usage_data.get("cost")
+            if isinstance(cost, (int, float)):
+                if not hasattr(model_response, "_hidden_params"):
+                    model_response.hidden_params = {}
+                additional_headers: Final = cast(
+                    dict[str, object], model_response.hidden_params.setdefault("additional_headers", {})
+                )
+                additional_headers["llm_provider-x-litellm-response-cost"] = float(cost)
+
+        model_response.hidden_params["model"] = response_json.get("model", model)
+        return model_response
+
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+    ) -> BaseLLMException:
+        return OpenRouterException(
+            message=error_message,
+            status_code=status_code,
+            headers=headers,
+        )
+
+    def _read_image_bytes(self, image: object) -> bytes:
+        if isinstance(image, tuple) and len(image) >= 2:
+            return self._read_image_bytes(image[1])
+        if isinstance(image, bytes):
+            return image
+        if isinstance(image, (BytesIO, BufferedReader)):
+            current_pos = image.tell()
+            image.seek(0)
+            data = image.read()
+            image.seek(current_pos)
+            return data
+        raise ValueError("Unsupported image type for OpenRouter image edit.")

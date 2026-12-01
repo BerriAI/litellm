@@ -4,11 +4,10 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
-
+from litellm.llms.openrouter.common_utils import OpenRouterException
 from litellm.llms.openrouter.image_generation.transformation import (
     OpenRouterImageGenerationConfig,
 )
-from litellm.llms.openrouter.common_utils import OpenRouterException
 from litellm.types.utils import ImageResponse
 
 
@@ -663,3 +662,202 @@ def test_transform_image_generation_response_wraps_malformed_payloads_without_ec
     )
     assert "input_value" not in message
     assert exc_info.value.status_code == 500
+
+
+class TestOpenRouterDedicatedImagesAPIRouting:
+    def test_routing_selects_dedicated_images_endpoint_for_image_only_models(self):
+        from litellm.llms.openrouter.image_generation import (
+            OpenRouterImageGenerationConfig,
+            OpenRouterImagesAPIGenerationConfig,
+            get_openrouter_image_generation_config,
+        )
+
+        dedicated = get_openrouter_image_generation_config("openai/gpt-image-2.6-sunburst")
+        assert isinstance(dedicated, OpenRouterImagesAPIGenerationConfig)
+        assert (
+            dedicated.get_complete_url(
+                api_base="https://openrouter.ai/api/v1",
+                api_key="test_key",
+                model="openai/gpt-image-2.6-sunburst",
+                optional_params={},
+                litellm_params={},
+            )
+            == "https://openrouter.ai/api/v1/images"
+        )
+
+        chat_img = get_openrouter_image_generation_config("google/gemini-2.5-flash-image")
+        assert isinstance(chat_img, OpenRouterImageGenerationConfig)
+        assert (
+            chat_img.get_complete_url(
+                api_base="https://openrouter.ai/api/v1",
+                api_key="test_key",
+                model="google/gemini-2.5-flash-image",
+                optional_params={},
+                litellm_params={},
+            )
+            == "https://openrouter.ai/api/v1/chat/completions"
+        )
+
+    def test_dedicated_images_request_and_response_transformation(self):
+        from litellm.llms.openrouter.image_generation.transformation import (
+            OpenRouterImagesAPIGenerationConfig,
+        )
+
+        cfg = OpenRouterImagesAPIGenerationConfig()
+        req = cfg.transform_image_generation_request(
+            model="openai/gpt-image-2.6-sunburst",
+            prompt="A small red cabin beside a lake",
+            optional_params={"n": 1, "size": "1024x1024"},
+            litellm_params={},
+            headers={},
+        )
+        assert req == {
+            "model": "openai/gpt-image-2.6-sunburst",
+            "prompt": "A small red cabin beside a lake",
+            "n": 1,
+            "size": "1024x1024",
+        }
+        assert "messages" not in req
+
+        raw = httpx.Response(
+            200,
+            json={
+                "data": [{"b64_json": "iVBORw0KGgoAAAANS", "revised_prompt": "A cabin"}],
+                "usage": {"cost": 0.04},
+                "model": "openai/gpt-image-2.6-sunburst",
+            },
+        )
+        res = cfg.transform_image_generation_response(
+            model="openai/gpt-image-2.6-sunburst",
+            raw_response=raw,
+            model_response=ImageResponse(data=[]),
+            logging_obj=MagicMock(),
+            request_data=req,
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+        assert len(res.data) == 1
+        assert res.data[0].b64_json == "iVBORw0KGgoAAAANS"
+        assert res.data[0].revised_prompt == "A cabin"
+        assert (
+            res._hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"]
+            == 0.04
+        )
+
+
+class TestOpenRouterAllDedicatedImageModelsAndEdit:
+    @pytest.mark.parametrize(
+        "model_name",
+        [
+            "openai/gpt-image-2.6-sunburst",
+            "recraft/recraft-v3",
+            "recraft/recraft-v4",
+            "qwen/qwen-image",
+            "krea/krea-flux",
+            "black-forest-labs/flux.2-pro",
+            "bytedance-seed/seedream-4.5",
+            "google/imagen-4.0-generate-001",
+        ],
+    )
+    def test_all_dedicated_image_families_route_to_images_endpoint(self, model_name: str):
+        from litellm.llms.openrouter.image_edit import (
+            OpenRouterImagesAPIImageEditConfig,
+            get_openrouter_image_edit_config,
+        )
+        from litellm.llms.openrouter.image_generation import (
+            OpenRouterImagesAPIGenerationConfig,
+            get_openrouter_image_generation_config,
+        )
+
+        gen_cfg = get_openrouter_image_generation_config(model_name)
+        assert isinstance(gen_cfg, OpenRouterImagesAPIGenerationConfig)
+        assert gen_cfg.get_complete_url(None, None, model_name, {}, {}) == "https://openrouter.ai/api/v1/images"
+
+        edit_cfg = get_openrouter_image_edit_config(model_name)
+        assert isinstance(edit_cfg, OpenRouterImagesAPIImageEditConfig)
+        assert edit_cfg.get_complete_url(model_name, None, {}) == "https://openrouter.ai/api/v1/images"
+
+    @pytest.mark.parametrize(
+        "chat_image_model",
+        [
+            "google/gemini-2.5-flash-image",
+            "google/gemini-3-pro-image-preview",
+            "google/gemini-nano-banana-2.1",
+            "openai/gpt-5-image",
+            "openai/gpt-5.4-image-2",
+            "openrouter/auto",
+        ],
+    )
+    def test_multimodal_chat_image_models_stay_on_chat_completions(self, chat_image_model: str):
+        from litellm.llms.openrouter.image_edit import (
+            OpenRouterImageEditConfig,
+            get_openrouter_image_edit_config,
+        )
+        from litellm.llms.openrouter.image_generation import (
+            OpenRouterImageGenerationConfig,
+            get_openrouter_image_generation_config,
+        )
+
+        gen_cfg = get_openrouter_image_generation_config(chat_image_model)
+        assert isinstance(gen_cfg, OpenRouterImageGenerationConfig)
+        assert (
+            gen_cfg.get_complete_url(None, None, chat_image_model, {}, {})
+            == "https://openrouter.ai/api/v1/chat/completions"
+        )
+
+        edit_cfg = get_openrouter_image_edit_config(chat_image_model)
+        assert isinstance(edit_cfg, OpenRouterImageEditConfig)
+        assert edit_cfg.get_complete_url(chat_image_model, None, {}) == "https://openrouter.ai/api/v1/chat/completions"
+
+    def test_dedicated_image_edit_request_uses_input_references_and_parses_response(self):
+        from litellm.llms.openrouter.image_edit import OpenRouterImagesAPIImageEditConfig
+
+        cfg = OpenRouterImagesAPIImageEditConfig()
+        body, files = cfg.transform_image_edit_request(
+            model="bytedance-seed/seedream-4.5",
+            prompt="Make the sky sunset orange",
+            image=b"fake-png-bytes",
+            image_edit_optional_request_params={"size": "1024x1024"},
+            litellm_params=MagicMock(),
+            headers={},
+        )
+        assert files == []
+        assert body["model"] == "bytedance-seed/seedream-4.5"
+        assert body["prompt"] == "Make the sky sunset orange"
+        assert "image" not in body
+        refs = body["input_references"]
+        assert isinstance(refs, list) and len(refs) == 1
+        assert refs[0]["type"] == "image_url"
+        assert str(refs[0]["image_url"]["url"]).startswith("data:image/png;base64,")
+        assert body["size"] == "1024x1024"
+
+        mock_resp = MagicMock(spec=httpx.Response)
+        mock_resp.json.return_value = {
+            "model": "bytedance-seed/seedream-4.5",
+            "data": [{"b64_json": "editedBase64==", "revised_prompt": "Orange sunset sky"}],
+            "usage": {"cost": 0.04},
+        }
+        parsed = cfg.transform_image_edit_response("bytedance-seed/seedream-4.5", mock_resp, MagicMock())
+        assert isinstance(parsed, ImageResponse)
+        assert len(parsed.data) == 1
+        assert parsed.data[0].b64_json == "editedBase64=="
+        assert parsed.data[0].revised_prompt == "Orange sunset sky"
+        assert parsed.hidden_params["additional_headers"]["llm_provider-x-litellm-response-cost"] == 0.04
+
+    def test_dedicated_image_edit_multiple_images_input_references(self):
+        from litellm.llms.openrouter.image_edit import OpenRouterImagesAPIImageEditConfig
+
+        cfg = OpenRouterImagesAPIImageEditConfig()
+        body, _ = cfg.transform_image_edit_request(
+            model="openai/gpt-image-1",
+            prompt="Combine both reference images",
+            image=[b"img-1", "https://example.com/ref2.png"],
+            image_edit_optional_request_params={},
+            litellm_params=MagicMock(),
+            headers={},
+        )
+        refs = body["input_references"]
+        assert isinstance(refs, list) and len(refs) == 2
+        assert str(refs[0]["image_url"]["url"]).startswith("data:image/png;base64,")
+        assert refs[1] == {"type": "image_url", "image_url": {"url": "https://example.com/ref2.png"}}

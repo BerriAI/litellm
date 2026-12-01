@@ -427,3 +427,201 @@ class OpenRouterImageGenerationConfig(BaseImageGenerationConfig):
             status_code=status_code,
             headers=headers,
         )
+
+
+_OPENROUTER_CHAT_IMAGE_PREFIXES: Final[tuple[str, ...]] = (
+    "google/gemini-2.5-flash-image",
+    "google/gemini-3-pro-image",
+    "google/gemini-3.1-flash-image",
+    "google/gemini-3.1-flash-lite-image",
+    "google/gemini-nano-banana",
+    "openai/gpt-5-image",
+    "openai/gpt-5.4-image",
+    "openrouter/auto",
+)
+
+
+def is_openrouter_dedicated_image_model(model: str) -> bool:
+    """
+    Return True when an OpenRouter model uses the dedicated /api/v1/images
+    endpoint rather than /api/v1/chat/completions.
+
+    OpenRouter routes multimodal text+image models (e.g. Gemini image models,
+    GPT-5 image models, openrouter/auto) through /chat/completions, while all
+    dedicated image-only models (gpt-image-*, flux*, imagen*, seedream*,
+    recraft/*, qwen/qwen-image*, krea/*, etc.) use /images.
+    """
+    normalized = model.strip().lower()
+    if normalized.startswith("openrouter/openrouter/") or normalized.startswith("openrouter/") and not normalized.startswith("openrouter/auto"):
+        normalized = normalized.removeprefix("openrouter/")
+
+    if any(
+        normalized == prefix or normalized.startswith(prefix)
+        for prefix in _OPENROUTER_CHAT_IMAGE_PREFIXES
+    ):
+        return False
+
+    cost_info = litellm.model_cost.get(f"openrouter/{normalized}") or litellm.model_cost.get(normalized)
+    if isinstance(cost_info, Mapping):
+        mode = cost_info.get("mode")
+        if mode == "image_generation":
+            return True
+        if mode == "chat":
+            return False
+
+    return True
+
+
+class OpenRouterImagesAPIGenerationConfig(BaseImageGenerationConfig):
+    """
+    Configuration for OpenRouter image-only models using the dedicated `/images` endpoint.
+    """
+
+    def get_supported_openai_params(self, model: str) -> list[OpenAIImageGenerationOptionalParams]:
+        return [
+            "size",
+            "quality",
+            "n",
+            "response_format",
+            "style",
+            "user",
+        ]
+
+    def map_openai_params(
+        self,
+        non_default_params: dict,
+        optional_params: dict,
+        model: str,
+        drop_params: bool,
+    ) -> dict:
+        supported_params: Final = self.get_supported_openai_params(model)
+        for key, value in non_default_params.items():
+            if key in supported_params or not drop_params:
+                optional_params[key] = value
+        return optional_params
+
+    def get_complete_url(
+        self,
+        api_base: str | None,
+        api_key: str | None,
+        model: str,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        stream: bool | None = None,
+    ) -> str:
+        if api_base:
+            return ensure_api_route(api_base, "images")
+        return "https://openrouter.ai/api/v1/images"
+
+    def validate_environment(
+        self,
+        headers: dict[str, object],
+        model: str,
+        messages: list[AllMessageValues],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, object]:
+        api_key = api_key or litellm.api_key or get_secret_str("OPENROUTER_API_KEY")
+        headers.update({"Authorization": f"Bearer {api_key}"})
+        return headers
+
+    def transform_image_generation_request(
+        self,
+        model: str,
+        prompt: str,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
+        request_body: Final[dict[str, object]] = {
+            "model": model,
+            "prompt": prompt,
+        }
+        for key, value in optional_params.items():
+            if key not in ("model", "prompt"):
+                request_body[key] = value
+        return request_body
+
+    def transform_image_generation_response(
+        self,
+        model: str,
+        raw_response: httpx.Response,
+        model_response: ImageResponse,
+        logging_obj: LiteLLMLoggingObj,
+        request_data: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        encoding: "Tokenizer | None",
+        api_key: str | None = None,
+        json_mode: bool | None = None,
+    ) -> ImageResponse:
+        try:
+            response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
+        except ValueError as e:
+            raise OpenRouterException(
+                message=f"Error parsing OpenRouter response: {e}",
+                status_code=raw_response.status_code,
+                headers=raw_response.headers,
+            )
+
+        if not model_response.data:
+            model_response.data = []
+
+        try:
+            response_object: Final = _JSON_DICT.validate_python(response_json)
+            data_items: Final = _JSON_OBJECTS.validate_python(response_object.get("data", []))
+
+            for item in data_items:
+                b64_raw = item.get("b64_json")
+                url_raw = item.get("url")
+                revised_raw = item.get("revised_prompt")
+
+                b64_json = _STR.validate_python(b64_raw) if b64_raw is not None else None
+                url = _STR.validate_python(url_raw) if url_raw is not None else None
+                revised_prompt = _STR.validate_python(revised_raw) if revised_raw is not None else None
+
+                if b64_json or url:
+                    model_response.data.append(
+                        ImageObject(
+                            b64_json=b64_json,
+                            url=url,
+                            revised_prompt=revised_prompt,
+                        )
+                    )
+
+            usage_data = response_object.get("usage")
+            if isinstance(usage_data, Mapping):
+                cost = usage_data.get("cost")
+                if isinstance(cost, (int, float)):
+                    if not hasattr(model_response, HIDDEN_PARAMS_ATTR):
+                        set_hidden_params(model_response, {})
+                    hidden_params: Final = cast(
+                        dict[str, object], getattr(model_response, HIDDEN_PARAMS_ATTR)
+                    )
+                    if "additional_headers" not in hidden_params:
+                        hidden_params["additional_headers"] = {}
+                    additional_headers: Final = cast(
+                        dict[str, object], hidden_params["additional_headers"]
+                    )
+                    additional_headers["llm_provider-x-litellm-response-cost"] = float(cost)
+
+            model_response.hidden_params["model"] = response_object.get("model", model)
+            return model_response
+
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
+            raise OpenRouterException(
+                message=f"Error transforming OpenRouter image generation response: {e}",
+                status_code=500,
+                headers={},
+            )
+
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+    ) -> BaseLLMException:
+        return OpenRouterException(
+            message=error_message,
+            status_code=status_code,
+            headers=headers,
+        )
