@@ -54,9 +54,9 @@ const installApi = (rows: readonly Partial<KeyResponse>[] = makeKeys(3)) => {
   return { posts };
 };
 
-const renderTable = (canEdit = true) =>
+const renderTable = (canManageKeys = true) =>
   renderWithProviders(
-    <TeamVirtualKeysTable teamId="course-1" teamAlias="Course 1" organization={null} canEdit={canEdit} />,
+    <TeamVirtualKeysTable teamId="course-1" teamAlias="Course 1" organization={null} canManageKeys={canManageKeys} />,
   );
 
 const rowCheckbox = (alias: string) =>
@@ -157,6 +157,18 @@ describe("Team keys bulk actions", () => {
     expect(within(dialog).getByRole("heading", { name: "Set budget on 1 key" })).toBeInTheDocument();
     expect(api.posts.mock.calls[0][1]).toMatchObject({ update_fields: { max_budget: 25 } });
     expect(screen.getByText("1 key selected")).toBeInTheDocument();
+
+    fireEvent.change(within(dialog).getByRole("spinbutton", { name: "Budget per key (USD)" }), {
+      target: { value: "10" },
+    });
+    await user.click(await within(dialog).findByRole("button", { name: "Apply to 1 key" }));
+
+    await waitFor(() => expect(api.posts).toHaveBeenCalledTimes(2));
+    expect(api.posts.mock.calls[1][1]).toEqual({
+      team_id: "course-1",
+      key_ids: ["hashed-token-1"],
+      update_fields: { max_budget: 10 },
+    });
   });
 
   it("blocks each selected key with its own request and reports the one that failed", async () => {
@@ -222,5 +234,39 @@ describe("Team keys bulk actions", () => {
     fireEvent.click(await screen.findByRole("checkbox", { name: `Select student-${PAGE_SIZE}` }, { timeout: 5000 }));
 
     expect(screen.getByRole("status")).toHaveTextContent("2 keys selected");
+  });
+
+  it("selects only the rows on the current page from the header checkbox", async () => {
+    installApi(makeKeys(PAGE_SIZE + 1));
+    renderTable();
+    await selectKeys("student-0");
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all rows" }));
+
+    expect(screen.getByRole("status")).toHaveTextContent(`${PAGE_SIZE} keys selected`);
+  });
+
+  it("clears the selection when the search changes", async () => {
+    installApi();
+    renderTable();
+    await selectKeys("student-0", "student-1");
+    expect(screen.getByRole("status")).toHaveTextContent("2 keys selected");
+
+    fireEvent.change(screen.getByPlaceholderText("Search by key alias or ID…"), { target: { value: "student-1" } });
+
+    expect(screen.getByRole("status")).toHaveTextContent("0 keys selected");
+  });
+
+  it("clears the selection when a filter changes", async () => {
+    installApi();
+    const user = userEvent.setup();
+    renderTable();
+    await selectKeys("student-0", "student-1");
+
+    await user.click(screen.getByRole("button", { name: /filters/i }));
+    fireEvent.change(await screen.findByPlaceholderText("Filter by user ID…"), { target: { value: "user-1" } });
+    await user.click(screen.getByRole("button", { name: /apply/i }));
+
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("0 keys selected"));
   });
 });

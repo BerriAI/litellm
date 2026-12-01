@@ -134,7 +134,7 @@ export function TeamKeysBulkActions({
   };
 
   const confirm = (fields: TeamKeyUpdateFields | null) => {
-    if (!dialog || !idle || dialog.targets.length === 0) return;
+    if (!dialog || isPending || dialog.targets.length === 0) return;
     bulkAction.mutate({ action: dialog.action, targets: dialog.targets, fields });
   };
 
@@ -214,7 +214,6 @@ export function TeamKeysBulkActions({
         onCancel={closeDialog}
         onOk={() => confirm(null)}
         confirmLoading={isPending}
-        confirmDisabled={disabled}
         requiredConfirmation={t("apiKeys.virtualKeysTable.bulkDelete.requiredConfirmation")}
         errorMessage={errorMessage}
       />
@@ -225,7 +224,6 @@ export function TeamKeysBulkActions({
           targets={dialog.targets}
           failures={dialog.failures}
           pending={isPending}
-          disabled={disabled}
           errorMessage={errorMessage}
           onCancel={closeDialog}
           onConfirm={confirm}
@@ -240,7 +238,6 @@ interface TeamKeysBulkDialogProps {
   targets: readonly TeamKeyTarget[];
   failures: readonly TeamKeyOutcome[];
   pending: boolean;
-  disabled: boolean;
   errorMessage: string | null;
   onCancel: () => void;
   onConfirm: (fields: TeamKeyUpdateFields | null) => void;
@@ -251,7 +248,6 @@ function TeamKeysBulkDialog({
   targets,
   failures,
   pending,
-  disabled,
   errorMessage,
   onCancel,
   onConfirm,
@@ -259,13 +255,12 @@ function TeamKeysBulkDialog({
   const { t } = useTranslation();
   const fieldId = useId();
   const [inputs, setInputs] = useState<TeamKeyBulkInputs>(EMPTY_INPUTS);
-  const locked = pending || disabled;
   const isEdit = action !== "block" && action !== "unblock";
   const fields = isEdit ? buildTeamKeyUpdateFields(action, inputs) : null;
   const touched = Object.values(inputs).some((value) => value !== "");
   const invalid = isEdit && touched && fields === null;
   const complete = !isEdit || fields !== null;
-  const canApply = !locked && targets.length > 0 && complete;
+  const canApply = !pending && targets.length > 0 && complete;
   const setInput = (name: keyof TeamKeyBulkInputs, value: string) =>
     setInputs((current) => ({ ...current, [name]: value }));
 
@@ -292,7 +287,7 @@ function TeamKeysBulkDialog({
         </ul>
         <form onSubmit={submit} className="space-y-6" aria-busy={pending}>
           {isEdit && (
-            <FieldSet disabled={locked}>
+            <FieldSet disabled={pending}>
               {action === "budget" && (
                 <Field data-invalid={invalid}>
                   <FieldLabel htmlFor={`${fieldId}-budget`}>

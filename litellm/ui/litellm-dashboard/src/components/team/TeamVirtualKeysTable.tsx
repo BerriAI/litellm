@@ -56,7 +56,7 @@ interface TeamVirtualKeysTableProps {
   teamAlias?: string;
   organization: Organization | null;
   initialOwnerFilter?: string;
-  canEdit?: boolean;
+  canManageKeys?: boolean;
 }
 
 type KeySelection = Readonly<{ scope: string; enabled: boolean; keys: Readonly<Record<string, TeamKeyTarget>> }>;
@@ -72,7 +72,7 @@ export function TeamVirtualKeysTable({
   teamAlias,
   organization,
   initialOwnerFilter,
-  canEdit = false,
+  canManageKeys = false,
 }: TeamVirtualKeysTableProps) {
   const { t } = useTranslation();
   const { accessToken } = useAuthorized();
@@ -591,7 +591,7 @@ export function TeamVirtualKeysTable({
   if (selection.scope !== selectionScope) {
     setSelection({ scope: selectionScope, enabled: selection.enabled, keys: {} });
   }
-  const canSelect = canEdit && Boolean(accessToken);
+  const canSelect = canManageKeys && Boolean(accessToken);
   const selectionMode = canSelect && selection.enabled;
   const hasCurrentRows = !isLoading && !isFetching && !isPlaceholderData;
   const selectionReady = hasCurrentRows && searchInput === searchQuery;
