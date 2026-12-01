@@ -203,7 +203,7 @@ async fn state_sweeper_replays_misconfigured_and_stalled_after_a_lost_write() {
 
 #[test]
 fn every_ops_type_has_a_writer_or_a_registered_owner() {
-    const OPS: [AlertType; 16] = [
+    const OPS: [AlertType; 18] = [
         AlertType::IntegrationMisconfigured,
         AlertType::IntegrationStalled,
         AlertType::GuardrailUnavailable,
@@ -217,6 +217,8 @@ fn every_ops_type_has_a_writer_or_a_registered_owner() {
         AlertType::LicenseLapsed,
         AlertType::LicenseClockRollback,
         AlertType::LicenseFeatureBlocked,
+        AlertType::LicenseFeatureSkipped,
+        AlertType::LicenseUsageDrift,
         AlertType::ScimChangeGuardTripped,
         AlertType::KekRotationBlocked,
         AlertType::RequestLogWriteFailing,

@@ -65,11 +65,13 @@ pub fn dedup_window(t: AlertType) -> DedupWindow {
         | AlertType::LicenseGrace
         | AlertType::LicenseOverLimit
         | AlertType::LicenseLapsed
-        | AlertType::LicenseFeatureBlocked => DedupWindow::PerDay,
+        | AlertType::LicenseFeatureBlocked
+        | AlertType::LicenseUsageDrift => DedupWindow::PerDay,
         AlertType::FailedTrackingSpend
         | AlertType::IntegrationMisconfigured
         | AlertType::IntegrationStalled
         | AlertType::GuardrailUnavailable
+        | AlertType::LicenseFeatureSkipped
         | AlertType::LicenseClockRollback
         | AlertType::ScimChangeGuardTripped
         | AlertType::RequestLogWriteFailing

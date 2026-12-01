@@ -90,3 +90,18 @@ A count_tokens (`ct`) cell is recorded only for providers with a native, free co
 ## Status
 
 No batch has been recorded. Provider credentials and the reviewer are not yet available, so steps 2 to 7 and the 72-hour reconciliation are open items. They are listed in `docs/superpowers/live-acceptance-register.md` (G16, G17, and the P3 Task 33 row).
+
+## Gateway configuration for replay
+
+Replay starts the gateway in front of the recorded upstream with the deployments of `gateway.toml` (design section 11, adr_036). The shared file is `replay/gateway.toml`; a `gateway.toml` next to a sample replaces the group of the same name. Unknown keys are refused. A credential field may only hold `replay-placeholder`; any other value is refused and a deployment with a credential is not replayed.
+
+```
+[[group]]
+name = "<model of request.json>"
+provider = "<provider id of the deployment row>"
+
+[[group.deployment]]
+label = "<deployment id of the recording>"   # expect.toml attempts name deployments by it
+model = "<upstream model>"
+base_path = "/v1"                            # path prefix after the recorded upstream URL
+```

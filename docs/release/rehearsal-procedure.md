@@ -2,7 +2,7 @@
 
 Source of truth for the method is adr_010 section 8. This page turns it into steps. It does not change a field, a threshold or a waiver rule. Replay covers the stateless families. Everything that holds state across exchanges is accepted by this rehearsal, as design section 13 gate 4 requires.
 
-The record loader (`replay_gate::load_rehearsal`) and its tests are part of P12 Task 28 and are not written yet. The record format below is the one that task defines, so a record written today will be readable by it.
+The record loader (`replay_gate::load_rehearsal`) and the completeness check (`replay_gate::check_rehearsal`, run by `xtask replay-gate --rehearsal <file> [--record-run <dir>]`) read the record format below.
 
 ## What is rehearsed
 
