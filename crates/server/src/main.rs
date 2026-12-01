@@ -22,7 +22,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use litellm_infra_postgres::schema::SCHEMA_SHA256;
 
-use crate::cli::{Cli, Command};
+use crate::cli::{Cli, Command, OpenapiDocument};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -31,16 +31,24 @@ fn main() -> ExitCode {
             println!("{SCHEMA_SHA256}");
             ExitCode::SUCCESS
         }
-        Some(Command::Openapi) => match litellm_api_http::admin::openapi::admin_document() {
-            Ok(document) => {
-                print!("{document}");
-                ExitCode::SUCCESS
+        Some(Command::Openapi { document }) => {
+            let rendered = match document {
+                OpenapiDocument::Admin => litellm_api_http::admin::openapi::admin_document(),
+                OpenapiDocument::DataPlane => {
+                    litellm_api_http::data_plane_openapi::data_plane_document()
+                }
+            };
+            match rendered {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("cannot render the OpenAPI document: {error}");
+                    ExitCode::FAILURE
+                }
             }
-            Err(error) => {
-                eprintln!("cannot render the OpenAPI document: {error}");
-                ExitCode::FAILURE
-            }
-        },
+        }
         Some(Command::CheckConfig { file, seed }) => startup::check_config(&file, seed.as_deref()),
         None => match tokio::runtime::Builder::new_multi_thread()
             .enable_all()

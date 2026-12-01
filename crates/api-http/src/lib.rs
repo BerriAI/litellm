@@ -12,6 +12,7 @@ pub mod auth_v1;
 pub mod client_ip;
 pub mod console;
 pub mod content_filter;
+pub mod data_plane_openapi;
 pub mod decisions;
 pub mod error;
 pub mod files;
