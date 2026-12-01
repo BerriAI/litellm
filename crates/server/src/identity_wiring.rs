@@ -15,7 +15,11 @@ use litellm_api_http::onboarding::{self, OnboardingState};
 use litellm_api_http::scim::{self, ScimState};
 use litellm_api_http::session::PublicEdge;
 use litellm_api_http::ui_config::{FnUiConfig, LoginProviderView, UiConfigView};
+use litellm_app::admin::billing_ops::BillingOpsAdmin;
 use litellm_app::admin::budgets::BudgetAdmin;
+use litellm_app::admin::exports::ExportAdmin;
+use litellm_app::admin::spend::SpendAdmin;
+use litellm_app::billing::ManualResolution;
 use litellm_app::admin::key_views::KeyViews;
 use litellm_app::admin::keys::{KeyStores, Keys};
 use litellm_app::admin::settings::SettingsAdmin;
@@ -52,8 +56,13 @@ use litellm_infra_license::{Ed25519Verifier, TrustedKeys};
 use litellm_infra_postgres::admin_keys::PgKeyAdminRepo;
 use litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
+use litellm_domain::ids::InstanceId;
 use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_util::redaction::{DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH, SecretRedactor};
+use litellm_infra_postgres::billing_ops::PgBillingOpsRepo;
 use litellm_infra_postgres::budgets::PgBudgetReadRepo;
+use litellm_infra_postgres::spend_admin::PgSpendReadRepo;
+use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::identity::{PgDomainRepo, PgIdentityRepo, PgUserIdentityRepo};
@@ -139,6 +148,7 @@ pub(crate) struct IdentityParts<'a> {
     pub(crate) authenticator: &'a Arc<PgAuthenticator>,
     pub(crate) license: LicenseHandle,
     pub(crate) counters: Arc<GateCounters>,
+    pub(crate) instance: InstanceId,
 }
 
 /// Everything the identity side contributes to the running gateway.
@@ -444,6 +454,35 @@ pub(crate) async fn build(
         SystemClock,
     ));
     let budget_routes = admin::budgets::router(admin_auth.clone(), budgets, edge.clone());
+    let spend_routes = admin::spend::router(
+        admin_auth.clone(),
+        Arc::new(SpendAdmin::new(
+            PgSpendReadRepo::new(parts.pools),
+            PgTenancyRepo::new(parts.pools),
+        )),
+        edge.clone(),
+    )
+    .merge(admin::exports::router(
+        admin_auth.clone(),
+        Arc::new(ExportAdmin::new(PgSpendExports::new(parts.pools), UlidGen)),
+        edge.clone(),
+    ));
+    let billing_ops = Arc::new(BillingOpsAdmin::new(
+        PgBillingOpsRepo::new(parts.pools),
+        ManualResolution::new(
+            PgBillingRepo::new(parts.pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
+            parts.instance,
+        ),
+        PgIdempotencyRepo::new(parts.pools),
+        UlidGen,
+        SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).map_err(fail(
+            LICENSE_EVALUATION,
+            Exit::Config,
+            "redactor_invalid",
+        ))?,
+    ));
+    let billing_ops_routes =
+        admin::billing_ops::router(admin_auth.clone(), billing_ops, edge.clone());
     let settings = Arc::new(SettingsAdmin::new(
         PgSettingsRepo::new(parts.pools),
         UlidGen,
@@ -529,6 +568,8 @@ pub(crate) async fn build(
     .merge(playground_routes)
     .merge(settings_routes)
     .merge(budget_routes)
+    .merge(spend_routes)
+    .merge(billing_ops_routes)
     .merge(key_view_routes)
     .merge(team_routes)
     .merge(ui_config_routes);

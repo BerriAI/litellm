@@ -10,10 +10,12 @@
 //! `{"error": {"code", "message", "details"}}`.
 
 pub mod agents;
+pub mod billing_ops;
 pub mod bootstrap;
 pub mod budgets;
 pub mod diagnostics;
 pub mod error;
+pub mod exports;
 pub mod extract;
 pub mod identity;
 pub mod invitations;
@@ -29,6 +31,7 @@ pub mod prompts;
 pub mod sandbox;
 pub mod search_tools;
 pub mod settings;
+pub mod spend;
 pub mod teams;
 
 use std::str::FromStr;

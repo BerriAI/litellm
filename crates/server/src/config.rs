@@ -241,6 +241,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) retention: PlatformRetentionSection,
     #[serde(default)]
+    pub(crate) admin: AdminSection,
+    #[serde(default)]
     pub(crate) rag: RagSection,
     #[serde(default)]
     pub(crate) prompts: PromptsSection,
@@ -369,6 +371,12 @@ impl BootstrapConfig {
         if self.retention.body_retention_cap_days == 0 {
             return Err(invalid(
                 "retention.body_retention_cap_days",
+                "must be at least 1",
+            ));
+        }
+        if self.admin.limits.export_max_rows == 0 {
+            return Err(invalid(
+                "admin.limits.export_max_rows",
                 "must be at least 1",
             ));
         }
@@ -2426,6 +2434,29 @@ impl Default for PlatformRetentionSection {
             request_log_days: 30,
             body_days: 7,
             body_retention_cap_days: 30,
+        }
+    }
+}
+
+/// `[admin]` (plan P10): the management API's bounds.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AdminSection {
+    pub(crate) limits: AdminLimitsSection,
+}
+
+/// `[admin.limits]`: `export_max_rows` is the most rollup rows one spend export may hold; more
+/// ends the export as `failed` with `row_cap_exceeded` (design §8.11 exports, OD-7).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AdminLimitsSection {
+    pub(crate) export_max_rows: u64,
+}
+
+impl Default for AdminLimitsSection {
+    fn default() -> Self {
+        AdminLimitsSection {
+            export_max_rows: 5_000_000,
         }
     }
 }
