@@ -10,26 +10,61 @@
 //! `{"error": {"code", "message", "details"}}`.
 
 pub mod agents;
+pub mod analytics;
+pub mod audit;
+pub mod billing_import;
+pub mod billing_ops;
 pub mod bootstrap;
 pub mod budgets;
+pub mod cache;
+pub mod catalog;
+pub mod credentials;
+pub mod deployments;
 pub mod diagnostics;
 pub mod error;
+pub mod etag;
+pub mod exports;
 pub mod extract;
+pub mod health;
 pub mod identity;
 pub mod invitations;
 pub mod keys;
 pub mod license;
+pub mod mcp_catalog;
+pub mod mcp_me;
+pub mod mcp_network;
+pub mod mcp_server_ops;
+pub mod mcp_servers;
+pub mod mcp_sessions;
 pub mod mcp_settings;
 pub mod mcp_stdio;
+pub mod mcp_toolsets;
 pub mod me;
+pub mod members;
+pub mod models;
 pub mod openapi;
+pub mod organizations;
+pub mod paging;
+pub mod passthrough;
+pub mod plugins;
 pub mod policies;
 pub mod policy_templates;
+pub mod pricing;
+pub mod projects;
 pub mod prompts;
+pub mod provider_connections;
+pub mod provider_specs;
+pub mod request_logs;
+pub mod routing;
 pub mod sandbox;
 pub mod search_tools;
 pub mod settings;
+pub mod spend;
+pub mod system;
 pub mod teams;
+pub mod tenant_objects;
+pub mod tools;
+pub mod users;
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -214,4 +249,34 @@ pub fn data_page_reply(items: Vec<Value>, next_cursor: Option<String>) -> Value 
         data: items,
         next_cursor,
     })
+}
+
+/// A tenancy use case's refusal as the API's error.
+pub(crate) fn tenancy_error(error: litellm_app::admin::types::TenancyError) -> AdminError {
+    AdminError::from(litellm_app::admin::scope::failure(error))
+}
+
+/// The body of a `PUT .../limit-policy`: `{"policy": {...}}`, or `{"policy": null}` to clear.
+#[derive(serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LimitPolicyBody {
+    #[schema(value_type = Object, nullable)]
+    pub(crate) policy: Option<litellm_domain::limits::LimitPolicy>,
+}
+
+/// A count of any integer width as the `u64` that replies carry.
+pub(crate) fn count<T: TryInto<u64>>(value: T) -> u64 {
+    value.try_into().unwrap_or(u64::MAX)
+}
+
+#[derive(serde::Serialize)]
+struct PageReply {
+    items: Vec<Value>,
+    next_cursor: Option<String>,
+}
+
+/// `{"items": [..], "next_cursor"}`, the keyset page of the tenancy lists; the generated
+/// `<item>Page` components describe it (as they do the replies of `Page::reply`).
+pub fn page_reply(items: Vec<Value>, next_cursor: Option<String>) -> Value {
+    shape(&PageReply { items, next_cursor })
 }

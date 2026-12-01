@@ -19,8 +19,19 @@ CREATE TABLE organizations (
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
 CREATE UNIQUE INDEX organizations_name_live ON organizations (name) WHERE deleted_at IS NULL;
+-- P10（§8.11.2 `limit-policy-templates`，D19）：命名的限额策略；owner_org 为空是全局模板（任何组织的实体可引用），
+-- 组织模板只能被本组织的实体引用（由用例保证）。teams、end_users、api_keys 的 limit_template_id 与内联 limit_policy 互斥。
+CREATE TABLE limit_policy_templates (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 128),
+  policy jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX limit_policy_templates_owner_name_live ON limit_policy_templates (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 CREATE TABLE teams (
   id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), name text NOT NULL, limit_policy jsonb,
+  limit_template_id uuid REFERENCES limit_policy_templates (id),   -- P10：与 limit_policy 互斥
+  CONSTRAINT teams_limit_source_exclusive CHECK (limit_template_id IS NULL OR limit_policy IS NULL),
   allowed_models text[] NOT NULL DEFAULT '{}', model_aliases jsonb NOT NULL DEFAULT '{}', blocked boolean NOT NULL DEFAULT false,
   allowed_tags text[] NOT NULL DEFAULT '{}', default_tags text[] NOT NULL DEFAULT '{}',
   end_user_sources text[] NOT NULL DEFAULT '{header,body_user}', priority_class text, is_system boolean NOT NULL DEFAULT false,
@@ -93,7 +104,9 @@ CREATE UNIQUE INDEX tags_org_name_live ON tags (org_id, name) WHERE deleted_at I
 CREATE TABLE end_users (
   id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), external_id text NOT NULL CHECK (length(external_id) BETWEEN 1 AND 512),
   limit_policy jsonb, blocked boolean NOT NULL DEFAULT false, created_at timestamptz NOT NULL DEFAULT now(),
+  limit_template_id uuid REFERENCES limit_policy_templates (id),   -- P10：与 limit_policy 互斥
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  CONSTRAINT end_users_limit_source_exclusive CHECK (limit_template_id IS NULL OR limit_policy IS NULL),
   UNIQUE (org_id, external_id)
 );
 -- EndUser 名额计数（D15）：行由 organizations 插入触发器创建
@@ -125,6 +138,7 @@ CREATE TABLE api_keys (
   name text, key_hash bytea UNIQUE CHECK (octet_length(key_hash) = 32), key_prefix text CHECK (key_prefix ~ '^[0-9A-Za-z]{8}$'), issued_at timestamptz,
   scopes text[] NOT NULL DEFAULT '{inference}', allowed_models text[] NOT NULL DEFAULT '{}', allowed_tags text[] NOT NULL DEFAULT '{}',
   default_tags text[] NOT NULL DEFAULT '{}', end_user_sources text[], limit_policy jsonb, priority_class text, bound_role text,
+  limit_template_id uuid REFERENCES limit_policy_templates (id),   -- P10：只在谱系根行；与 limit_policy 互斥
   kind text NOT NULL DEFAULT 'standard' CHECK (kind IN ('standard','sandbox_session','oauth_session')),
   origin text NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual','cli_login','jwt_mapping','playground')),
   expires_at timestamptz, predecessor_key_id uuid REFERENCES api_keys (id), claim_expires_at timestamptz, grace_until timestamptz,
@@ -152,6 +166,7 @@ CREATE TABLE api_keys (
   FOREIGN KEY (lineage_root_id, team_id, org_id) REFERENCES api_keys (id, team_id, org_id),
   CHECK ((predecessor_key_id IS NULL) = (lineage_root_id = id)),
   CHECK (lineage_root_id = id OR limit_policy IS NULL),
+  CONSTRAINT api_keys_limit_source_exclusive CHECK (limit_template_id IS NULL OR (limit_policy IS NULL AND lineage_root_id = id)),
   -- key 所属 project 必须在该 key 的 team 内（Task 13 M2）
   FOREIGN KEY (project_id, team_id) REFERENCES projects (id, team_id),
   CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
@@ -180,7 +195,10 @@ CREATE TABLE credentials (
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   -- P5 Task 16：refresh token 轮换中途失败或 invalid_grant 之后失败关闭，直到重新授权
   reauth_required boolean NOT NULL DEFAULT false,
+  -- P10 Task 14：个人 OAuth 连接（§8.11.1 me/provider-connections）：每个用户各自走一遍 device flow，令牌存 user_provider_connections
+  per_user_oauth boolean NOT NULL DEFAULT false,
   CHECK (owner_user_id IS NULL OR owner_org IS NOT NULL),
+  CHECK (NOT per_user_oauth OR (credential_kind = 'oauth_device' AND owner_user_id IS NULL AND allowed_provider = 'github_copilot')),
   CHECK (credential_kind <> 'workload_identity' OR owner_org IS NULL)
 );
 CREATE UNIQUE INDEX credentials_owner_name ON credentials (owner_org, name) NULLS NOT DISTINCT;
@@ -194,6 +212,8 @@ CREATE TABLE agents (
   secrets bytea, secrets_team uuid REFERENCES teams (id),
   enabled boolean NOT NULL DEFAULT true, execution_mode text NOT NULL DEFAULT 'autonomous' CHECK (execution_mode IN ('autonomous','delegated')),
   price jsonb, require_trace_id boolean NOT NULL DEFAULT false, guardrails text[] NOT NULL DEFAULT '{}', limit_policy jsonb,
+  bridge_config jsonb,   -- the platform parameters of a bridged agent, typed per backend_kind (§8.23.7); NULL for a2a
+  CHECK (backend_kind <> 'a2a' OR bridge_config IS NULL),
   visibility text NOT NULL DEFAULT 'private' CHECK (visibility IN ('private','public')), public boolean NOT NULL DEFAULT false,
   identity_managed boolean NOT NULL DEFAULT false, created_by_user_id uuid REFERENCES users (id),
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
@@ -420,9 +440,10 @@ CREATE TABLE mcp_stdio_specs (
   UNIQUE (name, version)
 );
 CREATE TABLE mcp_openapi_specs (
-  id uuid PRIMARY KEY, name text NOT NULL, source_url text, content text NOT NULL, content_sha256 bytea NOT NULL CHECK (octet_length(content_sha256) = 32),
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL, source_url text, content text NOT NULL, content_sha256 bytea NOT NULL CHECK (octet_length(content_sha256) = 32),
   fetched_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
-  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  UNIQUE NULLS NOT DISTINCT (owner_org, name)
 );
 CREATE TABLE mcp_servers (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id),
@@ -709,6 +730,7 @@ CREATE TABLE billing_operations (
   overrides_revision bigint NOT NULL REFERENCES price_override_versions (revision),
   upper_bound numeric NOT NULL CHECK (upper_bound >= 0), bound_units jsonb NOT NULL,
   period_anchor timestamptz NOT NULL, event_id uuid NOT NULL UNIQUE, event_at timestamptz NOT NULL,
+  priced_at timestamptz,                     -- 上界定价时刻：成本调整（margin/discount）在该时刻解析，结算、恢复与补价沿用同一时刻，保证上界不小于结算额；旧行为 NULL（按 event_at 解析）
   lease_owner uuid, lease_generation bigint NOT NULL DEFAULT 0 CHECK (lease_generation >= 0), lease_until timestamptz,
   -- 恢复领取时写入的下次尝试时刻（E-FR-1 ⑥）：处理失败的行在此之前不再被领取，不阻塞其他行
   recovery_retry_at timestamptz,
@@ -754,6 +776,12 @@ CREATE TABLE billing_resolutions (
   verified_amount numeric CHECK (verified_amount >= 0), evidence jsonb NOT NULL, actor_user_id uuid NOT NULL,
   amount_before numeric NOT NULL, amount_after numeric NOT NULL, created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   CHECK ((decision = 'settled') = (verified_amount IS NOT NULL))
+);
+-- P10 Task 46b：账本导入的整条记录摘要（含 extra_scopes）；重复导入以摘要比对，内容不同为冲突，不覆盖
+CREATE TABLE billing_import_records (
+  operation_id uuid PRIMARY KEY,   -- 不建外键：operation 归档后记录保留
+  record_sha256 bytea NOT NULL CHECK (octet_length(record_sha256) = 32),
+  imported_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
 CREATE TABLE budget_accounts (
@@ -934,8 +962,10 @@ CREATE TABLE export_requests (
 );
 
 CREATE TABLE plugins (
-  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), kind text NOT NULL, enabled boolean NOT NULL DEFAULT true,
-  position integer NOT NULL, params jsonb NOT NULL DEFAULT '{}', credential_id uuid REFERENCES credentials (id)
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), kind text NOT NULL CHECK (kind ~ '^[a-z][a-z0-9_]*$'), enabled boolean NOT NULL DEFAULT true,
+  position integer NOT NULL CHECK (position >= 0), params jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(params) = 'object'), credential_id uuid REFERENCES credentials (id),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)   -- P10: plugin instance configuration is edited with If-Match
 );
 CREATE TABLE plugin_consents (
   org_id uuid NOT NULL REFERENCES organizations (id),
@@ -1482,6 +1512,7 @@ CREATE INDEX oauth_clients_last_used ON oauth_clients (last_used_at);
 CREATE TABLE oauth_grants (
   id uuid PRIMARY KEY, family_id uuid NOT NULL, client_id text NOT NULL REFERENCES oauth_clients (client_id),
   user_id uuid NOT NULL REFERENCES users (id), team_id uuid REFERENCES teams (id), kind text NOT NULL CHECK (kind IN ('mcp','cli')),
+  api_key_id uuid REFERENCES api_keys (id),   -- the key a jwt_key_mappings row mapped the assertion to: the grant carries that key's limits
   scopes text[] NOT NULL, resource text NOT NULL,
   refresh_token_sha256 bytea NOT NULL UNIQUE CHECK (octet_length(refresh_token_sha256) = 32), replaced_by uuid REFERENCES oauth_grants (id),
   expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), last_used_at timestamptz, revoked_at timestamptz
@@ -1489,6 +1520,7 @@ CREATE TABLE oauth_grants (
 CREATE INDEX oauth_grants_family ON oauth_grants (family_id);
 CREATE INDEX oauth_grants_user ON oauth_grants (user_id);
 CREATE INDEX oauth_grants_client ON oauth_grants (client_id);
+CREATE INDEX oauth_grants_key ON oauth_grants (api_key_id) WHERE api_key_id IS NOT NULL;
 CREATE TABLE access_group_members (
   id uuid PRIMARY KEY, access_group_id uuid NOT NULL REFERENCES access_groups (id) ON DELETE CASCADE,
   model_group_id uuid REFERENCES model_groups (id), mcp_server_id uuid REFERENCES mcp_servers (id), agent_id uuid REFERENCES agents (id),
@@ -1564,6 +1596,144 @@ CREATE TABLE ui_assets (
   content_type text NOT NULL CHECK (content_type IN ('image/png', 'image/jpeg', 'image/webp', 'image/x-icon')),
   bytes bytea NOT NULL CHECK (octet_length(bytes) BETWEEN 1 AND 524288),
   etag text NOT NULL, updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- P10 管理面（plan P10 Task 1）：审计日志只追加（OD-4）。UPDATE、DELETE、TRUNCATE 一律以 42501 失败，INSERT 不受影响。
+CREATE INDEX audit_log_target_at ON audit_log (target_kind, target_id, at);
+CREATE INDEX audit_log_actor_at ON audit_log (actor_id, at);
+CREATE FUNCTION litellm_audit_log_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'audit_log is append-only' USING ERRCODE = '42501';
+END
+$$;
+CREATE TRIGGER audit_log_no_update_delete BEFORE UPDATE OR DELETE ON audit_log
+  FOR EACH ROW EXECUTE FUNCTION litellm_audit_log_immutable();
+CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON audit_log
+  FOR EACH STATEMENT EXECUTE FUNCTION litellm_audit_log_immutable();
+
+-- 花费导出（§8.11.7）：导出任务与分块结果，块不超过 8 MiB。
+CREATE TABLE spend_exports (
+  id uuid PRIMARY KEY, org_id uuid REFERENCES organizations (id), requested_by text NOT NULL,
+  format text NOT NULL CHECK (format IN ('csv', 'parquet')),
+  range_from timestamptz NOT NULL, range_to timestamptz NOT NULL, CHECK (range_to > range_from),
+  state text NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'expired')),
+  row_count bigint NOT NULL DEFAULT 0 CHECK (row_count >= 0), byte_count bigint NOT NULL DEFAULT 0 CHECK (byte_count >= 0),
+  error_code text, created_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz, expires_at timestamptz,
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
+);
+CREATE TABLE spend_export_chunks (
+  export_id uuid NOT NULL REFERENCES spend_exports (id) ON DELETE CASCADE, seq integer NOT NULL CHECK (seq >= 0),
+  content bytea NOT NULL CHECK (octet_length(content) <= 8388608),
+  PRIMARY KEY (export_id, seq)
+);
+
+-- 系统告警的忽略与暂停（§8.26.6）：最多 30 天。
+CREATE TABLE system_warning_acks (
+  warning_id text NOT NULL, scope text NOT NULL, kind text NOT NULL CHECK (kind IN ('ignore', 'snooze')),
+  acked_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), until timestamptz NOT NULL,
+  PRIMARY KEY (warning_id, scope),
+  CHECK (until <= created_at + interval '30 days')
+);
+
+-- 成本调整（§8.8）：按 provider 或 model group 的加价与折扣，引用写入时的价格覆盖版本。
+CREATE TABLE cost_adjustments (
+  id uuid PRIMARY KEY, provider text, model_group_id uuid REFERENCES model_groups (id),
+  margin numeric NOT NULL DEFAULT 0 CHECK (margin >= 0),
+  discount numeric NOT NULL DEFAULT 0 CHECK (discount >= 0 AND discount < 1),
+  effective_from timestamptz NOT NULL, effective_to timestamptz CHECK (effective_to IS NULL OR effective_to > effective_from),
+  overrides_revision bigint NOT NULL REFERENCES price_override_versions (revision), created_by text NOT NULL,
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), created_at timestamptz NOT NULL DEFAULT now(), deleted_at timestamptz,
+  CHECK (num_nonnulls(provider, model_group_id) = 1)
+);
+
+-- 用户个人 provider 连接（§8.25.1）：密文由 team DEK 加密。
+CREATE TABLE user_provider_connections (
+  id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES users (id), credential_id uuid NOT NULL REFERENCES credentials (id),
+  team_id uuid NOT NULL REFERENCES teams (id), ciphertext bytea NOT NULL, dek_id text NOT NULL,
+  state text NOT NULL CHECK (state IN ('connected', 'reauth_required')), connected_at timestamptz NOT NULL,
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  UNIQUE (user_id, credential_id)
+);
+
+-- P10 请求与错误日志（plan P10 Task 2，设计 §8.26.2）。时间一律 UTC；明细按日分区，正文单独成表。
+CREATE TABLE request_logs (
+  request_id text NOT NULL, started_at timestamptz NOT NULL, ended_at timestamptz, duration_ms integer CHECK (duration_ms >= 0),
+  ttft_ms integer CHECK (ttft_ms >= 0), instance_id uuid,
+  surface text NOT NULL CHECK (surface IN ('inference', 'mcp', 'passthrough', 'a2a', 'realtime')),
+  route_family text NOT NULL, http_status smallint,
+  outcome text NOT NULL CHECK (outcome IN ('success', 'client_cancelled', 'rejected_auth', 'rejected_forbidden', 'rejected_invalid',
+    'rejected_rate_limit', 'rejected_budget', 'upstream_error', 'gateway_error', 'unavailable')),
+  error_code text, error_message text CHECK (octet_length(error_message) <= 2048), upstream_status smallint,
+  key_id uuid, key_prefix text, org_id uuid, team_id uuid, project_id uuid, user_id uuid, service_account_id uuid,
+  end_user_id uuid, agent_id uuid, client_ip inet, user_agent text CHECK (octet_length(user_agent) <= 256), session_id text,
+  tags text[], requested_model text, requested_group_id uuid, served_group_id uuid, deployment_id uuid, provider text,
+  attempts smallint, fallback_used boolean, cache_hit boolean, stream boolean, usage_summary jsonb, cost_display numeric,
+  trace_id text, mcp_server_id uuid, tool_name text, guardrail_ids uuid[], guardrail_summary jsonb,
+  body_stored boolean NOT NULL DEFAULT false, sample_weight integer NOT NULL DEFAULT 1 CHECK (sample_weight >= 1),
+  -- 认证失败的行没有租户：只可能带调用方给出的 8 位 key 前缀，永不带完整 key
+  CONSTRAINT request_logs_auth_failure_has_no_tenant CHECK (outcome <> 'rejected_auth' OR (
+    org_id IS NULL AND team_id IS NULL AND user_id IS NULL AND key_id IS NULL AND (key_prefix IS NULL OR char_length(key_prefix) = 8))),
+  PRIMARY KEY (started_at, request_id)
+) PARTITION BY RANGE (started_at);
+CREATE TABLE request_logs_default PARTITION OF request_logs DEFAULT;
+CREATE INDEX request_logs_org_started ON request_logs (org_id, started_at DESC);
+CREATE INDEX request_logs_team_started ON request_logs (team_id, started_at DESC);
+CREATE INDEX request_logs_key_started ON request_logs (key_id, started_at DESC);
+CREATE INDEX request_logs_user_started ON request_logs (user_id, started_at DESC);
+CREATE INDEX request_logs_session ON request_logs (session_id);
+CREATE INDEX request_logs_served_group_started ON request_logs (served_group_id, started_at DESC);
+CREATE INDEX request_logs_guardrails ON request_logs USING gin (guardrail_ids);
+CREATE INDEX request_logs_failed_started ON request_logs (outcome, started_at DESC) WHERE outcome <> 'success';
+CREATE INDEX request_logs_trace ON request_logs (trace_id) WHERE trace_id IS NOT NULL;
+CREATE INDEX request_logs_tool_started ON request_logs (tool_name, started_at DESC) WHERE tool_name IS NOT NULL;
+CREATE INDEX request_logs_mcp_server_started ON request_logs (mcp_server_id, started_at DESC) WHERE mcp_server_id IS NOT NULL;
+CREATE INDEX request_logs_tags ON request_logs USING gin (tags);
+CREATE INDEX request_logs_request_id_prefix ON request_logs (request_id text_pattern_ops);
+
+CREATE TABLE request_log_bodies (
+  started_at timestamptz NOT NULL, request_id text NOT NULL, team_id uuid NOT NULL, dek_id text NOT NULL,
+  request_body bytea, response_body bytea, upstream_request bytea, truncated boolean NOT NULL,
+  redactions jsonb NOT NULL DEFAULT '{}',
+  PRIMARY KEY (started_at, request_id)
+) PARTITION BY RANGE (started_at);
+CREATE TABLE request_log_bodies_default PARTITION OF request_log_bodies DEFAULT;
+CREATE INDEX request_log_bodies_team ON request_log_bodies (team_id);
+
+CREATE TABLE request_rollups (
+  day date NOT NULL, org_id uuid, team_id uuid, project_id uuid, key_id uuid, user_id uuid, end_user_id uuid, agent_id uuid,
+  served_group_id uuid, provider text, deployment_id uuid, route_family text, http_status smallint, cache_hit boolean, client_kind text,
+  requests bigint NOT NULL DEFAULT 0, errors bigint NOT NULL DEFAULT 0, sampled_logs bigint NOT NULL DEFAULT 0,
+  duration_ms_sum bigint NOT NULL DEFAULT 0, ttft_ms_sum bigint NOT NULL DEFAULT 0, ttft_count bigint NOT NULL DEFAULT 0,
+  input_tokens bigint NOT NULL DEFAULT 0, output_tokens bigint NOT NULL DEFAULT 0,
+  cache_read_tokens bigint NOT NULL DEFAULT 0, cache_write_tokens bigint NOT NULL DEFAULT 0,
+  UNIQUE NULLS NOT DISTINCT (day, org_id, team_id, project_id, key_id, user_id, end_user_id, agent_id, served_group_id, provider,
+    deployment_id, route_family, http_status, cache_hit, client_kind)
+) PARTITION BY RANGE (day);
+CREATE TABLE request_rollups_default PARTITION OF request_rollups DEFAULT;
+
+CREATE TABLE tool_call_rollups (
+  day date NOT NULL, mcp_server_id uuid, tool_name text, org_id uuid, team_id uuid,
+  calls bigint NOT NULL DEFAULT 0, errors bigint NOT NULL DEFAULT 0, duration_ms_sum bigint NOT NULL DEFAULT 0,
+  UNIQUE NULLS NOT DISTINCT (day, mcp_server_id, tool_name, org_id, team_id)
+) PARTITION BY RANGE (day);
+CREATE TABLE tool_call_rollups_default PARTITION OF tool_call_rollups DEFAULT;
+
+CREATE TABLE deployment_health_checks (
+  check_id uuid NOT NULL, deployment_id uuid NOT NULL, model_group_id uuid, checked_at timestamptz NOT NULL,
+  source text NOT NULL CHECK (source IN ('probe', 'manual', 'circuit')), status text NOT NULL, latency_ms integer CHECK (latency_ms >= 0),
+  error_class text, error_message text, checked_by text, instance_id uuid,
+  PRIMARY KEY (checked_at, check_id)
+) PARTITION BY RANGE (checked_at);
+CREATE TABLE deployment_health_checks_default PARTITION OF deployment_health_checks DEFAULT;
+CREATE INDEX deployment_health_checks_deployment ON deployment_health_checks (deployment_id, checked_at DESC);
+
+-- 请求日志的擦除请求（`request-logs/erasure`）：持久化，分批执行，崩溃后可续做。
+CREATE TABLE request_log_erasures (
+  id uuid PRIMARY KEY, requested_by text NOT NULL, org_id uuid REFERENCES organizations (id), user_id uuid REFERENCES users (id),
+  end_user_id uuid REFERENCES end_users (id),
+  state text NOT NULL CHECK (state IN ('pending', 'running', 'done', 'failed')),
+  rows_done bigint NOT NULL DEFAULT 0 CHECK (rows_done >= 0), created_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
+  CHECK (num_nonnulls(user_id, end_user_id) = 1)
 );
 
 INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');

@@ -69,6 +69,17 @@ impl Budget {
             _ => Ok(()),
         }
     }
+
+    /// At least as tight as `parent`: when `parent` has a hard limit, this budget has one in the
+    /// same period and it is no larger (a different period is never within: fail closed).
+    pub fn within(&self, parent: &Budget) -> bool {
+        match parent.hard_limit {
+            None => true,
+            Some(limit) => {
+                self.period == parent.period && self.hard_limit.is_some_and(|own| own <= limit)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -181,6 +192,20 @@ impl RateLimits {
         }
         Ok(())
     }
+
+    /// At least as tight as `parent` on every limit `parent` sets (a limit that is unset here
+    /// while `parent` sets it is wider), and the same basis for token limits.
+    pub fn within(&self, parent: &RateLimits) -> bool {
+        fn tight<T: PartialOrd>(own: Option<T>, parent: Option<T>) -> bool {
+            parent.is_none_or(|limit| own.is_some_and(|own| own <= limit))
+        }
+        tight(self.rpm, parent.rpm)
+            && tight(self.tpm, parent.tpm)
+            && tight(self.tpd, parent.tpd)
+            && tight(self.max_concurrency, parent.max_concurrency)
+            && tight(self.enqueued_tokens, parent.enqueued_tokens)
+            && (parent.tpm.is_none() || self.tpm_basis == parent.tpm_basis)
+    }
 }
 
 /// Every invariant of a policy is a budget invariant, and each `Budget` validates while it
@@ -213,5 +238,29 @@ impl LimitPolicy {
             rate.validate()?;
         }
         Ok(())
+    }
+
+    /// Whether this policy binds at least as tightly as `parent` on everything `parent` limits:
+    /// a hard budget of the same period and no larger, every rate limit set and no larger, and
+    /// the same for each per-resource entry. What `parent` leaves unlimited is free.
+    pub fn within(&self, parent: &LimitPolicy) -> bool {
+        let budget_ok = parent
+            .budget
+            .is_none_or(|p| self.budget.is_some_and(|c| c.within(&p)));
+        let rate_ok = parent
+            .rate
+            .is_none_or(|p| self.rate.is_some_and(|c| c.within(&p)));
+        budget_ok
+            && rate_ok
+            && parent.resource_budgets.iter().all(|(resource, p)| {
+                self.resource_budgets
+                    .get(resource)
+                    .is_some_and(|c| c.within(p))
+            })
+            && parent.resource_rates.iter().all(|(resource, p)| {
+                self.resource_rates
+                    .get(resource)
+                    .is_some_and(|c| c.within(p))
+            })
     }
 }

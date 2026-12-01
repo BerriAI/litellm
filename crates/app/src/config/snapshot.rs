@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use litellm_domain::cost::catalog::CatalogDocument;
-use litellm_domain::ids::{DeploymentId, OrgId};
+use litellm_domain::cost::backfill::CostAdjustments;
+use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry};
+use litellm_domain::cost::price::Markup;
+use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
 use litellm_ports::config::{DeploymentRow, GlobalConfig, McpConfig, OrgConfig, RevisionVector};
 use tokio::sync::watch;
 
@@ -18,10 +20,66 @@ pub struct Snapshot {
     pub orgs: im::HashMap<OrgId, Arc<OrgConfig>>,
     /// The active price catalog, loaded together with the snapshot that names it.
     pub catalog: Option<Arc<CatalogDocument>>,
+    /// The catalog with the entries an organization holds laid over it, for each organization that
+    /// holds any. Only that organization's private deployments are priced from it (§8.8).
+    pub org_catalogs: im::HashMap<OrgId, Arc<CatalogDocument>>,
+    /// The live cost adjustments of the price version the snapshot holds.
+    pub cost_adjustments: Arc<CostAdjustments>,
     pub generation: u64,
 }
 
 impl Snapshot {
+    /// The catalog that prices a deployment of `owner`: the organization's own when it holds price
+    /// overrides, the active catalog otherwise. A gateway-wide deployment never sees an
+    /// organization's entries.
+    pub fn catalog_for(&self, owner: Option<OrgId>) -> Option<&CatalogDocument> {
+        owner
+            .and_then(|org| self.org_catalogs.get(&org))
+            .map(|document| &**document)
+            .or(self.catalog.as_deref())
+    }
+
+    /// The cost adjustment of the price version that applies at `at` to a call served by
+    /// `provider`; a call of a model group names it, one without a group (a resource, a guardrail,
+    /// a passthrough) is adjusted at the provider's level only.
+    pub fn adjustment_for(
+        &self,
+        provider: &str,
+        group: Option<ModelGroupId>,
+        at: jiff::Timestamp,
+    ) -> Option<Markup> {
+        self.cost_adjustments.resolve(provider, group, at)
+    }
+
+    /// The catalog entry that prices `model` served by `provider` for `owner`: the owner
+    /// organization's own catalog for its private deployments, the cost adjustment `markup` laid
+    /// over the rates. The one function every billing path prices from, so the admission bound, the
+    /// settlement and the estimate agree.
+    pub fn entry_for(
+        &self,
+        owner: Option<OrgId>,
+        provider: &str,
+        model: &str,
+        markup: Option<Markup>,
+    ) -> Option<CatalogEntry> {
+        let entry = crate::catalog::lookup(self.catalog_for(owner)?, provider, model)?;
+        Some(match markup {
+            Some(markup) => entry.clone().with_markup(markup),
+            None => entry.clone(),
+        })
+    }
+
+    /// [`entry_for`](Snapshot::entry_for) for a call of the deployment `row`, adjusted as of `at`.
+    pub fn priced_entry(
+        &self,
+        row: &DeploymentRow,
+        model: &str,
+        at: jiff::Timestamp,
+    ) -> Option<CatalogEntry> {
+        let markup = self.adjustment_for(&row.provider, Some(row.model_group_id), at);
+        self.entry_for(row.owner_org, &row.provider, model, markup)
+    }
+
     /// The deployment `id` among the global ones and those of `org`, with the name of its model
     /// group.
     pub fn deployment(&self, org: OrgId, id: DeploymentId) -> Option<(&DeploymentRow, &str)> {
@@ -104,6 +162,8 @@ impl Shared {
             }),
             orgs: im::HashMap::new(),
             catalog: None,
+            org_catalogs: im::HashMap::new(),
+            cost_adjustments: Arc::default(),
             generation: 0,
         };
         let (invalidations, _) = watch::channel(Invalidation {

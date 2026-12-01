@@ -490,6 +490,7 @@ fn plan_of(request_id: RequestId, facts: &[LineFacts], range: &Range<usize>) -> 
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
                 bound: line.bound.clone(),
+                priced_at: line.priced_at,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -807,6 +808,8 @@ impl ExecutedBatchRunner {
         });
         let admission = JobAdmission {
             bound: zero_bound(version),
+            // A zero bound prices nothing; the operation records the instant it was opened.
+            priced_at: self.parts.clock.now(),
             unboundable: None,
             input: InputTokens {
                 uncached: 0,

@@ -238,6 +238,7 @@ impl Site {
                 admin: 8,
                 jobs: 8,
                 analytics: 4,
+                logging: 1,
             },
             acquire_timeout: Duration::from_secs(10),
             analytics_statement_timeout: Duration::from_secs(30),
@@ -935,6 +936,29 @@ async fn test_endpoint_refuses_a_cel_draft_over_the_cost_limit_and_runs_a_cheap_
             .post(ORG_A, "/admin/v1/guardrails/test", trial(cheap, 1))
             .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_retired_legacy_driver_is_refused_with_a_code_that_names_the_replacement() {
+    bounded(async {
+        let site = Site::open("gr_admin_retired").await;
+        for (driver, code) in [
+            ("lakera", "driver_retired_use_lakera_v2"),
+            ("noma", "driver_retired_use_noma_v2"),
+            ("agent_365", "unknown_driver"),
+            ("no_such_driver", "unknown_driver"),
+        ] {
+            let (status, body) = site
+                .create_with(PLATFORM, None, "retired", driver, json!({}))
+                .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{driver} {body}");
+            assert_eq!(body["error"]["code"], code, "{driver} {body}");
+            assert_eq!(body["error"]["field"], "driver", "{driver}");
+        }
         site.close().await;
     })
     .await;

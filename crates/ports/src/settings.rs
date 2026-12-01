@@ -2,6 +2,7 @@
 
 use std::future::Future;
 
+use litellm_domain::admin::settings::OrgBounds;
 use litellm_domain::ids::{OrgId, TeamId};
 
 use crate::tenancy::{AuditEntry, TenancyError};
@@ -61,6 +62,19 @@ pub trait SettingsRepo: Send + Sync {
         expected_version: Option<u64>,
         affects_requests: bool,
     ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    /// The ceilings of a live organization (its limit policy and model allowlist); `NotFound` if
+    /// it is missing or deleted.
+    fn org_bounds(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<OrgBounds, TenancyError>> + Send;
+
+    /// The organization of the live team `team`; `None` when there is no such team.
+    fn team_org(
+        &self,
+        team: TeamId,
+    ) -> impl Future<Output = Result<Option<OrgId>, TenancyError>> + Send;
 
     fn asset(
         &self,

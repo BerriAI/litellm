@@ -47,6 +47,7 @@ use litellm_ports::secrets::{
     EnvelopeError, KekId, KekState, KekStore, OrgDekError, OrgDekRepo, RewrapPhase, SealedDek,
     StoredOrgDek,
 };
+use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_test_suite::browser::Browser;
 use litellm_test_suite::keycloak::{KeycloakAdmin, OidcClientSpec, UserSpec};
 use litellm_test_suite::live;
@@ -2298,7 +2299,12 @@ async fn binding_is_rechecked_on_every_use_and_refresh() {
         subject: alice_row.subject.clone(),
         binding_proof: alice_row.binding_proof.clone(),
     };
-    env.store().await.put(&replayed).await.unwrap();
+    let audit = AuditEntry {
+        id: litellm_domain::ids::EventId::new(Ulid::new()),
+        actor_kind: AuditActorKind::System,
+        actor_id: "oauth-test".to_owned(),
+    };
+    env.store().await.put(&replayed, &audit).await.unwrap();
     let bob_with_alices_email = GatewayUser {
         email: Some(ALICE.to_owned()),
         ..bob.clone()
@@ -3438,4 +3444,120 @@ async fn idjag_concurrent_callers_with_different_subjects_never_share_a_token() 
         .collect();
     presented.sort();
     assert_eq!(presented, ["subject-one", "subject-two"]);
+}
+
+#[tokio::test]
+async fn unstored_exchange_returns_the_tokens_checks_state_and_issuer_and_stores_nothing() {
+    let env = CodeEnv::new("oauth_code_unstored").await;
+    let mut t = env
+        .target("bridged", binding(BindingMode::Disabled), Vec::new())
+        .await;
+    t.def.auth = UpstreamAuth::OauthDelegate { dcr_bridge: true };
+    let client = env.client(Lock::Redis(env.rig.lock())).await;
+    let alice = env.user(ALICE).await;
+
+    let callback = env.authorize(&client, &t, &alice).await;
+    let missing = client
+        .exchange_unstored(&t.up(), &alice, &callback.code, &callback.state, None)
+        .await;
+    assert_eq!(missing.unwrap_err(), ExchangeError::MissingIssuer);
+    assert_eq!(env.grant_requests("authorization_code"), 0);
+
+    let callback = env.authorize(&client, &t, &alice).await;
+    let grant = client
+        .exchange_unstored(
+            &t.up(),
+            &alice,
+            &callback.code,
+            &callback.state,
+            callback.iss.as_deref(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant.access_token.expose(), FIRST_TOKEN);
+    assert!(grant.refresh_token.is_some());
+    assert_eq!(env.grant_requests("authorization_code"), 1);
+    let request = env.fake.requests().pop().unwrap();
+    assert!(
+        request
+            .field("code_verifier")
+            .is_some_and(|v| v.len() >= 43)
+    );
+    assert!(
+        env.stored(&t, &alice).await.is_none(),
+        "nothing of a bridged authorization is stored"
+    );
+
+    let replay = client
+        .exchange_unstored(
+            &t.up(),
+            &alice,
+            &callback.code,
+            &callback.state,
+            callback.iss.as_deref(),
+        )
+        .await;
+    assert_eq!(replay.unwrap_err(), ExchangeError::InvalidState);
+
+    let bob = env.user("bob@example.test").await;
+    let callback = env.authorize(&client, &t, &alice).await;
+    let stolen = client
+        .exchange_unstored(
+            &t.up(),
+            &bob,
+            &callback.code,
+            &callback.state,
+            callback.iss.as_deref(),
+        )
+        .await;
+    assert_eq!(
+        stolen.unwrap_err(),
+        ExchangeError::InvalidState,
+        "the state is bound to the user it started for"
+    );
+    env.close().await;
+}
+
+#[tokio::test]
+async fn unstored_refresh_rotates_for_the_holder_and_reports_a_revoked_grant() {
+    let env = CodeEnv::new("oauth_code_unstored_refresh").await;
+    let mut t = env
+        .target("renewed", binding(BindingMode::Disabled), Vec::new())
+        .await;
+    t.def.auth = UpstreamAuth::OauthDelegate { dcr_bridge: true };
+    let client = env.client(Lock::Redis(env.rig.lock())).await;
+    let alice = env.user(ALICE).await;
+    let callback = env.authorize(&client, &t, &alice).await;
+    let first = client
+        .exchange_unstored(
+            &t.up(),
+            &alice,
+            &callback.code,
+            &callback.state,
+            callback.iss.as_deref(),
+        )
+        .await
+        .unwrap();
+    let presented = first.refresh_token.clone().unwrap();
+
+    let next = client.refresh_unstored(&t.up(), &presented).await.unwrap();
+    assert_eq!(env.grant_requests("refresh_token"), 1);
+    assert_ne!(next.access_token.expose(), first.access_token.expose());
+    assert_ne!(
+        next.refresh_token.as_ref().map(|t| t.expose().to_owned()),
+        Some(presented.expose().to_owned()),
+        "the upstream rotated the refresh token"
+    );
+    assert!(env.stored(&t, &alice).await.is_none());
+
+    env.fake.revoke_refresh_tokens();
+    let revoked = client.refresh_unstored(&t.up(), &presented).await;
+    assert_eq!(
+        revoked.unwrap_err(),
+        ExchangeError::Rejected {
+            error: Some("invalid_grant".to_owned())
+        }
+    );
+
+    env.close().await;
 }

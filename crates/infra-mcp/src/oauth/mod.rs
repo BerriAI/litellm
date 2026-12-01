@@ -22,12 +22,13 @@ mod client_auth;
 mod client_credentials;
 mod discovery;
 mod exchange;
+mod id_token;
 mod idjag;
 mod token_cache;
 
 pub use authorization_code::{
     AuthCodeConfig, AuthorizationCodeClient, AuthorizeUrl, ExchangeError, GatewayUser,
-    InsufficientScope, Sources, UpstreamOAuth, UserToken,
+    InsufficientScope, Sources, UpstreamGrant, UpstreamOAuth, UserToken,
 };
 pub use client_auth::{Assertion, ClientAuthError, ClientCreds, apply};
 pub use client_credentials::{TokenError, TokenSource};
@@ -35,6 +36,7 @@ pub use discovery::{
     AsMetadata, Corroboration, DiscoveryError, discover, protected_resource_servers,
 };
 pub use exchange::{SubjectExchangeError, TokenExchangeClient};
+pub use id_token::JwksIdTokenVerifier;
 pub use idjag::{IdJagClient, user_token_flow_id};
 pub use token_cache::TokenConfig;
 

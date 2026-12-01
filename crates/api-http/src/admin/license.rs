@@ -197,6 +197,7 @@ async fn get_license<Au: AdminAuthority, L: LicenseAdminFlows>(
 
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = LicenseImportBody)]
 pub(crate) struct ImportBody {
     envelopes: Vec<String>,
 }

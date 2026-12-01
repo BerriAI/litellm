@@ -388,3 +388,196 @@ async fn ui_config_is_public_minimal_no_cache_and_has_a_fixed_key_set() {
     let put = Req::new(Method::PUT, "/ui/v1/config").send(&rig.app).await;
     assert_eq!(put.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
+
+fn policy(mode: &str, days: u32, bytes: u32, rate: f64) -> serde_json::Value {
+    json!({
+        "body_mode": mode,
+        "body_retention_days": days,
+        "max_body_bytes": bytes,
+        "redaction": {"extra_patterns": [], "use_guardrail_mask": false},
+        "store_upstream_request": false,
+        "success_sample_rate": rate,
+    })
+}
+
+#[tokio::test]
+async fn request_logging_org_override_can_only_tighten() {
+    let rig = AdminRig::new("settings_request_logging_override").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    let org = rig.base.org;
+    let platform = admin
+        .write(Method::PUT, "/admin/v1/settings/request-logging")
+        .json(&policy("errors_only", 10, 1000, 0.5))
+        .send(&rig.app)
+        .await;
+    assert_eq!(platform.status(), StatusCode::OK);
+    let path = format!("/admin/v1/settings/request-logging?org_id={org}");
+    // Every way to loosen the platform value is refused with the field named, nothing is stored.
+    for (field, widened) in [
+        ("body_mode", policy("all", 10, 1000, 0.5)),
+        ("body_retention_days", policy("errors_only", 11, 1000, 0.5)),
+        ("max_body_bytes", policy("errors_only", 10, 1001, 0.5)),
+        ("success_sample_rate", policy("errors_only", 10, 1000, 0.9)),
+    ] {
+        let refused = admin
+            .write(Method::PUT, &path)
+            .json(&widened)
+            .send(&rig.app)
+            .await;
+        assert_eq!(
+            refused.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{field}"
+        );
+        let body = body_json(refused).await;
+        assert_eq!(body["error"]["details"]["fields"][0]["path"], field);
+    }
+    let missing = admin.get(&path).send(&rig.app).await;
+    assert_eq!(
+        missing.status(),
+        StatusCode::NOT_FOUND,
+        "no override was stored"
+    );
+    // A tighter one is stored and read back; the platform row is untouched.
+    let tighter = admin
+        .write(Method::PUT, &path)
+        .json(&policy("none", 3, 100, 0.1))
+        .send(&rig.app)
+        .await;
+    assert_eq!(tighter.status(), StatusCode::OK);
+    let read = body_json(admin.get(&path).send(&rig.app).await).await;
+    assert_eq!(read["value"]["body_mode"], "none");
+    let platform = body_json(
+        admin
+            .get("/admin/v1/settings/request-logging")
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(platform["value"]["body_mode"], "errors_only");
+    // Other namespaces take no override.
+    let pricing = admin
+        .write(
+            Method::PUT,
+            &format!("/admin/v1/settings/pricing?org_id={org}"),
+        )
+        .json(&json!({"block_requests_without_pricing": true}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(pricing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn team_override_is_bounded_by_the_organization_override_and_needs_its_own_organization() {
+    use litellm_ports::tenancy::NewOrg;
+    let rig = AdminRig::new("settings_request_logging_team").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    let base = &rig.base;
+    let org_path = format!("/admin/v1/settings/request-logging?org_id={}", base.org);
+    let team_path = format!(
+        "/admin/v1/settings/request-logging?org_id={}&team_id={}",
+        base.org, base.team
+    );
+    let set =
+        |path: &str, p: serde_json::Value| admin.write(Method::PUT, path).json(&p).send(&rig.app);
+    assert_eq!(
+        set(&org_path, policy("errors_only", 5, 500, 0.5))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    // The team may not exceed what its organization allows, though the platform default would.
+    assert_eq!(
+        set(&team_path, policy("all", 5, 500, 0.5)).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        set(&team_path, policy("errors_only", 4, 500, 0.5))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    // A team named with another organization's id is not found.
+    let other = base
+        .tenancy
+        .create_org(
+            &base.root,
+            NewOrg {
+                name: "elsewhere".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let crossed = format!(
+        "/admin/v1/settings/request-logging?org_id={other}&team_id={}",
+        base.team
+    );
+    assert_eq!(
+        set(&crossed, policy("none", 1, 1, 0.0)).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let lonely = "/admin/v1/settings/request-logging?team_id=01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    assert_eq!(
+        set(lonely, policy("none", 1, 1, 0.0)).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn org_admin_overrides_only_its_own_organization_and_a_member_cannot() {
+    use litellm_domain::authz::Role;
+    use litellm_ports::tenancy::{NewMembership, NewOrg};
+    let rig = AdminRig::new("settings_request_logging_roles").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let other = base
+        .tenancy
+        .create_org(
+            &base.root,
+            NewOrg {
+                name: "second-org".into(),
+            },
+        )
+        .await
+        .unwrap();
+    for (email, role, org, team) in [
+        ("oa@example.test", Role::OrgAdmin, base.org, None),
+        ("mem@example.test", Role::Member, base.org, Some(base.team)),
+    ] {
+        let user = base.user_with_password(email, super::PASSWORD).await;
+        base.tenancy
+            .add_membership(
+                &base.root,
+                NewMembership {
+                    user,
+                    org,
+                    team,
+                    project: None,
+                    role,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let oa = rig.login("oa@example.test", super::PASSWORD).await;
+    let member = rig.login("mem@example.test", super::PASSWORD).await;
+    let own = format!("/admin/v1/settings/request-logging?org_id={}", base.org);
+    let foreign = format!("/admin/v1/settings/request-logging?org_id={other}");
+    let put = |who: &super::admin_identity::Browser, path: &str| {
+        who.write(Method::PUT, path)
+            .json(&policy("none", 7, 65536, 1.0))
+            .send(&rig.app)
+    };
+    assert_eq!(put(&oa, &own).await.status(), StatusCode::OK);
+    assert_eq!(put(&oa, &foreign).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(put(&member, &own).await.status(), StatusCode::FORBIDDEN);
+    // The organization admin cannot write the platform value.
+    let platform = oa
+        .write(Method::PUT, "/admin/v1/settings/request-logging")
+        .json(&policy("none", 7, 65536, 1.0))
+        .send(&rig.app)
+        .await;
+    assert_eq!(platform.status(), StatusCode::FORBIDDEN);
+}

@@ -290,6 +290,10 @@ fn encode(rec: &SessionRecord, ttl_ms: u64) -> Vec<Vec<u8>> {
         args.push(b"p".to_vec());
         args.push(provider.to_string().into_bytes());
     }
+    if let Some(email) = &rec.sso_verified_email {
+        args.push(b"v".to_vec());
+        args.push(email.clone().into_bytes());
+    }
     args
 }
 
@@ -323,7 +327,12 @@ fn decode(items: Vec<Value>) -> Result<SessionRecord, SessionStoreError> {
                 .map_err(|_| corrupt())?,
         ),
     };
+    let sso_verified_email = match fields.get(b"v".as_slice()) {
+        None => None,
+        Some(raw) => Some(std::str::from_utf8(raw).map_err(|_| corrupt())?.to_owned()),
+    };
     Ok(SessionRecord {
+        sso_verified_email,
         user_id: text(b"u")?.parse::<UserId>().map_err(|_| corrupt())?,
         provider_id,
         session_epoch: text(b"e")?.parse().map_err(|_| corrupt())?,

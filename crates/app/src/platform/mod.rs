@@ -45,7 +45,7 @@ pub(crate) fn allowed(actor: &Actor, action: Action, owner: Option<OrgId>) -> bo
 }
 
 /// The user behind `actor`, when there is one.
-pub(crate) fn acting_user(actor: &Actor) -> Option<UserId> {
+pub fn acting_user(actor: &Actor) -> Option<UserId> {
     match actor.subject.caller {
         Caller::Session { user }
         | Caller::Key {

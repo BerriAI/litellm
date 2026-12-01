@@ -426,7 +426,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let value = serde_json::to_value(&req).ok()?;
         let input = f.input.uncached.saturating_add(written_tokens);
         Some(Resume {
-            frozen: frozen_request::<E>(&req, &value, input),
+            frozen: frozen_request::<E>(&req, &value, input, f.frozen.priced_at),
             req,
             cap,
             input,

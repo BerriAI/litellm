@@ -104,6 +104,8 @@ admission = 32
 admin = 8
 jobs = 4
 analytics = 4
+# The request log writer.
+logging = 4
 # Longest wait for a pooled connection.
 acquire_timeout = "5s"
 # statement_timeout of analytics sessions.
@@ -246,6 +248,10 @@ pg_failover_rto = "120s"
 # many operations one statement claims.
 recovery_interval = "60s"
 recovery_batch = 100
+# Maintenance mode for an out-of-band point-in-time restore: new billable calls get 503
+# `maintenance`, recovery is paused and /health/ready reports `maintenance`; in-flight settlements
+# finish and the management plane keeps serving. Billing imports run only in this mode.
+maintenance = false
 # UTC days a fixed-cost (PTU) accrual reaches back, for the daily job's retries and the ledger's
 # accrual window alike. One more day than this must stay shorter than the archive fence age,
 # 2 × lease_ttl + retention.reconciliation_sla.
@@ -333,6 +339,64 @@ lookup_timeout = "200ms"
 request_log_days = 30
 # Days request and response bodies are kept for a team that sets no retention. 0 keeps nothing.
 body_days = 7
+
+[admin.rate_limit]
+# Management API calls per minute per principal: reads, writes, and the expensive operations
+# (bulk, export, erasure, manual health checks).
+read_per_min = 600
+write_per_min = 120
+expensive_per_min = 10
+
+[admin.limits]
+# The most items one bulk request of the management API may carry.
+bulk_max_items = 100
+# The most rollup rows one spend export may hold; more ends the export as failed (row_cap_exceeded).
+export_max_rows = 5000000
+
+[console]
+# false serves no console routes (/ui, /, /swagger, /redoc, /robots.txt); the management API stays.
+enabled = true
+# The directory `xtask console-build` produced (console/dist); empty serves the build embedded in
+# the binary, and /ui answers 503 `console_not_built` when neither exists.
+dist_dir = ""
+# Where `GET /` goes: a path on this host.
+root_redirect = "/ui"
+# The data plane's base URL when it is served from another origin; empty is the same origin.
+data_plane_url = ""
+# Origins of the UI plugins the console may frame.
+frame_origins = []
+
+[request_log]
+# Master switch; off, no request is logged and no log job runs.
+enabled = true
+# Records the queue holds; a full queue drops records (counted), never blocks a request.
+queue_capacity = 50000
+# A batch is written when it holds this many records or this long after its first record.
+batch_rows = 2000
+batch_interval = "500ms"
+# How often the rollup tally is flushed.
+rollup_interval = "10s"
+statement_timeout = "5s"
+# Retries of a failed batch before it is dropped (counted), and the first backoff.
+write_retries = 3
+retry_backoff = "200ms"
+# Writes failing for this long raise the `request_log_write_failing` alert.
+alert_after = "60s"
+# How long after SIGTERM the writer may keep flushing.
+shutdown_grace = "10s"
+# Failed-authentication detail rows per instance per second, and per client IP per minute.
+auth_failure_per_second = 50
+auth_failure_per_ip_per_minute = 20
+# How often the stored request log policy is read again.
+policy_refresh = "30s"
+# Most extra redaction patterns a policy may carry, and the longest one in characters.
+max_redaction_patterns = 50
+max_redaction_pattern_chars = 500
+# statement_timeout of the management reads (list, detail, analytics).
+query_statement_timeout = "10s"
+# Days the rollup tables and the deployment health checks are kept.
+rollup_days = 400
+health_check_days = 90
 
 [telemetry.metrics]
 # The dedicated metrics port: GET /metrics, plus /health/live and /health/ready over the same
@@ -537,3 +601,8 @@ default_timeout = "10s"
 # 10000000) or writes more bytes (1024 to 16 MiB) than these is refused.
 # max_instructions = 100000
 # max_output_bytes = 262144
+
+# Facts about this deployment that the console shows (`GET /admin/v1/system/egress-ips`).
+[system]
+# The addresses outbound traffic leaves from, for customers who allow-list them.
+egress_ips = []

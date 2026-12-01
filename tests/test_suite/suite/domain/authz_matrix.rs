@@ -365,3 +365,56 @@ fn team_admin_creates_service_accounts_only_inside_own_team_and_not_above_its_ow
         Decision::Deny(DenyReason::NotPermitted)
     );
 }
+
+#[test]
+fn provider_connections_are_every_console_sessions_own_and_nobody_elses() {
+    use litellm_domain::authz::KeyScope;
+    let mine = target_of("own_object");
+    let theirs = target_of("other_object");
+    let roleless = Subject {
+        caller: Caller::Session {
+            user: UserId::new(u(ME)),
+        },
+        grants: Vec::new(),
+    };
+    for action in [
+        Action::Read(AdminResource::ProviderConnections),
+        Action::Write(AdminResource::ProviderConnections),
+    ] {
+        assert_eq!(authorize(&roleless, &action, &mine), Decision::Allow);
+        assert_eq!(
+            authorize(&roleless, &action, &theirs),
+            Decision::Deny(DenyReason::NotPermitted)
+        );
+        for role in [
+            Role::OrgAdmin,
+            Role::TeamAdmin,
+            Role::ProjectAdmin,
+            Role::Viewer,
+        ] {
+            assert_eq!(
+                authorize(&subject_of(role), &action, &mine),
+                Decision::Allow,
+                "{role:?}"
+            );
+            assert_eq!(
+                authorize(&subject_of(role), &action, &theirs),
+                Decision::Deny(DenyReason::NotPermitted),
+                "{role:?}"
+            );
+        }
+        // An API key or a gateway-issued token is not a console session, whatever it carries.
+        let key = Subject {
+            caller: Caller::Key {
+                key: litellm_domain::ids::ApiKeyId::new(u(5)),
+                owner_user: Some(UserId::new(u(ME))),
+                scopes: [KeyScope::AdminRead, KeyScope::AdminWrite].into(),
+            },
+            grants: Vec::new(),
+        };
+        assert_eq!(
+            authorize(&key, &action, &mine),
+            Decision::Deny(DenyReason::NotPermitted)
+        );
+    }
+}

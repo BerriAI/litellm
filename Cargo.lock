@@ -3801,6 +3801,8 @@ dependencies = [
  "litellm-protocol",
  "litellm-util",
  "multer",
+ "rand 0.8.8",
+ "rmcp",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -3841,6 +3843,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "thiserror 2.0.21",
@@ -3897,8 +3900,11 @@ dependencies = [
  "litellm-domain",
  "litellm-infra-http",
  "litellm-ports",
+ "litellm-protocol",
+ "litellm-util",
  "serde_json",
  "tokio",
+ "tracing",
  "url",
 ]
 
@@ -4753,6 +4759,7 @@ dependencies = [
  "litellm-infra-integrations-sinks",
  "litellm-infra-integrations-tracing",
  "litellm-infra-license",
+ "litellm-infra-mcp",
  "litellm-infra-postgres",
  "litellm-infra-prompt-sources",
  "litellm-infra-providers-agents",
@@ -4784,6 +4791,7 @@ dependencies = [
  "tracing",
  "ulid",
  "url",
+ "zeroize",
 ]
 
 [[package]]

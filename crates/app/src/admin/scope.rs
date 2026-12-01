@@ -52,11 +52,33 @@ pub fn failure(error: TenancyError) -> AdminFailure {
             kind: format!("{kind:?}"),
             count,
         },
-        other @ (TenancyError::Conflict(_)
-        | TenancyError::LicenseLimit(_)
-        | TenancyError::Persistence(_)) => {
+        // A stale `If-Match` and a name already taken are both 409; the repositories word a stale
+        // version as "... version ...".
+        TenancyError::Conflict(reason) if reason.contains("version") => {
+            AdminFailure::VersionConflict
+        }
+        TenancyError::Conflict(_) => AdminFailure::Conflict,
+        TenancyError::LicenseLimit(rejected) => AdminFailure::LicenseLimit {
+            counter: rejected.counter.to_string(),
+            value: rejected.value.to_string(),
+            limit: rejected.limit.to_string(),
+        },
+        other @ TenancyError::Persistence(_) => {
             tracing::error!(error = %other, "a tenancy read or write failed");
             AdminFailure::Persistence
         }
+    }
+}
+
+/// Allows `action` at `target` for the actor or says `Forbidden`: the answer of a use case whose
+/// target needs no row (a platform resource) or has been built from rows already.
+pub fn permit(
+    actor: &litellm_ports::tenancy::Actor,
+    action: &litellm_domain::authz::Action,
+    target: &Target,
+) -> Result<(), AdminFailure> {
+    match litellm_domain::authz::authorize(&actor.subject, action, target) {
+        litellm_domain::authz::Decision::Allow => Ok(()),
+        litellm_domain::authz::Decision::Deny(_) => Err(AdminFailure::Forbidden),
     }
 }

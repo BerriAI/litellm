@@ -10,6 +10,8 @@ use axum::response::Response;
 use http::request::Parts;
 use http::{HeaderMap, Method, StatusCode};
 use litellm_app::admin::Actor;
+use litellm_app::admin::idempotent::principal_id;
+use litellm_app::admin::throttle::{AdminCallClass, AdminRateGate};
 use litellm_app::auth::{AuthError, RequestContext};
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::identity::sessions::SessionFlows;
@@ -51,6 +53,7 @@ pub struct AdminAuth<A, S> {
     authenticator: Arc<A>,
     sessions: Arc<S>,
     edge: PublicEdge,
+    throttle: Option<Arc<dyn AdminRateGate>>,
 }
 
 impl<A, S> AdminAuth<A, S> {
@@ -59,7 +62,14 @@ impl<A, S> AdminAuth<A, S> {
             authenticator,
             sessions,
             edge,
+            throttle: None,
         }
+    }
+
+    /// Counts every authenticated call against the principal's per-minute limits.
+    pub fn with_throttle(mut self, gate: Arc<dyn AdminRateGate>) -> Self {
+        self.throttle = Some(gate);
+        self
     }
 }
 
@@ -69,7 +79,31 @@ impl<A, S> Clone for AdminAuth<A, S> {
             authenticator: Arc::clone(&self.authenticator),
             sessions: Arc::clone(&self.sessions),
             edge: self.edge.clone(),
+            throttle: self.throttle.clone(),
         }
+    }
+}
+
+/// Routes whose last path segment names a bulk, export, erasure, manual-check or invitation resend
+/// operation.
+const EXPENSIVE_SEGMENTS: [&str; 7] = [
+    "bulk",
+    "bulk-update",
+    "bulk-create",
+    "erasure",
+    "exports",
+    "health-checks",
+    "resend",
+];
+
+/// The throttle class of a call: reads count apart from writes, and the expensive operations are
+/// writes with a stricter limit.
+fn call_class(method: &Method, path: &str) -> AdminCallClass {
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    match (is_unsafe(method), EXPENSIVE_SEGMENTS.contains(&last)) {
+        (true, true) => AdminCallClass::Expensive,
+        (true, false) => AdminCallClass::Write,
+        (false, _) => AdminCallClass::Read,
     }
 }
 
@@ -109,6 +143,14 @@ where
                     .await?
             }
         };
+        if let Some(gate) = &self.throttle {
+            gate.check(
+                &principal_id(&actor),
+                call_class(&parts.method, parts.uri.path()),
+            )
+            .await
+            .map_err(AdminError::from)?;
+        }
         Ok(AdminCaller { actor, ctx })
     }
 }
@@ -241,8 +283,8 @@ fn if_match(headers: &HeaderMap) -> Result<IfMatch, AdminError> {
             false => Ok(IfMatch(None)),
         };
     };
+    // A version is compared exactly: a weak tag (`W/"3"`) or `*` names no version (D4).
     let text = value.to_str().unwrap_or("").trim();
-    let text = text.strip_prefix("W/").unwrap_or(text);
     text.trim_matches('"')
         .parse::<u64>()
         .map(|version| IfMatch(Some(version)))

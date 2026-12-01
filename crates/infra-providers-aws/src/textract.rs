@@ -283,7 +283,7 @@ impl CostBoundProvider for TextractAdapter {
             .aws
             .deps
             .prices
-            .model(price, &self.id(), &model)
+            .model_for(price, d.row, &self.id(), &model, req.priced_at)
             .ok_or(fail("cost", "price_missing"))?;
         let inputs = BoundInputs {
             ocr_pages: Some(PAGES_PER_CALL),

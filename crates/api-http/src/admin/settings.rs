@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::to_bytes;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, RawQuery, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
@@ -13,11 +13,13 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use litellm_app::admin::failure::AdminFailure;
 use litellm_app::admin::settings::{AssetKind, Namespace, SettingView, SettingsFlows};
 use litellm_domain::admin::settings::MAX_ASSET_BYTES;
-use serde_json::{Value, json};
+use litellm_domain::ids::{OrgId, TeamId};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, json_body};
-use super::ok;
+use super::openapi::SettingReply;
+use super::{ok, path_id, query_param, shape};
 use crate::session::PublicEdge;
 
 /// The routes behind a management session or key.
@@ -39,6 +41,10 @@ where
             "/admin/v1/hub-settings",
             get(read_fixed::<Au, S, HUB>).put(write_fixed::<Au, S, HUB>),
         )
+        .route(
+            "/admin/v1/tenant-defaults/{kind}",
+            get(read_defaults::<Au, S>).put(write_defaults::<Au, S>),
+        )
         .route("/admin/v1/ui-settings/logo", put(upload_logo::<Au, S>))
         .route(
             "/admin/v1/ui-settings/favicon",
@@ -57,6 +63,31 @@ pub fn public_router<S: SettingsFlows>(service: Arc<S>) -> Router {
         .route("/ui/v1/logo", get(public_logo::<S>))
         .route("/ui/v1/favicon", get(public_favicon::<S>))
         .with_state(service)
+}
+
+/// `?org_id=` and `?team_id=`: the override of an organization or of a team inside it, which only the
+/// request log policy has.
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct OverrideQuery {
+    org_id: Option<String>,
+    team_id: Option<String>,
+}
+
+impl OverrideQuery {
+    /// The override this names; `None` for the platform value. A team needs its organization.
+    fn target(&self) -> Result<Option<(OrgId, Option<TeamId>)>, AdminError> {
+        match (&self.org_id, &self.team_id) {
+            (None, None) => Ok(None),
+            (Some(org), team) => Ok(Some((
+                path_id::<OrgId>(org)?,
+                team.as_deref().map(path_id::<TeamId>).transpose()?,
+            ))),
+            (None, Some(_)) => Err(AdminError::bad_request(
+                "`team_id` needs `org_id`, the organization the team belongs to",
+            )),
+        }
+    }
 }
 
 const UI: u8 = 0;
@@ -79,10 +110,10 @@ fn namespace(raw: &str) -> Result<Namespace, AdminError> {
 }
 
 fn view(ns: Namespace, setting: &SettingView) -> Response {
-    let mut resp = ok(&json!({
-        "namespace": ns.name(),
-        "value": setting.value,
-        "version": setting.version,
+    let mut resp = ok(&shape(&SettingReply {
+        namespace: ns.name().to_owned(),
+        value: setting.value.clone(),
+        version: setting.version,
     }));
     if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", setting.version)) {
         resp.headers_mut().insert(ETAG, etag);
@@ -90,13 +121,21 @@ fn view(ns: Namespace, setting: &SettingView) -> Response {
     resp
 }
 
-#[utoipa::path(get, path = "/admin/v1/settings/{namespace}", tag = "settings", operation_id = "settings_read", params(("namespace" = String, Path, description = "pricing, routing-defaults, request-logging, websearch-interception, observability, release-check, ui-settings, hub")), responses((status = 200, body = crate::admin::openapi::SettingReply), (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 404, body = crate::admin::openapi::ErrorEnvelope)))]
+#[utoipa::path(get, path = "/admin/v1/settings/{namespace}", tag = "settings", operation_id = "settings_read", params(("namespace" = String, Path, description = "pricing, routing-defaults, request-logging, websearch-interception, observability, release-check, ui-settings, hub"), ("org_id" = Option<String>, Query, description = "an organization override, request-logging only"), ("team_id" = Option<String>, Query, description = "a team override inside org_id, request-logging only")), responses((status = 200, body = crate::admin::openapi::SettingReply), (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 404, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn read<Au: AdminAuthority, S: SettingsFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
     Path(raw): Path<String>,
+    Query(over): Query<OverrideQuery>,
 ) -> Result<Response, AdminError> {
     let ns = namespace(&raw)?;
+    if let Some((org, team)) = over.target()? {
+        let setting = st
+            .service
+            .get_override(&caller.actor, ns, org, team)
+            .await?;
+        return Ok(view(ns, &setting));
+    }
     let setting = st.service.get(&caller.actor, ns).await?;
     Ok(view(ns, &setting))
 }
@@ -114,28 +153,38 @@ async fn put_value<Au: AdminAuthority, S: SettingsFlows>(
     st: &Group<Au, S>,
     caller: &AdminCaller,
     ns: Namespace,
+    over: Option<(OrgId, Option<TeamId>)>,
     if_match: IfMatch,
     req: Request,
 ) -> Result<Response, AdminError> {
     let (parts, body) = req.into_parts();
     let value: Value = json_body(&parts.headers, body).await?;
-    let stored = st
-        .service
-        .put(&caller.actor, ns, &value, if_match.0)
-        .await?;
+    let stored = match over {
+        Some((org, team)) => {
+            st.service
+                .put_override(&caller.actor, ns, org, team, &value, if_match.0)
+                .await?
+        }
+        None => {
+            st.service
+                .put(&caller.actor, ns, &value, if_match.0)
+                .await?
+        }
+    };
     Ok(view(ns, &stored))
 }
 
-#[utoipa::path(put, path = "/admin/v1/settings/{namespace}", tag = "settings", request_body = Object, params(("namespace" = String, Path), ("If-Match" = Option<String>, Header)), responses((status = 200, body = crate::admin::openapi::SettingReply), (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 409, body = crate::admin::openapi::ErrorEnvelope), (status = 428, body = crate::admin::openapi::ErrorEnvelope)))]
+#[utoipa::path(put, path = "/admin/v1/settings/{namespace}", tag = "settings", request_body = Object, params(("namespace" = String, Path), ("org_id" = Option<String>, Query), ("team_id" = Option<String>, Query), ("If-Match" = Option<String>, Header)), responses((status = 200, body = crate::admin::openapi::SettingReply), (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 409, body = crate::admin::openapi::ErrorEnvelope), (status = 428, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn write<Au: AdminAuthority, S: SettingsFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
     Path(raw): Path<String>,
+    Query(over): Query<OverrideQuery>,
     if_match: IfMatch,
     req: Request,
 ) -> Result<Response, AdminError> {
     let ns = namespace(&raw)?;
-    put_value(&st, &caller, ns, if_match, req).await
+    put_value(&st, &caller, ns, over.target()?, if_match, req).await
 }
 
 async fn write_fixed<Au: AdminAuthority, S: SettingsFlows, const W: u8>(
@@ -144,7 +193,52 @@ async fn write_fixed<Au: AdminAuthority, S: SettingsFlows, const W: u8>(
     if_match: IfMatch,
     req: Request,
 ) -> Result<Response, AdminError> {
-    put_value(&st, &caller, fixed(W), if_match, req).await
+    put_value(&st, &caller, fixed(W), None, if_match, req).await
+}
+
+/// `team` or `user`: the tenant defaults a new team or a new user starts with.
+fn defaults_namespace(kind: &str) -> Result<Namespace, AdminError> {
+    match kind {
+        "team" => Ok(Namespace::TenantDefaultsTeam),
+        "user" => Ok(Namespace::TenantDefaultsUser),
+        _ => Err(AdminError::not_found()),
+    }
+}
+
+/// `?org_id=` selects an organization's own row; without it the platform row.
+fn defaults_org(query: &Option<String>) -> Result<Option<OrgId>, AdminError> {
+    query_param::<OrgId>(query, "org_id")
+}
+
+async fn read_defaults<Au: AdminAuthority, S: SettingsFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(kind): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    let ns = defaults_namespace(&kind)?;
+    let org = defaults_org(&query)?;
+    let setting = st.service.get_defaults(&caller.actor, ns, org).await?;
+    Ok(view(ns, &setting))
+}
+
+async fn write_defaults<Au: AdminAuthority, S: SettingsFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(kind): Path<String>,
+    RawQuery(query): RawQuery,
+    if_match: IfMatch,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let ns = defaults_namespace(&kind)?;
+    let org = defaults_org(&query)?;
+    let (parts, body) = req.into_parts();
+    let value: Value = json_body(&parts.headers, body).await?;
+    let stored = st
+        .service
+        .put_defaults(&caller.actor, ns, org, &value, if_match.0)
+        .await?;
+    Ok(view(ns, &stored))
 }
 
 async fn upload<Au: AdminAuthority, S: SettingsFlows>(

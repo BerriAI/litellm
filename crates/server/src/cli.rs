@@ -28,6 +28,16 @@ pub(crate) enum Command {
         #[arg(long)]
         seed: Option<PathBuf>,
     },
+    /// Imports ledger records (JSON lines) after a point-in-time restore. Runs only with
+    /// `billing.maintenance = true`; idempotent by operation and event id.
+    BillingImport {
+        /// The file: one settled operation with its spend event per line.
+        #[arg(long)]
+        file: PathBuf,
+        /// Email of an active platform administrator of the database.
+        #[arg(long)]
+        actor: String,
+    },
     /// Prints the hash of the database schema this binary was built for.
     SchemaHash,
     /// Prints an OpenAPI document (`xtask openapi` writes both for the console).

@@ -223,6 +223,8 @@ where
                     other => KeyError::Persistence(other.to_string()),
                 })?;
         }
+        self.gate_route_acl(actor, id, stored.target.org, &patch)
+            .await?;
         let write = KeyWrite {
             audit: audit_entry(actor, EventId::new(self.ids.ulid())),
             event: EventId::new(self.ids.ulid()),
@@ -231,6 +233,54 @@ where
         self.admin
             .update_key(&write, id, expected_version, &patch)
             .await
+    }
+
+    /// The passthrough route ACL is the `passthrough_route_acl` feature: without the license a
+    /// first or changed list is refused, narrowing a list and clearing it back to the default pass.
+    async fn gate_route_acl(
+        &self,
+        actor: &Actor,
+        id: ApiKeyId,
+        org: Option<litellm_domain::ids::OrgId>,
+        patch: &KeyPatch,
+    ) -> Result<(), KeyError> {
+        if patch.allowed_passthrough_routes.is_none() && patch.denied_passthrough_routes.is_none() {
+            return Ok(());
+        }
+        let (allowed, denied) = self.admin.passthrough_acl(id).await?;
+        let object = GatedObject {
+            kind: "api_key",
+            id: id.to_string(),
+            org,
+        };
+        let routes = |list: &Option<Vec<String>>| {
+            list.as_ref()
+                .map(|names| GatedConfig::Routes(names.iter().cloned().collect()))
+        };
+        for (change, before) in [
+            (&patch.allowed_passthrough_routes, allowed),
+            (&patch.denied_passthrough_routes, denied),
+        ] {
+            let Some(after) = change else {
+                continue;
+            };
+            self.gate
+                .check_write(
+                    actor,
+                    FeatureId::PassthroughRouteAcl,
+                    routes(&before).as_ref(),
+                    routes(after).as_ref(),
+                    &object,
+                )
+                .await
+                .map_err(|e| match e {
+                    LicenseError::LicenseRequired { feature } => {
+                        KeyError::LicenseRequired { feature }
+                    }
+                    other => KeyError::Persistence(other.to_string()),
+                })?;
+        }
+        Ok(())
     }
 
     /// The actor edits a key that acts with its owner's roles: it must be that user or outrank

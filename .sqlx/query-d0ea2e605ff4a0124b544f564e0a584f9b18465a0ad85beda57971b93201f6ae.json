@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tools (id, name, kind, mcp_tool_id, org_id)\n                 SELECT gen_random_uuid(), t.tool_name, 'mcp', t.id, NULL\n                   FROM mcp_tools t WHERE t.server_id = $1 AND t.tool_name = $2\n                 ON CONFLICT (mcp_tool_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d0ea2e605ff4a0124b544f564e0a584f9b18465a0ad85beda57971b93201f6ae"
+}

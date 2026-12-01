@@ -460,6 +460,7 @@ impl Stack {
             config_deadline: DEADLINE,
             fail_open: s.fail_open,
             per_scope_headers: true,
+            maintenance: false,
         };
         let licensing = LicenseKit::new(&fx.h.pools, &fx.h.pool, fx.h.root.clone());
         if s.licensed {
@@ -600,6 +601,7 @@ impl Stack {
         bound: &str,
     ) -> PlannedOp {
         PlannedOp {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             key: OperationKey {
                 request_id: request,
                 attempt_index: 0,
@@ -682,6 +684,7 @@ impl Stack {
     /// The price-contract operation of a new request on the stack's tool, bounded by `bound`.
     pub(in crate::app) fn tool_op(&self, bound: &str) -> PlannedOp {
         PlannedOp {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             resource: ResourceRef::McpTool(self.tool),
             contract: SettlementContract::PriceContract,
             ..self.op(RequestId::from_ulid(Ulid::new()), 0, 0, bound)
@@ -1395,6 +1398,7 @@ async fn attached_and_fan_out_ops_share_transactions() {
         let main = plan.ops[0].key;
         let request = main.request_id;
         let attached = |slot: u16, role: AttachedRole, resource: ResourceRef| PlannedOp {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             role: OperationRole::Attached(role),
             parent: Some(main),
             resource,
@@ -2147,6 +2151,7 @@ async fn lost_lease_never_dispatches_reserved_attached_op() {
         let mut plan = s.plan(None);
         let main = plan.ops[0].key;
         let guard = PlannedOp {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             role: OperationRole::Attached(AttachedRole::GuardrailPost),
             parent: Some(main),
             resource: ResourceRef::Guardrail(GuardrailId::new(Ulid::new())),
@@ -2848,6 +2853,54 @@ async fn stale_snapshot_is_not_ready() {
     .await;
 }
 
+/// Maintenance mode refuses every admission with `Maintenance` before an operation exists, while
+/// the lightweight gate stays open and a ticket admitted before the switch still settles.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn maintenance_refuses_admission_and_still_settles_work_in_flight() {
+    bounded(async {
+        let s = Stack::open("adm_maintenance", Setup::default()).await;
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        assert_eq!(s.operations().await, 1);
+
+        let paused = s.service_with(AdmissionConfig {
+            maintenance: true,
+            ..s.cfg
+        });
+        assert_eq!(
+            paused
+                .admit(&p, AdmissionShape::CALL, s.plan(None))
+                .await
+                .unwrap_err(),
+            AdmissionFailure::Maintenance
+        );
+        paused.gate(&p, AdmissionShape::CALL).await.unwrap();
+        assert_eq!(
+            s.operations().await,
+            1,
+            "a refused admission wrote an operation"
+        );
+
+        let settled = paused.settle(t, vec![s.item(op, "0.01")], 0).await.unwrap();
+        assert!(matches!(
+            settled.items[0].outcome,
+            SettleOutcome::Applied { .. }
+        ));
+        assert_eq!(s.state(op).await, "settled");
+        s.close().await;
+    })
+    .await;
+}
+
 /// D6: a later attempt of a request (no attempt 0 in its batch) is admitted under its root's
 /// period anchor, so a retry never moves the budget period.
 #[tokio::test]
@@ -3134,6 +3187,7 @@ async fn cache_hit_settles_beside_dispatched_attachments_and_releases_the_rest()
         let mut plan = s.plan(None);
         let main = plan.ops[0].key;
         let attached = |slot: u16, role: AttachedRole, bound: &str| PlannedOp {
+ priced_at: jiff::Timestamp::UNIX_EPOCH,
             role: OperationRole::Attached(role),
             parent: Some(main),
             resource: ResourceRef::Guardrail(GuardrailId::new(Ulid::new())),

@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use url::Url;
 
+use super::bridge::BridgeConfig;
+use super::bridge::BridgeConfig;
 use super::kill_switch::{KillAuth, KillSwitchConfig};
 use super::price::AgentPrice;
 use crate::ids::{AgentId, CredentialId, OrgId, UserId};
@@ -68,6 +70,9 @@ pub struct AgentSpec {
     pub require_trace_id: bool,
     pub guardrails: Vec<String>,
     pub limit_policy: Option<Value>,
+    /// The platform parameters of a bridged agent ([`super::bridge::BridgeConfig`]); `None` for an
+    /// `a2a` agent.
+    pub bridge_config: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,6 +110,8 @@ pub enum SpecInvalid {
     KillSwitch,
     #[error("a guardrail name is empty")]
     Guardrail,
+    #[error("the bridge configuration is missing, not for this backend kind or not valid")]
+    BridgeConfig,
     #[error("the limit policy must be a JSON object")]
     LimitPolicy,
 }
@@ -197,6 +204,17 @@ fn check_kill_switch(config: &KillSwitchConfig) -> Result<(), SpecInvalid> {
 }
 
 impl AgentSpec {
+    /// An `a2a` agent has no bridge configuration; any other kind needs the one of its bridge.
+    fn check_bridge_config(&self) -> Result<(), SpecInvalid> {
+        match (self.backend_kind == A2A_BACKEND, &self.bridge_config) {
+            (true, None) => Ok(()),
+            (true, Some(_)) | (false, None) => Err(SpecInvalid::BridgeConfig),
+            (false, Some(value)) => BridgeConfig::parse(&self.backend_kind, value)
+                .map(|_| ())
+                .map_err(|_| SpecInvalid::BridgeConfig),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), SpecInvalid> {
         if self.name.chars().count() > NAME_MAX_CHARS || !printable(&self.name) {
             return Err(SpecInvalid::Name);
@@ -215,6 +233,7 @@ impl AgentSpec {
             (None, true) => return Err(SpecInvalid::BackendUrlMissing),
             _ => {}
         }
+        self.check_bridge_config()?;
         if self.static_headers.len() + self.passthrough_headers.len() > HEADERS_MAX {
             return Err(SpecInvalid::HeaderCount);
         }

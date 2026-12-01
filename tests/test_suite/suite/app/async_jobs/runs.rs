@@ -45,7 +45,7 @@ use super::stub_runs::{
 };
 use super::{LEAK, MODEL, Recorder, StubJobs, World, money};
 use crate::app::admission::e2e::{Setup, policy};
-use crate::app::inference::rig::{Rig, closed_base};
+use crate::app::inference::rig::{Rig, closed_base, offset_from_now, price_content};
 use crate::support::bounded;
 
 const UPSTREAM: &str = "gpt-4o";
@@ -2387,4 +2387,140 @@ fn streamed_run_events_show_only_gateway_ids_and_allowlisted_fields() {
     };
     shown.restamp(&mut unknown);
     assert_eq!(unknown.data, json!({ "object": "thread.surprise" }));
+}
+
+/// Publishes a margin of 100% that ended an hour ago, then moves the run's recorded pricing
+/// instant inside its window: the run was priced under the margin, while the margin is gone now.
+async fn priced_under_an_ended_margin(r: &Runs, id: &str) {
+    r.w.rig
+        .publish_price_content(price_content(
+            Some((
+                STUB_RUNS,
+                "1",
+                (offset_from_now(3 * 3600), Some(offset_from_now(3600))),
+            )),
+            None,
+        ))
+        .await;
+    let operation = r.row(id).await.operation;
+    sqlx::query!(
+        "UPDATE billing_operations
+            SET priced_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond'
+          WHERE id = $1",
+        to_uuid(operation.ulid()),
+        offset_from_now(2 * 3600).as_microsecond()
+    )
+    .execute(&r.w.rig.stack.fx.h.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_later_run_phase_is_bounded_and_settled_under_the_recorded_pricing_instant() {
+    bounded(async {
+        let r = runs_world("run_phase_anchor", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, id) = parked_run(&r, &owner, None).await;
+        let id = id.to_string();
+        let held = r.reserved(&id).await;
+        priced_under_an_ended_margin(&r, &id).await;
+
+        r.assistants
+            .submit_tool_outputs(&owner, thread.as_str(), &id, outputs())
+            .await
+            .unwrap();
+        let reserved = r.reserved(&id).await;
+        assert_eq!(
+            reserved,
+            held * Decimal::from(3),
+            "the second phase is bounded with the margin of the recorded instant (twice the first), \
+             not with the plain price of the time of the call"
+        );
+        stub_usage(&r, 1200, 600);
+        locked(&r.stub.run_polls).push_back(run("completed", Some((1200, 600))));
+        r.drive(&id).await;
+        let operation = r.row(&id).await.operation;
+        let settled = r.w.settled_amount(operation).await.unwrap();
+        assert!(settled > Decimal::ZERO);
+        assert!(settled <= reserved, "the settlement never exceeds the bound");
+        assert_eq!(
+            settled,
+            plain_price_of(&r, 1200, 600) * Decimal::TWO,
+            "the run settles under the margin of the recorded instant"
+        );
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_streamed_later_run_phase_is_bounded_under_the_recorded_pricing_instant() {
+    bounded(async {
+        let r = runs_world("run_stream_phase_anchor", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, assistant) = r.thread_and_assistant(&owner).await;
+        locked(&r.stub.run_streams).push_back(script("requires_action", None));
+        let response = streamed(&r, &owner, (&thread, &assistant)).await.unwrap();
+        let id = run_id_in(&text_of(stream_of(response)).await);
+        let held = r.reserved(&id).await;
+        priced_under_an_ended_margin(&r, &id).await;
+
+        let body = assistants::SubmitToolOutputsRequest {
+            stream: Some(true),
+            ..outputs()
+        };
+        locked(&r.stub.tool_streams).push_back(script("completed", Some((30, 9))));
+        let continued = r
+            .assistants
+            .submit_tool_outputs_stream(&owner, thread.as_str(), &id, body)
+            .await
+            .unwrap();
+        text_of(r.assistants.serve_continued(
+            &r.w.rig.svc.tasks,
+            Arc::clone(&owner),
+            (thread.to_string(), id.clone()),
+            continued,
+        ))
+        .await;
+        assert_eq!(
+            r.reserved(&id).await,
+            held * Decimal::from(3),
+            "the streamed phase is bounded with the margin of the recorded instant"
+        );
+        r.w.close().await;
+    })
+    .await;
+}
+
+/// What `input` and `output` tokens cost on the run's model under the catalog, without any margin.
+fn plain_price_of(r: &Runs, input: u64, output: u64) -> Decimal {
+    let snapshot = r.w.rig.svc.snapshot.load();
+    let entry = litellm_app::catalog::lookup(
+        snapshot.catalog.as_deref().expect("a catalog"),
+        STUB_RUNS,
+        UPSTREAM,
+    )
+    .expect("the model is priced");
+    let ctx = litellm_domain::cost::apply::PricingContext {
+        at: r.w.now(),
+        explicit_cache: false,
+        price_version: r.w.price(),
+    };
+    let usage = Usage {
+        input_uncached: input,
+        output_text: output,
+        requests: 1,
+        ..Usage::default()
+    };
+    litellm_domain::cost::apply::apply(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        &usage,
+        &ctx,
+    )
+    .unwrap()
+    .total
+    .amount()
 }

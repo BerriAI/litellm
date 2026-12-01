@@ -1425,6 +1425,7 @@ fn capabilities_declare_the_native_protocols_and_an_estimating_tokenizer() {
 fn frozen(body: Value, images: bool) -> FrozenRequest {
     let request: chat::Request = serde_json::from_value(body).unwrap();
     FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Chat(request),
         raw: bytes::Bytes::new(),
         input_tokens: None,
@@ -1524,6 +1525,7 @@ fn an_embeddings_bound_has_no_output() {
     let request: embeddings::Request =
         serde_json::from_value(json!({ "model": MODEL, "input": "a" })).unwrap();
     let frozen = FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Embeddings(request),
         raw: bytes::Bytes::new(),
         input_tokens: None,
@@ -1553,6 +1555,7 @@ fn an_embeddings_bound_covers_every_input_of_the_batch() {
         let request: embeddings::Request =
             serde_json::from_value(json!({ "model": MODEL, "input": texts })).unwrap();
         FrozenRequest {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             body: FrozenBody::Embeddings(request),
             raw: bytes::Bytes::new(),
             input_tokens: None,
@@ -1844,6 +1847,7 @@ fn a_decisions_bound_is_the_context_window_in_and_the_option_bound_out() {
     let request = decisions_request();
     let expected = request.output_token_bound();
     let frozen = FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Media(MediaBody::Decisions(DecisionsCall { request })),
         raw: bytes::Bytes::new(),
         input_tokens: None,
@@ -1861,6 +1865,7 @@ fn a_decisions_bound_is_the_context_window_in_and_the_option_bound_out() {
     assert_eq!(input, Some(Quantity::from_u64(8192)));
     assert_eq!(output, Some(Quantity::from_u64(expected)));
     let with_images = FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         has_images: true,
         image_count: 1,
         ..frozen

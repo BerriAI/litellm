@@ -135,9 +135,7 @@ fn token_bound(
     now: Timestamp,
 ) -> Result<UpperBound, Unboundable> {
     let entry = snapshot
-        .catalog
-        .as_deref()
-        .and_then(|catalog| lookup(catalog, &deployment.provider, model))
+        .priced_entry(deployment, model, now)
         .ok_or(Unboundable {
             unit: "cost",
             reason: "price_missing",
@@ -165,15 +163,14 @@ fn catalog_caps<'a>(
     model: &str,
 ) -> Option<&'a litellm_domain::cost::catalog::Capabilities> {
     snapshot
-        .catalog
-        .as_deref()
+        .catalog_for(deployment.owner_org)
         .and_then(|catalog| lookup(catalog, &deployment.provider, model))
         .map(|entry| &entry.capabilities)
 }
 
 fn token_admission(
     bound: Result<UpperBound, Unboundable>,
-    version: PriceVersion,
+    priced: (PriceVersion, Timestamp),
     metadata: Value,
     input: u64,
     output: u64,
@@ -184,7 +181,7 @@ fn token_admission(
             cache_read: 0,
         },
         max_output: output,
-        ..JobAdmission::for_service(bound, version, metadata)
+        ..JobAdmission::for_service(bound, priced, metadata)
     }
 }
 
@@ -482,7 +479,8 @@ impl EvalRunsService {
             .map_err(|_| invalid("a referenced file is not on the deployment of the eval"))?;
         let version = current_price_version(&snapshot)?;
         let source = data_source(&body.data_source);
-        let bound = self.bound(&snapshot, &deployment, &source, version);
+        let priced = (version, self.clock.now());
+        let bound = self.bound(&snapshot, &deployment, &source, priced);
         let metadata = json!({ "eval": eval_raw, "rows": source.rows });
         let per_row = catalog_caps(&snapshot, &deployment, &deployment.upstream_model)
             .and_then(|caps| caps.max_output_tokens)
@@ -494,7 +492,7 @@ impl EvalRunsService {
                 parent: eval.id.clone(),
                 parent_provider: provider_eval.clone(),
             }),
-            ..token_admission(bound, version, metadata, input, output)
+            ..token_admission(bound, priced, metadata, input, output)
         };
         let created = EvalRunCreate {
             eval: provider_eval,
@@ -522,7 +520,7 @@ impl EvalRunsService {
         snapshot: &Snapshot,
         deployment: &DeploymentRow,
         source: &DataSource,
-        version: PriceVersion,
+        (version, priced_at): (PriceVersion, Timestamp),
     ) -> Result<UpperBound, Unboundable> {
         let rows = source.rows.ok_or(Unboundable {
             unit: "eval_rows",
@@ -545,7 +543,7 @@ impl EvalRunsService {
             source.bytes.div_ceil(BYTES_PER_TOKEN_FLOOR),
             output,
             version,
-            self.clock.now(),
+            priced_at,
         )
     }
 
@@ -1017,15 +1015,9 @@ impl AssistantsRunsService {
         snapshot: &Snapshot,
         deployment: &DeploymentRow,
         max_completion: Option<u64>,
-        version: PriceVersion,
+        (version, priced_at): (PriceVersion, Timestamp),
     ) -> (Result<UpperBound, Unboundable>, u64, u64) {
-        run_bound(
-            snapshot,
-            deployment,
-            max_completion,
-            version,
-            self.clock.now(),
-        )
+        run_bound(snapshot, deployment, max_completion, version, priced_at)
     }
 
     /// Starts a run of an assistant on a thread (`POST /v1/threads/{id}/runs`).
@@ -1062,14 +1054,15 @@ impl AssistantsRunsService {
         let provider_body = rewritten(&body, &refs, deployment.id)
             .map_err(|_| invalid("a referenced resource is not on the deployment of the thread"))?;
         let version = current_price_version(&snapshot)?;
+        let priced = (version, self.clock.now());
         let (bound, input, output) =
-            self.bound(&snapshot, &deployment, body.max_completion_tokens, version);
+            self.bound(&snapshot, &deployment, body.max_completion_tokens, priced);
         let metadata = json!({
             "thread": thread_raw,
             "assistant": assistant_raw,
             "max_completion_tokens": body.max_completion_tokens,
         });
-        let admission = token_admission(bound, version, metadata, input, output);
+        let admission = token_admission(bound, priced, metadata, input, output);
         let created = RunCreate::Start {
             thread: provider_thread,
             body: Box::new(provider_body),
@@ -1228,7 +1221,14 @@ impl AssistantsRunsService {
             .metadata
             .get("max_completion_tokens")
             .and_then(Value::as_u64);
-        let (phase, _, _) = self.bound(&snapshot, &open.deployment, max_completion, version);
+        let (phase, _, _) = self.bound(
+            &snapshot,
+            &open.deployment,
+            max_completion,
+            // A later phase of the run is bounded under the run operation's own anchor, the one its
+            // settlement resolves at, never at the time of this call (§8.8).
+            (version, row.priced_at.unwrap_or(row.created_at)),
+        );
         Ok(Waiting {
             row,
             open,
@@ -1625,7 +1625,7 @@ impl InteractionsService {
         deployment: &DeploymentRow,
         model: &str,
         req: &interactions::CreateRequest,
-        version: PriceVersion,
+        (version, priced_at): (PriceVersion, Timestamp),
     ) -> (Result<UpperBound, Unboundable>, u64, u64) {
         let text_bytes = [
             Some(req.input.get().len()),
@@ -1664,15 +1664,7 @@ impl InteractionsService {
             return (bound, input, cap.unwrap_or(0));
         }
         let bound = match cap {
-            Some(cap) => token_bound(
-                snapshot,
-                deployment,
-                model,
-                input,
-                cap,
-                version,
-                self.clock.now(),
-            ),
+            Some(cap) => token_bound(snapshot, deployment, model, input, cap, version, priced_at),
             None => Err(Unboundable {
                 unit: "output_text",
                 reason: "max_output_tokens_missing",
@@ -1715,8 +1707,9 @@ impl InteractionsService {
         };
         let upstream_model = upstream_model_of(&deployment, captured.as_deref()).into_owned();
         let version = current_price_version(&snapshot)?;
+        let priced = (version, self.clock.now());
         let (bound, input, output) =
-            self.bound(&snapshot, &deployment, &upstream_model, &req, version);
+            self.bound(&snapshot, &deployment, &upstream_model, &req, priced);
         let mut provider = req.clone();
         if req.model.is_some() {
             provider.model = Some(upstream_model.clone());
@@ -1732,7 +1725,7 @@ impl InteractionsService {
             "agent": req.agent,
             "previous": req.previous_interaction_id,
         });
-        let admission = token_admission(bound, version, metadata, input, output);
+        let admission = token_admission(bound, priced, metadata, input, output);
         let created = InteractionCreate { body: provider };
         let row = self
             .jobs

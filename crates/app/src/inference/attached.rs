@@ -28,7 +28,6 @@ use super::settle::{Admitted, OwnedPricing};
 use crate::admission::{CallPlan, PlannedOp, Ticket};
 use crate::auth::Principal;
 use crate::billing::settle_item_for_end;
-use crate::catalog::lookup;
 use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::guardrails::binder::BoundGuardrails;
@@ -222,6 +221,7 @@ pub fn expand(plan: &AttachedPlan, main: &PlannedOp) -> Vec<PlannedOp> {
             contract: SettlementContract::Metered,
             charge: item.charge,
             bound: item.bound.clone(),
+            priced_at: main.priced_at,
         })
         .collect()
 }
@@ -237,6 +237,8 @@ pub struct AttachedCall<'a> {
     /// The catalog and price version the call is priced by.
     pub snapshot: &'a Snapshot,
     pub price: PriceVersion,
+    /// The instant the call is priced at, the one its main operation records.
+    pub priced_at: jiff::Timestamp,
     /// The output token cap the call is admitted with.
     pub max_output: u64,
 }
@@ -357,7 +359,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         group: ModelGroupId,
         request: &Value,
         guardrails: &BoundGuardrails,
-        (snapshot, price, max_output): (&Snapshot, PriceVersion, u64),
+        (snapshot, price, max_output, priced_at): (&Snapshot, PriceVersion, u64, jiff::Timestamp),
     ) -> Result<AttachedPlan, AppError> {
         let call = AttachedCall {
             principal,
@@ -366,6 +368,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             guardrails,
             snapshot,
             price,
+            priced_at,
             max_output,
         };
         self.svc.attached.plan(&call).await
@@ -464,6 +467,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             guardrails: &f.guardrails,
             snapshot: &f.snapshot,
             price: f.price,
+            priced_at: f.frozen.priced_at,
             max_output: f.max_output,
         };
         for item in f
@@ -497,12 +501,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     ) -> Result<SettleItem, AppError> {
         let admitted = Admitted::of(ticket, &key)?;
         let entry = run.priced_as.as_ref().and_then(|priced| {
+            let markup = f
+                .snapshot
+                .adjustment_for(&priced.provider, None, f.frozen.priced_at);
             f.snapshot
-                .catalog
-                .as_deref()
-                .and_then(|catalog| lookup(catalog, &priced.provider, &priced.model))
+                .entry_for(None, &priced.provider, &priced.model, markup)
         });
-        let pricing = OwnedPricing::new(entry, admitted.event_at, f.price);
+        let pricing = OwnedPricing::new(entry.as_ref(), admitted.event_at, f.price);
         let mut settle =
             settle_item_for_end(admitted.op, run.end, run.detail.clone(), &pricing.view())
                 .or_else(|_| {
@@ -560,6 +565,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 guardrails: &f.guardrails,
                 snapshot: &f.snapshot,
                 price: f.price,
+                priced_at: f.frozen.priced_at,
                 max_output: f.max_output,
             };
             let mut run = svc.attached.run(&call, item).await;
@@ -674,7 +680,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let input = self.estimate_input(&req).await;
         let value =
             serde_json::to_value(&req).map_err(|_| AppError::Internal("request encoding"))?;
-        let frozen = super::pipeline::frozen_request::<E>(&req, &value, input);
+        let frozen = super::pipeline::frozen_request::<E>(&req, &value, input, f.frozen.priced_at);
         let rows = crate::router::group_deployments(&f.snapshot, &f.principal, f.requested.group);
         let super::pipeline::Bound { bound, unboundable } = self.bound_over(
             &f.snapshot,

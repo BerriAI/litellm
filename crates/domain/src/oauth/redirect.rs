@@ -94,7 +94,8 @@ pub fn validate_shape(uri: &str) -> Result<Url, RedirectInvalid> {
     Ok(url)
 }
 
-fn is_loopback(url: &Url) -> bool {
+/// Whether `url` is an http(s) URL on a loopback host, on any port.
+pub fn is_loopback(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && match url.host() {
             Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,

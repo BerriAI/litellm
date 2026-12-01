@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::time::Duration;
 
+use crate::mcp_catalog::ToolPolicy;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::admission::priority::{DeploymentCapacity, GroupAdmission};
@@ -386,6 +387,14 @@ pub struct McpPermissionRow {
     pub version: u64,
 }
 
+/// The key and team overrides of one tool's policy. They sit in the scope of the key's or team's
+/// organization, so a write bumps the revision of the scope that carries them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpToolOverrides {
+    pub keys: BTreeMap<ApiKeyId, ToolPolicy>,
+    pub teams: BTreeMap<TeamId, ToolPolicy>,
+}
+
 /// The MCP part of one scope: servers and toolsets the scope owns, prices of those servers, and
 /// (organization scopes only) the grants and permission layers of the organization's grantees.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -393,6 +402,11 @@ pub struct McpConfig {
     pub servers: Vec<McpServerRow>,
     pub toolsets: Vec<McpToolsetRow>,
     pub prices: Vec<ToolPrice>,
+    /// The policy of each tool of a server this scope owns, by (server, original tool name); a tool
+    /// with no row has no policy.
+    pub tool_policies: BTreeMap<(McpServerId, String), ToolPolicy>,
+    /// (Organization scopes only) the overrides of the organization's keys and teams.
+    pub tool_overrides: BTreeMap<(McpServerId, String), McpToolOverrides>,
     pub grants: Vec<McpGrantRow>,
     pub permissions: Vec<McpPermissionRow>,
 }
@@ -510,7 +524,7 @@ pub struct GlobalConfig {
     pub kek: Option<KekState>,
     /// The newest price-override revision; an operation is priced under it (§8.8).
     pub overrides_revision: u64,
-    /// The content of that revision (`None` for revision 0), read in the same snapshot, which the
+    /// The content of that revision (`None` only when the table is empty), read in the same snapshot, which the
     /// reloader lays over the catalog so that admission prices under the overrides too (§8.8).
     pub price_overrides: Option<serde_json::Value>,
     pub mcp: McpConfig,

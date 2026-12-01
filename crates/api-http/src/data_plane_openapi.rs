@@ -8,7 +8,7 @@ use utoipa::openapi::header::Header;
 use utoipa::openapi::path::{HttpMethod, OperationBuilder, ParameterBuilder, ParameterIn};
 use utoipa::openapi::request_body::RequestBodyBuilder;
 use utoipa::openapi::response::ResponseBuilder;
-use utoipa::openapi::schema::{ObjectBuilder, Type};
+use utoipa::openapi::schema::{KnownFormat, ObjectBuilder, SchemaFormat, Type};
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityRequirement, SecurityScheme};
 use utoipa::openapi::{
     Content, InfoBuilder, OpenApi, OpenApiBuilder, Ref, Required, tag::TagBuilder,
@@ -32,6 +32,8 @@ pub(crate) enum Success<'a> {
     NoContent,
     /// `202` without a body.
     Accepted,
+    /// `200` with a file of this media type.
+    Raw { content_type: &'static str },
     /// A JSON reply of the component schema of this name, with this status.
     Json {
         status: &'static str,
@@ -613,6 +615,20 @@ fn success_status(success: &Success<'_>) -> (&'static str, utoipa::openapi::resp
         Success::Accepted => (
             "202",
             ResponseBuilder::new().description("Accepted").build(),
+        ),
+        Success::Raw { content_type } => (
+            "200",
+            ResponseBuilder::new()
+                .description("Success")
+                .content(
+                    *content_type,
+                    Content::new(Some(
+                        ObjectBuilder::new()
+                            .schema_type(Type::String)
+                            .format(Some(SchemaFormat::KnownFormat(KnownFormat::Binary))),
+                    )),
+                )
+                .build(),
         ),
         Success::Json { status, schema } => {
             let description = if *status == "201" {

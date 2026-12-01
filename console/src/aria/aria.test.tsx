@@ -144,7 +144,7 @@ async function start(who: 'member' | 'org_admin', licensed: boolean) {
   gateway = connectGateway();
   wire(licensed);
   await signIn(gateway[who]);
-  renderApp('/chat');
+  renderApp('/change-password');
   const user = userEvent.setup();
   return openAssistant(user);
 }

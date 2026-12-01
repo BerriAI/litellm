@@ -301,6 +301,7 @@ fn admission_rows() -> Vec<Row> {
             "persistence_unavailable",
         ),
         unavailable(AdmissionFailure::NotReady, "not_ready"),
+        unavailable(AdmissionFailure::Maintenance, "maintenance"),
         unavailable(AdmissionFailure::LeaseLost, "lease_lost"),
         row(
             AdmissionFailure::PreviousResponseNotFound,
@@ -717,6 +718,7 @@ fn variants_are_enumerated(e: &AppError) {
             | AdmissionFailure::RateLimiterUnavailable
             | AdmissionFailure::PersistenceUnavailable
             | AdmissionFailure::NotReady
+            | AdmissionFailure::Maintenance
             | AdmissionFailure::LeaseLost
             | AdmissionFailure::Unboundable(_)
             | AdmissionFailure::PreviousResponseNotFound

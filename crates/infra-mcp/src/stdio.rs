@@ -15,13 +15,16 @@ use litellm_domain::mcp::session::UpstreamRef;
 use litellm_domain::sandbox::spec::{InstanceKey, env_fingerprint};
 use litellm_ports::mcp::{
     CallContext, ConnectError, ItemPage, ResolvedCredential, SessionEndHook, StdioInputError,
-    StdioInputs, StdioLaunch, ToolPage, UpstreamClient, UpstreamConnector, UpstreamError,
+    StdioInputs, StdioLaunch, ToolPage, ToolResume, UpstreamClient, UpstreamConnector,
+    UpstreamError,
 };
 use litellm_ports::sandbox::{
     BridgeTransport, EnsureRequest, EnvelopeSealer, Purpose, RunnerError, SandboxRunner,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+
+use crate::connector::with_resume;
 
 const CLIENT_NAME: &str = "litellm-gateway";
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -445,10 +448,11 @@ impl<R: BridgeTransport + 'static> UpstreamClient for StdioClient<R> {
         &'a self,
         name: &'a str,
         arguments: Option<Value>,
+        resume: Option<&'a ToolResume>,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
         Box::pin(async move {
-            let params = named(name, arguments_object(arguments)?);
+            let params = with_resume(named(name, arguments_object(arguments)?), resume);
             self.rpc("tools/call", params, cancel).await
         })
     }

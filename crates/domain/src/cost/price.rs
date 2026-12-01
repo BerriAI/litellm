@@ -10,7 +10,7 @@ use serde::Deserialize;
 use crate::cost::lower::PriceError;
 use crate::cost::meter::{CacheReadMode, CacheTtl, InputUnit, Meter, OutputUnit, TokenKind};
 use crate::cost::schedule::Schedule;
-use crate::money::UnitPrice;
+use crate::money::{MoneyError, UnitPrice};
 use crate::usage::ServiceTier;
 
 /// One half; the cache-read rate of rows that bill it as half the input rate.
@@ -308,9 +308,33 @@ impl Uplift {
     }
 }
 
-/// Amount multipliers by uplift; every multiplier is at least 1.
+/// The margin and discount of the cost adjustment (§8.8) that applies to a call: every billed
+/// rate is multiplied by `(1 + margin) × (1 - discount)`. `id` names the adjustment row, so the
+/// settlement can record which one priced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Markup {
+    pub id: String,
+    pub margin: Decimal,
+    pub discount: Decimal,
+}
+
+impl Markup {
+    /// The rate multiplier; overflow is an error rather than a wrapped price.
+    pub fn factor(&self) -> Result<Decimal, MoneyError> {
+        Decimal::ONE
+            .checked_add(self.margin)
+            .and_then(|up| up.checked_mul(Decimal::ONE.checked_sub(self.discount)?))
+            .ok_or(MoneyError::Overflow)
+    }
+}
+
+/// Amount multipliers by uplift (every multiplier is at least 1) and the cost adjustment of the
+/// price version, when one applies.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Adjustments(BTreeMap<Uplift, Decimal>);
+pub struct Adjustments {
+    uplifts: BTreeMap<Uplift, Decimal>,
+    markup: Option<Markup>,
+}
 
 impl Adjustments {
     /// A multiplier below 1 would discount a call below its catalog price, so it is rejected.
@@ -325,11 +349,26 @@ impl Adjustments {
                 return Err(PriceError::ConflictingPrice { field: field() });
             }
         }
-        Ok(Adjustments(factors))
+        Ok(Adjustments {
+            uplifts: factors,
+            markup: None,
+        })
     }
 
     pub fn get(&self, uplift: &Uplift) -> Option<Decimal> {
-        self.0.get(uplift).copied()
+        self.uplifts.get(uplift).copied()
+    }
+
+    /// These adjustments with the cost adjustment of the price version laid on them; the one
+    /// place a margin or discount enters a price, so that the admission bound, the settlement
+    /// and the estimate price the same call alike.
+    pub fn with_markup(mut self, markup: Markup) -> Adjustments {
+        self.markup = Some(markup);
+        self
+    }
+
+    pub fn markup(&self) -> Option<&Markup> {
+        self.markup.as_ref()
     }
 }
 

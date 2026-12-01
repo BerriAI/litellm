@@ -25,7 +25,7 @@ use litellm_infra_mcp::{
     BackendCredential, BackendLimits, ConnectorConfig, GatewayHttpBackend, McpUpstreamConnector,
 };
 use litellm_ports::mcp::{
-    CallContext, ConnectError, CredentialSource, OutboundHeaders, ResolvedCredential,
+    CallContext, CallerScope, ConnectError, CredentialSource, OutboundHeaders, ResolvedCredential,
     UpstreamClient, UpstreamConnector,
 };
 use litellm_test_suite::http_fixture::StaticResolver;
@@ -119,13 +119,19 @@ fn ctx() -> CallContext {
         principal_ref: None,
         deadline: Duration::from_secs(5),
         cancel: CancellationToken::new(),
+        caller: CallerScope::default(),
     }
 }
 
 async fn text_of_call(client: &Arc<dyn UpstreamClient>, tool: &str, text: &str) -> String {
     let cancel = CancellationToken::new();
     let value = client
-        .call_tool(tool, Some(serde_json::json!({ "text": text })), &cancel)
+        .call_tool(
+            tool,
+            Some(serde_json::json!({ "text": text })),
+            None,
+            &cancel,
+        )
         .await
         .unwrap();
     value["content"][0]["text"].as_str().unwrap().to_owned()

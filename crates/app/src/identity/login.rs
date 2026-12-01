@@ -260,9 +260,30 @@ where
         assertion: VerifiedAssertion,
         ctx: &RequestContext,
     ) -> Result<(UserId, IssuedSession), LoginFailure> {
+        let verified_email = self.asserted_verified_email(&assertion);
         let (user, provider) = self.resolve(assertion).await?;
-        let session = self.issue(user, &provider, ctx).await?;
+        let session = self.issue(user, &provider, verified_email, ctx).await?;
         Ok((user, session))
+    }
+
+    /// The normalized address of `assertion` when its provider is trusted for it and the
+    /// assertion says `email_verified = true`; the session keeps it as proof of the address.
+    fn asserted_verified_email(&self, assertion: &VerifiedAssertion) -> Option<String> {
+        let provider = self
+            .sessions
+            .directory()
+            .active_provider(assertion.provider)?;
+        let settings = sso_settings(&provider)?;
+        (assertion.email_verified == Some(true)
+            && email_trusted(settings.trust, assertion, settings.pinned_tenant))
+        .then(|| {
+            assertion
+                .email
+                .as_deref()
+                .map(normalize_login_name)
+                .filter(|email| !email.is_empty())
+        })
+        .flatten()
     }
 
     /// The user the assertion belongs to, created or linked as `complete` would, without a
@@ -293,10 +314,11 @@ where
         &self,
         user: UserId,
         provider: &LoadedProvider,
+        verified_email: Option<String>,
         ctx: &RequestContext,
     ) -> Result<IssuedSession, LoginFailure> {
         self.sessions
-            .issue(user, Some(provider.row.id), ctx)
+            .issue_asserting(user, Some(provider.row.id), verified_email, ctx)
             .await
             .map_err(|error| match error {
                 LoginError::Disabled => LoginFailure::Denied(LoginDenied::Disabled),

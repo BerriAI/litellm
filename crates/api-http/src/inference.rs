@@ -141,6 +141,8 @@ pub struct Edge {
     pub realtime: RealtimeEdge,
     /// Where a chat request for `a2a/<agent>` goes; `None` serves no agent on this route.
     pub agents: Option<Arc<dyn AgentChatEntry>>,
+    /// The request log (design §8.26): when set, every request gets a context and one record.
+    pub request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
 }
 
 pub(crate) struct Http<A: ApiAuthentication> {
@@ -196,11 +198,15 @@ pub fn router<A: ApiAuthentication + 'static>(
     edge: Edge,
 ) -> Router {
     let realtime = Arc::new(Realtime::new(&services, &edge.realtime));
+    let log = edge
+        .request_log
+        .clone()
+        .map(|hook| crate::request_log_mw::LogEdge::new(hook, edge.trusted_proxies.clone()));
     let http = Arc::new(Http {
         svc: services,
         edge,
     });
-    Router::new()
+    let router = Router::new()
         .route(
             CHAT_PATH,
             call_route::<ChatEndpoint, A>(ErrorProtocol::OpenAi, CHAT_PATH),
@@ -299,9 +305,10 @@ pub fn router<A: ApiAuthentication + 'static>(
             crate::skills_local::intercept::<A>,
         ))
         .layer(axum::middleware::from_fn_with_state(
-            http,
+            Arc::clone(&http),
             crate::passthrough::intercept::<A>,
-        ))
+        ));
+    crate::request_log_mw::attach(router, log)
 }
 
 /// The inference handlers under `/harness/v1`, the entrypoint of the CLIs a harness session runs.
@@ -548,7 +555,11 @@ fn answer((status, headers, body): (StatusCode, HeaderMap, Bytes)) -> Response {
 }
 
 pub(crate) fn fail(error: &AppError, protocol: ErrorProtocol) -> Response {
-    answer(render(error, protocol))
+    let mut response = answer(render(error, protocol));
+    response
+        .extensions_mut()
+        .insert(crate::request_log_mw::LoggedError::of(error));
+    response
 }
 
 enum BodyError {
@@ -765,11 +776,21 @@ async fn arrive<A: ApiAuthentication + 'static>(
 ) -> Result<Arrival, AppError> {
     let in_flight = http.edge.drain.enter().ok_or(AppError::ShuttingDown)?;
     let creds = credentials(&parts.headers)?.ok_or(AppError::Auth(AuthError::Unauthenticated))?;
+    let log = parts
+        .extensions
+        .get::<Arc<litellm_app::request_log::RequestLogContext>>();
+    if let Some(log) = log {
+        log.set_presented_key(creds.token().expose());
+    }
     let ctx = http.context(parts, route.pattern)?;
-    http.svc
+    let principal = http
+        .svc
         .auth
         .authenticate_inference(Some(&creds), &ctx)
         .await?;
+    if let Some(log) = log {
+        log.set_principal(&principal);
+    }
     let limit = http.edge.max_body_bytes;
     let raw = read_body(
         body,
@@ -901,8 +922,16 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
     }
     let pipeline = CallPipeline::<E, A>::new(Arc::clone(&http.svc));
     let drain = Arc::clone(&http.edge.drain);
+    let log = parts
+        .extensions
+        .get::<Arc<litellm_app::request_log::RequestLogContext>>()
+        .cloned();
     let finished = detached(&http.svc.tasks, async move {
-        let result = pipeline.run(inbound).await;
+        let run = pipeline.run(inbound);
+        let result = match &log {
+            Some(log) => log.scope(run).await,
+            None => run.await,
+        };
         drain.tally(result.as_ref().err());
         (result, in_flight)
     })
@@ -1344,6 +1373,11 @@ pub(crate) fn success<E: CallEndpoint>(
             protocol,
         );
     };
+    let facts = litellm_app::request_log::ResponseFacts {
+        deployment: response.headers.deployment,
+        fallback: response.headers.fallback,
+        cost: response.headers.response_cost,
+    };
     let mut headers = gateway_headers(&response.headers);
     let body = match response.body {
         ResponseBody::Complete(complete) => match E::raw_body(&complete) {
@@ -1381,6 +1415,7 @@ pub(crate) fn success<E: CallEndpoint>(
     let mut out = Response::new(body);
     *out.status_mut() = status;
     *out.headers_mut() = headers;
+    out.extensions_mut().insert(facts);
     out
 }
 

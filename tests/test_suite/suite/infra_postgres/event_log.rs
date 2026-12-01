@@ -245,6 +245,7 @@ pub(crate) fn usage_event(n: u64, org: Ulid, team: Ulid, key: Option<Ulid>) -> U
         error: None,
         adjusts_event_id: None,
         controls: None,
+        imported: false,
         agent_actor_id: None,
         agent_target_id: None,
         agent_billing_id: None,

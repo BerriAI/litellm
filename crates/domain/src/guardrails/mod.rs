@@ -45,3 +45,32 @@ impl Mode {
         Mode::RealtimeInputTranscription,
     ];
 }
+
+/// A legacy driver name that is retired on purpose: no driver is registered for it and an
+/// instance naming it is refused at save time with `code`, which names the replacement when
+/// there is one. The list is checked against `not_implemented.toml` by the guardrail manifest
+/// test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetiredDriver {
+    pub name: &'static str,
+    /// The registered driver that took over, when the vendor's own API moved to one.
+    pub replacement: Option<&'static str>,
+    pub code: &'static str,
+}
+
+pub const RETIRED_DRIVERS: [RetiredDriver; 2] = [
+    RetiredDriver {
+        name: "lakera",
+        replacement: Some("lakera_v2"),
+        code: "driver_retired_use_lakera_v2",
+    },
+    RetiredDriver {
+        name: "noma",
+        replacement: Some("noma_v2"),
+        code: "driver_retired_use_noma_v2",
+    },
+];
+
+pub fn retired_driver(name: &str) -> Option<&'static RetiredDriver> {
+    RETIRED_DRIVERS.iter().find(|retired| retired.name == name)
+}

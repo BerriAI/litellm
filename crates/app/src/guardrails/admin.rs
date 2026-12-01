@@ -16,7 +16,6 @@ use futures_util::future::BoxFuture;
 use litellm_domain::authz::{
     Action, AdminResource, Decision, DenyReason, RoleScope, Target, authorize,
 };
-use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::failure::{FailurePolicy, GuardrailStatus, OnFail};
 use litellm_domain::guardrails::input::{GuardrailInput, RequestFacts, ScanScope};
@@ -25,6 +24,7 @@ use litellm_domain::guardrails::mounts::{
 };
 use litellm_domain::guardrails::stream::StreamPolicy;
 use litellm_domain::guardrails::verdict::{Detection, Verdict};
+use litellm_domain::guardrails::{Mode, retired_driver};
 use litellm_domain::ids::{CredentialId, EventId, GuardrailId, IntegrationId, ModelGroupId, OrgId};
 use litellm_domain::integrations::binding::ENDPOINT_KEY;
 use litellm_domain::integrations::policy::ContentMode;
@@ -83,6 +83,15 @@ pub(super) fn invalid(field: &str, code: &'static str) -> GuardrailAdminError {
         field: field.chars().take(FIELD_MAX_CHARS).collect(),
         code,
     }
+}
+
+/// A retired legacy name is refused with a code that says so (and names its replacement), any
+/// other unregistered name with `unknown_driver`.
+fn unknown_driver(name: &str) -> GuardrailAdminError {
+    invalid(
+        "driver",
+        retired_driver(name).map_or("unknown_driver", |retired| retired.code),
+    )
 }
 
 pub(super) fn store_failure(error: RepoError) -> GuardrailAdminError {
@@ -465,12 +474,12 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             .svc
             .registry
             .driver(&row.driver)
-            .ok_or_else(|| invalid("driver", "unknown_driver"))?;
+            .ok_or_else(|| unknown_driver(&row.driver))?;
         let rule = self
             .svc
             .drivers
             .rule(&row.driver)
-            .ok_or_else(|| invalid("driver", "unknown_driver"))?;
+            .ok_or_else(|| unknown_driver(&row.driver))?;
         if row.modes.is_empty() {
             return Err(invalid("modes", "mode"));
         }

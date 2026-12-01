@@ -631,6 +631,86 @@ async fn okta_and_entra_doc_requests_round_trip() {
     .await;
 }
 
+/// Inserts a live authorization server grant of `user` and returns its id.
+async fn insert_grant(rig: &Rig, user: UserId, client: &str, refresh: u8) -> uuid::Uuid {
+    sqlx::query!(
+        "INSERT INTO oauth_clients (client_id, redirect_uris) VALUES ($1, ARRAY['http://127.0.0.1:7777/cb'])
+         ON CONFLICT (client_id) DO NOTHING",
+        client
+    )
+    .execute(&rig.fx.h.pool)
+    .await
+    .unwrap();
+    let id = uuid::Uuid::new_v4();
+    sqlx::query!(
+        "INSERT INTO oauth_grants (id, family_id, client_id, user_id, kind, scopes, resource,
+                                   refresh_token_sha256, expires_at)
+         VALUES ($1, $1, $2, $3, 'mcp', ARRAY['mcp'], 'https://gw.example.test/mcp', $4,
+                 now() + interval '14 days')",
+        id,
+        client,
+        to_uuid(user.ulid()),
+        vec![refresh; 32],
+    )
+    .execute(&rig.fx.h.pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn grant_revoked(rig: &Rig, id: uuid::Uuid) -> bool {
+    sqlx::query_scalar!(
+        r#"SELECT revoked_at IS NOT NULL AS "revoked!" FROM oauth_grants WHERE id = $1"#,
+        id
+    )
+    .fetch_one(&rig.fx.h.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn delete_user_without_a_prior_disable_revokes_the_users_oauth_grants() {
+    bounded(async {
+        let rig = Rig::new("scim_delete_user_grants").await;
+        rig.grant(&FEATURES, json!({})).await;
+        let provider = rig.org_provider().await;
+        let caller = rig.caller(provider).await;
+        let user = rig.user(&caller, "kim@example.test").await;
+        let other = rig.user(&caller, "lee@example.test").await;
+        let kims = insert_grant(&rig, user, "client-kim", 1).await;
+        let lees = insert_grant(&rig, other, "client-lee", 2).await;
+        assert!(!grant_revoked(&rig, kims).await);
+
+        let reply = rig
+            .scim
+            .delete_user(&caller, &user.to_string())
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 204);
+
+        assert!(
+            grant_revoked(&rig, kims).await,
+            "the refresh token of a deleted user stops working with the delete"
+        );
+        assert!(
+            !grant_revoked(&rig, lees).await,
+            "only the deleted user's grants"
+        );
+
+        // A deactivation by the provisioning patch ends the grants the same way.
+        let third = rig.user(&caller, "max@example.test").await;
+        let maxs = insert_grant(&rig, third, "client-max", 3).await;
+        let patched = rig
+            .scim
+            .patch_user(&caller, &third.to_string(), &set_active(false))
+            .await;
+        assert!(patched.is_ok());
+        assert!(grant_revoked(&rig, maxs).await);
+    })
+    .await;
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn delete_user_deactivates_without_deleting() {
@@ -1491,7 +1571,7 @@ async fn token_allowlist_layers_intersect_with_platform_and_org_layers() {
             "10.0.0.0/8".parse().unwrap(),
         ]);
         rig.identity
-            .update_auth_settings(&audit(), version, &settings)
+            .update_auth_settings(&audit(), version, &settings, false)
             .await
             .unwrap();
         rig.directory.reload().await.unwrap();

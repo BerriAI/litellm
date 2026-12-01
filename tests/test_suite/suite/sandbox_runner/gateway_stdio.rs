@@ -17,7 +17,7 @@ use litellm_domain::sandbox::instance::InstanceState;
 use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_mcp::{RoutedConnector, StdioConnectorConfig, StdioUpstreamConnector};
 use litellm_ports::mcp::{
-    CallContext, ConnectError, CredentialSource, OutboundHeaders, ResolvedCredential,
+    CallContext, CallerScope, ConnectError, CredentialSource, OutboundHeaders, ResolvedCredential,
     SessionEndHook, StdioInputError, StdioInputs, StdioLaunch, UpstreamClient, UpstreamConnector,
 };
 use litellm_ports::sandbox::SpecRef;
@@ -108,6 +108,7 @@ fn ctx(principal: &str) -> CallContext {
         principal_ref: Some(principal.to_owned()),
         deadline: Duration::from_secs(20),
         cancel: CancellationToken::new(),
+        caller: CallerScope::default(),
     }
 }
 
@@ -143,7 +144,7 @@ fn connector(
 
 async fn env_of(client: &dyn UpstreamClient) -> Value {
     let reply = client
-        .call_tool("dump_env", None, &CancellationToken::new())
+        .call_tool("dump_env", None, None, &CancellationToken::new())
         .await
         .unwrap();
     let text = reply["content"][0]["text"].as_str().unwrap();
@@ -180,6 +181,7 @@ async fn stdio_server_through_gateway_lists_and_calls_tools_and_reuses_the_sessi
         .call_tool(
             "echo",
             Some(json!({"text": "hello"})),
+            None,
             &CancellationToken::new(),
         )
         .await
@@ -362,6 +364,7 @@ async fn per_session_instance_is_deleted_when_the_gateway_session_ends() {
         .call_tool(
             "echo",
             Some(json!({"text": "x"})),
+            None,
             &CancellationToken::new(),
         )
         .await;
@@ -386,6 +389,7 @@ async fn restarted_gateway_recovers_an_instance_that_still_holds_a_session() {
         .call_tool(
             "echo",
             Some(json!({"text": "again"})),
+            None,
             &CancellationToken::new(),
         )
         .await
