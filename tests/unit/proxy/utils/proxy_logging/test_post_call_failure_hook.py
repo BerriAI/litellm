@@ -1235,6 +1235,7 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
         pytest.param(True, None, "keep", [("local-block", 2, 2)], id="enable-error-logs"),
         pytest.param(True, None, "enrich", [("canonical-block", 2, 2)], id="enable-error-logs-and-set-guardrail-id"),
         pytest.param(True, "old-id", "enrich", [("canonical-block", 2, 2)], id="replace-guardrail-id"),
+        pytest.param(True, "old-id", "enrich-child", [("canonical-block", 2, 2)], id="replace-child-guardrail-id"),
         pytest.param(True, "old-id", "copy", [("canonical-block", 2, 2)], id="replace-copied-guardrail-id"),
         pytest.param(True, "old-id", "rebuild", [("canonical-block", 2, 2)], id="replace-rebuilt-guardrail-id"),
         pytest.param(True, "old-id", "json", [("canonical-block", 2, 2)], id="replace-serialized-guardrail-id"),
@@ -1354,7 +1355,7 @@ async def test_failure_callback_preserves_monitor_blocks(
             evaluations = request_data["metadata"]["standard_logging_guardrail_information"]
             if callback == "copy":
                 evaluations[:] = deepcopy(evaluations)
-            if callback in {"enrich", "copy"}:
+            if callback in {"enrich", "copy", "enrich-child"}:
                 for evaluation in evaluations:
                     evaluation["guardrail_id"] = "canonical-block"
             elif callback == "rebuild":
@@ -1466,6 +1467,8 @@ async def test_failure_callback_preserves_monitor_blocks(
         litellm_call_id="blocked-during-error-log-reload",
         metadata={},
     )
+    if callback == "enrich-child":
+        request["parent_request_id"] = "outer-request"
     guardrail = CustomGuardrail(guardrail_name="local-block")
     for index in range(3 if callback == "reverse-blocks-and-drop-pass" else 2):
         is_pass = index == 1 and (

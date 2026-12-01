@@ -2144,7 +2144,7 @@ _kept_failure_spend_log: Final[ContextVar[_KeptFailureGuardrailEvaluations | Non
 
 def note_kept_failure_spend_log(request: Mapping[str, object], payload: Mapping[str, object]) -> None:
     kept: Final = _kept_failure_spend_log.get()
-    if kept is not None and kept.call_id == (request.get("parent_request_id") or request.get("litellm_call_id")):
+    if kept is not None and kept.call_id in (request.get("litellm_call_id"), request.get("parent_request_id")):
         from litellm.proxy.guardrails.usage_tracking import covered_guardrail_actions
 
         try:

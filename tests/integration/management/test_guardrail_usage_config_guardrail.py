@@ -321,6 +321,7 @@ class EnableErrorLogs(CustomLogger):
                         evaluation["guardrail_status"] = "success"
             if RELOAD_MODE == "mixed-outcome":
                 evaluations[1]["guardrail_response"]["annotation"] = "reviewed"
+                request_data["parent_request_id"] = "outer-request"
             if RELOAD_MODE == "annotated-outcome":
                 evaluations[0]["guardrail_response"]["annotation"] = "reviewed"
         if not PULSE or "input-filter" in str(original_exception):
