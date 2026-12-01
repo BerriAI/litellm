@@ -3332,14 +3332,20 @@ def _replayable_thinking_blocks(
     drop_params: bool = False,
     keeps_unsigned_thinking: bool = False,
 ) -> list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
-    keys_to_drop: Final = _UNSUPPORTED_THINKING_KEYS if drop_params else _STREAM_ONLY_THINKING_KEYS
     return [
-        _without_keys(_with_native_redacted_data(block), keys_to_drop)
+        _without_keys(_with_native_redacted_data(block), _keys_to_drop_on_replay(block, drop_params=drop_params))
         for block in thinking_blocks
         if _is_replayable_thinking_block(
             block, drop_params=drop_params, keeps_unsigned_thinking=keeps_unsigned_thinking
         )
     ]
+
+
+def _keys_to_drop_on_replay(
+    block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, *, drop_params: bool
+) -> frozenset[str]:
+    keys: Final = _UNSUPPORTED_THINKING_KEYS if drop_params else _STREAM_ONLY_THINKING_KEYS
+    return keys | _SIGNATURE_KEYS if is_unsignable_thinking_block(block) else keys
 
 
 def _is_replayable_thinking_block(
@@ -3486,6 +3492,7 @@ def _thinking_in_replay_order(
 
 _STREAM_ONLY_THINKING_KEYS: Final = frozenset({"index"})
 _UNSUPPORTED_THINKING_KEYS: Final = frozenset({"index", "cache_control"})
+_SIGNATURE_KEYS: Final = frozenset({"signature"})
 
 
 def _without_keys(

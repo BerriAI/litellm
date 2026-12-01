@@ -12594,28 +12594,29 @@ def _replayed_assistant_content(
     return request["messages"][1]["content"]
 
 
+def _thinking_blocks_signed_with(signature: object) -> Mapping[str, object]:
+    return MappingProxyType(
+        {"thinking_blocks": [{"type": "thinking", "thinking": _EARLIER_REASONING, "signature": signature}]}
+    )
+
+
 @pytest.mark.parametrize(
-    ("reasoning", "replayed_thinking"),
+    "reasoning",
     [
-        pytest.param(
-            _REASONING_CONTENT_ONLY,
-            {"type": "thinking", "thinking": _EARLIER_REASONING},
-            id="reasoning_content",
-        ),
-        pytest.param(
-            _UNSIGNED_THINKING_BLOCKS,
-            {"type": "thinking", "thinking": _EARLIER_REASONING, "signature": None},
-            id="unsigned_thinking_blocks",
-        ),
+        pytest.param(_REASONING_CONTENT_ONLY, id="reasoning_content"),
+        pytest.param(_UNSIGNED_THINKING_BLOCKS, id="unsigned_thinking_blocks"),
+        pytest.param(_thinking_blocks_signed_with(""), id="empty_signature"),
+        pytest.param(_thinking_blocks_signed_with(123), id="int_signature"),
+        pytest.param(_thinking_blocks_signed_with(["sig"]), id="list_signature"),
     ],
 )
-def test_non_claude_anthropic_protocol_host_gets_the_earlier_turns_reasoning(
-    reasoning: Mapping[str, object], replayed_thinking: dict[str, object]
+def test_non_claude_anthropic_protocol_host_gets_the_earlier_turns_reasoning_without_an_unusable_signature(
+    reasoning: Mapping[str, object],
 ) -> None:
     content: Final = _replayed_assistant_content(AnthropicConfig(), "kimi-k3", reasoning, _MOONSHOT_ANTHROPIC_PARAMS)
 
     assert content == [
-        replayed_thinking,
+        {"type": "thinking", "thinking": _EARLIER_REASONING},
         {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}},
     ]
 

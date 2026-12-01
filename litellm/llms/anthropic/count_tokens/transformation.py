@@ -423,10 +423,11 @@ def anthropic_fields_for_chat_tool_use(
             message=f"Invalid request for token counting: {e}"
         )
     translated: Final = _ANTHROPIC_CHAT_REQUEST.validate_python(request)
-    if messages and not translated["messages"]:
+    counted_messages: Final = tuple(strip_unsigned_thinking_from_anthropic_messages(translated["messages"]))
+    if messages and not counted_messages:
         return ChatCountTranslationError(message="At least one non-system message with content is required")
     return AnthropicCountFields(
-        messages=translated["messages"],
+        messages=counted_messages,
         system=translated.get("system"),
         tools=translated.get("tools"),
         options=_count_options(translated),
