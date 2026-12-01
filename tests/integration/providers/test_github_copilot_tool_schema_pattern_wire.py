@@ -9,6 +9,7 @@ from integration._support.client import Gateway, gateway_from_environment
 from integration._support.device_login import write_copilot_access
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.wire import Reply, Request, wire_server
+from jsonschema import Draft202012Validator
 from pydantic import JsonValue, TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
@@ -22,6 +23,10 @@ _NON_PYTHON_PATTERNS: Final = (_PATTERN, r"^\P{Cc}+$", r"^\pL+$", r"\u{1F600}")
 _REJECTED_KEY: Final = r"^\p{Cc}+$"
 _COMPATIBLE_KEY: Final = r"^[a-z]+$"
 _MATCHED_VALUE: Final = {"type": "string"}
+_TYPED_FALLBACK: Final = {"type": "integer"}
+_TYPED_FALLBACK_TITLE: Final = "Object with typed extra properties"
+_TYPED_REJECTED_KEY: Final = r"^\p{L}+$"
+_TYPED_COMPATIBLE_KEY: Final = r"^[0-9]{4}$"
 _SANITIZED_NAME_OBJECT: Final = {
     "type": "object",
     "patternProperties": {_COMPATIBLE_KEY: {"type": "integer"}},
@@ -103,8 +108,13 @@ def _copilot_chat(request: Request) -> Reply:
     tools: Final = chat["tools"]
     name_schema: Final = tools[0]["function"]["parameters"]["properties"]["name"]
     keys: Final = name_schema.get("patternProperties")
-    pattern: Final = _REJECTED_KEY if isinstance(keys, dict) and _REJECTED_KEY in keys else name_schema.get("pattern")
-    if pattern in (*_NON_PYTHON_PATTERNS, _REJECTED_KEY):
+    bad_key: Final = (
+        next((key for key in (_REJECTED_KEY, _TYPED_REJECTED_KEY) if key in keys), None)
+        if isinstance(keys, dict)
+        else None
+    )
+    pattern: Final = bad_key or name_schema.get("pattern")
+    if pattern in (*_NON_PYTHON_PATTERNS, _REJECTED_KEY, _TYPED_REJECTED_KEY):
         return Reply(
             status=400,
             body=json.dumps(
@@ -116,7 +126,24 @@ def _copilot_chat(request: Request) -> Reply:
                 }
             ).encode(),
         )
-    assert tools == [_artifact(_SANITIZED_NAME_OBJECT if name_schema.get("type") == "object" else {"type": "string"})]
+    if name_schema.get("title") == _TYPED_FALLBACK_TITLE:
+        assert tools == [
+            _artifact(
+                {
+                    **_SANITIZED_NAME_OBJECT,
+                    "patternProperties": {_TYPED_COMPATIBLE_KEY: {"type": "integer"}},
+                    "title": _TYPED_FALLBACK_TITLE,
+                    "additionalProperties": {"anyOf": [_TYPED_FALLBACK, _MATCHED_VALUE]},
+                }
+            )
+        ]
+        validator: Final = Draft202012Validator(name_schema)
+        assert validator.is_valid({"abc": "hello", "123": 42})
+        assert not validator.is_valid({"abc": []})
+    else:
+        assert tools == [
+            _artifact(_SANITIZED_NAME_OBJECT if name_schema.get("type") == "object" else {"type": "string"})
+        ]
     completion_id: Final = f"chatcmpl-{uuid4().hex}"
     if chat.get("stream"):
         chunks: Final = tuple(
@@ -195,7 +222,10 @@ def test_copilot_chat_keeps_artifact_tool_after_relaxing_unicode_pattern(copilot
     assert response.status_code == 200, response.text
 
 
-def test_copilot_chat_keeps_compatible_pattern_property_and_value_schema(copilot_chat: Gateway) -> None:
+@pytest.mark.parametrize("typed_fallback", (False, True), ids=("closed", "typed-fallback"))
+def test_copilot_chat_keeps_compatible_pattern_property_and_value_schema(
+    copilot_chat: Gateway, typed_fallback: bool
+) -> None:
     response: Final = copilot_chat.request(
         "POST",
         "/v1/chat/completions",
@@ -206,8 +236,12 @@ def test_copilot_chat_keeps_compatible_pattern_property_and_value_schema(copilot
                 _artifact(
                     {
                         "type": "object",
-                        "patternProperties": {_REJECTED_KEY: _MATCHED_VALUE, _COMPATIBLE_KEY: {"type": "integer"}},
-                        "additionalProperties": False,
+                        "patternProperties": {
+                            _TYPED_REJECTED_KEY if typed_fallback else _REJECTED_KEY: _MATCHED_VALUE,
+                            _TYPED_COMPATIBLE_KEY if typed_fallback else _COMPATIBLE_KEY: {"type": "integer"},
+                        },
+                        **({"title": _TYPED_FALLBACK_TITLE} if typed_fallback else {}),
+                        "additionalProperties": _TYPED_FALLBACK if typed_fallback else False,
                     }
                 )
             ],

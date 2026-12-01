@@ -336,7 +336,9 @@ _SUBSCHEMA_MAP_KEYWORDS: Final = frozenset(
 _MAX_SCHEMA_NESTING: Final = 1024
 
 
-def drop_non_python_regex_patterns(schema: Mapping[str, object]) -> Mapping[str, object]:
+def drop_non_python_regex_patterns(
+    schema: Mapping[str, object], *, widen_typed_additional_properties: bool = False
+) -> Mapping[str, object]:
     """Drop every regex in a schema position that Python's ``re`` cannot compile.
 
     OpenAI validates tool ``parameters`` against the 2020-12 metaschema with
@@ -355,7 +357,9 @@ def drop_non_python_regex_patterns(schema: Mapping[str, object]) -> Mapping[str,
     at more schema levels than a JSON parser admits, so a cyclic schema built in
     code cannot spin it.
     """
-    return _schema_without_rejected_regex(schema, _is_not_python_regex)
+    return _schema_without_rejected_regex(
+        schema, _is_not_python_regex, widen_typed_additional_properties=widen_typed_additional_properties
+    )
 
 
 def drop_lookaround_regex_patterns(schema: Mapping[str, object]) -> Mapping[str, object]:
@@ -430,9 +434,17 @@ def with_sanitized_schema_at(
 
 
 def _schema_without_rejected_regex(
-    schema: Mapping[str, object], rejected: Callable[[str], bool]
+    schema: Mapping[str, object],
+    rejected: Callable[[str], bool],
+    *,
+    widen_typed_additional_properties: bool = False,
 ) -> Mapping[str, object]:
-    return _schema_rebuilt(schema, partial(_node_without_rejected_regex, rejected=rejected), _subschemas)
+    rewrite: Final = partial(
+        _node_without_rejected_regex,
+        rejected=rejected,
+        widen_typed_additional_properties=widen_typed_additional_properties,
+    )
+    return _schema_rebuilt(schema, rewrite, _subschemas)
 
 
 def _schema_rebuilt(
@@ -595,6 +607,8 @@ def _node_without_rejected_regex(
     node: Mapping[str, object],
     rebuilt: Mapping[int, Mapping[str, object]],
     rejected: Callable[[str], bool],
+    *,
+    widen_typed_additional_properties: bool,
 ) -> Mapping[str, object]:
     kept: Final = {
         key: _keyword_value_rebuilt(key, value, rebuilt, rejected)
@@ -604,9 +618,14 @@ def _node_without_rejected_regex(
     if len(kept) == len(node) and all(kept[key] is node[key] for key in kept):
         return node
     dropped_pattern_properties: Final = _dropped_pattern_properties(node, kept, rebuilt)
-    if not dropped_pattern_properties or kept.get("additionalProperties") is not False:
+    if not dropped_pattern_properties:
         return kept
-    return {**kept, "additionalProperties": _any_of(dropped_pattern_properties)}
+    additional_properties: Final = kept.get("additionalProperties")
+    if additional_properties is False:
+        return {**kept, "additionalProperties": _any_of(dropped_pattern_properties)}
+    if widen_typed_additional_properties and isinstance(additional_properties, dict):
+        return {**kept, "additionalProperties": _any_of((additional_properties, *dropped_pattern_properties))}
+    return kept
 
 
 def _node_without_keywords(

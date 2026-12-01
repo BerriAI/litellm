@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from jsonschema import Draft202012Validator
 
 import litellm
 
@@ -80,6 +81,26 @@ def test_copilot_chat_drops_uncompilable_patterns_from_values_and_property_keys(
         }
     ]
     assert json.dumps(tool) == caller_tool
+
+
+def test_copilot_chat_preserves_both_value_types_when_dropping_pattern_property() -> None:
+    parameters: Final = {
+        "type": "object",
+        "patternProperties": {r"^\p{L}+$": {"type": "string"}, r"^\P{L}+$": {"type": "boolean"}},
+        "additionalProperties": {"type": "integer"},
+    }
+    result: Final = GithubCopilotConfig().transform_request(
+        model="gpt-4.1",
+        messages=[{"role": "user", "content": "Say hello"}],
+        optional_params={"tools": [{"type": "function", "function": {"name": "Artifact", "parameters": parameters}}]},
+        litellm_params={"custom_llm_provider": "github_copilot"},
+        headers={},
+    )
+    sanitized: Final = result["tools"][0]["function"]["parameters"]
+    assert sanitized["patternProperties"] == {}
+    validator: Final = Draft202012Validator(sanitized)
+    assert validator.is_valid({"abc": "hello", "123": True, "a1": 42})
+    assert not validator.is_valid({"abc": []})
 
 
 def test_github_copilot_config_get_openai_compatible_provider_info():
