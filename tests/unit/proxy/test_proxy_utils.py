@@ -3823,15 +3823,22 @@ async def test_refused_native_messages_stream_bills_every_frame_the_provider_sen
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("served_as", ["native_pump", "rust_bridge_byte_stream"])
+@pytest.mark.parametrize(
+    "provider_close_seconds", [pytest.param(0.0, id="quick-close"), pytest.param(0.5, id="close-outlasts-worker-timeout")]
+)
 async def test_refused_messages_stream_still_bills_its_failure_when_the_client_disconnects_during_the_stop(
-    monkeypatch: pytest.MonkeyPatch, served_as: str
+    monkeypatch: pytest.MonkeyPatch, served_as: str, provider_close_seconds: float
 ) -> None:
     from litellm.caching.caching import DualCache
+    from litellm.litellm_core_utils import logging_worker
     from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
         AnthropicMessagesStreamingResponse,
         BaseAnthropicMessagesStreamingIterator,
     )
     from litellm.proxy.utils import ProxyLogging
+
+    short_timeout_worker: Final = logging_worker.LoggingWorker(timeout=0.2)
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", short_timeout_worker)
 
     class RefusingHook(CustomLogger):
         async def async_post_call_streaming_iterator_hook(
@@ -3875,6 +3882,7 @@ async def test_refused_messages_stream_still_bills_its_failure_when_the_client_d
                 yield frame
         finally:
             client[0].cancel()
+            await asyncio.sleep(provider_close_seconds)
 
     served: Final = {
         "native_pump": lambda: AnthropicMessagesStreamingResponse(
@@ -3901,6 +3909,7 @@ async def test_refused_messages_stream_still_bills_its_failure_when_the_client_d
         if spend_rows.rows and failure_hooks:
             break
         await asyncio.sleep(0.05)
+    await short_timeout_worker.stop()
 
     assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
     assert spend_rows.rows[0][3] > 0
