@@ -28,6 +28,12 @@ def _drained(calls: SimpleQueue[str]) -> tuple[str, ...]:
     return tuple(calls.get_nowait() for _ in range(calls.qsize()))
 
 
+def _create_key_then_fail_registration(client: RecordingClient) -> None:
+    with owned_resources(client) as resources:
+        _ = resources.key()
+        raise RuntimeError("registration failed")
+
+
 class TestOwnedResources:
     def test_cleanups_run_last_first_once_the_block_exits(self) -> None:
         client: Final = RecordingClient()
@@ -39,7 +45,6 @@ class TestOwnedResources:
 
     def test_cleanups_still_run_when_setup_inside_the_block_fails(self) -> None:
         client: Final = RecordingClient()
-        with pytest.raises(RuntimeError, match="registration failed"), owned_resources(client) as resources:
-            _ = resources.key()
-            raise RuntimeError("registration failed")
+        with pytest.raises(RuntimeError, match="registration failed"):
+            _create_key_then_fail_registration(client)
         assert _drained(client.calls) == ("generate_key", "delete_key sk-owned")
