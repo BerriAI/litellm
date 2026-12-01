@@ -537,3 +537,8 @@ default_timeout = "10s"
 # 10000000) or writes more bytes (1024 to 16 MiB) than these is refused.
 # max_instructions = 100000
 # max_output_bytes = 262144
+
+# Facts about this deployment that the console shows (`GET /admin/v1/system/egress-ips`).
+[system]
+# The addresses outbound traffic leaves from, for customers who allow-list them.
+egress_ips = []

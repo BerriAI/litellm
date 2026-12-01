@@ -1,0 +1,523 @@
+//! System resources (plan P10 Task 22; design §8.11.8, §8.26.6, §8.13) over PostgreSQL: the
+//! warnings and their acknowledgements, the instances and the KEK rotation. The in-process facts
+//! (license, Redis, configuration) come from a probe the test sets.
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use jiff::{SignedDuration, Timestamp};
+use litellm_app::UlidGen;
+use litellm_app::admin::failure::AdminFailure;
+use litellm_app::admin::system::{
+    AckKind, DependencyStatus, KekId, OpsSnapshot, SystemService, compute_warnings,
+};
+use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::ids::{InstanceId, UserId};
+use litellm_infra_postgres::audit::PgAuditSink;
+use litellm_infra_postgres::instances::PgInstanceRegistry;
+use litellm_infra_postgres::kek::PgKekStore;
+use litellm_infra_postgres::system_admin::PgSystemRepo;
+use litellm_ports::config::RevisionVector;
+use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, Role as InstanceRole};
+use litellm_ports::secrets::KekStore;
+use litellm_ports::system_admin::{DefaultPartitionRows, SystemProbe};
+use litellm_ports::tenancy::Actor;
+use ulid::Ulid;
+
+use crate::app::keys::{Fx, TestClock, fixture};
+use crate::support::bounded;
+
+const NOW_MS: i64 = 1_800_000_000_000;
+
+fn now() -> Timestamp {
+    Timestamp::from_millisecond(NOW_MS).unwrap()
+}
+
+fn snapshot() -> OpsSnapshot {
+    OpsSnapshot {
+        now: now(),
+        license_expires_at: None,
+        redis_degraded: false,
+        kek_undistributed: vec![],
+        default_partition_rows: vec![],
+        dropped_request_logs: None,
+        break_glass_enabled: false,
+    }
+}
+
+fn kinds(s: &OpsSnapshot) -> Vec<&'static str> {
+    compute_warnings(s).iter().map(|w| w.kind).collect()
+}
+
+#[test]
+fn warnings_cover_each_documented_condition() {
+    assert!(
+        kinds(&snapshot()).is_empty(),
+        "a healthy system warns of nothing"
+    );
+    let day = SignedDuration::from_hours(24);
+    let expiring = |days: i64| OpsSnapshot {
+        license_expires_at: Some(now() + day * days),
+        ..snapshot()
+    };
+    assert_eq!(kinds(&expiring(29)), ["license_expires_30d"]);
+    assert_eq!(kinds(&expiring(6)), ["license_expires_7d"]);
+    assert!(kinds(&expiring(31)).is_empty());
+    assert_eq!(
+        kinds(&OpsSnapshot {
+            redis_degraded: true,
+            ..snapshot()
+        }),
+        ["redis_degraded"]
+    );
+    assert_eq!(
+        kinds(&OpsSnapshot {
+            kek_undistributed: vec![KekId("kek-b".to_owned())],
+            ..snapshot()
+        }),
+        ["kek_not_distributed"]
+    );
+    let partitions = vec![
+        DefaultPartitionRows {
+            table: "spend_events",
+            rows: 3,
+        },
+        DefaultPartitionRows {
+            table: "event_log",
+            rows: 0,
+        },
+    ];
+    assert_eq!(
+        kinds(&OpsSnapshot {
+            default_partition_rows: partitions,
+            ..snapshot()
+        }),
+        ["default_partition_has_rows"]
+    );
+    assert_eq!(
+        kinds(&OpsSnapshot {
+            dropped_request_logs: Some(1),
+            ..snapshot()
+        }),
+        ["request_logs_dropping"]
+    );
+    assert!(
+        kinds(&OpsSnapshot {
+            dropped_request_logs: Some(0),
+            ..snapshot()
+        })
+        .is_empty()
+    );
+    assert_eq!(
+        kinds(&OpsSnapshot {
+            break_glass_enabled: true,
+            ..snapshot()
+        }),
+        ["break_glass_enabled"]
+    );
+}
+
+#[test]
+fn warning_ids_are_stable_and_name_the_condition() {
+    let a = compute_warnings(&OpsSnapshot {
+        kek_undistributed: vec![KekId("kek-b".to_owned())],
+        ..snapshot()
+    });
+    let b = compute_warnings(&OpsSnapshot {
+        kek_undistributed: vec![KekId("kek-b".to_owned())],
+        now: now() + SignedDuration::from_hours(5),
+        ..snapshot()
+    });
+    let c = compute_warnings(&OpsSnapshot {
+        kek_undistributed: vec![KekId("kek-c".to_owned())],
+        ..snapshot()
+    });
+    assert_eq!(a[0].id, b[0].id);
+    assert_ne!(a[0].id, c[0].id);
+    assert!(a[0].id.starts_with("kek_not_distributed:"));
+}
+
+#[derive(Default)]
+struct Facts {
+    break_glass: AtomicBool,
+    tested_dependencies: AtomicU32,
+    tested_backends: AtomicU32,
+    loaded: Mutex<Vec<KekId>>,
+}
+
+/// The facts of the instance, set by the test.
+#[derive(Clone, Default)]
+struct Probe(Arc<Facts>);
+
+impl Probe {
+    fn set_break_glass(&self, on: bool) {
+        self.0.break_glass.store(on, Ordering::SeqCst);
+    }
+
+    fn counts(&self) -> (u32, u32) {
+        (
+            self.0.tested_dependencies.load(Ordering::SeqCst),
+            self.0.tested_backends.load(Ordering::SeqCst),
+        )
+    }
+}
+
+impl SystemProbe for Probe {
+    fn license_expires_at(&self) -> Option<Timestamp> {
+        None
+    }
+
+    fn redis_degraded(&self) -> bool {
+        false
+    }
+
+    fn break_glass_enabled(&self) -> bool {
+        self.0.break_glass.load(Ordering::SeqCst)
+    }
+
+    fn dropped_request_logs(&self) -> Option<u64> {
+        None
+    }
+
+    fn loaded_keks(&self) -> Vec<KekId> {
+        self.0
+            .loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn egress_ips(&self) -> Vec<String> {
+        vec!["203.0.113.7".to_owned()]
+    }
+
+    fn dependencies(&self, test: bool) -> BoxFuture<'_, Vec<DependencyStatus>> {
+        if test {
+            self.0.tested_dependencies.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async move {
+            vec![DependencyStatus {
+                name: "postgres",
+                configured: true,
+                reachable: test.then_some(true),
+                latency_ms: None,
+            }]
+        })
+    }
+
+    fn secret_backends(&self, test: bool) -> BoxFuture<'_, Vec<DependencyStatus>> {
+        if test {
+            self.0.tested_backends.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async move {
+            vec![DependencyStatus {
+                name: "vault",
+                configured: true,
+                reachable: test.then_some(true),
+                latency_ms: None,
+            }]
+        })
+    }
+
+    fn heartbeat_ttl(&self) -> Duration {
+        Duration::from_secs(60)
+    }
+}
+
+type Service = SystemService<
+    PgSystemRepo,
+    PgKekStore,
+    PgInstanceRegistry,
+    Probe,
+    PgAuditSink,
+    TestClock,
+    UlidGen,
+>;
+
+struct Rig {
+    fx: Fx,
+    probe: Probe,
+    service: Service,
+    kek: PgKekStore,
+    instances: PgInstanceRegistry,
+}
+
+async fn rig(case: &str) -> Rig {
+    let fx = fixture(case).await;
+    let kek = PgKekStore::new(&fx.h.pools);
+    kek.initialize(&KekId("kek-a".to_owned())).await.unwrap();
+    let probe = Probe::default();
+    *probe.0.loaded.lock().unwrap() = vec![KekId("kek-a".to_owned()), KekId("kek-b".to_owned())];
+    let instances = PgInstanceRegistry::new(&fx.h.pools);
+    let service = SystemService::new(
+        PgSystemRepo::new(&fx.h.pools),
+        PgKekStore::new(&fx.h.pools),
+        PgInstanceRegistry::new(&fx.h.pools),
+        probe.clone(),
+        PgAuditSink::new(&fx.h.pools),
+        fx.clock.clone(),
+        UlidGen,
+    );
+    Rig {
+        fx,
+        probe,
+        service,
+        kek,
+        instances,
+    }
+}
+
+fn platform(user: UserId, role: Role) -> Actor {
+    Actor {
+        subject: Subject {
+            caller: Caller::Session { user },
+            grants: vec![RoleGrant {
+                role,
+                scope: RoleScope::Platform,
+            }],
+        },
+        audit_id: user.to_string(),
+    }
+}
+
+async fn viewer(rig: &Rig) -> Actor {
+    let user = rig
+        .fx
+        .h
+        .user("pv@example.test", Some(Role::PlatformViewer))
+        .await;
+    platform(user, Role::PlatformViewer)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn ack_is_capped_at_30_days_and_expired_ack_reappears() {
+    bounded(async {
+        let rig = rig("system_ack_cap").await;
+        rig.probe.set_break_glass(true);
+        let root = &rig.fx.h.root;
+        let id = rig.service.warnings(root).await.unwrap()[0].id.clone();
+        let too_long = rig.fx.clock.now() + SignedDuration::from_hours(31 * 24);
+        assert!(matches!(
+            rig.service
+                .acknowledge(root, &id, AckKind::Snooze, too_long)
+                .await,
+            Err(AdminFailure::Validation { .. })
+        ));
+        let past = rig.fx.clock.now() - SignedDuration::from_hours(1);
+        assert!(matches!(
+            rig.service
+                .acknowledge(root, &id, AckKind::Ignore, past)
+                .await,
+            Err(AdminFailure::Validation { .. })
+        ));
+        let until = rig.fx.clock.now() + SignedDuration::from_hours(2);
+        rig.service
+            .acknowledge(root, &id, AckKind::Snooze, until)
+            .await
+            .unwrap();
+        assert!(rig.service.warnings(root).await.unwrap().is_empty());
+        rig.fx.clock.advance(SignedDuration::from_hours(3));
+        assert_eq!(
+            rig.service.warnings(root).await.unwrap()[0].id,
+            id,
+            "an expired acknowledgement lets the warning back"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn ack_is_per_warning_and_audited() {
+    bounded(async {
+        let rig = rig("system_ack_audit").await;
+        rig.probe.set_break_glass(true);
+        let root = &rig.fx.h.root;
+        let id = rig.service.warnings(root).await.unwrap()[0].id.clone();
+        let until = rig.fx.clock.now() + SignedDuration::from_hours(2);
+        assert_eq!(
+            rig.service
+                .acknowledge(
+                    root,
+                    "break_glass_enabled:000000000000",
+                    AckKind::Ignore,
+                    until
+                )
+                .await,
+            Err(AdminFailure::NotFound),
+            "only a warning that holds now can be acknowledged"
+        );
+        rig.service
+            .acknowledge(root, &id, AckKind::Ignore, until)
+            .await
+            .unwrap();
+        let audited = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'system.warning_acknowledged'"#
+        )
+        .fetch_one(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn dependency_and_secret_backend_tests_use_bootstrap_targets_only() {
+    bounded(async {
+        let rig = rig("system_tests_targets").await;
+        let root = &rig.fx.h.root;
+        let deps = rig.service.dependencies(root, true).await.unwrap();
+        assert_eq!(deps[0].reachable, Some(true));
+        let backends = rig.service.secret_backends(root, true).await.unwrap();
+        assert_eq!(backends[0].name, "vault");
+        assert_eq!(rig.probe.counts(), (1, 1));
+        let status = rig.service.secret_backends(root, false).await.unwrap();
+        assert_eq!(status[0].reachable, None, "a status read probes nothing");
+        assert_eq!(rig.probe.counts(), (1, 1));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn kek_post_requires_a_loaded_target_and_platform_admin() {
+    bounded(async {
+        let rig = rig("system_kek_post").await;
+        let root = &rig.fx.h.root;
+        assert!(matches!(
+            rig.service
+                .rotate_kek(root, KekId("kek-z".to_owned()))
+                .await,
+            Err(AdminFailure::Validation { .. })
+        ));
+        assert!(matches!(
+            rig.service
+                .rotate_kek(root, KekId("kek-a".to_owned()))
+                .await,
+            Err(AdminFailure::InvalidRequest { .. })
+        ));
+        assert_eq!(
+            rig.service
+                .rotate_kek(&viewer(&rig).await, KekId("kek-b".to_owned()))
+                .await,
+            Err(AdminFailure::Forbidden)
+        );
+        assert_eq!(
+            rig.service
+                .rotate_kek(&rig.fx.admin, KekId("kek-b".to_owned()))
+                .await,
+            Err(AdminFailure::Forbidden)
+        );
+        let state = rig
+            .service
+            .rotate_kek(root, KekId("kek-b".to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(state.target, Some(KekId("kek-b".to_owned())));
+        assert_eq!(
+            rig.kek.state().await.unwrap().phase.name(),
+            "waiting_for_instances"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn kek_state_lists_each_instances_loaded_kek_ids() {
+    bounded(async {
+        let rig = rig("system_kek_state").await;
+        let id = InstanceId::new(Ulid::new());
+        rig.instances
+            .register(&InstanceHeartbeat {
+                instance: id,
+                role: InstanceRole::All,
+                binary_version: "test".to_owned(),
+                schema_sha256: "0".repeat(64),
+                kek_ids: BTreeSet::from([KekId("kek-a".to_owned())]),
+                applied_revisions: RevisionVector::default(),
+                ready: true,
+                started_at: now(),
+                last_seen_at: now(),
+            })
+            .await
+            .unwrap();
+        let view = rig.service.kek(&rig.fx.h.root).await.unwrap();
+        assert_eq!(view.state.active, KekId("kek-a".to_owned()));
+        assert_eq!(
+            view.instances,
+            vec![(id.to_string(), BTreeSet::from([KekId("kek-a".to_owned())]))]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn platform_viewer_reads_but_cannot_ack_or_rotate() {
+    bounded(async {
+        let rig = rig("system_viewer").await;
+        rig.probe.set_break_glass(true);
+        let viewer = viewer(&rig).await;
+        let id = rig.service.warnings(&viewer).await.unwrap()[0].id.clone();
+        rig.service.instances(&viewer).await.unwrap();
+        rig.service.dependencies(&viewer, false).await.unwrap();
+        rig.service.kek(&viewer).await.unwrap();
+        rig.service.job_runs(&viewer).await.unwrap();
+        let until = rig.fx.clock.now() + SignedDuration::from_hours(1);
+        assert_eq!(
+            rig.service
+                .acknowledge(&viewer, &id, AckKind::Snooze, until)
+                .await,
+            Err(AdminFailure::Forbidden)
+        );
+        assert_eq!(
+            rig.service.dependencies(&viewer, true).await,
+            Err(AdminFailure::Forbidden),
+            "a probe that reaches out is a platform administrator's"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn org_admin_gets_403_on_every_system_route() {
+    bounded(async {
+        let rig = rig("system_org_admin").await;
+        let oa = &rig.fx.admin;
+        let until = rig.fx.clock.now() + SignedDuration::from_hours(1);
+        assert_eq!(rig.service.warnings(oa).await, Err(AdminFailure::Forbidden));
+        assert_eq!(
+            rig.service
+                .acknowledge(oa, "x", AckKind::Ignore, until)
+                .await,
+            Err(AdminFailure::Forbidden)
+        );
+        assert_eq!(
+            rig.service.instances(oa).await,
+            Err(AdminFailure::Forbidden)
+        );
+        assert_eq!(
+            rig.service.dependencies(oa, false).await,
+            Err(AdminFailure::Forbidden)
+        );
+        assert_eq!(
+            rig.service.secret_backends(oa, true).await,
+            Err(AdminFailure::Forbidden)
+        );
+        assert!(rig.service.kek(oa).await.is_err());
+        assert_eq!(
+            rig.service.rotate_kek(oa, KekId("kek-b".to_owned())).await,
+            Err(AdminFailure::Forbidden)
+        );
+        assert_eq!(rig.service.job_runs(oa).await, Err(AdminFailure::Forbidden));
+    })
+    .await;
+}
