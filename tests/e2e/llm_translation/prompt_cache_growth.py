@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import itertools
 import time
 from collections.abc import Callable
@@ -9,9 +10,10 @@ from typing import Final, Literal, TypeAlias
 
 import pytest
 from _pytest.mark.structures import ParameterSet
+from anthropic import Anthropic
 from anthropic.types import MessageParam
 from e2e_config import unique_marker
-from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
+from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta, step
 from lifecycle import ResourceManager
 from models import LiteLLMParamsBody
 from openai import OpenAI
@@ -180,45 +182,45 @@ def _responses_input(prompt: str, turns: tuple[Turn, ...]) -> ResponseInputParam
     return [{"role": "system", "content": prompt}, *earlier, {"role": "user", "content": _question(len(turns))}]
 
 
+@step("Send a /chat/completions conversation turn to {model}")
+def chat_turn(client: OpenAI, model: str, prompt: str, turns: tuple[Turn, ...]) -> Turn:
+    completion: Final = client.chat.completions.create(
+        model=model,
+        messages=_chat_messages(prompt, turns),
+        reasoning_effort="low",
+        extra_body=dict(NO_PROXY_CACHE),
+    )
+    usage: Final = completion.usage
+    details: Final = usage.prompt_tokens_details if usage is not None else None
+    return Turn(
+        response_id=completion.id,
+        text=completion.choices[0].message.content or "",
+        cached_tokens=(details.cached_tokens or 0) if details is not None else 0,
+    )
+
+
 def chat_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
-    client: Final = sdk.openai(key)
+    return functools.partial(chat_turn, sdk.openai(key), model)
 
-    def send(prompt: str, turns: tuple[Turn, ...]) -> Turn:
-        completion: Final = client.chat.completions.create(
-            model=model,
-            messages=_chat_messages(prompt, turns),
-            reasoning_effort="low",
-            extra_body=dict(NO_PROXY_CACHE),
-        )
-        usage: Final = completion.usage
-        details: Final = usage.prompt_tokens_details if usage is not None else None
-        return Turn(
-            response_id=completion.id,
-            text=completion.choices[0].message.content or "",
-            cached_tokens=(details.cached_tokens or 0) if details is not None else 0,
-        )
 
-    return send
+@step("Send a /v1/messages conversation turn to {model}")
+def messages_turn(client: Anthropic, model: str, prompt: str, turns: tuple[Turn, ...]) -> Turn:
+    message: Final = client.messages.create(
+        model=model,
+        max_tokens=MESSAGES_MAX_TOKENS,
+        system=prompt,
+        messages=_messages_history(turns),
+        extra_body=dict(NO_PROXY_CACHE),
+    )
+    return Turn(
+        response_id=message.id,
+        text="".join(block.text for block in message.content if block.type == "text"),
+        cached_tokens=message.usage.cache_read_input_tokens or 0,
+    )
 
 
 def messages_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
-    client: Final = sdk.anthropic(key)
-
-    def send(prompt: str, turns: tuple[Turn, ...]) -> Turn:
-        message: Final = client.messages.create(
-            model=model,
-            max_tokens=MESSAGES_MAX_TOKENS,
-            system=prompt,
-            messages=_messages_history(turns),
-            extra_body=dict(NO_PROXY_CACHE),
-        )
-        return Turn(
-            response_id=message.id,
-            text="".join(block.text for block in message.content if block.type == "text"),
-            cached_tokens=message.usage.cache_read_input_tokens or 0,
-        )
-
-    return send
+    return functools.partial(messages_turn, sdk.anthropic(key), model)
 
 
 def _responses_turn(client: OpenAI, model: str, request_input: ResponseInputParam, previous: str | None) -> Turn:
@@ -237,26 +239,24 @@ def _responses_turn(client: OpenAI, model: str, request_input: ResponseInputPara
     )
 
 
+@step("Send a /v1/responses conversation turn to {model} with the whole conversation as input")
+def responses_turn(client: OpenAI, model: str, prompt: str, turns: tuple[Turn, ...]) -> Turn:
+    return _responses_turn(client, model, _responses_input(prompt, turns), None)
+
+
 def responses_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
-    client: Final = sdk.openai(key)
+    return functools.partial(responses_turn, sdk.openai(key), model)
 
-    def send(prompt: str, turns: tuple[Turn, ...]) -> Turn:
-        return _responses_turn(client, model, _responses_input(prompt, turns), None)
 
-    return send
+@step("Send a /v1/responses conversation turn to {model} that continues from the previous response id")
+def chained_responses_turn(client: OpenAI, model: str, prompt: str, turns: tuple[Turn, ...]) -> Turn:
+    if not turns:
+        return _responses_turn(client, model, _responses_input(prompt, ()), None)
+    return _responses_turn(client, model, [{"role": "user", "content": _question(len(turns))}], turns[-1].response_id)
 
 
 def chained_responses_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
-    client: Final = sdk.openai(key)
-
-    def send(prompt: str, turns: tuple[Turn, ...]) -> Turn:
-        if not turns:
-            return _responses_turn(client, model, _responses_input(prompt, ()), None)
-        return _responses_turn(
-            client, model, [{"role": "user", "content": _question(len(turns))}], turns[-1].response_id
-        )
-
-    return send
+    return functools.partial(chained_responses_turn, sdk.openai(key), model)
 
 
 def _continue(send: TurnSender, prompt: str, turns: tuple[Turn, ...]) -> tuple[Turn, ...]:
