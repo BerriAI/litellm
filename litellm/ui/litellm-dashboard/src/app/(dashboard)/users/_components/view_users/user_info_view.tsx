@@ -334,11 +334,13 @@ export default function UserInfoView({
         ),
       );
 
-      await userUpdateUserCall(
-        accessToken,
-        objectPermission ? { ...userFields, object_permission: objectPermission } : userFields,
-        null,
-      );
+      const payload = {
+        ...userFields,
+        user_id: userData.user_id,
+        ...(objectPermission ? { object_permission: objectPermission } : {}),
+      };
+
+      await userUpdateUserCall(accessToken, payload, null);
 
       // Update local state with new values
       if (shouldRefreshBudget(userData, formValues)) {
