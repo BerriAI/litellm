@@ -258,7 +258,6 @@ def test_continuations_resume_on_another_replica_and_reject_changed_operations(
             "LITELLM_SALT_KEY": "shared-interaction-test",
         }
         options: Final = {
-            "database_setup": (),
             "remove_environment": (
                 "DATABASE_URL",
                 "DATABASE_URL_READ_REPLICA",
@@ -366,7 +365,6 @@ def test_continuation_reauthenticates_caller_and_rechecks_revoked_permissions(tm
                 "LITELLM_SALT_KEY": "caller-test-salt",
             },
             config=config,
-            database_setup=(),
             remove_environment=("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "REDIS_URL", "REDIS_HOST"),
         ) as gateway:
             params: Final = {"name": "mrtr-confirm", "arguments": {}}
@@ -504,7 +502,6 @@ def test_missing_continuation_key_reports_configuration_for_each_carrier(tmp_pat
                 "LITELLM_SALT_KEY": "",
             },
             config=config,
-            database_setup=(),
             remove_environment=("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "REDIS_URL", "REDIS_HOST"),
         ) as gateway:
             for method, params in (
@@ -1239,7 +1236,6 @@ def test_modern_subscription_delivers_changes_between_calls_and_refreshes_tools(
             tmp_path / "gateway",
             environment,
             config=config,
-            database_setup=(),
             remove_environment=(
                 "DATABASE_URL",
                 "DATABASE_URL_READ_REPLICA",
@@ -1269,7 +1265,7 @@ def test_modern_subscription_delivers_changes_between_calls_and_refreshes_tools(
                             assert not result.is_error
                             assert result.content[0].text == "new tool"
 
-            with owned_proxy(seed, tmp_path / "rollback", environment, config=config, database_setup=(), remove_environment=("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "DIRECT_URL", "INTEGRATION_PROXY_DATABASE_URL", "INTEGRATION_PROXY_READ_REPLICA_URL")) as rollback:
+            with owned_proxy(seed, tmp_path / "rollback", environment, config=config, remove_environment=("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "DIRECT_URL", "INTEGRATION_PROXY_DATABASE_URL", "INTEGRATION_PROXY_READ_REPLICA_URL")) as rollback:
                 rejected = rpc(rollback, "tools/list", {}, status=400)
                 assert "error" in rejected
                 asyncio.run(legacy_after_rollback(rollback))
@@ -1449,7 +1445,6 @@ def test_modern_sampling_obeys_opt_in_and_completes_upstream_interaction(tmp_pat
             tmp_path / "gateway",
             environment,
             config=config,
-            database_setup=(),
             remove_environment=("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "REDIS_URL", "REDIS_HOST"),
         ) as gateway:
             reply = McpCaller(gateway, gateway.key, "root", protocol_version="2026-07-28").rpc(
@@ -1524,7 +1519,7 @@ def test_input_interaction_pairs_preserve_consent_and_never_restart_legacy_work(
                             assert len(consent_requests) == (0 if downstream == "2026-07-28" else 1)
 
         seed = Gateway(http_client, _KEY, peer.url)
-        with owned_proxy(seed, tmp_path / "gateway", {"PYTHONPATH": _PROXY_PYTHONPATH, "STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "interaction-matrix-test"}, config=config, database_setup=(), remove_environment=("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "DIRECT_URL", "REDIS_URL", "REDIS_HOST")) as gateway:
+        with owned_proxy(seed, tmp_path / "gateway", {"PYTHONPATH": _PROXY_PYTHONPATH, "STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "interaction-matrix-test"}, config=config, remove_environment=("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "DIRECT_URL", "REDIS_URL", "REDIS_HOST")) as gateway:
             asyncio.run(exercise(gateway))
         observed = peer.drain()
         calls = [json.loads(item.body) for item in observed if item.method == "POST" and json.loads(item.body).get("method") == "tools/call"] if modern_upstream else tool_calls(observed)

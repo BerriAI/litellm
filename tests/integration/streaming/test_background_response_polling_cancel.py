@@ -9,7 +9,7 @@ from typing import Final
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually, held, object_value, string_value
-from integration._support.process import DB_PUSH, graceful_stop_seconds, owned_proxy
+from integration._support.process import graceful_stop_seconds, owned_proxy
 from integration._support.redis_process import owned_redis
 from integration._support.responses_stream import OPENAI_TARGET, completed, created, delta, frame, response_object
 from integration._support.wire import Reply, Request, Wire, wire_server
@@ -71,7 +71,6 @@ def _proxies_sharing_one_redis(
                     directory / f"proxy-{index}",
                     overrides,
                     config=config,
-                    database_setup=DB_PUSH if with_database else (),
                     remove_environment=() if with_database else _NO_DATABASE,
                 )
             )

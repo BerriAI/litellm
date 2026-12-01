@@ -318,12 +318,11 @@ def _invalidate_deployed_index(schema: str) -> None:
 
 @requires_db
 @pytest.mark.timeout(300)
-@pytest.mark.parametrize("use_v2_resolver", [True, False])
-def test_setup_database_repairs_the_index_after_a_recovered_deploy(fresh_database: str, use_v2_resolver: bool) -> None:
-    assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=use_v2_resolver) is True
+def test_setup_database_repairs_the_index_after_a_recovered_deploy(fresh_database: str) -> None:
+    assert ProxyExtrasDBManager.setup_database() is True
     _invalidate_deployed_index(fresh_database)
     assert _index_validity(fresh_database)[HEALTH_INDEX] is False
 
-    assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=use_v2_resolver) is True
+    assert ProxyExtrasDBManager.setup_database() is True
 
     assert _index_validity(fresh_database)[HEALTH_INDEX] is True

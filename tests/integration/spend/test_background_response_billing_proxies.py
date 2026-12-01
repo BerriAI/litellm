@@ -180,7 +180,7 @@ def test_a_proxy_without_a_database_bills_every_read_of_a_finished_background_re
         )
         overrides: Final = {"STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true"}
         with owned_proxy(
-            gateway, tmp_path, overrides, config=config, database_setup=(), remove_environment=NO_DATABASE
+            gateway, tmp_path, overrides, config=config, remove_environment=NO_DATABASE
         ) as proxy:
             created: Final = proxy.post(
                 "/v1/responses", {"model": handle.scenario_id, "input": PROMPT, "background": True, "store": False}

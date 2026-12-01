@@ -19,9 +19,9 @@ The shared [migration policy](../rust/crates/db-migrate/src/policy.rs) reads the
 
 With Prisma-style TLS URLs, `sslaccept=strict` verifies the server certificate and hostname. For mutual TLS, `sslidentity` selects the PKCS#12 client identity and `sslpassword` unlocks it. A relative identity path resolves beside `schema.prisma`. An image with a read-only root needs a writable temporary directory for the operation's certificate and encrypted private key.
 
-Both hosts use PostgreSQL’s libpq for authentication, host selection, and encryption. `channel_binding=require` requires TLS and SCRAM-SHA-256-PLUS. `gssencmode=require` requires a GSS-enabled libpq, Kerberos credentials, and a server configured for GSS encryption. An unmet requirement stops the migration before it writes history.
+The migration engine connects with SQLx. A setting it cannot enforce, such as `channel_binding=require`, `require_auth`, `gssencmode=require`, `target_session_attrs`, `service` or a libpq host list, stops the migration before it connects.
 
-Prisma still provides schema diffs for migration authoring, verified baselines, and the legacy resolver. The explicit `--use_prisma_db_push` option also uses Prisma.
+Prisma still provides schema diffs for migration authoring. LiteLLM no longer pushes the schema, repairs drift, or baselines a database on its own: a database with tables but no migration history must be baselined by recording each shipped migration as applied.
 
 ## Step 0: Sync All `schema.prisma` Files
 

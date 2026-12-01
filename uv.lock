@@ -5629,7 +5629,6 @@ dependencies = [
     { name = "psycopg-binary" },
     { name = "pydantic-core", version = "2.46.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
     { name = "pydantic-core", version = "2.50.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
-    { name = "sqlparse" },
 ]
 
 [package.metadata]
@@ -5638,7 +5637,6 @@ requires-dist = [
     { name = "psycopg", specifier = ">=3.2,<4.0" },
     { name = "psycopg-binary", specifier = ">=3.2,<4.0" },
     { name = "pydantic-core", specifier = ">=2,<3" },
-    { name = "sqlparse", specifier = ">=0.5.5,<1" },
 ]
 
 [[package]]

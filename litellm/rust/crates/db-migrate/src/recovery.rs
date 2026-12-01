@@ -69,8 +69,7 @@ impl Progress {
         })
     }
 
-    /// `legacy` trusts the rolled back marker an older LiteLLM build wrote without a savepoint proof.
-    fn action(&self, name: &str, source: &[u8], legacy: bool) -> Option<Action> {
+    fn action(&self, name: &str, source: &[u8]) -> Option<Action> {
         if self.finished || !self.same_attempt {
             return None;
         }
@@ -80,14 +79,6 @@ impl Progress {
             0 if (std::str::from_utf8(source).is_ok_and(is_inert_migration)
                 || policy::is_superseded(name, &self.checksum))
                 && same_sql() =>
-            {
-                Some(Action::RollBack)
-            }
-            0 if legacy
-                && self
-                    .logs
-                    .strip_prefix(TRANSACTION_ROLLED_BACK_LOG)
-                    .is_some_and(|rest| rest.starts_with('\n')) =>
             {
                 Some(Action::RollBack)
             }
@@ -120,9 +111,9 @@ enum Verdict<'a> {
     Unrecoverable,
 }
 
-fn verdict<'a>(rows: &'a [Progress], name: &str, source: &[u8], legacy: bool) -> Verdict<'a> {
+fn verdict<'a>(rows: &'a [Progress], name: &str, source: &[u8]) -> Verdict<'a> {
     if let [row] = rows
-        && let Some(action) = row.action(name, source, legacy)
+        && let Some(action) = row.action(name, source)
     {
         return Verdict::Settle(&row.id, action);
     }
@@ -145,7 +136,6 @@ pub async fn recover<C: Connector>(
     target: &Target<'_>,
     name: &str,
     started_at: Option<&str>,
-    legacy: bool,
 ) -> Result<bool, Error> {
     let Some(source) = source.read(name)? else {
         return Ok(false);
@@ -166,7 +156,7 @@ pub async fn recover<C: Connector>(
         .into_iter()
         .map(Progress::read)
         .collect::<Result<Vec<_>, _>>()?;
-    let recovered = match verdict(&rows, name, &source, legacy) {
+    let recovered = match verdict(&rows, name, &source) {
         Verdict::Settle(id, action) => {
             let column: &'static str = action.into();
             let settle = format!(
@@ -210,39 +200,29 @@ mod tests {
     }
 
     #[rstest]
-    #[case::committed(progress(1, "", SQL), SQL, false, Some(Action::Finish))]
-    #[case::failed_after_checkpoint(progress(1, "permission denied", SQL), SQL, false, None)]
-    #[case::different_sql(progress(1, "", SQL), b"CREATE TABLE item (id text);", false, None)]
-    #[case::unexpected_steps(progress(2, "", SQL), SQL, false, None)]
-    #[case::no_checkpoint(progress(0, "", SQL), SQL, false, None)]
+    #[case::committed(progress(1, "", SQL), SQL, Some(Action::Finish))]
+    #[case::failed_after_checkpoint(progress(1, "permission denied", SQL), SQL, None)]
+    #[case::different_sql(progress(1, "", SQL), b"CREATE TABLE item (id text);", None)]
+    #[case::unexpected_steps(progress(2, "", SQL), SQL, None)]
+    #[case::no_checkpoint(progress(0, "", SQL), SQL, None)]
     #[case::inert(
         progress(0, UNCONFIRMED_LOG, b"SELECT 1;"),
         b"SELECT 1;",
-        false,
         Some(Action::RollBack)
     )]
-    #[case::legacy_rolled_back(
+    #[case::own_rolled_back_marker(
         progress(0, "PostgreSQL rolled back the migration transaction.\nboom", SQL),
         SQL,
-        true,
-        Some(Action::RollBack)
-    )]
-    #[case::rolled_back_without_legacy(
-        progress(0, "PostgreSQL rolled back the migration transaction.\nboom", SQL),
-        SQL,
-        false,
         None
     )]
     #[case::prisma_deadlock(
         progress(0, "Database error\nERROR: deadlock detected\n", SQL),
         SQL,
-        false,
         Some(Action::RollBack)
     )]
     #[case::prisma_deadlock_with_commit(
         progress(0, "ERROR: deadlock detected", b"COMMIT; CREATE TABLE item (id int);"),
         b"COMMIT; CREATE TABLE item (id int);",
-        false,
         None
     )]
     #[case::unconfirmed_deadlock(
@@ -252,16 +232,14 @@ mod tests {
             SQL
         ),
         SQL,
-        false,
         None
     )]
     fn settles_only_proven_attempts(
         #[case] progress: Progress,
         #[case] source: &[u8],
-        #[case] legacy: bool,
         #[case] expected: Option<Action>,
     ) {
-        assert_eq!(progress.action("item", source, legacy), expected);
+        assert_eq!(progress.action("item", source), expected);
     }
 
     #[rstest]
@@ -274,8 +252,8 @@ mod tests {
             finished: true,
             ..progress(1, "", SQL)
         };
-        assert_eq!(other.action("item", SQL, false), None);
-        assert_eq!(finished.action("item", SQL, false), None);
+        assert_eq!(other.action("item", SQL), None);
+        assert_eq!(finished.action("item", SQL), None);
     }
 
     #[rstest]
@@ -289,7 +267,7 @@ mod tests {
         #[case] rows: Vec<Progress>,
         #[case] expected: Verdict<'static>,
     ) {
-        assert_eq!(verdict(&rows, "item", SQL, false), expected);
+        assert_eq!(verdict(&rows, "item", SQL), expected);
     }
 
     #[rstest]

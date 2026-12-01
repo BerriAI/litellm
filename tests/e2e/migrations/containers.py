@@ -154,7 +154,6 @@ class Containers:
         database: Database,
         migrations: tuple[Migration, ...] = (),
         *,
-        v2: bool = True,
         disabled: bool = False,
         environment: Mapping[str, str] | None = None,
     ) -> Generator[Replica]:
@@ -175,7 +174,6 @@ class Containers:
             "LITELLM_LOG": "INFO",
             "DATABASE_CONNECTION_POOL_LIMIT": "2",
             "DEFAULT_NUM_WORKERS_LITELLM_PROXY": "1",
-            "USE_V2_MIGRATION_RESOLVER": str(v2).lower(),
             "DISABLE_SCHEMA_UPDATE": str(disabled).lower(),
             "LITELLM_MIGRATION_DIR": "/migration-test/prisma",
             "LITELLM_PRISMA_MIGRATE_DEPLOY_TIMEOUT": "180",

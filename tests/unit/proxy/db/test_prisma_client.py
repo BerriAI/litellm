@@ -1,5 +1,4 @@
 import asyncio
-import importlib.resources
 import json
 import os
 import signal
@@ -9,9 +8,6 @@ from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
-from fastapi.testclient import TestClient
-
-
 
 from litellm.proxy.db.prisma_client import (
     PrismaManager,
@@ -202,75 +198,6 @@ async def test_recreate_prisma_client_recovers_from_disconnected_client(
     mock_new_prisma.connect.assert_awaited_once()
 
 
-DB_PUSH_ARGV = ["db", "push", "--accept-data-loss", "--skip-generate"]
-ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV = [
-    "db",
-    "execute",
-    "--schema",
-    "schema.prisma",
-    "--file",
-    str(
-        importlib.resources.files("litellm_proxy_extras")
-        / "migrations"
-        / "20261015120000_add_environment_variables_revision_trigger"
-        / "migration.sql"
-    ),
-]
-
-
-def test_db_push_applies_replica_identity_full_when_requested(monkeypatch, fake_prisma_cli, unset_database_url):
-    """`prisma db push` bypasses litellm-proxy-extras, so it needs its own call
-    into the opt-in REPLICA IDENTITY FULL step."""
-    from litellm.proxy.db.prisma_client import PrismaManager
-    from litellm_proxy_extras.replica_identity import REPLICA_IDENTITY_FULL_ENV_VAR
-    from litellm_proxy_extras.utils import ProxyExtrasDBManager
-
-    monkeypatch.setenv(REPLICA_IDENTITY_FULL_ENV_VAR, "true")
-    applied = []
-    monkeypatch.setattr(
-        ProxyExtrasDBManager,
-        "apply_replica_identity_full_if_requested",
-        staticmethod(lambda: applied.append(True)),
-    )
-
-    assert PrismaManager.setup_database(use_migrate=False) is True
-
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
-    assert applied == [True]
-
-
-def test_db_push_is_rejected_when_spend_logs_is_partitioned(monkeypatch, fake_prisma_cli, unset_database_url):
-    """A doc-partitioned LiteLLM_SpendLogs makes `prisma db push` rewrite the
-    primary key back to ("request_id"), which Postgres rejects; the guard must
-    fail fast with guidance instead of running the push."""
-    from litellm.proxy.db.prisma_client import PrismaManager
-    from litellm_proxy_extras.utils import (
-        PARTITIONED_SPEND_LOGS_PUSH_ERROR,
-        ProxyExtrasDBManager,
-    )
-
-    monkeypatch.setattr(
-        ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: True)
-    )
-    with pytest.raises(RuntimeError) as err:
-        PrismaManager.setup_database(use_migrate=False)
-
-    assert str(err.value) == PARTITIONED_SPEND_LOGS_PUSH_ERROR
-    assert fake_prisma_cli.calls == []
-
-
-def test_db_push_proceeds_when_spend_logs_is_not_partitioned(monkeypatch, fake_prisma_cli, unset_database_url):
-    from litellm.proxy.db.prisma_client import PrismaManager
-    from litellm_proxy_extras.utils import ProxyExtrasDBManager
-
-    monkeypatch.setattr(
-        ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: False)
-    )
-    assert PrismaManager.setup_database(use_migrate=False) is True
-
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
-
-
 def _entra_jwt(expires_in_seconds: int) -> str:
     """A JWT shaped like a real Entra access token, expiring ``expires_in_seconds`` from now."""
     import base64
@@ -451,33 +378,6 @@ def test_minting_without_the_database_env_vars_names_them(azure_env, monkeypatch
         wrapper.get_rds_iam_token()
 
 
-@pytest.mark.timeout(45)
-def test_db_push_timeout_takes_its_process_tree_with_it(fake_prisma_cli, unset_database_url, monkeypatch):
-    """
-    A timed-out `db push` used to leave Node and the schema engine writing the schema,
-    so the next attempt pushed into a database the abandoned one was still mutating.
-    """
-    monkeypatch.delenv("LITELLM_SET_REPLICA_IDENTITY_FULL", raising=False)
-    monkeypatch.setenv("FAKE_PRISMA_HANG_FIRST", "1")
-
-    assert PrismaManager.setup_database(use_migrate=False) is True
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
-    assert fake_prisma_cli.grandchild_is_gone(within_seconds=5)
-
-
-def test_db_push_without_the_prisma_runner_fails_the_migration_instead_of_crashing_boot(
-    fake_prisma_cli, unset_database_url, monkeypatch
-):
-    """
-    An ImportError out of setup_database escapes the caller's RuntimeError handler and
-    kills boot with a traceback instead of the failed-setup message and exit code.
-    """
-    monkeypatch.setitem(sys.modules, "litellm_proxy_extras.prisma_toolchain", None)
-
-    assert PrismaManager.setup_database(use_migrate=False) is False
-    assert fake_prisma_cli.calls == []
-
-
 @pytest.mark.parametrize(
     ("run", "outcome"),
     (
@@ -588,17 +488,7 @@ async def test_a_query_issued_while_the_last_one_finishes_keeps_the_engine_drain
     assert engine.queries_finished == 2
 
 
-def test_migration_dry_run_summary_without_migrations_has_nothing_to_dry_run(unset_database_url):
-    """`prisma db push` applies no migration files, so the dry run reports that instead of connecting."""
-    from litellm.proxy.db.prisma_client import PrismaManager
-
-    assert PrismaManager.migration_dry_run_summary(use_migrate=False) == (
-        True,
-        "The schema is pushed rather than migrated, there is nothing to dry-run.",
-    )
-
-
 def test_migration_dry_run_summary_needs_database_url(unset_database_url):
     from litellm.proxy.db.prisma_client import PrismaManager
 
-    assert PrismaManager.migration_dry_run_summary(use_migrate=True) == (False, "DATABASE_URL is not set.")
+    assert PrismaManager.migration_dry_run_summary() == (False, "DATABASE_URL is not set.")

@@ -220,7 +220,6 @@ def _initialized_proxy(
             {**state.environment, **overrides},
             config=config,
             workers=workers,
-            database_setup=(),
             extra_arguments=extra_arguments,
         ) as owned:
             yield owned

@@ -435,7 +435,6 @@ async fn recovers_only_an_attempt_whose_sql_committed() {
             &target,
             name,
             Some(started_at),
-            false,
         )
     };
 

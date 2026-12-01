@@ -4,12 +4,8 @@ database token (AWS RDS IAM or Microsoft Entra ID) fresh.
 """
 
 import asyncio
-import importlib.resources
 import os
-import random
 import signal
-import subprocess
-import time
 import urllib
 import urllib.parse
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
@@ -210,8 +206,6 @@ if TYPE_CHECKING:
             /,
         ) -> None: ...
 
-
-_ENVIRONMENT_VARIABLES_REVISION_MIGRATION: Final = "20261015120000_add_environment_variables_revision_trigger"
 
 __all__ = (
     "IAMEndpoint",
@@ -1190,134 +1184,14 @@ class PrismaManager:
         return dname
 
     @staticmethod
-    def _apply_replica_identity_full_if_requested() -> None:
-        """
-        `prisma db push` bypasses litellm-proxy-extras, so the opt-in
-        REPLICA IDENTITY FULL step has to be driven from here too.
-
-        litellm-proxy-extras is an optional install, so this is a no-op when it
-        is absent.
-        """
-        try:
-            from litellm_proxy_extras.utils import ProxyExtrasDBManager
-        except ImportError:
-            return
-        ProxyExtrasDBManager.apply_replica_identity_full_if_requested()
-
-    @staticmethod
-    def _apply_environment_variables_revision_trigger() -> None:
-        try:
-            from litellm_proxy_extras.prisma_toolchain import (
-                prisma_command_timeout,
-                run_prisma,
-            )
-        except ImportError:
-            return
-        migration: Final = (
-            importlib.resources.files("litellm_proxy_extras")
-            / "migrations"
-            / _ENVIRONMENT_VARIABLES_REVISION_MIGRATION
-            / "migration.sql"
-        )
-        if not migration.is_file():
-            return
-        try:
-            run_prisma(
-                ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(migration)],
-                timeout=prisma_command_timeout(),
-                env=os.environ.copy(),
-            )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            verbose_proxy_logger.warning(
-                "Could not create the environment_variables revision trigger after prisma db push, so a removed "
-                "DB environment variable stays set on running proxies until they restart: %s",
-                e,
-            )
-
-    @staticmethod
-    def _raise_if_partitioned_spend_logs() -> None:
-        """`prisma db push` rewrites a doc-partitioned LiteLLM_SpendLogs
-        primary key back to ("request_id"), which Postgres rejects. Fail fast
-        with guidance instead of retrying into that raw error. No-op when
-        litellm-proxy-extras is absent."""
-        try:
-            from litellm_proxy_extras.utils import (
-                PARTITIONED_SPEND_LOGS_PUSH_ERROR,
-                ProxyExtrasDBManager,
-            )
-        except ImportError:
-            return
-        if ProxyExtrasDBManager.spend_logs_is_partitioned():
-            raise RuntimeError(PARTITIONED_SPEND_LOGS_PUSH_ERROR)
-
-    @staticmethod
-    def setup_database(use_migrate: bool = False, use_v2_resolver: bool = False) -> bool:
-        """
-        Set up the database using SQL migration files or prisma db push.
-
-        Args:
-            use_migrate: Apply the SQL migration files in order.
-            use_v2_resolver: Opt into the v2 migration resolver that avoids
-                the diff-and-force recovery behavior (which caused schema
-                thrashing during rolling deploys). Defaults to False.
-
-        Returns:
-            bool: True if setup was successful, False otherwise
-        """
-
+    def setup_database() -> bool:
+        """Apply the SQL migrations LiteLLM ships through litellm-proxy-extras. False when proxy extras is missing."""
         try:
             from litellm_proxy_extras.utils import ProxyExtrasDBManager
         except ImportError as exc:
             verbose_proxy_logger.error("LiteLLM could not import proxy extras: %s", exc)
             return False
-
-        if use_migrate:
-            return ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=use_v2_resolver)
-
-        try:
-            from litellm_proxy_extras.prisma_toolchain import (
-                prisma_command_timeout,
-                run_prisma,
-            )
-        except ImportError as exc:
-            verbose_proxy_logger.error("LiteLLM could not import the Prisma CLI runner: %s", exc)
-            return False
-
-        original_dir: Final = os.getcwd()
-        for attempt in range(4):
-            os.chdir(PrismaManager._get_prisma_dir())
-            try:
-                ProxyExtrasDBManager.raise_if_lens_rename_pending()
-                ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()  # pyright: ignore[reportUnknownMemberType]  # litellm-proxy-extras is an optional install
-                PrismaManager._raise_if_partitioned_spend_logs()
-                run_prisma(
-                    [
-                        "prisma",
-                        "db",
-                        "push",
-                        "--accept-data-loss",
-                        "--skip-generate",
-                    ],
-                    timeout=prisma_command_timeout(),
-                    env=os.environ.copy(),
-                    stdout=None,
-                    stderr=None,
-                )
-                PrismaManager._apply_environment_variables_revision_trigger()
-                PrismaManager._apply_replica_identity_full_if_requested()
-            except subprocess.TimeoutExpired as e:
-                verbose_proxy_logger.warning("Attempt %s timed out after %.0fs", attempt + 1, e.timeout)
-                time.sleep(random.randrange(5, 15))
-            except subprocess.CalledProcessError as e:
-                attempts_left = 3 - attempt
-                retry_msg = f" Retrying... ({attempts_left} attempts left)" if attempts_left > 0 else ""
-                verbose_proxy_logger.warning("The process failed to execute. Details: %s.%s", e, retry_msg)
-                time.sleep(random.randrange(5, 15))
-            else:
-                return True
-            finally:
-                os.chdir(original_dir)
-        return False
+        return ProxyExtrasDBManager.setup_database()
 
     @staticmethod
     def build_request_log_indexes() -> bool:
@@ -1332,7 +1206,7 @@ class PrismaManager:
         return ProxyExtrasDBManager.build_request_log_indexes()
 
     @staticmethod
-    def migration_dry_run_summary(use_migrate: bool = True) -> tuple[bool, str]:
+    def migration_dry_run_summary() -> tuple[bool, str]:
         """`--check_migrations_against_existing_data` on its own: the pending migrations applied inside a
         transaction that is rolled back, as (whether they all applied, what the operator reads)."""
         from litellm_proxy_extras.utils import (
@@ -1340,7 +1214,7 @@ class PrismaManager:
         )
         from pydantic import TypeAdapter
 
-        summary: Final[object] = ProxyExtrasDBManager.migration_dry_run_summary(use_migrate=use_migrate)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # litellm-proxy-extras is an optional install
+        summary: Final[object] = ProxyExtrasDBManager.migration_dry_run_summary()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # litellm-proxy-extras is an optional install
         return TypeAdapter(tuple[bool, str]).validate_python(summary)
 
     @staticmethod

@@ -144,7 +144,7 @@ def test_scheduled_reload_skips_unchanged_yaml_catalog_and_reloads_after_db_writ
         environment: Final = {"DATABASE_URL": database_url, "DISABLE_SCHEMA_UPDATE": "true"}
         with psycopg.connect(database_url, autocommit=True) as connection:
             connection.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
-            with owned_proxy(gateway, tmp_path / "scheduled", environment, config=config, database_setup=()) as proxy:
+            with owned_proxy(gateway, tmp_path / "scheduled", environment, config=config) as proxy:
                 initial_reads: Final = catalog_query_count(database_url, full_catalog_read)
                 assert initial_reads > 0
                 initial_ticks: Final = catalog_query_count(database_url, scheduled_backfill_read)
@@ -211,7 +211,7 @@ def test_upgrade_seeds_the_catalog_for_yaml_only_mcp_servers(
             connection.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
             assert connection.execute(revision_sql, catalog).fetchone() is None
             with owned_proxy(
-                gateway, tmp_path / "before", environment, config=config, database_setup=()
+                gateway, tmp_path / "before", environment, config=config
             ) as before_proxy:
                 before: Final = yaml_catalog_reloads(before_proxy, database_url)
             record_property("catalog_queries_before_seed", before)
@@ -221,7 +221,7 @@ def test_upgrade_seeds_the_catalog_for_yaml_only_mcp_servers(
             initial_revision: Final = connection.execute(revision_sql, catalog).fetchone()
             assert initial_revision is not None
 
-            with owned_proxy(gateway, tmp_path / "after", environment, config=config, database_setup=()) as after_proxy:
+            with owned_proxy(gateway, tmp_path / "after", environment, config=config) as after_proxy:
                 after: Final = yaml_catalog_reloads(after_proxy, database_url)
                 record_property("catalog_queries_after_seed", after)
                 assert after <= 1

@@ -108,7 +108,6 @@ mod _native {
     use crate::migrations::{
         RustMigrationError, migration_accepts_checksum, migration_deploy, migration_is_inert,
         migration_newer_than_build, migration_pending_names, migration_recover, migration_resolve,
-        migration_unrecognized_history,
     };
     #[pymodule_export]
     use crate::model_cost::{
@@ -397,7 +396,6 @@ mod tests {
                 "migration_pending_names",
                 "migration_recover",
                 "migration_resolve",
-                "migration_unrecognized_history",
             ];
             #[cfg(feature = "huggingface")]
             expected.push("HuggingFaceEncoding");

@@ -295,7 +295,7 @@ def test_peer_worker_observes_create_edit_and_delete_without_restart(gateway: Ga
         "general_settings": {"master_key": gateway.key, "store_model_in_db": True, "proxy_config_reload_interval_seconds": 3600},
     }))
     with (
-        owned_proxy(gateway, tmp_path, {}, config=config, database_setup=()) as peer,
+        owned_proxy(gateway, tmp_path, {}, config=config) as peer,
         mcp_peer() as first,
         mcp_peer() as second,
         gateway.scenario() as scenario,
@@ -336,7 +336,7 @@ def test_registry_json_publishes_saved_description_and_server_name(gateway: Gate
         )
     )
     with (
-        owned_proxy(gateway, tmp_path, {}, config=config, database_setup=()) as registry_proxy,
+        owned_proxy(gateway, tmp_path, {}, config=config) as registry_proxy,
         mcp_peer() as peer,
         registry_proxy.scenario() as scenario,
     ):
