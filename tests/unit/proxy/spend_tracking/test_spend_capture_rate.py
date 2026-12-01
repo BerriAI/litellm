@@ -606,6 +606,7 @@ async def test_check_compares_vertex_ai_spend_against_the_billing_export_table()
         SpendCaptureRateCheckSettings(
             providers=("vertex_ai",),
             lookback_days=1,
+            settle_days=1,
             gcp_billing_export_table="billing-admin.billing.export_v1",
             gcp_billing_project_ids=("llm-prod",),
         ),
