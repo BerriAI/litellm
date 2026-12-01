@@ -102,6 +102,7 @@ impl Recovery {
                 interval,
                 batch,
                 lease_ttl: ttl,
+                paused: false,
             },
             Arc::from(hooks),
             stop.clone(),

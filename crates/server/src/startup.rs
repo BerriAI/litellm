@@ -1140,6 +1140,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             config_deadline: cfg.config_sync.deadline,
             fail_open: cfg.ratelimit.fail_open,
             per_scope_headers: cfg.ratelimit.per_scope_headers,
+            maintenance: cfg.billing.maintenance,
         },
     )
     .with_settlement_observer(p8.settlements());
@@ -1392,6 +1393,10 @@ fn readiness(
         Arc::new(SystemClock),
         snapshot.clone(),
     );
+    writer.set_maintenance(cfg.billing.maintenance);
+    if cfg.billing.maintenance {
+        tracing::warn!(event = "maintenance_mode_on");
+    }
     ReadinessPair {
         writer: Arc::new(writer),
         handle,
