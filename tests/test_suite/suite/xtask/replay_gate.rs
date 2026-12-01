@@ -585,10 +585,10 @@ mod gate {
 
     #[test]
     fn manifests_are_found_at_the_adr_036_location() {
-        place("replay_gate_found", MANIFEST);
-        let root = dist_dir("replay_gate_found")
-            .unwrap()
-            .join("tests/test_suite/fixtures/replay");
+        let manifest = place("replay_gate_found", MANIFEST);
+        // `dist_dir` starts a case from nothing, so the root is read off the placed file.
+        let root = manifest.ancestors().nth(4).unwrap().to_path_buf();
+        assert!(root.ends_with("tests/test_suite/fixtures/replay"));
         let found = load_manifests(&root).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].batch_id, "b1");

@@ -2523,6 +2523,17 @@ async fn a_margin_and_an_org_override_price_a_containers_bound_and_settlement() 
         content["model_price_overrides"] = json!({ UPSTREAM_MODEL: session_rates(0.05) });
         env.rig.publish_price_content(content).await;
         let owner = env.owner().await;
+        {
+            let snapshot = env.rig.svc.snapshot.load();
+            let held = snapshot
+                .orgs
+                .get(&org)
+                .map(|config| (config.model_groups.len(), config.deployments.len()));
+            assert!(
+                held.is_some_and(|(groups, deployments)| groups > 0 && deployments > 0),
+                "the organization configuration holds the private group and its deployment: {held:?}"
+            );
+        }
 
         env.misc
             .create_container(&owner, MODEL, container_body())

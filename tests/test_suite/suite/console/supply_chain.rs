@@ -308,6 +308,10 @@ fn build_output_has_no_inline_script_and_no_absolute_external_url() {
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
                 .collect();
+            // A bare scheme (`startsWith('https://')`, a guard on a link the console is handed) names no host.
+            if host.is_empty() {
+                continue;
+            }
             assert!(
                 INERT_HOSTS.contains(&host.as_str()),
                 "{}: absolute URL to {host}",

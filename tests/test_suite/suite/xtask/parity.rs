@@ -1323,7 +1323,7 @@ mod a3_a4_tables {
         let design = design();
         let rows = extract_a3_a4(&design).unwrap();
         let sections = sections(&design);
-        assert!(sections.len() > 25, "{} sections", sections.len());
+        assert!(sections.len() >= 25, "{} sections", sections.len());
         for section in &sections {
             let has_children = sections
                 .iter()

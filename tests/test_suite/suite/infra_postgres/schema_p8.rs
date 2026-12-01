@@ -126,6 +126,9 @@ const NEW_TABLES: &[(&str, &[&str])] = &[
             "position",
             "params",
             "credential_id",
+            "created_at",
+            "updated_at",
+            "version",
         ],
     ),
     (

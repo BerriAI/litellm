@@ -329,10 +329,7 @@ async fn export_chunk_over_8_mib_is_rejected_and_range_must_be_forward() {
 async fn cost_adjustment_needs_exactly_one_target_and_discount_below_one() {
     let db = TestDb::fresh("schema_admin_cost_adjustment").unwrap();
     let pool = db.pool().await.unwrap();
-    sqlx::query!("INSERT INTO price_override_versions (revision, content) VALUES (0, '{}')")
-        .execute(&pool)
-        .await
-        .unwrap();
+    // Revision 0 is the override version the schema seeds.
     let provider_row = |discount: &str| {
         format!(
             "INSERT INTO cost_adjustments (id, provider, discount, effective_from, overrides_revision, created_by) \

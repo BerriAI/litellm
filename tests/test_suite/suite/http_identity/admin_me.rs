@@ -62,11 +62,19 @@ async fn permissions_equal_permissions_of_for_every_role() {
     let me = body_json(plain.get("/admin/v1/me").send(&rig.app).await).await;
     assert_eq!(
         names(&me),
-        BTreeSet::from([
-            "provider_connections:read".to_owned(),
-            "provider_connections:write".to_owned()
-        ]),
-        "a user without a role holds only the personal rights"
+        BTreeSet::from(
+            [
+                "entitlements:read",
+                "mcp:manage_own_credential",
+                "provider_connections:read",
+                "provider_connections:write",
+                "sessions:read",
+                "sessions:write",
+                "user_identities:read",
+            ]
+            .map(str::to_owned)
+        ),
+        "a user without a role holds only the personal rights (design 8.11.1: entitlements for every session, the own sessions, identities, MCP credentials and provider connections)"
     );
 }
 
@@ -95,8 +103,18 @@ async fn me_never_includes_other_users_or_secrets() {
     rig.bootstrap().await;
     let _other = rig.browser_with("other@example.test", None, true).await;
     let plain = rig.browser_with("plain2@example.test", None, false).await;
-    let text = plain.get("/admin/v1/me").send(&rig.app).await;
-    let text = String::from_utf8(super::body_bytes(text).await).unwrap();
+    let mut me = body_json(plain.get("/admin/v1/me").send(&rig.app).await).await;
+    // `features` is a map of licensed feature names (`ent_guardrail.secret_detection`) to booleans:
+    // names, not values. Every other field is scanned.
+    let features = me.as_object_mut().unwrap().remove("features").unwrap();
+    assert!(
+        features
+            .as_object()
+            .unwrap()
+            .values()
+            .all(Value::is_boolean)
+    );
+    let text = me.to_string();
     for forbidden in ["other@example.test", "password", "secret", "token"] {
         assert!(!text.contains(forbidden), "`/me` leaked `{forbidden}`");
     }

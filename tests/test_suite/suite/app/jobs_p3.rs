@@ -1732,7 +1732,12 @@ async fn probed_with_margin(
     world.cool().await;
     job.run_once(&lease).await.unwrap();
     let events = world.events().await;
-    assert_eq!(events.len(), 1, "one spend event");
+    assert_eq!(
+        events.len(),
+        1,
+        "one spend event; the probe's operations: {:?}",
+        world.operation_states().await
+    );
     let bound = sqlx::query_scalar!(
         "SELECT upper_bound FROM billing_operations WHERE deployment_id = $1",
         to_uuid(world.deployment.ulid())

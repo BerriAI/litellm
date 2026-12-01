@@ -482,6 +482,16 @@ async fn team_override_is_bounded_by_the_organization_override_and_needs_its_own
     );
     let set =
         |path: &str, p: serde_json::Value| admin.write(Method::PUT, path).json(&p).send(&rig.app);
+    // The platform value is looser than every override below (the unset default keeps no bodies).
+    assert_eq!(
+        set(
+            "/admin/v1/settings/request-logging",
+            policy("all", 10, 1000, 1.0)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
     assert_eq!(
         set(&org_path, policy("errors_only", 5, 500, 0.5))
             .await

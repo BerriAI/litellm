@@ -217,6 +217,12 @@ fn sample_providers(design: &str) -> Result<BTreeSet<String>, XtaskError> {
     let rows = table_rows_after(design, "#### 7.3.8 ");
     let names: BTreeSet<String> = rows
         .iter()
+        // The numbered rows only: the `+` row is the generic adapter, not a sample provider.
+        .filter(|cells| {
+            cells
+                .first()
+                .is_some_and(|number| number.parse::<u32>().is_ok())
+        })
         .filter_map(|cells| cells.get(1).map(|name| parenthetical_free(name)))
         .collect();
     if names.len() != 15 {

@@ -31,7 +31,7 @@ const SKIP_FILE_ALLOWED: [&str; 4] = [
     "xtask/src/release.rs",
 ];
 
-pub const ENV_ALLOWLIST: [(&str, &str); 18] = [
+pub const ENV_ALLOWLIST: [(&str, &str); 19] = [
     (
         "tests/test_suite/src/live.rs",
         "the live gate reads the mode and the required variables",
@@ -100,6 +100,10 @@ pub const ENV_ALLOWLIST: [(&str, &str); 18] = [
     (
         "tests/test_suite/suite/deploy/mod.rs",
         "PATH inspection for required tools and the network opt-in gate",
+    ),
+    (
+        "tests/test_suite/src/console.rs",
+        "the frontend harness reads the network and browser opt-in switches and hands PATH and HOME to node and playwright",
     ),
 ];
 

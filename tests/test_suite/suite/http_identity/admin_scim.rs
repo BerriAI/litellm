@@ -11,6 +11,7 @@ use ulid::Ulid;
 use super::admin_identity::{AdminRig, Browser, code};
 use super::{PASSWORD, Req, body_json};
 use crate::support::bounded;
+use crate::support::license_kit::Condition;
 
 fn idem() -> String {
     Ulid::new().to_string()
@@ -328,7 +329,10 @@ async fn scim_token_plaintext_is_in_the_creating_response_only() {
     bounded(async {
         let rig = AdminRig::new("admin_scim_plaintext_once").await;
         rig.bootstrap().await;
+        // A SCIM provider can only be created under a license; a lapsed one then refuses its tokens.
+        rig.base.grant(&["scim"]).await;
         let provider = scim_provider(&rig, None, "plaintext-directory").await;
+        rig.base.condition(Condition::Lapsed, &["scim"]).await;
         let tokens = format!("/admin/v1/identity-providers/{provider}/scim-tokens");
 
         let unlicensed = rig
