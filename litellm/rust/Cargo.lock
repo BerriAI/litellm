@@ -3771,6 +3771,7 @@ dependencies = [
  "litellm-cache-testing",
  "litellm-error",
  "litellm-http",
+ "litellm-python-compat",
  "qdrant-client",
  "reqwest",
  "rstest",
