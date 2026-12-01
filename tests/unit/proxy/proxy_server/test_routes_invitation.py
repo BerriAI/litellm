@@ -87,40 +87,57 @@ def _unique_violation(field: str) -> UniqueViolationError:
     )
 
 
-def _transactional_invitation_database(
+def _invitation_database(
     starting_users: Mapping[str, Mapping[str, object]],
     users_a_concurrent_request_inserts: frozenset[str] = frozenset(),
 ) -> tuple[MagicMock, Mapping[str, Mapping[str, object]]]:
+    from litellm.proxy._types import LiteLLM_UserTable
+
     committed: Final[dict[str, dict[str, object]]] = {user_id: dict(row) for user_id, row in starting_users.items()}
 
-    @asynccontextmanager
-    async def transaction() -> AsyncIterator[SimpleNamespace]:
-        staged: Final = {user_id: dict(row) for user_id, row in committed.items()}
+    def tables(users: dict[str, dict[str, object]]) -> SimpleNamespace:
+        async def find_unique(where: Mapping[str, str]) -> SimpleNamespace | None:
+            row: Final = users.get(where["user_id"])
+            return None if row is None else SimpleNamespace(**row)
 
-        async def upsert(where: Mapping[str, str], data: Mapping[str, Mapping[str, object]]) -> SimpleNamespace:
-            user_id: Final = where["user_id"]
+        async def create_user(data: Mapping[str, str]) -> LiteLLM_UserTable:
+            user_id: Final = data["user_id"]
             if user_id in users_a_concurrent_request_inserts and user_id not in committed:
-                committed[user_id] = dict(data["create"])
+                committed[user_id] = dict(data)
                 raise _unique_violation("user_id")
-            staged[user_id] = {**staged[user_id], **data["update"]} if user_id in staged else dict(data["create"])
-            return SimpleNamespace(**staged[user_id])
+            if user_id in users:
+                raise _unique_violation("user_id")
+            users[user_id] = dict(data)
+            return LiteLLM_UserTable(**data)
 
-        async def create(data: Mapping[str, object]) -> SimpleNamespace:
+        async def create_invitation(data: Mapping[str, object]) -> SimpleNamespace:
             missing: Final = next(
-                (constraint for field, constraint in _INVITATION_FOREIGN_KEYS if data[field] not in staged), None
+                (constraint for field, constraint in _INVITATION_FOREIGN_KEYS if data[field] not in users), None
             )
             if missing is not None:
                 raise _foreign_key_violation(missing)
             return SimpleNamespace(id="inv-new", is_accepted=False, accepted_at=None, **data)
 
-        yield SimpleNamespace(
-            litellm_usertable=SimpleNamespace(upsert=upsert),
-            litellm_invitationlink=SimpleNamespace(create=create),
+        return SimpleNamespace(
+            litellm_usertable=SimpleNamespace(find_unique=find_unique, create=create_user),
+            litellm_invitationlink=SimpleNamespace(create=create_invitation),
         )
+
+    @asynccontextmanager
+    async def transaction() -> AsyncIterator[SimpleNamespace]:
+        staged: Final = {user_id: dict(row) for user_id, row in committed.items()}
+        yield tables(staged)
         committed.clear()
         committed.update(staged)
 
-    return MagicMock(db=SimpleNamespace(tx=transaction)), committed
+    outside_transaction: Final = tables(committed)
+    database: Final = SimpleNamespace(
+        tx=transaction,
+        litellm_usertable=outside_transaction.litellm_usertable,
+        litellm_invitationlink=outside_transaction.litellm_invitationlink,
+        litellm_auditlog=SimpleNamespace(create=AsyncMock()),
+    )
+    return MagicMock(db=database), committed
 
 
 # ---------------------------------------------------------------------------
@@ -153,7 +170,7 @@ def test_invitation_new_with_master_key_invites_an_existing_user(
     from litellm.proxy._types import LitellmUserRoles
 
     admin_rows: Final = {} if admin_row_before is None else {"default_user_id": admin_row_before}
-    prisma, users = _transactional_invitation_database({"user-target": {"user_id": "user-target"}, **admin_rows})
+    prisma, users = _invitation_database({"user-target": {"user_id": "user-target"}, **admin_rows})
     monkeypatch.setattr(ps, "prisma_client", prisma)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN, user_id=master_key_user_id):
@@ -184,7 +201,7 @@ def test_invitation_new_with_master_key_survives_a_concurrent_first_invite(
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
 
-    prisma, users = _transactional_invitation_database(
+    prisma, users = _invitation_database(
         {"user-target": {"user_id": "user-target"}},
         users_a_concurrent_request_inserts=frozenset({"default_user_id"}),
     )
@@ -228,7 +245,7 @@ def test_invitation_new_names_the_user_that_does_not_exist(
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
 
-    prisma, users_after = _transactional_invitation_database(users)
+    prisma, users_after = _invitation_database(users)
     monkeypatch.setattr(ps, "prisma_client", prisma)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN, user_id=inviter_user_id):
@@ -239,6 +256,44 @@ def test_invitation_new_names_the_user_that_does_not_exist(
         {"error": {"message": str({"error": error}), "type": "invalid_request_error", "param": None, "code": "400"}},
         users,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("admin_rows", "audited"),
+    [
+        ({}, [("default_user_id", "created")]),
+        ({"default_user_id": {"user_id": "default_user_id", "user_role": "proxy_admin"}}, []),
+    ],
+    ids=["never-logged-in", "logged-in-before"],
+)
+async def test_invitation_new_audits_the_inviter_row_only_when_it_creates_it(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_rows: dict[str, dict[str, object]],
+    audited: list[tuple[str, str]],
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import InvitationNew, LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
+    from litellm.proxy.management_helpers.user_invitation import create_invitation_for_user
+
+    prisma, _ = _invitation_database({"user-target": {"user_id": "user-target"}, **admin_rows})
+    monkeypatch.setattr(ps, "prisma_client", prisma)
+    monkeypatch.setattr(ps, "premium_user", True)
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+    monkeypatch.setattr(litellm, "audit_log_callbacks", [])
+
+    await create_invitation_for_user(
+        InvitationNew(user_id="user-target"),
+        UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="default_user_id"),
+    )
+    await drain_audit_tasks()
+
+    assert [
+        (call.kwargs["data"]["object_id"], call.kwargs["data"]["action"])
+        for call in prisma.db.litellm_auditlog.create.await_args_list
+    ] == audited
 
 
 def test_invitation_new_admin_happy(client, auth_as, monkeypatch, mock_prisma):
