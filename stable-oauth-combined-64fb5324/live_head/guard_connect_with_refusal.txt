@@ -1,0 +1,22 @@
+{
+ "page_text": "Something went wrong |  | An unexpected error occurred. We are looking into it. Please try again later. |  | \u2014",
+ "atlassian_request": {
+  "host": "id.atlassian.com",
+  "path": "/frontend/state",
+  "scope_tokens": 0,
+  "has_offline_access": false,
+  "param_names": []
+ },
+ "hops": [
+  "200 GET <gateway>/management/v1/users/me",
+  "200 HEAD <gateway>/ui/",
+  "200 GET <gateway>/authorize/flow",
+  "200 POST <gateway>/v1/mcp/server/oauth/<id>/register",
+  "307 GET <gateway>/v1/mcp/server/oauth/<id>/authorize",
+  "302 GET auth.atlassian.com/authorize",
+  "200 GET id.atlassian.com/login",
+  "click: TimeoutError"
+ ]
+}
+cookie_names ['Bifrost-Atl-Ctx-Cloud-Service-Provider', 'mcp_connect', 'mcp_oauth_state_<id>', 'token']
+authorize auth.atlassian.com 40 True

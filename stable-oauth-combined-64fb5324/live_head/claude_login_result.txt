@@ -1,0 +1,2 @@
+Authenticated with "atlassian". Its tools are now available in Claude Code.
+Script done on 2026-12-01 03:43:00+00:00 [COMMAND_EXIT_CODE="0"]

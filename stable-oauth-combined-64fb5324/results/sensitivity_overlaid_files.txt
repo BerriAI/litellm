@@ -1,0 +1,5 @@
+tests/unit/proxy/mcp_server/conftest.py
+tests/unit/proxy/mcp_server/test_db_credentials.py
+tests/unit/proxy/mcp_server/test_discoverable_endpoints.py
+tests/unit/proxy/mcp_server/test_gateway_dcr_flow.py
+tests/unit/proxy/mcp_server/test_mcp_server_manager.py

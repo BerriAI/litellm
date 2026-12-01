@@ -1,0 +1,28 @@
+initialize 200 atlassian_mcp False
+tools/list 200 count 26 error None
+   atlassian_mcp-getAccessibleAtlassianResources | ro= True | required= None
+   atlassian_mcp-atlassianUserInfo | ro= True | required= None
+   atlassian_mcp-getConfluenceContent | ro= True | required= ['cloudId']
+   atlassian_mcp-createConfluenceContent | ro= False | required= ['cloudId', 'parent', 'contentType', 'title']
+   atlassian_mcp-updateConfluenceContent | ro= False | required= ['cloudId']
+   atlassian_mcp-searchConfluence | ro= True | required= ['cloudId', 'cql']
+   atlassian_mcp-getJiraIssue | ro= True | required= ['cloudId', 'issueIdOrKey']
+   atlassian_mcp-listJiraIssueComments | ro= True | required= ['cloudId', 'issueIdOrKey']
+   atlassian_mcp-searchJiraIssuesUsingJql | ro= True | required= ['cloudId', 'jql']
+   atlassian_mcp-createJiraIssue | ro= False | required= ['cloudId', 'projectKey', 'summary', 'issueType']
+   atlassian_mcp-editJiraIssue | ro= False | required= ['cloudId', 'issueIdOrKey']
+   atlassian_mcp-transitionJiraIssue | ro= False | required= ['cloudId', 'issueIdOrKey']
+   atlassian_mcp-addOrEditJiraIssueComment | ro= False | required= ['cloudId', 'issueIdOrKey']
+   atlassian_mcp-getLoomObjectsContent | ro= True | required= ['cloudId', 'identifiers']
+   atlassian_mcp-getGraphContext | ro= True | required= ['cloudId', 'objectType', 'objectIdentifier']
+   atlassian_mcp-getGraphObject | ro= True | required= ['cloudId', 'objects']
+   atlassian_mcp-addGraphContext | ro= False | required= ['cloudId', 'relationshipType', 'objectIdentifier', 'targetObjectIdentifier']
+   atlassian_mcp-getCollaborators | ro= True | required= ['cloudId']
+   atlassian_mcp-getPeopleInfo | ro= True | required= ['cloudId']
+   atlassian_mcp-getWorkActivity | ro= True | required= ['cloudId']
+   atlassian_mcp-getWorkPortfolio | ro= True | required= ['cloudId']
+   atlassian_mcp-discover | ro= True | required= ['query']
+   atlassian_mcp-executeRead | ro= True | required= ['name']
+   atlassian_mcp-executeWrite | ro= False | required= ['name']
+   atlassian_mcp-executeDestructive | ro= False | required= ['name']
+   atlassian_mcp-search | ro= True | required= ['cloudId', 'query']
