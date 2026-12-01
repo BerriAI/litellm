@@ -4953,6 +4953,7 @@ dependencies = [
  "litellm-storage-clickhouse",
  "litellm-token-counter",
  "litellm-tracing",
+ "lru",
  "parking_lot",
  "prost",
  "pyo3",

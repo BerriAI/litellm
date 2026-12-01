@@ -47,6 +47,13 @@ impl LiveRow {
 
 /// A row's string keys and the values JSON can hold. Other keys are left out, as values Python could not price
 pub(crate) fn row_fields(row: &Bound<'_, PyMapping>) -> PyResult<Fields> {
+    read_row_fields(row, |_| true)
+}
+
+pub(crate) fn read_row_fields(
+    row: &Bound<'_, PyMapping>,
+    include: impl Fn(&Bound<'_, PyAny>) -> bool,
+) -> PyResult<Fields> {
     Ok(row
         .items()?
         .iter()
@@ -54,6 +61,9 @@ pub(crate) fn row_fields(row: &Bound<'_, PyMapping>) -> PyResult<Fields> {
             let (key, value) = item
                 .extract::<(Bound<'_, PyString>, Bound<'_, PyAny>)>()
                 .ok()?;
+            if !include(&value) {
+                return None;
+            }
             Some((key.to_str().ok()?.to_owned(), json_from_py(&value).ok()?))
         })
         .collect())

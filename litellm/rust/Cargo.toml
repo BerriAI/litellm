@@ -166,6 +166,7 @@ tar = "0.4"
 target-lexicon = "0.13.5"
 tempfile = "3"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+lru = "0.18.4"
 moka = { version = "0.12.16", features = ["future"] }
 strum = { version = "0.28.0", features = ["derive"] }
 struct-field-names-as-array = "0.3.0"

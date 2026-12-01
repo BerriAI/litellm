@@ -7,9 +7,12 @@ pub(crate) use query::{
     NativeRateCard, RoutePricing, adjust, adjustment_config, bound, price, rates,
 };
 
+use std::cell::RefCell;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::model_cost::row_fields;
+use crate::model_cost::read_row_fields;
 use jiff::Timestamp;
 use litellm_cost::call::CallContext;
 use litellm_cost::money::UnitPrice;
@@ -24,6 +27,7 @@ use litellm_cost::usage::Usage;
 use litellm_host_python::from_py_argument;
 use litellm_model_catalog::wire::{EntryWire, Fields};
 use litellm_model_catalog::{BilledPrices, billed_prices};
+use lru::LruCache;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyMapping;
@@ -43,6 +47,11 @@ pub(crate) fn billable_service_tier(
 
 #[pyclass(frozen, name = "NativePrices", module = "litellm.rust_bridge._native")]
 pub(crate) struct NativePrices {
+    compiled: Arc<CompiledPrices>,
+}
+
+/// Parsed rates and adjustments shared by calls with the same effective row.
+struct CompiledPrices {
     prices: BilledPrices,
     adjustments: Adjustments,
 }
@@ -101,16 +110,15 @@ impl NativePrices {
     /// `provider` is the call's provider and replaces the row's `litellm_provider`
     #[new]
     fn new(row: &Bound<'_, PyMapping>, provider: Option<&str>) -> PyResult<Self> {
-        let wire = EntryWire::read(&fields(row, provider)?);
+        let fields = fields(row, provider)?;
         Ok(Self {
-            prices: billed_prices(&wire),
-            adjustments: Adjustments::from(&wire),
+            compiled: CompiledPrices::for_fields(&fields),
         })
     }
 
     fn calculate(&self, usage: &NativeTokenUsage, call: &NativeCallContext) -> NativePriced {
-        let prices = self.prices.for_prompt(usage.0.prompt_tokens);
-        match litellm_cost::calculate(prices, &self.adjustments, &usage.0, &call.0) {
+        let prices = self.compiled.prices.for_prompt(usage.0.prompt_tokens);
+        match litellm_cost::calculate(prices, &self.compiled.adjustments, &usage.0, &call.0) {
             Outcome::Priced(priced) => NativePriced {
                 prompt_cost: priced.prompt.get(),
                 completion_cost: priced.completion.get(),
@@ -124,6 +132,7 @@ impl NativePrices {
 
     fn quote(&self, prompt_tokens: u64, call: &NativeCallContext) -> NativeQuote {
         let quote = self
+            .compiled
             .prices
             .for_prompt(prompt_tokens)
             .quote(&call.0, prompt_tokens);
@@ -154,6 +163,7 @@ impl NativePrices {
             cache_write_1h: cache_write(CacheTtl::OneHour),
             cache_write_12h: cache_write(CacheTtl::TwelveHours),
             uplift: self
+                .compiled
                 .adjustments
                 .for_call(&call.0)
                 .fold(1.0, |uplift, multiplier| uplift * multiplier.get()),
@@ -205,11 +215,38 @@ impl NativeCallContext {
     }
 }
 
+impl CompiledPrices {
+    fn for_fields(fields: &Fields) -> Arc<Self> {
+        thread_local! {
+            static RECENT: RefCell<LruCache<Vec<u8>, Arc<CompiledPrices>>> =
+                RefCell::new(LruCache::new(NonZeroUsize::new(16).unwrap()));
+        }
+        let compile = || {
+            let wire = EntryWire::read(fields);
+            Arc::new(Self {
+                prices: billed_prices(&wire),
+                adjustments: Adjustments::from(&wire),
+            })
+        };
+        // Conflicting spellings of a rate use the first one in the row, so the key must preserve field order.
+        const MAX_KEY_BYTES: usize = 16 * 1024;
+        let mut storage = [0; MAX_KEY_BYTES];
+        let mut remaining = storage.as_mut_slice();
+        if serde_json::to_writer(&mut remaining, fields).is_err() {
+            return compile();
+        }
+        let len = MAX_KEY_BYTES - remaining.len();
+        RECENT
+            .with_borrow_mut(|cache| Arc::clone(cache.get_or_insert_ref(&storage[..len], compile)))
+    }
+}
+
 fn fields(row: &Bound<'_, PyMapping>, provider: Option<&str>) -> PyResult<Fields> {
-    Ok(row_fields(row)?
-        .into_iter()
-        .chain(provider.map(|provider| ("litellm_provider".to_owned(), Value::from(provider))))
-        .collect())
+    let mut fields = read_row_fields(row, |value| !value.is_none())?;
+    if let Some(provider) = provider {
+        fields.insert("litellm_provider".to_owned(), Value::from(provider));
+    }
+    Ok(fields)
 }
 
 fn seconds(length: f64) -> PyResult<Duration> {
@@ -234,4 +271,31 @@ fn own(quote: &Quote<'_>, kind: TokenKind) -> Option<f64> {
         .rate(&cache_read(kind, CacheReadMode::Implicit))
         .filter(|rate| rate.fallback_from.is_none())
         .map(|rate| UnitPrice::get(rate.unit_price))
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn conflicting_rates_follow_the_current_row_order() {
+        Python::initialize();
+        Python::attach(|py| {
+            let dict = pyo3::types::PyDict::new(py);
+            let first = "input_cost_per_token_above_1k_tokens";
+            let second = "input_cost_per_token_above_1000_tokens";
+            dict.set_item(first, 2.0).unwrap();
+            dict.set_item(second, 3.0).unwrap();
+            let earlier = NativePrices::new(dict.as_mapping(), None).unwrap();
+            dict.del_item(first).unwrap();
+            dict.set_item(first, 2.0).unwrap();
+            let later = NativePrices::new(dict.as_mapping(), None).unwrap();
+            let call = NativeCallContext::new(None, None, None, jiff::Timestamp::UNIX_EPOCH);
+
+            assert_eq!(earlier.quote(1001, &call).input, 2.0);
+            assert_eq!(later.quote(1001, &call).input, 3.0);
+        });
+    }
 }

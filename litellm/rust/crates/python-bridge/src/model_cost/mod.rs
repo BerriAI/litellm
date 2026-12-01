@@ -22,7 +22,7 @@ use litellm_callbacks_legacy_python::NativeReceipt;
 
 pub(crate) use fetch::{NativeCostMapSource, NativeFetchFailed, NativeFetchPolicy, NativeFetched};
 use live::LiveDict;
-pub(crate) use live::row_fields;
+pub(crate) use live::{read_row_fields, row_fields};
 pub(crate) use snapshot::CostSnapshot;
 use snapshot::Snapshots;
 

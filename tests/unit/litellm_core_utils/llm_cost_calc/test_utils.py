@@ -628,3 +628,23 @@ def test_vertex_gemini_pro_bills_cache_writes_above_200k_at_the_above_200k_input
     assert input_rate_above_200k is not None and output_rate_above_200k is not None
     assert above > below
     assert math.isclose(above, 210_000 * input_rate_above_200k + 100 * output_rate_above_200k)
+
+
+def test_token_cost_reads_updated_deployment_tiers(local_model_cost_map: None) -> None:
+    model: Final = "openai/test-deployment-tiers"
+
+    def register_tier(rate: float) -> None:
+        litellm.register_model(
+            {
+                model: {
+                    "litellm_provider": "openai",
+                    "mode": "chat",
+                    "tiered_pricing": [{"range": [0, 100], "input_cost_per_token": rate}],
+                }
+            }
+        )
+
+    register_tier(0.25)
+    assert litellm.cost_per_token(model=model, prompt_tokens=4)[0] == 1.0
+    register_tier(0.5)
+    assert litellm.cost_per_token(model=model, prompt_tokens=6)[0] == 3.0
