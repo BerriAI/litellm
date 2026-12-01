@@ -11519,6 +11519,45 @@ class TestTransformRequestOffEventLoop:
         assert seen == {"on_event_loop": False}, "return_raw_request ran on the event loop thread"
 
 
+@pytest.mark.parametrize(
+    ("field", "direction", "expected_ids"),
+    [
+        ("created_at", "asc", ("deployment-b", "deployment-c", "deployment-a", "deployment-d")),
+        ("created_at", "desc", ("deployment-a", "deployment-c", "deployment-b", "deployment-d")),
+        ("id", "asc", ("deployment-a", "deployment-b", "deployment-c", "deployment-d")),
+        ("id", "desc", ("deployment-d", "deployment-c", "deployment-b", "deployment-a")),
+    ],
+)
+def test_model_info_sort_agrees_across_replicas(field: str, direction: str, expected_ids: tuple[str, ...]) -> None:
+    def model(deployment_id: str, created_at: str | None) -> dict[str, object]:
+        return {"model_info": {"id": deployment_id, "created_at": created_at}}
+
+    first_replica: Final = [
+        model("deployment-c", "2026-01-01T00:00:00Z"),
+        model("deployment-d", None),
+        model("deployment-b", "2025-12-31T19:00:00-05:00"),
+        model("deployment-a", "2026-01-02T00:00:00Z"),
+    ]
+    second_replica: Final = list(reversed(first_replica))
+
+    def ids(rows: Sequence[Mapping[str, object]]) -> tuple[object, ...]:
+        return tuple(info.get("id") for row in rows if isinstance(info := row["model_info"], Mapping))
+
+    first_sorted: Final = proxy_server_module._sort_models(first_replica, field, direction)
+    second_sorted: Final = proxy_server_module._sort_models(second_replica, field, direction)
+    assert ids(first_sorted) == ids(second_sorted) == expected_ids
+
+
+@pytest.mark.parametrize("field", [None, "model_name"])
+def test_model_info_sort_preserves_input_order_for_default_and_tied_names(field: str | None) -> None:
+    models: Final[list[dict[str, object]]] = [
+        {"model_name": "shared", "model_info": {"id": "deployment-b"}},
+        {"model_name": "shared", "model_info": {"id": "deployment-a"}},
+    ]
+
+    assert proxy_server_module._sort_models(models, field) == models
+
+
 class TestSortModelsByDisplayName:
     """Regression: team BYOK rows persist an internal `model_name` like
     `model_name_{team_id}_{uuid}` and expose the user-facing name via

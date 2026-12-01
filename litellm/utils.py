@@ -84,6 +84,7 @@ from litellm.constants import (
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
+    SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     TOGETHER_AI_API_KEY_ENV_VARS,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
 )
@@ -12663,7 +12664,9 @@ def add_openai_metadata(
         return None
     # Only include non-hidden parameters
     visible_metadata: dict[str, str] = {
-        str(k): v for k, v in metadata.items() if k != "hidden_params" and isinstance(v, str)
+        str(k): v
+        for k, v in metadata.items()
+        if k not in {"hidden_params", SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY} and isinstance(v, str)
     }
 
     # max 16 keys allowed by openai - trim down to 16
