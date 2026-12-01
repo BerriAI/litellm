@@ -12,11 +12,12 @@ use litellm_app::mcp::sessions::{
     SessionAdminError, SessionAdminFlows, SessionSelector, SessionSummary,
 };
 use litellm_domain::ids::{OrgId, UserId};
-use serde_json::{Value, json};
+use serde::Serialize;
+use std::collections::BTreeMap;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group};
-use super::{ok, parsed, query_param};
+use super::{ok, parsed, query_param, shape};
 use crate::session::{form_pairs, only};
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
@@ -56,19 +57,54 @@ impl From<SessionAdminError> for AdminError {
     }
 }
 
-fn summary_json(session: &SessionSummary, idle_secs: i64) -> Value {
-    json!({
-        "session_id_prefix": session.sid_prefix,
-        "client_name": session.client_name,
-        "client_version": session.client_version,
-        "user_id": session.user.map(|user| user.to_string()),
-        "key_alias": session.key_alias,
-        "team_id": session.team.map(|team| team.to_string()),
-        "client_ip": session.client_ip.to_string(),
-        "idle_seconds": idle_secs,
-        "in_flight": session.in_flight,
-        "instance_ids": session.instance_ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
-    })
+/// A live downstream session: only the prefix of its id, who holds it and how idle it is.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpSessionView {
+    pub session_id_prefix: String,
+    pub client_name: Option<String>,
+    pub client_version: Option<String>,
+    pub user_id: Option<String>,
+    pub key_alias: Option<String>,
+    pub team_id: Option<String>,
+    pub client_ip: String,
+    pub idle_seconds: i64,
+    pub in_flight: u32,
+    pub instance_ids: Vec<String>,
+}
+
+/// A page of the live sessions of an organization with the count of sessions per client name and
+/// per user.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpSessionPage {
+    pub items: Vec<McpSessionView>,
+    pub next_cursor: Option<String>,
+    pub by_client: BTreeMap<String, usize>,
+    pub by_user: BTreeMap<String, usize>,
+}
+
+/// The sessions a termination ended.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpSessionsTerminated {
+    pub terminated: Vec<McpSessionView>,
+}
+
+fn summary_view(session: &SessionSummary, idle_secs: i64) -> McpSessionView {
+    McpSessionView {
+        session_id_prefix: session.sid_prefix.clone(),
+        client_name: session.client_name.clone(),
+        client_version: session.client_version.clone(),
+        user_id: session.user.map(|user| user.to_string()),
+        key_alias: session.key_alias.clone(),
+        team_id: session.team.map(|team| team.to_string()),
+        client_ip: session.client_ip.to_string(),
+        idle_seconds: idle_secs,
+        in_flight: session.in_flight,
+        instance_ids: session
+            .instance_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    }
 }
 
 fn idle_seconds(session: &SessionSummary) -> i64 {
@@ -96,16 +132,15 @@ async fn list<Au: AdminAuthority, S: SessionAdminFlows>(
         None => 50,
     };
     let listing = st.service.list(&caller.actor, org, cursor, limit).await?;
-    let sessions: Vec<Value> = listing
-        .sessions
-        .iter()
-        .map(|session| summary_json(session, idle_seconds(session)))
-        .collect();
-    Ok(ok(&json!({
-        "items": sessions,
-        "next_cursor": listing.next,
-        "by_client": listing.by_client,
-        "by_user": listing.by_user,
+    Ok(ok(&shape(&McpSessionPage {
+        items: listing
+            .sessions
+            .iter()
+            .map(|session| summary_view(session, idle_seconds(session)))
+            .collect(),
+        next_cursor: listing.next,
+        by_client: listing.by_client,
+        by_user: listing.by_user,
     })))
 }
 
@@ -123,9 +158,10 @@ async fn terminate<Au: AdminAuthority, S: SessionAdminFlows>(
             .transpose()?,
     };
     let ended = st.service.terminate(&caller.actor, org, &selector).await?;
-    let items: Vec<Value> = ended
-        .iter()
-        .map(|session| summary_json(session, idle_seconds(session)))
-        .collect();
-    Ok(ok(&json!({ "terminated": items })))
+    Ok(ok(&shape(&McpSessionsTerminated {
+        terminated: ended
+            .iter()
+            .map(|session| summary_view(session, idle_seconds(session)))
+            .collect(),
+    })))
 }

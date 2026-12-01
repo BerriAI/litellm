@@ -27,7 +27,7 @@ use super::error::AdminError;
 use super::extract::{
     AdminAuthority, AdminCaller, Group, IdempotencyKey, IfMatch, Page, json_body,
 };
-use super::{created, no_content, ok, parsed, path_id, query_param};
+use super::{created, no_content, ok, parsed, path_id, query_param, shape};
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
 where
@@ -120,8 +120,12 @@ impl From<ServerAdminError> for AdminError {
     }
 }
 
-#[derive(Deserialize)]
+/// The definition of an MCP server as written. `auth` is the `kind`-tagged authentication document
+/// of the domain (`none`, `static`, `aws_sigv4`, `oauth2_*`, `byok`, ...), validated on write; a
+/// secret-named key anywhere in it is refused.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = McpServerBody)]
 pub(super) struct ServerBody {
     #[serde(default)]
     owner_org: Option<String>,
@@ -139,6 +143,7 @@ pub(super) struct ServerBody {
     stdio_spec_id: Option<String>,
     #[serde(default)]
     openapi_spec_id: Option<String>,
+    #[schema(value_type = Object)]
     auth: Value,
     #[serde(default)]
     static_headers: BTreeMap<String, String>,
@@ -234,31 +239,70 @@ pub fn draft_definition(body: &Value) -> Option<McpServerDef> {
     definition_from_value(body).ok()
 }
 
-pub(super) fn row_json(row: &McpServerRow) -> Result<Value, AdminError> {
+/// A server as listed and shown: the names of its static headers, never their values.
+/// `public_listing` is there only in the reply of the listing flag's update.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpServerView {
+    pub id: String,
+    pub owner_org: Option<String>,
+    pub name: String,
+    pub alias: Option<String>,
+    pub short_prefix: Option<String>,
+    pub transport: String,
+    pub url: Option<String>,
+    pub protocol_version: String,
+    pub stdio_spec_id: Option<String>,
+    pub openapi_spec_id: Option<String>,
+    #[schema(value_type = Object)]
+    pub auth: Value,
+    pub static_header_names: Vec<String>,
+    pub forward_headers: Vec<String>,
+    pub visibility: String,
+    pub network_exposure: String,
+    pub approval_status: String,
+    pub version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_listing: Option<bool>,
+}
+
+/// The reply of a submission: the pending row's id and its status; the submitter may not be able to
+/// read the row back.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct McpServerSubmitted {
+    pub id: String,
+    pub approval_status: String,
+}
+
+pub(super) fn row_view(row: &McpServerRow) -> Result<McpServerView, AdminError> {
     let def = &row.def;
     let protocol = match def.protocol {
         ProtocolPin::Auto => "auto",
         ProtocolPin::Fixed(version) => version.name(),
     };
-    Ok(json!({
-        "id": row.id.to_string(),
-        "owner_org": def.owner_org.map(|org| org.to_string()),
-        "name": def.name,
-        "alias": def.alias,
-        "short_prefix": def.short_prefix,
-        "transport": def.transport.name(),
-        "url": def.url.as_ref().map(Url::as_str),
-        "protocol_version": protocol,
-        "stdio_spec_id": def.stdio_spec.map(|id| id.to_string()),
-        "openapi_spec_id": def.openapi_spec.map(|id| id.to_string()),
-        "auth": serde_json::to_value(&def.auth).map_err(|e| AdminError::internal(&e))?,
-        "static_header_names": def.static_headers.keys().collect::<Vec<_>>(),
-        "forward_headers": def.forward_headers,
-        "visibility": def.visibility.name(),
-        "network_exposure": def.network_exposure.name(),
-        "approval_status": def.approval_status.name(),
-        "version": row.version,
-    }))
+    Ok(McpServerView {
+        id: row.id.to_string(),
+        owner_org: def.owner_org.map(|org| org.to_string()),
+        name: def.name.clone(),
+        alias: def.alias.clone(),
+        short_prefix: def.short_prefix.clone(),
+        transport: def.transport.name().to_owned(),
+        url: def.url.as_ref().map(|url| url.as_str().to_owned()),
+        protocol_version: protocol.to_owned(),
+        stdio_spec_id: def.stdio_spec.map(|id| id.to_string()),
+        openapi_spec_id: def.openapi_spec.map(|id| id.to_string()),
+        auth: serde_json::to_value(&def.auth).map_err(|e| AdminError::internal(&e))?,
+        static_header_names: def.static_headers.keys().cloned().collect(),
+        forward_headers: def.forward_headers.clone(),
+        visibility: def.visibility.name().to_owned(),
+        network_exposure: def.network_exposure.name().to_owned(),
+        approval_status: def.approval_status.name().to_owned(),
+        version: row.version,
+        public_listing: None,
+    })
+}
+
+pub(super) fn row_json(row: &McpServerRow) -> Result<Value, AdminError> {
+    Ok(shape(&row_view(row)?))
 }
 
 async fn list<Au: AdminAuthority, S: ServerFlows>(
@@ -328,9 +372,10 @@ async fn submit<Au: AdminAuthority, S: ServerFlows>(
         )
         .await?;
     // The submitter may not be able to read the pending row back; the reply is the id alone.
-    Ok(created(
-        &json!({"id": id.to_string(), "approval_status": "pending_review"}),
-    ))
+    Ok(created(&shape(&McpServerSubmitted {
+        id: id.to_string(),
+        approval_status: "pending_review".to_owned(),
+    })))
 }
 
 async fn update<Au: AdminAuthority, S: ServerFlows>(
@@ -361,9 +406,11 @@ async fn remove<Au: AdminAuthority, S: ServerFlows>(
     Ok(no_content())
 }
 
-#[derive(Deserialize, Default)]
+/// The reviewer's note on an approval or a rejection.
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields, default)]
-struct Decision {
+#[schema(as = McpDecisionBody)]
+pub(super) struct Decision {
     notes: Option<String>,
 }
 

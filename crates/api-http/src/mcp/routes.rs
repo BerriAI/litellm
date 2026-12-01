@@ -18,7 +18,7 @@ use litellm_app::auth::{AuthError, CredentialMode};
 use litellm_app::mcp::authz::McpDenied;
 use litellm_app::mcp::session::{McpAccessError, McpFlows, session_origin};
 use litellm_domain::mcp::session::RouteScope;
-use serde_json::json;
+use serde::Serialize;
 
 use super::policy::OriginRefusal;
 use super::stateless::{Backend, BodyKind, SESSION_HEADER, SessionMode, body_kind, select};
@@ -55,8 +55,67 @@ pub fn routes<F: McpFlows>(state: Arc<McpHttp<F>>) -> Router {
         .merge(super::legacy::routes(state))
 }
 
+/// The refusal of a request before it reaches the protocol service: `{"error": "<code>"}` with the
+/// code of the reason (`unauthenticated`, `forbidden`, `not_found`, `throttled`,
+/// `unsupported_protocol_version`, `message_too_large`, ...).
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpRefusal {
+    pub error: String,
+}
+
+/// `{"enabled": true}`, the answer of `GET /mcp/enabled` to a caller that may use MCP.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpEnabledReply {
+    pub enabled: bool,
+}
+
+/// The id of a JSON-RPC request: a string or an integer.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+pub enum JsonRpcId {
+    Text(String),
+    Number(i64),
+}
+
+/// A JSON-RPC 2.0 error object.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: String,
+    #[schema(value_type = Option<Object>)]
+    pub data: Option<serde_json::Value>,
+}
+
+/// One JSON-RPC 2.0 message of the MCP protocol: a request or notification (`method`, `params`) or
+/// a response (`result` or `error`). The protocol service (rmcp) reads and writes the messages;
+/// `params` and `result` are the members the MCP specification defines for each method.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct JsonRpcEnvelope {
+    pub jsonrpc: String,
+    pub id: Option<JsonRpcId>,
+    pub method: Option<String>,
+    #[schema(value_type = Option<Object>)]
+    pub params: Option<serde_json::Value>,
+    #[schema(value_type = Option<Object>)]
+    pub result: Option<serde_json::Value>,
+    pub error: Option<JsonRpcError>,
+}
+
+/// The body of a POST to an MCP endpoint: one JSON-RPC message or a batch.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+pub enum JsonRpcBody {
+    One(JsonRpcEnvelope),
+    Batch(Vec<JsonRpcEnvelope>),
+}
+
 pub(super) fn refusal(status: StatusCode, code: &str) -> Response {
-    let mut response = Response::new(Body::from(json!({ "error": code }).to_string()));
+    let mut response = Response::new(Body::from(
+        crate::admin::shape(&McpRefusal {
+            error: code.to_owned(),
+        })
+        .to_string(),
+    ));
     *response.status_mut() = status;
     response
         .headers_mut()
@@ -102,7 +161,9 @@ async fn enabled<F: McpFlows>(
     if let Err(response) = admit(&st, &mut parts, &RouteScope::Aggregate).await {
         return *response;
     }
-    let mut response = Response::new(Body::from(json!({ "enabled": true }).to_string()));
+    let mut response = Response::new(Body::from(
+        crate::admin::shape(&McpEnabledReply { enabled: true }).to_string(),
+    ));
     response
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));

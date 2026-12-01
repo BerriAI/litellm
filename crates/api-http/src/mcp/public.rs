@@ -17,9 +17,54 @@ use axum::routing::get;
 use http::StatusCode;
 use http::request::Parts;
 use litellm_app::mcp::public_registry::{PublicRegistryFlows, RegistryError};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
+use crate::admin::shape;
 use crate::session::{PublicEdge, error_reply, json_reply, public_context};
+
+/// A remote of a registry entry: how a client reaches the server.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpRegistryRemote {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub url: String,
+}
+
+/// An entry of the public registry in the MCP registry `server.json` shape.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpRegistryEntry {
+    #[serde(rename = "$schema")]
+    pub schema: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub remotes: Vec<McpRegistryRemote>,
+}
+
+/// The public registry document, `{"servers": [...]}`. The application layer builds the document;
+/// this shape names what it holds.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpRegistryDocument {
+    pub servers: Vec<McpRegistryEntry>,
+}
+
+/// An entry of the flat public hub list: `url` is the first remote of the registry entry.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpHubItem {
+    #[schema(value_type = Option<String>)]
+    pub name: Value,
+    #[schema(value_type = Option<String>)]
+    pub description: Value,
+    #[schema(value_type = Option<String>)]
+    pub url: Value,
+}
+
+/// The public hub list, the registry's data as a flat list.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpHubReply {
+    pub items: Vec<McpHubItem>,
+}
 
 /// Requests one client address may make per window.
 #[derive(Debug, Clone, Copy)]
@@ -150,24 +195,22 @@ async fn hub<S: PublicRegistryFlows>(
         Err(reply) => return *reply,
     };
     let field = |server: &Value, name: &str| server.get(name).cloned().unwrap_or(Value::Null);
-    let items: Vec<Value> = body
+    let items: Vec<McpHubItem> = body
         .get("servers")
         .and_then(Value::as_array)
         .map(|servers| {
             servers
                 .iter()
-                .map(|server| {
-                    json!({
-                        "name": field(server, "name"),
-                        "description": field(server, "description"),
-                        "url": server
-                            .pointer("/remotes/0/url")
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                    })
+                .map(|server| McpHubItem {
+                    name: field(server, "name"),
+                    description: field(server, "description"),
+                    url: server
+                        .pointer("/remotes/0/url")
+                        .cloned()
+                        .unwrap_or(Value::Null),
                 })
                 .collect()
         })
         .unwrap_or_default();
-    json_reply(StatusCode::OK, &json!({ "items": items }))
+    json_reply(StatusCode::OK, &shape(&McpHubReply { items }))
 }
