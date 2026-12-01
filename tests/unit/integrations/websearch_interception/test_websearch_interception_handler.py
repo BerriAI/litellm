@@ -9,6 +9,8 @@ from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.integrations.websearch_interception.handler import (
@@ -23,6 +25,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.router_api import RouterSettings
+from litellm.types.integrations.websearch_interception import WebSearchInterceptionConfig
 from litellm.types.utils import CallTypes, LlmProviders
 
 
@@ -1287,3 +1290,58 @@ def test_is_web_search_tool_detection():
     else:
         print("\n❌ Some detection tests failed")
         return False
+
+
+class _ConvertedFunction(TypedDict):
+    name: ReadOnly[str]
+
+
+class _ConvertedTool(TypedDict):
+    function: ReadOnly[_ConvertedFunction]
+
+
+_CONVERTED_TOOLS: Final = TypeAdapter(tuple[_ConvertedTool, ...])
+
+
+async def _converts_native_web_search(logger: WebSearchInterceptionLogger, provider: str) -> bool:
+    result: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "some-model",
+            "messages": [{"role": "user", "content": "What is new in AI today?"}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+            "custom_llm_provider": provider,
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+    if result is None:
+        return False
+    tools: Final = _CONVERTED_TOOLS.validate_python(result["tools"])
+    return tuple(tool["function"]["name"] for tool in tools) == (LITELLM_WEB_SEARCH_TOOL_NAME,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["bedrock", "bedrock_mantle", "deepseek", "a_provider_litellm_never_heard_of"])
+async def test_wildcard_enabled_provider_intercepts_every_provider(provider: str):
+    logger: Final = WebSearchInterceptionLogger.from_config_yaml({"enabled_providers": ["*"]})
+
+    assert await _converts_native_web_search(logger, provider) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "provider", "intercepted"),
+    [
+        ({"enabled_providers": []}, "bedrock", True),
+        ({"enabled_providers": []}, "deepseek", False),
+        ({}, "bedrock", True),
+        ({}, "deepseek", False),
+        ({"enabled_providers": ["deepseek"]}, "deepseek", True),
+        ({"enabled_providers": ["deepseek"]}, "bedrock", False),
+    ],
+)
+async def test_yaml_enabled_providers_default_to_bedrock_when_empty_or_missing(
+    config: WebSearchInterceptionConfig, provider: str, intercepted: bool
+):
+    logger: Final = WebSearchInterceptionLogger.from_config_yaml(config)
+
+    assert await _converts_native_web_search(logger, provider) is intercepted
