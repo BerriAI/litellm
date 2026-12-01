@@ -9463,7 +9463,7 @@ def test_register_model_warns_about_unpriced_cache_only_when_cache_bills_from_th
         with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
             litellm.register_model({key: registered_prices}, persist_across_reloads=False)
         assert (
-            any(key in record.getMessage() and "input_cost_per_token" in record.getMessage() for record in caplog.records)
+            any(key in record.getMessage() and "cache_read_input_token_cost" in record.getMessage() for record in caplog.records)
             is warns
         )
     finally:
