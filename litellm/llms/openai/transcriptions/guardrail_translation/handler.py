@@ -7,7 +7,7 @@ The handler processes the output transcribed text (input is audio, so no text to
 
 from collections import Counter
 from collections.abc import Iterator, Mapping
-from itertools import chain
+from itertools import accumulate, chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -94,6 +94,17 @@ def _aligned_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> 
     )
 
 
+def _entry_line_spans(texts: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
+    ends: Final = tuple(accumulate(text.count(_ENTRY_SEPARATOR) + 1 for text in texts))
+    return tuple(zip((0, *ends[:-1]), ends))
+
+
+def _regrouped_entry_texts(texts: tuple[str, ...], joined: str) -> Iterator[str]:
+    original_lines: Final = tuple(_ENTRY_SEPARATOR.join(texts).split(_ENTRY_SEPARATOR))
+    aligned_lines: Final = _aligned_texts(original_lines, tuple(joined.split(_ENTRY_SEPARATOR)))
+    return (_ENTRY_SEPARATOR.join(aligned_lines[start:end]) for start, end in _entry_line_spans(texts))
+
+
 def _polished_text(response: "TranscriptionResponse") -> tuple[str, ...]:
     polished: Final = getattr(response, "polished_text", None)
     return (polished,) if isinstance(polished, str) else ()
@@ -111,7 +122,7 @@ def _guardrailed_entries(
     joined: Final = next(guardrailed, None) if texts else None
     if joined is None:
         return ()
-    replacements: Final = iter(_aligned_texts(texts, tuple(joined.split(_ENTRY_SEPARATOR))))
+    replacements: Final = _regrouped_entry_texts(texts, joined)
     entries: Final = _transcript_entries(response, field)
     return ((field, [_guardrailed_entry(entry, key, replacements) for entry in entries]),)
 
