@@ -417,7 +417,7 @@ fn the_decisions_call_is_bounded_by_its_counted_input_and_its_questions() {
     let adapter = adapter_under_test();
     let target = deployment("http://127.0.0.1:1", &with_arn(ARN, &[]));
     let frozen = |input_tokens| FrozenRequest {
- priced_at: jiff::Timestamp::UNIX_EPOCH,
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Media(MediaBody::Decisions(DecisionsCall { request: request() })),
         raw: Bytes::new(),
         input_tokens,
@@ -432,7 +432,7 @@ fn the_decisions_call_is_bounded_by_its_counted_input_and_its_questions() {
         .unwrap_err();
     assert_eq!(unpriced.reason, "price_missing");
     let speech = FrozenRequest {
- priced_at: jiff::Timestamp::UNIX_EPOCH,
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Media(MediaBody::Speech(
             serde_json::from_value(json!({"model": "m", "input": "x", "voice": "alloy"})).unwrap(),
         )),

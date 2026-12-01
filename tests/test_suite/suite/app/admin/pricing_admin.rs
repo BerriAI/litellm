@@ -1335,12 +1335,7 @@ async fn a_call_without_a_model_group_is_adjusted_at_the_providers_level() {
     // The price lookup the sandbox and search paths use applies the same adjustment.
     let prices = SnapshotPrices::new(handle.clone());
     let looked = prices
-        .model_at(
-            &version,
-            &ProviderId("openai".to_owned()),
-            "gpt-4o",
-            at,
-        )
+        .model_at(&version, &ProviderId("openai".to_owned()), "gpt-4o", at)
         .unwrap();
     assert_eq!(total_of(&looked, at, version), base * dec("1.5"));
     assert_eq!(markup.unwrap().margin, dec("0.5"));
@@ -1471,14 +1466,112 @@ async fn an_estimate_never_reveals_a_private_group_of_another_organization() {
     let absent = ask(rig.admin_b.clone(), ModelGroupId::new(Ulid::new()))
         .await
         .unwrap_err();
-    assert!(
-        matches!(foreign, AdminFailure::NotFound),
-        "got {foreign:?}"
-    );
+    assert!(matches!(foreign, AdminFailure::NotFound), "got {foreign:?}");
     assert!(matches!(absent, AdminFailure::NotFound), "got {absent:?}");
     let own = ask(rig.admin_a.clone(), private_a.id).await.unwrap();
     assert!(
         own.adjustment.is_some(),
         "the owner's own estimate resolves the serving provider's adjustment"
     );
+}
+
+#[tokio::test]
+async fn a_margin_and_an_org_override_reach_every_pricing_seam_the_billing_paths_use() {
+    let rig = Rig::new("pricing_seams_margin_and_override", true).await;
+    let catalog = seed_embedded_catalog(&rig).await;
+    let admin = rig_pricing(&rig);
+    let private_a = rig.group(&rig.admin_a, Some(rig.org_a), "a-gpt").await;
+    gpt4o_deployment(&rig, &rig.admin_a, private_a.id).await;
+    admin
+        .create_override(&rig.admin_a, Some(rig.org_a), "gpt-4o", cheap())
+        .await
+        .unwrap();
+    admin
+        .create_adjustment(&rig.root, adjustment(Some("openai"), None, "1", "0"))
+        .await
+        .unwrap();
+    let handle = loaded(&rig).await;
+    let snapshot = handle.load();
+    let at = Timestamp::now();
+    let row = gpt4o_row(&snapshot.orgs[&rig.org_a].deployments);
+    let version = PriceVersion {
+        catalog,
+        overrides: OverridesRevision(snapshot.global.overrides_revision),
+    };
+    let own_rate = dec("0.0000001");
+    let doubled = |entry: &CatalogEntry| total_of(entry, at, version);
+    let expected = {
+        let plain = snapshot.priced_entry(&row, "gpt-4o", at).unwrap();
+        assert_eq!(plain.lowered.adjustments.markup().unwrap().margin, dec("1"));
+        doubled(&plain)
+    };
+    // Deployment-bound families (jobs, batches, runs, probe, session, containers, vector stores,
+    // guardrail-less service calls) price through `priced_entry`: override first, then margin.
+    let bound = snapshot.priced_entry(&row, "gpt-4o", at).unwrap();
+    let rate = input_rate(&bound);
+    assert_eq!(rate, own_rate, "the organization's override is the rate");
+    assert_eq!(doubled(&bound), expected);
+    // The lookup the adapters' bounds use agrees with it, at the recorded instant.
+    let prices = SnapshotPrices::new(handle.clone());
+    let provider = ProviderId("openai".to_owned());
+    let looked = prices
+        .model_for(&version, &row, &provider, "gpt-4o", at)
+        .unwrap();
+    assert_eq!(doubled(&looked), expected);
+    // Group-less families (guardrails, passthrough, sandbox, search, attached items) price at the
+    // provider's level through `entry_for` and `model_at`: the margin applies, the organization's
+    // override never does (they have no private deployment).
+    let markup = snapshot.adjustment_for("openai", None, at);
+    let gateway = snapshot
+        .entry_for(None, "openai", "gpt-4o", markup)
+        .unwrap();
+    assert_eq!(
+        doubled(&gateway),
+        total_of(
+            snapshot.catalog.as_ref().unwrap().entry("gpt-4o").unwrap(),
+            at,
+            version
+        ) * dec("2")
+    );
+    let by_lookup = prices.model_at(&version, &provider, "gpt-4o", at).unwrap();
+    assert_eq!(doubled(&by_lookup), doubled(&gateway));
+}
+
+#[tokio::test]
+async fn a_group_less_bound_and_its_settlement_share_one_adjustment_across_a_window_boundary() {
+    let rig = Rig::new("pricing_group_less_boundary", true).await;
+    let catalog = seed_embedded_catalog(&rig).await;
+    let admin = rig_pricing(&rig);
+    let end = Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_secs(3600))
+        .unwrap();
+    let mut window = adjustment(Some("openai"), None, "1", "0");
+    window.effective_to = Some(end);
+    admin.create_adjustment(&rig.root, window).await.unwrap();
+    let handle = loaded(&rig).await;
+    let snapshot = handle.load();
+    let version = PriceVersion {
+        catalog,
+        overrides: OverridesRevision(snapshot.global.overrides_revision),
+    };
+    let priced_at = end.checked_sub(jiff::SignedDuration::from_secs(1)).unwrap();
+    let settled_at = end.checked_add(jiff::SignedDuration::from_secs(1)).unwrap();
+    let prices = SnapshotPrices::new(handle.clone());
+    let provider = ProviderId("openai".to_owned());
+    let bound = total_of(
+        &prices
+            .model_at(&version, &provider, "gpt-4o", priced_at)
+            .unwrap(),
+        priced_at,
+        version,
+    );
+    // The settlement of a passthrough call, a job poll or a guardrail resolves at the instant the
+    // operation recorded, not at the time it settles.
+    let at_recorded = snapshot.adjustment_for("openai", None, priced_at);
+    let entry = snapshot
+        .entry_for(None, "openai", "gpt-4o", at_recorded)
+        .unwrap();
+    assert!(total_of(&entry, settled_at, version) <= bound);
+    let at_own_time = snapshot.adjustment_for("openai", None, settled_at);
+    assert!(at_own_time.is_none(), "the window closed in between");
 }

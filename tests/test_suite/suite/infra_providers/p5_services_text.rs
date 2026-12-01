@@ -249,7 +249,7 @@ async fn token_declared_services_are_bounded_by_the_request_input() {
         let rig = Rig::new("mistral", "codestral-latest", services).await;
         let with_tokens = |tokens: u64| {
             rig.bound(FrozenRequest {
- priced_at: jiff::Timestamp::UNIX_EPOCH,
+                priced_at: jiff::Timestamp::UNIX_EPOCH,
                 input_tokens: Some(tokens),
                 ..frozen(FrozenBody::Media(body.clone()))
             })
@@ -271,7 +271,7 @@ async fn a_moderation_with_an_image_is_unboundable_when_images_are_unbounded() {
     }))
     .unwrap();
     let bound = rig.bound(FrozenRequest {
- priced_at: jiff::Timestamp::UNIX_EPOCH,
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         has_images: true,
         image_count: 1,
         ..frozen(FrozenBody::Media(MediaBody::Moderations(request)))
@@ -719,7 +719,7 @@ async fn the_decisions_bound_counts_input_tokens_and_the_options_asked_about() {
     let rig = Rig::new("mistral", "codestral-latest", DECISIONS).await;
     let bound = |request: IrRequest, tokens: u64| {
         rig.bound(FrozenRequest {
- priced_at: jiff::Timestamp::UNIX_EPOCH,
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             input_tokens: Some(tokens),
             ..frozen(FrozenBody::Media(MediaBody::Decisions(DecisionsCall {
                 request,
@@ -741,7 +741,7 @@ async fn the_decisions_bound_counts_every_image_at_the_same_token_bound() {
     let image = format!("data:image/png;base64,{}", "A".repeat(8));
     let bound = |images: usize| {
         rig.bound(FrozenRequest {
- priced_at: jiff::Timestamp::UNIX_EPOCH,
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             input_tokens: Some(10),
             ..frozen(FrozenBody::Media(MediaBody::Decisions(DecisionsCall {
                 request: decisions_request(json!({ "images": vec![image.clone(); images] })),
@@ -774,7 +774,7 @@ async fn the_extraction_bound_counts_input_tokens_images_and_the_fields_asked_fo
     let rig = Rig::new("bedrock_converse", NOVA, EXTRACTION).await;
     let bound = |fields: Value, images: usize, tokens: u64| {
         rig.bound(FrozenRequest {
- priced_at: jiff::Timestamp::UNIX_EPOCH,
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             input_tokens: Some(tokens),
             ..frozen(FrozenBody::Media(MediaBody::Extraction(ExtractionCall {
                 request: extraction_input(fields, images),

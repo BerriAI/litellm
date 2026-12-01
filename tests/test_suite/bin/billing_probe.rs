@@ -139,7 +139,7 @@ fn batch(fx: &ProbeFixture) -> Result<AdmissionBatch, SupportError> {
             policy_version: 1,
         }],
         ops: vec![OperationSpec {
- priced_at: jiff::Timestamp::UNIX_EPOCH,
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             key: OperationKey {
                 request_id: request,
                 attempt_index: 0,

@@ -361,15 +361,11 @@ impl GuardrailApplier {
             chars.min(u64::try_from(max).unwrap_or(u64::MAX))
         });
         let priced_at = self.p.clock.now();
-        let (bound, unboundable) = match priced_bound(
-            &snapshot,
-            (price, priced_at),
-            &metering,
-            (chars, 0),
-        ) {
-            Ok(bound) => (bound, None),
-            Err(reason) => (zero_bound(price), Some(reason)),
-        };
+        let (bound, unboundable) =
+            match priced_bound(&snapshot, (price, priced_at), &metering, (chars, 0)) {
+                Ok(bound) => (bound, None),
+                Err(reason) => (zero_bound(price), Some(reason)),
+            };
         let in_spend = named
             .row
             .params
@@ -443,7 +439,8 @@ impl GuardrailApplier {
         );
         let snapshot = self.p.snapshot.load();
         let entry = run.priced_as.as_ref().and_then(|priced| {
-            let markup = snapshot.adjustment_for(&priced.provider, None, admitted.pricing_instant());
+            let markup =
+                snapshot.adjustment_for(&priced.provider, None, admitted.pricing_instant());
             snapshot.entry_for(None, &priced.provider, &priced.model, markup)
         });
         let prices = entry

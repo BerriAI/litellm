@@ -624,7 +624,7 @@ async fn video_poll_content_finalize_and_cancel() {
 
 fn frozen(body: MediaBody) -> FrozenRequest {
     FrozenRequest {
- priced_at: jiff::Timestamp::UNIX_EPOCH,
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Media(body),
         raw: Bytes::new(),
         input_tokens: None,
@@ -708,7 +708,7 @@ async fn a_free_moderation_has_a_zero_bound_and_other_bodies_are_not_served() {
         Decimal::ZERO
     );
     let chat = FrozenRequest {
- priced_at: jiff::Timestamp::UNIX_EPOCH,
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Chat(
             serde_json::from_value(json!({"model": "m", "messages": []})).unwrap(),
         ),

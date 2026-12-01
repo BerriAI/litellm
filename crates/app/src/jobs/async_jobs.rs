@@ -939,10 +939,11 @@ impl AsyncJobService {
             self.admission.abandon(ticket).await;
             return Err(AppError::Admission(error));
         }
-        let pricing_entry =
-            self.snapshot
-                .load()
-                .priced_entry(&deployment, &deployment.upstream_model, admission.priced_at);
+        let pricing_entry = self.snapshot.load().priced_entry(
+            &deployment,
+            &deployment.upstream_model,
+            admission.priced_at,
+        );
         let owned = OwnedPricing::new(pricing_entry.as_ref(), event_at, price);
         let credentials = match self.access.credentials.resolve(deployment, None).await {
             Ok(credentials) => credentials,

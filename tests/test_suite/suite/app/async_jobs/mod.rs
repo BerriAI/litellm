@@ -333,7 +333,7 @@ impl World {
 
     pub(super) fn admission(&self, bound: &str) -> JobAdmission {
         JobAdmission {
- priced_at: jiff::Timestamp::UNIX_EPOCH,
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             bound: UpperBound {
                 amount: money(bound),
                 units: BTreeMap::new(),
