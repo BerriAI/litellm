@@ -226,6 +226,50 @@ def _junit_outcomes(report: Path) -> Mapping[str, str]:
 
 
 INNER_PLUGINS_OFF: Final = ("-p", "no:cacheprovider", "-p", "no:asyncio")
+RETRIED_SUITE: Final = """
+import os
+from pathlib import Path
+
+import pytest
+from e2e_http import NetworkError, Success, unwrap
+from lifecycle import owned_resources
+from models import ChatResponse
+from proxy_client import build_proxy_client
+
+PROXY = build_proxy_client(
+    base_url="http://127.0.0.1:9", control_plane_base_url="http://127.0.0.1:9", replica_urls=(), control_replica_urls=()
+)
+EVENTS = Path(os.environ["RETRY_EVENTS"])
+
+
+def _log(event):
+    with EVENTS.open("a") as events:
+        events.write(event + "\\n")
+
+
+def _send():
+    sent = EVENTS.read_text().split().count("send") if EVENTS.exists() else 0
+    _log("send")
+    if sent < int(os.environ["RETRY_FAILURES"]):
+        return NetworkError(message="read timed out")
+    return Success(status_code=200, data=ChatResponse(id=f"chatcmpl-{sent + 1}"))
+
+
+@pytest.fixture(scope=os.environ["RETRY_SCOPE"])
+def basic_chat():
+    with owned_resources(PROXY) as resources:
+        resources.defer(lambda: _log("cleanup"))
+        yield PROXY.observe_chat("sk-retried", lambda name: False, _send)
+
+
+class TestSharedCall:
+    def test_translation(self, basic_chat):
+        assert unwrap(basic_chat.response).id
+
+    def test_default_price(self, basic_chat):
+        assert os.environ["RETRY_WRONG_BILL"] != "1", "the bill disagrees with the loaded price"
+        assert unwrap(basic_chat.response).id
+"""
 
 
 def _priced_suite(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -281,3 +325,41 @@ def test_the_pricing_node_makes_the_call_when_selected_first_or_alone(
     pricing_alone: Final = pytester.runpytest_subprocess(*INNER_PLUGINS_OFF, pricing)
     pricing_alone.assert_outcomes(passed=1)
     assert calls.read_text().split() == ["TestStablePricesRightBill"]
+
+
+@pytest.mark.parametrize("scope", ["class", "module"])
+@pytest.mark.parametrize(
+    ("failures", "wrong_bill", "outcomes", "events"),
+    [
+        (1, "0", (2, 0, 0, 1), ["send", "cleanup", "send", "cleanup"]),
+        (0, "0", (2, 0, 0, 0), ["send", "cleanup"]),
+        (0, "1", (1, 1, 0, 0), ["send", "cleanup"]),
+        (99, "0", (0, 0, 2, 2), ["send", "cleanup"] * 3),
+    ],
+    ids=["transient-network-error", "healthy", "wrong-bill", "persistent-network-error"],
+)
+def test_a_failed_shared_call_is_sent_again_by_the_rerun_and_a_good_one_never(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    failures: int,
+    wrong_bill: str,
+    outcomes: tuple[int, int, int, int],
+    events: list[str],
+) -> None:
+    events_log: Final = pytester.path / "events.log"
+    monkeypatch.setenv("PYTHONPATH", str(E2E_DIR))
+    monkeypatch.setenv("RETRY_EVENTS", str(events_log))
+    monkeypatch.setenv("RETRY_FAILURES", str(failures))
+    monkeypatch.setenv("RETRY_SCOPE", scope)
+    monkeypatch.setenv("RETRY_WRONG_BILL", wrong_bill)
+    _ = (pytester.path / "test_retried_e2e.py").write_text(RETRIED_SUITE)
+
+    run: Final = pytester.runpytest_subprocess(
+        *INNER_PLUGINS_OFF, "-p", "no:pytest-retry", "--reruns", "1", "--only-rerun", "kind='network'"
+    )
+
+    passed, failed, errors, reruns = outcomes
+    run.assert_outcomes(passed=passed, failed=failed, errors=errors)
+    assert run.parseoutcomes().get("rerun", 0) == reruns
+    assert events_log.read_text().split() == events

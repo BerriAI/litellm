@@ -832,8 +832,11 @@ class ProxyClient:
     def observe_chat(
         self, key: str, relevant: Callable[[str], bool], send: Callable[[], Result[ChatResponse]]
     ) -> ObservedChat:
+        """Raises on a failed call, so a fixture sharing it fails at setup and pytest's rerun sends it again
+        instead of every test reusing one cached failure."""
         before: Final = self.observe_prices(relevant)
         response: Final = send()
+        _ = unwrap(response)
         return ObservedChat(key=key, response=response, before=before, after=self.observe_prices(relevant))
 
     @step("List files from /v1/files")
