@@ -545,7 +545,11 @@ fn harness_config(fx: &Fixture, rig: &RunnerRig) -> toml::Table {
     let mut config = fx.config();
     with_public_base_url(&mut config);
     set(&mut config, "harness.runner_url", rig.base.as_str().into());
-    set(&mut config, "harness.runner_ca_file", path(&dir.join("ca.pem")));
+    set(
+        &mut config,
+        "harness.runner_ca_file",
+        path(&dir.join("ca.pem")),
+    );
     set(&mut config, "harness.client_cert_file", path(&client_cert));
     set(
         &mut config,
@@ -554,7 +558,11 @@ fn harness_config(fx: &Fixture, rig: &RunnerRig) -> toml::Table {
     );
     set(&mut config, "harness.signing_key", signing.into());
     set(&mut config, "harness.signing_key_id", "gw1".into());
-    set(&mut config, "harness.envelope_public_key_file", path(&envelope));
+    set(
+        &mut config,
+        "harness.envelope_public_key_file",
+        path(&envelope),
+    );
     config
 }
 
@@ -664,7 +672,11 @@ async fn harness_keys_that_cannot_work_exit_2_with_the_key_path_only() {
         assert!(stderr.contains(key), "{key}: {stderr}");
     }
     let mut plain = complete.clone();
-    set(&mut plain, "harness.runner_url", "http://runner.internal".into());
+    set(
+        &mut plain,
+        "harness.runner_url",
+        "http://runner.internal".into(),
+    );
     let (code, stderr) = check_config("server_p9_harness_http", &toml::to_string(&plain).unwrap());
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("harness.runner_url"), "{stderr}");
@@ -699,10 +711,7 @@ async fn harness_keys_that_cannot_work_exit_2_with_the_key_path_only() {
         assert_eq!(code, Some(2), "{key}: {stderr}");
         assert!(stderr.contains(key), "{key}: {stderr}");
     }
-    let (code, stderr) = check_config(
-        "server_p9_harness_ok",
-        &toml::to_string(&complete).unwrap(),
-    );
+    let (code, stderr) = check_config("server_p9_harness_ok", &toml::to_string(&complete).unwrap());
     assert_eq!(code, Some(0), "{stderr}");
     let mut unknown = complete;
     set(&mut unknown, "harness.runners", 2.into());
@@ -712,5 +721,144 @@ async fn harness_keys_that_cannot_work_exit_2_with_the_key_path_only() {
     );
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("runners"), "{stderr}");
+    rig.stop().await;
+}
+
+/// The `[sandbox_client]` section that points at the same rig as `harness_config` does.
+fn sandbox_client_config(fx: &Fixture, rig: &RunnerRig) -> toml::Table {
+    let harness = harness_config(fx, rig);
+    let mut config = fx.config();
+    for (key, value) in harness["harness"].as_table().unwrap() {
+        let renamed = match key.as_str() {
+            "runner_url"
+            | "runner_ca_file"
+            | "client_cert_file"
+            | "client_key"
+            | "signing_key"
+            | "signing_key_id"
+            | "envelope_public_key_file" => key.as_str(),
+            _ => continue,
+        };
+        set(
+            &mut config,
+            &format!("sandbox_client.{renamed}"),
+            value.clone(),
+        );
+    }
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_configured_sandbox_client_serves_stdio_servers_and_mounts_the_stdio_admin_routes() {
+    let rig = RunnerRig::start("server_sandbox_client_runner", RigOptions::default())
+        .await
+        .unwrap();
+    let fx = Fixture::new("server_sandbox_client");
+    let server = fx.spawn(
+        "server_sandbox_client",
+        &sandbox_client_config(&fx, &rig),
+        &[],
+    );
+    server.wait_ready(STARTUP).await.unwrap();
+    server
+        .wait_for_log(|line| line["message"] == "stdio_runner_configured", STARTUP)
+        .await
+        .unwrap();
+    for path in ["/admin/v1/mcp-stdio-specs", "/admin/v1/sandbox-instances"] {
+        let (status, body) = http(&server, "GET", path, &[], "").await;
+        assert_eq!(status, 401, "{path}: {body}");
+    }
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn without_a_sandbox_client_no_stdio_runner_is_configured() {
+    let fx = Fixture::new("server_sandbox_client_none");
+    let server = fx.spawn("server_sandbox_client_none", &fx.config(), &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    assert!(
+        !server
+            .log_lines()
+            .iter()
+            .any(|line| line["message"] == "stdio_runner_configured"),
+        "no runner, no stdio connector"
+    );
+    let (status, body) = http(&server, "GET", "/admin/v1/mcp-stdio-specs", &[], "").await;
+    assert_eq!(
+        status, 401,
+        "the spec routes are served without a runner: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn sandbox_client_keys_that_cannot_work_exit_2_with_the_key_path_only() {
+    let fx = Fixture::new("server_sandbox_client_check");
+    let rig = RunnerRig::start("server_sandbox_client_check_runner", RigOptions::default())
+        .await
+        .unwrap();
+    let complete = sandbox_client_config(&fx, &rig);
+    let (code, stderr) = check_config(
+        "server_sandbox_client_ok",
+        &toml::to_string(&complete).unwrap(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    for (n, key) in [
+        "sandbox_client.runner_ca_file",
+        "sandbox_client.client_cert_file",
+        "sandbox_client.client_key",
+        "sandbox_client.signing_key",
+        "sandbox_client.envelope_public_key_file",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut config = complete.clone();
+        let (section, name) = key.split_once('.').unwrap();
+        config
+            .get_mut(section)
+            .and_then(|table| table.as_table_mut())
+            .unwrap()
+            .remove(name);
+        let (code, stderr) = check_config(
+            &format!("server_sandbox_client_missing_{n}"),
+            &toml::to_string(&config).unwrap(),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+    }
+    let mut plain = complete.clone();
+    set(
+        &mut plain,
+        "sandbox_client.runner_url",
+        "http://runner.internal".into(),
+    );
+    let (code, stderr) = check_config(
+        "server_sandbox_client_http",
+        &toml::to_string(&plain).unwrap(),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("sandbox_client.runner_url"), "{stderr}");
+    for (n, (key, value)) in [
+        ("sandbox_client.request_timeout", toml::Value::from("1s")),
+        ("sandbox_client.max_pooled", 0.into()),
+        ("sandbox_client.idle_ttl", "1s".into()),
+        ("sandbox_client.allowed_commands", vec![" "].into()),
+        ("sandbox_client.unknown_key", 1.into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut config = complete.clone();
+        set(&mut config, key, value);
+        let (code, stderr) = check_config(
+            &format!("server_sandbox_client_range_{n}"),
+            &toml::to_string(&config).unwrap(),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains("sandbox_client"), "{key}: {stderr}");
+    }
     rig.stop().await;
 }

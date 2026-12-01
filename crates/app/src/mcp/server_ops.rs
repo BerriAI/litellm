@@ -25,8 +25,8 @@ use litellm_domain::mcp::variable::VarScope;
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::McpServerRow;
 use litellm_ports::mcp::{
-    CallContext, ConnectError, CredentialSource, McpServerRepo, NewUserCredential, OutboundHeaders,
-    ResolvedCredential, UpstreamConnector, UpstreamCredentialStore, UpstreamError,
+    CallContext, CallerScope, ConnectError, CredentialSource, McpServerRepo, NewUserCredential,
+    OutboundHeaders, ResolvedCredential, UpstreamConnector, UpstreamCredentialStore, UpstreamError,
     UserCredentialKind,
 };
 pub use litellm_ports::mcp_server_ops::DRAFT_TTL;
@@ -233,6 +233,7 @@ impl<Cr: ProbeCredentials, R: SandboxRunner> ConnectorProbe<Cr, R> {
             principal_ref: None,
             deadline: self.limits.timeout,
             cancel: cancel.clone(),
+            caller: CallerScope::default(),
         };
         let client = self
             .connector

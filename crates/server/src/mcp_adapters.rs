@@ -353,38 +353,58 @@ impl<M: ClientResponseSink> ClientResponseSink for InstanceSink<M> {
     }
 }
 
-/// The sandbox runner of a deployment that configures none: every call reports it unavailable, so
-/// a stdio server's health reads `unreachable` and nothing is started.
-pub(crate) struct UnconfiguredRunner;
+/// The sandbox runner of `[sandbox_client]`, or none: without one every call reports the runner
+/// unavailable, so a stdio server's health reads `unreachable` and nothing is started.
+pub(crate) struct OptionalRunner(
+    pub(crate) Option<litellm_infra_sandbox_client::client::SandboxClient>,
+);
 
-impl litellm_ports::sandbox::SandboxRunner for UnconfiguredRunner {
+impl litellm_ports::sandbox::SandboxRunner for OptionalRunner {
     async fn ensure(
         &self,
-        _request: &litellm_ports::sandbox::EnsureRequest,
+        request: &litellm_ports::sandbox::EnsureRequest,
     ) -> Result<litellm_ports::sandbox::EnsureResponse, litellm_ports::sandbox::RunnerError> {
-        Err(litellm_ports::sandbox::RunnerError::Unavailable)
+        match &self.0 {
+            Some(runner) => litellm_ports::sandbox::SandboxRunner::ensure(runner, request).await,
+            None => Err(litellm_ports::sandbox::RunnerError::Unavailable),
+        }
     }
 
     async fn delete_instance(
         &self,
-        _instance: &litellm_domain::ids::InstanceId,
+        instance: &litellm_domain::ids::InstanceId,
     ) -> Result<(), litellm_ports::sandbox::RunnerError> {
-        Err(litellm_ports::sandbox::RunnerError::Unavailable)
+        match &self.0 {
+            Some(runner) => {
+                litellm_ports::sandbox::SandboxRunner::delete_instance(runner, instance).await
+            }
+            None => Err(litellm_ports::sandbox::RunnerError::Unavailable),
+        }
     }
 
     async fn list_instances(
         &self,
-        _org: Option<OrgId>,
+        org: Option<OrgId>,
     ) -> Result<Vec<litellm_ports::sandbox::InstanceInfo>, litellm_ports::sandbox::RunnerError>
     {
-        Err(litellm_ports::sandbox::RunnerError::Unavailable)
+        match &self.0 {
+            Some(runner) => {
+                litellm_ports::sandbox::SandboxRunner::list_instances(runner, org).await
+            }
+            None => Err(litellm_ports::sandbox::RunnerError::Unavailable),
+        }
     }
 
     async fn bridge_client(
         &self,
-        _instance: &litellm_domain::ids::InstanceId,
+        instance: &litellm_domain::ids::InstanceId,
     ) -> Result<litellm_ports::sandbox::BridgeEndpoint, litellm_ports::sandbox::RunnerError> {
-        Err(litellm_ports::sandbox::RunnerError::Unavailable)
+        match &self.0 {
+            Some(runner) => {
+                litellm_ports::sandbox::SandboxRunner::bridge_client(runner, instance).await
+            }
+            None => Err(litellm_ports::sandbox::RunnerError::Unavailable),
+        }
     }
 }
 
@@ -1062,5 +1082,38 @@ impl litellm_app::oauth::authorize::UserTeams for PgTeams {
             .into_iter()
             .map(|(id, name)| litellm_app::oauth::authorize::TeamChoice { id, name })
             .collect())
+    }
+}
+
+/// The immutable stdio specs the runner client sends along with a request: the stored version a
+/// `SpecRef` names, and only that version.
+pub(crate) struct StoredSpecs<R>(pub(crate) R);
+
+impl<R: litellm_ports::mcp::StdioSpecRepo + 'static>
+    litellm_infra_sandbox_client::client::SpecResolver for StoredSpecs<R>
+{
+    fn resolve(
+        &self,
+        spec: litellm_ports::sandbox::SpecRef,
+    ) -> futures_util::future::BoxFuture<
+        '_,
+        Result<litellm_domain::sandbox::wire::WireSpec, litellm_ports::sandbox::RunnerError>,
+    > {
+        use litellm_ports::sandbox::RunnerError;
+        Box::pin(async move {
+            let stored = self
+                .0
+                .get(spec.spec_id)
+                .await
+                .map_err(|error| {
+                    tracing::error!(event = "stdio_spec_unavailable", %error);
+                    RunnerError::Unavailable
+                })?
+                .ok_or_else(|| RunnerError::Rejected("spec_unknown".to_owned()))?;
+            if stored.version != spec.version {
+                return Err(RunnerError::Rejected("spec_version_mismatch".to_owned()));
+            }
+            Ok(stored.spec)
+        })
     }
 }

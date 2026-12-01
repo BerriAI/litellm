@@ -17,7 +17,7 @@ use litellm_domain::sandbox::instance::InstanceState;
 use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_mcp::{RoutedConnector, StdioConnectorConfig, StdioUpstreamConnector};
 use litellm_ports::mcp::{
-    CallContext, ConnectError, CredentialSource, OutboundHeaders, ResolvedCredential,
+    CallContext, CallerScope, ConnectError, CredentialSource, OutboundHeaders, ResolvedCredential,
     SessionEndHook, StdioInputError, StdioInputs, StdioLaunch, UpstreamClient, UpstreamConnector,
 };
 use litellm_ports::sandbox::SpecRef;
@@ -108,6 +108,7 @@ fn ctx(principal: &str) -> CallContext {
         principal_ref: Some(principal.to_owned()),
         deadline: Duration::from_secs(20),
         cancel: CancellationToken::new(),
+        caller: CallerScope::default(),
     }
 }
 
