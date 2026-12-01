@@ -1,5 +1,5 @@
 import moment from "moment";
-import { parseAsNativeArrayOf, parseAsString, parseAsStringEnum, type inferParserType } from "nuqs";
+import { createSerializer, parseAsNativeArrayOf, parseAsString, parseAsStringEnum, type inferParserType } from "nuqs";
 
 import type { EntityType } from "@/components/EntityUsageExport/types";
 import { getUsageTimeRangeOption, relativeTimeOptions } from "@/components/shared/date_range_presets";
@@ -247,5 +247,15 @@ export const cleanUsageUrl = (params: UsageUrlParams, access: UsageUrlAccess): U
 };
 
 export const usageHrefForUser = (userId: string): string => uiHref(`usage?${new URLSearchParams({ user: userId })}`);
+
+const serializeUsage = createSerializer(usageUrlParsers);
+
+export const usageHrefForTeam = (teamId: string): string =>
+  serializeUsage(uiHref("usage"), { view: "team", team: [teamId] });
+
+export const usageHrefForTeamMemberClient = (teamId: string, userId: string, client: UsageClient): string => {
+  const scope = { view: "team", team: [teamId], client, client_team: teamId, client_user: userId };
+  return serializeUsage(uiHref("usage"), scope);
+};
 
 export const userRecordHref = (userId: string): string => uiHref(`users?${new URLSearchParams({ user: userId })}`);

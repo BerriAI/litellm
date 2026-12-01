@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { Toaster } from "@/components/ui/sonner";
 import { jsonResponse, renderWithProviders, testQueryClient } from "../../../tests/test-utils";
-import { MemberAIToolBudgets } from "./MemberAIToolBudgets";
+import { MemberAIToolBudgetAction, MemberAIToolBudgets } from "./MemberAIToolBudgets";
 
 vi.unmock("@/lib/toast");
 
@@ -17,7 +17,9 @@ it("shows a save error and lets the admin retry the same limit", async () => {
     if (request.method === "PUT" && ++writes === 1) {
       return Promise.reject(new TypeError("Network error"));
     }
-    return Promise.resolve(jsonResponse([{ tool_id: "claude-code", spend: 0, max_budget: writes > 1 ? 0.05 : null }]));
+    return Promise.resolve(
+      jsonResponse([{ tool_id: "claude-code", spend: 0.01, max_budget: writes > 1 ? 0.05 : null }]),
+    );
   });
   renderWithProviders(
     <>
@@ -26,7 +28,8 @@ it("shows a save error and lets the admin retry the same limit", async () => {
     </>,
   );
 
-  const limit = await screen.findByRole("spinbutton", { name: "Claude Code limit (USD)" });
+  fireEvent.click(await screen.findByRole("button", { name: "Set Claude Code limit" }));
+  const limit = screen.getByRole("spinbutton", { name: "Claude Code limit (USD)" });
   const save = screen.getByRole("button", { name: "Save Claude Code limit" });
   fireEvent.change(limit, { target: { value: "0.05" } });
   expect(save).toBeEnabled();
@@ -52,9 +55,10 @@ it("loads spend and saves a limit under the selected team member and tool", asyn
   vi.stubGlobal("fetch", fetchCalls);
   renderWithProviders(<MemberAIToolBudgets teamId="demo" userId="alice" memberName="Alice" onClose={vi.fn()} />);
 
-  const limit = await screen.findByRole("spinbutton", { name: "Claude Code limit (USD)" });
-  expect(await screen.findByText("$0.02000000")).toBeInTheDocument();
-  expect(screen.getByRole("spinbutton", { name: "custom-client limit (USD)" })).toBeInTheDocument();
+  expect(await screen.findByText("$0.02 spent · No limit")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Set custom-client limit" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Set Claude Code limit" }));
+  const limit = screen.getByRole("spinbutton", { name: "Claude Code limit (USD)" });
   fireEvent.change(limit, { target: { value: "0.05" } });
   fireEvent.click(screen.getByRole("button", { name: "Save Claude Code limit" }));
 
@@ -63,4 +67,43 @@ it("loads spend and saves a limit under the selected team member and tool", asyn
       { path: "/team/demo/member/alice/ai_tool_budgets", body: { tool_id: "claude-code", max_budget: 0.05 } },
     ]),
   );
+  expect(await screen.findByText("$0.02 of $0.05")).toBeInTheDocument();
+});
+
+it("shows at-risk tools on the member row and updates it when a limit changes", async () => {
+  vi.stubGlobal("fetch", (request: Request) =>
+    Promise.resolve(
+      jsonResponse([
+        { tool_id: "claude-code", spend: 0.15, max_budget: request.method === "PUT" ? 0.2 : 0.135 },
+        { tool_id: "cursor", spend: 0.08, max_budget: 0.1 },
+      ]),
+    ),
+  );
+  renderWithProviders(
+    <>
+      <MemberAIToolBudgetAction teamId="demo" userId="alice" onOpen={vi.fn()} />
+      <MemberAIToolBudgets teamId="demo" userId="alice" memberName="Alice" onClose={vi.fn()} />
+    </>,
+  );
+
+  expect(await screen.findByText("$0.23 in tool spend", { exact: false })).toBeInTheDocument();
+  expect(screen.getByText("· 1 at limit")).toBeInTheDocument();
+  expect(screen.getByText("· 1 near limit")).toBeInTheDocument();
+  expect(screen.getByRole("meter", { name: "Claude Code" })).toHaveAttribute("aria-valuetext", "$0.15 of $0.135");
+  const link = screen.getByRole("link", { name: "View Claude Code usage for this member" });
+  const url = new URL(link.getAttribute("href") ?? "", "http://localhost");
+  const scope = {
+    view: "team",
+    team: "demo",
+    client: "claude-code",
+    client_team: "demo",
+    client_user: "alice",
+  };
+  expect(Object.fromEntries(url.searchParams)).toEqual(scope);
+
+  fireEvent.click(screen.getByRole("button", { name: "Edit Claude Code limit" }));
+  fireEvent.change(screen.getByRole("spinbutton", { name: "Claude Code limit (USD)" }), { target: { value: "0.2" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save Claude Code limit" }));
+  expect(await screen.findByText("$0.15 of $0.20")).toBeInTheDocument();
+  expect(screen.queryByText("· 1 at limit")).not.toBeInTheDocument();
 });
