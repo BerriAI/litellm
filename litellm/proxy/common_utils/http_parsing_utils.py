@@ -228,29 +228,21 @@ def _may_hold_an_integer_orjson_rounds(body: bytes) -> bool:
     return _INTEGER_ABOVE_ORJSON_RANGE in mask or _INTEGER_BELOW_ORJSON_RANGE in mask
 
 
-def _decode_json(body: bytes) -> object:
+def _decode_json_object(body: bytes) -> Mapping[str, object]:
     """Only a body that may hold an integer ``orjson`` rounds is decoded a second time, by the exact stdlib parser."""
-    decoded: Final[object] = orjson.loads(body)
+    decoded: Final = _JSON_REQUEST_BODY.validate_python(orjson.loads(body))
     if not _may_hold_an_integer_orjson_rounds(body):
         return decoded
     try:
-        exact: Final[object] = json.loads(body)
+        return _JSON_REQUEST_BODY.validate_python(json.loads(body))
     except (ValueError, RecursionError):
         return decoded
-    return exact
-
-
-def _encode_json(body: Mapping[str, object]) -> bytes:
-    try:
-        return orjson.dumps(body)
-    except orjson.JSONEncodeError:
-        return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def _parse_binary_body(body: bytes) -> dict[str, object]:
     """JSON sent under a binary content type still parses; real binary (protobuf) carries no params -> {}."""
     try:
-        return dict(_JSON_REQUEST_BODY.validate_python(_decode_json(body)))
+        return dict(_decode_json_object(body))
     except (orjson.JSONDecodeError, ValidationError):
         pass
     return {}
@@ -394,7 +386,7 @@ async def read_request_body(request: Request | None) -> dict:
                 parsed_body = {}
             else:
                 try:
-                    parsed_body = dict(_JSON_REQUEST_BODY.validate_python(_decode_json(body)))
+                    parsed_body = dict(_decode_json_object(body))
                 except orjson.JSONDecodeError as e:
                     # The surrogate-repair fallback below runs two full-body re.sub
                     # passes, which block the event loop on multi-MB malformed bodies.
@@ -588,7 +580,11 @@ def rewrite_request_model(
     )
     safe_set_request_parsed_body(request=request, parsed_body=body)
     request._json = body  # pyright: ignore[reportPrivateUsage]  # Starlette JSON cache
-    request._body = _encode_json(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+    try:
+        request._body = orjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+    except orjson.JSONEncodeError:
+        exact_body: Final = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        request._body = exact_body  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
 
 
 def safe_get_request_headers(request: Request | None) -> dict:
