@@ -8,6 +8,7 @@ pass/fail actions (allow, block, next, modify_response) and data forwarding.
 import copy
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeVar, cast
 
@@ -19,6 +20,7 @@ from litellm.constants import LOGS_GUARDRAIL_INFORMATION_MARKER
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
+    observe_guardrail_evaluations,
 )
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.litellm_core_utils.core_helpers import (
@@ -431,6 +433,7 @@ class PipelineExecutor:
         streaming_chunks: list[object] | None = None,  # mutable-ok: shared buffered-stream chunks, read per step
         endpoint_translation: "BaseTranslation | None" = None,
         stream_already_sent: bool = False,
+        on_copied_raw_evaluations: Callable[[tuple[StandardLoggingGuardrailInformation, ...]], None] | None = None,
     ) -> PipelineExecutionResult:
         """
         Execute pipeline steps sequentially with conditional actions.
@@ -487,6 +490,7 @@ class PipelineExecutor:
                 streaming_chunks=streaming_chunks,
                 endpoint_translation=endpoint_translation,
                 stream_already_sent=stream_already_sent,
+                on_copied_raw_evaluations=on_copied_raw_evaluations,
             )
 
             duration = time.perf_counter() - start_time
@@ -632,6 +636,7 @@ class PipelineExecutor:
         streaming_chunks: list[object] | None = None,  # mutable-ok: shared buffered-stream chunks, read per step
         endpoint_translation: "BaseTranslation | None" = None,
         stream_already_sent: bool = False,
+        on_copied_raw_evaluations: Callable[[tuple[StandardLoggingGuardrailInformation, ...]], None] | None = None,
     ) -> tuple[
         Literal["pass", "fail", "error", "skip"],
         dict[str, object] | None,
@@ -661,6 +666,11 @@ class PipelineExecutor:
 
         hook_input, scans_raw_request = _prepare_hook_input(step, callback, data, raw_request_snapshot)
         snapshot_entries_before: Final = len(recorded_guardrail_information(hook_input))
+        evaluations: tuple[StandardLoggingGuardrailInformation, ...] = ()  # rebind-ok: capture copied verdicts
+
+        def record(evaluation: StandardLoggingGuardrailInformation) -> None:
+            nonlocal evaluations
+            evaluations += (evaluation,)  # rebind-ok: each guardrail verdict is counted
 
         # Use unified_guardrail path if callback implements apply_guardrail
         target: CustomLogger = callback
@@ -671,7 +681,11 @@ class PipelineExecutor:
 
         try:
             if mode == "pre_call":
-                response = await _run_pre_call_hook(target, callback, data, hook_input, user_api_key_dict, call_type)
+                observe: Final = hook_input is not data and on_copied_raw_evaluations is not None
+                with observe_guardrail_evaluations(record) if observe else nullcontext():
+                    response = await _run_pre_call_hook(
+                        target, callback, data, hook_input, user_api_key_dict, call_type
+                    )
             elif mode == "post_call" and streaming_chunks is not None:
                 if endpoint_translation is None:
                     return (
@@ -733,10 +747,10 @@ class PipelineExecutor:
                 return ("error", None, str(e), e)
         finally:
             if hook_input is not data:
-                _append_guardrail_information(
-                    request_data=data,
-                    entries=recorded_guardrail_information(hook_input)[snapshot_entries_before:],
-                )
+                attached: Final = recorded_guardrail_information(hook_input)[snapshot_entries_before:]
+                _append_guardrail_information(request_data=data, entries=attached)
+                if evaluations and on_copied_raw_evaluations is not None:
+                    on_copied_raw_evaluations(merge_guardrail_evaluation_copies(attached, evaluations)[len(attached) :])
 
     @staticmethod
     def supports_unified_execution(callback: CustomGuardrail) -> bool:
@@ -811,10 +825,21 @@ def _restore_request_guardrails(
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
 
 
-def recorded_guardrail_information(source: Mapping[str, object]) -> list[StandardLoggingGuardrailInformation]:
+def recorded_guardrail_information(source: Mapping[str, object]) -> Sequence[StandardLoggingGuardrailInformation]:
     bucket: Final = source.get(get_metadata_variable_name_from_kwargs(source))
     recorded: Final = bucket.get(_GUARDRAIL_INFORMATION_KEY) if isinstance(bucket, dict) else None
-    return recorded if isinstance(recorded, list) else []
+    return recorded if isinstance(recorded, (list, tuple)) else ()
+
+
+def merge_guardrail_evaluation_copies(
+    original: Sequence[StandardLoggingGuardrailInformation],
+    copy: Sequence[StandardLoggingGuardrailInformation],
+) -> tuple[StandardLoggingGuardrailInformation, ...]:
+    # A copy can repeat evaluations from the original. Preserve their multiplicity.
+    return (
+        *original,
+        *(entry for index, entry in enumerate(copy) if copy[: index + 1].count(entry) > original.count(entry)),
+    )
 
 
 def _append_guardrail_information(

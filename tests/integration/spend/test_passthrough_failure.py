@@ -66,6 +66,7 @@ def test_config_pass_through_endpoint_failure_writes_a_spend_row(gateway: Gatewa
         ("split-post-call", 2),
         ("raw-pre-call", 1),
         ("copied-http-pre-call", 1),
+        ("copied-http-pre-call-tuple", 1),
         ("copied-raw-pre-call", 1),
         ("split-raw-pre-call", 2),
         ("repeated-copied-raw-pre-call", 2),
@@ -95,6 +96,8 @@ class BlockingGuardrail(CustomGuardrail):
             assert data["metadata"]["rewritten"]
         if data["search"] == "copied-http-pre-call":
             self.block_copied_request_with_http_error(data)
+        if data["search"] == "copied-http-pre-call-tuple":
+            self.block_with_tuple_metadata(data)
         if data["search"] == "split-raw-pre-call":
             copy = {**data, "metadata": deepcopy(data["metadata"])}
             self.record_block(data)
@@ -123,6 +126,17 @@ class BlockingGuardrail(CustomGuardrail):
 
     def block_copied_request_with_http_error(self, data):
         self.record_block({**data, "metadata": deepcopy(data["metadata"])})
+        raise HTTPException(status_code=400, detail="Response blocked by policy.")
+
+    def block_with_tuple_metadata(self, data):
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={},
+            request_data={**data, "metadata": deepcopy(data["metadata"])},
+            guardrail_status="success",
+        )
+        data["metadata"]["standard_logging_guardrail_information"] = (
+            {"guardrail_name": self.guardrail_name, "guardrail_status": "guardrail_intervened"},
+        )
         raise HTTPException(status_code=400, detail="Response blocked by policy.")
 
     def block(self, data):
@@ -193,10 +207,12 @@ class BlockingGuardrail(CustomGuardrail):
                 seconds=35,
                 return_last_on_timeout=True,
             )
+            expected_passes: Final = int(scenario == "copied-http-pre-call-tuple")
+            expected_evaluations: Final = expected_blocks + expected_passes
             assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (
+                expected_evaluations,
                 expected_blocks,
-                expected_blocks,
-                0,
+                round(100 * expected_passes / expected_evaluations, 1),
             ), overview
             failure_rows: Final = read_rows(
                 'SELECT status FROM "LiteLLM_SpendLogs" WHERE request_id = %s',

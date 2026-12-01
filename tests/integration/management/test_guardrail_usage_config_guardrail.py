@@ -300,6 +300,81 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
             assert indexed["total"] == (0 if disable_error_logs else 1), indexed
 
 
+def test_copied_raw_policy_pipeline_blocks_are_counted_without_failure_logs(gateway: Gateway, tmp_path: Path) -> None:
+    (tmp_path / "pipeline_filter.py").write_text(
+        """
+from fastapi import HTTPException
+from litellm.integrations.custom_guardrail import CustomGuardrail
+
+
+class PipelineFilter(CustomGuardrail):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        prompt = data["messages"][0]["content"]
+        verdict_data = {**data, "metadata": dict(data["metadata"])} if prompt == "copied" else data
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={"action": "BLOCK"},
+            request_data=verdict_data,
+            guardrail_status="guardrail_intervened",
+        )
+        raise HTTPException(status_code=400, detail="blocked by pipeline filter")
+"""
+    )
+    model: Final = "raw-pipeline-model"
+    guardrail: Final = "raw-pipeline-filter"
+    policy: Final = "raw-pipeline-policy"
+    today: Final = datetime.now(timezone.utc).date()
+    window: Final = {"start_date": today.isoformat(), "end_date": today.isoformat()}
+    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config["general_settings"]["disable_error_logs"] = True
+    config["guardrails"] = [
+        {
+            "guardrail_name": guardrail,
+            "litellm_params": {
+                "guardrail": "pipeline_filter.PipelineFilter",
+                "mode": "pre_call",
+                "scan_raw_request": True,
+            },
+        }
+    ]
+    config["policies"] = {
+        policy: {
+            "guardrails": {"add": [guardrail]},
+            "pipeline": {"mode": "pre_call", "steps": [{"guardrail": guardrail}]},
+        }
+    }
+    config["policy_attachments"] = [{"policy": policy, "models": [model]}]
+    with wire_server(lambda _: Reply(status=500)) as upstream:
+        config["model_list"] = [
+            {
+                "model_name": model,
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_base": f"{upstream.url}/v1",
+                    "api_key": "synthetic-model-key",
+                },
+            }
+        ]
+        path: Final = tmp_path / "pipeline.yaml"
+        path.write_text(yaml.safe_dump(config))
+        with owned_proxy(gateway, tmp_path, {}, config=path, state=OwnedState.PRIVATE) as proxy:
+            for prompt in ("in-place", "copied"):
+                result: Final = proxy.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": model, "messages": [{"role": "user", "content": prompt}]},
+                )
+                assert result.status_code == 400 and "blocked by pipeline filter" in result.text, result.text
+            overview: Final = eventually(
+                lambda: proxy.get("/guardrails/usage/overview", window),
+                lambda body: body["totalBlocked"] == 2,
+                seconds=35,
+                return_last_on_timeout=True,
+            )
+            assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (2, 2, 0), overview
+            assert upstream.drain() == ()
+            assert proxy.rows('SELECT request_id FROM "LiteLLM_SpendLogs" WHERE model_group = %s', (model,)) == []
+
+
 def test_guardrail_rejections_before_provider_routing_count_without_failure_logs(
     gateway: Gateway, tmp_path: Path
 ) -> None:

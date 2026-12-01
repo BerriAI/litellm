@@ -348,6 +348,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.policy_engine.pipeline_executor import (
     PipelineExecutor,
+    merge_guardrail_evaluation_copies,
     pipeline_step_is_detect_only,
     recorded_guardrail_information,
 )
@@ -2109,17 +2110,6 @@ async def _queue_guardrail_evaluations(entries: object, start_time: datetime) ->
         verbose_proxy_logger.warning("Skipped malformed guardrail evaluations for the Guardrails Monitor")
 
 
-def merge_guardrail_evaluation_copies(
-    original: Sequence[StandardLoggingGuardrailInformation],
-    copy: Sequence[StandardLoggingGuardrailInformation],
-) -> tuple[StandardLoggingGuardrailInformation, ...]:
-    # The exception can carry a deep copy of the same list. Preserve repeated evaluations.
-    return (
-        *original,
-        *(entry for index, entry in enumerate(copy) if copy[: index + 1].count(entry) > original.count(entry)),
-    )
-
-
 async def queue_suppressed_failure_guardrail_metrics(
     request: Mapping[str, object],
     start_time: datetime,
@@ -2415,6 +2405,9 @@ class _PreCallRun:
     parallel: list[tuple[CustomGuardrail, list[object]]] = field(  # mutable-ok: parallel results in list order
         default_factory=list
     )
+
+    def add_raw_guardrail_evaluations(self, evaluations: tuple[StandardLoggingGuardrailInformation, ...]) -> None:
+        self.raw_guardrail_evaluations += evaluations
 
     def capture_raw_guardrail_evaluations(
         self,
@@ -3695,6 +3688,7 @@ class ProxyLogging:
         event_hook: str,
         raw_request_snapshot: dict[str, object] | None = None,  # mutable-ok: same request-payload shape as data
         response: LLMResponseTypes | None = None,
+        on_copied_raw_evaluations: Callable[[tuple[StandardLoggingGuardrailInformation, ...]], None] | None = None,
     ) -> tuple[dict, LLMResponseTypes | None]:  # mutable-ok: returns the request-payload dict onward
         """
         Execute guardrail pipelines if any are configured for this request.
@@ -3733,6 +3727,7 @@ class ProxyLogging:
                 call_type=call_type,
                 policy_name=policy_name,
                 raw_request_snapshot=raw_request_snapshot,
+                on_copied_raw_evaluations=on_copied_raw_evaluations,
             )
 
             steps_that_ran = steps_that_ran | _steps_that_ran(result)
@@ -4040,6 +4035,7 @@ class ProxyLogging:
                     call_type=run.call_type,
                     event_hook="pre_call",
                     raw_request_snapshot=run.raw_request_snapshot,
+                    on_copied_raw_evaluations=run.add_raw_guardrail_evaluations,
                 )
             if not run.skip_guardrails and run.latest is not None:
                 run.pipeline_managed = pipeline_managed_guardrail_names(run.latest, "pre_call")

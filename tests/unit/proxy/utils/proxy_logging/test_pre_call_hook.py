@@ -708,7 +708,7 @@ async def test_scan_raw_request_snapshot_taken_before_pipelines(
     scan_raw_request blocker still sees the pre-pipeline raw content.
     """
 
-    async def fake_pipelines(self, data, user_api_key_dict, call_type, event_hook, raw_request_snapshot=None):
+    async def fake_pipelines(self, data, user_api_key_dict, call_type, event_hook, raw_request_snapshot=None, **kwargs):
         for msg in data.get("messages", []):
             if "SECRET" in msg.get("content", ""):
                 msg["content"] = msg["content"].replace("SECRET", "[REDACTED]")

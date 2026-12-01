@@ -178,7 +178,10 @@ from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     VectorStorePassthroughPlan,
     send_with_vector_store_fallbacks,
 )
-from litellm.proxy.policy_engine.pipeline_executor import recorded_guardrail_information
+from litellm.proxy.policy_engine.pipeline_executor import (
+    merge_guardrail_evaluation_copies,
+    recorded_guardrail_information,
+)
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.route_priority import (
@@ -188,7 +191,6 @@ from litellm.proxy.route_priority import (
 )
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
 from litellm.proxy.utils import (
-    merge_guardrail_evaluation_copies,
     normalize_route_for_root_path,
     queue_suppressed_failure_guardrail_metrics,
 )
