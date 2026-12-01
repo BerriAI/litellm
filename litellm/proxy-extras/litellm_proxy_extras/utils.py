@@ -7,10 +7,8 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 from litellm_proxy_extras import sql_migrations
 from litellm_proxy_extras._logging import logger
@@ -19,7 +17,6 @@ from litellm_proxy_extras.migration_connection import ClientIdentityError, libpq
 from litellm_proxy_extras.migration_lock import (
     MigrationConnectionError,
     MissingDatabase,
-    held_migration_lock,
     missing_database,
 )
 from litellm_proxy_extras.migration_policy import newer_than_build
@@ -28,15 +25,6 @@ from litellm_proxy_extras.prisma_toolchain import (
     prisma_command_timeout,
     prisma_migrate_deploy_timeout,
 )
-from litellm_proxy_extras.replica_identity import (
-    REPLICA_IDENTITY_FULL_ENV_VAR,
-    apply_replica_identity_full,
-)
-from litellm_proxy_extras.request_log_indexes import EntriesReport, ensure_request_log_indexes
-
-if TYPE_CHECKING:
-    import psycopg
-    import psycopg.sql
 
 
 def str_to_bool(value: str | None) -> bool:
@@ -73,30 +61,8 @@ def removed_migration_setting(*, db_push: bool, legacy_resolver: bool) -> str | 
     return None
 
 
-INDEX_REPAIR_ADVISORY_LOCK_KEY: Final = int.from_bytes(b"litellm", "big")
-_TRANSIENT_INDEX_SUFFIX_RE: Final = re.compile(r"_cc(?:new|old)\d*$")
-_INVALID_LITELLM_INDEXES_SQL: Final = (
-    "SELECT n.nspname, c.relname, pg_size_pretty(pg_table_size(t.oid)) "
-    "FROM pg_index i "
-    "JOIN pg_class c ON c.oid = i.indexrelid "
-    "JOIN pg_class t ON t.oid = i.indrelid "
-    "JOIN pg_namespace n ON n.oid = t.relnamespace "
-    "WHERE NOT i.indisvalid "
-    "  AND c.relkind = 'i' "
-    "  AND n.nspname = %s "
-    "  AND t.relname LIKE %s "
-    "  AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid) "
-    "ORDER BY c.relname"
-)
-
-
-@dataclass(frozen=True, slots=True)
-class _InvalidIndex:
-    schema: str
-    name: str
-    table_size: str
-
-
+REPLICA_IDENTITY_FULL_ENV_VAR: Final = "LITELLM_SET_REPLICA_IDENTITY_FULL"
+INDEX_REPAIR_LOCK_TIMEOUT_SECONDS: Final = 30.0
 MAX_MIGRATE_DEPLOY_ATTEMPTS = 4
 
 
@@ -165,24 +131,6 @@ class ProxyExtrasDBManager:
         migration_paths = glob.glob(f"{migrations_dir}/migrations/*/migration.sql")
         logger.info(f"Found {len(migration_paths)} migrations at {migrations_dir}")
         return [Path(p).parent.name for p in migration_paths]
-
-    @staticmethod
-    def _execute_in_schema(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, script: str) -> None:
-        from psycopg import sql
-
-        connection.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(schema)))
-        connection.execute("SELECT set_config('statement_timeout', %s, true)", (f"{prisma_command_timeout()}s",))
-        connection.execute(script.encode("utf-8"))
-
-    @staticmethod
-    def _execute_schema_sql(script: str) -> None:
-        import psycopg
-
-        with (
-            ProxyExtrasDBManager._migration_target() as (url, schema),
-            psycopg.connect(url, connect_timeout=10, client_encoding="utf8") as connection,
-        ):
-            ProxyExtrasDBManager._execute_in_schema(connection, schema, script)
 
     @staticmethod
     def _prisma_schema_param(url: str) -> str | None:
@@ -263,128 +211,21 @@ class ProxyExtrasDBManager:
         )
 
     @staticmethod
-    def _invalid_litellm_indexes(
-        conn: "psycopg.Connection[tuple[str, str, str]]", schema: str
-    ) -> tuple[_InvalidIndex, ...]:
-        rows: Final = conn.execute(_INVALID_LITELLM_INDEXES_SQL, (schema, "LiteLLM\\_%")).fetchall()
-        return tuple(_InvalidIndex(*row) for row in rows)
-
-    @staticmethod
-    def _index_repair(index: _InvalidIndex) -> tuple["psycopg.sql.Composed", str]:
-        from psycopg import sql
-
-        target: Final = sql.Identifier(index.schema, index.name)
-        if _TRANSIENT_INDEX_SUFFIX_RE.search(index.name):
-            return sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(target), "Dropped leftover"
-        return sql.SQL("REINDEX INDEX CONCURRENTLY {}").format(target), "Rebuilt"
-
-    @staticmethod
-    def _repair_index(conn: "psycopg.Connection[tuple[str, str, str]]", index: _InvalidIndex) -> None:
-        import psycopg
-
-        statement, action = ProxyExtrasDBManager._index_repair(index)
-        try:
-            conn.execute(statement)
-        except psycopg.Error as e:
-            logger.warning(
-                "Could not repair invalid index %s.%s, will retry on the next database setup run. "
-                "If this keeps happening, run `%s` by hand as the index owner. Error: %s",
-                index.schema,
-                index.name,
-                statement.as_string(conn),
-                e,
-            )
-            return
-        logger.info("%s invalid index %s.%s", action, index.schema, index.name)
-
-    @staticmethod
-    def repair_invalid_indexes(
-        lock_timeout: str = "30s",
-        repair: "Callable[[psycopg.Connection[tuple[str, str, str]], _InvalidIndex], None] | None" = None,
-    ) -> bool:
-        """Rebuild LiteLLM indexes an interrupted CREATE INDEX CONCURRENTLY left
-        INVALID (a migration deadlock between replicas is the usual cause; the
-        retried migration skips them because of IF NOT EXISTS). Never raises:
-        returns True when no invalid index remains, False when the repair was
-        skipped or failed and will be retried on the next database setup run. Looks in the
-        schema DATABASE_URL names, the only URL Prisma migrates through, but
-        connects over DIRECT_URL when set: the session settings, the advisory
-        lock and REINDEX CONCURRENTLY all need one server session, which a
-        transaction pooler does not give. Each rebuild holds the migration
-        coordinator lock on its own, like the migration job's index build, so a resolver
-        booting on another replica waits for one index at most."""
-        prisma_url: Final = os.getenv("DATABASE_URL")
-        if not prisma_url:
+    def repair_invalid_indexes(lock_timeout: float = INDEX_REPAIR_LOCK_TIMEOUT_SECONDS) -> bool:
+        """Rebuild LiteLLM indexes an interrupted CREATE INDEX CONCURRENTLY left INVALID, in the schema
+        DATABASE_URL names, over DIRECT_URL when set. Never raises: True when no invalid index remains, False
+        when the repair was skipped or failed and will be retried on the next database setup run."""
+        if not os.getenv("DATABASE_URL"):
             return False
-
+        database_url, direct_url = ProxyExtrasDBManager._engine_urls()
         try:
-            import psycopg
-            from psycopg import sql
-        except ImportError:
-            logger.warning(
-                "psycopg is not installed; skipping the invalid index check. "
-                "Install the litellm[extra_proxy] extra, which includes psycopg."
-            )
-            return False
-
-        try:
-            with (
-                ProxyExtrasDBManager._migration_target() as (url, schema),
-                psycopg.connect(url, connect_timeout=10, autocommit=True, client_encoding="utf8") as conn,
-            ):
-                conn.execute("SET statement_timeout = 0")
-                conn.execute(sql.SQL("SET lock_timeout = {}").format(sql.Literal(lock_timeout)))
-                found: Final = ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
-                if not found:
-                    return True
-                logger.warning(
-                    "Found %d invalid index(es) left by an interrupted CREATE INDEX CONCURRENTLY, rebuilding: %s",
-                    len(found),
-                    ", ".join(f"{index.name} (table size {index.table_size})" for index in found),
-                )
-                lock_row: Final = conn.execute(
-                    "SELECT pg_try_advisory_lock(%s)", (INDEX_REPAIR_ADVISORY_LOCK_KEY,)
-                ).fetchone()
-                if lock_row is None or not lock_row[0]:
-                    logger.info("Another replica is already rebuilding the invalid indexes, skipping")
-                    return False
-                repair_one: Final = repair or ProxyExtrasDBManager._repair_index
-                repaired: Final = all(
-                    ProxyExtrasDBManager._repair_under_migration_lock(conn, schema, index, repair_one)
-                    for index in found
-                )
-                if not repaired:
-                    return False
-                remaining: Final = ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
-        except (psycopg.Error, ClientIdentityError) as e:
+            return sql_migrations.repair_invalid_indexes(database_url, direct_url, lock_timeout)
+        except (RuntimeError, OSError, ValueError) as exc:
             logger.warning(
                 "Could not check for invalid indexes, will retry on the next database setup run. Error: %s",
-                _redact_credentials(str(e)),
+                _redact_credentials(str(exc)),
             )
             return False
-        return not remaining
-
-    @staticmethod
-    def _repair_under_migration_lock(
-        conn: "psycopg.Connection[tuple[str, str, str]]",
-        schema: str,
-        index: _InvalidIndex,
-        repair: "Callable[[psycopg.Connection[tuple[str, str, str]], _InvalidIndex], None]",
-    ) -> bool:
-        """Rebuild one index under the migration coordinator lock, skipping it when a
-        migration job finished or dropped it in the meantime. False when another process
-        holds the lock, so the check waits for the next database setup run."""
-        with held_migration_lock(conn) as held:
-            if not held:
-                logger.info(
-                    "Another process is building indexes under the migration lock, leaving the "
-                    "invalid index check to the next database setup run"
-                )
-                return False
-            still_invalid: Final = ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
-            if any(found.schema == index.schema and found.name == index.name for found in still_invalid):
-                repair(conn, index)
-            return True
 
     @staticmethod
     def _migrate() -> bool:
@@ -530,14 +371,23 @@ class ProxyExtrasDBManager:
         """
         if not str_to_bool(os.getenv(REPLICA_IDENTITY_FULL_ENV_VAR)):
             return False
-        return apply_replica_identity_full(ProxyExtrasDBManager._execute_schema_sql)
+        database_url, direct_url = ProxyExtrasDBManager._engine_urls()
+        try:
+            return sql_migrations.apply_replica_identity_full(database_url, direct_url, prisma_command_timeout())
+        except (RuntimeError, OSError, ValueError) as exc:
+            logger.error(
+                "Failed to set REPLICA IDENTITY FULL. Check the migration user's table ownership and database "
+                "connection. %s",
+                _redact_credentials(str(exc)),
+            )
+            return False
 
     @staticmethod
     def setup_database() -> bool:
         """Apply the packaged SQL migrations with the Rust migration engine, then repair indexes an interrupted
         concurrent build left invalid and re-assert REPLICA IDENTITY FULL when requested.
 
-        The request-log indexes in `REQUEST_LOG_INDEXES` are not built here: the migration job builds them through
+        The request-log indexes are not built here: the migration job builds them through
         `run_migration_job`, and a serving proxy that ran the migrations itself starts them through
         `start_request_log_index_build` once it is ready to serve."""
         ProxyExtrasDBManager._migrate()
@@ -565,22 +415,20 @@ class ProxyExtrasDBManager:
             return (False, _redact_credentials(str(exc)))
 
     @staticmethod
-    def build_request_log_indexes(
-        build: Callable[[str, str, EntriesReport], bool] = ensure_request_log_indexes,
-    ) -> bool:
-        """Build the indexes in `REQUEST_LOG_INDEXES` on the writer, in the schema the
-        migrations target. Idempotent and never raises; False when an index is still
-        missing or invalid, so the migration job reports it and gets rerun instead of
-        leaving the table unindexed until the next deploy."""
+    def build_request_log_indexes() -> bool:
+        """Build the request-log indexes on the writer, in the schema the migrations target. Idempotent and never
+        raises; False when an index is still missing or invalid, so the migration job reports it and gets rerun
+        instead of leaving the table unindexed until the next deploy."""
         if not os.environ.get("DATABASE_URL"):
             return True
         database_url, direct_url = ProxyExtrasDBManager._engine_urls()
-        entries_report: Final = partial(sql_migrations.index_entries_report, database_url, direct_url)
         try:
-            with ProxyExtrasDBManager._migration_target() as (url, schema):
-                return build(url, schema, entries_report)
-        except ClientIdentityError as exc:
-            logger.warning("Could not build request log indexes: %s", _redact_credentials(str(exc)))
+            return sql_migrations.build_request_log_indexes(database_url, direct_url)
+        except (RuntimeError, OSError, ValueError) as exc:
+            logger.warning(
+                "Could not build the request-log indexes, leaving them for the next index build: %s",
+                _redact_credentials(str(exc)),
+            )
             return False
 
     @staticmethod

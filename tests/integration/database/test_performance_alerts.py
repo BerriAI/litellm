@@ -10,7 +10,7 @@ from typing import Final
 import psycopg
 import pytest
 import pytest_asyncio
-from litellm_proxy_extras.request_log_indexes import ensure_request_log_indexes
+from litellm_proxy_extras import sql_migrations
 from psycopg import sql
 
 from litellm.models.alert import AlertDetection, DeprecationEvidence, PromptCacheEvidence
@@ -188,7 +188,7 @@ async def test_enterprise_thresholds_persist_and_change_detection_but_free_uses_
 async def test_a_full_sweep_saves_one_alert_per_real_change_and_nothing_for_normal_or_new_usage(
     fixture: Fixture,
 ) -> None:
-    assert ensure_request_log_indexes(os.environ["DATABASE_URL"], "public")
+    assert sql_migrations.build_request_log_indexes(os.environ["DATABASE_URL"], None)
     p: Final = fixture.prefix
     _seed("team", f"{p}-team-spike", Day(spend=10.0), Day(spend=100.0))
     _seed("team", f"{p}-team-steady", STEADY, STEADY)

@@ -28,122 +28,6 @@ _MIGRATIONS_DIR = os.path.abspath(
 )
 
 
-def test_coordination_failure_does_not_misclassify_fatal_password_as_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import psycopg
-    from litellm_proxy_extras.migration_lock import _coordination_failure
-
-    database_url: Final = "postgresql://u:FATAL@127.0.0.1:5432/db"
-    monkeypatch.setenv("DATABASE_URL", database_url)
-    error: Final = psycopg.OperationalError(
-        'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
-        'FATAL:  password authentication failed for user "u"'
-    )
-
-    result: Final = _coordination_failure(database_url, error, connecting=True)
-
-    assert result.startswith("Lost or could not establish v2 migration coordination with the database: ")
-    assert "P1001" not in result
-
-
-@pytest.mark.parametrize(
-    ("message", "detail"),
-    [
-        (
-            'connection failed: connection to server at "127.0.0.1", port 5432 failed: SSL error: '
-            "certificate verify failed",
-            "certificate verify failed",
-        ),
-        (
-            'connection failed: connection to server at "127.0.0.1", port 5432 failed: server certificate '
-            'for "db.internal" does not match host name "127.0.0.1"',
-            "does not match host name",
-        ),
-        (
-            'connection failed: connection to server at "127.0.0.1", port 5432 failed: server does not support '
-            "SSL, but SSL was required",
-            "SSL was required",
-        ),
-    ],
-)
-def test_coordination_failure_does_not_label_tls_failures_as_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
-    message: str,
-    detail: str,
-) -> None:
-    import psycopg
-    from litellm_proxy_extras.migration_lock import _coordination_failure
-
-    database_url: Final = "postgresql://u:pw@127.0.0.1:5432/db"
-    monkeypatch.setenv("DATABASE_URL", database_url)
-    error: Final = psycopg.OperationalError(message)
-
-    result: Final = _coordination_failure(database_url, error, connecting=True)
-
-    assert result.startswith("Lost or could not establish v2 migration coordination with the database: ")
-    assert "P1001" not in result
-    assert detail in result
-
-
-@pytest.mark.parametrize(
-    ("database_url", "message", "host"),
-    [
-        (
-            "postgresql://u:pw@certificate-db.internal:5432/db",
-            'connection failed: connection to server at "certificate-db.internal" (10.0.0.5), port 5432 failed: '
-            "Connection refused",
-            "certificate-db.internal",
-        ),
-        (
-            "postgresql://u:pw@SSL-primary:5432/db",
-            'connection failed: connection to server at "SSL-primary" (10.0.0.6), port 5432 failed: '
-            "Connection refused",
-            "ssl-primary",
-        ),
-        (
-            "postgresql://u:pw@certificate-db.invalid:5432/db",
-            "connection failed: failed to resolve host 'certificate-db.invalid': [Errno -2] "
-            "Name or service not known",
-            "certificate-db.invalid",
-        ),
-    ],
-)
-def test_coordination_failure_labels_unreachable_hosts_named_like_tls_markers(
-    monkeypatch: pytest.MonkeyPatch,
-    database_url: str,
-    message: str,
-    host: str,
-) -> None:
-    import psycopg
-    from litellm_proxy_extras.migration_lock import _coordination_failure
-
-    monkeypatch.setenv("DATABASE_URL", database_url)
-    error: Final = psycopg.OperationalError(message)
-
-    result: Final = _coordination_failure(database_url, error, connecting=True)
-
-    assert f"P1001: Can't reach database server at `{host}:5432`" in result
-
-
-def test_coordination_failure_labels_connection_refused_as_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import psycopg
-    from litellm_proxy_extras.migration_lock import _coordination_failure
-
-    database_url: Final = "postgresql://u:pw@127.0.0.1:5432/db"
-    monkeypatch.setenv("DATABASE_URL", database_url)
-    error: Final = psycopg.OperationalError(
-        'connection failed: connection to server at "127.0.0.1", port 5432 failed: Connection refused'
-    )
-
-    result: Final = _coordination_failure(database_url, error, connecting=True)
-
-    assert result.startswith("Lost or could not establish v2 migration coordination with the database: ")
-    assert "P1001: Can't reach database server at `127.0.0.1:5432`" in result
-
-
 def test_custom_prisma_dir(monkeypatch):
     import tempfile
 
@@ -868,49 +752,10 @@ class TestStripPrismaQueryParams:
         )
 
 
-class TestBuildRequestLogIndexes:
-    """The migration job hands the index build the direct database URL and the schema
-    the migrations target, waits for it, and reports its result."""
+def test_without_a_database_url_the_request_log_index_build_has_nothing_to_do(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
 
-    @pytest.fixture
-    def builds(self):
-        return []
-
-    @pytest.fixture
-    def build(self, builds):
-        def record(database_url: str, schema: str, entries_report: object) -> bool:
-            builds.append((database_url, schema))
-            return True
-
-        return record
-
-    def test_the_build_gets_the_direct_url_without_prisma_params_and_the_prisma_schema(self, monkeypatch, builds, build):
-        monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@pooler:6543/db?schema=tenant&pgbouncer=true")
-        monkeypatch.setenv("DIRECT_URL", "postgresql://u:p@primary:5432/db?connection_limit=1")
-
-        assert ProxyExtrasDBManager.build_request_log_indexes(build=build) is True
-
-        assert builds == [("postgresql://u:p@primary:5432/db", "tenant")]
-
-    def test_the_build_defaults_to_the_database_url_and_the_public_schema(self, monkeypatch, builds, build):
-        monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@primary:5432/db")
-        monkeypatch.delenv("DIRECT_URL", raising=False)
-
-        assert ProxyExtrasDBManager.build_request_log_indexes(build=build) is True
-
-        assert builds == [("postgresql://u:p@primary:5432/db", "public")]
-
-    def test_a_build_that_leaves_indexes_missing_is_reported_so_the_job_reruns(self, monkeypatch):
-        monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@primary:5432/db")
-
-        assert ProxyExtrasDBManager.build_request_log_indexes(build=lambda url, schema, entries_report: False) is False
-
-    def test_without_a_database_url_nothing_is_built(self, monkeypatch, builds, build):
-        monkeypatch.delenv("DATABASE_URL", raising=False)
-
-        assert ProxyExtrasDBManager.build_request_log_indexes(build=build) is True
-
-        assert builds == []
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
 
 
 class TestStartRequestLogIndexBuild:
