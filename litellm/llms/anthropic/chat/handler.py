@@ -415,20 +415,21 @@ def _request_the_target_accepts(
     return request if without_unsigned_thinking is None else without_unsigned_thinking
 
 
+_REQUEST_REJECTION_STATUSES: Final = frozenset({400, 422})
+
+
 def _repaired_request(
     request: Mapping[str, object], error: AnthropicError, target: _RequestTarget
 ) -> Mapping[str, object] | None:
-    if error.status_code != 400:
+    if error.status_code not in _REQUEST_REJECTION_STATUSES:
         return None
     error_text: Final = str(error)
     if is_anthropic_tool_use_id_pattern_error(error_text):
         return _with_messages(request, messages_with_renamed_tool_use_ids(request.get("messages")))
-    if not is_anthropic_invalid_thinking_block_error(error_text):
-        return None
     without_unsigned_thinking: Final = _with_messages(
         request, messages_without_unsignable_thinking(request.get("messages"))
     )
-    if without_unsigned_thinking is not None:
+    if without_unsigned_thinking is not None and is_anthropic_invalid_thinking_block_error(error_text):
         _remember_unsigned_thinking_rejection(target)
     return without_unsigned_thinking
 
