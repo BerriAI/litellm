@@ -320,6 +320,7 @@ async def _check_duplicate_user_field(
     *,
     case_insensitive: bool = False,
     label: str | None = None,
+    exclude_user_id: str | None = None,
 ) -> None:
     """
     Helper function to check if a field already exists in the user table.
@@ -330,6 +331,8 @@ async def _check_duplicate_user_field(
         prisma_client (Any): Database client instance.
         case_insensitive (bool): Whether to use case-insensitive comparison.
         label (Optional[str]): Human readable label for error messages.
+        exclude_user_id (Optional[str]): A user allowed to hold the value, e.g. the
+            target of an update keeping its own email.
 
     Raises:
         Exception: If database is not connected.
@@ -343,7 +346,11 @@ async def _check_duplicate_user_field(
         condition: Final = (
             {"equals": escape_ilike(value), "mode": "insensitive"} if case_insensitive else {"equals": value}
         )
-        where_clause: Final = {field_name: condition}
+        where_clause: Final = (
+            {field_name: condition, "user_id": {"not": exclude_user_id}}
+            if exclude_user_id is not None
+            else {field_name: condition}
+        )
 
         existing_user: Final[object] = await UserRepository(prisma_client).table.find_first(where=where_clause)
 
@@ -1783,6 +1790,25 @@ async def _update_single_user_helper(
 
     _check_user_update_authz(user_request, user_api_key_dict, existing_user_row)
 
+    _target_user_id: Final = user_request.user_id or (
+        getattr(existing_user_row, "user_id", None) if existing_user_row is not None else None
+    )
+    # An update may only land a user on an email nobody else holds, so the row being
+    # written cannot become a second user for a mailbox that already has one.
+    if user_request.user_email is not None:
+        current_email: Final = (
+            getattr(existing_user_row, "user_email", None) if existing_user_row is not None else None
+        )
+        if current_email is None or current_email.strip().casefold() != user_request.user_email.strip().casefold():
+            await _check_duplicate_user_field(
+                field_name="user_email",
+                field_value=user_request.user_email,
+                prisma_client=prisma_client,
+                case_insensitive=True,
+                label="email",
+                exclude_user_id=_target_user_id,
+            )
+
     if existing_user_row is not None:
         existing_user_row = LiteLLM_UserTable.model_validate(existing_user_row.model_dump(exclude_none=True))
         if (
@@ -1804,9 +1830,6 @@ async def _update_single_user_helper(
     # must not be able to raise their own budget/spend fields.
     # can_user_call_user_update() already restricts non-admins to self-updates,
     # so this guard only fires for self-escalation attempts.
-    _target_user_id: Final = user_request.user_id or (
-        getattr(existing_user_row, "user_id", None) if existing_user_row is not None else None
-    )
     _is_self_update: Final = _target_user_id is not None and user_api_key_dict.user_id == _target_user_id
     if _is_self_update and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
         # object_permission is a CEILING on what this human may reach, so a self-write is an
@@ -1915,7 +1938,9 @@ async def _update_single_user_helper(
             _validate_new_user_rollover(non_default_values, user_request.rollover_max_budget)
             non_default_values["user_id"] = str(uuid.uuid4())
             non_default_values["user_email"] = user_request.user_email
-            inserted_user_row: Final = await prisma_client.insert_data(data=non_default_values, table_name="user")
+            inserted_user_row: Final = await prisma_client.insert_data(
+                data=non_default_values, table_name="user", allow_existing_user=False
+            )
             response = inserted_user_row  # pyright: ignore[reportAssignmentType]  # insert_data returns a prisma row
 
     if response is not None:
