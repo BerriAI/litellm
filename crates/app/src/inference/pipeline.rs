@@ -540,6 +540,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }
             Source::Typed(request) => request,
         };
+        // A request refused before the plugin stage (an unknown model, a limit, a rule) still has its
+        // body kept where the policy of its team keeps bodies of failures; the plugin stage replaces
+        // this with the version the guardrails left, and a policy that keeps only masked bodies keeps
+        // nothing of this one.
+        log_body(|log, body| log.set_bodies(Some(body), None), &req);
         E::check(&req, &svc.cfg).map_err(|reason| AppError::InvalidRequest { reason })?;
         let requested = match resolve_requested_model(&snapshot, &principal, E::model(&req)) {
             Resolution::Resolved(resolved) => resolved,

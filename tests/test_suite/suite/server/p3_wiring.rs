@@ -1591,3 +1591,44 @@ async fn an_event_logging_body_dripped_byte_by_byte_hits_its_own_limit() {
         "{took:?}"
     );
 }
+
+fn redis_down_with_mcp_host(config: &mut toml::Table) {
+    redis_down(config);
+    set(config, "mcp.allowed_hosts", vec!["127.0.0.1"].into());
+}
+
+/// The MCP session store lives in Redis. With it away, a well-formed `initialize` of an
+/// authenticated caller on an allowed host is refused as unavailable and opens no session: the
+/// gateway fails closed, it never serves a session without its store.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn mcp_session_operations_are_refused_while_redis_is_down() {
+    let live = Live::open(
+        "server_p3_mcp_redis_down",
+        Setup {
+            tune: redis_down_with_mcp_host,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"suite","version":"1"}}}"#;
+    let reply = send(
+        live.port(),
+        &post_request(
+            "/mcp",
+            Some(live.key()),
+            &[("Accept", "application/json, text/event-stream")],
+            initialize,
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, 503, "{}", reply.body);
+    assert!(
+        !reply
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id")),
+        "a session id was issued: {:?}",
+        reply.headers
+    );
+}
