@@ -353,6 +353,42 @@ class TestPIIMaskingScenario:
         ]
 
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("masked", "expected_texts"),
+        [
+            (None, ["first\nsecond", "third\nfourth"]),
+            ("second", ["first\n[X]", "third\nfourth"]),
+        ],
+    )
+    async def test_a_segment_with_a_line_break_keeps_its_own_text_and_timings(
+        self, masked: Optional[str], expected_texts: List[str]
+    ):
+        class LineMaskingGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                texts = inputs.get("texts", [])
+                if masked is None:
+                    return {"texts": texts}
+                return {"texts": [text.replace(masked, "[X]") for text in texts]}
+
+        response = TranscriptionResponse(text="first second third fourth")
+        response["segments"] = [
+            {"id": 0, "start": 0.0, "end": 1.0, "text": "first\nsecond"},
+            {"id": 1, "start": 1.0, "end": 2.0, "text": "third\nfourth"},
+        ]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, LineMaskingGuardrail(guardrail_name="mask_line")
+        )
+
+        assert result.segments == [
+            {"id": 0, "start": 0.0, "end": 1.0, "text": expected_texts[0]},
+            {"id": 1, "start": 1.0, "end": 2.0, "text": expected_texts[1]},
+        ]
+
+
 class TestContentModerationScenario:
     """Test real-world scenario: Content moderation on transcriptions"""
 
