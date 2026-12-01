@@ -11,6 +11,7 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import (
     carries_complexity_router_settings,
     claimed_capabilities,
     classify_strategy_router_model,
+    complexity_router_default_model_violation,
     count_capability_routers,
     gated_capabilities_of,
     strategy_router_dependencies,
@@ -394,6 +395,13 @@ def test_naming_check_ignores_the_config_entirely():
     violation = validate_strategy_router_model_write(model="auto_router/complexity_router", present_fields=frozenset())
     assert violation is not None
     assert "requires" in violation
+
+
+def test_default_model_check_leaves_an_unparseable_stored_config_to_the_config_check() -> None:
+    defaultless: Final = {"tiers": {"COMPLEX": "strong"}}
+    unparseable: Final = {**defaultless, "keyword_tier_rules": [{"keywords": [], "tier": "COMPLEX"}]}
+    assert complexity_router_default_model_violation(defaultless, None) is not None
+    assert complexity_router_default_model_violation(unparseable, None) is None
 
 
 def test_config_check_ignores_the_model_entirely():
