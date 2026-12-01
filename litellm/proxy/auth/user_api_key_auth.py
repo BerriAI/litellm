@@ -53,6 +53,8 @@ from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth.access_group_rules import access_group_ids_for_identity
 from litellm.proxy.auth.app_auth import resolve_app_hierarchy
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
+    LITELLM_SESSION_TOKEN_PREFIX,
+    ExperimentalUIJWTToken,
     TeamNotFoundError,
     _cache_key_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _can_object_call_model,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -153,6 +155,7 @@ from litellm.proxy.auth.impersonation import (
 from litellm.proxy.auth.impersonation import (
     UserLookup as ImpersonationUserLookup,
 )
+from litellm.proxy.auth.mcp_management_policy import authorize_mcp_management_route, mcp_management_rbac_enabled
 from litellm.proxy.auth.network import TrustedProxyConfig, resolve_network_context
 from litellm.proxy.auth.oauth2_check import Oauth2Handler
 from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
@@ -224,6 +227,7 @@ from litellm.router_api import (
 )
 from litellm.rust_bridge._rust import RustAuth, RustDenial, RustIdentity, RustPlan
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+from litellm.types.proxy.auth.user_roles import MCP_MANAGEMENT_ROLES
 from litellm.types.semantic_cache import semantic_cache_params
 from litellm.types.services import ServiceTypes
 
@@ -2125,6 +2129,7 @@ async def user_api_key_auth_builder(
                 else None
             )
         if isinstance(custom, UserAPIKeyAuth):
+            await _authorize_mcp_identity(custom, request)
             return await _custom_auth_identity(custom, request, request_data, route, parent_otel_span)
         handed_key: Final = isinstance(custom, str)
         if isinstance(custom, str):
@@ -2146,10 +2151,12 @@ async def user_api_key_auth_builder(
                 return UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)
             case RustPlan.OAuth2Introspection:
                 with refusals_fail_authentication():
-                    return await Oauth2Handler.check_oauth2_token(token=api_key)
+                    introspected: Final = await Oauth2Handler.check_oauth2_token(token=api_key)
+                    return await _authorize_mcp_identity(introspected, request)
             case RustPlan.OAuth2Proxy:
                 with refusals_fail_authentication():
-                    return await handle_oauth2_proxy_request(request=request)
+                    oauth_identity: Final = await handle_oauth2_proxy_request(request=request)
+                    return await _authorize_mcp_identity(oauth_identity, request)
             case RustPlan.PassThroughOpen:
                 return UserAPIKeyAuth()
             case plan:
@@ -2159,7 +2166,14 @@ async def user_api_key_auth_builder(
         if outcome.is_denied:
             denied_key = outcome.denied_key  # rebind-ok: see above
             auth_denial.raise_denial(outcome)
-        authenticated: Final = await auth_identity.project(outcome, rust_host)
+        projected: Final = await auth_identity.project(outcome, rust_host)
+        authenticated: Final = await _authorize_mcp_identity(
+            projected,
+            request,
+            presented_session=api_key
+            if not handed_key and isinstance(outcome.identity, RustIdentity.VirtualKey)
+            else "",
+        )
         actor_is_master_key: Final = _impersonation_actor_is_master_key(outcome, api_key, master_key)
         if actor_is_master_key is None:
             return authenticated
@@ -2190,6 +2204,59 @@ async def user_api_key_auth_builder(
 
 
 _user_api_key_auth_builder: Final = user_api_key_auth_builder
+
+
+async def _authorize_mcp_identity(
+    auth: UserAPIKeyAuth, request: Request, *, presented_session: str = ""
+) -> UserAPIKeyAuth:
+    from litellm.proxy import proxy_server
+
+    enabled: Final = mcp_management_rbac_enabled()
+    minted: Final = (
+        ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(presented_session)
+        if presented_session.startswith(LITELLM_SESSION_TOKEN_PREFIX)
+        else None
+    )
+    minted_role: Final = minted.user_role if minted is not None else None
+    minted_scoped: Final = minted_role in MCP_MANAGEMENT_ROLES
+    claimed_scoped: Final = auth.user_role in MCP_MANAGEMENT_ROLES
+    if not (enabled or minted_scoped or claimed_scoped):
+        return auth
+    if auth.user_id is None:
+        if minted_scoped or claimed_scoped:
+            raise HTTPException(status_code=403, detail="MCP management access denied")
+        return auth
+    try:
+        row: Final = (
+            await UserRepository(proxy_server.prisma_client, use_writer=True).find_by_id(auth.user_id)
+            if proxy_server.prisma_client is not None
+            else None
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="MCP management identity lookup unavailable") from exc
+    current_role: Final = get_user_role(row)
+    current_scoped: Final = current_role in MCP_MANAGEMENT_ROLES
+    if not (minted_scoped or claimed_scoped or current_scoped):
+        return auth
+    if (
+        not enabled
+        or not minted_scoped
+        or not current_scoped
+        or minted_role != current_role
+        or minted is None
+        or minted.user_id != auth.user_id
+        or minted.is_session_token
+        or current_role is None
+        or IMPERSONATE_USER_HEADER in request.headers
+    ):
+        raise HTTPException(status_code=403, detail="MCP management access denied")
+    verified: Final = auth.model_copy(update={"user_role": current_role}).with_verified_mcp_management_session(
+        current_role
+    )
+    authorize_mcp_management_route(
+        verified, request.method, get_request_route_template(request), enabled=enabled, current_role=current_role
+    )
+    return verified
 
 
 def _impersonation_actor_is_master_key(outcome: "RustAuthOutcome", api_key: str, master_key: str | None) -> bool | None:
@@ -2292,6 +2359,8 @@ async def _impersonate_or_raise(
     result: Final = await impersonate(actor, impersonation, lookup, actor_is_master_key=actor_is_master_key)
     match result:
         case UserAPIKeyAuth():
+            if result.user_role in MCP_MANAGEMENT_ROLES:
+                raise HTTPException(status_code=403, detail="MCP management access denied")
             if result.user_role != LitellmUserRoles.PROXY_ADMIN:
                 RouteChecks.non_proxy_admin_allowed_routes_check(
                     user_obj=await lookup(impersonation.user_id),
@@ -3192,6 +3261,15 @@ async def _authorize_authenticated_request(
     """
     ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
     RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
+    if user_api_key_auth_obj.user_role in MCP_MANAGEMENT_ROLES:
+        authorize_mcp_management_route(
+            user_api_key_auth_obj,
+            request.method,
+            get_request_route_template(request),
+            enabled=mcp_management_rbac_enabled(),
+        )
+        RouteChecks.custom_admin_only_route_check(route=route)
+        return None
     await _normalize_claude_model(request_data, user_api_key_auth_obj, request, route)
     await _resolve_router_settings_model_group_alias(request_data, user_api_key_auth_obj, request, route)
     _resolve_codex_native_chatgpt_model(request_data, user_api_key_auth_obj, request, route)

@@ -63,6 +63,11 @@ from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME, MCP_GATEWAY_SESSION_ID_PREFIX_LENGTH
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.proxy.auth.mcp_management_policy import (
+    MCPManagementPermission,
+    mcp_management_rbac_enabled,
+    scoped_mcp_permissions,
+)
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
@@ -221,6 +226,7 @@ if MCP_AVAILABLE:
         delete_user_oauth_credential_if_grant_matches,
         get_all_mcp_servers,
         get_draft_mcp_server,
+        get_mcp_management_rows,
         get_mcp_server,
         get_mcp_servers,
         get_mcp_submissions,
@@ -252,6 +258,15 @@ if MCP_AVAILABLE:
         redeem_passthrough_authorization_code,
         register_client_with_server,
         resolve_ephemeral_dcr_client,
+    )
+    from litellm.proxy.mcp_server.management_views import (
+        MCPManagementConfig,
+        MCPManagementHealth,
+        MCPManagementServer,
+        MCPManagementSubmissions,
+        management_health,
+        management_origin,
+        management_toolset,
     )
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
@@ -1089,6 +1104,96 @@ if MCP_AVAILABLE:
             )
         return prisma_client
 
+    def _management_permissions(
+        auth: UserAPIKeyAuth, permission: MCPManagementPermission
+    ) -> frozenset[MCPManagementPermission] | None:
+        permissions: Final = scoped_mcp_permissions(auth)
+        if permissions is not None and permission not in permissions:
+            raise HTTPException(status_code=403, detail="MCP management access denied")
+        return permissions
+
+    async def _managed_servers(
+        permissions: frozenset[MCPManagementPermission],
+        server_ids: Sequence[str] | None = None,
+        *,
+        submissions: bool = False,
+    ) -> tuple[tuple[MCPManagementServer, MCPManagementHealth], ...]:
+        prisma: Final = get_prisma_client_or_throw("Database not connected")
+        if server_ids is not None and len(server_ids) > 500:
+            raise HTTPException(status_code=422, detail="Too many MCP server IDs")
+        rows: Final = await get_mcp_management_rows(prisma, server_ids, submissions=submissions)
+        include_config: Final = MCPManagementPermission.CONFIG_READ in permissions
+        now: Final = datetime.now(timezone.utc)
+        db_views: Final = tuple(
+            (
+                MCPManagementServer(
+                    server_id=row.server_id,
+                    server_name=row.server_name,
+                    description=row.description,
+                    transport=row.transport,
+                    source="database",
+                    approval_status=(
+                        "pending_review"
+                        if row.approval_status == "pending_review"
+                        else "rejected"
+                        if row.approval_status == "rejected"
+                        else "approved"
+                        if row.approval_status == "approved"
+                        else "active"
+                    ),
+                    config=MCPManagementConfig(
+                        origin=management_origin(row.url),
+                        allowed_tools=tuple(row.allowed_tools),
+                        timeout=row.timeout,
+                        rpm=row.rpm,
+                        max_concurrent_requests=row.max_concurrent_requests,
+                    )
+                    if include_config
+                    else None,
+                ),
+                management_health(row.server_id, row.status, row.last_health_check, now=now),
+            )
+            for row in rows
+        )
+        if submissions:
+            return db_views
+        seen_ids: Final = frozenset(row.server_id for row in rows)
+        requested_ids: Final = frozenset(server_ids) if server_ids is not None else None
+        config_servers: Final = global_mcp_server_manager.config_mcp_servers
+        config_ids: Final = tuple(
+            server_id
+            for server_id in sorted(config_servers)
+            if server_id not in seen_ids and (requested_ids is None or server_id in requested_ids)
+        )[:500]
+        return db_views + tuple(
+            (
+                MCPManagementServer(
+                    server_id=server.server_id,
+                    server_name=server.server_name or server.name,
+                    transport=server.transport,
+                    source="config",
+                    approval_status="active",
+                    config=MCPManagementConfig(
+                        origin=management_origin(server.url),
+                        allowed_tools=tuple(server.allowed_tools or ()),
+                    )
+                    if include_config
+                    else None,
+                ),
+                MCPManagementHealth(server_id=server.server_id, status="unknown"),
+            )
+            for server in (config_servers[server_id] for server_id in config_ids)
+        )
+
+    @router.get("/management-capabilities", description="Get the current session's MCP management permissions")
+    async def management_capabilities(user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth)):
+        permissions: Final = _management_permissions(user_api_key_dict, MCPManagementPermission.WORKSPACE_READ)
+        return {
+            "enabled": mcp_management_rbac_enabled(),
+            "scoped": permissions is not None,
+            "permissions": sorted(permission.value for permission in permissions or ()),
+        }
+
     # Router to fetch all MCP tools available for the current key
 
     @router.get(
@@ -1395,7 +1500,7 @@ if MCP_AVAILABLE:
         dependencies=[Depends(user_api_key_auth)],
         response_model=list[LiteLLM_MCPServerTable],
     )
-    @catalog_operation(lambda: global_mcp_server_manager)
+    @catalog_operation(lambda: global_mcp_server_manager, passive_for_mcp_management=True)
     async def fetch_all_mcp_servers(
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
         team_id: str | None = Query(
@@ -1433,6 +1538,15 @@ if MCP_AVAILABLE:
         --header 'Authorization: Bearer your_api_key_here'
         ```
         """
+
+        permissions: Final = _management_permissions(user_api_key_dict, MCPManagementPermission.INVENTORY_READ)
+        if permissions is not None:
+            if isinstance(team_id, str) or isinstance(user_id, str) or connected_app_view is True:
+                raise HTTPException(
+                    status_code=422, detail="Scoped inventory does not support user or team projections"
+                )
+            views: Final = await _managed_servers(permissions)
+            return JSONResponse([server.model_dump(mode="json", exclude_none=True) for server, _ in views])
 
         # If team_id is provided, return team-scoped servers + allow_all_keys servers
         is_restricted_virtual_key: Final = _is_restricted_virtual_key_request(user_api_key_dict)
@@ -1528,7 +1642,7 @@ if MCP_AVAILABLE:
         description="Health check for MCP servers",
         dependencies=[Depends(user_api_key_auth)],
     )
-    @catalog_operation(lambda: global_mcp_server_manager)
+    @catalog_operation(lambda: global_mcp_server_manager, passive_for_mcp_management=True)
     async def health_check_servers(
         server_ids: list[str] | None = Query(
             None,
@@ -1559,6 +1673,10 @@ if MCP_AVAILABLE:
         --header 'Authorization: Bearer your_api_key_here'
         ```
         """
+        permissions: Final = _management_permissions(user_api_key_dict, MCPManagementPermission.HEALTH_READ)
+        if permissions is not None:
+            views: Final = await _managed_servers(permissions, server_ids)
+            return [health for _, health in views]
         user_mcp_management_mode: Final = _get_user_mcp_management_mode()
 
         if user_mcp_management_mode == "view_all" and not _is_restricted_virtual_key_request(user_api_key_dict):
@@ -1737,6 +1855,17 @@ if MCP_AVAILABLE:
         """
         Admin-only endpoint to view all user-submitted MCP servers pending review.
         """
+        permissions: Final = _management_permissions(user_api_key_dict, MCPManagementPermission.SUBMISSION_READ)
+        if permissions is not None:
+            views: Final = await _managed_servers(permissions, submissions=True)
+            items: Final = tuple(server for server, _ in views)
+            summary: Final = MCPManagementSubmissions(
+                total=len(items),
+                pending_review=sum(server.approval_status == "pending_review" for server in items),
+                rejected=sum(server.approval_status == "rejected" for server in items),
+                items=items,
+            )
+            return JSONResponse(summary.model_dump(mode="json", exclude_none=True))
         if user_api_key_dict.user_role not in (
             LitellmUserRoles.PROXY_ADMIN,
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
@@ -1935,7 +2064,7 @@ if MCP_AVAILABLE:
         dependencies=[Depends(user_api_key_auth)],
         response_model=LiteLLM_MCPServerTable,
     )
-    @catalog_operation(lambda: global_mcp_server_manager)
+    @catalog_operation(lambda: global_mcp_server_manager, passive_for_mcp_management=True)
     async def fetch_mcp_server(
         request: Request,
         server_id: str,
@@ -1954,6 +2083,17 @@ if MCP_AVAILABLE:
         --header 'Authorization: Bearer your_api_key_here'
         ```
         """
+        permissions: Final = _management_permissions(user_api_key_dict, MCPManagementPermission.INVENTORY_READ)
+        if permissions is not None:
+            if {"team_id", "user_id", "connected_app_view"} & request.query_params.keys():
+                raise HTTPException(
+                    status_code=422, detail="Scoped inventory does not support user or team projections"
+                )
+            views: Final = await _managed_servers(permissions, (server_id,))
+            if not views:
+                raise HTTPException(status_code=404, detail="MCP server not found")
+            server, _ = views[0]
+            return JSONResponse(server.model_dump(mode="json", exclude_none=True))
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
 
         from litellm.proxy.auth.ip_address_utils import IPAddressUtils
@@ -3613,6 +3753,8 @@ if MCP_AVAILABLE:
     ):
         """Return toolsets the calling key is allowed to access."""
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        if _management_permissions(user_api_key_dict, MCPManagementPermission.TOOLSET_READ) is not None:
+            return tuple(management_toolset(toolset) for toolset in await list_mcp_toolsets(prisma_client))
         if user_api_key_has_admin_view(user_api_key_dict):
             op: Final = user_api_key_dict.object_permission
             if op is None or not op.mcp_toolsets:
@@ -3633,8 +3775,11 @@ if MCP_AVAILABLE:
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     ):
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
-        if not user_api_key_has_admin_view(user_api_key_dict) and toolset_id not in await granted_toolset_ids(
-            user_api_key_dict
+        permissions: Final = _management_permissions(user_api_key_dict, MCPManagementPermission.TOOLSET_READ)
+        if (
+            permissions is None
+            and not user_api_key_has_admin_view(user_api_key_dict)
+            and toolset_id not in await granted_toolset_ids(user_api_key_dict)
         ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -3646,7 +3791,7 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"Toolset '{toolset_id}' not found."},
             )
-        return toolset
+        return management_toolset(toolset) if permissions is not None else toolset
 
     @router.put(
         "/toolset",

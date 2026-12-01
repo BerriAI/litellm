@@ -224,6 +224,7 @@ pub fn litellm_role(claims: &Claims, settings: &JwtSettings) -> Option<LitellmRo
     )?);
     mappings
         .iter()
+        .filter(|mapping| !mapping.litellm_role.is_mcp_management())
         .find(|mapping| {
             roles
                 .iter()
@@ -768,6 +769,23 @@ mod tests {
         assert_eq!(
             litellm_role(&claims(token), &settings(role_map_config(pattern))),
             expected
+        );
+    }
+
+    #[rstest]
+    #[case::admin(LitellmRole::McpAdmin)]
+    #[case::operator(LitellmRole::McpOperator)]
+    #[case::reviewer(LitellmRole::McpSecurityReviewer)]
+    #[case::auditor(LitellmRole::McpAuditor)]
+    fn generic_jwt_mapping_cannot_assign_an_mcp_role(#[case] role: LitellmRole) {
+        let mut config = role_map_config("delegated");
+        config.jwt_litellm_role_map = Some(Box::new([JwtLitellmRoleMap {
+            jwt_role: "delegated".to_owned(),
+            litellm_role: role,
+        }]));
+        assert_eq!(
+            litellm_role(&claims(json!({"roles": ["delegated"]})), &settings(config)),
+            None
         );
     }
 

@@ -40,6 +40,15 @@ class LitellmUserRoles(str, enum.Enum):
     # Customer Roles - External users of proxy
     CUSTOMER = "customer"
 
+    MCP_ADMIN = "mcp_admin"
+    MCP_OPERATOR = "mcp_operator"
+    MCP_SECURITY_REVIEWER = "mcp_security_reviewer"
+    MCP_AUDITOR = "mcp_auditor"
+
+    @property
+    def is_mcp_management_role(self) -> bool:
+        return self in MCP_MANAGEMENT_ROLES
+
     def __str__(self):
         return str(self.value)
 
@@ -58,6 +67,10 @@ class LitellmUserRoles(str, enum.Enum):
             "internal_user_viewer": "view their own keys, view their own spend",
             "team": "team scope used for JWT auth",
             "customer": "customer",
+            "mcp_admin": "Manage eligible remote MCP servers",
+            "mcp_operator": "Monitor and diagnose MCP servers",
+            "mcp_security_reviewer": "Review MCP server submissions",
+            "mcp_auditor": "Read MCP inventory and audit history",
         }
         return descriptions.get(self.value, "")
 
@@ -73,6 +86,10 @@ class LitellmUserRoles(str, enum.Enum):
             "internal_user_viewer": "Internal User (View Only)",
             "team": "Team",
             "customer": "Customer",
+            "mcp_admin": "MCP Admin",
+            "mcp_operator": "MCP Operator",
+            "mcp_security_reviewer": "MCP Security Reviewer",
+            "mcp_auditor": "MCP Auditor",
         }
         return ui_labels.get(self.value, "")
 
@@ -83,6 +100,16 @@ class LitellmUserRoles(str, enum.Enum):
             self.INTERNAL_USER,
             self.INTERNAL_USER_VIEW_ONLY,
         ]
+
+
+MCP_MANAGEMENT_ROLES: Final = frozenset(
+    (
+        LitellmUserRoles.MCP_ADMIN,
+        LitellmUserRoles.MCP_OPERATOR,
+        LitellmUserRoles.MCP_SECURITY_REVIEWER,
+        LitellmUserRoles.MCP_AUDITOR,
+    )
+)
 
 
 class KeyManagementRoutes(str, enum.Enum):

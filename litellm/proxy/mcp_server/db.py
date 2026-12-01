@@ -939,6 +939,25 @@ async def get_runtime_mcp_server_rows(
     return await MCPServerRepository(prisma_client, use_writer=True).table.find_many(where=where)
 
 
+async def get_mcp_management_rows(
+    prisma_client: PrismaClient,
+    server_ids: Sequence[str] | None = None,
+    *,
+    submissions: bool = False,
+) -> Sequence["prisma_db_models.LiteLLM_MCPServerTable"]:
+    lifecycle: Final[prisma_db_types.LiteLLM_MCPServerTableWhereInput] = (
+        {"submitted_at": {"not": None}, "approval_status": {"in": ["pending_review", "rejected"]}}
+        if submissions
+        else {"OR": [{"approval_status": None}, {"approval_status": {"in": ["active", "approved"]}}]}
+    )
+    where: Final[prisma_db_types.LiteLLM_MCPServerTableWhereInput] = (
+        lifecycle if server_ids is None else {"AND": [lifecycle, {"server_id": {"in": list(server_ids)}}]}
+    )
+    return await MCPServerRepository(prisma_client, use_writer=True).table.find_many(
+        where=where, order={"server_id": "asc"}, take=500
+    )
+
+
 async def get_mcp_server(prisma_client: PrismaClient, server_id: str) -> LiteLLM_MCPServerTable | None:
     """
     Returns the matching mcp server from the db iff exists

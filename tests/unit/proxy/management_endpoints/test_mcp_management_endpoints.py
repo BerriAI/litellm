@@ -155,6 +155,50 @@ def create_mcp_router_test_client() -> TestClient:
     return TestClient(app)
 
 
+@pytest.mark.parametrize(
+    ("role", "expected_config"),
+    [
+        (LitellmUserRoles.MCP_AUDITOR, None),
+        (LitellmUserRoles.MCP_ADMIN, {"origin": "https://mcp.example", "allowed_tools": ["ping"]}),
+    ],
+)
+def test_scoped_mcp_detail_returns_only_the_role_projection(
+    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, expected_config: dict[str, object] | None
+) -> None:
+    from litellm.proxy import proxy_server
+
+    row = LiteLLM_MCPServerTable(
+        server_id="server-1",
+        server_name="test_mcp",
+        transport=MCPTransport.http,
+        approval_status="active",
+        url="https://username:password@mcp.example/private?token=secret",
+        allowed_tools=["ping"],
+        health_check_error="secret upstream response",
+    )
+    prisma = setup_mock_prisma_client(MagicMock(), [], [row])
+    prisma.writer_db = prisma.db
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_mcp_management_rbac": True})
+    client = create_mcp_router_test_client()
+    client.app.dependency_overrides[mgmt_endpoints.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=role
+    ).with_verified_mcp_management_session(role)
+
+    response = client.get("/v1/mcp/server/server-1")
+
+    assert response.status_code == 200, response.text
+    expected = {
+        "server_id": "server-1",
+        "server_name": "test_mcp",
+        "transport": "http",
+        "source": "database",
+        "approval_status": "active",
+        **({"config": expected_config} if expected_config is not None else {}),
+    }
+    assert response.json() == expected
+
+
 def patch_proxy_general_settings(settings: dict):
     fake_proxy_server_module = types.SimpleNamespace(general_settings=settings, prisma_client=None)
     return patch.dict(

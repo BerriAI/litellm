@@ -25,6 +25,8 @@ from typing_extensions import Self
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.types.proxy.auth.user_roles import MCP_MANAGEMENT_ROLES
 
 if TYPE_CHECKING:
     from mcp.types import ListToolsResult, PaginatedRequestParams, PaginatedResult
@@ -593,11 +595,19 @@ class CatalogSnapshots:
 
 def catalog_operation(
     manager: Callable[[], MCPServerManager],
+    *,
+    passive_for_mcp_management: bool = False,
 ) -> Callable[[Callable[_P, Awaitable[_R]]], Callable[_P, Awaitable[_R]]]:
     def decorate(function: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
         @wraps(function)
         async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: preserves ParamSpec
-
+            caller: Final = kwargs.get("user_api_key_dict")
+            if (
+                passive_for_mcp_management
+                and isinstance(caller, UserAPIKeyAuth)
+                and caller.user_role in MCP_MANAGEMENT_ROLES
+            ):
+                return await function(*args, **kwargs)
             async with manager().catalog.operation():
                 return await function(*args, **kwargs)
 
