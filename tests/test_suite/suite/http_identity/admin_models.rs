@@ -101,19 +101,34 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
         Arc::new(HttpClients::new(HttpConfig::default()).unwrap()),
         vec!["127.0.0.0/8".parse().unwrap()],
     ));
-    let models = Arc::new(ModelsAdmin::new(
-        PgModelAdminRepo::new(&base.pools),
-        tenancy(),
-        gate(),
-        UlidGen,
-        Arc::new(Directory),
-        Arc::new(
-            |_provider: &str,
-             _model: &str,
-             _family: litellm_domain::usage::detail::EndpointFamily| false,
-        ),
-        Arc::new(ReachabilityProbe::new(outbound)),
-    ));
+    let models = Arc::new(
+        ModelsAdmin::new(
+            PgModelAdminRepo::new(&base.pools),
+            tenancy(),
+            gate(),
+            UlidGen,
+            Arc::new(Directory),
+            Arc::new(
+                |_provider: &str,
+                 _model: &str,
+                 _family: litellm_domain::usage::detail::EndpointFamily| false,
+            ),
+            Arc::new(ReachabilityProbe::new(outbound)),
+        )
+        .with_info(Arc::new(|provider: &str, model: &str| {
+            (provider == "openai" && model == "gpt-test").then(|| {
+                litellm_app::admin::models::ModelInfo {
+                    mode: Some("chat".to_owned()),
+                    input_cost_per_token: Some("0.000002".to_owned()),
+                    output_cost_per_token: Some("0.000006".to_owned()),
+                    max_input_tokens: Some(128_000),
+                    max_output_tokens: Some(4096),
+                    supports: vec!["function_calling".to_owned()],
+                    deprecation_date: None,
+                }
+            })
+        })),
+    );
     let credentials = Arc::new(CredentialsAdmin::new(
         PgModelAdminRepo::new(&base.pools),
         Arc::new(CredentialService::new(
@@ -1283,4 +1298,50 @@ async fn settings_route_checks_routing_defaults_like_the_dedicated_route() {
     )
     .await;
     assert_eq!(ok.status, StatusCode::OK);
+}
+
+/// A group listing carries the catalog's price and capability fields of its model, as the legacy
+/// `/v2/model/info` did, and null for a group with nothing to price.
+#[tokio::test]
+async fn model_group_reads_carry_price_and_capability_fields() {
+    let rig = AdminRig::new("models_http_info").await;
+    let c = cast(&rig).await;
+    let group = id(&post(
+        &rig,
+        &c.platform,
+        "/admin/v1/model-groups",
+        &group_body(None, "priced"),
+    )
+    .await);
+    let empty = id(&post(
+        &rig,
+        &c.platform,
+        "/admin/v1/model-groups",
+        &group_body(None, "empty"),
+    )
+    .await);
+    post(
+        &rig,
+        &c.platform,
+        "/admin/v1/deployments",
+        &deployment_body(&group, "https://api.example.com"),
+    )
+    .await;
+    let one = get(
+        &rig,
+        &c.platform,
+        &format!("/admin/v1/model-groups/{group}"),
+    )
+    .await;
+    assert_eq!(one.body["info"]["input_cost_per_token"], "0.000002");
+    assert_eq!(one.body["info"]["max_input_tokens"], 128_000);
+    assert_eq!(one.body["info"]["supports"], json!(["function_calling"]));
+    let listed = get(&rig, &c.platform, "/admin/v1/model-groups").await;
+    let items = listed.body["items"].as_array().unwrap();
+    let find = |name: &str| items.iter().find(|g| g["name"] == name).unwrap();
+    assert_eq!(find("priced")["info"]["output_cost_per_token"], "0.000006");
+    assert!(
+        find("empty")["info"].is_null(),
+        "no deployment, no model to price: {empty}"
+    );
 }

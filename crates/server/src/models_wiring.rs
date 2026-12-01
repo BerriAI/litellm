@@ -83,15 +83,18 @@ pub(crate) fn routes(parts: ModelsParts<'_>) -> Router {
         Arc::new(http.clone()),
         cfg.http.private_networks(),
     ));
-    let models = Arc::new(ModelsAdmin::new(
-        PgModelAdminRepo::new(pools),
-        tenancy(),
-        gate.clone(),
-        UlidGen,
-        Arc::clone(&directory) as _,
-        prices,
-        Arc::new(ReachabilityProbe::new(outbound)),
-    ));
+    let models = Arc::new(
+        ModelsAdmin::new(
+            PgModelAdminRepo::new(pools),
+            tenancy(),
+            gate.clone(),
+            UlidGen,
+            Arc::clone(&directory) as _,
+            prices,
+            Arc::new(ReachabilityProbe::new(outbound)),
+        )
+        .with_info(Arc::new(catalog_info(snapshot.clone()))),
+    );
     let credential_routes = Arc::new(CredentialsAdmin::new(
         PgModelAdminRepo::new(pools),
         Arc::clone(credentials),
@@ -123,4 +126,36 @@ pub(crate) fn routes(parts: ModelsParts<'_>) -> Router {
             edge.clone(),
         ))
         .merge(admin::routing::router(auth, routing, edge))
+}
+
+/// The catalog entry of a model as the group listing shows it: text token rates and capabilities.
+fn catalog_info(
+    snapshot: SnapshotHandle,
+) -> impl Fn(&str, &str) -> Option<litellm_app::admin::models::ModelInfo> + Send + Sync {
+    move |provider, model| {
+        let loaded = snapshot.load();
+        let entry = lookup(loaded.catalog.as_deref()?, provider, model)?;
+        let rate = |meter: litellm_domain::cost::meter::Meter| {
+            entry
+                .lowered
+                .prices
+                .online_base_rates()
+                .find(|(m, _)| **m == meter)
+                .map(|(_, price)| price.per_unit().to_string())
+        };
+        let capabilities = &entry.capabilities;
+        Some(litellm_app::admin::models::ModelInfo {
+            mode: capabilities.mode.clone(),
+            input_cost_per_token: rate(litellm_domain::cost::meter::Meter::TEXT_INPUT),
+            output_cost_per_token: rate(litellm_domain::cost::meter::Meter::Output(
+                litellm_domain::cost::meter::OutputUnit::Token(
+                    litellm_domain::cost::meter::TokenKind::Text,
+                ),
+            )),
+            max_input_tokens: capabilities.max_input_tokens,
+            max_output_tokens: capabilities.max_output_tokens,
+            supports: capabilities.supports.iter().cloned().collect(),
+            deprecation_date: capabilities.deprecation_date.map(|d| d.to_string()),
+        })
+    }
 }

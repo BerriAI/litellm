@@ -317,3 +317,27 @@ pub trait GlobalGroups: Send + Sync {
         &self,
     ) -> BoxFuture<'_, Result<std::collections::BTreeSet<ModelGroupId>, ModelRepoError>>;
 }
+
+/// What the price catalog says of a model, as the legacy `/v2/model/info` listed it: the text
+/// token rates (decimal strings, per token) and the capabilities.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub mode: Option<String>,
+    pub input_cost_per_token: Option<String>,
+    pub output_cost_per_token: Option<String>,
+    pub max_input_tokens: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    pub supports: Vec<String>,
+    pub deprecation_date: Option<String>,
+}
+
+/// The catalog entry of an upstream model, with the price overrides laid over it.
+pub trait ModelInfoSource: Send + Sync {
+    fn info(&self, provider: &str, model: &str) -> Option<ModelInfo>;
+}
+
+impl<F: Fn(&str, &str) -> Option<ModelInfo> + Send + Sync> ModelInfoSource for F {
+    fn info(&self, provider: &str, model: &str) -> Option<ModelInfo> {
+        self(provider, model)
+    }
+}

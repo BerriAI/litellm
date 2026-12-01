@@ -10,7 +10,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{get, put};
 use http::HeaderValue;
-use litellm_app::admin::models::{GroupDraft, GroupPatch, GroupRecord, ModelsFlows};
+use litellm_app::admin::models::{GroupDraft, GroupPatch, GroupRecord, ModelInfo, ModelsFlows};
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::ids::{ModelGroupId, OrgId};
@@ -69,8 +69,25 @@ pub(crate) fn typed<T: DeserializeOwned>(value: Value, field: &str) -> Result<T,
     serde_json::from_value(value).map_err(|e| AdminError::bad_request(&format!("`{field}`: {e}")))
 }
 
-pub(crate) fn group_json(group: &GroupRecord) -> Value {
+/// The catalog's price and capability fields of a group (what the legacy `/v2/model/info`
+/// listed), or null when the group names no single priced model.
+fn info_json(info: Option<&ModelInfo>) -> Value {
+    info.map_or(Value::Null, |i| {
+        json!({
+            "mode": i.mode,
+            "input_cost_per_token": i.input_cost_per_token,
+            "output_cost_per_token": i.output_cost_per_token,
+            "max_input_tokens": i.max_input_tokens,
+            "max_output_tokens": i.max_output_tokens,
+            "supports": i.supports,
+            "deprecation_date": i.deprecation_date,
+        })
+    })
+}
+
+pub(crate) fn group_json(group: &GroupRecord, info: Option<&ModelInfo>) -> Value {
     json!({
+        "info": info_json(info),
         "id": group.id,
         "owner_org_id": group.owner_org,
         "name": group.name,
@@ -114,13 +131,18 @@ async fn list<Au: AdminAuthority, M: ModelsFlows>(
     let mut rows = st.service.list_groups(&caller.actor, after, limit).await?;
     let more = rows.len() > page.limit;
     rows.truncate(page.limit);
+    let mut items = Vec::with_capacity(rows.len());
+    for group in &rows {
+        let info = st.service.group_info(group).await?;
+        items.push(group_json(group, info.as_ref()));
+    }
     let next_cursor = if more {
         rows.last().map(|g| g.id.to_string())
     } else {
         None
     };
     Ok(ok(&json!({
-        "items": rows.iter().map(group_json).collect::<Vec<_>>(),
+        "items": items,
         "next_cursor": next_cursor,
     })))
 }
@@ -131,7 +153,11 @@ async fn read<Au: AdminAuthority, M: ModelsFlows>(
     Path(id): Path<String>,
 ) -> Result<Response, AdminError> {
     let group = st.service.get_group(&caller.actor, path_id(&id)?).await?;
-    Ok(with_etag(ok(&group_json(&group)), group.version))
+    let info = st.service.group_info(&group).await?;
+    Ok(with_etag(
+        ok(&group_json(&group, info.as_ref())),
+        group.version,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -188,7 +214,7 @@ async fn create<Au: AdminAuthority, M: ModelsFlows>(
             .unwrap_or(false),
     };
     let group = st.service.create_group(&caller.actor, draft).await?;
-    let mut resp = with_etag(created(&group_json(&group)), group.version);
+    let mut resp = with_etag(created(&group_json(&group, None)), group.version);
     if let Ok(location) = HeaderValue::from_str(&format!("/admin/v1/model-groups/{}", group.id)) {
         resp.headers_mut().insert(http::header::LOCATION, location);
     }
@@ -237,7 +263,7 @@ async fn apply<Au: AdminAuthority, M: ModelsFlows>(
         .service
         .update_group(&caller.actor, path_id(id)?, version, patch)
         .await?;
-    Ok(with_etag(ok(&group_json(&group)), group.version))
+    Ok(with_etag(ok(&group_json(&group, None)), group.version))
 }
 
 async fn update<Au: AdminAuthority, M: ModelsFlows>(
