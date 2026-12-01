@@ -362,7 +362,7 @@ mod tests {
     use litellm_redis_types::{RedisUrl, UnixSocket};
     use pkcs8::{
         EncryptedPrivateKeyInfo,
-        der::Encode,
+        der::{self, Encode},
         pkcs5::{self, pbes2},
     };
     use rstest::rstest;
@@ -659,6 +659,37 @@ MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
                     pkcs5::Error::AlgorithmParametersInvalid { .. }
                 )))
             ),
+            "{result:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::octet_string(vec![0x04, 0x03, 1, 2, 3], der::Tag::OctetString)]
+    #[case::null_before_a_key([vec![0x05, 0x00], key_der()].concat(), der::Tag::Null)]
+    fn a_decrypted_key_that_is_not_one_sequence_is_refused(
+        #[case] plaintext: Vec<u8>,
+        #[case] actual: der::Tag,
+    ) {
+        let params = pbes2::Parameters {
+            kdf: pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha256),
+            encryption: pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+        };
+        let encrypted_data = params.encrypt(KEY_PASSWORD, &plaintext).unwrap();
+        let key = EncryptedPrivateKeyInfo {
+            encryption_algorithm: params.into(),
+            encrypted_data: &encrypted_data,
+        }
+        .to_der()
+        .unwrap();
+
+        let result = decrypt(&key, KEY_PASSWORD);
+
+        let expected = der::ErrorKind::TagUnexpected {
+            expected: Some(der::Tag::Sequence),
+            actual,
+        };
+        assert!(
+            matches!(&result, Err(KeyError::Decrypt(pkcs8::Error::Asn1(error))) if error.kind() == expected),
             "{result:?}"
         );
     }

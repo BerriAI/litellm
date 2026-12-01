@@ -59,8 +59,8 @@ pub(crate) fn decrypt(der: &[u8], password: &str) -> Result<SecretDocument, KeyE
     let iterations = kdf.iteration_count as usize;
     let plaintext = pbkdf2_hmac(password.as_bytes(), kdf.salt, iterations, digest, &mut key)
         .and_then(|()| openssl::symm::decrypt(cipher, &key, Some(iv), info.encrypted_data))
-        .map(Zeroizing::new)
         // The error `pkcs5`'s own decrypt returns for a wrong ssl_password
         .map_err(|_| refused(pkcs5::Error::EncryptFailed))?;
-    SecretDocument::try_from(plaintext.as_slice()).map_err(|error| KeyError::Decrypt(error.into()))
+    // From the `Vec`, as `pkcs8`'s own decrypt does, which requires the plaintext to be one DER SEQUENCE
+    SecretDocument::try_from(plaintext).map_err(|error| KeyError::Decrypt(error.into()))
 }
