@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, ChevronDown, ChevronRight } from "lucide-react";
-import { useState, type KeyboardEvent } from "react";
+import { useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { usageHrefForToolBudget } from "@/app/(dashboard)/usage/_components/usageUrlState";
 import { AIToolLogo } from "@/components/shared/AIToolLogo";
@@ -51,6 +51,9 @@ const parseAmount = (draft: string | undefined, saved: number | null) => {
   return /^(?:\d+\.?\d*|\.\d+)$/.test(text) ? Number(text) : NaN;
 };
 const toolLabel = (toolId: string) => knownTools.get(toolId) ?? toolId.replace(/^user-agent:/, "");
+const exampleTools = ["claude-code", "cursor", "copilot"] as const;
+const hasLimit = ({ max_budget, default_member_max_budget }: Budget) =>
+  max_budget != null || default_member_max_budget != null;
 
 const limitState = ({ spend, max_budget }: Budget) => {
   if (max_budget == null) return null;
@@ -73,20 +76,32 @@ export function AIToolBudgetCell({ teamId, userId, onOpen }: { teamId: string; u
   const { t } = useTranslation();
   const { data } = useQuery(budgetQuery(teamId, userId));
   if (!data) return <span className="text-muted-foreground">–</span>;
+  const hasLimits = data.some(hasLimit);
   const tools = data.filter(({ spend, max_budget }) => spend > 0 || max_budget != null).sort(compareBudgets);
   return (
     <Button
       variant="ghost"
       size="sm"
+      type="button"
       onClick={onOpen}
-      aria-label={t("teams.aiToolBudgets.viewDetails")}
+      aria-label={t(hasLimits ? "teams.aiToolBudgets.viewDetails" : "teams.aiToolBudgets.setLimits")}
       className="h-auto gap-2 px-2 py-1 text-xs tabular-nums"
     >
-      {tools.length === 0 && <span className="text-muted-foreground">–</span>}
+      {tools.length === 0 && (
+        <span aria-hidden className="flex gap-0.5 opacity-65">
+          {exampleTools.map((toolId) => (
+            <AIToolLogo key={toolId} toolId={toolId} />
+          ))}
+        </span>
+      )}
       {tools.slice(0, 2).map((budget) => {
         const label = toolLabel(budget.tool_id);
         const state = limitState(budget);
-        const status = state ? ` · ${t(`teams.aiToolBudgets.${state}`)}` : "";
+        const status = state
+          ? ` · ${t(`teams.aiToolBudgets.${state}`)}`
+          : budget.max_budget == null
+            ? ` · ${t("teams.aiToolBudgets.unlimited")}`
+            : "";
         const spend = money(budget.spend);
         return (
           <span key={budget.tool_id} className="inline-flex items-center gap-1" title={`${label}: ${spend}${status}`}>
@@ -102,7 +117,11 @@ export function AIToolBudgetCell({ teamId, userId, onOpen }: { teamId: string; u
         );
       })}
       {tools.length > 2 && <span className="text-muted-foreground">+{tools.length - 2}</span>}
-      {tools.length > 0 && <ChevronRight aria-hidden className="size-3 text-muted-foreground" />}
+      {hasLimits ? (
+        <ChevronRight aria-hidden className="size-3 text-muted-foreground" />
+      ) : (
+        <span className="text-muted-foreground underline underline-offset-4">{t("teams.aiToolBudgets.setLimits")}</span>
+      )}
     </Button>
   );
 }
@@ -220,6 +239,8 @@ export function AIToolBudgets({ teamId, userId }: { teamId: string; userId?: str
   const { i18n, t } = useTranslation();
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState<string>();
+  const inactiveTools = useRef<HTMLDetailsElement>(null);
+  const inactiveSummary = useRef<HTMLElement>(null);
   const query = budgetQuery(teamId, userId);
   const budgets = useQuery(query);
   const update = useMutation({
@@ -249,10 +270,19 @@ export function AIToolBudgets({ teamId, userId }: { teamId: string; userId?: str
       budget.budget_duration != null,
   );
   const trackedIds = new Set(tracked.map((budget) => budget.tool_id));
+  const showEmptyState = budgets.isSuccess && !tracked.some(hasLimit);
   const inactive = [
     ...AI_TOOLS.filter(({ id }) => !trackedIds.has(id)).map(({ id }) => ({ tool_id: id, spend: 0, max_budget: null })),
     ...(budgets.data ?? []).filter((budget) => !trackedIds.has(budget.tool_id) && !knownTools.has(budget.tool_id)),
   ];
+  const addLimit = () => {
+    if (inactiveTools.current) {
+      inactiveTools.current.open = true;
+      inactiveSummary.current?.focus();
+    } else if (tracked[0]) {
+      setEditing(tracked[0].tool_id);
+    }
+  };
 
   const renderTool = (budget: Budget) => {
     const { tool_id, spend, max_budget } = budget;
@@ -365,9 +395,11 @@ export function AIToolBudgets({ teamId, userId }: { teamId: string; userId?: str
   return (
     <section aria-label={t("teams.aiToolBudgets.title")} className="space-y-2 border-t pt-3">
       <h3 className="text-sm font-medium">{t("teams.aiToolBudgets.title")}</h3>
-      <p className="text-xs text-muted-foreground">
-        {t(userId === undefined ? "teams.aiToolBudgets.teamDescription" : "teams.aiToolBudgets.description")}
-      </p>
+      {!showEmptyState && (
+        <p className="text-xs text-muted-foreground">
+          {t(userId === undefined ? "teams.aiToolBudgets.teamDescription" : "teams.aiToolBudgets.description")}
+        </p>
+      )}
       <a
         className="inline-flex items-center gap-1 text-xs font-medium underline underline-offset-4"
         href={usageHrefForToolBudget(teamId, userId)}
@@ -378,10 +410,27 @@ export function AIToolBudgets({ teamId, userId }: { teamId: string; userId?: str
       {budgets.isError && <p role="alert">{t("teams.aiToolBudgets.loadError")}</p>}
       {budgets.isSuccess && (
         <div>
+          {showEmptyState && (
+            <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 p-3">
+              <p className="flex-1 text-xs text-muted-foreground">
+                {t("teams.aiToolBudgets.emptyDescription", {
+                  tool1: toolLabel(exampleTools[0]),
+                  tool2: toolLabel(exampleTools[1]),
+                  tool3: toolLabel(exampleTools[2]),
+                })}
+              </p>
+              <Button type="button" size="sm" variant="outline" onClick={addLimit}>
+                {t("teams.aiToolBudgets.addLimit")}
+              </Button>
+            </div>
+          )}
           <ul>{tracked.sort(compareBudgets).map(renderTool)}</ul>
           {inactive.length > 0 && (
-            <details className="group mt-2 rounded-md border px-3">
-              <summary className="flex cursor-pointer items-center justify-between py-2.5 text-sm font-medium">
+            <details ref={inactiveTools} className="group mt-2 rounded-md border px-3">
+              <summary
+                ref={inactiveSummary}
+                className="flex cursor-pointer items-center justify-between py-2.5 text-sm font-medium"
+              >
                 {t("teams.aiToolBudgets.moreTools")}
                 <ChevronDown aria-hidden className="size-4 group-open:rotate-180" />
               </summary>

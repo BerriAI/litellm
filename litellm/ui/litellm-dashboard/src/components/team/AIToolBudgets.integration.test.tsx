@@ -11,6 +11,26 @@ afterEach(() => {
   testQueryClient.clear();
 });
 
+it("offers to set limits from a member row with no recorded tools", async () => {
+  const onOpen = vi.fn();
+  vi.stubGlobal("fetch", () => Promise.resolve(jsonResponse([])));
+  renderWithProviders(<AIToolBudgetCell teamId="demo" userId="alice" onOpen={onOpen} />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "Set limits" }));
+  expect(onOpen).toHaveBeenCalledOnce();
+});
+
+it.each(["alice", undefined])("reveals the tool editor choices for scope %s with no limits", async (userId) => {
+  vi.stubGlobal("fetch", () => Promise.resolve(jsonResponse([])));
+  renderWithProviders(<AIToolBudgets teamId="demo" userId={userId} />);
+
+  expect(await screen.findByText("Limit spend per AI tool, like Claude Code, Cursor or GitHub Copilot.")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Add limit" }));
+  expect(screen.getByText("Tools with no spend or limit")).toHaveFocus();
+  fireEvent.click(screen.getByRole("button", { name: "Set Claude Code limit" }));
+  expect(screen.getByRole("textbox", { name: "Claude Code limit (USD)" })).toBeVisible();
+});
+
 it("shows a save error and lets the admin retry the same limit", async () => {
   let writes = 0;
   vi.stubGlobal("fetch", (request: Request) => {
@@ -67,6 +87,7 @@ it.each([
 
   await waitFor(() => expect(writes).toEqual([{ path, body: { tool_id: "claude-code", max_budget: 0.05 } }]));
   expect(await screen.findByText("$0.02 of $0.05")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Add limit" })).not.toBeInTheDocument();
 });
 
 it("shows at-risk tools on the member row and updates it when a limit changes", async () => {
@@ -140,12 +161,14 @@ it("saves a team default and shows the shared budget reset date", async () => {
   });
   renderWithProviders(<AIToolBudgets teamId="demo" />);
 
+  fireEvent.click(await screen.findByRole("button", { name: "Add limit" }));
   fireEvent.click(await screen.findByRole("button", { name: "Set Claude Code limit" }));
   fireEvent.change(screen.getByRole("textbox", { name: "Default per member (USD)" }), { target: { value: "5" } });
   fireEvent.change(screen.getByRole("combobox", { name: "Reset period" }), { target: { value: "7d" } });
   fireEvent.click(screen.getByRole("button", { name: "Save Claude Code limit" }));
 
   expect(await screen.findByText("$5.00 default per member")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Add limit" })).not.toBeInTheDocument();
   expect(screen.getByText(/^Resets /)).toBeInTheDocument();
   expect(writes).toEqual([
     { tool_id: "claude-code", max_budget: null, default_member_max_budget: 5, budget_duration: "7d" },
