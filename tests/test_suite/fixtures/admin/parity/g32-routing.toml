@@ -1,0 +1,9 @@
+# Legacy fallback and router settings routes (appendix A.2 g32) and where they went (plan P10
+# Task 18). The three values of `fallback_type` are the three chains of a model group.
+rows = [
+  ["POST", "/fallback", "route", "PUT /admin/v1/model-groups/{id}/fallbacks"],
+  ["GET", "/fallback/{model}", "route", "GET /admin/v1/model-groups/{id}/fallbacks"],
+  ["DELETE", "/fallback/{model}", "route", "PUT /admin/v1/model-groups/{id}/fallbacks"],
+  ["GET", "/router/fields", "route", "GET /admin/v1/meta/routing-fields"],
+  ["GET", "/router/settings", "route", "GET /admin/v1/routing-defaults"],
+]
