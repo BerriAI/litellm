@@ -1873,7 +1873,7 @@ async def _store_refreshed_oauth_credential(
         return False
     refreshed: Final[OAuthCredentialPayload] = _OAUTH_CREDENTIAL_PAYLOAD_ADAPTER.validate_python(
         {
-            **payload,
+            **{key: value for key, value in payload.items() if key != "connected_at"},
             "refresh_token": payload.get("refresh_token") or refreshed_from,
             **({"connected_at": grant["connected_at"]} if "connected_at" in grant else {}),
             **({"needs_scopes": grant["needs_scopes"]} if "needs_scopes" in grant else {}),
@@ -1978,14 +1978,7 @@ async def _record_oauth_scope_refusal(
     latest_grant: Final = None if latest is None else decode_oauth_payload(latest.credential_b64)
     if latest is None or latest_grant is None or latest.credential_b64 == row.credential_b64:
         return
-    connected_at: Final = grant.get("connected_at")
-    same_grant: Final = (
-        latest_grant.get("connected_at") == connected_at
-        if connected_at
-        else {key: value for key, value in latest_grant.items() if key != "needs_scopes"}
-        == {key: value for key, value in grant.items() if key != "needs_scopes"}
-    )
-    if same_grant:
+    if latest_grant.get("connected_at") == grant.get("connected_at"):
         await _record_oauth_scope_refusal(prisma_client, latest, scope)
 
 
