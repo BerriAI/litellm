@@ -67114,13 +67114,13 @@
         ]
     },
     "zoom_ai/auto": {
-        "input_cost_per_second": 9.667e-05,
+        "input_cost_per_second": 5.5e-05,
         "litellm_provider": "zoom_ai",
         "metadata": {
-            "calculation": "$0.0058/60 seconds = $0.00009667 per second",
-            "note": "zoom.ai/pricing has no auto rate. Used only when the model Scribe picked has no row of its own, at the highest standard-model rate since auto never picks a premium model",
-            "original_pricing_per_minute": 0.0058,
-            "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "note": "zoom.ai/pricing has no auto rate. Used only when the model Scribe picked has no row of its own, at the Fast rate since Scribe's automatic selection picks a standard model and the multilingual and whisper models have rows",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
         },
         "mode": "audio_transcription",
         "output_cost_per_second": 0.0,
