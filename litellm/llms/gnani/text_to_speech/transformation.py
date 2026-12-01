@@ -27,6 +27,44 @@ _AUDIO_CONFIGS: Final = MappingProxyType(
     }
 )
 _DEFAULT_RESPONSE_FORMAT: Final = "mp3"
+_TIMBRE_V3_OPENAI_VOICES: Final = MappingProxyType(
+    {
+        "alloy": "Shivani",
+        "nova": "Lakshmi",
+        "shimmer": "Kalpana",
+        "coral": "Chetana",
+        "sage": "Vasudha",
+        "marin": "Riyaa",
+        "echo": "Avinash",
+        "onyx": "Shubham",
+        "fable": "Prakash",
+        "ash": "Devansh",
+        "ballad": "Yashraj",
+        "verse": "Harshad",
+        "cedar": "Nitin",
+    }
+)
+_OPENAI_VOICES_BY_MODEL: Final = MappingProxyType(
+    {
+        "timbre-v2.5": MappingProxyType(
+            {
+                "alloy": "Nalini",
+                "nova": "Bhavna",
+                "shimmer": "Yashvi",
+                "coral": "Urmila",
+                "sage": "Jwala",
+                "marin": "Chitra",
+                "echo": "Deepak",
+                "onyx": "Roopesh",
+                "fable": "Vikrant",
+                "ash": "Hemraj",
+                "ballad": "Jalaj",
+                "verse": "Omkar",
+                "cedar": "Pranav",
+            }
+        ),
+    }
+)
 _CALLER_FIELDS: Final = ("language", "audio_config")
 _KEY_HEADER: Final = "X-API-Key-ID"
 _RAW_AUDIO: Final = "application/octet-stream"
@@ -45,6 +83,11 @@ def _audio_config(model: str, response_format: str, caller_config: object) -> Ma
     if native is None:
         raise BadRequestError(message="Gnani audio_config must be an object", model=model, llm_provider="gnani")
     return {**mapped, **native}
+
+
+def _gnani_voice(model: str, voice: str) -> str:
+    openai_voices: Final = _OPENAI_VOICES_BY_MODEL.get(model.removeprefix("gnani/"), _TIMBRE_V3_OPENAI_VOICES)
+    return openai_voices.get(voice.lower(), voice)
 
 
 def _media_type(raw_response: httpx.Response) -> str:
@@ -96,7 +139,7 @@ class GnaniTextToSpeechConfig(BaseTextToSpeechConfig):
             )
         fields: Final = _caller_fields(caller_kwargs)
         speed: Final = optional_params.get("speed")
-        return voice, {
+        return _gnani_voice(model, voice), {
             **({"language": fields["language"]} if "language" in fields else {}),
             "audio_config": _audio_config(
                 model,
