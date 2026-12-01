@@ -19,7 +19,8 @@ use crate::{
 /// Python resolves a JWT customer claim after auth and applies its budgets and models. A key
 /// that sends the team header also stays with Python, which reads that header after auth.
 /// A JWT whose caller belongs to a team or names a user is served, unless its team or its user
-/// holds a column nothing native reads yet, which it goes to Python over.
+/// holds a column nothing native reads yet, which it goes to Python over. A JWT that earned a
+/// team join goes to Python, which makes the join.
 pub(super) fn caller(
     admit: &Admit,
     request: &Parts,
@@ -64,10 +65,16 @@ pub(super) fn caller(
                     .or_else(key_team)
                     .or_else(scope_mappings)
                     .or_else(|| customer_claims(admit)),
-                Credential::Jwt { .. } => customer_claims(admit).or_else(|| {
-                    let column = unserved_held(&caller.affiliation.holder)?;
-                    Some(Reason::new(Refused::Credential, column))
-                }),
+                Credential::Jwt { joins, .. } => customer_claims(admit)
+                    .or_else(|| {
+                        joins
+                            .is_some()
+                            .then(|| Reason::new(Refused::Credential, "team_join"))
+                    })
+                    .or_else(|| {
+                        let column = unserved_held(&caller.affiliation.holder)?;
+                        Some(Reason::new(Refused::Credential, column))
+                    }),
             }
         }
         Err(error) => Some(Reason::new(

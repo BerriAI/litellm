@@ -1384,7 +1384,8 @@ impl AuthCall {
     fn authenticate_jwt(request: RequestFacts, settings: &AuthSettings) -> AuthCall {
         let settings = settings.0.clone();
         call(move |host| async move {
-            core::authenticate_jwt(&host, &request.request(), &settings)
+            let outcome = core::authenticate_jwt(&host, &request.request(), &settings).await?;
+            core::commit_earned(&host, outcome)
                 .await
                 .map(|o| AuthOutcome(Ended::Outcome(o)))
         })

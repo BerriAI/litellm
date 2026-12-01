@@ -26,6 +26,7 @@ mod value;
 
 pub use affiliation::{Affiliation, Holder, Named, Team, TeamCopy};
 pub use caller::{Caller, Credential, JwtActor, JwtStamp, NotACaller, StoredKey, Via};
+pub use commit::commit_team_join;
 pub use error::{
     AddressNotAllowed, AgentIdentityFailure, AssertionRejection, AuthzDenial, BudgetExceeded,
     ClaimDenial, DeniedList, Error, JwtDenial, KeyDenial, KeyError, KeyFailure, ModelAccessDenied,
@@ -135,6 +136,23 @@ pub async fn authenticate_jwt<H: AuthHost>(
                 outcome => key_outcome(outcome),
             }
         }
+    }
+}
+
+/// Makes the team join an authenticated JWT earned, for a host that serves every request it
+/// authenticates. A host that may still hand the request on commits it once it is certain to
+/// serve it.
+pub async fn commit_earned<H: AuthHost>(host: &H, outcome: Outcome<H::Rows>) -> Authenticated<H> {
+    let join = match &outcome {
+        Outcome::Authenticated(Identity::Jwt(identity)) => identity.joins.clone(),
+        _ => None,
+    };
+    let Some(join) = join else {
+        return Ok(outcome);
+    };
+    match commit::commit_team_join(host, &join).await {
+        Ok(()) => Ok(outcome),
+        Err(error) => denied(error, None),
     }
 }
 

@@ -896,6 +896,7 @@ mod tests {
                 actor: JwtActor::User {
                     role: LitellmRole::InternalUser,
                 },
+                joins: None,
             },
             affiliation: Affiliation {
                 holder,

@@ -76,7 +76,7 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: not_native
+    over: team_join
 
   - name: a user JWT naming a user with a budget
     jwt: {claims: {sub: user-capped}}

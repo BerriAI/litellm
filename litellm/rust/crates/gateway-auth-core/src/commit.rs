@@ -4,6 +4,7 @@
 use crate::{
     AuthHost, Error, JwtDenial, Rows,
     authn::jwt::{KeyMappingWrite, mapping::Registration},
+    identity::jwt::TeamJoin,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -11,7 +12,7 @@ pub(crate) enum Grant<R: Rows> {
     /// `AgentIdentityStore.record_authentication` for a managed agent.
     RecordAgentAuthentication(R::Agent),
     /// `team_member_add` for a provisioned user who is not yet in the team the JWT selected.
-    AddTeamMember { user_id: String, team_id: String },
+    AddTeamMember(TeamJoin),
     /// A JWT's virtual key mapping under `auto_register` or `link_only`.
     CreateKeyMapping(Registration),
 }
@@ -28,6 +29,14 @@ impl<R: Rows> Default for Grants<R> {
 impl<R: Rows> Grants<R> {
     pub(crate) fn with(self, grant: Grant<R>) -> Self {
         Self(self.0.into_iter().chain([grant]).collect())
+    }
+
+    /// These grants and then `join`, for a path that writes the join itself.
+    pub(crate) fn joining(self, join: Option<TeamJoin>) -> Self {
+        match join {
+            Some(join) => self.with(Grant::AddTeamMember(join)),
+            None => self,
+        }
     }
 }
 
@@ -50,13 +59,16 @@ pub(crate) async fn apply<H: AuthHost>(
                     return Err(JwtDenial::AgentIdentity(failure).into());
                 }
             }
-            Grant::AddTeamMember { user_id, team_id } => {
-                host.add_team_member(&user_id, &team_id).await?;
-            }
+            Grant::AddTeamMember(join) => commit_team_join(host, &join).await?,
             Grant::CreateKeyMapping(registration) => {
                 applied.key_mapping = Some(host.create_key_mapping(&registration.row()).await?);
             }
         }
     }
     Ok(applied)
+}
+
+/// Makes the team join a served request earned.
+pub async fn commit_team_join<H: AuthHost>(host: &H, join: &TeamJoin) -> Result<(), Error> {
+    host.add_team_member(&join.user_id, &join.team_id).await
 }

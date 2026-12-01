@@ -116,6 +116,7 @@ mod tests {
             actor: JwtActor::User {
                 role: LitellmRole::InternalUser,
             },
+            joins: None,
         };
         in_team(credential, team)
     }

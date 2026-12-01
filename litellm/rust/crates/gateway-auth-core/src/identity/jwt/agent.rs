@@ -24,6 +24,7 @@ pub(crate) fn autonomous_identity<R: Rows>(
             project: None,
         },
         end_user: None,
+        joins: None,
     }
 }
 

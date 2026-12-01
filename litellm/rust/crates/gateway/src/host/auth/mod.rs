@@ -1958,6 +1958,7 @@ mod tests {
                         user_email: None,
                     },
                     actor: JwtActor::User { role },
+                    joins: None,
                 },
                 role
             )
