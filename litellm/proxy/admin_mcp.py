@@ -245,16 +245,15 @@ async def _authorize_hosted_caller(
     from litellm.proxy.auth.user_api_key_auth import (
         _resolve_request_principal,  # pyright: ignore[reportPrivateUsage]  # reuse the gateway principal projection
     )
-    from litellm.proxy.mcp_server.bridge_token_flow import (
-        _resolve_request_auth,  # pyright: ignore[reportPrivateUsage]  # shared MCP bearer identity validation
-    )
+    from litellm.proxy.mcp_server.bridge_token_flow import resolve_mcp_request_auth
     from litellm.proxy.proxy_server import prisma_client
 
     try:
-        resolved: Final = await _resolve_request_auth(request)
-        identity: Final[UserAPIKeyAuth]
-        if isinstance(resolved, proxy_jwt.JwtIdentity):
-            identity = UserAPIKeyAuth(
+        resolved: Final = await resolve_mcp_request_auth(request, report_outages=True)
+        if resolved is None:
+            raise AdminError("Gateway could not validate the bearer credential.", 401)
+        identity: Final = (
+            UserAPIKeyAuth(
                 user_id=resolved.user_id,
                 agent_id=resolved.agent_id,
                 token=hash_token(credential),
@@ -266,10 +265,9 @@ async def _authorize_hosted_caller(
                     else LitellmUserRoles.INTERNAL_USER
                 ),
             )
-        elif isinstance(resolved, UserAPIKeyAuth):
-            identity = resolved
-        else:
-            raise AdminError("Gateway could not validate the bearer credential.", 401)
+            if isinstance(resolved, proxy_jwt.JwtIdentity)
+            else resolved
+        )
         principal: Final = _resolve_request_principal(request, identity)
         if not principal.subject:
             raise AdminError("Hosted MCP requires an authenticated identity.", 401)
