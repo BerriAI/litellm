@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_permissions\n                       (id, subject_kind, subject_id, servers, toolsets, tool_allow, tool_block,\n                        tool_search_enabled)\n                     VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7)\n                     ON CONFLICT (subject_kind, subject_id) DO NOTHING\n                     RETURNING version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "UuidArray",
+        "UuidArray",
+        "Jsonb",
+        "Jsonb",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8e8b2b6fcbae166515d24318ab6a94bd501d389885dd366be6ddc9d3e31842c9"
+}

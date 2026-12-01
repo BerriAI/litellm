@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.id, t.name, t.mcp_tool_id, mt.server_id AS \"server_id?\", t.org_id,\n                  tp.policy AS \"policy?\", tp.version AS \"policy_version?\"\n             FROM tools t\n             LEFT JOIN mcp_tools mt ON mt.id = t.mcp_tool_id\n             LEFT JOIN mcp_servers s ON s.id = mt.server_id\n             LEFT JOIN tool_policies tp ON tp.tool_id = t.id\n            WHERE (s.id IS NULL OR s.deleted_at IS NULL)\n              AND ($1::uuid IS NULL OR t.id = $1) AND ($2::text IS NULL OR t.name = $2)\n            ORDER BY t.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "mcp_tool_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "server_id?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "policy?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "policy_version?",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "f535527f90af7b3fce608f6fabe8ccf7251ab0539e89b78d43d3057cbfe47526"
+}

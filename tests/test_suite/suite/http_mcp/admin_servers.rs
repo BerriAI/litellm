@@ -33,8 +33,9 @@ use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_redis::{KeySpace, RedisMcpDrafts};
 use litellm_ports::mcp::{
     CallContext, ConnectError, CredentialSource, ItemPage, OutboundHeaders, ResolvedCredential,
-    ToolPage, UpstreamClient, UpstreamConnector, UpstreamError, UpstreamRef,
+    ToolPage, ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
 };
+use litellm_domain::mcp::session::UpstreamRef;
 use litellm_ports::mcp_server_ops::{DraftOAuthClient, DraftStore, DraftStoreError};
 use litellm_ports::media::{DocumentFetcher, FetchError, FetchScope, FetchedDocument};
 use litellm_ports::sandbox::{
@@ -43,7 +44,7 @@ use litellm_ports::sandbox::{
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_test_suite::redis::TestRedis;
-use litellm_util::envelope::EnvelopeError;
+use litellm_ports::secrets::EnvelopeError;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -839,6 +840,7 @@ impl UpstreamClient for OneToolClient {
         &'a self,
         _: &'a str,
         _: Option<Value>,
+        _: Option<&'a ToolResume>,
         _: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
         Box::pin(async { Err(UpstreamError::Unavailable) })

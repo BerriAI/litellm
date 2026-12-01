@@ -96,7 +96,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::config::BootstrapConfig;
-use crate::identity_wiring::{Api, Identity, PgGate, public_base_url};
+use crate::identity_wiring::{Identity, PgGate, public_base_url};
 use crate::mcp_adapters::{
     DirectoryIdpKinds, InstanceSink, LateDirectory, OidcAssertionRenewer, Shared,
     SnapshotIdJagDirectory, UnconfiguredRunner, UserOAuthAdapter,
@@ -862,7 +862,7 @@ pub(crate) fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Router, S
         UnconfiguredRunner,
         ProbeLimits {
             timeout: PROBE_TIMEOUT,
-            max_pages: cfg.mcp.page_cap,
+            max_pages: usize::try_from(cfg.mcp.page_cap).unwrap_or(usize::MAX),
         },
     );
     let server_ops = Arc::new(ServerOps::new(
