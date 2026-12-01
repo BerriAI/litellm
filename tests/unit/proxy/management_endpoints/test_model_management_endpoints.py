@@ -9280,8 +9280,9 @@ class TestTeamMemberAutoRouterWrites:
     @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
     @pytest.mark.parametrize("change_config", [False, True])
     async def test_team_admin_unrelated_updates_preserve_stored_environment_references(
-        self, endpoint: str, change_config: bool
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str, change_config: bool
     ) -> None:
+        monkeypatch.setenv("SAVED_JEV_KEY", "synthetic-saved-jev-key")
         connection: Final = {"api_key": "os.environ/SAVED_JEV_KEY", "api_base": "os.environ/SAVED_JEV_BASE"}
         stored_config: Final = self._classifier_config(connection, True)
         row: Final = self._row().model_copy(update={"litellm_params": {
@@ -9699,8 +9700,9 @@ class TestTeamMemberAutoRouterWrites:
     @pytest.mark.parametrize("stored_legacy,supplied_legacy", [(True, True), (True, False), (False, True), (False, False)])
     @pytest.mark.parametrize("change", ["save", "rotate", "move", "move-without-key", "reset", "heuristic"])
     async def test_jev_dashboard_save_preserves_server_transport(
-        self, endpoint: str, change: str, stored_legacy: bool, supplied_legacy: bool
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str, change: str, stored_legacy: bool, supplied_legacy: bool
     ) -> None:
+        monkeypatch.setenv("TYPESAFE_API_KEY", "synthetic-environment-jev-key")
         original: Final = self._row()
         transport: Final = {"api_key": "synthetic-original-jev-key", "api_base": "https://jev.example.com"}
         stored_config: Final = self._classifier_config(
@@ -9796,10 +9798,11 @@ class TestTeamMemberAutoRouterWrites:
         ],
     )
     async def test_decision_provider_changes_cannot_reuse_a_stored_key(
-        self, endpoint: str, stored_provider: str, stored_base: str | None,
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str, stored_provider: str, stored_base: str | None,
         supplied: Mapping[str, object], expected_transport: Mapping[str, object],
         stored_legacy: bool, supplied_legacy: bool,
     ) -> None:
+        monkeypatch.setenv("TYPESAFE_API_KEY", "synthetic-environment-jev-key")
         original: Final = self._row()
         row: Final = original.model_copy(update={"litellm_params": {
             "model": "auto_router/complexity_router",
