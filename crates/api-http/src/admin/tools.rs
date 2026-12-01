@@ -13,12 +13,12 @@ use litellm_app::mcp::tool_registry::{
     ToolRow, Uuid,
 };
 use litellm_domain::ids::{ApiKeyId, TeamId, ToolId};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
-use super::{created, no_content, ok, parsed, path_id, query_param};
+use super::{created, no_content, ok, parsed, path_id, query_param, shape};
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
 where
@@ -51,47 +51,137 @@ where
         })
 }
 
-fn tool_json(tool: &ToolRow) -> Value {
-    json!({
-        "id": tool.id.to_string(),
-        "name": tool.name,
-        "kind": if tool.mcp_tool.is_some() { "mcp" } else { "function" },
-        "server_id": tool.server.map(|server| server.to_string()),
-        "owner_org": tool.owner_org.map(|org| org.to_string()),
-        "policy": tool.policy.map(|p| json!({"policy": p.policy.name(), "version": p.version})),
-    })
+/// The policy a tool carries and the version a later write sends in `If-Match`.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ToolPolicyState {
+    pub policy: String,
+    pub version: u64,
 }
 
-fn override_json(row: &ToolOverrideRow) -> Value {
+/// What the override of a key or a team applies to: `kind` is `key` or `team`.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ToolOverrideTargetView {
+    pub kind: String,
+    pub id: String,
+}
+
+/// The policy a key or a team has for a tool in place of the tool's own.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ToolOverrideView {
+    pub id: String,
+    pub target: ToolOverrideTargetView,
+    pub policy: String,
+    pub version: u64,
+}
+
+/// A tool of the registry: an MCP tool seen on a server (`kind` `mcp`) or a function tool. The
+/// detail also lists its `overrides`.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct RegistryToolView {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub server_id: Option<String>,
+    pub owner_org: Option<String>,
+    pub policy: Option<ToolPolicyState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<Vec<ToolOverrideView>>,
+}
+
+/// The policy of a tool, `null` while none is set.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ToolPolicyReply {
+    pub policy: Option<String>,
+    pub version: Option<u64>,
+}
+
+/// The values a tool policy takes.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ToolPolicyOptionsReply {
+    pub options: Vec<String>,
+}
+
+/// What a tool has cost: a decimal string and the number of requests.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ToolSpendReply {
+    pub cost: String,
+    pub requests: u64,
+}
+
+/// The request logs of a tool; empty, and `source` says why.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ToolLogsReply {
+    #[schema(value_type = Vec<Object>)]
+    pub items: Vec<Value>,
+    pub next_cursor: Option<String>,
+    pub source: String,
+}
+
+/// An MCP tool seen on a live server.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct SeenMcpToolView {
+    pub id: String,
+    pub server_id: String,
+    pub server_owner_org: Option<String>,
+    pub name: String,
+}
+
+fn tool_view(tool: &ToolRow) -> RegistryToolView {
+    RegistryToolView {
+        id: tool.id.to_string(),
+        name: tool.name.clone(),
+        kind: if tool.mcp_tool.is_some() {
+            "mcp"
+        } else {
+            "function"
+        }
+        .to_owned(),
+        server_id: tool.server.map(|server| server.to_string()),
+        owner_org: tool.owner_org.map(|org| org.to_string()),
+        policy: tool.policy.map(|p| ToolPolicyState {
+            policy: p.policy.name().to_owned(),
+            version: p.version,
+        }),
+        overrides: None,
+    }
+}
+
+fn tool_json(tool: &ToolRow) -> Value {
+    shape(&tool_view(tool))
+}
+
+fn override_view(row: &ToolOverrideRow) -> ToolOverrideView {
     let (kind, id) = match row.target {
         OverrideTarget::Key(key) => ("key", key.to_string()),
         OverrideTarget::Team(team) => ("team", team.to_string()),
     };
-    json!({
-        "id": row.id.to_string(),
-        "target": {"kind": kind, "id": id},
-        "policy": row.policy.name(),
-        "version": row.version,
-    })
+    ToolOverrideView {
+        id: row.id.to_string(),
+        target: ToolOverrideTargetView {
+            kind: kind.to_owned(),
+            id,
+        },
+        policy: row.policy.name().to_owned(),
+        version: row.version,
+    }
+}
+
+fn override_json(row: &ToolOverrideRow) -> Value {
+    shape(&override_view(row))
 }
 
 fn detail_json(detail: &ToolDetail) -> Value {
-    let mut body = tool_json(&detail.tool);
-    if let Some(map) = body.as_object_mut() {
-        map.insert(
-            "overrides".to_owned(),
-            Value::Array(detail.overrides.iter().map(override_json).collect()),
-        );
-    }
-    body
+    let mut view = tool_view(&detail.tool);
+    view.overrides = Some(detail.overrides.iter().map(override_view).collect());
+    shape(&view)
 }
 
 fn seen_json(tool: &SeenMcpTool) -> Value {
-    json!({
-        "id": tool.id.to_string(),
-        "server_id": tool.server.to_string(),
-        "server_owner_org": tool.server_owner.map(|org| org.to_string()),
-        "name": tool.name,
+    shape(&SeenMcpToolView {
+        id: tool.id.to_string(),
+        server_id: tool.server.to_string(),
+        server_owner_org: tool.server_owner.map(|org| org.to_string()),
+        name: tool.name.clone(),
     })
 }
 
@@ -112,7 +202,12 @@ async fn list<Au: AdminAuthority, S: ToolRegistryFlows>(
 
 /// The values a tool policy takes, for a console to offer.
 async fn policy_options() -> Response {
-    ok(&json!({"options": ToolPolicy::ALL.iter().map(ToolPolicy::name).collect::<Vec<_>>()}))
+    ok(&shape(&ToolPolicyOptionsReply {
+        options: ToolPolicy::ALL
+            .iter()
+            .map(|policy| policy.name().to_owned())
+            .collect(),
+    }))
 }
 
 async fn read<Au: AdminAuthority, S: ToolRegistryFlows>(
@@ -131,15 +226,17 @@ async fn read_policy<Au: AdminAuthority, S: ToolRegistryFlows>(
 ) -> Result<Response, AdminError> {
     let id: ToolId = path_id(&id)?;
     let detail = st.service.get(&caller.actor, id).await?;
-    Ok(ok(&json!({
-        "policy": detail.tool.policy.map(|p| p.policy.name()),
-        "version": detail.tool.policy.map(|p| p.version),
+    Ok(ok(&shape(&ToolPolicyReply {
+        policy: detail.tool.policy.map(|p| p.policy.name().to_owned()),
+        version: detail.tool.policy.map(|p| p.version),
     })))
 }
 
-#[derive(Deserialize)]
+/// A tool policy by name (see `GET /admin/v1/tools/policy-options`).
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PolicyBody {
+#[schema(as = ToolPolicyBody)]
+pub(super) struct PolicyBody {
     policy: String,
 }
 
@@ -158,7 +255,10 @@ async fn set_policy<Au: AdminAuthority, S: ToolRegistryFlows>(
         .service
         .set_policy(&caller.actor, id, policy_of(&body.policy)?, if_match.0)
         .await?;
-    let reply = json!({"policy": row.policy.name(), "version": row.version});
+    let reply = shape(&ToolPolicyReply {
+        policy: Some(row.policy.name().to_owned()),
+        version: Some(row.version),
+    });
     Ok(if if_match.0.is_some() {
         ok(&reply)
     } else {
@@ -177,9 +277,11 @@ async fn list_overrides<Au: AdminAuthority, S: ToolRegistryFlows>(
     Ok(page.reply(detail.overrides, |row| row.id.to_string(), override_json))
 }
 
-#[derive(Deserialize)]
+/// An override of a tool's policy for exactly one of a key (`key_id`) and a team (`team_id`).
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct OverrideBody {
+#[schema(as = ToolOverrideBody)]
+pub(super) struct OverrideBody {
     #[serde(default)]
     key_id: Option<String>,
     #[serde(default)]
@@ -232,9 +334,9 @@ async fn spend<Au: AdminAuthority, S: ToolRegistryFlows>(
 ) -> Result<Response, AdminError> {
     let id: ToolId = path_id(&id)?;
     let spend = st.service.spend(&caller.actor, id).await?;
-    Ok(ok(&json!({
-        "cost": spend.cost.to_string(),
-        "requests": spend.requests,
+    Ok(ok(&shape(&ToolSpendReply {
+        cost: spend.cost.to_string(),
+        requests: spend.requests,
     })))
 }
 
@@ -247,10 +349,10 @@ async fn logs<Au: AdminAuthority, S: ToolRegistryFlows>(
 ) -> Result<Response, AdminError> {
     let id: ToolId = path_id(&id)?;
     st.service.get(&caller.actor, id).await?;
-    Ok(ok(&json!({
-        "items": [],
-        "next_cursor": null,
-        "source": "request_logs_not_available_until_observability",
+    Ok(ok(&shape(&ToolLogsReply {
+        items: Vec::new(),
+        next_cursor: None,
+        source: "request_logs_not_available_until_observability".to_owned(),
     })))
 }
 
