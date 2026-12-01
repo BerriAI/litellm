@@ -836,11 +836,14 @@ where
         &self,
         actor: &Actor,
         deleted: bool,
+        q: Option<String>,
         after: Option<(String, TeamId)>,
         limit: u32,
     ) -> Result<Vec<TeamRow>, TenancyError> {
         let scope = litellm_domain::admin::visible_scope(&actor.subject, AdminResource::Teams);
-        self.admin.list_teams(&scope, deleted, after, limit).await
+        self.admin
+            .list_teams(&scope, deleted, q.as_deref(), after, limit)
+            .await
     }
 
     pub async fn create_org(&self, actor: &Actor, name: String) -> Result<OrgId, TenancyError> {
@@ -968,7 +971,7 @@ flows! {
         fn get_team(&self, actor: &Actor, id: TeamId) -> Result<TeamDetail, TenancyError>;
         fn get_project(&self, actor: &Actor, id: ProjectId) -> Result<ProjectRow, TenancyError>;
         fn list_orgs(&self, actor: &Actor, after: Option<OrgId>, limit: u32) -> Result<Vec<OrgRow>, TenancyError>;
-        fn list_teams(&self, actor: &Actor, deleted: bool, after: Option<(String, TeamId)>, limit: u32) -> Result<Vec<TeamRow>, TenancyError>;
+        fn list_teams(&self, actor: &Actor, deleted: bool, q: Option<String>, after: Option<(String, TeamId)>, limit: u32) -> Result<Vec<TeamRow>, TenancyError>;
         fn list_projects(&self, actor: &Actor, after: Option<ProjectId>, limit: u32) -> Result<Vec<ProjectRow>, TenancyError>;
         fn list_members(&self, actor: &Actor, org: Option<OrgId>, team: Option<TeamId>, after: Option<MembershipId>, limit: u32) -> Result<Vec<MemberRow>, TenancyError>;
         fn list_joinable_teams(&self, actor: &Actor, after: Option<(String, TeamId)>, limit: u32) -> Result<Vec<TeamRow>, TenancyError>;
