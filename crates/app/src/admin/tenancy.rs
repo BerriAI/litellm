@@ -1020,6 +1020,14 @@ where
         self.tenancy.delete_team(actor, id, mode).await
     }
 
+    pub async fn delete_project(
+        &self,
+        actor: &Actor,
+        id: ProjectId,
+    ) -> Result<CascadeEffects, TenancyError> {
+        self.tenancy.delete_project(actor, id).await
+    }
+
     pub async fn add_membership(
         &self,
         actor: &Actor,
@@ -1116,6 +1124,7 @@ flows! {
         fn update_member_role(&self, actor: &Actor, id: MembershipId, expected_version: u64, role: Role) -> Result<u64, TenancyError>;
         fn delete_org(&self, actor: &Actor, id: OrgId) -> Result<CascadeEffects, TenancyError>;
         fn delete_team(&self, actor: &Actor, id: TeamId, mode: CascadeMode) -> Result<CascadeEffects, TenancyError>;
+        fn delete_project(&self, actor: &Actor, id: ProjectId) -> Result<CascadeEffects, TenancyError>;
         fn add_membership(&self, actor: &Actor, membership: NewMembership) -> Result<MembershipId, TenancyError>;
         fn remove_member(&self, actor: &Actor, id: MembershipId) -> Result<CascadeEffects, TenancyError>;
         fn set_limit_policy(&self, actor: &Actor, target: LimitTarget, policy: Option<LimitPolicy>, expected_version: u64) -> Result<u64, TenancyError>;

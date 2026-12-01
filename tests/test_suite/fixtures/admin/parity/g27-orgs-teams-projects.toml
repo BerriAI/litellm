@@ -12,7 +12,7 @@ rows = [
   ["POST", "/organization/new", "route", "POST /admin/v1/organizations"],
   ["PATCH", "/organization/update", "route", "PATCH /admin/v1/organizations/{id}"],
   ["PATCH", "/v2/organization/{organization_id}", "route", "PATCH /admin/v1/organizations/{id}"],
-  ["DELETE", "/project/delete", "other_phase", "P10 follow-up: DELETE /admin/v1/projects/{id} is not written yet"],
+  ["DELETE", "/project/delete", "route", "DELETE /admin/v1/projects/{id}"],
   ["GET", "/project/info", "route", "GET /admin/v1/projects/{id}"],
   ["GET", "/project/list", "route", "GET /admin/v1/projects"],
   ["POST", "/project/new", "route", "POST /admin/v1/projects"],

@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
+use http::StatusCode;
 use litellm_app::admin::tenancy::TenancyFlows;
 use litellm_app::admin::types::{LimitTarget, ProjectPatch, ProjectRow};
 use litellm_domain::ids::{ProjectId, TeamId};
@@ -33,7 +34,9 @@ where
         )
         .route(
             "/admin/v1/projects/{id}",
-            get(read::<Au, T>).patch(update::<Au, T>),
+            get(read::<Au, T>)
+                .patch(update::<Au, T>)
+                .delete(remove::<Au, T>),
         )
         .route(
             "/admin/v1/projects/{id}/limit-policy",
@@ -112,6 +115,19 @@ async fn create<Au: AdminAuthority, T: TenancyFlows>(
         .await
         .map_err(tenancy_error)?;
     Ok(created(&json!({"id": id})))
+}
+
+/// Soft-deletes the project; live keys refuse it (409 `cascade_conflict`).
+async fn remove<Au: AdminAuthority, T: TenancyFlows>(
+    State(st): State<Group<Au, T>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    st.service
+        .delete_project(&caller.actor, path_id(&id)?)
+        .await
+        .map_err(tenancy_error)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn read<Au: AdminAuthority, T: TenancyFlows>(

@@ -392,6 +392,15 @@ pub trait TenancyRepo: Send + Sync {
         limits: Option<&Limits>,
     ) -> impl Future<Output = Result<CascadeEffects, TenancyError>> + Send;
 
+    /// Soft-deletes a project: refused (`ActiveKeys`) while it has live keys, otherwise deletes the
+    /// grants to it and its memberships (project administrators), bumps the organization revision
+    /// and audits. The team and organization are untouched.
+    fn delete_project(
+        &self,
+        audit: &AuditEntry,
+        project: ProjectId,
+    ) -> impl Future<Output = Result<CascadeEffects, TenancyError>> + Send;
+
     /// Refuses while the organization has unfinished billing operations (`PendingOperations`)
     /// or live non-system teams (`Teams`). Otherwise retires its system team as
     /// [`TenancyRepo::delete_team`] with `Revoke` does, soft-deletes its private model groups

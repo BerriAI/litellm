@@ -3,7 +3,7 @@
 
 use http::{Method, StatusCode};
 use litellm_domain::authz::Role;
-use litellm_domain::ids::{OrgId, TeamId, UserId};
+use litellm_domain::ids::{OrgId, ProjectId, TeamId, UserId};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::tenancy::{NewOrg, NewTeam};
 use serde_json::{Value, json};
@@ -634,4 +634,124 @@ async fn bulk_team_member_above_the_callers_ceiling_refuses_the_request_and_writ
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(team_memberships(&rig, spare, base.team).await, 0);
+}
+
+async fn project_deleted(rig: &AdminRig, project: ProjectId) -> bool {
+    sqlx::query_scalar!(
+        r#"SELECT deleted_at IS NOT NULL AS "gone!" FROM projects WHERE id = $1"#,
+        to_uuid(project.ulid())
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn project_delete_is_for_platform_and_org_admins_and_refused_while_keys_are_live() {
+    let rig = AdminRig::new("tenancy_http_project_delete").await;
+    let base = &rig.base;
+    let new_project = |name: &str| {
+        base.tenancy.create_project(
+            &base.root,
+            litellm_ports::tenancy::NewProject {
+                team: base.team,
+                name: name.to_owned(),
+            },
+        )
+    };
+    let project = new_project("doomed").await.unwrap();
+    let uri = format!("/admin/v1/projects/{project}");
+    let delete = |who: &Browser, uri: String| {
+        let req = who.write(Method::DELETE, &uri);
+        async move { req.send(&rig.app).await.status() }
+    };
+
+    // A team administrator and a plain member may not delete it; nothing changes.
+    for (email, role) in [
+        ("ta@example.test", Role::TeamAdmin),
+        ("pm@example.test", Role::Member),
+    ] {
+        let user = base.user_with_password(email, PASSWORD).await;
+        base.tenancy
+            .add_membership(
+                &base.root,
+                litellm_ports::tenancy::NewMembership {
+                    user,
+                    org: base.org,
+                    team: Some(base.team),
+                    project: None,
+                    role,
+                },
+            )
+            .await
+            .unwrap();
+        let who = rig.login(email, PASSWORD).await;
+        assert_eq!(
+            delete(&who, uri.clone()).await,
+            StatusCode::FORBIDDEN,
+            "{email}"
+        );
+    }
+    assert!(!project_deleted(&rig, project).await);
+
+    // A live key of the project refuses the delete with a cascade conflict.
+    let owner = base
+        .user_with_password("owner@example.test", PASSWORD)
+        .await;
+    let key = ulid::Ulid::new();
+    sqlx::query!(
+        "INSERT INTO api_keys (id, org_id, team_id, project_id, state, block_reasons, owner_user_id,
+                               key_hash, key_prefix, issued_at, lineage_root_id)
+         VALUES ($1, $2, $3, $4, 'active', '{}', $5, $6, 'abcd1234', now(), $1)",
+        to_uuid(key),
+        to_uuid(base.org.ulid()),
+        to_uuid(base.team.ulid()),
+        to_uuid(project.ulid()),
+        to_uuid(owner.ulid()),
+        &key.to_bytes().repeat(2)[..32]
+    )
+    .execute(&base.pool)
+    .await
+    .unwrap();
+    let boss = rig.browser_with("oa@example.test", None, true).await;
+    let resp = boss.write(Method::DELETE, &uri).send(&rig.app).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(code(&body_json(resp).await), "cascade_conflict");
+    assert!(!project_deleted(&rig, project).await);
+
+    // Once the key is revoked the organization administrator deletes it: soft delete, one audit
+    // row, and the project is gone from reads.
+    sqlx::query!(
+        "UPDATE api_keys SET state = 'revoked' WHERE id = $1",
+        to_uuid(key)
+    )
+    .execute(&base.pool)
+    .await
+    .unwrap();
+    assert_eq!(delete(&boss, uri.clone()).await, StatusCode::NO_CONTENT);
+    assert!(project_deleted(&rig, project).await);
+    let audited = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'project.delete' AND target_id = $1"#,
+        project.to_string()
+    )
+    .fetch_one(&base.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+    let (status, _) = fetch(&rig, &boss, &uri).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        delete(&boss, uri).await,
+        StatusCode::FORBIDDEN,
+        "a deleted project is gone"
+    );
+
+    // The platform administrator deletes another one.
+    let other = new_project("other").await.unwrap();
+    let root = platform(&rig).await;
+    assert_eq!(
+        delete(&root, format!("/admin/v1/projects/{other}")).await,
+        StatusCode::NO_CONTENT
+    );
+    assert!(project_deleted(&rig, other).await);
 }

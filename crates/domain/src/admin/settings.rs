@@ -150,7 +150,7 @@ pub struct TenantDefaultsTeam {
 }
 
 /// What a new user starts with (`tenant-defaults.user`): the platform role it is created with when
-/// its creator states none. Only a role below the administrator may be a default; a user holds no
+/// its creator states none. Only `platform_viewer` may be a default (a default must not grant billing or admin rights to everyone); a user holds no
 /// limit policy or model list of its own (its keys, teams and memberships do).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -228,16 +228,17 @@ impl TenantDefaultsUser {
         self.role().map(|_| ())
     }
 
-    /// The default platform role, `platform_viewer` or `billing_admin` only.
+    /// The default platform role: `platform_viewer` or none. A default never grants an administrative
+    /// or spend-reading platform role (`platform_admin`, `billing_admin`) to every new user.
     pub fn role(&self) -> Result<Option<Role>, SettingsError> {
         let Some(name) = &self.platform_role else {
             return Ok(None);
         };
         match name.parse::<Role>() {
-            Ok(role @ (Role::PlatformViewer | Role::BillingAdmin)) => Ok(Some(role)),
+            Ok(role @ Role::PlatformViewer) => Ok(Some(role)),
             _ => Err(SettingsError {
                 path: "platform_role",
-                reason: "is `platform_viewer` or `billing_admin`",
+                reason: "is `platform_viewer` or absent",
             }),
         }
     }
