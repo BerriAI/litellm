@@ -95,6 +95,7 @@ def initialize_guardrail(litellm_params: LitellmParams, guardrail: Guardrail) ->
         streaming_end_of_stream_only=_streaming_end_of_stream_only(litellm_params),
         streaming_sampling_rate=_streaming_sampling_rate(litellm_params),
         streaming_buffer_until_moderated=_streaming_buffer_until_moderated(litellm_params),
+        only_scan_new_messages=litellm_params.only_scan_new_messages or False,
     )
     litellm.logging_callback_manager.add_litellm_callback(  # pyright: ignore[reportUnknownMemberType]  # callback manager is untyped
         _callback

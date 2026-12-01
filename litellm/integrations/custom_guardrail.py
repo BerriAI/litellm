@@ -745,7 +745,30 @@ class CustomGuardrail(CustomLogger):
         """
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _incremental_scan_cache() -> DualCache:
+        """Resolve the cache used to remember which segments a session already scanned.
+
+        Prefers the proxy's shared cache (``internal_usage_cache.dual_cache``), which is
+        backed by Redis when the deployment configures it, so incremental state is shared
+        across proxy instances. Falls back to the process-local ``DualCache`` singleton when
+        the proxy is not running (e.g. unit tests), where sharing does not apply.
+        """
+        try:
+            from litellm.proxy.proxy_server import proxy_logging_obj as _proxy_logging
+        except Exception:  # noqa: BLE001  # proxy not importable outside the server; use local fallback
+            return dc
+        if _proxy_logging is not None:  # pyright: ignore[reportUnnecessaryComparison]  # proxy_logging_obj may be patched to None in tests
+            return _proxy_logging.internal_usage_cache.dual_cache
+        return dc
+
+    def _scanned_texts_policy_fingerprint(self) -> str | None:
+        return None
+
     def _scanned_texts_cache_key(self, session_id: str, cache_scope: ScannedTextScope) -> str:
+        fingerprint: Final = self._scanned_texts_policy_fingerprint()
+        if fingerprint:
+            return f"guardrail_scanned_{cache_scope}:{self.guardrail_name}:{fingerprint}:{session_id}"
         return f"guardrail_scanned_{cache_scope}:{self.guardrail_name}:{session_id}"
 
     @with_service_target(GUARDRAIL_SESSIONS_TARGET)
@@ -1362,12 +1385,15 @@ class CustomGuardrail(CustomLogger):
     ) -> None:
         scratch_fields: Final = self._copy_scratch_request_fields(kwargs)
         scratch_input, scratch_tools = scratch_fields or (None, None)
+        litellm_params: Final = require_attributes(kwargs.get("litellm_params") or {}, _SupportsGet, "get")
+        logged_session_id: Final = kwargs.get("litellm_session_id") or litellm_params.get("litellm_session_id")
         scratch_request: Final = {
             "model": kwargs.get("model"),
             "messages": scratch_input,
             "input": scratch_input,
             "tools": scratch_tools,
             "litellm_call_id": kwargs.get("litellm_call_id"),
+            "litellm_session_id": logged_session_id,
             "metadata": scratch_metadata,
         }
         if self.logging_only_scope != "output" and scratch_fields is not None:
