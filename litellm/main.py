@@ -179,7 +179,6 @@ from litellm.llms.vertex_ai.common_utils import (
     VertexAIModelRoute,
     get_vertex_ai_model_route,
 )
-from litellm.realtime_api.main import realtime_health_check
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
 from litellm.secret_managers.main import get_secret_bool, get_secret_str
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
@@ -252,6 +251,7 @@ from litellm.utils import (
 )
 
 from ._logging import WarningLogger, verbose_logger
+from .batch_completion.main import acompletion_from_deployments, deployments_for
 from .caching.caching import disable_cache, enable_cache, update_cache
 from .litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
@@ -260,6 +260,7 @@ from .litellm_core_utils.core_helpers import (
     joined,
     keyword_arguments,
     normalize_drop_params,
+    require_attributes,
     safe_deep_copy,
     subscript,
     without,
@@ -328,7 +329,6 @@ from .llms.nvidia_riva.audio_transcription.handler import (
 from .llms.nvidia_riva.audio_transcription.transformation import (
     NvidiaRivaAudioTranscriptionConfig,
 )
-from .llms.oci.chat.transformation import OCIChatConfig
 from .llms.ollama.completion import handler as ollama
 from .llms.oobabooga.chat import oobabooga
 from .llms.openai.completion.handler import OpenAITextCompletion
@@ -428,7 +428,6 @@ base_llm_aiohttp_handler = BaseLLMAIOHTTPHandler()
 sagemaker_chat_completion: Final = SagemakerChatHandler()
 bytez_transformation: Final = BytezChatConfig()
 heroku_transformation: Final = HerokuChatConfig()
-oci_transformation: Final = OCIChatConfig()
 ovhcloud_transformation: Final = OVHCloudChatConfig()
 lemonade_transformation: Final = LemonadeChatConfig()
 
@@ -986,6 +985,13 @@ async def acompletion(
         "shared_session": shared_session,
         "enable_json_schema_validation": enable_json_schema_validation,
     }
+    if model_list is not None and fallbacks is None:
+        batch_request: Final = cast("Mapping[str, object]", completion_kwargs)  # cast-ok: messages is an untyped list
+        return await acompletion_from_deployments(
+            deployments=deployments_for(model_list, model),
+            request={**without(batch_request, "model_list", "acompletion"), **prompt_overrides},
+            nested_kwargs={**without(request_kwargs, *prompt_overrides, "acompletion"), **prompt_management_marker},
+        )
     if custom_llm_provider is None:
         _, custom_llm_provider, _, _ = get_llm_provider(
             model=model,
@@ -1591,6 +1597,10 @@ def _replayed_as_stream(
     return _replayed_when_done(dispatched, replay)
 
 
+class _MergesMapping(Protocol):
+    def update(self, other: object, /) -> object: ...
+
+
 class _ProxyAuthHeadersProvider(Protocol):
     def get_auth_headers(self) -> Mapping[str, str]: ...
 
@@ -1603,8 +1613,8 @@ def _provider_config_items(config: Mapping[str, object]) -> Iterable[tuple[str, 
     return config.items()
 
 
-def _locals_snapshot(values: Mapping[str, object]) -> Mapping[str, object]:
-    return values
+def _completion_arguments(values: Mapping[str, object]) -> Mapping[str, object]:
+    return {name: value for name, value in values.items() if name in _COMPLETION_PARAMETERS}
 
 
 def _record_agentic_loop_params(
@@ -1659,7 +1669,7 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
     messages: Final = ctx.messages
     model: Final = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
+    optional_params: Final = ctx.unnarrowed_optional_params
     timeout: Final = ctx.timeout
 
     dynamic_params = False
@@ -1794,7 +1804,7 @@ def _complete_azure_text(ctx: CompletionDispatchContext) -> _CompletionDispatchR
     messages: Final = ctx.messages
     model: Final = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
+    optional_params: Final = ctx.unnarrowed_optional_params
     timeout: Final = ctx.timeout
 
     api_type: Final = get_secret_str("AZURE_API_TYPE") or "azure"
@@ -3939,7 +3949,7 @@ def _complete_openrouter(ctx: CompletionDispatchContext) -> _CompletionDispatchR
         if k == "extra_body":
             # we use openai 'extra_body' to pass openrouter specific params - transforms, route, models
             if "extra_body" in optional_params:
-                optional_params[k].update(v)
+                require_attributes(optional_params[k], _MergesMapping, "update").update(v)
             else:
                 optional_params[k] = v
         elif k not in optional_params:
@@ -4046,7 +4056,7 @@ def _complete_vercel_ai_gateway(
         if k == "extra_body":
             # we use openai 'extra_body' to pass vercel specific params - providerOptions
             if "extra_body" in optional_params:
-                optional_params[k].update(v)
+                require_attributes(optional_params[k], _MergesMapping, "update").update(v)
             else:
                 optional_params[k] = v
         elif k not in optional_params:
@@ -4149,7 +4159,7 @@ def _complete_vertex_ai_beta(
     messages: Final = ctx.messages
     model: Final = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
+    optional_params: Final = ctx.unnarrowed_optional_params
     timeout: Final = ctx.timeout
 
     vertex_ai_project: Final = (
@@ -4215,7 +4225,7 @@ def _complete_vertex_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     messages: Final = ctx.messages
     model: Final = ctx.model
     model_response = ctx.model_response
-    optional_params: Final = ctx.optional_params
+    optional_params: Final = ctx.unnarrowed_optional_params
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
 
@@ -4398,7 +4408,7 @@ def _complete_predibase(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     messages: Final = ctx.messages
     model: Final = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
+    optional_params: Final = ctx.unnarrowed_optional_params
     timeout: Final = ctx.timeout
 
     tenant_id: Final = (
@@ -4458,7 +4468,7 @@ def _complete_text_completion_codestral(
     logging: Final = ctx.logging
     messages: Final = ctx.messages
     model: Final = ctx.model
-    optional_params: Final = ctx.optional_params
+    optional_params: Final = ctx.unnarrowed_optional_params
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
 
@@ -4510,7 +4520,7 @@ def _complete_text_completion_inception(
     messages: Final = ctx.messages
     model: Final = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
+    optional_params: Final = ctx.unnarrowed_optional_params
     text_completion: Final = ctx.text_completion
     timeout: Final = ctx.timeout
 
@@ -4703,7 +4713,7 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     messages: Final = ctx.messages
     model = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
+    optional_params: Final = ctx.unnarrowed_optional_params
     provider_config = ctx.provider_config
     shared_session: Final = ctx.shared_session
     stream: Final = ctx.stream
@@ -4915,7 +4925,7 @@ def _complete_watsonx_text(
     messages: Final = ctx.messages
     model: Final = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
+    optional_params: Final = ctx.unnarrowed_optional_params
     shared_session: Final = ctx.shared_session
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
@@ -5748,19 +5758,65 @@ def _complete_langflow(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
     )
 
 
-def _responses_bridge_optional_params(
+def _bridge_params_without_unretrievable_background_run(
     optional_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    *,
+    streams_upstream: bool | None,
+    routing_kwargs: Mapping[str, object],
+    model: str,
+    custom_llm_provider: str,
+    api_base: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        requests_background_run,
+        unretrievable_background_run,
+        without_background,
+    )
+    from litellm.litellm_core_utils.tool_fields import drop_policy
+    from litellm.responses.main import native_responses_dispatch
+
+    if not requests_background_run(optional_params):
+        return optional_params
+    dispatch: Final = native_responses_dispatch(
+        f"{custom_llm_provider}/{model}", custom_llm_provider, deployment_model_info, api_base
+    )
+    if dispatch is None:
+        return optional_params
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
+    if extra_body.get("stream", streams_upstream) is True and not dispatch.fakes_stream():
+        return optional_params
+    if drop_policy(routing_kwargs).drops("background"):
+        return without_background(optional_params)
+    if dispatch.starts_background_runs():
+        raise unretrievable_background_run(model, custom_llm_provider)
+    return optional_params
+
+
+def _responses_bridge_optional_params(
+    mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     summary_alias: object,
     requested: RequestedReasoningEffort,
     *,
+    streams_upstream: bool | None,
+    routing_kwargs: Mapping[str, object],
     custom_llm_provider: str,
     model: str,
     base_model: str | None,
     api_base: str | None,
+    reached_api_base: str | None,
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
-    additional_drop_params: object,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    optional_params: Final = _bridge_params_without_unretrievable_background_run(
+        mapped_params,
+        streams_upstream=streams_upstream,
+        routing_kwargs=routing_kwargs,
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        api_base=reached_api_base,
+        deployment_model_info=deployment_model_info,
+    )
     if isinstance(requested, dict):
         from litellm.responses.utils import (
             RefusedReasoningFields,
@@ -5778,7 +5834,7 @@ def _responses_bridge_optional_params(
             api_base=api_base,
             deployment_model_info=deployment_model_info,
             drop_params=drop_params,
-            additional_drop_params=additional_drop_params,
+            additional_drop_params=routing_kwargs.get("additional_drop_params"),
         )
         if isinstance(bridged_reasoning, RefusedReasoningFields):
             raise_refused_reasoning_fields(bridged_reasoning, model, custom_llm_provider)
@@ -5946,7 +6002,7 @@ def completion(
     thinking = validate_and_fix_thinking_param(thinking=thinking)
 
     ######### unpacking kwargs #####################
-    args: Final = _locals_snapshot(locals())
+    args: Final = _completion_arguments(locals())
     supplemental_params: Final = _supplemental_provider_params(
         _REQUEST_KWARGS_ADAPTER.validate_python({**kwargs, "extra_headers": extra_headers}), model
     )
@@ -6174,9 +6230,8 @@ def completion(
                 **{**args, "kwargs": {**kwargs, "fallbacks": fallbacks}}
             )
         if model_list is not None:
-            deployments: Final = [m["litellm_params"] for m in model_list if m["model_name"] == model]
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType]  # batch path returns a list of responses, outside completion()'s single-response return type
-                deployments=deployments, **args
+                deployments=deployments_for(model_list, model), **args
             )
         if litellm.model_alias_map and model in litellm.model_alias_map:
             model = litellm.model_alias_map[
@@ -6722,13 +6777,15 @@ def completion(
                 optional_params,
                 rs_val,
                 resolved_reasoning_effort,
+                streams_upstream=dispatch_stream,
+                routing_kwargs=routing_kwargs,
                 custom_llm_provider=custom_llm_provider,
                 model=model,
                 base_model=deployment_base_model,
                 api_base=api_base,
+                reached_api_base=reached_api_base,
                 deployment_model_info=typed_deployment_model_info,
                 drop_params=drop_unsupported_reasoning,
-                additional_drop_params=routing_kwargs.get("additional_drop_params"),
             )
             reasoning_drop_warnings.log_unless_dropped_effort_sent(bridge_optional_params)
             bridged: Final = responses_api_bridge.completion(
@@ -6808,6 +6865,7 @@ def completion(
             timeout=timeout,
             timeout_for_optional_params=timeout_for_optional_params,
             top_p=top_p,
+            unnarrowed_optional_params=chat_optional_params,
         )
         if custom_llm_provider == "azure":
             # azure configs
@@ -7043,6 +7101,9 @@ def completion(
             completion_kwargs=args,
             extra_kwargs=kwargs,
         )
+
+
+_COMPLETION_PARAMETERS: Final = frozenset(inspect.signature(completion).parameters)
 
 
 def _is_not_resent_failure(error: BaseException) -> bool:
@@ -7421,7 +7482,7 @@ def embedding(
         request_kwargs, excluding=(*default_params, *DynamicPromptManagementParamLiteral.list_all_params())
     )
 
-    litellm_params_dict: Final = get_litellm_params(**request_kwargs)
+    litellm_params_dict: Final[dict[str, object]] = get_litellm_params(**request_kwargs)
 
     model, custom_llm_provider, dynamic_api_key, api_base = get_llm_provider(
         model=model,
@@ -8667,8 +8728,14 @@ def text_completion(
         # Support for token IDs as prompt (list of integers or list of lists of integers)
         messages = [{"role": "user", "content": prompt}]
     else:
-        raise Exception(
-            f"Unmapped prompt format. Your prompt is neither a list of strings nor a string. prompt={prompt}. File an issue - https://github.com/BerriAI/litellm/issues"
+        raise litellm.MalformedRequestFieldError(
+            message=(
+                "Invalid value at 'prompt'. Unmapped prompt format. Your prompt is neither a list of strings nor a "
+                f"string. prompt={prompt}. File an issue - https://github.com/BerriAI/litellm/issues"
+            ),
+            model=model,
+            llm_provider=custom_llm_provider,
+            body={"type": "invalid_request_error", "param": "prompt"},
         )
 
     kwargs.pop("prompt", None)

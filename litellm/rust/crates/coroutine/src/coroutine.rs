@@ -58,7 +58,7 @@ impl<Y, C> Coroutine<Y, C> {
             return Err(ResumeError::Finished);
         };
         if self.outstanding.strong_count() > 0 {
-            return Err(ResumeError::Unanswered);
+            return Err(ResumeError::NoResponse);
         }
         let yields = &mut self.yields;
         let step = poll_fn(|context| {

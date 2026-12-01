@@ -10,7 +10,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use litellm_config::GeneralSettings;
-use litellm_gateway_auth_core::{Allowlists, RequestDenial, check_request, client_address::Origin};
+use litellm_gateway_auth_core::{
+    Allowlists, RequestDenial, check_request,
+    client_address::{Origin, peer_address},
+};
 use serde_json::json;
 
 const FORWARDED_FOR: &str = "x-forwarded-for";
@@ -85,17 +88,6 @@ pub(crate) fn checked(
     check_request(route, origin, allowlists)
 }
 
-/// The peer as Python's `_restore_peer` writes it: the address alone, and an IPv6 one with its
-/// numeric scope.
-fn peer_address(peer: SocketAddr) -> String {
-    match peer {
-        SocketAddr::V6(peer) if peer.scope_id() != 0 => {
-            format!("{}%{}", peer.ip(), peer.scope_id())
-        }
-        _ => peer.ip().to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use axum::{Router, body::Body, middleware::from_fn_with_state, routing::post};
@@ -105,7 +97,7 @@ mod tests {
 
     use super::*;
 
-    async fn answered(
+    async fn status_for(
         yaml: &str,
         path: &str,
         peer: &str,
@@ -220,6 +212,6 @@ mod tests {
         #[case] forwarded_for: Option<&[u8]>,
         #[case] expected: (StatusCode, serde_json::Value),
     ) {
-        assert_eq!(answered(yaml, path, peer, forwarded_for).await, expected);
+        assert_eq!(status_for(yaml, path, peer, forwarded_for).await, expected);
     }
 }

@@ -22,7 +22,7 @@ use tokio::net::TcpStream;
 pub(crate) struct Connector(pub HttpConnector);
 
 impl tower_service::Service<Uri> for Connector {
-    type Response = AnswerAfterRefusal;
+    type Response = ResponseAfterRefusal;
     type Error = <HttpConnector as tower_service::Service<Uri>>::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -33,7 +33,7 @@ impl tower_service::Service<Uri> for Connector {
     fn call(&mut self, uri: Uri) -> Self::Future {
         let connecting = self.0.call(uri);
         Box::pin(async move {
-            Ok(AnswerAfterRefusal {
+            Ok(ResponseAfterRefusal {
                 stream: connecting.await?,
                 refused: false,
             })
@@ -41,12 +41,12 @@ impl tower_service::Service<Uri> for Connector {
     }
 }
 
-pub(crate) struct AnswerAfterRefusal {
+pub(crate) struct ResponseAfterRefusal {
     stream: TokioIo<TcpStream>,
     refused: bool,
 }
 
-impl AnswerAfterRefusal {
+impl ResponseAfterRefusal {
     fn written(&mut self, written: io::Result<usize>, length: usize) -> io::Result<usize> {
         match written {
             Err(error)
@@ -63,7 +63,7 @@ impl AnswerAfterRefusal {
     }
 }
 
-impl Read for AnswerAfterRefusal {
+impl Read for ResponseAfterRefusal {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -73,7 +73,7 @@ impl Read for AnswerAfterRefusal {
     }
 }
 
-impl Write for AnswerAfterRefusal {
+impl Write for ResponseAfterRefusal {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -115,7 +115,7 @@ impl Write for AnswerAfterRefusal {
     }
 }
 
-impl Connection for AnswerAfterRefusal {
+impl Connection for ResponseAfterRefusal {
     fn connected(&self) -> Connected {
         self.stream.connected()
     }

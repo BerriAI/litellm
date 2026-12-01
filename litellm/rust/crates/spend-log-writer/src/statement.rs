@@ -2,13 +2,13 @@
 //! with its metadata cut to the retained fields, and its `LiteLLM_SpendLogDelivery` row.
 
 use chrono::{DateTime, NaiveDateTime};
-use litellm_callbacks_spend_log::{SpendLogRow, SpendLogStatus};
 use litellm_python_compat::Value;
 use litellm_python_compat::{
     json,
     safe_json::{SafeJsonOptions, safe_json_structure},
 };
 use litellm_repositories::{JsonText, SpendLogDelivery, SpendLogRecord, SpendLogWrite};
+use litellm_spend_log_row::{SpendLogRow, SpendLogStatus};
 
 use crate::QueuedSpendLog;
 
@@ -213,7 +213,7 @@ mod tests {
     use litellm_repositories::JsonText;
 
     use super::{Retention, RowError, spend_log_write};
-    use litellm_callbacks_spend_log::SpendLogRow;
+    use litellm_spend_log_row::SpendLogRow;
 
     use crate::{
         QueuedSpendLog,

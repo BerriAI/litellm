@@ -72,7 +72,9 @@ fn without_stores(inference: Inference) -> AppState {
         inference: inference.gateway,
         redis: RedisClients::default(),
         database: None,
-        keys: None,
+        database_unread: false,
+        auth_store: None,
+        jwt_io: Arc::new(litellm_gateway::JwtIo::new(litellm_http::Client::for_test())),
         spend_logs: None,
         entitlements: Arc::new(Entitlements::Community),
         environment: Arc::new(litellm_env::ProcessEnvironment),
@@ -80,6 +82,10 @@ fn without_stores(inference: Inference) -> AppState {
         variables: Environment::default(),
         gateway_requests: None,
         gateway_requests_flush: None,
+        flushes: litellm_gateway::FlushSupervisor::default(),
+        metrics: litellm_gateway::Metrics::new(&|_: &str| None::<String>, &Environment::default())
+            .unwrap(),
+        mcp_servers: litellm_gateway::McpServers::default(),
     }
 }
 
@@ -297,7 +303,7 @@ fn deployment(name: &str, id: &str, upstream: &MockServer) -> String {
     )
 }
 
-fn asking(body: &Value) -> Request<Body> {
+fn messages_request(body: &Value) -> Request<Body> {
     Request::post("/v1/messages")
         .header("authorization", "Bearer gateway-key")
         .header("content-type", "application/json")
@@ -316,7 +322,11 @@ async fn app(config: &str) -> axum::Router {
 async fn routed(config: &str, model: &str) -> axum::response::Response {
     let body =
         json!({"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
-    app(config).await.oneshot(asking(&body)).await.unwrap()
+    app(config)
+        .await
+        .oneshot(messages_request(&body))
+        .await
+        .unwrap()
 }
 
 /// The headers that tell what the router did for a call.
@@ -495,7 +505,7 @@ async fn a_deployments_own_num_retries_retries_its_failed_call() {
 #[tokio::test]
 async fn a_retry_policy_retries_an_overloaded_provider_by_its_error_class(
     #[case] retried_class: &str,
-    #[case] answered: u16,
+    #[case] expected_status: u16,
 ) {
     let (failing, healthy) = (MockServer::start().await, MockServer::start().await);
     Mock::given(method("POST"))
@@ -519,7 +529,7 @@ async fn a_retry_policy_retries_an_overloaded_provider_by_its_error_class(
     )
     .await;
 
-    assert_eq!(response.status().as_u16(), answered);
+    assert_eq!(response.status().as_u16(), expected_status);
 }
 
 #[tokio::test]
@@ -544,6 +554,32 @@ async fn a_call_through_an_alias_reports_the_alias_as_its_model_group() {
             ("x-litellm-model-group", "alias"),
         ]
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_configured_discount_comes_off_a_served_calls_cost() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1000, "output_tokens": 100}
+        })))
+        .mount(&upstream)
+        .await;
+    let config = format!(
+        "model_list:\n  - model_name: priced\n    litellm_params:\n      model: anthropic/claude-opus-5-5\n      api_base: {}\n      api_key: test-key\nlitellm_settings:\n  cost_discount_config:\n    anthropic: 0.25\ngeneral_settings:\n  master_key: gateway-key\n",
+        upstream.uri(),
+    );
+
+    let response = routed(&config, "priced").await;
+
+    let amount =
+        |name: &str| -> f64 { response.headers()[name].to_str().unwrap().parse().unwrap() };
+    let listed = amount("x-litellm-response-cost-original");
+    assert!(listed > 0.0);
+    assert!((amount("x-litellm-response-cost") - listed * 0.75).abs() < 1e-12);
 }
 
 /// The proxy reads a group's usage by the group an alias names, and still reports the alias as the
@@ -711,7 +747,7 @@ async fn a_strategy_the_native_host_does_not_pick_by_fails_the_call() {
     assert!(provider.received_requests().await.unwrap().is_empty());
 }
 
-async fn answering() -> MockServer {
+async fn upstream_server() -> MockServer {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(served_message())
@@ -756,11 +792,15 @@ fn prompt(words: usize) -> Value {
 #[case::a_deployment_its_estimate_overflows_by_less_than_twice_when_none_fits(1500, (false, true))]
 #[tokio::test]
 async fn a_prompt_reaches(#[case] words: usize, #[case] expected: (bool, bool)) {
-    let (small, large) = (answering().await, answering().await);
+    let (small, large) = (upstream_server().await, upstream_server().await);
     let app = app(&two_windows(&small, &large, UNLISTED)).await;
 
     for _ in 0..30 {
-        let response = app.clone().oneshot(asking(&prompt(words))).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(messages_request(&prompt(words)))
+            .await
+            .unwrap();
         assert_eq!(response.status().as_u16(), 200);
     }
 
@@ -775,20 +815,20 @@ async fn a_prompt_no_deployment_fits_is_refused_before_any_provider_call(
     #[case] words: usize,
     #[case] large_model: &str,
 ) {
-    let (small, large) = (answering().await, answering().await);
+    let (small, large) = (upstream_server().await, upstream_server().await);
     let app = app(&two_windows(&small, &large, large_model)).await;
 
-    let response = app.oneshot(asking(&prompt(words))).await.unwrap();
+    let response = app.oneshot(messages_request(&prompt(words))).await.unwrap();
 
     let status = response.status().as_u16();
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    let answer: Value = serde_json::from_slice(&body).unwrap();
+    let error_body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         (
             status,
-            answer["error"]["type"].as_str(),
+            error_body["error"]["type"].as_str(),
             reached(&small).await,
             reached(&large).await
         ),
@@ -825,8 +865,8 @@ async fn stream_read_to_its_end(app: &axum::Router, model: &str) -> (u16, String
 #[tokio::test]
 async fn a_stream_that_goes_out_with_the_providers_error_counts_against_its_deployment_by_that_error(
     #[case] error: &str,
-    #[case] answered: [u16; 3],
-    #[case] asked: usize,
+    #[case] expected_statuses: [u16; 3],
+    #[case] expected_calls: usize,
 ) {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
@@ -852,7 +892,7 @@ async fn a_stream_that_goes_out_with_the_providers_error_counts_against_its_depl
 
     assert_eq!(
         (statuses, upstream.received_requests().await.unwrap().len()),
-        (answered, asked)
+        (expected_statuses, expected_calls)
     );
 }
 
@@ -947,8 +987,8 @@ async fn streamed_app(
     second_group: &str,
     settings: &str,
 ) -> (axum::Router, MockServer, MockServer) {
-    let answering = [MESSAGE_START, TEXT, MESSAGE_END].concat();
-    streamed_pair(failing, &answering, second_group, settings).await
+    let succeeding = [MESSAGE_START, TEXT, MESSAGE_END].concat();
+    streamed_pair(failing, &succeeding, second_group, settings).await
 }
 
 /// A router whose `primary` group is first served by a deployment that answers a stream with
@@ -1129,7 +1169,7 @@ async fn a_stream_whose_take_over_serves_nothing_answers_the_providers_error(
 
     let response = app.oneshot(stream_of("primary")).await.unwrap();
 
-    let answered = response.status().as_u16();
+    let status_code = response.status().as_u16();
     assert_eq!(
         routing_headers(&response),
         [
@@ -1143,7 +1183,7 @@ async fn a_stream_whose_take_over_serves_nothing_answers_the_providers_error(
         .await
         .unwrap();
     assert_eq!(
-        (answered, serde_json::from_slice::<Value>(&body).unwrap()),
+        (status_code, serde_json::from_slice::<Value>(&body).unwrap()),
         (
             status,
             json!({"type": "error", "error": {"type": error_type, "message": message}})
@@ -1497,10 +1537,10 @@ async fn behind_the_auth_cache(
     litellm_settings: &str,
     upstream: &MockServer,
 ) -> axum::response::Response {
-    asking_behind_the_auth_cache(cached, litellm_settings, upstream, "claude").await
+    send_behind_the_auth_cache(cached, litellm_settings, upstream, "claude").await
 }
 
-async fn asking_behind_the_auth_cache(
+async fn send_behind_the_auth_cache(
     cached: Option<Value>,
     litellm_settings: &str,
     upstream: &MockServer,
@@ -1605,7 +1645,7 @@ async fn a_key_the_auth_cache_does_not_answer_is_read_from_the_database(
 #[case::a_model_off_its_list("claude-down", 403, 0)]
 #[tokio::test]
 async fn a_virtual_key_with_a_model_list_reaches_only_the_models_it_lists(
-    #[case] asked: &str,
+    #[case] requested_model: &str,
     #[case] status: u16,
     #[case] sent: u64,
 ) {
@@ -1618,11 +1658,11 @@ async fn a_virtual_key_with_a_model_list_reaches_only_the_models_it_lists(
     let mut cached = python_cached_key();
     cached["models"] = json!(["claude"]);
 
-    let response = asking_behind_the_auth_cache(
+    let response = send_behind_the_auth_cache(
         Some(cached),
         "  enable_redis_auth_cache: true\n",
         &upstream,
-        asked,
+        requested_model,
     )
     .await;
 

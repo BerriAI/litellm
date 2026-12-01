@@ -15,7 +15,7 @@ use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use litellm_config::{Config, Environment};
 use litellm_gateway::host::auth::AuthStore;
 use litellm_gateway::middleware;
-use litellm_gateway_forward::ANSWERED_BY_HEADER;
+use litellm_gateway_forward::SERVED_BY_HEADER;
 use litellm_license::Entitlements;
 use rstest::rstest;
 use tokio::{net::TcpListener, sync::mpsc};
@@ -100,7 +100,9 @@ async fn gateway(python: SocketAddr, admits: bool, root_path: &str) -> SocketAdd
                 inference,
                 redis: litellm_gateway::RedisClients::default(),
                 database: None,
-                keys: None,
+                database_unread: false,
+                auth_store: None,
+                jwt_io: Arc::new(litellm_gateway::JwtIo::new(litellm_http::Client::for_test())),
                 spend_logs: None,
                 entitlements: Arc::new(Entitlements::Community),
                 environment: Arc::new(litellm_env::ProcessEnvironment),
@@ -108,6 +110,13 @@ async fn gateway(python: SocketAddr, admits: bool, root_path: &str) -> SocketAdd
                 variables: Environment::default(),
                 gateway_requests: None,
                 gateway_requests_flush: None,
+                flushes: litellm_gateway::FlushSupervisor::default(),
+                mcp_servers: litellm_gateway::McpServers::default(),
+                metrics: litellm_gateway::Metrics::new(
+                    &|_: &str| None::<String>,
+                    &Environment::default(),
+                )
+                .unwrap(),
             },
             &config,
         ),
@@ -180,10 +189,7 @@ async fn python_answers_a_refused_request_as_the_client_sent_it(
     let response = send(gateway, method, path, &gzipped).await;
 
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()[ANSWERED_BY_HEADER],
-        "python; reason=test"
-    );
+    assert_eq!(response.headers()[SERVED_BY_HEADER], "python; reason=test");
     assert!(!response.headers().contains_key(CALL_ID));
     assert!(!response.headers().contains_key(header::X_FRAME_OPTIONS));
     assert_eq!(
@@ -209,7 +215,7 @@ async fn an_admitted_request_gets_the_native_layers_and_never_reaches_python(
 
     let response = send(gateway, Method::POST, path, &gzip(br#"{"model":"m"}"#)).await;
 
-    assert_eq!(response.headers()[ANSWERED_BY_HEADER], "rust");
+    assert_eq!(response.headers()[SERVED_BY_HEADER], "rust");
     assert!(response.headers().contains_key(CALL_ID));
     assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
     assert!(received.try_recv().is_err());
@@ -230,14 +236,14 @@ async fn an_admitted_request_gets_the_native_404_when_no_route_takes_it() {
     .await;
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(response.headers()[ANSWERED_BY_HEADER], "rust");
+    assert_eq!(response.headers()[SERVED_BY_HEADER], "rust");
     assert!(received.try_recv().is_err());
 }
 
 const MASTER_KEY: &str = "Bearer gateway-key";
 
 /// The native gateway built from `config` the way `main` builds it in front of `python`, with the
-/// real `Admit` and no variable in its environment.
+/// real `Admit` and only `LITELLM_FORWARD_UPSTREAM` in its environment.
 async fn configured_gateway(python: SocketAddr, config: &str) -> SocketAddr {
     holding_keys(python, config, None).await
 }
@@ -246,13 +252,16 @@ async fn configured_gateway(python: SocketAddr, config: &str) -> SocketAddr {
 async fn holding_keys(python: SocketAddr, config: &str, keys: Option<AuthStore>) -> SocketAddr {
     litellm_gateway::install_crypto_provider();
     let config = Config::from_yaml(config).unwrap();
+    let upstream = format!("http://{python}");
+    let in_front_of_python =
+        move |name: &str| (name == "LITELLM_FORWARD_UPSTREAM").then(|| upstream.clone());
     let resources =
-        litellm_gateway::Resources::over(&config, Arc::new(|_: &str| None::<String>)).unwrap();
+        litellm_gateway::Resources::over(&config, Arc::new(in_front_of_python)).unwrap();
     let state = litellm_gateway::AppState::over(&config, &Environment::default(), &resources)
         .await
         .unwrap();
     let state = litellm_gateway::AppState {
-        keys: keys.map(Arc::new).or(state.keys.clone()),
+        auth_store: keys.map(Arc::new).or(state.auth_store.clone()),
         ..state
     };
     let admit = Arc::new(litellm_gateway::Admit::new(
@@ -354,7 +363,7 @@ async fn a_master_key_callers_messages_request_is_answered_natively() {
     assert_eq!(
         (
             response.status(),
-            response.headers()[ANSWERED_BY_HEADER].to_str().unwrap(),
+            response.headers()[SERVED_BY_HEADER].to_str().unwrap(),
             response.headers()["x-litellm-model-id"].to_str().unwrap(),
         ),
         (StatusCode::OK, "rust", "claude-a")
@@ -381,7 +390,7 @@ async fn a_group_no_host_only_router_setting_reaches_is_answered_natively() {
     assert_eq!(
         (
             response.status(),
-            response.headers()[ANSWERED_BY_HEADER].to_str().unwrap(),
+            response.headers()[SERVED_BY_HEADER].to_str().unwrap(),
         ),
         (StatusCode::OK, "rust")
     );
@@ -402,7 +411,7 @@ const NOPE: &str = r#"{"model":"nope","max_tokens":8,"messages":[{"role":"user",
     "python; reason=credential"
 )]
 #[case::a_setting_only_python_honors(
-    "litellm_settings:\n  callbacks: [prometheus]\n",
+    "litellm_settings:\n  callbacks: [langfuse]\n",
     "/v1/messages",
     MASTER_KEY,
     CLAUDE,
@@ -435,7 +444,7 @@ async fn python_answers_what_the_native_app_would_not_answer_the_same(
     #[case] path: &str,
     #[case] authorization: &str,
     #[case] body: &'static str,
-    #[case] answered_by: &str,
+    #[case] served_by: &str,
 ) {
     let (python, mut received) = python().await;
     let provider = provider().await;
@@ -443,13 +452,49 @@ async fn python_answers_what_the_native_app_would_not_answer_the_same(
 
     let response = post(gateway, path, authorization, body).await;
 
-    assert_eq!(response.headers()[ANSWERED_BY_HEADER], answered_by);
+    assert_eq!(response.headers()[SERVED_BY_HEADER], served_by);
     let received = received.recv().await.unwrap();
     assert_eq!(
         (received.path.as_str(), &received.body[..]),
         (path, body.as_bytes())
     );
     assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn with_the_metrics_logger_a_call_stays_rust_and_python_answers_the_scrape() {
+    let (python, mut received) = python().await;
+    let provider = provider().await;
+    let gateway = configured_gateway(
+        python,
+        &serving(&provider, "litellm_settings:\n  callbacks: [prometheus]\n"),
+    )
+    .await;
+
+    let call = post_as(gateway, "/v1/messages", MASTER_KEY).await;
+    let scrape = tokio::time::timeout(
+        Duration::from_secs(5),
+        Client::builder(TokioExecutor::new()).build_http().request(
+            Request::get(format!("http://{gateway}/metrics/"))
+                .header(header::AUTHORIZATION, MASTER_KEY)
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(
+        (
+            call.status(),
+            call.headers()[SERVED_BY_HEADER].to_str().unwrap(),
+            scrape.headers()[SERVED_BY_HEADER].to_str().unwrap(),
+        ),
+        (StatusCode::OK, "rust", "python; reason=route")
+    );
+    assert_eq!(received.recv().await.unwrap().path, "/metrics/");
 }
 
 const PROVIDER_STREAM: &str = concat!(
@@ -521,16 +566,16 @@ async fn milestone_call(
             .get(name)
             .map(|value| value.to_str().unwrap().to_owned())
     };
-    let (status, answered_by, group, fallbacks) = (
+    let (status, served_by, group, fallbacks) = (
         response.status().as_u16(),
-        text(ANSWERED_BY_HEADER).unwrap(),
+        text(SERVED_BY_HEADER).unwrap(),
         text("x-litellm-model-group"),
         text("x-litellm-attempted-fallbacks"),
     );
     let body = response.into_body().collect().await.unwrap().to_bytes();
     (
         status,
-        answered_by,
+        served_by,
         group,
         fallbacks,
         String::from_utf8(body.to_vec()).unwrap(),
@@ -565,13 +610,13 @@ async fn the_milestone_config_is_answered_natively(
     let (python, mut received) = python().await;
     let (gateway, _provider) = milestone_gateway(python).await;
 
-    let (answered, answered_by, group, fallbacks, body) =
+    let (status_code, served_by, group, fallbacks, body) =
         milestone_call(gateway, model, stream).await;
 
     assert_eq!(
         (
-            answered,
-            answered_by.as_str(),
+            status_code,
+            served_by.as_str(),
             group.as_deref().zip(fallbacks.as_deref())
         ),
         (status, "rust", routed)
@@ -627,7 +672,7 @@ async fn an_admitted_virtual_key_is_looked_up_once() {
     assert_eq!(
         (
             response.status(),
-            response.headers()[ANSWERED_BY_HEADER].to_str().unwrap()
+            response.headers()[SERVED_BY_HEADER].to_str().unwrap()
         ),
         (StatusCode::OK, "rust")
     );

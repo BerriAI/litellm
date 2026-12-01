@@ -30,7 +30,9 @@ pub(super) fn route_failure(
 
 fn native(py: Python<'_>, error: Error) -> PyResult<PyErr> {
     let mapped = match (&error, error.upstream_response()) {
-        (_, Some((status, body, headers))) => upstream_error(py, status, body, headers)?,
+        (_, Some(response)) => {
+            upstream_error(py, response.status, response.body, response.headers)?
+        }
         (Error::RequestFormat, None) => {
             let mapped = by_fault(true, &error);
             mapped.value(py).setattr(REQUEST_FORMAT_ERROR, true)?;

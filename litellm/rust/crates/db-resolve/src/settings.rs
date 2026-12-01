@@ -127,7 +127,7 @@ pub(crate) fn flag(variable: &'static str, value: Option<&str>) -> Result<bool, 
     else {
         return Ok(false);
     };
-    pydantic::lax_bool(&PythonValue::Str(text.to_owned())).ok_or(Error::Invalid {
+    pydantic::validate_bool(&PythonValue::Str(text.to_owned())).ok_or(Error::Invalid {
         setting: variable.to_owned(),
         expected: Expected::Boolean,
     })

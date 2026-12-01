@@ -4,7 +4,7 @@
 mod query;
 
 pub(crate) use query::{
-    NativeRateCard, RoutePricing, adjust, adjustment_config, bound, price, rates,
+    AdjustedCost, NativeRateCard, RoutePricing, adjust, adjustment_config, bound, price, rates,
 };
 
 use std::time::Duration;
@@ -30,7 +30,7 @@ use pyo3::types::PyMapping;
 use serde_json::Value;
 
 /// One row's prices and uplifts. A key whose value JSON cannot hold or the catalog cannot read is left out, as a
-/// price main could not parse was. A row the catalog checks would reject is still priced, see `billed_prices`
+/// price Python could not parse was. A row the catalog checks would reject is still priced, see `billed_prices`
 /// The service tier a call bills, from the tier it asked for and the tier the provider reports serving it at
 #[pyfunction]
 #[pyo3(signature = (requested, served))]
@@ -163,7 +163,7 @@ impl NativePrices {
 
 #[pymethods]
 impl NativeTokenUsage {
-    /// The billed quantities main's parsing already settled, as the pricing core's `TokenUsage` document reads them
+    /// The billed quantities Python's parsing already settled, as the pricing core's `TokenUsage` document reads them
     #[new]
     fn new(quantities: &Bound<'_, PyAny>) -> PyResult<Self> {
         let usage: TokenUsage = from_py_argument(quantities)?;

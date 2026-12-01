@@ -147,8 +147,6 @@ pub trait CapacityHost: Send + Sync {
     fn metrics_enabled(&self) -> SeamFuture<'_, bool>;
     fn throttled<'a>(&'a self, event: &'a Throttle) -> SeamFuture<'a, ()>;
     fn set_share<'a>(&'a self, gauge: &'a ShareGauge) -> SeamFuture<'a, ()>;
-    fn unlicensed_priority(&self) -> Result<(), CapacityError>;
-    fn log(&self, level: &'static str, message: &str) -> Result<(), CapacityError>;
     fn model_group<'a>(&'a self, model: &'a str) -> SeamFuture<'a, String>;
     fn estimate_tokens<'a>(
         &'a self,
@@ -171,7 +169,7 @@ pub trait HostTransport: Send + Sync + 'static {
     fn call_now(&self, method: &'static str, args: Value) -> Result<Value, String>;
 }
 
-fn answered<T: DeserializeOwned>(method: &'static str, raw: Value) -> Result<T, CapacityError> {
+fn parsed_reply<T: DeserializeOwned>(method: &'static str, raw: Value) -> Result<T, CapacityError> {
     let reply: Reply = serde_json::from_value(raw).map_err(|error| CapacityError::Shape {
         method,
         detail: error.to_string(),
@@ -198,7 +196,7 @@ impl<D: HostTransport> JsonHost<D> {
             let raw = pending
                 .await
                 .map_err(|detail| CapacityError::Shape { method, detail })?;
-            answered(method, raw)
+            parsed_reply(method, raw)
         })
     }
 
@@ -211,7 +209,7 @@ impl<D: HostTransport> JsonHost<D> {
             .0
             .call_now(method, args)
             .map_err(|detail| CapacityError::Shape { method, detail })?;
-        answered(method, raw)
+        parsed_reply(method, raw)
     }
 }
 
@@ -243,14 +241,6 @@ impl<D: HostTransport> CapacityHost for JsonHost<D> {
 
     fn set_share<'a>(&'a self, gauge: &'a ShareGauge) -> SeamFuture<'a, ()> {
         self.invoke("set_share", json!(gauge))
-    }
-
-    fn unlicensed_priority(&self) -> Result<(), CapacityError> {
-        self.invoke_now("unlicensed_priority", json!({}))
-    }
-
-    fn log(&self, level: &'static str, message: &str) -> Result<(), CapacityError> {
-        self.invoke_now("log", json!({"level": level, "message": message}))
     }
 
     fn model_group<'a>(&'a self, model: &'a str) -> SeamFuture<'a, String> {
