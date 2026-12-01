@@ -1161,8 +1161,9 @@ def test_default_user_settings_show_rate_limits_from_config(gateway: Gateway, tm
         assert limits.keys() <= field_schema.keys()
 
 
-def test_default_user_settings_save_rate_limits_for_new_users(gateway: Gateway, tmp_path: Path) -> None:
-    limits: Final = {"tpm_limit": 12000, "rpm_limit": 120}
+@pytest.mark.parametrize("tpm_limit", (12000, 0), ids=("positive-tpm", "zero-tpm"))
+def test_default_user_settings_save_rate_limits_for_new_users(gateway: Gateway, tmp_path: Path, tpm_limit: int) -> None:
+    limits: Final = {"tpm_limit": tpm_limit, "rpm_limit": 120}
     with scratch_database("default_user_rate_limits") as database_url:
         environment: Final = {"DATABASE_URL": database_url}
         with owned_proxy(gateway, tmp_path / "save", environment, workers=2) as proxy:
@@ -1178,6 +1179,40 @@ def test_default_user_settings_save_rate_limits_for_new_users(gateway: Gateway, 
             assert {key: defaults.get(key) for key in limits} == limits
             user: Final = restarted.post("/user/new", {"user_role": "internal_user", "auto_create_key": False})
             assert {key: user.get(key) for key in limits} == limits
+
+
+def test_default_user_settings_reject_negative_rate_limits(gateway: Gateway, tmp_path: Path) -> None:
+    with owned_proxy(gateway, tmp_path, {}, workers=2) as proxy:
+        negative_tpm: Final = proxy.request(
+            "PATCH", "/update/internal_user_settings", {"user_role": "internal_user", "tpm_limit": -1}
+        )
+        negative_rpm: Final = proxy.request(
+            "PATCH", "/update/internal_user_settings", {"user_role": "internal_user", "rpm_limit": -1}
+        )
+        assert (negative_tpm.status_code, negative_rpm.status_code) == (422, 422), (
+            negative_tpm.text,
+            negative_rpm.text,
+        )
+
+
+def test_default_user_settings_clear_rpm_without_clearing_tpm(gateway: Gateway, tmp_path: Path) -> None:
+    defaults: Final = {"user_role": "internal_user", "tpm_limit": 12000}
+    with scratch_database("cleared_default_rate") as database_url:
+        environment: Final = {"DATABASE_URL": database_url}
+        with owned_proxy(gateway, tmp_path / "save", environment, workers=2) as proxy:
+            saved: Final = proxy.request("PATCH", "/update/internal_user_settings", {**defaults, "rpm_limit": 120})
+            assert saved.status_code == 200, saved.text
+            cleared: Final = proxy.request("PATCH", "/update/internal_user_settings", {**defaults, "rpm_limit": None})
+            assert cleared.status_code == 200, cleared.text
+            settings: Final = object_value(cleared.json()["settings"])
+            assert "rpm_limit" not in settings, settings
+
+        with owned_proxy(gateway, tmp_path / "reload", environment, workers=2) as restarted:
+            values: Final = object_value(restarted.get("/get/internal_user_settings")["values"])
+            user: Final = restarted.post("/user/new", {"user_role": "internal_user", "auto_create_key": False})
+            expected: Final = {"tpm_limit": 12000, "rpm_limit": None}
+            assert {key: values.get(key) for key in expected} == expected
+            assert {key: user.get(key) for key in expected} == expected
 
 
 def test_default_team_settings_preserve_member_caps_on_save_and_restart(gateway: Gateway, tmp_path: Path) -> None:
