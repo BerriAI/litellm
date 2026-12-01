@@ -81,7 +81,7 @@ from litellm.litellm_core_utils.redact_messages import should_redact_message_log
 from litellm.litellm_core_utils.service_tier_utils import GEMINI_TRAFFIC_TYPE_SERVICE_TIERS
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.responses.utils import ResponseAPILoggingUtils
-from litellm.rust_bridge._native import NativeReceipt, billable_service_tier
+from litellm.rust_bridge._rust import RustReceipt, billable_service_tier
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.decisions import (
     DecisionsResponse,
@@ -1420,6 +1420,10 @@ def _extract_service_tier(source: object) -> str | None:
     return None
 
 
+def _no_usage(_key: str, /) -> None:
+    return None
+
+
 def get_usage_object(
     completion_response: object,
 ) -> Usage | None:
@@ -1428,7 +1432,7 @@ def get_usage_object(
         (
             completion_response.get("usage")
             if isinstance(completion_response, dict)
-            else getattr(completion_response, "get", lambda x: None)("usage")
+            else getattr(completion_response, "get", _no_usage)("usage")
         ),
     )
 
@@ -1450,7 +1454,9 @@ def get_usage_object(
         and ResponseAPILoggingUtils.is_response_api_usage(usage_obj)
     ):
         return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
-    elif TranscriptionUsageObjectTransformation.is_transcription_usage_object(usage_obj):
+    elif isinstance(usage_obj, BaseModel) and TranscriptionUsageObjectTransformation.is_transcription_usage_object(
+        usage_obj
+    ):
         return TranscriptionUsageObjectTransformation.transform_transcription_usage_object(
             cast(
                 TranscriptionUsageDurationObject | TranscriptionUsageTokensObject,
@@ -2154,7 +2160,7 @@ def rust_priced_cost(
 
 def store_receipt_breakdown(
     litellm_logging_obj: LitellmLoggingObject | None,
-    receipt: NativeReceipt,
+    receipt: RustReceipt,
     service_tier: str | None,
     data_residency: str | None,
     vertex_location: str | None,
@@ -3488,7 +3494,12 @@ def rerank_cost(
         )
 
         try:
-            model_info: ModelInfo | None = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+            model_info: ModelInfo | None = ModelInfo(
+                **cached_get_model_info_helper(
+                    model=model, custom_llm_provider=custom_llm_provider, preserve_unset_costs=True
+                ),
+                supported_openai_params=None,
+            )
         except Exception:
             model_info = None
 

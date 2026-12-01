@@ -3,7 +3,7 @@
 use litellm_python_compat::{
     datetime::IsoDateTime,
     json,
-    pydantic::{lax_bool, lax_datetime, lax_int},
+    pydantic::{validate_bool, validate_datetime, validate_int},
 };
 use rstest::rstest;
 use serde::Deserialize;
@@ -35,8 +35,8 @@ fn lax_bool_and_int_match_pydantic() {
         .iter()
         .flat_map(|row| {
             let value = json::loads(&row.input).expect("inputs are json.dumps output");
-            let as_bool = lax_bool(&value);
-            let as_int = lax_int(&value).map(|number| number.to_string());
+            let as_bool = validate_bool(&value);
+            let as_int = validate_int(&value).map(|number| number.to_string());
             let input = shown(&row.input);
             [
                 (as_bool != row.bool)
@@ -88,7 +88,7 @@ fn lax_datetime_reads_and_writes_what_pydantic_does(
     #[case] dumped: Option<&str>,
 ) {
     assert_eq!(
-        lax_datetime(&json::loads(input).unwrap()).map(IsoDateTime::isoformat),
+        validate_datetime(&json::loads(input).unwrap()).map(IsoDateTime::isoformat),
         dumped.map(str::to_owned)
     );
 }

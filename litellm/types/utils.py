@@ -3653,6 +3653,7 @@ class StandardLoggingHiddenParams(TypedDict):
     batch_successful_requests: ReadOnly[int | None]
     batch_failed_requests: ReadOnly[int | None]
     upstream_provider: ReadOnly[NotRequired[str | None]]
+    provider_response_id: ReadOnly[NotRequired[str | None]]
     litellm_model_name: str | None  # the model name sent to the provider by litellm
     usage_object: dict | None
 
@@ -4077,16 +4078,16 @@ class StandardLoggingPayload(ClassifierAudit):
     cache_hit: bool | None
     cache_key: str | None
     saved_cache_cost: float
-    request_tags: list
+    request_tags: ReadOnly[list[str]]
     request_model_access_groups: NotRequired[ReadOnly[Sequence[str]]]
     end_user: str | None
     requester_ip_address: str | None
     user_agent: str | None
-    messages: str | list | dict | None
-    response: str | list | dict | None
+    messages: str | list[object] | dict[str, object] | None  # writable-ok: redaction replaces it in place
+    response: str | list[object] | dict[str, object] | None  # writable-ok: redaction replaces it in place
     error_str: str | None
     error_information: StandardLoggingPayloadErrorInformation | None
-    model_parameters: dict
+    model_parameters: dict[str, object]  # writable-ok: redaction replaces it in place
     hidden_params: StandardLoggingHiddenParams
     guardrail_information: list[StandardLoggingGuardrailInformation] | None
     standard_built_in_tools_params: StandardBuiltInToolsParams | None
@@ -4726,7 +4727,11 @@ all_litellm_params = [  # rebind-ok: two star imports in litellm/__init__.py re-
 
 
 def is_litellm_owned_kwarg(name: str) -> bool:
-    return name in all_litellm_params or name.startswith(INTERNAL_KWARG_PREFIX)
+    return (
+        name in all_litellm_params
+        or name.startswith(INTERNAL_KWARG_PREFIX)
+        or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(name) is not None
+    )
 
 
 class KeyGenerationConfig(TypedDict, total=False):

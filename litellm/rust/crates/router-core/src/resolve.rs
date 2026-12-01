@@ -44,7 +44,11 @@ pub struct Caller<'a> {
 
 /// `_core_should_include_deployment`: the team's own deployment under its public name, or a
 /// deployment named `model_name` the team may use.
-fn included(deployment: &Deployment, model_name: &str, team_id: Option<&str>) -> bool {
+fn core_should_include_deployment(
+    deployment: &Deployment,
+    model_name: &str,
+    team_id: Option<&str>,
+) -> bool {
     let info = &deployment.model_info;
     if team_id.is_some()
         && info.team_id.as_deref() == team_id
@@ -98,7 +102,7 @@ pub fn all_deployments(
     let keep = |deployments: Vec<Arc<Deployment>>| -> Vec<Arc<Deployment>> {
         deployments
             .into_iter()
-            .filter(|d| included(d, model_name, team_id))
+            .filter(|d| core_should_include_deployment(d, model_name, team_id))
             .collect()
     };
     // A written index position past the model list raises `IndexError` where it is read.
@@ -119,7 +123,7 @@ pub fn all_deployments(
     if registry.name_index_overflows(model_name) {
         return Err(out_of_range());
     }
-    Ok(match registry.named(model_name) {
+    Ok(match registry.core_deployments_named(model_name) {
         Some(named) => keep(named),
         None if team_id.is_some() => keep(registry.all().to_vec()),
         None => Vec::new(),
@@ -191,7 +195,7 @@ fn routing_group_rows(
 /// markers is refused), those that refuse the caller's endpoint dropped (`_drop_strategy_markers`),
 /// then the deployments an active access window withholds; when that leaves nothing, the window
 /// is named in the refusal.
-fn reserved(
+fn filter_reserved_deployments(
     model: &str,
     deployments: Vec<Arc<Deployment>>,
     caller: Caller<'_>,
@@ -354,7 +358,11 @@ pub fn resolve_request(
             .filter(|d| d.params.model == name)
             .cloned()
             .collect();
-        let kept = refuse_cross_group(name, reserved(name, matching, caller, now)?, caller)?;
+        let kept = refuse_cross_group(
+            name,
+            filter_reserved_deployments(name, matching, caller, now)?,
+            caller,
+        )?;
         return resolved(ResolveKind::SpecificDeployment, name, kept);
     }
     if !registry.has_name(name)
@@ -372,7 +380,7 @@ pub fn resolve_request(
         if accessible.is_empty() {
             return Ok(None);
         }
-        let kept = reserved(&litellm_model, accessible, caller, now)?;
+        let kept = filter_reserved_deployments(&litellm_model, accessible, caller, now)?;
         return resolved(ResolveKind::Id, &group, kept);
     }
     let aliased = registry.alias_of(name);
@@ -388,7 +396,7 @@ pub fn resolve_request(
         }
         .filter(|deployments| !deployments.is_empty());
         if let Some(deployments) = early {
-            let kept = reserved(model, deployments, caller, now)?;
+            let kept = filter_reserved_deployments(model, deployments, caller, now)?;
             return resolved(ResolveKind::Group, model, kept);
         }
         // `_core_wildcard_route_deployments`: the team's own pattern, else the proxy-wide one,
@@ -407,13 +415,13 @@ pub fn resolve_request(
                 let pattern = public.unwrap_or(request);
                 routed_wildcard(pattern, request, std::slice::from_ref(deployment))
             });
-            let kept = reserved(model, routed.collect(), caller, now)?;
+            let kept = filter_reserved_deployments(model, routed.collect(), caller, now)?;
             return resolved(ResolveKind::Wildcard, model, kept);
         }
         if let Some((pattern, deployments)) =
             wildcard_route(registry, model, caller.wildcard_request)
         {
-            let kept = reserved(model, deployments, caller, now)?;
+            let kept = filter_reserved_deployments(model, deployments, caller, now)?;
             return resolved(ResolveKind::Wildcard, &pattern, kept);
         }
         match default_deployment {
@@ -424,7 +432,7 @@ pub fn resolve_request(
             }
             Some(DefaultDeployment::Spec(spec)) => {
                 if let Some(deployment) = default_for(spec, model) {
-                    let kept = reserved(model, vec![deployment], caller, now)?;
+                    let kept = filter_reserved_deployments(model, vec![deployment], caller, now)?;
                     return resolved(ResolveKind::Default, model, kept);
                 }
             }
@@ -446,7 +454,7 @@ pub fn resolve_request(
         let allowed = filter_by_access_groups(model, deployments, caller.allowed_models, || {
             model_access_groups(registry, model, team_id)
         });
-        reserved(model, allowed, caller, now)
+        filter_reserved_deployments(model, allowed, caller, now)
     };
     let listed_any = !listed.is_empty();
     let deployments = narrow(model, listed)?;
