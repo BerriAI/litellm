@@ -453,14 +453,15 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 
 class PricedFilter(CustomGuardrail):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
-        blocked = data["messages"][0]["content"] == "hold for review"
+        prompt = data["messages"][0]["content"]
+        blocked = prompt.endswith("hold for review")
         self.add_standard_logging_guardrail_information_to_request_data(
             guardrail_json_response={"review": blocked},
             request_data=data,
             guardrail_status="guardrail_intervened" if blocked else "success",
             tracing_detail={"guardrail_cost": 0.25},
         )
-        if data["messages"][0]["content"] == "pipeline request":
+        if prompt.startswith("pipeline "):
             metadata = data["metadata"]
             key = "standard_logging_guardrail_information"
             metadata[key] = tuple(metadata[key])
@@ -523,12 +524,12 @@ class PricedFilter(CustomGuardrail):
         path: Final = tmp_path / "priced-raw-filter.yaml"
         path.write_text(yaml.safe_dump(config))
         with owned_proxy(gateway, tmp_path, {}, config=path, state=OwnedState.PRIVATE) as proxy:
-            allowed_prompt: Final = "pipeline request" if policy_pipeline else "routine request"
-            for prompt, expected_status in ((allowed_prompt, 200), ("hold for review", 400)):
+            prefix: Final = "pipeline " if policy_pipeline else ""
+            for prompt, expected_status in (("routine request", 200), ("hold for review", 400)):
                 result: Final = proxy.request(
                     "POST",
                     "/v1/chat/completions",
-                    {"model": model, "messages": [{"role": "user", "content": prompt}]},
+                    {"model": model, "messages": [{"role": "user", "content": prefix + prompt}]},
                 )
                 assert result.status_code == expected_status, result.text
             spend_rows: Final = eventually(
