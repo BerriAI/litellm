@@ -172,25 +172,6 @@ impl HealthCheckReads for PgHealthChecks {
         .collect()
     }
 
-    async fn last_manual_at(
-        &self,
-        id: DeploymentId,
-    ) -> Result<Option<jiff::Timestamp>, HealthLogError> {
-        let latest = sqlx::query_scalar!(
-            r#"SELECT (extract(epoch from max(checked_at)) * 1000000)::bigint AS "latest_us?"
-                 FROM deployment_health_checks
-                WHERE deployment_id = $1 AND source = 'manual'"#,
-            to_uuid(id.ulid())
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(unavailable)?;
-        latest
-            .map(ts_from_micros)
-            .transpose()
-            .map_err(unavailable)
-    }
-
     async fn deployment(
         &self,
         id: DeploymentId,

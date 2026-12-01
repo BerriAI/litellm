@@ -88,6 +88,7 @@ use litellm_infra_http::{Egress, HttpClients, SystemResolver};
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::health_checks::PgHealthChecks;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::credentials::{PgCredentialRepo, PgOauthCredentialRepo};
 use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
@@ -1091,7 +1092,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let health_view = HealthView::new(store.clone(), Arc::clone(&clock))
         .with_cooldown_metrics(snapshot.clone(), Arc::clone(&service_metrics))
         .with_cooldown_alerts(p8.ops())
-        .with_alert_windows(p8.windows(), snapshot.clone(), p8.slow_after());
+        .with_alert_windows(p8.windows(), snapshot.clone(), p8.slow_after())
+        .with_health_history(Arc::new(PgHealthChecks::new(pools)), instance);
     let health = Arc::new(if cfg.alerting.notify_recovery {
         health_view.with_recovery_alerts()
     } else {
@@ -1999,7 +2001,9 @@ fn scheduler(
         clock: Arc::new(SystemClock),
         ids: Arc::new(UlidGen),
         instance,
-    })));
+    })
+    .with_health_log(Arc::new(PgHealthChecks::new(pools))),
+    ));
     Ok(jobs)
 }
 

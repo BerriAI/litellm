@@ -678,6 +678,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
             self.abandon(snapshot, target, price, dispatch).await?;
             return Ok(Looked::Idle);
         }
+        self.record_circuit(target, "half_open").await;
         let ran = self
             .execute(snapshot, target, price, prepared, dispatch)
             .await;
@@ -852,5 +853,29 @@ impl<B: BillingRepo, T: SystemTeamRepo> DeploymentProbe for ActiveProbe<B, T> {
         requested_by: String,
     ) -> futures_util::future::BoxFuture<'_, Result<HealthCheckEntry, ManualCheckError>> {
         Box::pin(self.check_now(deployment, requested_by))
+    }
+}
+
+impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
+    /// Writes a `circuit` row for a breaker transition this job performed (best effort).
+    async fn record_circuit(&self, target: &Target<'_>, status: &str) {
+        let Some(log) = &self.log else {
+            return;
+        };
+        let entry = HealthCheckEntry {
+            deployment_id: target.deployment.id,
+            model_group_id: Some(target.group.id),
+            checked_at: self.services.clock.now(),
+            source: CheckSource::Circuit,
+            status: status.to_owned(),
+            latency_ms: None,
+            error_class: None,
+            error_message: None,
+            checked_by: None,
+            instance_id: Some(self.services.instance),
+        };
+        if let Err(error) = log.record(entry).await {
+            tracing::warn!(%error, deployment = %target.deployment.id, "a circuit transition row was not written");
+        }
     }
 }

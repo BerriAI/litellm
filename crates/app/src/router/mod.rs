@@ -391,7 +391,14 @@ impl Router {
     async fn take_probe(&self, candidate: &Candidate<'_>, settings: &GroupSettings) -> bool {
         let ttl = settings.routing.timeouts.timeouts.total_non_stream;
         match self.store.try_probe(&candidate.key, ttl).await {
-            Ok(won) => won,
+            Ok(won) => {
+                if won {
+                    let health = Arc::clone(&self.health);
+                    let key = candidate.key.clone();
+                    tokio::spawn(async move { health.record_half_open(&key).await });
+                }
+                won
+            }
             Err(error) => {
                 tracing::warn!(%error, deployment = %candidate.key.deployment, "probe right unavailable, the deployment stays cooling down");
                 false

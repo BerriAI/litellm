@@ -94,12 +94,6 @@ pub trait HealthCheckReads: Send + Sync {
         orgs: Option<Vec<litellm_domain::ids::OrgId>>,
     ) -> impl Future<Output = Result<Vec<StoredHealthCheck>, HealthLogError>> + Send;
 
-    /// When the latest `manual` check of the deployment ran.
-    fn last_manual_at(
-        &self,
-        id: DeploymentId,
-    ) -> impl Future<Output = Result<Option<Timestamp>, HealthLogError>> + Send;
-
     /// The organization and model group of a live deployment, `None` when it does not exist.
     fn deployment(
         &self,
@@ -139,4 +133,17 @@ pub trait DeploymentProbe: Send + Sync {
         deployment: DeploymentId,
         requested_by: String,
     ) -> BoxFuture<'_, Result<HealthCheckEntry, ManualCheckError>>;
+}
+
+/// The once-per-window rule of manual checks, decided atomically in a store every instance
+/// shares, so no two instances start a check of one deployment inside one window.
+pub trait ManualCheckGate: Send + Sync {
+    /// `None` when the caller now holds the window (and a check may start); otherwise the whole
+    /// seconds, at least 1, until the window ends. A store that cannot answer is an error: the
+    /// check is not started.
+    fn try_acquire(
+        &self,
+        deployment: DeploymentId,
+        window: jiff::SignedDuration,
+    ) -> impl Future<Output = Result<Option<u64>, HealthLogError>> + Send;
 }
