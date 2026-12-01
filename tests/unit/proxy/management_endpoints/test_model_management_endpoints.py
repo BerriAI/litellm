@@ -9775,6 +9775,34 @@ class TestTeamMemberAutoRouterWrites:
         assert row.litellm_params == stored_params
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
+    async def test_an_encrypted_empty_stored_default_model_is_judged_after_decryption(
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str
+    ) -> None:
+        monkeypatch.setenv("LITELLM_SALT_KEY", "default-model-test-salt")
+        original: Final = self._row()
+        row: Final = original.model_copy(
+            update={
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": self._defaultless_config(default_model="allowed"),
+                    "complexity_router_default_model": encrypt_value_helper(""),
+                }
+            }
+        )
+        stored_params: Final = copy.deepcopy(row.litellm_params)
+        database: Final = self._database(self._team(), row)
+        operations: Final = self._default_model_writes(
+            row, {}, {"complexity_router_config": self._defaultless_config()}
+        )
+        with self._environment(database, row), pytest.raises(ProxyException) as denied:
+            await operations[endpoint]()
+        assert denied.value.code == "400"
+        assert "classifier_fallback='default_model' requires a default model" in denied.value.message
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+        assert row.litellm_params == stored_params
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
     @pytest.mark.parametrize("default_source", ["deployment", "config"])
     async def test_complexity_router_default_model_from_the_deployment_or_config_is_accepted(

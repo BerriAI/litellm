@@ -517,7 +517,7 @@ def _strategy_router_write_violation(
         return None
     if not carries_config and incoming_params.complexity_router_default_model is None:
         return None
-    stored_default_model: Final = None if existing_params is None else existing_params.complexity_router_default_model
+    stored_default_model: Final = _decrypted_stored_default_model(existing_params)
     default_model: Final = (
         incoming_params.complexity_router_default_model
         if incoming_params.complexity_router_default_model is not None
@@ -529,6 +529,17 @@ def _strategy_router_write_violation(
     if default_violation is None:
         return None
     return f"{default_violation}. The router could not load this deployment, so the write is rejected instead."
+
+
+def _decrypted_stored_default_model(existing_params: GenericLiteLLMParams | None) -> str | None:
+    if existing_params is None or existing_params.complexity_router_default_model is None:
+        return None
+    return decrypt_value_helper(
+        value=existing_params.complexity_router_default_model,
+        key="complexity_router_default_model",
+        exception_type="debug",
+        return_original_value=True,
+    )
 
 
 def _raise_on_strategy_router_write_violation(
