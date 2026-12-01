@@ -11,7 +11,7 @@ use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::block::{GuardrailBlocked, GuardrailRef};
 use litellm_domain::guardrails::failure::{DriverFailure, GuardrailUnavailable, OnFail};
-use litellm_domain::guardrails::input::{Direction, ScanScope};
+use litellm_domain::guardrails::input::{Direction, GuardrailInput, ScanScope};
 use litellm_domain::guardrails::mounts::{FrozenGuardrailSet, FrozenMember};
 use litellm_domain::guardrails::verdict::{AppliedEdits, BlockPresentation, Verdict};
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
@@ -23,6 +23,7 @@ use litellm_ports::provider::Protocol;
 use std::sync::Arc;
 
 use super::runner::{GuardrailInstance, GuardrailResult, GuardrailRunner, RunCtx, RunOutcome};
+use super::stage::{rewritten, window_input};
 use super::view::{GuardrailProtocolUnsupported, GuardrailView, require_view};
 use crate::inference::AttachedReject;
 use crate::plugins::{DuringScope, FailureMode, PluginBinding, PluginMode};
@@ -327,12 +328,35 @@ impl GuardrailPlugin {
 
     async fn run(&self, mode: Mode, dir: Direction, body: &serde_json::Value) -> RunOutcome {
         let input = self.view.extract(body, dir, &self.scan, self.model);
+        self.run_input(mode, &input).await
+    }
+
+    /// Runs the `post_call` check on response text a stream holds whole, rewriting `text` in
+    /// place when the check edits it. The text has no protocol body around it, so the check sees
+    /// the window the stream guard gives its own checks.
+    pub async fn post_text(&self, text: &mut String) -> PluginResult {
+        let input = window_input(text, self.model, None);
+        let outcome = self.run_input(Mode::PostCall, &input).await;
+        let stated = self.stated(&outcome);
+        if let Some(reject) = self.verdict(Mode::PostCall, &outcome) {
+            return Ok(reject.settled(stated));
+        }
+        Ok(match rewritten(outcome.edits) {
+            Some(edited) => {
+                *text = edited;
+                PluginOutcome::MODIFY.settled(stated)
+            }
+            None => PluginOutcome::CONTINUE.settled(stated),
+        })
+    }
+
+    async fn run_input(&self, mode: Mode, input: &GuardrailInput) -> RunOutcome {
         let outcome = self
             .runner
             .run(
                 &self.set,
                 mode,
-                &input,
+                input,
                 &RunCtx {
                     instances: &self.instances,
                     streaming: self.streaming,

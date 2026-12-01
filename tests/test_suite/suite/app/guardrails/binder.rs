@@ -66,7 +66,7 @@ use url::Url;
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::attached::call;
 use crate::app::inference::rig::{
-    Edit, Rig, STUB, base_of, binding, closed_base, closed_port, delta,
+    Edit, Rig, STUB, base_of, binding, closed_base, closed_port, delta, finish,
 };
 use crate::app::inference::success::PRICED_MODEL;
 use crate::app::integrations::delivery::Recorder;
@@ -1611,17 +1611,25 @@ async fn pipeline_world(rig: &mut Rig, name: &str, step: Value) -> Arc<AtomicU64
 }
 
 async fn pipeline_with(rig: &mut Rig, step: Value, driver: Arc<dyn GuardrailDriver>) {
+    pipeline_in(rig, "pre_call", step, driver).await;
+}
+
+/// A policy whose pipeline of `mode` has the one `step`, over an instance mounted for `mode`.
+async fn pipeline_in(rig: &mut Rig, mode: &str, step: Value, driver: Arc<dyn GuardrailDriver>) {
     let org = rig.stack.fx.org;
     GuardrailFixture::instance(
         rig.pg(),
-        &InstanceSpec::new("pipeline-probe", "pipeline_probe", Some(org)),
+        &InstanceSpec {
+            modes: vec![mode.to_owned()],
+            ..InstanceSpec::new("pipeline-probe", "pipeline_probe", Some(org))
+        },
     )
     .await
     .unwrap();
     PolicyFixture::policy(
         rig.pg(),
         &PolicySpec {
-            pipeline: Some(json!({ "mode": "pre_call", "steps": [step] })),
+            pipeline: Some(json!({ "mode": mode, "steps": [step] })),
             ..PolicySpec::production("pipeline-pol", Some(org), &["pipeline-probe"])
         },
     )
@@ -1772,6 +1780,251 @@ async fn a_guardrail_that_costs_money_cannot_be_a_pipeline_step() {
         assert!(
             proxy.captured_requests().is_empty(),
             "nothing reached the upstream"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+const LEAK: &str = "leak-token";
+
+/// Blocks a response whose text holds [`LEAK`] and records every text it was asked about.
+struct ResponseProbe {
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl GuardrailDriver for ResponseProbe {
+    fn name(&self) -> &'static str {
+        "pipeline_probe"
+    }
+
+    fn supported_modes(&self) -> ModeSet {
+        ModeSet::of(&[Mode::PostCall])
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn check<'a>(
+        &'a self,
+        cx: &'a GuardrailCx<'a>,
+    ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
+        use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Blocked};
+        Box::pin(async move {
+            let texts: Vec<String> = cx.input.texts.iter().map(|t| t.text.clone()).collect();
+            let found = texts.iter().any(|text| text.contains(LEAK));
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(texts);
+            if !found {
+                return Ok(Verdict::Allow);
+            }
+            Ok(Verdict::Block(Blocked {
+                guardrail: "pipeline_probe".to_owned(),
+                reason: "leak".to_owned(),
+                categories: Vec::new(),
+                detection: None,
+                presentation: BlockPresentation::Error {
+                    status: BlockStatus::BadRequest,
+                },
+            }))
+        })
+    }
+
+    fn validate<'a>(
+        &'a self,
+        _cfg: &'a ResolvedGuardrail,
+    ) -> BoxFuture<'a, Result<(), ConfigError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A served group whose policy has a `post_call` pipeline with the one `step`, and the texts the
+/// pipeline's guardrail was asked about.
+async fn streamed_pipeline_world(
+    rig: &mut Rig,
+    group_name: &str,
+    step: Value,
+) -> Arc<Mutex<Vec<String>>> {
+    let group = rig
+        .group_granted(
+            group_name,
+            ModelGroupKind::Exact,
+            GroupPolicy::default(),
+            true,
+        )
+        .await;
+    rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+        .await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    pipeline_in(
+        rig,
+        "post_call",
+        step,
+        Arc::new(ResponseProbe {
+            seen: Arc::clone(&seen),
+        }),
+    )
+    .await;
+    seen
+}
+
+/// Every frame of a streamed call to `model` whose upstream answers with `text` in two content
+/// events after the role event.
+async fn streamed_frames(rig: &Rig, model: &str, text: [&str; 2]) -> Vec<String> {
+    rig.stub.scripts.lock().unwrap().push_back(vec![
+        delta(json!({ "role": "assistant", "content": "" })),
+        delta(json!({ "content": text[0] })),
+        delta(json!({ "content": text[1] })),
+        finish(),
+    ]);
+    let streamed = json!({
+        "model": model,
+        "stream": true,
+        "messages": [{ "role": "user", "content": "hi" }],
+    });
+    let (_request, outcome) = call(rig, streamed).await;
+    let ResponseBody::Stream(mut body) =
+        outcome.expect("a post_call pipeline serves a stream").body
+    else {
+        panic!("a stream was expected");
+    };
+    let mut frames = Vec::new();
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(20), body.next())
+        .await
+        .expect("the stream stalled")
+    {
+        frames.push(String::from_utf8_lossy(&frame).into_owned());
+    }
+    frames
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_post_call_pipeline_releases_a_clean_streamed_response_after_its_verdict() {
+    bounded(async {
+        let mut rig = Rig::open("binder_pipeline_stream_clean", Setup::default()).await;
+        let seen = streamed_pipeline_world(
+            &mut rig,
+            "home-stream-clean",
+            json!({ "guardrail": "pipeline-probe" }),
+        )
+        .await;
+
+        let frames = streamed_frames(&rig, "home-stream-clean", ["all ", "good"]).await;
+        let wire = frames.concat();
+        assert!(
+            wire.contains("all good"),
+            "the held text is released whole: {wire}"
+        );
+        assert!(
+            wire.contains("[DONE]"),
+            "a passed stream ends cleanly: {wire}"
+        );
+        assert_eq!(
+            *seen.lock().unwrap_or_else(PoisonError::into_inner),
+            ["all good"],
+            "the pipeline checked the whole text once"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_blocked_streamed_response_ends_with_a_protocol_error_event_and_sends_no_text() {
+    bounded(async {
+        let mut rig = Rig::open("binder_pipeline_stream_block", Setup::default()).await;
+        let _seen = streamed_pipeline_world(
+            &mut rig,
+            "home-stream-block",
+            json!({ "guardrail": "pipeline-probe" }),
+        )
+        .await;
+
+        let frames =
+            streamed_frames(&rig, "home-stream-block", ["the answer is leak-", "token"]).await;
+        let wire = frames.concat();
+        assert!(
+            !wire.contains("the answer") && !wire.contains(LEAK),
+            "no text reaches the client before the verdict: {wire}"
+        );
+        assert!(
+            !wire.contains("[DONE]"),
+            "a blocked stream does not finish: {wire}"
+        );
+        assert!(
+            frames.last().is_some_and(|last| last.contains("\"error\"")),
+            "the stream ends with the protocol's error event: {frames:?}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn modify_response_after_first_content_event_ends_with_a_protocol_error_event() {
+    bounded(async {
+        let mut rig = Rig::open("binder_pipeline_stream_modify", Setup::default()).await;
+        let _seen = streamed_pipeline_world(
+            &mut rig,
+            "home-stream-modify",
+            json!({
+                "guardrail": "pipeline-probe",
+                "on_fail": "modify_response",
+                "modify_response_message": "Sorry, I cannot help with that.",
+            }),
+        )
+        .await;
+
+        let frames =
+            streamed_frames(&rig, "home-stream-modify", ["the answer is leak-", "token"]).await;
+        let wire = frames.concat();
+        assert!(
+            !wire.contains("the answer") && !wire.contains(LEAK),
+            "the held text is never sent once the pipeline replaces the response: {wire}"
+        );
+        assert!(!wire.contains("[DONE]"), "{wire}");
+        assert!(
+            frames.last().is_some_and(|last| last.contains("\"error\"")),
+            "a stream already begun ends with the protocol's error event, not a clean close: {frames:?}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_pipeline_steps_guardrail_is_not_also_checked_on_the_stream_by_itself() {
+    bounded(async {
+        let mut rig = Rig::open("binder_pipeline_stream_managed", Setup::default()).await;
+        let seen = streamed_pipeline_world(
+            &mut rig,
+            "home-stream-managed",
+            json!({ "guardrail": "pipeline-probe", "on_fail": "allow" }),
+        )
+        .await;
+
+        let frames = streamed_frames(
+            &rig,
+            "home-stream-managed",
+            ["the answer is leak-", "token"],
+        )
+        .await;
+        let wire = frames.concat();
+        assert!(
+            wire.contains("[DONE]") && wire.contains("token"),
+            "on_fail allow lets the response through, which a standalone check would block: {wire}"
+        );
+        assert_eq!(
+            seen.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            1,
+            "the guardrail ran once, in the pipeline"
         );
         rig.close().await;
     })
