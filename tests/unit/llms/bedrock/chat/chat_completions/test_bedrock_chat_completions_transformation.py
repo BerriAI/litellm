@@ -1162,6 +1162,21 @@ def test_supported_params_include_reasoning_effort_for_gpt56(local_cost_map):
             ("logit_bias", "n"),
             ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
         ),
+        (
+            "us.qwen.qwen3-coder-30b-a3b-v1:0",
+            ("logit_bias", "n"),
+            ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "qwen.qwen3-235b-a22b-2507-v1:0",
+            ("n",),
+            ("logit_bias", "frequency_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "mistral.devstral-2-123b",
+            ("n",),
+            ("logit_bias", "frequency_penalty", "stop", "tools", "response_format"),
+        ),
     ],
 )
 def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, model, refused, kept):
