@@ -579,6 +579,11 @@ impl Identity {
         self.edge.clone()
     }
 
+    /// The published license evaluation, for the system warnings.
+    pub(crate) fn license(&self) -> LicenseHandle {
+        self.license.clone()
+    }
+
     /// The leader-elected jobs of the license and the identity domain claims (§8.16, D35), on
     /// every role.
     pub(crate) fn jobs(&self, pools: &PgPools) -> Result<Vec<Box<dyn DynJob>>, StartupError> {

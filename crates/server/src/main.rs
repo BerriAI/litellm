@@ -9,6 +9,7 @@ mod console_assets;
 mod guardrail_registry_gen;
 mod hot_reload;
 mod identity_wiring;
+mod ops_wiring;
 mod p4_wiring;
 mod p8_wiring;
 mod p9_wiring;

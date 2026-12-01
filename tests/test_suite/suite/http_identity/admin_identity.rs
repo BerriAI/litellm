@@ -413,8 +413,10 @@ impl AdminRig {
             )),
             public_edge.clone(),
         );
+        let ops_routes = super::admin_ops::routes(&base, admin_auth.clone(), public_edge.clone());
         let app = admin_router(state)
             .merge(me_routes)
+            .merge(ops_routes)
             .merge(playground_router(
                 admin_auth,
                 Arc::clone(&playground_keys),

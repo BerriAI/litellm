@@ -12,9 +12,11 @@
 pub mod agents;
 pub mod bootstrap;
 pub mod budgets;
+pub mod cache;
 pub mod diagnostics;
 pub mod error;
 pub mod extract;
+pub mod health;
 pub mod identity;
 pub mod invitations;
 pub mod keys;
@@ -29,6 +31,7 @@ pub mod prompts;
 pub mod sandbox;
 pub mod search_tools;
 pub mod settings;
+pub mod system;
 pub mod teams;
 
 use std::str::FromStr;

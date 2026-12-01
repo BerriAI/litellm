@@ -167,6 +167,7 @@ use crate::hot_reload::ConfigWatcher;
 use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
 use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
+use crate::ops_wiring::{self, OpsParts};
 use crate::p9_wiring;
 use crate::providers::{self, NativeDeps, ProductionCredentials};
 use crate::signals::ShutdownSignals;
@@ -637,6 +638,10 @@ async fn start(
     );
     let probe_providers = Arc::clone(&providers.registry);
     let probe_credentials = Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>;
+    let ops_providers = Arc::clone(&probe_providers);
+    let ops_credentials = Arc::clone(&probe_credentials);
+    let ops_health = Arc::clone(&health_store) as Arc<dyn HealthStore>;
+    let ops_billing = billing.clone();
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
@@ -696,6 +701,22 @@ async fn start(
         providers: probe_providers,
         provider_credentials: probe_credentials,
     });
+    let ops_routes = ops_wiring::routes(OpsParts {
+        identity: &identity,
+        cfg,
+        pools: &pools,
+        http: boot.http.clone(),
+        redis: redis.clone(),
+        keys: keys.clone(),
+        readiness: readiness.handle.clone(),
+        health: ops_health,
+        billing: ops_billing,
+        instance,
+        snapshot: snapshot.clone(),
+        providers: ops_providers,
+        credentials: ops_credentials,
+        kek_ids: secrets.keyring.kek_ids(),
+    })?;
     let search_routes = serving.as_ref().map(|inference| {
         p9_wiring::search_routes(
             &pools,
@@ -723,7 +744,11 @@ async fn start(
             readiness.handle.clone(),
             serving,
             search_routes,
-            identity.surfaces().merge(p8.surfaces()).merge(admin_routes),
+            identity
+                .surfaces()
+                .merge(p8.surfaces())
+                .merge(admin_routes)
+                .merge(ops_routes),
         )
         .await?,
     );

@@ -1201,3 +1201,7 @@ gigachat 来自仓库当前 Python 实现（gigachat/chat/transformation.py、au
 ## 95. P10 控制台脚手架（2026-11-30）
 
 欠账：(1) `playground::key_obeys_budgets_and_rate_limits`（超预算 402、限流）需要带上游的数据面，未写；(2) Playwright 端到端（Task 45）未做，浏览器安装未获确认；(3) `console/openapi/admin.json` 与生成的 `schema.d.ts` 待 Task 7；(4) 生产嵌入（rust-embed）待获准下载该 crate，当前由 `[console] dist_dir` 目录提供；(5) `/ui/v1/logo`、`/ui/v1/favicon` 待 Task 33；(6) `/admin/v1/me` 的 `permissions` 与 `features` 待 Task 3 与 14，Aria 许可路径在测试里补丁 `/me`；(7) 数据面角色下 `/ui` 为 404 未用数据面进程验证；(8) `npm audit` 需要 `LITELLM_TEST_NETWORK=1`。
+
+## (number at merge) P10 运维面登记（Tasks 14、15、21、22、23；2026-12-01）
+
+欠账（均为代码已写、未经真实依赖验证）：(1) 邀请投递：测试网关没有邮件通道，`accept_existing` 与 `resend` 只经记录型假 `InvitationDelivery` 验证；真实 SMTP 或 API 投递后，需验证重发链接只到达被邀请地址、旧链接立即失效。(2) SSO 已验证邮箱：`SessionRecord.sso_verified_email` 只在可信 provider 断言 `email_verified = true` 的 SSO 登录写入（`LoginOrchestrator::asserted_verified_email`），需用真实 OIDC provider（如 Keycloak）走一遍“登录、接受邀请”；本批次没有为登录路径写 provider 级测试。(3) 手动健康检查：`ActiveProbe::check_now` 对真实上游的调用与计费（`platform-system`、`org-system` 团队）未经真实上游验证，live 用例 `live::health_admin::manual_check_against_a_real_upstream` 未写。(4) 手动检查每 deployment 每分钟 1 次：窗口以库中最近 `manual` 行与本实例内存共同判定，多个实例同一瞬间并发各可多放行 1 次。(5) K8s pod 发现：`GET /deployments/{id}/k8s-pods` 的新查询只经假 `PodLookup` 验证，未对真实 CoreDNS 验证。(6) Redis cache flush：用有界 `SCAN` + `UNLINK` 按 namespace 的 hash tag 清除；集群模式下的行为只经单节点 Redis 验证。(7) secret 后端连接测试：`POST /system/secret-backends:test` 只报告配置状态，因为各后端没有不解析引用的连通性接口，真实连通性未验证。(8) 个人 provider 连接（`/me/provider-connections`）整体未实现，原因见 progress ledger。
