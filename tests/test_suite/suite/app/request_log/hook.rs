@@ -291,8 +291,8 @@ fn guardrail_runs_accumulate_and_a_block_keeps_every_body_out() {
         decision,
         duration_ms: 3,
     };
-    ctx.add_guardrails(vec![decision("mask")], false);
-    ctx.add_guardrails(vec![decision("block")], true);
+    ctx.add_guardrails(vec![decision("mask")]);
+    ctx.add_guardrails(vec![decision("block")]);
     ctx.finish(end(400, Some(id()), false));
     let records = sink.0.lock().expect("records");
     assert_eq!(
@@ -409,4 +409,218 @@ fn hook_over(sink: Arc<OverBoundSink>) -> Arc<RequestLogHook> {
         Arc::new(Now),
         uuid::Uuid::nil(),
     )
+}
+
+// ---------------------------------------------------------------------------------------------
+// The body a request keeps (design 8.26.4): the one read before the plugin stage is for requests
+// no guardrail saw; a guardrail's version is kept alone, and a block keeps nothing.
+
+const RAW: &str =
+    r#"{"model":"no-such-model","messages":[{"role":"user","content":"RAWSECRET-4711"}]}"#;
+const MASKED: &str = r#"{"model":"m","messages":[{"role":"user","content":"[REDACTED]"}]}"#;
+
+fn hook_with_policy(
+    sink: Arc<Recorder>,
+    policy: litellm_domain::request_log::RetentionPolicy,
+) -> Arc<RequestLogHook> {
+    let cache = PolicyCache::new();
+    cache.apply(litellm_ports::request_log::PolicyRows {
+        platform: Some(policy),
+        orgs: Vec::new(),
+        teams: Vec::new(),
+    });
+    RequestLogHook::new(
+        sink,
+        Arc::new(cache),
+        SecretRedactor::new(16).expect("redactor"),
+        AuthFailureDetailLimiter::new(50, 20),
+        Arc::new(Fixed(0)),
+        Arc::new(Now),
+        uuid::Uuid::nil(),
+    )
+}
+
+fn keeping(
+    mode: litellm_domain::admin::settings::BodyMode,
+) -> litellm_domain::request_log::RetentionPolicy {
+    litellm_domain::request_log::RetentionPolicy {
+        body_mode: mode,
+        ..Default::default()
+    }
+}
+
+fn keeping_masked_only() -> litellm_domain::request_log::RetentionPolicy {
+    let mut policy = keeping(litellm_domain::admin::settings::BodyMode::All);
+    policy.redaction.use_guardrail_mask = true;
+    policy
+}
+
+fn principal() -> Arc<litellm_app::auth::Principal> {
+    crate::app::mcp::features::mcp_principal(litellm_domain::mcp::permission::TriState::Off)
+        .principal
+}
+
+fn decision(decision: &'static str) -> litellm_domain::request_log::record::GuardrailDecision {
+    litellm_domain::request_log::record::GuardrailDecision {
+        guardrail_id: litellm_domain::ids::GuardrailId::new(Ulid::new()),
+        decision,
+        duration_ms: 1,
+    }
+}
+
+/// The request body the one record of `sink` keeps, `None` when it keeps none.
+fn kept(sink: &Recorder) -> Option<String> {
+    let records = sink.0.lock().expect("records");
+    let (record, payload) = &records[0];
+    assert_eq!(
+        record.body_stored,
+        payload.is_some(),
+        "the flag follows the payload"
+    );
+    payload
+        .as_ref()
+        .map(|payload| String::from_utf8(payload.request.clone()).expect("utf-8"))
+}
+
+#[test]
+fn a_refusal_before_the_plugin_stage_keeps_its_body_by_the_policy_of_the_team() {
+    use litellm_domain::admin::settings::BodyMode;
+    for (mode, stored) in [
+        (BodyMode::All, true),
+        (BodyMode::ErrorsOnly, true),
+        (BodyMode::None, false),
+    ] {
+        let sink = Arc::new(Recorder::default());
+        let hook = hook_with_policy(sink.clone(), keeping(mode));
+        let ctx = begin(&hook);
+        ctx.set_principal(&principal());
+        ctx.set_early_request(bytes::Bytes::from(RAW));
+        assert!(ctx.finish(end(404, Some(id()), false)));
+        assert_eq!(kept(&sink).is_some(), stored, "{mode:?}");
+    }
+}
+
+#[test]
+fn errors_only_keeps_no_body_of_a_success() {
+    let sink = Arc::new(Recorder::default());
+    let hook = hook_with_policy(
+        sink.clone(),
+        keeping(litellm_domain::admin::settings::BodyMode::ErrorsOnly),
+    );
+    let ctx = begin(&hook);
+    ctx.set_principal(&principal());
+    ctx.set_early_request(bytes::Bytes::from(RAW));
+    assert!(ctx.finish(end(200, Some(id()), false)));
+    assert_eq!(kept(&sink), None);
+}
+
+#[test]
+fn a_request_without_a_principal_and_a_failed_authentication_keep_no_body() {
+    let all = keeping(litellm_domain::admin::settings::BodyMode::All);
+    let sink = Arc::new(Recorder::default());
+    let ctx = begin(&hook_with_policy(sink.clone(), all.clone()));
+    ctx.set_early_request(bytes::Bytes::from(RAW));
+    ctx.set_bodies(Some(bytes::Bytes::from(RAW)), None);
+    ctx.finish(end(400, Some(id()), false));
+    assert_eq!(kept(&sink), None, "no principal");
+
+    let sink = Arc::new(Recorder::default());
+    let ctx = begin(&hook_with_policy(sink.clone(), all));
+    ctx.set_principal(&principal());
+    ctx.set_early_request(bytes::Bytes::from(RAW));
+    ctx.set_error("unauthenticated", "no");
+    ctx.finish(end(401, Some(id()), false));
+    assert_eq!(kept(&sink), None, "a failed authentication");
+}
+
+#[test]
+fn a_guardrail_block_takes_every_body_out_the_early_copy_included() {
+    let all = keeping(litellm_domain::admin::settings::BodyMode::All);
+    for handed_over_first in [false, true] {
+        let sink = Arc::new(Recorder::default());
+        let ctx = begin(&hook_with_policy(sink.clone(), all.clone()));
+        ctx.set_principal(&principal());
+        ctx.set_early_request(bytes::Bytes::from(RAW));
+        ctx.set_guardrails_bound();
+        if handed_over_first {
+            ctx.set_bodies(Some(bytes::Bytes::from(RAW)), None);
+        }
+        ctx.add_guardrails(vec![decision("block")]);
+        ctx.finish(end(400, Some(id()), false));
+        assert_eq!(kept(&sink), None, "handed over first: {handed_over_first}");
+    }
+}
+
+#[test]
+fn a_bound_guardrail_keeps_the_body_of_the_plugin_stage_alone_never_the_early_one() {
+    let sink = Arc::new(Recorder::default());
+    let ctx = begin(&hook_with_policy(
+        sink.clone(),
+        keeping(litellm_domain::admin::settings::BodyMode::All),
+    ));
+    ctx.set_principal(&principal());
+    ctx.set_early_request(bytes::Bytes::from(RAW));
+    ctx.set_guardrails_bound();
+    ctx.finish(end(400, Some(id()), false));
+    assert_eq!(
+        kept(&sink),
+        None,
+        "refused before the plugin stage handed anything over"
+    );
+}
+
+#[test]
+fn under_a_masked_only_policy_the_raw_body_is_never_kept() {
+    // No guardrail at all: the early copy is raw, and the policy keeps masked bodies only.
+    let sink = Arc::new(Recorder::default());
+    let ctx = begin(&hook_with_policy(sink.clone(), keeping_masked_only()));
+    ctx.set_principal(&principal());
+    ctx.set_early_request(bytes::Bytes::from(RAW));
+    ctx.finish(end(404, Some(id()), false));
+    assert_eq!(kept(&sink), None, "early copy, no guardrail");
+
+    // A guardrail edited the request and the run ended before the edited body was handed over.
+    let sink = Arc::new(Recorder::default());
+    let ctx = begin(&hook_with_policy(sink.clone(), keeping_masked_only()));
+    ctx.set_principal(&principal());
+    ctx.set_early_request(bytes::Bytes::from(RAW));
+    ctx.set_guardrails_bound();
+    ctx.add_guardrails(vec![decision("mask")]);
+    ctx.note_guardrail_edit();
+    ctx.finish(end(502, Some(id()), false));
+    assert_eq!(
+        kept(&sink),
+        None,
+        "edit applied, edited body never handed over"
+    );
+
+    // The edited body is handed over and the request is refused afterwards: the masked version only.
+    let sink = Arc::new(Recorder::default());
+    let ctx = begin(&hook_with_policy(sink.clone(), keeping_masked_only()));
+    ctx.set_principal(&principal());
+    ctx.set_early_request(bytes::Bytes::from(RAW));
+    ctx.set_guardrails_bound();
+    ctx.add_guardrails(vec![decision("mask")]);
+    ctx.note_guardrail_edit();
+    ctx.set_bodies(Some(bytes::Bytes::from(MASKED)), None);
+    ctx.finish(end(502, Some(id()), false));
+    let body = kept(&sink).expect("the masked body is kept");
+    assert!(
+        body.contains("[REDACTED]") && !body.contains("RAWSECRET"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_body_handed_over_without_a_guardrail_edit_is_not_taken_for_a_masked_one() {
+    // A policy that wants masked bodies, a guardrail that masked (decision recorded), and a body
+    // handed over without the edit having been applied to it: nothing is kept.
+    let sink = Arc::new(Recorder::default());
+    let ctx = begin(&hook_with_policy(sink.clone(), keeping_masked_only()));
+    ctx.set_principal(&principal());
+    ctx.set_guardrails_bound();
+    ctx.add_guardrails(vec![decision("mask")]);
+    ctx.set_bodies(Some(bytes::Bytes::from(RAW)), None);
+    ctx.finish(end(502, Some(id()), false));
+    assert_eq!(kept(&sink), None);
 }

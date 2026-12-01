@@ -121,19 +121,23 @@ describe('usage', () => {
         idempotencyKey: crypto.randomUUID(),
       })
     ).data;
-    const refused = await dataPlaneRequest('POST', `${member.base_url}/v1/chat/completions`, issued.secret, {
-      body: { model: 'no-such-model', messages: [{ role: 'user', content: marker }] },
-    }).catch((error: unknown) => error);
-    expect((refused as { status?: number }).status).toBeGreaterThanOrEqual(400);
+    const refuse = () =>
+      dataPlaneRequest('POST', `${member.base_url}/v1/chat/completions`, issued.secret, {
+        body: { model: 'no-such-model', messages: [{ role: 'user', content: marker }] },
+      }).catch((error: unknown) => error);
+    expect(((await refuse()) as { status?: number }).status).toBeGreaterThanOrEqual(400);
     cleanup();
     clearBrowserCookies();
 
     const { me } = await openAs('admin', 'logs');
     const kept: { row?: LogRow } = {};
+    // A policy takes effect on the request path at the next refresh of its cache, so a request made
+    // right after the write may predate it: the refused request is made again until one is kept.
     await waitFor(
       async () => {
         const page = await request<{ items: LogRow[] }>('GET', logWindow());
         const row = page.data.items.find((item) => item.body_stored);
+        if (row === undefined) await refuse();
         expect(row).toBeDefined();
         if (row !== undefined) kept.row = row;
       },

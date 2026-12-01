@@ -544,7 +544,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         // body kept where the policy of its team keeps bodies of failures; the plugin stage replaces
         // this with the version the guardrails left, and a policy that keeps only masked bodies keeps
         // nothing of this one.
-        log_body(|log, body| log.set_bodies(Some(body), None), &req);
+        log_body(|log, body| log.set_early_request(body), &req);
         E::check(&req, &svc.cfg).map_err(|reason| AppError::InvalidRequest { reason })?;
         let requested = match resolve_requested_model(&snapshot, &principal, E::model(&req)) {
             Resolution::Resolved(resolved) => resolved,
@@ -590,6 +590,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 })
                 .await?
         };
+        if guardrails.is_bound() {
+            crate::request_log::RequestLogContext::with_current(|log| log.set_guardrails_bound());
+        }
         let (chain, view) = self
             .run_pre_call(&principal, &row, &mut req, &controls, &guardrails)
             .await?;

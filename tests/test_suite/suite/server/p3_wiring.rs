@@ -1611,6 +1611,16 @@ async fn mcp_session_operations_are_refused_while_redis_is_down() {
         },
     )
     .await;
+    // A key that may use MCP at all: without the scope the gateway refuses it as forbidden, which
+    // says nothing about the session store.
+    sqlx::query!(
+        "UPDATE api_keys SET scopes = $2 WHERE id = $1",
+        litellm_infra_postgres::ids::to_uuid(live.ids.key),
+        &["inference".to_owned(), "mcp".to_owned()]
+    )
+    .execute(&live.pool)
+    .await
+    .unwrap();
     let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"suite","version":"1"}}}"#;
     let reply = send(
         live.port(),
