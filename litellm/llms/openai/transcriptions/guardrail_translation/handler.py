@@ -214,9 +214,8 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
                 if user_metadata:
                     request_data["litellm_metadata"] = user_metadata
 
-            inputs: Final = GenericGuardrailAPIInputs(
-                texts=[original_text, *_polished_text(response), *_joined_entry_texts(response)]
-            )
+            sent_texts: Final = (original_text, *_polished_text(response), *_joined_entry_texts(response))
+            inputs: Final = GenericGuardrailAPIInputs(texts=list(sent_texts))
             # Include model information from the response if available
             if hasattr(response, "model") and response.model:
                 inputs["model"] = response.model
@@ -226,8 +225,9 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
                 input_type="response",
                 logging_obj=litellm_logging_obj,
             )
-            guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
-            for field, value in _guardrailed_fields(response, original_text, iter(guardrailed_texts)):
+            guardrailed_texts: Final = tuple(guardrailed_inputs.get("texts") or sent_texts)
+            aligned_texts: Final = _aligned_texts(sent_texts, guardrailed_texts)
+            for field, value in _guardrailed_fields(response, original_text, iter(aligned_texts)):
                 response[field] = value
 
             verbose_proxy_logger.debug(
