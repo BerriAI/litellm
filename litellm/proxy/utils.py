@@ -2475,7 +2475,7 @@ class _PreCallRun:
             carried: Final = recorded_guardrail_information(_as_str_mapping(failure.request_data))[prior:]
             failure.raw_scan_live_evaluations = tuple(recorded_guardrail_information(live_request))
             self.raw_guardrail_evaluations += merge_guardrail_evaluation_copies(
-                evaluations, merge_guardrail_evaluation_copies(observed, carried)
+                carried, merge_guardrail_evaluation_copies(evaluations, observed)
             )
         else:
             self.raw_guardrail_evaluations += merge_guardrail_evaluation_copies(evaluations, observed)

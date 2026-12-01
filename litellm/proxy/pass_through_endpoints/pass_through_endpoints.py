@@ -1652,19 +1652,29 @@ def _record_passthrough_guardrail_block(
     observed_evaluations: Sequence[StandardLoggingGuardrailInformation],
 ) -> AbstractAsyncContextManager[None]:
     live_raw_evaluations: Final = error.raw_scan_live_evaluations
+    payload_evaluations: Final = recorded_guardrail_information(payload)
     carried_evaluations: Final = (
         merge_guardrail_evaluation_copies(
             recorded_guardrail_information(post_call_data or {}),
-            recorded_guardrail_information(payload),
+            payload_evaluations,
         )
         if live_raw_evaluations is None
         else live_raw_evaluations
+    )
+    raw_evaluation_ids: Final = (
+        frozenset(map(id, logging_obj.raw_guardrail_evaluations)) if live_raw_evaluations is not None else frozenset()
+    )
+    raw_in_failure_payload: Final = tuple(
+        evaluation for evaluation in payload_evaluations if id(evaluation) in raw_evaluation_ids
     )
     return record_suppressed_failure_guardrail_metrics(
         {**payload, "litellm_logging_obj": logging_obj},
         logging_obj.start_time,
         error,
-        request_evaluations=merge_guardrail_evaluation_copies(observed_evaluations, carried_evaluations),
+        request_evaluations=(
+            *merge_guardrail_evaluation_copies(observed_evaluations, carried_evaluations),
+            *raw_in_failure_payload,
+        ),
     )
 
 

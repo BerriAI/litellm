@@ -65,6 +65,8 @@ def test_config_pass_through_endpoint_failure_writes_a_spend_row(gateway: Gatewa
         ("copied-http-post-call", 1),
         ("split-post-call", 2),
         ("raw-pre-call", 1),
+        ("reload-raw-pre-call", 1),
+        ("reload-split-raw-pre-call", 2),
         ("copied-http-pre-call", 1),
         ("copied-http-pre-call-tuple", 1),
         ("copied-raw-pre-call", 1),
@@ -83,6 +85,16 @@ from copy import deepcopy
 from fastapi import HTTPException
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy import proxy_server
+
+
+class EnableErrorLogs(CustomLogger):
+    async def async_post_call_failure_hook(self, request_data, **kwargs):
+        proxy_server.general_settings.apply_db_row("general_settings", {"disable_error_logs": False})
+
+
+enable_error_logs = EnableErrorLogs()
 
 
 class RewriteGuardrail(CustomGuardrail):
@@ -92,13 +104,15 @@ class RewriteGuardrail(CustomGuardrail):
 
 class BlockingGuardrail(CustomGuardrail):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        if data["search"].startswith("reload-"):
+            proxy_server.general_settings.apply_db_row("general_settings", {"disable_error_logs": True})
         if data["search"] == "rewritten-pre-call":
             assert data["metadata"]["rewritten"]
         if data["search"] == "copied-http-pre-call":
             self.block_copied_request_with_http_error(data)
         if data["search"] == "copied-http-pre-call-tuple":
             self.block_with_tuple_metadata(data)
-        if data["search"] == "split-raw-pre-call":
+        if data["search"].endswith("split-raw-pre-call"):
             copy = {**data, "metadata": deepcopy(data["metadata"])}
             self.record_block(data)
             data = copy
@@ -152,6 +166,7 @@ class BlockingGuardrail(CustomGuardrail):
     )
     guardrail_names: Final = ["rewrite", "search-review"] if scenario == "rewritten-pre-call" else ["search-review"]
     post_call: Final = scenario.endswith("post-call")
+    reload_error_logs: Final = scenario.startswith("reload-")
 
     with wire_server(lambda _: Reply(body=b'{"result":"restricted-result"}')) as provider:
         config: Final = tmp_path / "guardrail-passthrough.yaml"
@@ -162,7 +177,7 @@ class BlockingGuardrail(CustomGuardrail):
                     "general_settings": {
                         "master_key": "os.environ/LITELLM_MASTER_KEY",
                         "database_url": "os.environ/DATABASE_URL",
-                        "disable_error_logs": True,
+                        **({} if reload_error_logs else {"disable_error_logs": True}),
                         "proxy_batch_write_at": 1,
                         "pass_through_endpoints": [
                             {
@@ -172,6 +187,11 @@ class BlockingGuardrail(CustomGuardrail):
                             }
                         ],
                     },
+                    **(
+                        {"litellm_settings": {"callbacks": ["blocking_guardrail.enable_error_logs"]}}
+                        if reload_error_logs
+                        else {}
+                    ),
                     "guardrails": [
                         {
                             "guardrail_name": "rewrite",
@@ -219,5 +239,5 @@ class BlockingGuardrail(CustomGuardrail):
                 (response.headers["x-litellm-call-id"],),
                 database_url=candidate.database_url,
             )
-            assert failure_rows == []
+            assert failure_rows == ([{"status": "failure"}] if reload_error_logs else [])
         assert len(provider.drain()) == int(post_call)
