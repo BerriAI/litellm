@@ -54,7 +54,7 @@ async def find_customer_member(customer_member_id: str) -> CustomerMemberRow | N
 
 async def find_customer_organizations_by_alias(alias: str) -> tuple[CustomerOrgRow, ...]:
     """At most two organizations carrying ``alias``, enough to tell a unique alias from an ambiguous one."""
-    payloads: Final = await rust_database.required_repository(
-        _rust.RustCustomerHierarchyRepository
-    ).organizations(alias)
+    payloads: Final = await rust_database.required_repository(_rust.RustCustomerHierarchyRepository).organizations(
+        alias
+    )
     return tuple(CustomerOrgRow.model_validate_json(payload) for payload in payloads)
