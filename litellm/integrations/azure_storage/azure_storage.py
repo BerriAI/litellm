@@ -44,6 +44,7 @@ _DOT_OR_EMPTY_SEGMENTS: Final = frozenset(("", ".", ".."))
 AZURE_STORAGE_LOG_READ_TIMEOUT_SECONDS: Final = 5.0
 _LOG_FOLDER_DAY_OFFSETS: Final = (0, 1, -1)
 _READ_CLIENT_CLOSE_TIMEOUT_SECONDS: Final = 1.0
+_READ_CLIENT_CLOSES: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: keeps each close task alive until done
 _FILE_NOT_FOUND: Final = 404
 _LOG_FILE_PAYLOAD: Final = TypeAdapter(dict[str, object])
 
@@ -127,6 +128,11 @@ def _cached_credential_chain_token_provider() -> Callable[[], str]:
         azure_scope=AZURE_STORAGE_TOKEN_SCOPE,
         azure_credential=AzureCredentialType.DeploymentIdentityCredential,
     )
+
+
+async def _close_quietly(service_client: _DataLakeServiceClient) -> None:
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(service_client.close(), timeout=_READ_CLIENT_CLOSE_TIMEOUT_SECONDS)
 
 
 async def _first_found(download: Callable[[str], Awaitable[bytes | None]], file_paths: tuple[str, ...]) -> bytes | None:
@@ -433,9 +439,11 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
         try:
             return await _first_found(download, file_paths)
         finally:
-            # a slow or failing close must not cost the caller a log it already has, or the read its time limit
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(service_client.close(), timeout=_READ_CLIENT_CLOSE_TIMEOUT_SECONDS)
+            # closed in its own task: a slow or failing close must not cost the caller a log it already has,
+            # and the read's time limit must not cut the close short
+            closing: Final = asyncio.create_task(_close_quietly(service_client))
+            _READ_CLIENT_CLOSES.add(closing)
+            closing.add_done_callback(_READ_CLIENT_CLOSES.discard)
 
     async def _download_bytes_with_azure_ad(self, file_path: str) -> bytes | None:
         """The file's bytes, or None when the file system has no file at `file_path`"""

@@ -866,7 +866,12 @@ class _FakeDataLake:
     def _new_client(self, **_account: str) -> MagicMock:
         file_system_client: Final = MagicMock()
         file_system_client.get_file_client = MagicMock(side_effect=self.file_client_for)
-        service_client: Final = MagicMock(close=AsyncMock())
+        closed: Final = asyncio.Event()
+
+        async def close() -> None:
+            closed.set()
+
+        service_client: Final = MagicMock(close=AsyncMock(side_effect=close), closed=closed)
         service_client.get_file_system_client = MagicMock(return_value=file_system_client)
         self.clients.append(service_client)
         return service_client
@@ -1081,7 +1086,9 @@ async def test_account_key_reader_uses_and_closes_its_own_client_and_leaves_the_
             "req-1" if stored else "req-missing", datetime.now(timezone.utc), None
         )
 
-    uploader_client, reader_client = lake.clients
+        uploader_client, reader_client = lake.clients
+        await asyncio.wait_for(reader_client.closed.wait(), timeout=5)
+
     assert found == ({"id": "req-1"} if stored else None)
     uploader_client.close.assert_not_awaited()
     reader_client.close.assert_awaited_once()
@@ -1110,7 +1117,7 @@ async def test_service_principal_token_request_does_not_hold_the_event_loop(mock
 
 
 @pytest.mark.asyncio
-async def test_account_key_reader_keeps_the_log_it_read_when_closing_its_client_fails(mock_env_vars, monkeypatch):
+async def test_account_key_reader_returns_the_log_without_waiting_for_its_client_to_close(mock_env_vars, monkeypatch):
     monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
     lake: Final = _FakeDataLake()
     today: Final = datetime.now(timezone.utc)
@@ -1118,13 +1125,23 @@ async def test_account_key_reader_keeps_the_log_it_read_when_closing_its_client_
     aio_module: Final = lake.aio_module()
     make_client: Final = aio_module.DataLakeServiceClient.side_effect
 
+    close_started: Final = asyncio.Event()
+    let_close_finish: Final = asyncio.Event()
+
+    async def slow_failing_close() -> None:
+        close_started.set()
+        await let_close_finish.wait()
+        raise RuntimeError("session already closed")
+
     def client_that_fails_to_close(**account: str) -> MagicMock:
         client: Final = make_client(**account)
-        client.close = AsyncMock(side_effect=RuntimeError("session already closed"))
+        client.close = AsyncMock(side_effect=slow_failing_close)
         return client
 
     aio_module.DataLakeServiceClient.side_effect = client_that_fails_to_close
     with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": aio_module}):
         found = await AzureBlobStorageLogger().get_request_response_payload("req-1", today, None)
+        await asyncio.wait_for(close_started.wait(), timeout=5)
+        let_close_finish.set()
 
-    assert found == {"id": "req-1"}
+    assert found == {"id": "req-1"}, "the read returns before the close finishes, whatever the close does"
