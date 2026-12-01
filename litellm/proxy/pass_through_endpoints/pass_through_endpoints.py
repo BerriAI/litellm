@@ -71,6 +71,7 @@ from litellm.constants import (
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     guardrail_request_data_with_streaming,
+    observe_guardrail_evaluations,
     without_server_streaming_classification,
 )
 from litellm.integrations.custom_logger import CustomLogger
@@ -211,7 +212,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 )
 from litellm.types.proxy.auth.user_api_key_auth import COMMITTED_BUDGET_SPEND_PARAM
 from litellm.types.proxy.carried_budget_state import CommittedBudgetSpend
-from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, CallTypes, Usage
+from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, CallTypes, StandardLoggingGuardrailInformation, Usage
 
 from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
     is_tinyfish_agent_url,
@@ -227,6 +228,7 @@ from .upstream_usage_headers import (
 )
 
 if TYPE_CHECKING:
+    from litellm.exceptions import ModifyResponseException
     from litellm.proxy.proxy_server import ProxyConfig
 
 router: Final = APIRouter()
@@ -1632,6 +1634,33 @@ async def _opaque_passthrough_response(
     )
 
 
+async def _queue_passthrough_guardrail_block(
+    error: "ModifyResponseException",
+    logging_obj: LiteLLMLoggingObj,
+    payload: Mapping[str, object],
+    post_call_data: Mapping[str, object] | None,
+    post_call_evaluations: Sequence[StandardLoggingGuardrailInformation],
+) -> None:
+    live_raw_evaluations: Final = error.raw_scan_live_evaluations
+    evaluations: Final = (
+        merge_guardrail_evaluation_copies(
+            post_call_evaluations,
+            merge_guardrail_evaluation_copies(
+                recorded_guardrail_information(post_call_data or {}),
+                recorded_guardrail_information(payload),
+            ),
+        )
+        if live_raw_evaluations is None
+        else live_raw_evaluations
+    )
+    await queue_suppressed_failure_guardrail_metrics(
+        {**payload, "litellm_logging_obj": logging_obj},
+        logging_obj.start_time,
+        error,
+        request_evaluations=evaluations,
+    )
+
+
 async def pass_through_request(
     request: Request,
     target: str,
@@ -1707,6 +1736,7 @@ async def pass_through_request(
     # the dict post-call guardrails wrote their logging info into; the failure
     # handler reuses it so a guardrail block still surfaces its span/logs
     post_call_guardrail_data: dict[str, object] | None = None
+    post_call_evaluations: Final = list[StandardLoggingGuardrailInformation]()
 
     #########################################################
     try:
@@ -2363,11 +2393,13 @@ async def pass_through_request(
                 "guardrails": guardrails_to_run,
             }
             post_call_guardrail_data = hook_data
-            response_body = await proxy_logging_obj.post_call_success_hook(
-                data=hook_data,
-                user_api_key_dict=user_api_key_dict,
-                response=response_body,
-            )
+            post_call_evaluations.extend(recorded_guardrail_information(hook_data))
+            with observe_guardrail_evaluations(post_call_evaluations.append):
+                response_body = await proxy_logging_obj.post_call_success_hook(
+                    data=hook_data,
+                    user_api_key_dict=user_api_key_dict,
+                    response=response_body,
+                )
             if isinstance(response_body, dict):
                 content = json.dumps(response_body).encode("utf-8")
                 _content_modified = True
@@ -2525,20 +2557,12 @@ async def pass_through_request(
                 builtin_provider_route=builtin_provider_route,
             )
             if logging_obj is not None:
-                live_raw_evaluations: Final = e.raw_scan_live_evaluations
-                evaluations: Final = (
-                    merge_guardrail_evaluation_copies(
-                        recorded_guardrail_information(post_call_guardrail_data or {}),
-                        recorded_guardrail_information(modified_response_payload),
-                    )
-                    if live_raw_evaluations is None
-                    else live_raw_evaluations
-                )
-                await queue_suppressed_failure_guardrail_metrics(
-                    {**modified_response_payload, "litellm_logging_obj": logging_obj},
-                    logging_obj.start_time,
+                await _queue_passthrough_guardrail_block(
                     e,
-                    request_evaluations=evaluations,
+                    logging_obj,
+                    modified_response_payload,
+                    post_call_guardrail_data,
+                    post_call_evaluations,
                 )
             await proxy_logging_obj.post_call_failure_hook(
                 user_api_key_dict=user_api_key_dict,

@@ -62,6 +62,7 @@ def test_config_pass_through_endpoint_failure_writes_a_spend_row(gateway: Gatewa
     [
         ("post-call", 1),
         ("copied-post-call", 1),
+        ("split-post-call", 2),
         ("raw-pre-call", 1),
         ("copied-raw-pre-call", 1),
         ("repeated-copied-raw-pre-call", 2),
@@ -94,15 +95,22 @@ class BlockingGuardrail(CustomGuardrail):
             return response
         if data["search"] == "copied-post-call":
             data = {**data, "metadata": deepcopy(data["metadata"])}
+        if data["search"] == "split-post-call":
+            copy = {**data, "metadata": deepcopy(data["metadata"])}
+            self.record_block(data)
+            data = copy
         self.block(data)
+
+    def record_block(self, data):
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={},
+            request_data=data,
+            guardrail_status="guardrail_intervened",
+        )
 
     def block(self, data):
         for _ in range(2 if data["search"] == "repeated-copied-raw-pre-call" else 1):
-            self.add_standard_logging_guardrail_information_to_request_data(
-                guardrail_json_response={},
-                request_data=data,
-                guardrail_status="guardrail_intervened",
-            )
+            self.record_block(data)
         if "copied-raw" in data["search"]:
             data = {**data, "metadata": deepcopy(data["metadata"])}
         self.raise_passthrough_exception(

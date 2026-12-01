@@ -3541,7 +3541,7 @@ class ProxyLogging:
         except SensitiveDataRouteException:
             raise
         except Exception as error:
-            failure = error
+            failure = error  # rebind-ok: the finally block needs the failure from this guardrail
             _record_raising_guardrail(data, callback)
             raise
         finally:
@@ -3882,6 +3882,8 @@ class ProxyLogging:
         guardrails_only: bool = False,
         skip_guardrails: bool = False,
         endpoint_type: EndpointType = EndpointType.GENERIC,
+        *,
+        on_guardrail_rejection: Callable[[Mapping[str, object]], None] | None = None,
     ) -> None:
         pass
 
@@ -3894,6 +3896,8 @@ class ProxyLogging:
         guardrails_only: bool = False,
         skip_guardrails: bool = False,
         endpoint_type: EndpointType = EndpointType.GENERIC,
+        *,
+        on_guardrail_rejection: Callable[[Mapping[str, object]], None] | None = None,
     ) -> dict:
         pass
 
@@ -3905,6 +3909,8 @@ class ProxyLogging:
         guardrails_only: bool = False,
         skip_guardrails: bool = False,
         endpoint_type: EndpointType = EndpointType.GENERIC,
+        *,
+        on_guardrail_rejection: Callable[[Mapping[str, object]], None] | None = None,
     ) -> dict | None:
         """
         Allows users to modify/reject the incoming request to the proxy, without having to deal with parsing Request body.
@@ -4001,6 +4007,8 @@ class ProxyLogging:
         try:
             return await self._dispatch_pre_call(run)
         except Exception as error:
+            if on_guardrail_rejection is not None and run.latest is not None:
+                on_guardrail_rejection(run.latest)
             if (
                 not isinstance(litellm_logging_obj, Logging)
                 and run.raw_guardrail_evaluations
@@ -4181,7 +4189,7 @@ class ProxyLogging:
                 event_type=GuardrailEventHooks.pre_call,
             )
         except BaseException as e:
-            failure = e
+            failure = e  # rebind-ok: the finally block needs the failure from this guardrail
             slot.append(e)
             if _exception_changes_request_flow(e):
                 return

@@ -3131,7 +3131,7 @@ class TestResponsesWSFirstFrameModelAuth:
     async def test_frame_guard_runs_the_guardrail_walk_on_the_frame_body_and_returns_its_records(self):
         from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
 
-        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only, on_guardrail_rejection=None):
             assert call_type == "aresponses" and guardrails_only is True
             assert "type" not in data and data["model"] == "gpt-4o-mini"
             assert data["litellm_metadata"]["user_api_key_hash"] == "hash"
@@ -3187,7 +3187,7 @@ class TestResponsesWSFirstFrameModelAuth:
         blocked = ValueError("blocked")
         refusal = RateLimitError(message="crossed budget", llm_provider="", model="")
 
-        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only, on_guardrail_rejection=None):
             data["litellm_metadata"]["standard_logging_guardrail_information"] = [{"guardrail_cost": 0.5}]
             if outcome == "blocked":
                 raise blocked
@@ -3433,7 +3433,7 @@ class TestResponsesWSFirstFrameModelAuth:
     async def test_frame_guard_guards_the_nested_response_body_and_copies_back_tools(self):
         from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
 
-        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only, on_guardrail_rejection=None):
             return {**data, "input": data["input"] + " [guarded]", "tools": data["tools"][:1]}
 
         proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
@@ -3497,7 +3497,7 @@ class TestResponsesWSFirstFrameModelAuth:
     async def test_frame_guard_forwards_the_tool_choice_a_guardrail_rewrote(self, nested: bool):
         from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
 
-        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only, on_guardrail_rejection=None):
             return {**data, "tools": [], "tool_choice": "none"}
 
         proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
@@ -3533,7 +3533,7 @@ class TestResponsesWSFirstFrameModelAuth:
             default_on=True,
         )
 
-        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only, on_guardrail_rejection=None):
             return await guardrail.async_pre_call_hook(
                 user_api_key_dict=user_api_key_dict, cache=MagicMock(), data=data, call_type=call_type
             )
@@ -3876,7 +3876,7 @@ class TestResponsesWSFirstFrameModelAuth:
 
         from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 
-        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only, on_guardrail_rejection=None):
             data["litellm_metadata"]["standard_logging_guardrail_information"] = [{"guardrail_cost": 0.5}]
             return {**data, "model": "onprem-llama"}
 
@@ -3909,7 +3909,7 @@ class TestResponsesWSFirstFrameModelAuth:
         from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
         from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
 
-        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only, on_guardrail_rejection=None):
             data["litellm_metadata"]["standard_logging_guardrail_information"] = [{"guardrail_cost": 0.5}]
             raise ValueError("blocked")
 
@@ -3938,7 +3938,7 @@ class TestResponsesWSFirstFrameModelAuth:
     async def test_frame_guard_forwards_a_frame_without_the_instructions_a_guardrail_deleted(self, nested: bool):
         from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
 
-        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only, on_guardrail_rejection=None):
             return {key: value for key, value in data.items() if key != "instructions"}
 
         proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
@@ -3961,7 +3961,7 @@ class TestResponsesWSFirstFrameModelAuth:
     async def test_frame_guard_hands_back_the_pii_tokens_presidio_masked_with_and_drops_forged_ones(self):
         from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
 
-        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only, on_guardrail_rejection=None):
             assert data["metadata"] == {"trace": "t1"}, "a client cannot seed pii_tokens"
             data["metadata"]["pii_tokens"] = {"<EMAIL_ADDRESS_1>": "alice@example.com"}
             return {**data, "input": "email <EMAIL_ADDRESS_1> please"}
@@ -4395,7 +4395,7 @@ class TestResponsesWSFirstFrameModelAuth:
         loop_clock = loop.time
         clock_jumps = []
 
-        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only, on_guardrail_rejection=None):
             recorded = [{"guardrail_cost": guardrail_costs[data["input"]]}]
             return {
                 **data,

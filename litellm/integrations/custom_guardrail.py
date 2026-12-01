@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import secrets
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
@@ -91,6 +91,19 @@ DEFAULT_ADVISORY_MESSAGE: Final = (
 _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_guardrail_self_recorded", default=False
 )
+_guardrail_evaluation_observer: Final[
+    contextvars.ContextVar[Callable[[StandardLoggingGuardrailInformation], None] | None]
+] = contextvars.ContextVar("litellm_guardrail_evaluation_observer", default=None)
+
+
+@contextlib.contextmanager
+def observe_guardrail_evaluations(observer: Callable[[StandardLoggingGuardrailInformation], None]) -> Iterator[None]:
+    token: Final = _guardrail_evaluation_observer.set(observer)
+    try:
+        yield
+    finally:
+        _guardrail_evaluation_observer.reset(token)
+
 
 ScannedTextScope: TypeAlias = Literal["texts", "tool_calls"]
 
@@ -1739,6 +1752,9 @@ class CustomGuardrail(CustomLogger):
 
         _, metadata_bucket = get_or_create_metadata_bucket(request_data)
         _append_guardrail_info(metadata_bucket)
+        observer: Final = _guardrail_evaluation_observer.get()
+        if observer is not None:
+            observer(slg)
         _sync_guardrail_info_to_logging_obj(request_data, request_data.get("litellm_logging_obj"))
 
         _guardrail_self_recorded.set(True)
