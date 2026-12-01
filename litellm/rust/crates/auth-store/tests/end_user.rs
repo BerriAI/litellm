@@ -174,7 +174,7 @@ async fn an_end_user_read_from_the_database_is_the_entry_python_caches(
         .unwrap();
     let read = end_users
         .database
-        .end_user(end_user_id)
+        .find_end_user(end_user_id)
         .await
         .unwrap()
         .unwrap();
@@ -191,7 +191,7 @@ async fn an_end_user_read_from_the_database_is_the_entry_python_caches(
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_end_user_no_row_has_is_not_found(#[future(awt)] end_users: EndUsers) {
-    let read = end_users.database.end_user("gone").await.unwrap();
+    let read = end_users.database.find_end_user("gone").await.unwrap();
 
     assert_eq!(read, None);
 }
@@ -221,7 +221,7 @@ async fn an_end_user_row_the_model_refuses_fails_the_read(
 ) {
     execute(end_users.postgres.pool(), corrupt).await;
 
-    let refused = end_users.database.end_user("full").await;
+    let refused = end_users.database.find_end_user("full").await;
 
     assert!(
         matches!(&refused, Err(Error::Row { column: named, within: under }) if *named == column && *under == within),

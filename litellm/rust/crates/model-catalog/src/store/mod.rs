@@ -96,9 +96,9 @@ impl<R: Rows> Store<R> {
             return read(&built.names);
         }
         let names = NameIndex::scan(&self.rows);
-        let answer = read(&names);
+        let read_rows = read(&names);
         *self.index.write().unwrap_or_else(PoisonError::into_inner) = Some(Built { stamp, names });
-        answer
+        read_rows
     }
 }
 

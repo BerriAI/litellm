@@ -1,4 +1,4 @@
-//! A virtual key as the auth cache holds it, as far as the native host reads it. Each field is taken
+//! A virtual key as the auth cache holds it, as far as the Rust host reads it. Each field is taken
 //! apart by name, so a field added to the cached key does not compile here until it is honored,
 //! left to a host step or named as one no step is asked about.
 
@@ -27,7 +27,7 @@ const DEFAULT_KEY_TYPE: &str = "default";
 /// The team the core reads no team row for, so no step declines a key in it.
 const UI_TEAM: &str = "litellm-dashboard";
 
-/// A virtual key the native host read, with what the host's own steps read of it.
+/// A virtual key the Rust host read, with what the host's own steps read of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Key {
     pub(super) record: KeyRecord,
@@ -44,7 +44,7 @@ pub struct Key {
     name: Option<Arc<str>>,
     /// The key's own budget, which its budget counter is planned from.
     own_budget: Budget,
-    /// The first budget column the row holds that the native app never enforces, which
+    /// The first budget column the row holds that the Rust app never enforces, which
     /// `key_budgets` declines.
     pub(super) budget: Option<&'static str>,
     /// The first of the key's own budget columns the row holds, which `BudgetCheck` enforces and
@@ -101,7 +101,7 @@ impl Key {
 
 #[cfg(test)]
 impl Key {
-    pub(crate) fn stored(hash: &str, alias: Option<&str>) -> Self {
+    pub(crate) fn from_hash(hash: &str, alias: Option<&str>) -> Self {
         Self {
             record: KeyRecord {
                 token: Some(KeyHash::new(hash)),
@@ -167,9 +167,9 @@ struct Held {
     aliased: bool,
 }
 
-/// The native app honors a key's expiry, its block, its model list, its `rpm_limit`, `tpm_limit`
+/// The Rust app honors a key's expiry, its block, its model list, its `rpm_limit`, `tpm_limit`
 /// and `max_parallel_requests`, and the per-model limits in its metadata. Its `tpd_limit` only
-/// counts a batch, which no native route serves. The owner, the team and the project are the
+/// counts a batch, which no Rust route serves. The owner, the team and the project are the
 /// core's to ask the host for. Its `max_budget` is checked at read time, and `budget_duration` and
 /// `budget_reset_at` only say when Python's reset job zeroes the spend that check reads, so the
 /// three are served while the budget reservation is disabled. The other budgets and the aliases
@@ -178,7 +178,7 @@ struct Held {
 /// project fields are only filled for a key that names one, and the last group
 /// only describes the key or the request that cached it. A field this build does not name, which
 /// a newer pod wrote, is not asked about either unless that pod wrote it empty.
-fn held(key: &KeyEntry) -> Held {
+fn classify_key_fields(key: &KeyEntry) -> Held {
     let KeyEntry {
         token: _,
         key_name: _,
@@ -368,7 +368,7 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
         budget,
         checked_budget,
         aliased,
-    } = held(key);
+    } = classify_key_fields(key);
     let metadata = Metadata::read(&key.metadata);
     let unread = metadata.is_none().then_some("metadata");
     if let Some(field) = unasked.or(unread).filter(|_| !blocked) {
@@ -376,7 +376,7 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
     }
     let logged_metadata = metadata
         .as_ref()
-        .map_or_else(Map::new, |_| metadata::logged(&key.metadata));
+        .map_or_else(Map::new, |_| metadata::to_logged_json(&key.metadata));
     let metadata = metadata.unwrap_or_default();
     let expires = key.expires.as_deref().map(expiry).transpose()?;
     let record = KeyRecord {
@@ -584,7 +584,7 @@ mod tests {
     #[case::user_rpm_limit(json!({"user_rpm_limit": 1}), "user_rpm_limit")]
     #[case::user_tpm_limit(json!({"user_tpm_limit": 1}), "user_tpm_limit")]
     #[case::a_field_this_build_does_not_name(json!({"future_limit": 1}), "unread")]
-    fn an_auth_field_the_native_app_does_not_honor_is_named(
+    fn an_auth_field_the_rust_app_does_not_honor_is_named(
         #[case] change: Fields,
         #[case] field: &str,
     ) {
