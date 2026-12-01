@@ -1781,7 +1781,11 @@ def _input_cost_per_query(
         return declared_rate
     if deployment_pricing_model_info(model_id=deployment_id, deployment_model=model) is not None:
         return None
-    published_rates: Final = map(_cost_per_query, pricing_models(base_model, model))
+    custom_llm_provider: Final = str(model_call_details.get("custom_llm_provider") or "") or None
+    published_rates: Final = (
+        _published_cost_per_query(pricing_model, custom_llm_provider)
+        for pricing_model in pricing_models(base_model, model)
+    )
     return next((rate for rate in published_rates if rate is not None), None)
 
 
@@ -1789,6 +1793,14 @@ def _cost_per_query(model_cost_key: str) -> float | None:
     try:
         model_info: Final = registered_model_info(model_cost_key)
     except Exception:  # noqa: BLE001  # get_model_info raises for a key the cost map does not know
+        return None
+    return model_info.get("input_cost_per_query")
+
+
+def _published_cost_per_query(model: str, custom_llm_provider: str | None) -> float | None:
+    try:
+        model_info: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:  # noqa: BLE001  # get_model_info raises for a model the cost map does not know
         return None
     return model_info.get("input_cost_per_query")
 
