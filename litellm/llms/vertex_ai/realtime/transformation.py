@@ -18,9 +18,17 @@ Auth: OAuth2 Bearer token (not an API key).
 
 import json
 from collections.abc import Awaitable, Callable
-from typing import Final
+from typing import Final, Literal
+
+from pydantic import TypeAdapter
 
 from litellm import verbose_logger
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    decoded_json_object,
+    require_attributes,
+)
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
 from litellm.llms.vertex_ai.audio_transcription.realtime_transformation import (
@@ -29,6 +37,16 @@ from litellm.llms.vertex_ai.audio_transcription.realtime_transformation import (
 )
 from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+
+_DECODED_JSON: Final = TypeAdapter(object)
+_LIVE_ENDPOINTS: Final = frozenset(("/v1/realtime", "/vertex_ai/live"))
+
+
+def confirm_live_setup_completed(first_message: str | bytes) -> Literal[True]:
+    message: Final = as_str_mapping(_DECODED_JSON.validate_json(first_message))
+    if message is not None and "setupComplete" in message:
+        return True
+    raise ValueError("Vertex AI Live answered the session setup without setupComplete")
 
 
 class VertexAIRealtimeConfig(GeminiRealtimeConfig):
@@ -39,8 +57,8 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
     (they require async I/O) and injected at construction time.
     """
 
-    def __init__(self, access_token: str, project: str, location: str) -> None:
-        super().__init__()
+    def __init__(self, access_token: str, project: str, location: str, drop_params: bool = False) -> None:
+        super().__init__(drop_params=drop_params)
         self._access_token = access_token
         self._project = project
         self._location = location
@@ -50,6 +68,21 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
 
     def _rejects_vad_tuning_with_detection_off(self) -> bool:
         return False
+
+    def _rejects_undocumented_voices(self, model: str) -> bool:
+        return True
+
+    def _supports_avatars(self) -> bool:
+        return True
+
+    @classmethod
+    def _cost_map_provider_prefixes(cls) -> tuple[str, ...]:
+        return ("vertex_ai", "gemini")
+
+    @classmethod
+    def health_check_mode(cls, model: str) -> Literal["realtime"] | None:
+        endpoints: Final = as_object_list(cls._model_cost_entry(model).get("supported_endpoints")) or ()
+        return "realtime" if endpoints and _LIVE_ENDPOINTS.issuperset(endpoints) else None
 
     # ------------------------------------------------------------------
     # URL
@@ -81,10 +114,10 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, str],
         model: str,  # noqa: ARG002
         api_key: str | None = None,  # noqa: ARG002
-    ) -> dict:
+    ) -> dict[str, str]:
         """
         Return headers with a Bearer token for Vertex AI.
 
@@ -115,36 +148,7 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
     # ------------------------------------------------------------------
 
     def session_configuration_request(self, model: str) -> str:
-        """
-        Return the JSON setup message for Vertex AI Live.
-
-        Vertex AI requires the fully-qualified model path:
-        ``projects/{project}/locations/{location}/publishers/google/models/{model}``
-
-        Also enables automatic activity detection (server VAD) and output
-        audio transcription so the proxy forwards transcript events.
-        """
-        from litellm.types.llms.gemini import BidiGenerateContentSetup
-        from litellm.types.llms.vertex_ai import GeminiResponseModalities
-
-        response_modalities: Final[list[GeminiResponseModalities]] = ["AUDIO"]
-        full_model_path: Final = f"projects/{self._project}/locations/{self._location}/publishers/google/models/{model}"
-        setup_config: Final[BidiGenerateContentSetup] = {
-            "model": full_model_path,
-            "generationConfig": {"responseModalities": response_modalities},
-            # Enable server-side VAD with sensible defaults for voice sessions.
-            "realtimeInputConfig": {
-                "automaticActivityDetection": {
-                    "disabled": False,
-                    "silenceDurationMs": 800,
-                }
-            },
-            # Return input transcript so guardrails can inspect user speech.
-            "inputAudioTranscription": {},
-            # Return output transcript so clients can read what the model said.
-            "outputAudioTranscription": {},
-        }
-        return json.dumps({"setup": setup_config})
+        return json.dumps({"setup": self._build_vertex_ai_setup_config(model, {})})
 
     # ------------------------------------------------------------------
     # Request translation
@@ -154,7 +158,7 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
         """Return the fully-qualified Vertex AI model resource path."""
         return f"projects/{self._project}/locations/{self._location}/publishers/google/models/{model}"
 
-    def _build_vertex_ai_setup_config(self, model: str, session_params: dict) -> dict:
+    def _build_vertex_ai_setup_config(self, model: str, session_params: dict[str, object]) -> dict[str, object]:
         """Build Vertex AI setup configuration with proper model path and defaults."""
         # Normalize GA-remapped fields (``output_modalities``, nested
         # ``audio.input.transcription``, ``audio.input.turn_detection``) back to
@@ -163,7 +167,7 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
         # settings would be silently dropped because ``map_openai_params`` only
         # recognises the flat OpenAI-beta key names.
         session_params = self._normalize_session_payload_for_mapping(session_params)
-        setup_config: Final = self.map_openai_params(optional_params={}, non_default_params=session_params)
+        setup_config: Final = self.map_openai_params(optional_params={}, non_default_params=session_params, model=model)
 
         # Use full Vertex AI model path
         setup_config["model"] = self._vertex_model_path(model)
@@ -177,15 +181,16 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
         # ``silence_duration_ms``). ``map_automatic_turn_detection`` sets
         # ``disabled=True`` whenever ``create_response`` is absent or
         # ``False``. Force ``disabled=False`` only when the client did
-        # not explicitly request ``create_response: False`` — that path
+        # not explicitly request ``create_response: False`` or
+        # ``turn_detection: null`` — the first of those paths
         # is how transcription guardrails suppress automatic responses,
         # and overriding it here would silently bypass the guardrail.
         # Vertex Live has no "VAD on, no auto-response" mode, so callers
         # that need that behaviour must accept that VAD is off.
         client_turn_detection: Final = session_params.get("turn_detection")
         client_disabled_auto_response: Final = (
-            isinstance(client_turn_detection, dict) and client_turn_detection.get("create_response") is False
-        )
+            "turn_detection" in session_params and client_turn_detection is None
+        ) or (isinstance(client_turn_detection, dict) and client_turn_detection.get("create_response") is False)
         realtime_input_config: Final = setup_config.setdefault("realtimeInputConfig", {})
         automatic_detection: Final = realtime_input_config.setdefault("automaticActivityDetection", {})
         if not client_disabled_auto_response:
@@ -212,12 +217,16 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
         documents ``setup`` as the first-and-only client message, and a second
         ``setup`` closes the connection with a 1007 policy error.
         """
-        json_message: Final = json.loads(message)
-        msg_type: Final = json_message.get("type")
+        fields: Final = decoded_json_object(_DECODED_JSON.validate_python(json.loads(message)))
+        msg_type: Final = fields.get("type")
 
         if msg_type == "session.update":
+            session: Final = fields.get("session")
+            session_params: Final = dict(as_str_mapping(session) or {})
             if session_configuration_request is None:
-                setup_config: Final = self._build_vertex_ai_setup_config(model, json_message.get("session") or {})
+                setup_config: Final = self._build_vertex_ai_setup_config(
+                    model, require_attributes(session or {}, dict[str, object], "items")
+                )
                 gemini_setup_msg: Final = json.dumps({"setup": setup_config})
 
                 verbose_logger.debug("Vertex AI Realtime: Sending initial setup with tools to backend")
@@ -228,7 +237,7 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
             # silencing the audio-transcription guardrail's create_response
             # disable, surface a warning so operators know the model will
             # auto-respond before the guardrail can gate it on Vertex AI.
-            client_turn_detection = GeminiRealtimeConfig._extract_turn_detection(json_message.get("session") or {})
+            client_turn_detection: Final = GeminiRealtimeConfig._extract_turn_detection(session_params)
             if isinstance(client_turn_detection, dict) and client_turn_detection.get("create_response") is False:
                 verbose_logger.warning(
                     "Vertex AI Realtime: Dropping subsequent session.update "
@@ -261,4 +270,5 @@ def vertex_realtime_config(
         access_token=access_token,
         project=project,
         location=VertexBase.get_vertex_region(vertex_region=location, model=model),
+        drop_params=drop_params,
     )

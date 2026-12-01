@@ -484,6 +484,38 @@ def test_every_proxy_command_group_signs_in_on_a_401_and_reruns_with_the_new_key
     assert _bearers(route) == [None, f"Bearer {SIGNED_IN_KEY}"]
 
 
+def test_credentials_connect_signs_in_on_a_401_and_starts_the_github_login_with_the_new_key(
+    requests_mock: Mocker, secret_vault_factory: type[FakeSecretVault]
+) -> None:
+    connect_url: Final = f"{BASE_URL}/credentials/team%2Fcopilot/user_connection"
+    start: Final = requests_mock.post(
+        f"{connect_url}/start",
+        [
+            {"status_code": 401, "json": REJECTED},
+            {
+                "status_code": 200,
+                "json": {
+                    "user_code": "ABCD-1234",
+                    "verification_uri": "https://github.com/login/device",
+                    "expires_in": 900,
+                    "interval": 0,
+                    "flow_handle": "sealed-handle",
+                },
+            },
+        ],
+    )
+    poll: Final = requests_mock.post(f"{connect_url}/poll", json={"status": "connected", "github_login": "octocat"})
+    sign_in: Final = FakeBrowserSignIn(_credential())
+
+    result: Final = _lite(["credentials", "connect", "team/copilot"], secret_vault_factory(), sign_in)
+
+    assert result.exit_code == 0, result.output
+    assert sign_in.calls == [BASE_URL]
+    assert _bearers(start) == [None, f"Bearer {SIGNED_IN_KEY}"]
+    assert _bearers(poll) == [f"Bearer {SIGNED_IN_KEY}"]
+    assert "Connected as octocat" in result.stdout
+
+
 def test_models_import_signs_in_instead_of_reporting_models_it_never_added(
     requests_mock: Mocker, secret_vault_factory: type[FakeSecretVault], tmp_path: Path
 ) -> None:

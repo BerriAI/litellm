@@ -196,7 +196,9 @@ def _echo_to_stderr(message: str) -> None:
 
 def _newer_stored_key(ctx: click.Context, base_url: str, rejected_key: str | None) -> str | None:
     login: Final = load_cli_token(vault=context_secret_vault(ctx))
-    if login is None or login.base_url != base_url.rstrip("/") or not login.key or login.key == rejected_key:
+    if login is None or login.base_url != base_url.rstrip("/"):
+        return None
+    if not login.key or login.key == rejected_key:
         return None
     expired: Final = login.expires_at is not None and time.time() >= login.expires_at
     return None if expired else login.key

@@ -2,6 +2,8 @@ import json
 from collections.abc import Callable, Mapping
 from typing import Final
 
+from openai import AsyncOpenAI, OpenAI
+
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -10,9 +12,10 @@ from litellm.types.llms.openai import AllMessageValues, OpenAITextCompletionUser
 from litellm.types.utils import LlmProviders, ModelResponse, TextCompletionResponse
 from litellm.utils import ProviderConfigManager
 
-from ..common_utils import BaseOpenAILLM, OpenAIError, upstream_error_response
+from ..common_utils import BaseOpenAILLM, OpenAIError, upstream_error_body, upstream_error_response
 from ..workload_identity import build_async_openai_client, build_openai_client
 from .transformation import OpenAITextCompletionConfig
+from .utils import as_create_arguments
 
 
 class OpenAITextCompletion(BaseLLM):
@@ -21,7 +24,7 @@ class OpenAITextCompletion(BaseLLM):
     def __init__(self) -> None:
         super().__init__()
 
-    def validate_environment(self, api_key):
+    def validate_environment(self, api_key: str):
         headers: Final = {
             "content-type": "application/json",
         }
@@ -38,8 +41,8 @@ class OpenAITextCompletion(BaseLLM):
         timeout: float,
         custom_llm_provider: str,
         logging_obj: LiteLLMLoggingObj,
-        optional_params: dict,
-        print_verbose: Callable | None = None,
+        optional_params: dict[str, object],
+        print_verbose: Callable[..., object] | None = None,
         api_base: str | None = None,
         acompletion: bool = False,
         litellm_params: Mapping[str, object] | None = None,
@@ -63,13 +66,14 @@ class OpenAITextCompletion(BaseLLM):
                 provider=LlmProviders(custom_llm_provider),
             )
 
-            data: Final = provider_config.transform_text_completion_request(
+            request: Final = provider_config.transform_text_completion_request(
                 model=model,
                 messages=messages,
                 optional_params=optional_params,
                 headers=headers,
             )
-            max_retries: Final = data.pop("max_retries", 2)
+            max_retries: Final = request.pop("max_retries", 2)
+            data: Final = as_create_arguments(request)
             ## LOGGING
             logging_obj.pre_call(
                 input=messages,
@@ -169,21 +173,22 @@ class OpenAITextCompletion(BaseLLM):
                 message=error_text,
                 response=upstream_error_response(e),
                 headers=error_headers,
+                body=upstream_error_body(e),
             )
 
     async def acompletion(
         self,
-        logging_obj,
-        api_base: str,
+        logging_obj: LiteLLMLoggingObj,
+        api_base: str | None,
         data: dict,
-        headers: dict,
+        headers: Mapping[str, object],
         model_response: ModelResponse,
         api_key: str,
         model: str,
         timeout: float,
         max_retries: int,
         organization: str | None = None,
-        client=None,
+        client: AsyncOpenAI | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ):
         try:
@@ -230,6 +235,7 @@ class OpenAITextCompletion(BaseLLM):
                 message=error_text,
                 response=upstream_error_response(e),
                 headers=error_headers,
+                body=upstream_error_body(e),
             )
 
     def streaming(
@@ -237,14 +243,14 @@ class OpenAITextCompletion(BaseLLM):
         logging_obj: LiteLLMLoggingObj,
         api_key: str,
         data: dict,
-        headers: dict,
+        headers: Mapping[str, object],
         model_response: ModelResponse,
         model: str,
         timeout: float,
         api_base: str | None = None,
-        max_retries=None,
-        client=None,
-        organization=None,
+        max_retries: int | None = None,
+        client: OpenAI | None = None,
+        organization: str | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ):
         openai_client: Final = (
@@ -276,6 +282,7 @@ class OpenAITextCompletion(BaseLLM):
                 message=error_text,
                 response=upstream_error_response(e),
                 headers=error_headers,
+                body=upstream_error_body(e),
             )
         streamwrapper: Final = CustomStreamWrapper(
             completion_stream=response,
@@ -295,21 +302,23 @@ class OpenAITextCompletion(BaseLLM):
             error_response = getattr(e, "response", None)
             if error_headers is None and error_response:
                 error_headers = getattr(error_response, "headers", None)
-            raise OpenAIError(status_code=status_code, message=error_text, headers=error_headers)
+            raise OpenAIError(
+                status_code=status_code, message=error_text, headers=error_headers, body=upstream_error_body(e)
+            )
 
     async def async_streaming(
         self,
         logging_obj: LiteLLMLoggingObj,
         api_key: str,
         data: dict,
-        headers: dict,
+        headers: Mapping[str, object],
         model_response: ModelResponse,
         model: str,
         timeout: float,
         max_retries: int,
         api_base: str | None = None,
-        client=None,
-        organization=None,
+        client: AsyncOpenAI | None = None,
+        organization: str | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ):
         openai_client: Final = (
@@ -346,4 +355,6 @@ class OpenAITextCompletion(BaseLLM):
             error_response: Final[object] = getattr(e, "response", None)
             if error_headers is None and error_response:
                 error_headers = getattr(error_response, "headers", None)
-            raise OpenAIError(status_code=status_code, message=error_text, headers=error_headers)
+            raise OpenAIError(
+                status_code=status_code, message=error_text, headers=error_headers, body=upstream_error_body(e)
+            )

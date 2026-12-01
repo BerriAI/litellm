@@ -1,4 +1,6 @@
 import asyncio
+from types import SimpleNamespace
+from typing import Final
 
 import pytest
 
@@ -59,28 +61,48 @@ async def test_credential_persistence_preserves_known_and_unknown_scopes(credent
     [((), None, []), (("read", "write"), "", []), (("read", "write"), None, ["read", "write"])],
 )
 async def test_native_refresh_persists_actual_grant_through_storage_adapter(
-    credential_database, prior_scopes, response_scope, expected,
+    credentials_prisma: SimpleNamespace,
+    prior_scopes,
+    response_scope,
+    expected,
 ):
-    from litellm.proxy.mcp_server.db import decode_oauth_payload
-    from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeRefresher
+    from litellm.proxy.mcp_server.db import (
+        get_user_oauth_credential,
+        record_oauth_scope_refusal,
+        store_user_oauth_credential,
+    )
+    from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import (
+        AuthorizationCodeRefresher,
+        AuthorizationCodeTokenSuccess,
+    )
     from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _persist_credential
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
     server = MCPServer(
-        server_id="srv", name="srv", transport="http", auth_type="oauth2",
-        token_url="https://idp.example/token", client_id="client", client_secret="secret",
+        server_id="srv",
+        name="srv",
+        transport="http",
+        auth_type="oauth2",
+        token_url="https://idp.example/token",
+        client_id="client",
+        client_secret="secret",
     )
 
     async def token_endpoint(url, form, headers):
         assert url == server.token_url and form["grant_type"] == "refresh_token"
-        return {"access_token": "rotated", **({"scope": response_scope} if response_scope is not None else {})}
+        return AuthorizationCodeTokenSuccess(
+            body={"access_token": "rotated", **({"scope": response_scope} if response_scope is not None else {})}
+        )
 
+    await store_user_oauth_credential(credentials_prisma, "alice", "srv", "old", refresh_token="refresh")
+    await record_oauth_scope_refusal(credentials_prisma, "alice", "srv", "gist")
     refresher = AuthorizationCodeRefresher(lambda _: server, token_endpoint, _persist_credential)
     refreshed = await refresher.refresh("alice", "srv", OAuthToken("old", refresh_token="refresh", scopes=prior_scopes))
     assert refreshed is not None and refreshed.scopes == tuple(expected)
-    payload = decode_oauth_payload(credential_database.upsert.call_args.kwargs["data"]["create"]["credential_b64"])
+    payload = await get_user_oauth_credential(credentials_prisma, "alice", "srv")
     assert payload is not None and payload.get("scopes") == expected
     assert payload["access_token"] == "rotated"
+    assert payload["needs_scopes"] == ["gist"]
 
 
 class _BlockingStore:
@@ -222,6 +244,46 @@ async def test_lazy_store_waits_for_in_flight_local_fetch_before_redis_rebuild()
     assert first is not None and first.access_token == "local"
     assert second is not None and second.access_token == "redis"
     assert local_store.calls == [("u", "s")]
+    assert redis_store.calls == [("u", "s")]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_local_fetch_still_blocks_the_redis_rebuild_until_it_finishes() -> None:
+    local_store = _BlockingStore("local")
+    redis_store = _RecordingStore("redis")
+    redis_available = _RedisAvailability()
+
+    def build_store(_server_lookup: ServerLookup) -> tuple[InvalidatableOAuthTokenStore, bool]:
+        if redis_available.available:
+            return redis_store, True
+        return local_store, False
+
+    def server_lookup(_server_id: str) -> None:
+        return None
+
+    store = LazyPerUserOAuthTokenStore(
+        server_lookup,
+        store_builder=build_store,
+        redis_available=redis_available,
+    )
+
+    first_fetch = asyncio.create_task(store.fetch("u", "s"))
+    await local_store.started.wait()
+    first_fetch.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first_fetch
+
+    redis_available.available = True
+    second_fetch = asyncio.create_task(store.fetch("u", "s"))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert redis_store.calls == []
+
+    local_store.release.set()
+    second = await second_fetch
+
+    assert second is not None and second.access_token == "redis"
     assert redis_store.calls == [("u", "s")]
 
 
@@ -394,3 +456,235 @@ async def test_expired_unverified_credential_never_reaches_refresh(monkeypatch):
     store = LazyPerUserOAuthTokenStore(lambda _: server, redis_available=lambda: False)
     assert await store.fetch("alice", "srv") is None
     post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_token_endpoint_success_is_typed_with_the_json_body(monkeypatch):
+    import httpx
+
+    from litellm.llms.custom_httpx import http_handler
+    from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenSuccess
+    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
+
+    class Client:
+        async def post(self, url, headers, data):
+            request = httpx.Request("POST", url)
+            return httpx.Response(200, json={"access_token": "new"}, request=request)
+
+    monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda llm_provider: Client())
+    outcome = await _post_token_endpoint("https://idp.example/token", {}, {})
+    assert isinstance(outcome, AuthorizationCodeTokenSuccess)
+    assert outcome.body == {"access_token": "new"}
+
+
+@pytest.mark.asyncio
+async def test_token_endpoint_http_denial_preserves_status_and_error_body(monkeypatch):
+    import httpx
+
+    from litellm.llms.custom_httpx import http_handler
+    from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenDenied
+    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
+
+    class Client:
+        async def post(self, url, headers, data):
+            request = httpx.Request("POST", url)
+            response = httpx.Response(400, json={"error": "invalid_grant"}, request=request)
+            response.raise_for_status()
+
+    monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda llm_provider: Client())
+    outcome = await _post_token_endpoint("https://idp.example/token", {}, {})
+    assert isinstance(outcome, AuthorizationCodeTokenDenied)
+    assert outcome.status_code == 400
+    assert outcome.body == {"error": "invalid_grant"}
+
+
+@pytest.mark.asyncio
+async def test_token_endpoint_transport_failure_is_typed_unreachable(monkeypatch):
+    from litellm.llms.custom_httpx import http_handler
+    from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenUnreachable
+    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
+
+    class Client:
+        async def post(self, url, headers, data):
+            raise TimeoutError("connect timed out")
+
+    monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda llm_provider: Client())
+    outcome = await _post_token_endpoint("https://idp.example/token", {}, {})
+    assert isinstance(outcome, AuthorizationCodeTokenUnreachable)
+    assert outcome.detail == "TimeoutError"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_body", [b"<html>error</html>", b'["not-an-object"]'])
+async def test_token_endpoint_malformed_200_body_is_typed_denied(monkeypatch, raw_body: bytes):
+    import httpx
+
+    from litellm.llms.custom_httpx import http_handler
+    from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenDenied
+    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
+
+    class Client:
+        async def post(self, url, headers, data):
+            request = httpx.Request("POST", url)
+            return httpx.Response(200, content=raw_body, request=request)
+
+    monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda llm_provider: Client())
+    outcome = await _post_token_endpoint("https://idp.example/token", {}, {})
+    assert isinstance(outcome, AuthorizationCodeTokenDenied)
+    assert outcome.status_code == 200
+    assert outcome.body == {}
+    assert outcome.detail == "token endpoint returned a non-JSON-object body"
+
+
+def test_redis_availability_reads_the_shared_usage_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _redis_cache_is_available
+
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", object())
+    assert _redis_cache_is_available() is True
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    assert _redis_cache_is_available() is False
+
+
+@pytest.mark.asyncio
+async def test_assembled_store_shares_cached_tokens_through_redis_usage_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.outbound_credentials import per_user_oauth_store
+
+    class _FakeRedisUsageCache:
+        def __init__(self) -> None:
+            self.data: dict[str, object] = {}
+
+        async def async_get_cache(self, key: str) -> object:
+            return self.data.get(key)
+
+        async def async_set_cache(self, key: str, value: object, ttl: int | None = None) -> None:
+            self.data[key] = value
+
+        async def async_delete_cache(self, key: str) -> None:
+            self.data.pop(key, None)
+
+        def init_async_client(self) -> object:
+            return object()
+
+        def check_and_fix_namespace(self, key: str) -> str:
+            return key
+
+    redis_cache: Final = _FakeRedisUsageCache()
+    db_reads: Final[list[tuple[str, str]]] = []
+
+    async def _fake_read_credential(
+        user_id: str,
+        server_id: str,
+    ) -> dict[str, object]:
+        db_reads.append((user_id, server_id))
+        return {"access_token": "shared-tok", "expires_at": 9999999999.0}
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-salt-key")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis_cache)
+    monkeypatch.setattr(per_user_oauth_store, "_read_credential", _fake_read_credential)
+
+    store: Final = per_user_oauth_store.build_per_user_oauth_token_store(lambda _sid: None)
+    first: Final = await store.fetch("user-1", "srv-1")
+    second: Final = await store.fetch("user-1", "srv-1")
+
+    assert first is not None and first.access_token == "shared-tok"
+    assert second is not None and second.access_token == "shared-tok"
+    assert db_reads == [("user-1", "srv-1")]
+    assert len(redis_cache.data) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_local_fetch_still_delays_redis_switch_until_completion() -> None:
+    import gc
+
+    started: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    redis_ready: Final = asyncio.Event()
+    redis_built: Final = asyncio.Event()
+
+    class _LocalStore:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
+            started.set()
+            await release.wait()
+            return OAuthToken(access_token="local-tok")
+
+        async def invalidate(self, user_id: str, server_id: str) -> None:
+            return None
+
+    class _RedisStore:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
+            return OAuthToken(access_token="redis-tok")
+
+        async def invalidate(self, user_id: str, server_id: str) -> None:
+            return None
+
+    def _build(_lookup: object) -> tuple[_LocalStore | _RedisStore, bool]:
+        if redis_ready.is_set():
+            redis_built.set()
+            return _RedisStore(), True
+        return _LocalStore(), False
+
+    store: Final = LazyPerUserOAuthTokenStore(
+        lambda _sid: None,
+        store_builder=_build,
+        redis_available=redis_ready.is_set,
+    )
+    caller: Final = asyncio.create_task(store.fetch("user-1", "srv-1"))
+    await started.wait()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+
+    gc.collect()
+    redis_ready.set()
+    next_caller: Final = asyncio.create_task(store.fetch("user-1", "srv-1"))
+    await asyncio.sleep(0)
+    assert not redis_built.is_set()
+
+    release.set()
+    token: Final = await asyncio.wait_for(next_caller, timeout=2.0)
+    assert token is not None and token.access_token == "redis-tok"
+
+
+@pytest.mark.asyncio
+async def test_invalidate_during_local_fetch_does_not_deadlock_when_redis_becomes_available() -> None:
+    redis_ready: Final = asyncio.Event()
+    invalidations: Final[list[tuple[str, str, str]]] = []
+    store_holder: Final[list[LazyPerUserOAuthTokenStore]] = []
+
+    class _LocalStore:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
+            redis_ready.set()
+            await store_holder[0].invalidate(user_id, server_id)
+            return None
+
+        async def invalidate(self, user_id: str, server_id: str) -> None:
+            invalidations.append(("local", user_id, server_id))
+
+    class _RedisStore:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
+            return OAuthToken(access_token="redis-tok")
+
+        async def invalidate(self, user_id: str, server_id: str) -> None:
+            invalidations.append(("redis", user_id, server_id))
+
+    def _build(_lookup: object) -> tuple[_LocalStore | _RedisStore, bool]:
+        if redis_ready.is_set():
+            return _RedisStore(), True
+        return _LocalStore(), False
+
+    store: Final = LazyPerUserOAuthTokenStore(
+        lambda _sid: None,
+        store_builder=_build,
+        redis_available=redis_ready.is_set,
+    )
+    store_holder.append(store)
+
+    result: Final = await asyncio.wait_for(store.fetch("user-1", "srv-1"), timeout=2.0)
+    assert result is None
+    assert invalidations == [("local", "user-1", "srv-1"), ("redis", "user-1", "srv-1")]
+    next_token: Final = await asyncio.wait_for(store.fetch("user-1", "srv-1"), timeout=2.0)
+    assert next_token is not None and next_token.access_token == "redis-tok"
