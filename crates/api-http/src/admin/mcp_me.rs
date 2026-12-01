@@ -37,6 +37,7 @@ where
             "/admin/v1/me/mcp-credentials",
             get(own_credentials::<Au, S>),
         )
+        .route("/admin/v1/me/mcp-servers", get(visible_servers::<Au, S>))
         .route(
             "/admin/v1/me/mcp-servers/{id}/credential",
             put(store_key::<Au, S>).delete(remove_key::<Au, S>),
@@ -168,6 +169,27 @@ async fn own_credentials<Au: AdminAuthority, S: CredentialAdminFlows>(
             json!({
                 "server_id": server.server.to_string(),
                 "name": server.name,
+                "auth": server.auth,
+                "credential": server.credential.as_ref().map(info_json),
+                "missing_variables": server.missing_variables,
+            })
+        })
+        .collect();
+    Ok(ok(&json!({ "items": items })))
+}
+
+async fn visible_servers<Au: AdminAuthority, S: CredentialAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+) -> Result<Response, AdminError> {
+    let servers = st.service.visible_servers(&caller.actor).await?;
+    let items: Vec<Value> = servers
+        .iter()
+        .map(|server| {
+            json!({
+                "server_id": server.server.to_string(),
+                "name": server.name,
+                "transport": server.transport,
                 "auth": server.auth,
                 "credential": server.credential.as_ref().map(info_json),
                 "missing_variables": server.missing_variables,

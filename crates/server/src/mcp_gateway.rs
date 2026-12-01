@@ -77,6 +77,7 @@ use litellm_infra_postgres::mcp::{McpRepo, McpUsageOutbox};
 use litellm_infra_postgres::mcp_credentials::{
     PgSsoAssertions, PgUpstreamCredentials, PgUserVariables,
 };
+use litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo;
 use litellm_infra_postgres::mcp_directory::PgMcpDirectory;
 use litellm_infra_postgres::mcp_openapi_specs::PgOpenApiSpecRepo;
 use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
@@ -887,6 +888,7 @@ pub(crate) fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Router, S
         PgCredentialUsers::new(pools),
         PgMcpDirectory::new(pools),
         PgMcpServerRepo::new(pools),
+        PgMcpCatalogRepo::new(pools),
     ));
     Ok(
         mcp_server_ops::router(auth(), Arc::clone(&server_ops), edge())
