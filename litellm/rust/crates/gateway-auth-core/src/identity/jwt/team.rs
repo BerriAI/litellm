@@ -130,7 +130,7 @@ async fn check_team<H: AuthHost>(
         None => true,
         Some(model) => match host.team_model_access(&team.row, model).await {
             Err(Error::HostDeclined) => return Err(Error::HostDeclined),
-            answer => answer == Ok(ModelAccess::Allowed),
+            access => access == Ok(ModelAccess::Allowed),
         },
     };
     Ok(match eligibility.verdict(&team.passthrough, has_model) {
@@ -755,12 +755,12 @@ mod tests {
     #[tokio::test]
     async fn only_a_declined_model_answer_ends_the_selection(
         enforced: TeamSettings,
-        #[case] answer: Error,
+        #[case] failure: Error,
         #[case] expected: Result<Option<String>, Error>,
     ) {
         let host = ScriptedHost {
             teams: HashMap::from([("a", granted("a"))]),
-            failing: HashMap::from([("team_model_access", answer)]),
+            failing: HashMap::from([("team_model_access", failure)]),
             ..ScriptedHost::default()
         };
         assert_eq!(

@@ -340,11 +340,11 @@ pub fn standard_logging_payload(
         .as_ref()
         .and_then(AttemptRecord::cache_key)
         .is_some();
-    let answered_id = response
+    let provider_id = response
         .as_ref()
         .map(|response| response.id.as_str())
         .filter(|id| !id.is_empty());
-    let id = answered_id.unwrap_or(&call_id);
+    let id = provider_id.unwrap_or(&call_id);
     let id = match cache_hit {
         true => cache_hit_id(id, unix(context.now)),
         false => id.to_owned(),
@@ -652,7 +652,7 @@ mod tests {
     }
 
     /// The answer `record.py` serves, which it logs for a stream too, as its assembled response.
-    fn answer() -> ServedMessage {
+    fn complete_message() -> ServedMessage {
         ServedMessage::Complete(object(json!({
             "id": "msg_01",
             "type": "message",
@@ -672,7 +672,7 @@ mod tests {
 
     fn unary_success(entries: &mut CallState, deployment: &Arc<Deployment>) {
         requested(entries, false);
-        served(entries, deployment, answer());
+        served(entries, deployment, complete_message());
     }
 
     /// `record.py`'s `TEAM_KEY`: the key names a team, organization and project and the call an
@@ -687,12 +687,12 @@ mod tests {
         entries.charged.org = Some(label("org-1", "ci-org"));
         entries.charged.project = Some(label("project-1", "ci-project"));
         entries.charged.end_user_id = Some("end-user-1".to_owned());
-        served(entries, deployment, answer());
+        served(entries, deployment, complete_message());
     }
 
     fn stream_success(entries: &mut CallState, deployment: &Arc<Deployment>) {
         requested(entries, true);
-        served(entries, deployment, answer());
+        served(entries, deployment, complete_message());
     }
 
     fn failed(
@@ -1021,7 +1021,7 @@ mod tests {
         );
     }
 
-    fn answered_with_headers(entries: &mut CallState, deployment: &Arc<Deployment>) {
+    fn served_with_headers(entries: &mut CallState, deployment: &Arc<Deployment>) {
         unary_success(entries, deployment);
         if let Some(attempt) = entries.attempt.as_mut() {
             attempt.provider_headers = pairs(&[
@@ -1034,7 +1034,7 @@ mod tests {
     #[rstest]
     fn a_complete_answer_logs_the_provider_headers_as_the_anthropic_transform_keeps_them() {
         assert_eq!(
-            built(answered_with_headers, false).unwrap()["hidden_params"]["additional_headers"],
+            built(served_with_headers, false).unwrap()["hidden_params"]["additional_headers"],
             json!({
                 "x_ratelimit_remaining_requests": 99,
                 "llm_provider-request-id": "req_1",
@@ -1056,8 +1056,8 @@ mod tests {
         }
     }
 
-    fn limited_answer(entries: &mut CallState, deployment: &Arc<Deployment>) {
-        answered_with_headers(entries, deployment);
+    fn limited_response(entries: &mut CallState, deployment: &Arc<Deployment>) {
+        served_with_headers(entries, deployment);
         limited(entries);
     }
 
@@ -1068,7 +1068,7 @@ mod tests {
 
     #[rstest]
     #[case::complete_answer(
-        limited_answer as Scenario,
+        limited_response as Scenario,
         json!({
             "x_ratelimit_remaining_requests": 99,
             "llm_provider-request-id": "req_1",

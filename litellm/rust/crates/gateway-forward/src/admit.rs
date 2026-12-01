@@ -9,11 +9,11 @@ use axum::{
 use tower::{Layer, Service, ServiceExt};
 use tower_http::set_header::SetResponseHeader;
 
-use crate::{forward::Forward, rewrite::ANSWERED_BY_HEADER};
+use crate::{forward::Forward, rewrite::SERVED_BY_HEADER};
 
 /// Runs `admit` on each request, then sends it to `native` if admitted, otherwise forwards it to
 /// Python as `admit` gave it back.
-async fn answer<A, Admitted, Why>(
+async fn admit_or_forward<A, Admitted, Why>(
     State((admit, python)): State<(A, Forward)>,
     request: Request,
     native: Next,
@@ -37,7 +37,7 @@ where
 /// admits it or refuses it, giving it back as the client sent it, with why. Python answers every
 /// refused request, and none of them pass through `native` or a layer it has. `admit` is the only
 /// thing that sends a request to Python, so a request it admits gets `native`'s answer even when
-/// that is a 404. Each response names who answered it in [`ANSWERED_BY_HEADER`].
+/// that is a 404. Each response names who answered it in [`SERVED_BY_HEADER`].
 pub(crate) fn in_front_of<S, A, Admitted, Why>(
     python: Forward,
     native: S,
@@ -55,25 +55,25 @@ where
 {
     let native = SetResponseHeader::overriding(
         native,
-        HeaderName::from_static(ANSWERED_BY_HEADER),
+        HeaderName::from_static(SERVED_BY_HEADER),
         HeaderValue::from_static("rust"),
     );
-    from_fn_with_state((admit, python), answer::<A, Admitted, Why>).layer(native)
+    from_fn_with_state((admit, python), admit_or_forward::<A, Admitted, Why>).layer(native)
 }
 
 impl Forward {
-    /// Python's answer naming Python and `why` in [`ANSWERED_BY_HEADER`], which replaces any copy
+    /// Python's answer naming Python and `why` in [`SERVED_BY_HEADER`], which replaces any copy
     /// the answer carried.
     fn because(self, why: &str) -> SetResponseHeader<Self, HeaderValue> {
         SetResponseHeader::overriding(
             self,
-            HeaderName::from_static(ANSWERED_BY_HEADER),
-            answered_by_python(why),
+            HeaderName::from_static(SERVED_BY_HEADER),
+            served_by_python(why),
         )
     }
 }
 
-fn answered_by_python(why: &str) -> HeaderValue {
+fn served_by_python(why: &str) -> HeaderValue {
     const PYTHON: HeaderValue = HeaderValue::from_static("python");
     HeaderValue::try_from(format!("python; reason={why}")).unwrap_or(PYTHON)
 }
@@ -88,6 +88,6 @@ mod tests {
     #[case::code("body", "python; reason=body")]
     #[case::unprintable_code("a\nb", "python")]
     fn a_forwarded_answer_names_python_and_why(#[case] why: &str, #[case] header: &str) {
-        assert_eq!(answered_by_python(why), header);
+        assert_eq!(served_by_python(why), header);
     }
 }

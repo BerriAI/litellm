@@ -1,5 +1,5 @@
 use litellm_core_utils::get_llm_provider_logic::get_custom_llm_provider;
-use litellm_router_core::{BuildAsk, Provided, RegistryHost};
+use litellm_router_core::{DeploymentBuildCall, Provided, RegistryHost};
 use serde_json::Value;
 
 /// What the gateway knows about deployments while it boots: the provider each one's model
@@ -7,9 +7,12 @@ use serde_json::Value;
 pub struct NativeBootHost;
 
 impl RegistryHost for NativeBootHost {
-    async fn provider(&self, ask: &BuildAsk<'_>) -> Result<Provided, litellm_router_core::Error> {
+    async fn provider(
+        &self,
+        call: &DeploymentBuildCall<'_>,
+    ) -> Result<Provided, litellm_router_core::Error> {
         let param = |name: &str| {
-            ask.entry
+            call.entry
                 .get("litellm_params")
                 .and_then(|params| params.get(name))
                 .and_then(Value::as_str)

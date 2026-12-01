@@ -45,3 +45,8 @@ reason = "dnspython 2.9.2 is the only fix and requires Python >= 3.11, so the Py
 id = "GHSA-5cjw-f85j-cv6r"
 ignoreUntil = 2027-02-01
 reason = "tornado 6.6.1 is the only fix and requires Python >= 3.11, so the Python 3.10 resolution stays on 6.5.10 while 3.11+ locks 6.6.1; litellm starts no tornado server or client, since semantic-router and aurelio-sdk only declare it and tenacity and sentry-sdk import it only to wrap tornado code when it is present, so tornado's RedirectHandler is never reached; remove this entry once 3.10 is dropped"
+
+[[IgnoredVulns]]
+id = "GHSA-ghv9-86vm-4v8m"
+ignoreUntil = 2026-12-04
+reason = "cross-spawn 7.1.0 was published on 2026-11-28. The dashboard npm lockfile cannot use it until the 3-day minimum release age is met on 2026-12-01; bump to 7.1.0 then. The current version is only a dashboard dev dependency through ESLint"

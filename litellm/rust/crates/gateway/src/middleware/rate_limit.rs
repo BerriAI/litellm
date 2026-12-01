@@ -126,10 +126,10 @@ mod tests {
         #[case] identity: Authenticated<NativeRows>,
         #[case] expected: Option<&str>,
     ) {
-        let answered = with_key_headers(Response::default(), &Caller::of(&identity), &identity);
+        let response = with_key_headers(Response::default(), &Caller::of(&identity), &identity);
 
         assert_eq!(
-            answered
+            response
                 .headers()
                 .get("x-litellm-key-max-budget")
                 .map(|value| value.to_str().unwrap()),

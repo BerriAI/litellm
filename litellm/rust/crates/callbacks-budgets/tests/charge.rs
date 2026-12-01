@@ -44,7 +44,7 @@ struct Proxy {
 }
 
 impl Proxy {
-    fn answer(&self, call: &str, request: &Value) -> Result<Value, String> {
+    fn respond(&self, call: &str, request: &Value) -> Result<Value, String> {
         if self.failing.contains(call) {
             return Err(format!("{call} is down"));
         }
@@ -146,7 +146,7 @@ async fn run(
                 tokio::task::yield_now().await;
                 reply.send(
                     proxy
-                        .answer(call, &request)
+                        .respond(call, &request)
                         .map_err(|message| HostFault::Raised(HostException::new(message, ()))),
                 );
             }

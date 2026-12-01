@@ -384,6 +384,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::base_llm::ocr::error::UpstreamResponse;
 
     const HINT: &str = "other formats and multi-page documents are not supported";
 
@@ -579,7 +580,11 @@ mod tests {
 
         assert_eq!(
             error.upstream_response(),
-            Some((403, body, &response_headers))
+            Some(UpstreamResponse {
+                status: 403,
+                body,
+                headers: &response_headers,
+            })
         );
     }
 

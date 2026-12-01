@@ -34,7 +34,7 @@ use litellm_repositories::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::callbacks::hosted::Answers;
+use crate::callbacks::hosted::HostCallHandler;
 
 /// The counter step's host calls, which `litellm-callbacks-budgets` names but does not export.
 const BUDGET_WINDOWS: &str = "budget_windows";
@@ -278,8 +278,8 @@ impl RustSpendLogHost {
     }
 }
 
-impl Answers for RustSpendLogHost {
-    fn answer(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply> {
+impl HostCallHandler for RustSpendLogHost {
+    fn handle(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply> {
         Box::pin(self.reply(call, request))
     }
 }

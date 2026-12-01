@@ -97,7 +97,7 @@ mod tests {
 
     use super::*;
 
-    async fn answered(
+    async fn status_for(
         yaml: &str,
         path: &str,
         peer: &str,
@@ -212,6 +212,6 @@ mod tests {
         #[case] forwarded_for: Option<&[u8]>,
         #[case] expected: (StatusCode, serde_json::Value),
     ) {
-        assert_eq!(answered(yaml, path, peer, forwarded_for).await, expected);
+        assert_eq!(status_for(yaml, path, peer, forwarded_for).await, expected);
     }
 }

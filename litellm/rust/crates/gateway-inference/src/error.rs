@@ -218,7 +218,7 @@ impl Error {
             Self::Ocr(error) => error
                 .upstream_response()
                 .into_iter()
-                .flat_map(|(_, _, headers)| headers.iter())
+                .flat_map(|response| response.headers.iter())
                 .filter_map(|(name, value)| {
                     Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
                 })
@@ -357,8 +357,8 @@ fn routing_status(error: &litellm_router_core::Error) -> StatusCode {
 }
 
 fn ocr_status(error: &OcrError) -> StatusCode {
-    if let Some((status, ..)) = error.upstream_response() {
-        return StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if let Some(response) = error.upstream_response() {
+        return StatusCode::from_u16(response.status).unwrap_or(StatusCode::BAD_GATEWAY);
     }
     if error.is_missing_credential() {
         return StatusCode::UNAUTHORIZED;

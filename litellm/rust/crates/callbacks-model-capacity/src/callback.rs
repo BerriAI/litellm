@@ -68,23 +68,28 @@ impl LoggedTeam {
     }
 }
 
+enum UnloggedText {
+    Rejected,
+    NotText,
+}
+
 fn logged_text(
     identity: &LoggedKeyIdentity,
     name: &str,
     value: Option<&Scalar>,
-) -> Result<Option<String>, ()> {
+) -> Result<Option<String>, UnloggedText> {
     if identity
         .rejected
         .iter()
         .flatten()
         .any(|rejected| rejected == name)
     {
-        return Err(());
+        return Err(UnloggedText::Rejected);
     }
     match value {
         None => Ok(None),
         Some(Scalar::Text(text)) => Ok(Some(text.clone())),
-        Some(_) => Err(()),
+        Some(_) => Err(UnloggedText::NotText),
     }
 }
 
