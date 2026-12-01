@@ -208,6 +208,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.deployment_pricing import pricing_models
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsDispatch,
     Logging,
@@ -1725,8 +1726,8 @@ def _routed_deployment_pricing_details(
     model_call_details: Mapping[str, object], deployment_id: str | None
 ) -> Mapping[str, object]:
     """The failure handler logs the model group as the model, so price the deployment the router picked,
-    a wildcard deployment at the model the request's model group names through it, under the provider its
-    params declare. A logged model other than the model group is the attempt's own and is priced as logged."""
+    a wildcard deployment at the model the request's model group names through it, under the provider a call
+    to it resolves. A logged model other than the model group is the attempt's own and is priced as logged."""
     from litellm.proxy.proxy_server import llm_router
 
     deployment: Final = (
@@ -1740,13 +1741,25 @@ def _routed_deployment_pricing_details(
         return model_call_details
     routed_params: Final = _as_str_mapping(for_requested_model(deployment, model_group).get("litellm_params"))
     routed_model: Final = routed_params.get("model")
-    if not isinstance(routed_model, str) or "*" in routed_model or routed_model == logged_model:
+    if not isinstance(routed_model, str) or "*" in routed_model:
         return model_call_details
     return {
         **model_call_details,
         "model": routed_model,
-        "custom_llm_provider": routed_params.get("custom_llm_provider"),
+        "custom_llm_provider": _deployment_provider(routed_model, routed_params),
     }
+
+
+def _deployment_provider(model: str, litellm_params: Mapping[str, object]) -> str | None:
+    declared: Final = litellm_params.get("custom_llm_provider")
+    declared_provider: Final = declared if isinstance(declared, str) else None
+    api_base: Final = litellm_params.get("api_base")
+    try:
+        return resolve_model_and_provider_for_metadata(
+            model, custom_llm_provider=declared_provider, api_base=api_base if isinstance(api_base, str) else None
+        )[1]
+    except Exception:  # noqa: BLE001  # get_llm_provider raises for a model whose provider it cannot infer
+        return declared_provider
 
 
 def _requested_model_group(model_call_details: Mapping[str, object]) -> str | None:
