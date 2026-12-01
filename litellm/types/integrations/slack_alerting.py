@@ -4,9 +4,9 @@ import time
 from collections.abc import Mapping
 from datetime import datetime as dt
 from enum import Enum
-from typing import Any, Final, Literal, Optional, Union
+from typing import Annotated, Any, Final, Literal, Optional, TypeAlias, Union
 
-from pydantic import Field
+from pydantic import AfterValidator, Field, TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -18,6 +18,18 @@ SLACK_ALERTING_THRESHOLD_5_PERCENT: Final = 0.05
 SLACK_ALERTING_THRESHOLD_15_PERCENT: Final = 0.15
 MAX_OLDEST_HANGING_REQUESTS_TO_CHECK: Final = 20
 HANGING_ALERT_BUFFER_TIME_SECONDS: Final = 60
+BUDGET_ALERT_THRESHOLDS_METADATA_KEY: Final = "budget_alert_thresholds"
+
+
+def _sorted_unique_percentages(percentages: tuple[int, ...]) -> tuple[int, ...]:
+    return tuple(sorted(set(percentages)))
+
+
+BudgetAlertThresholds: TypeAlias = Annotated[
+    tuple[Annotated[int, Field(strict=True, ge=1, le=99)], ...],
+    AfterValidator(_sorted_unique_percentages),
+]
+BUDGET_ALERT_THRESHOLDS_ADAPTER: Final[TypeAdapter[BudgetAlertThresholds]] = TypeAdapter(BudgetAlertThresholds)
 
 
 class BaseOutageModel(TypedDict):
@@ -70,6 +82,14 @@ class SlackAlertingArgs(LiteLLMPydanticObjectBase):
         default=SlackAlertingArgsEnum.budget_alert_ttl.value,
         description="Cache ttl for budgets alerts. Prevents spamming same alert, each time budget is crossed. Value is in seconds.",
     )  # 24 hours
+    budget_alert_thresholds: BudgetAlertThresholds | None = Field(
+        default=None,
+        description=(
+            "Percentages of max_budget used (1-99) that each send one budget alert per budget period, "
+            "e.g. [50, 75, 90]. Replaces the default 85% and 95% alerts. Keys and teams can override it "
+            "with metadata.budget_alert_thresholds."
+        ),
+    )
     outage_alert_ttl: int = Field(
         default=SlackAlertingArgsEnum.outage_alert_ttl.value,
         description="Cache ttl for model outage alerts. Sets time-window for errors. Default is 1 minute. Value is in seconds.",
@@ -351,6 +371,16 @@ class CallInfo(LiteLLMPydanticObjectBase):
     max_budget_alert_emails: dict[str, list[str]] | None = Field(
         default=None,
         description="Map of threshold percentage to email recipients (e.g., {'50': ['a@co.com'], '75': ['a@co.com', 'b@co.com']})",
+    )
+    budget_alert_thresholds: BudgetAlertThresholds | None = Field(
+        default=None,
+        exclude=True,
+        description="Entity-level override of alerting_args.budget_alert_thresholds",
+    )
+    budget_reset_at: dt | None = Field(
+        default=None,
+        exclude=True,
+        description="When the entity's budget period resets, so each threshold alerts once per period",
     )
 
 

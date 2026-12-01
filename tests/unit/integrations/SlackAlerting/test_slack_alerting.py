@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from openai import APIError
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -26,7 +26,7 @@ from litellm.router import Router
 from litellm.types.router import ModelInfo as RouterModelInfo
 from litellm.types.integrations.slack_alerting import AlertQueueItem, AlertType, SlackAlertingCacheKeys
 from litellm.utils import get_api_base
-from datetime import timedelta
+from datetime import timedelta, timezone
 from typing import Optional
 from litellm.proxy._types import WebhookEvent
 from litellm.integrations.lens.proxy.model_gateway import key_request
@@ -655,9 +655,8 @@ async def test_daily_report_schedule_cache_calls_declare_their_key_family():
 
 @pytest.fixture
 def slack_alerting() -> SlackAlerting:
-    return SlackAlerting(
-        alerting_threshold=1, internal_usage_cache=DualCache(), alerting=["slack"]
-    )
+    return SlackAlerting(alerting_threshold=1, internal_usage_cache=DualCache(), alerting=["slack"])
+
 
 key_info: Final = CallInfo(
     token="test_token",
@@ -699,6 +698,7 @@ key_no_max_budget_info: Final = CallInfo(
     event_group=Litellm_EntityType.KEY,
 )
 
+
 @pytest.mark.parametrize(
     "model, optional_params, expected_api_base",
     [
@@ -735,10 +735,9 @@ async def test_response_taking_too_long_callback(slack_alerting):
     end_time = start_time + timedelta(seconds=301)
     kwargs = {"model": "test_model", "messages": "test_messages", "litellm_params": {}}
     with patch.object(slack_alerting, "send_alert", new=AsyncMock()) as mock_send_alert:
-        await slack_alerting.response_taking_too_long_callback(
-            kwargs, None, start_time, end_time
-        )
+        await slack_alerting.response_taking_too_long_callback(kwargs, None, start_time, end_time)
         mock_send_alert.assert_awaited_once()
+
 
 @pytest.mark.asyncio
 async def test_alerting_metadata(slack_alerting):
@@ -753,14 +752,12 @@ async def test_alerting_metadata(slack_alerting):
         "litellm_params": {"metadata": {"alerting_metadata": {"hello": "world"}}},
     }
     with patch.object(slack_alerting, "send_alert", new=AsyncMock()) as mock_send_alert:
-
         ## RESPONSE TAKING TOO LONG
-        await slack_alerting.response_taking_too_long_callback(
-            kwargs, None, start_time, end_time
-        )
+        await slack_alerting.response_taking_too_long_callback(kwargs, None, start_time, end_time)
         mock_send_alert.assert_awaited_once()
 
         assert "hello" in mock_send_alert.call_args[1]["alerting_metadata"]
+
 
 @pytest.mark.asyncio
 async def test_budget_alerts_crossed(slack_alerting):
@@ -777,6 +774,7 @@ async def test_budget_alerts_crossed(slack_alerting):
             ),
         )
         mock_send_alert.assert_awaited_once()
+
 
 @pytest.mark.asyncio
 async def test_budget_alerts_crossed_again(slack_alerting):
@@ -805,6 +803,7 @@ async def test_budget_alerts_crossed_again(slack_alerting):
         )
         mock_send_alert.assert_not_awaited()
 
+
 @pytest.mark.asyncio
 async def test_daily_reports_unit_test(slack_alerting):
     with patch.object(slack_alerting, "send_alert", new=AsyncMock()) as mock_send_alert:
@@ -824,15 +823,14 @@ async def test_daily_reports_unit_test(slack_alerting):
             updated_at=litellm.utils.get_utc_datetime(),
         )
 
-        updated_val = await slack_alerting.async_update_daily_reports(
-            deployment_metrics=deployment_metrics
-        )
+        updated_val = await slack_alerting.async_update_daily_reports(deployment_metrics=deployment_metrics)
 
         assert updated_val == 1
 
         await slack_alerting.send_daily_reports(router=router)
 
         mock_send_alert.assert_awaited_once()
+
 
 _GEMINI_ANSWER: Final = httpx.Response(400, request=httpx.Request("POST", "https://gemini.invalid"))
 
@@ -891,9 +889,7 @@ async def test_send_daily_reports_ignores_zero_values():
 
     slack_alerting = SlackAlerting(internal_usage_cache=MagicMock())
     # model1:failed=None, model2:failed=0, model3:failed=10, model1:latency=0; model2:latency=0; model3:latency=None
-    slack_alerting.internal_usage_cache.async_batch_get_cache = AsyncMock(
-        return_value=[None, 0, 10, 0, 0, None]
-    )
+    slack_alerting.internal_usage_cache.async_batch_get_cache = AsyncMock(return_value=[None, 0, 10, 0, 0, None])
     slack_alerting.internal_usage_cache.async_set_cache_pipeline = AsyncMock()
 
     router.registry.return_value.deployment_dict.side_effect = lambda x: {"litellm_params": {"model": x}}
@@ -912,15 +908,14 @@ async def test_send_daily_reports_ignores_zero_values():
 
     assert result == True
 
+
 @pytest.mark.asyncio
 async def test_send_daily_reports_all_zero_or_none():
     router = MagicMock()
     router.registry.return_value.names.return_value = ["model1", "model2", "model3"]
 
     slack_alerting = SlackAlerting(internal_usage_cache=MagicMock())
-    slack_alerting.internal_usage_cache.async_batch_get_cache = AsyncMock(
-        return_value=[None, 0, None, 0, None, 0]
-    )
+    slack_alerting.internal_usage_cache.async_batch_get_cache = AsyncMock(return_value=[None, 0, None, 0, None, 0])
 
     with patch.object(slack_alerting, "send_alert", new=AsyncMock()) as mock_send_alert:
         result = await slack_alerting.send_daily_reports(router)
@@ -929,6 +924,7 @@ async def test_send_daily_reports_all_zero_or_none():
         mock_send_alert.assert_not_called()
 
     assert result == False
+
 
 @pytest.mark.parametrize(
     "alerting_type",
@@ -966,6 +962,7 @@ async def test_send_token_budget_crossed_alerts(alerting_type):
                 user_info=user_info,
             )
         mock_send_alert.assert_awaited_once()
+
 
 @pytest.mark.asyncio
 async def test_budget_alert_without_receiver_email_still_reaches_slack(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1007,9 +1004,7 @@ async def test_budget_alert_without_receiver_email_still_reaches_slack(monkeypat
 async def test_webhook_alerting(alerting_type):
     slack_alerting = SlackAlerting(alerting=["webhook"])
 
-    with patch.object(
-        slack_alerting, "send_webhook_alert", new=AsyncMock()
-    ) as mock_send_alert:
+    with patch.object(slack_alerting, "send_webhook_alert", new=AsyncMock()) as mock_send_alert:
         user_info = {
             "token": "sk-test-mock-token-606",
             "spend": 1,
@@ -1030,6 +1025,7 @@ async def test_webhook_alerting(alerting_type):
             )
         mock_send_alert.assert_awaited_once()
 
+
 @pytest.mark.parametrize(
     "model, api_base, llm_provider, vertex_project, vertex_location",
     [
@@ -1046,9 +1042,7 @@ async def test_webhook_alerting(alerting_type):
 )
 @pytest.mark.parametrize("error_code", [500, 408, 400])
 @pytest.mark.asyncio
-async def test_outage_alerting_called(
-    model, api_base, llm_provider, vertex_project, vertex_location, error_code
-):
+async def test_outage_alerting_called(model, api_base, llm_provider, vertex_project, vertex_location, error_code):
     """
     If call fails, outage alert is called
 
@@ -1069,9 +1063,7 @@ async def test_outage_alerting_called(
         )
     elif error_code == 408:
         print("RAISING 408 ERROR CODE")
-        error_to_raise = litellm.Timeout(
-            message="A timeout occurred", model=model, llm_provider=llm_provider
-        )
+        error_to_raise = litellm.Timeout(message="A timeout occurred", model=model, llm_provider=llm_provider)
     elif error_code == 500:
         print("RAISING 500 ERROR CODE")
         error_to_raise = litellm.ServiceUnavailableError(
@@ -1105,9 +1097,7 @@ async def test_outage_alerting_called(
     )
 
     slack_alerting.update_values(llm_router=router)
-    with patch.object(
-        slack_alerting, "outage_alerts", new=AsyncMock()
-    ) as mock_outage_alert:
+    with patch.object(slack_alerting, "outage_alerts", new=AsyncMock()) as mock_outage_alert:
         try:
             await router.acompletion(
                 model=model,
@@ -1135,6 +1125,7 @@ async def test_outage_alerting_called(
         else:
             mock_send_alert.assert_not_called()
 
+
 @pytest.mark.parametrize(
     "model, api_base, llm_provider, vertex_project, vertex_location",
     [
@@ -1159,9 +1150,7 @@ async def test_region_outage_alerting_called(
 
     If multiple calls fail, outage alert is sent
     """
-    slack_alerting = SlackAlerting(
-        alerting=["webhook"], alert_types=[AlertType.region_outage_alerts]
-    )
+    slack_alerting = SlackAlerting(alerting=["webhook"], alert_types=[AlertType.region_outage_alerts])
 
     litellm.callbacks = [slack_alerting]
 
@@ -1176,9 +1165,7 @@ async def test_region_outage_alerting_called(
         )
     elif error_code == 408:
         print("RAISING 408 ERROR CODE")
-        error_to_raise = litellm.Timeout(
-            message="A timeout occurred", model=model, llm_provider=llm_provider
-        )
+        error_to_raise = litellm.Timeout(message="A timeout occurred", model=model, llm_provider=llm_provider)
     elif error_code == 500:
         print("RAISING 500 ERROR CODE")
         error_to_raise = litellm.ServiceUnavailableError(
@@ -1231,12 +1218,14 @@ async def test_region_outage_alerting_called(
             else:
                 deployment_id = "2"
             await slack_alerting.region_outage_alerts(
-                exception=error_to_raise, deployment_id=deployment_id  # type: ignore
+                exception=error_to_raise,
+                deployment_id=deployment_id,  # type: ignore
             )
         if model == "gemini-3.8-flash" and (error_code == 500 or error_code == 408):
             mock_send_alert.assert_called_once()
         else:
             mock_send_alert.assert_not_called()
+
 
 @pytest.mark.asyncio
 async def test_print_alerting_payload_warning():
@@ -1267,9 +1256,7 @@ async def test_print_alerting_payload_warning():
     test_payload = {"text": "Test alert message"}
 
     # Send an alert
-    with patch.object(
-        slack_alerting.async_http_handler, "post", new=AsyncMock()
-    ) as mock_post:
+    with patch.object(slack_alerting.async_http_handler, "post", new=AsyncMock()) as mock_post:
         await send_to_webhook(
             slackAlertingInstance=slack_alerting,
             item={
@@ -1288,6 +1275,7 @@ async def test_print_alerting_payload_warning():
     # Clean up
     verbose_proxy_logger.removeHandler(handler)
     log_stream.close()
+
 
 @pytest.mark.asyncio
 async def test_soft_budget_alerts():
@@ -1331,6 +1319,7 @@ async def test_soft_budget_alerts():
             "*event_group:* `key`\n"
         )
         assert alert_message == expected_message
+
 
 @pytest.mark.parametrize(
     "entity_info",
@@ -1398,3 +1387,179 @@ async def test_model_added_alert_shows_served_prices_for_an_unpriced_bedrock_arn
     message: Final = slack_alerting.log_queue[0]["payload"]["text"]
     assert f"Base Model: `{profile}`" in message
     assert "input_cost_per_token: 0.03000000" in message
+
+
+def _configured_thresholds_alerting(thresholds: list[int]) -> SlackAlerting:
+    return SlackAlerting(
+        alerting_threshold=1,
+        internal_usage_cache=DualCache(),
+        alerting=["slack"],
+        alerting_args={"budget_alert_thresholds": thresholds},
+    )
+
+
+def _key_budget_call(
+    spend: float,
+    budget_alert_thresholds: tuple[int, ...] | None = None,
+    budget_reset_at: datetime | None = None,
+) -> CallInfo:
+    return CallInfo(
+        token="hashed-key",
+        spend=spend,
+        max_budget=100,
+        event_group=Litellm_EntityType.KEY,
+        budget_alert_thresholds=budget_alert_thresholds,
+        budget_reset_at=budget_reset_at,
+    )
+
+
+async def _alert_messages_for_spends(slack_alerting: SlackAlerting, calls: list[CallInfo]) -> list[str]:
+    with patch.object(slack_alerting, "send_alert", new=AsyncMock()) as mock_send_alert:
+        for call in calls:
+            await slack_alerting.budget_alerts("token_budget", user_info=call)
+    return [sent.kwargs["message"].split("\n")[0] for sent in mock_send_alert.await_args_list]
+
+
+@pytest.mark.asyncio
+async def test_each_configured_threshold_alerts_once_as_spend_grows():
+    slack_alerting = _configured_thresholds_alerting([90, 50, 75])
+
+    messages = await _alert_messages_for_spends(
+        slack_alerting,
+        [_key_budget_call(spend) for spend in (40, 55, 60, 80, 85, 92, 95)],
+    )
+
+    assert messages == [
+        "Key Budget: 50% or more of budget used",
+        "Key Budget: 75% or more of budget used",
+        "Key Budget: 90% or more of budget used",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_spend_jump_alerts_every_crossed_threshold_once():
+    slack_alerting = _configured_thresholds_alerting([50, 75, 90])
+
+    messages = await _alert_messages_for_spends(slack_alerting, [_key_budget_call(91), _key_budget_call(93)])
+
+    assert messages == [
+        "Key Budget: 50% or more of budget used",
+        "Key Budget: 75% or more of budget used",
+        "Key Budget: 90% or more of budget used",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_checks_send_each_threshold_alert_once():
+    slack_alerting = _configured_thresholds_alerting([50])
+
+    with patch.object(slack_alerting, "send_alert", new=AsyncMock()) as mock_send_alert:
+        _ = await asyncio.gather(
+            *(slack_alerting.budget_alerts("token_budget", user_info=_key_budget_call(60)) for _ in range(10))
+        )
+
+    messages = [sent.kwargs["message"].split("\n")[0] for sent in mock_send_alert.await_args_list]
+    assert messages == ["Key Budget: 50% or more of budget used"]
+
+
+@pytest.mark.asyncio
+async def test_failed_threshold_alert_is_retried_on_the_next_check():
+    slack_alerting = _configured_thresholds_alerting([50])
+
+    with patch.object(
+        slack_alerting, "send_alert", new=AsyncMock(side_effect=[httpx.ConnectError("down"), None])
+    ) as mock_send_alert:
+        with pytest.raises(httpx.ConnectError):
+            await slack_alerting.budget_alerts("token_budget", user_info=_key_budget_call(60))
+        await slack_alerting.budget_alerts("token_budget", user_info=_key_budget_call(60))
+        await slack_alerting.budget_alerts("token_budget", user_info=_key_budget_call(60))
+
+    messages = [sent.kwargs["message"].split("\n")[0] for sent in mock_send_alert.await_args_list]
+    assert messages == ["Key Budget: 50% or more of budget used", "Key Budget: 50% or more of budget used"]
+
+
+@pytest.mark.asyncio
+async def test_entity_thresholds_override_global_thresholds():
+    slack_alerting = _configured_thresholds_alerting([90])
+
+    messages = await _alert_messages_for_spends(
+        slack_alerting, [_key_budget_call(35, budget_alert_thresholds=(30, 60))]
+    )
+
+    assert messages == ["Key Budget: 30% or more of budget used"]
+
+
+@pytest.mark.asyncio
+async def test_empty_entity_thresholds_disable_percentage_alerts_but_keep_budget_crossed():
+    slack_alerting = _configured_thresholds_alerting([50])
+
+    messages = await _alert_messages_for_spends(
+        slack_alerting,
+        [_key_budget_call(95, budget_alert_thresholds=()), _key_budget_call(100, budget_alert_thresholds=())],
+    )
+
+    assert messages == ["Key Budget: Budget Crossed"]
+
+
+@pytest.mark.asyncio
+async def test_entity_thresholds_apply_without_global_thresholds():
+    slack_alerting = SlackAlerting(alerting_threshold=1, internal_usage_cache=DualCache(), alerting=["slack"])
+
+    messages = await _alert_messages_for_spends(
+        slack_alerting, [_key_budget_call(55, budget_alert_thresholds=(50,)), _key_budget_call(86)]
+    )
+
+    assert messages == ["Key Budget: 50% or more of budget used", "Key Budget: 15% or less of budget remaining"]
+
+
+@pytest.mark.asyncio
+async def test_threshold_alerts_again_in_the_next_budget_period():
+    slack_alerting = _configured_thresholds_alerting([50])
+    first_period_end: Final = datetime(2099, 1, 1, tzinfo=timezone.utc)
+    second_period_end: Final = datetime(2099, 2, 1, tzinfo=timezone.utc)
+
+    messages = await _alert_messages_for_spends(
+        slack_alerting,
+        [
+            _key_budget_call(60, budget_reset_at=first_period_end),
+            _key_budget_call(70, budget_reset_at=first_period_end),
+            _key_budget_call(60, budget_reset_at=second_period_end),
+        ],
+    )
+
+    assert messages == ["Key Budget: 50% or more of budget used", "Key Budget: 50% or more of budget used"]
+
+
+@pytest.mark.asyncio
+async def test_threshold_alert_dedup_lasts_until_the_budget_resets():
+    slack_alerting = _configured_thresholds_alerting([50])
+    reset_at: Final = datetime.now(timezone.utc) + timedelta(days=30)
+
+    with patch.object(slack_alerting, "send_alert", new=AsyncMock()):
+        await slack_alerting.budget_alerts("token_budget", user_info=_key_budget_call(60, budget_reset_at=reset_at))
+
+    ttls: Final = slack_alerting.internal_usage_cache.in_memory_cache.ttl_dict
+    remaining: Final = [expiry - time.time() for expiry in ttls.values()]
+    assert len(remaining) == 1
+    assert remaining[0] > slack_alerting.alerting_args.budget_alert_ttl
+
+
+@pytest.mark.asyncio
+async def test_unset_thresholds_keep_the_shared_85_and_95_percent_alert():
+    slack_alerting = SlackAlerting(alerting_threshold=1, internal_usage_cache=DualCache(), alerting=["slack"])
+
+    messages = await _alert_messages_for_spends(
+        slack_alerting, [_key_budget_call(50), _key_budget_call(86), _key_budget_call(96)]
+    )
+
+    assert messages == ["Key Budget: 15% or less of budget remaining"]
+
+
+@pytest.mark.parametrize("thresholds", [[0], [100], ["50"], [50.5], [True]])
+def test_budget_alert_thresholds_reject_values_outside_whole_percent_range(thresholds):
+    with pytest.raises(ValidationError, match="budget_alert_thresholds"):
+        SlackAlerting(
+            alerting_threshold=1,
+            internal_usage_cache=DualCache(),
+            alerting_args={"budget_alert_thresholds": thresholds},
+        )
