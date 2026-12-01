@@ -72,6 +72,7 @@ async fn list<Au: AdminAuthority, T: TenancyFlows>(
 ) -> Result<Response, AdminError> {
     let joinable: Option<String> = query_param(&query, "joinable")?;
     let state: Option<String> = query_param(&query, "state")?;
+    let q: Option<String> = query_param(&query, "q")?;
     let deleted = match state.as_deref() {
         None | Some("active") => false,
         Some("deleted") => true,
@@ -89,7 +90,7 @@ async fn list<Au: AdminAuthority, T: TenancyFlows>(
     let rows = match joinable.as_deref() {
         None => {
             st.service
-                .list_teams(&caller.actor, deleted, after, limit)
+                .list_teams(&caller.actor, deleted, q, after, limit)
                 .await
         }
         Some("true") if !deleted => {

@@ -537,6 +537,7 @@ pub trait TenancyAdminRepo: Send + Sync {
         &self,
         scope: &litellm_domain::admin::VisibleScope,
         deleted: bool,
+        q: Option<&str>,
         after: Option<(String, TeamId)>,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<TeamRow>, TenancyError>> + Send;

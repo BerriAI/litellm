@@ -363,6 +363,7 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
         &self,
         scope: &VisibleScope,
         deleted: bool,
+        q: Option<&str>,
         after: Option<(String, TeamId)>,
         limit: u32,
     ) -> Result<Vec<TeamRow>, TenancyError> {
@@ -389,6 +390,7 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
                 WHERE ($1 OR org_id = ANY($2) OR id = ANY($3))
                   AND (deleted_at IS NOT NULL) = $4
                   AND ($5::text IS NULL OR (name, id) > ($5, $6::uuid))
+                  AND ($8::text IS NULL OR strpos(lower(name), lower($8)) > 0)
                 ORDER BY name, id
                 LIMIT $7"#,
             platform,
@@ -397,7 +399,8 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             deleted,
             after_name,
             after_id,
-            i64::from(limit)
+            i64::from(limit),
+            q
         )
         .fetch_all(&self.pool)
         .await
