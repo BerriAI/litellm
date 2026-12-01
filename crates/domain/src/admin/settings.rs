@@ -209,7 +209,7 @@ impl RoutingDefaults {
     /// The defaults as the policy of a group with nothing else set.
     pub fn as_policy(&self) -> RoutingPolicy {
         RoutingPolicy {
-            strategy: self.strategy.clone(),
+            strategy: self.strategy,
             retry: self.retry.clone(),
             fallbacks: self.fallbacks.clone(),
             cooldown: self.cooldown.clone(),

@@ -20,12 +20,12 @@ async fn account(rig: &AdminRig) {
         period: BudgetPeriod::Month,
         period_start: period_start(BudgetPeriod::Month, Timestamp::now()),
     }));
-    sqlx::query(
+    sqlx::query!(
         "INSERT INTO budget_accounts (id, scope_kind, scope_id, period_type, period_start, hard_limit, policy_version)
          VALUES ($1, 'team', $2, 'month', date_trunc('month', now() AT TIME ZONE 'UTC')::date, 1.00, 1)",
+        id,
+        team
     )
-    .bind(id)
-    .bind(team)
     .execute(&rig.base.pool)
     .await
     .unwrap();
@@ -97,7 +97,7 @@ async fn retry_with_the_same_key_credits_once_and_another_body_is_422() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(again["adjustment_id"], first["adjustment_id"]);
     assert_eq!(again["replayed"], true);
-    let credited: i64 = sqlx::query_scalar("SELECT count(*) FROM budget_adjustments")
+    let credited = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM budget_adjustments"#)
         .fetch_one(&rig.base.pool)
         .await
         .unwrap();
@@ -159,23 +159,23 @@ async fn scope_me_lists_only_the_callers_own_accounts_and_resource_kind_filters(
         .send(&rig.app)
         .await;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-    let membership = sqlx::query_scalar::<_, uuid::Uuid>(
+    let membership = sqlx::query_scalar!(
         "INSERT INTO memberships (id, user_id, org_id, team_id, role)
          SELECT $1, u.id, $2, $3, 'member' FROM users u WHERE u.email = 'alice@example.test' RETURNING id",
+        uuid::Uuid::from_u128(Ulid::new().0),
+        litellm_infra_postgres::ids::to_uuid(rig.base.org.ulid()),
+        litellm_infra_postgres::ids::to_uuid(rig.base.team.ulid())
     )
-    .bind(uuid::Uuid::from_u128(Ulid::new().0))
-    .bind(litellm_infra_postgres::ids::to_uuid(rig.base.org.ulid()))
-    .bind(litellm_infra_postgres::ids::to_uuid(rig.base.team.ulid()))
     .fetch_one(&rig.base.pool)
     .await
     .unwrap();
     let mine = ulid::Ulid::from_bytes(*membership.as_bytes()).to_string();
-    sqlx::query(
+    sqlx::query!(
         "INSERT INTO budget_accounts (id, scope_kind, scope_id, period_type, period_start, hard_limit, policy_version)
          VALUES ($1, 'membership', $2, 'month', date_trunc('month', now() AT TIME ZONE 'UTC')::date, 5.00, 1)",
+        uuid::Uuid::from_u128(Ulid::new().0),
+        &mine
     )
-    .bind(uuid::Uuid::from_u128(Ulid::new().0))
-    .bind(&mine)
     .execute(&rig.base.pool)
     .await
     .unwrap();

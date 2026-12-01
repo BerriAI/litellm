@@ -90,14 +90,40 @@ async fn secret_only_in_the_one_creating_response() {
     let alice = member(&rig, "alice@example.test").await;
     let (_, made) = create(&rig, &alice, "idem-1", &create_body(rig.base.team)).await;
     let secret = made["secret"].as_str().unwrap().to_owned();
-    for table in ["audit_log", "event_outbox", "idempotency_keys"] {
-        let found = sqlx::query_scalar::<_, i64>(&format!(
-            "SELECT count(*) FROM {table} t WHERE t::text LIKE '%' || $1 || '%'"
-        ))
-        .bind(&secret)
-        .fetch_one(&rig.base.pool)
-        .await
-        .unwrap();
+    let pool = &rig.base.pool;
+    let holders = [
+        (
+            "audit_log",
+            sqlx::query_scalar!(
+                r#"SELECT count(*) AS "n!" FROM audit_log t WHERE t::text LIKE '%' || $1 || '%'"#,
+                &secret
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        ),
+        (
+            "event_outbox",
+            sqlx::query_scalar!(
+                r#"SELECT count(*) AS "n!" FROM event_outbox t WHERE t::text LIKE '%' || $1 || '%'"#,
+                &secret
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        ),
+        (
+            "idempotency_keys",
+            sqlx::query_scalar!(
+                r#"SELECT count(*) AS "n!" FROM idempotency_keys t WHERE t::text LIKE '%' || $1 || '%'"#,
+                &secret
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        ),
+    ];
+    for (table, found) in holders {
         assert_eq!(found, 0, "{table} holds the secret");
     }
 }
@@ -332,7 +358,7 @@ async fn bulk_update_applies_each_item_alone_and_a_retry_cannot_apply_twice() {
     // The same key and request replays the original per-item results and applies nothing again.
     let retry = body_json(send(Some("bulk-1")).send(&rig.app).await).await;
     assert_eq!(retry, first);
-    let versions: Vec<i64> = sqlx::query_scalar("SELECT version FROM api_keys ORDER BY id")
+    let versions = sqlx::query_scalar!(r#"SELECT version AS "v!" FROM api_keys ORDER BY id"#)
         .fetch_all(&rig.base.pool)
         .await
         .unwrap();

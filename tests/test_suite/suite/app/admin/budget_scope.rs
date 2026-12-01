@@ -29,13 +29,13 @@ fn actor(caller: Caller, grants: Vec<RoleGrant>) -> Actor {
 }
 
 async fn account(pool: &sqlx::PgPool, kind: &str, id: &str) {
-    sqlx::query(
+    sqlx::query!(
         "INSERT INTO budget_accounts (id, scope_kind, scope_id, period_type, period_start, hard_limit, policy_version)
          VALUES ($1, $2, $3, 'month', date_trunc('month', now() AT TIME ZONE 'UTC')::date, 1.00, 1)",
+        uuid::Uuid::from_u128(Ulid::new().0),
+        kind,
+        id
     )
-    .bind(uuid::Uuid::from_u128(Ulid::new().0))
-    .bind(kind)
-    .bind(id)
     .execute(pool)
     .await
     .unwrap();
@@ -76,12 +76,14 @@ async fn a_key_sees_only_its_own_scope_an_external_principal_is_refused_and_a_ro
     // The owner's key, a second key of the same owner, and the team's own account.
     let key = ApiKeyId::new(ids.key);
     let other_key = Ulid::new();
-    sqlx::query("INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, state, owner_user_id, scopes, name, key_hash, key_prefix, issued_at) VALUES ($1, $1, $2, $3, 'active', $4, '{inference}', 'second', sha256(convert_to($1::text, 'UTF8')), 'second00', now())")
-        .bind(uuid::Uuid::from_u128(other_key.0))
-        .bind(to_uuid(org.ulid()))
-        .bind(to_uuid(team.ulid()))
-        .bind(to_uuid(owner.ulid()))
-        .execute(&pool)
+    sqlx::query!(
+        "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, state, owner_user_id, scopes, name, key_hash, key_prefix, issued_at) VALUES ($1::uuid, $1::uuid, $2, $3, 'active', $4, '{inference}', 'second', sha256(convert_to($1::uuid::text, 'UTF8')), 'second00', now())",
+        uuid::Uuid::from_u128(other_key.0),
+        to_uuid(org.ulid()),
+        to_uuid(team.ulid()),
+        to_uuid(owner.ulid())
+    )
+    .execute(&pool)
         .await
         .unwrap();
     account(&pool, "key", &ids.key.to_string()).await;
@@ -153,7 +155,7 @@ async fn a_key_sees_only_its_own_scope_an_external_principal_is_refused_and_a_ro
     let mine = admin.my_balances(&member, None).await.unwrap();
     let mut seen: Vec<&str> = mine.iter().map(|r| r.scope_id.as_str()).collect();
     seen.sort_unstable();
-    let mut expected = vec![ids.key.to_string(), other_key.to_string()];
+    let mut expected = [ids.key.to_string(), other_key.to_string()];
     expected.sort();
     assert_eq!(
         seen,
