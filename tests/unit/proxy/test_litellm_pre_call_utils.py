@@ -8339,6 +8339,8 @@ async def test_add_litellm_data_to_request_refuses_a_model_config_credential_hol
         ("Cookie", True),
         ("Proxy-Authorization", True),
         ("X-Amz-Security-Token", True),
+        ("X-API-Key-ID", True),
+        ("x-pass-X-API-Key-ID", True),
         ("anthropic-version", False),
         ("user-agent", False),
     ],

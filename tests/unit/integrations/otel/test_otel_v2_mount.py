@@ -153,14 +153,13 @@ def test_logger_and_instrumentor_share_provider():
     assert logger._emitter._tracer is logger.tracer
 
 
-def test_passthrough_hook_renames_catch_all_span():
+@pytest.mark.parametrize("path", ["/openai/v1/chat/completions", "/gnani/stt/v3/batch/jobs"])
+def test_passthrough_hook_renames_catch_all_span(path):
     """A passthrough route gets its span renamed to the real request path."""
     span = _FakeSpan()
-    _passthrough_span_name_hook(
-        span, {"path": "/openai/v1/chat/completions", "method": "POST"}
-    )
-    assert span.name == "POST /openai/v1/chat/completions"
-    assert span.attributes["http.route"] == "/openai/v1/chat/completions"
+    _passthrough_span_name_hook(span, {"path": path, "method": "POST"})
+    assert span.name == f"POST {path}"
+    assert span.attributes["http.route"] == path
 
 
 def test_passthrough_hook_leaves_non_passthrough_route_unchanged():

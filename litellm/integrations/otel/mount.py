@@ -120,6 +120,7 @@ PASSTHROUGH_PREFIXES: Final = frozenset(
         "assemblyai",
         "eu.assemblyai",
         "milvus",
+        "gnani",
     }
 )
 

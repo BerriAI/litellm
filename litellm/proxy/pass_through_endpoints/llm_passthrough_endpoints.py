@@ -54,6 +54,7 @@ from litellm.constants import (
     BEDROCK_AGENT_RUNTIME_PASS_THROUGH_ROUTES,
     GNANI_API_KEY_HEADER,
     GNANI_BATCH_API_PATH,
+    GNANI_BATCH_ROUTE,
     GNANI_DEFAULT_API_BASE,
     GNANI_PASS_THROUGH_ROUTE_PREFIX,
     PASS_THROUGH_HEADER_PREFIX,
@@ -2428,7 +2429,7 @@ GNANI_FORWARDED_REQUEST_HEADERS: Final = ("content-type", "accept")
 
 
 @router.api_route(
-    f"{GNANI_PASS_THROUGH_ROUTE_PREFIX}{GNANI_BATCH_API_PATH}/{{endpoint:path}}",
+    GNANI_BATCH_ROUTE,
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
     tags=["Gnani Pass-through", "pass-through"],
     response_model=None,

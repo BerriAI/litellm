@@ -88,6 +88,8 @@ from litellm.constants import (
     DEFAULT_SHARED_HEALTH_CHECK_TTL,
     DEFAULT_SLACK_ALERTING_THRESHOLD,
     DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS,
+    GNANI_BATCH_MAX_REQUEST_SIZE_MB,
+    GNANI_BATCH_ROUTE,
     GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS,
     INTERNAL_CALLBACK_NAMES,
     LANGFUSE_SHUTDOWN_FLUSH_TIMEOUT_MILLIS,
@@ -3215,6 +3217,7 @@ _ROUTE_MAX_REQUEST_SIZE_MB: Final[Mapping[tuple[str, str], float]] = MappingProx
         ("POST", "/skill-hub/skills/upload"): 11,
         ("PUT", "/skill-hub/skills/{name}/upload"): 11,
         ("PUT", "/skill-hub/submissions/{submission_id}/upload"): 11,
+        ("POST", GNANI_BATCH_ROUTE): GNANI_BATCH_MAX_REQUEST_SIZE_MB,
     }
 )
 

@@ -34,7 +34,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 import litellm
 from litellm._logging import LevelRoutingStreamHandler
 from litellm.caching.caching import DualCache
-from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+from litellm.constants import GNANI_BATCH_MAX_REQUEST_SIZE_MB, LITELLM_PROXY_MASTER_KEY_ALIAS
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException, ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -10764,7 +10764,6 @@ class TestAzureSpeechRawBodyThroughRealAuth:
         assert "Invalid JSON payload" in response.text
 
 
-
 GNANI_BATCH_URL: Final = "https://api.vachana.ai/stt/v3/batch"
 GNANI_JOB_ID: Final = "0f8c3a52-7d1e-4b6a-9c2f-5e4d3b2a1f09"
 GNANI_BOUNDARY: Final = "gnanibatchboundary"
@@ -10816,6 +10815,7 @@ class TestGnaniBatchProxyRoute:
                     "Content-Type": f"multipart/form-data; boundary={GNANI_BOUNDARY}",
                     "Authorization": "Bearer sk-master-key",
                     "X-API-Key-ID": "caller-supplied-key",
+                    "x-pass-X-API-Key-ID": "caller-supplied-key",
                 },
             )
 
@@ -10823,7 +10823,7 @@ class TestGnaniBatchProxyRoute:
         sent = route.calls.last.request
         assert sent.content == GNANI_MULTIPART_BODY
         assert sent.headers["content-type"] == f"multipart/form-data; boundary={GNANI_BOUNDARY}"
-        assert sent.headers["x-api-key-id"] == "server-gnani-key"
+        assert sent.headers.get_list("x-api-key-id") == ["server-gnani-key"]
         assert "authorization" not in sent.headers
         assert "caller-supplied-key" not in repr(sent.headers)
 
@@ -10934,6 +10934,29 @@ class TestGnaniBatchProxyRoute:
 
         assert (response.status_code, catch_all.called) == (503, False)
         assert "GNANI_API_KEY" in response.text
+
+    def test_upload_larger_than_any_gnani_job_is_refused_before_it_is_buffered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client: Final = _gnani_test_client(
+            monkeypatch, UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+        declared_bytes: Final = (GNANI_BATCH_MAX_REQUEST_SIZE_MB + 1) * 1024 * 1024
+        with respx.mock(assert_all_called=False) as upstream:
+            catch_all = upstream.route().mock(return_value=httpx.Response(201, json={}))
+
+            response = client.post(
+                "/gnani/stt/v3/batch/jobs",
+                content=GNANI_MULTIPART_BODY,
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={GNANI_BOUNDARY}",
+                    "Content-Length": str(declared_bytes),
+                    "Authorization": "Bearer sk-admin",
+                },
+            )
+
+        assert (response.status_code, catch_all.called) == (413, False)
+
 
 class _CountingCustomAuth:
     def __init__(self, only_accepts: str | None = None) -> None:
