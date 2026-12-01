@@ -2426,6 +2426,15 @@ async def azure_speech_proxy_route(
 
 
 GNANI_FORWARDED_REQUEST_HEADERS: Final = ("content-type", "accept")
+GNANI_REALTIME_API_PATH: Final = "/stt/v3/stream"
+
+
+def _gnani_batch_base_url(api_base: str) -> httpx.URL:
+    configured: Final = httpx.URL(api_base)
+    return configured.copy_with(
+        scheme="https" if configured.scheme == "wss" else configured.scheme,
+        path=configured.path.rstrip("/").removesuffix(GNANI_REALTIME_API_PATH) or "/",
+    )
 
 
 @router.api_route(
@@ -2498,9 +2507,12 @@ async def gnani_batch_proxy_route(
         custom_llm_provider=LlmProviders.GNANI.value
     )
     if gnani_credentials is None:
-        raise HTTPException(status_code=503, detail="Gnani is not configured, set GNANI_API_KEY on the proxy")
+        raise HTTPException(
+            status_code=503,
+            detail="Gnani is not configured, set GNANI_API_KEY or a gnani/ deployment with use_in_pass_through: true",
+        )
 
-    base_url: Final = httpx.URL(
+    base_url: Final = _gnani_batch_base_url(
         gnani_credentials.api_base or get_secret_str("GNANI_API_BASE") or GNANI_DEFAULT_API_BASE
     )
     target_url: Final = base_url.copy_with(
@@ -2520,6 +2532,7 @@ async def gnani_batch_proxy_route(
         custom_headers=upstream_headers,
         custom_llm_provider=LlmProviders.GNANI.value,
         upstream_headers_filter=lambda _forwarded: upstream_headers,
+        secret_header_names=frozenset({GNANI_API_KEY_HEADER.lower()}),
     )
     setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, raw_body)
     return await endpoint_func(request, fastapi_response, user_api_key_dict)

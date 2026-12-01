@@ -10793,6 +10793,15 @@ def _gnani_test_client(monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth |
     return TestClient(app)
 
 
+class _PreCallRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[Mapping[str, object], ...] = ()
+
+    def log_pre_api_call(self, model: object, messages: object, kwargs: Mapping[str, object]) -> None:
+        self.logged = (*self.logged, kwargs)
+
+
 class TestGnaniBatchProxyRoute:
     """Drives the real FastAPI route with respx standing in for the Gnani host only."""
 
@@ -10870,11 +10879,37 @@ class TestGnaniBatchProxyRoute:
         assert sent.headers["x-api-key-id"] == "server-gnani-key"
         assert (json.loads(sent.content) if sent.content else None) == body
 
-    def test_configured_api_base_with_a_path_prefix_is_kept(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_logging_callbacks_get_the_gnani_key_masked(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        recorder: Final = _PreCallRecorder()
+        monkeypatch.setattr(litellm, "input_callback", [recorder])
         client: Final = _gnani_test_client(
             monkeypatch, UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
         )
-        monkeypatch.setenv("GNANI_API_BASE", "https://gnani.example.internal/edge/")
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.get(f"{GNANI_BATCH_URL}/jobs").mock(return_value=httpx.Response(200, json={"data": []}))
+
+            response = client.get("/gnani/stt/v3/batch/jobs", headers={"Authorization": "Bearer sk-admin"})
+
+        logged: Final = json.dumps(recorder.logged, default=str)
+        assert response.status_code == 200, response.text
+        assert (bool(recorder.logged), "server-gnani-key" in logged) == (True, False)
+        assert '"X-API-Key-ID": "***REDACTED***"' in logged
+
+    @pytest.mark.parametrize(
+        "api_base",
+        [
+            "https://gnani.example.internal/edge/",
+            "wss://gnani.example.internal/edge",
+            "https://gnani.example.internal/edge/stt/v3/stream/",
+        ],
+    )
+    def test_configured_api_base_with_a_path_prefix_is_kept(
+        self, monkeypatch: pytest.MonkeyPatch, api_base: str
+    ) -> None:
+        client: Final = _gnani_test_client(
+            monkeypatch, UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+        monkeypatch.setenv("GNANI_API_BASE", api_base)
         with respx.mock(assert_all_called=True) as upstream:
             route = upstream.get("https://gnani.example.internal/edge/stt/v3/batch/jobs").mock(
                 return_value=httpx.Response(200, json={"data": []})
