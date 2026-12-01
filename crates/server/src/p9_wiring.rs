@@ -6,13 +6,14 @@ use std::sync::Arc;
 
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
-use litellm_api_http::admin::{mcp_settings, policies, prompts, sandbox, search_tools};
+use litellm_api_http::admin::{agents, mcp_settings, policies, prompts, sandbox, search_tools};
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::harness::{self, HarnessApi};
 use litellm_api_http::search::{self, SearchApi};
 use litellm_app::agents::{
-    AgentCallParts, AgentCaller, SnapshotAgentCredentials, SystemTeamSealer,
+    AgentCallParts, AgentCaller, AgentDeps, AgentService, AgentTimeouts, SnapshotAgentCredentials,
+    SystemTeamSealer,
 };
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::SnapshotHandle;
@@ -22,14 +23,16 @@ use litellm_app::inference::search::{
     SearchToolService,
 };
 use litellm_app::inference::{CredentialResolver, PipelineServices};
+use litellm_app::router::smart::Embedder;
 use litellm_app::sandbox::{
     HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
 };
+use litellm_app::subcall::{EmbedReply, SubCallError, SubCallParent, SubCallRunner};
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
-use litellm_infra_http::HttpClients;
-use litellm_infra_postgres::agents::PgAgentRepo;
+use litellm_infra_http::{HttpAgentOutbound, HttpClients};
+use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
@@ -477,4 +480,91 @@ where
         max_body_bytes: edge.max_body_bytes,
         tasks: services.tasks.clone(),
     })
+}
+
+/// The embedder of an instance without a data plane: the agent search by meaning needs the
+/// inference pipeline to embed with, which only an instance that serves it has, so it is refused
+/// here and the other agent routes work.
+struct NoPipelineEmbedder;
+
+impl Embedder for NoPipelineEmbedder {
+    fn embed<'a>(
+        &'a self,
+        _parent: &'a SubCallParent,
+        _model: &'a str,
+        _texts: Vec<String>,
+        _timeout: std::time::Duration,
+    ) -> BoxFuture<'a, Result<EmbedReply, SubCallError>> {
+        Box::pin(async { Err(SubCallError::Internal("no_data_plane")) })
+    }
+}
+
+/// What the agent management routes are assembled from.
+pub(crate) struct AgentsAdminParts<'a, S> {
+    pub(crate) pools: &'a PgPools,
+    pub(crate) http: &'a HttpClients,
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) identity: &'a Identity,
+    pub(crate) snapshot: &'a SnapshotHandle,
+    pub(crate) sealer: Arc<S>,
+    pub(crate) credentials: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    pub(crate) resolver: &'a Arc<Resolver>,
+}
+
+/// The agent management routes (`/admin/v1/agents`), behind the authentication of the identity
+/// side. The outbound calls reach a private network only where `[http] private_networks` says so,
+/// an organization's agent credentials are opened for that organization alone, and the search by
+/// meaning embeds through `embedder`.
+fn agents_admin_routes<S, E>(parts: AgentsAdminParts<'_, S>, embedder: E) -> Router
+where
+    S: ChunkSealer + 'static,
+    E: Embedder + 'static,
+{
+    let AgentsAdminParts {
+        pools,
+        http,
+        cfg,
+        identity,
+        snapshot,
+        sealer,
+        credentials,
+        resolver,
+    } = parts;
+    let service = AgentService::new(
+        AgentDeps {
+            repo: PgAgentRepo::new(pools, SystemTeamSealer::new(sealer, snapshot.clone())),
+            outbound: HttpAgentOutbound::new(Arc::new(http.clone()), cfg.http.private_networks()),
+            credentials: SnapshotAgentCredentials::new(
+                Arc::clone(credentials),
+                Arc::clone(resolver),
+                snapshot.clone(),
+            ),
+            embedder,
+            models: PgSearchModels::new(pools),
+            ids: UlidGen,
+        },
+        snapshot.clone(),
+        AgentTimeouts::default(),
+    );
+    agents::router(identity.admin_auth(), Arc::new(service), identity.edge())
+}
+
+/// The agent management routes of an instance that serves the data plane: the search by meaning
+/// embeds through the inference pipeline of the instance.
+pub(crate) fn agents_admin_with_pipeline<A, S>(
+    parts: AgentsAdminParts<'_, S>,
+    services: Arc<PipelineServices<A>>,
+) -> Router
+where
+    A: ApiAuthentication + 'static,
+    S: ChunkSealer + 'static,
+{
+    agents_admin_routes(parts, SubCallRunner::new(services))
+}
+
+/// The agent management routes of an instance without a data plane.
+pub(crate) fn agents_admin_without_pipeline<S: ChunkSealer + 'static>(
+    parts: AgentsAdminParts<'_, S>,
+) -> Router {
+    agents_admin_routes(parts, NoPipelineEmbedder)
 }

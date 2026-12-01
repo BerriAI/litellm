@@ -1723,8 +1723,11 @@ async fn probed_with_margin(
     let world = probe_world(case, Some(30), answer(Some((4, 1)))).await;
     insert_system_team(&world.rig).await;
     let mut content = price_content(Some((OLLAMA, "1", window)), None);
+    // The catalog names the model `ollama/llama3`; an override under that name overlays its rates and
+    // keeps its context window, which the bound needs. A bare `llama3` would be a second, new entry
+    // without any capability, found first and refused as unboundable.
     content["model_price_overrides"] = json!({
-        "llama3": { "input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002 }
+        "ollama/llama3": { "input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002 }
     });
     world.rig.publish_price_content(content).await;
     let job = world.job();

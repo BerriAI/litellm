@@ -6,15 +6,14 @@
 //! fixed code, the only caller text it can carry is the caller's own field path.
 
 use std::future::Future;
-use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use http::{HeaderValue, StatusCode, header};
 use litellm_app::auth::AuthError;
@@ -23,7 +22,7 @@ use litellm_app::guardrails::admin::{
     Actor, DriverInfo, GuardrailAdmin, GuardrailAdminError, GuardrailAdminRepo, GuardrailConfigRow,
     GuardrailPatch, MountScope, NewGuardrail, TrialOutcome,
 };
-use litellm_app::identity::api_auth::ApiAuthentication;
+use crate::admin::extract::AdminAuthority;
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, DeploymentId, GuardrailId, ModelGroupId, OrgId, ProjectId, TeamId,
 };
@@ -31,8 +30,6 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::admin::{data_page_reply, shape};
-use crate::auth::credentials;
-use crate::client_ip::{TrustedProxies, request_context};
 use crate::error::ErrorProtocol;
 use crate::inference::fail;
 use crate::ops::json_response;
@@ -40,12 +37,9 @@ use crate::ops::json_response;
 pub const MAX_BODY_BYTES: usize = 1_048_576;
 const PREFIX: &str = "/admin/v1";
 
-pub struct GuardrailsApi<A: ApiAuthentication, S> {
-    pub auth: Arc<A>,
+pub struct GuardrailsApi<A: AdminAuthority, S> {
+    pub auth: A,
     pub admin: Arc<GuardrailAdmin<S>>,
-    pub trusted_proxies: TrustedProxies,
-    pub identity_header_names: Vec<String>,
-    pub webhook_header_names: Vec<String>,
 }
 
 struct Call<S> {
@@ -152,21 +146,15 @@ pub(crate) fn admin_error(error: &GuardrailAdminError) -> Response {
 async fn run<A, S, F, Fut>(
     api: &GuardrailsApi<A, S>,
     req: Request,
-    route: &'static str,
     work: F,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     F: FnOnce(Call<S>) -> Fut,
     Fut: Future<Output = Reply>,
 {
     let (parts, body) = req.into_parts();
-    let edge = AdminEdge {
-        trusted_proxies: &api.trusted_proxies,
-        identity_header_names: &api.identity_header_names,
-        webhook_header_names: &api.webhook_header_names,
-    };
-    let actor = match authenticate(api.auth.as_ref(), edge, &parts, route).await {
+    let actor = match authenticate(&api.auth, &parts).await {
         Ok(actor) => actor,
         Err(response) => return *response,
     };
@@ -182,39 +170,14 @@ where
     }
 }
 
-pub(crate) struct AdminEdge<'a> {
-    pub(crate) trusted_proxies: &'a TrustedProxies,
-    pub(crate) identity_header_names: &'a [String],
-    pub(crate) webhook_header_names: &'a [String],
-}
-
-pub(crate) async fn authenticate<A>(
-    auth: &A,
-    edge: AdminEdge<'_>,
-    parts: &Parts,
-    route: &str,
-) -> Result<Actor, Box<Response>>
+pub(crate) async fn authenticate<A>(auth: &A, parts: &Parts) -> Result<Actor, Box<Response>>
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
 {
-    let refused = |error: AppError| Box::new(fail(&error, ErrorProtocol::OpenAi));
-    let creds = credentials(&parts.headers).map_err(|e| refused(e.into()))?;
-    let peer = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|connected| connected.0)
-        .ok_or_else(|| refused(AppError::Internal("the peer address is not available")))?;
-    let ctx = request_context(
-        parts,
-        peer,
-        edge.trusted_proxies,
-        route,
-        edge.identity_header_names,
-        edge.webhook_header_names,
-    );
-    auth.authenticate_admin(creds.as_ref(), &ctx)
+    auth.authenticate(parts)
         .await
-        .map_err(|e| refused(e.into()))
+        .map(|caller| caller.actor)
+        .map_err(|error| Box::new(error.into_response()))
 }
 
 pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Fault> {
@@ -568,10 +531,10 @@ async fn list_guardrails<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
-    run(&api, req, "/admin/v1/guardrails", |call| async move {
+    run(&api, req, |call| async move {
         let query = ListQuery::parse(&call.parts)?;
         let after = query
             .cursor
@@ -595,10 +558,10 @@ async fn create_guardrail<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
-    run(&api, req, "/admin/v1/guardrails", |call| async move {
+    run(&api, req, |call| async move {
         let key = call
             .parts
             .headers
@@ -632,10 +595,10 @@ async fn get_guardrail<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
-    run(&api, req, "/admin/v1/guardrails/{id}", |call| async move {
+    run(&api, req, |call| async move {
         let row = call
             .admin
             .get(&call.actor, parse_id::<GuardrailId>(&id)?)
@@ -651,10 +614,10 @@ async fn patch_guardrail<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
-    run(&api, req, "/admin/v1/guardrails/{id}", |call| async move {
+    run(&api, req, |call| async move {
         let id = parse_id::<GuardrailId>(&id)?;
         let version = if_match(&call.parts)?;
         let body: PatchBody = read_json(call.body).await?;
@@ -673,10 +636,10 @@ async fn delete_guardrail<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
-    run(&api, req, "/admin/v1/guardrails/{id}", |call| async move {
+    run(&api, req, |call| async move {
         call.admin
             .delete(&call.actor, parse_id::<GuardrailId>(&id)?)
             .await?;
@@ -692,13 +655,12 @@ async fn review_guardrail<A, S>(
     approve: bool,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/guardrails/{id}/review",
         |call| async move {
             let row = call
                 .admin
@@ -716,7 +678,7 @@ async fn approve_guardrail<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
     review_guardrail(api, id, req, true).await
@@ -728,7 +690,7 @@ async fn reject_guardrail<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
     review_guardrail(api, id, req, false).await
@@ -740,13 +702,12 @@ async fn get_mounts<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/guardrails/{id}/mounts",
         |call| async move {
             let scopes = call
                 .admin
@@ -764,13 +725,12 @@ async fn put_mounts<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/guardrails/{id}/mounts",
         |call| async move {
             let id = parse_id::<GuardrailId>(&id)?;
             let body: MountBody = read_json(call.body).await?;
@@ -791,10 +751,10 @@ async fn trial_guardrail<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
-    run(&api, req, "/admin/v1/guardrails/test", |call| async move {
+    run(&api, req, |call| async move {
         let body: TrialBody = read_json(call.body).await?;
         let outcome = call
             .admin
@@ -811,13 +771,12 @@ where
 
 async fn list_drivers<A, S>(State(api): State<Arc<GuardrailsApi<A, S>>>, req: Request) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/guardrail-drivers",
         |call| async move {
             Ok(json_response(
                 StatusCode::OK,
@@ -833,7 +792,7 @@ where
 
 pub fn router<A, S>(api: GuardrailsApi<A, S>) -> Router
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
     let p = |path: &str| format!("{PREFIX}{path}");

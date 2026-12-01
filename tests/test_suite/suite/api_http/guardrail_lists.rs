@@ -12,7 +12,6 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
-use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::guardrail_lists::{GuardrailListsApi, router};
 use litellm_app::SystemClock;
 use litellm_app::UlidGen;
@@ -130,6 +129,7 @@ impl Site {
         let a = TenantFixture::insert_org_team_key(&pool).await.unwrap();
         let b = TenantFixture::insert_org_team_key(&pool).await.unwrap();
         let tokens = BTreeMap::from([
+            (super::NOBODY.to_owned(), super::nobody()),
             (
                 PLATFORM.to_owned(),
                 actor(Role::PlatformAdmin, RoleScope::Platform),
@@ -152,19 +152,13 @@ impl Site {
             ),
         ]);
         let app = router(GuardrailListsApi {
-            auth: Arc::new(TokenAuth(tokens)),
+            auth: super::admin_auth(TokenAuth(tokens.clone()), &tokens),
             lists: Arc::new(ContentFilterLists::new(
                 PgContentFilterLists::new(&pools),
                 Arc::new(BuiltinCatalog),
                 Arc::new(UlidGen),
             )),
             usage: Arc::new(GuardrailUsage::new(PgGuardrailUsage::new(&pools))),
-            trusted_proxies: TrustedProxies {
-                cidrs: Vec::new(),
-                xff_hops: 1,
-            },
-            identity_header_names: Vec::new(),
-            webhook_header_names: Vec::new(),
         });
         Site {
             _db: db,
@@ -761,6 +755,30 @@ async fn recorded_verdicts_reach_the_usage_api_through_the_consumer() {
         .unwrap();
         assert_eq!(stored.sources, vec!["org".to_owned(), "key".to_owned()]);
         assert_eq!(stored.units, json!({ "text_units": 3 }));
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() {
+    bounded(async {
+        let site = Site::open("cfl_session_rules").await;
+        super::assert_session_rules(
+            &site.app,
+            super::SessionRules {
+                read: "/admin/v1/content-filter-lists",
+                write: "/admin/v1/content-filter-lists",
+                body: json!({ "owner_org": null, "kind": "blocked_words",
+                              "name": "by-session", "content": WORDS }),
+                reader: PLATFORM,
+                writer: PLATFORM,
+                nobody: super::NOBODY,
+                accepted: &[StatusCode::CREATED],
+            },
+        )
+        .await;
         site.close().await;
     })
     .await;

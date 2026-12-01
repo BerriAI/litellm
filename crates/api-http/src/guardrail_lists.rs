@@ -24,27 +24,23 @@ use litellm_app::guardrails::usage::{
     GuardrailUsage, GuardrailUsageRepo, ResultLogCursor, ResultLogFilter, ResultLogRow,
     UsageBucket, UsageDayBucket, UsageTotals, UsageWindow, usage_window,
 };
-use litellm_app::identity::api_auth::ApiAuthentication;
+use crate::admin::extract::AdminAuthority;
 use litellm_domain::ids::{ContentFilterListId, GuardrailId, OrgId, RequestId};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::admin::{data_page_reply, data_reply, shape};
-use crate::client_ip::TrustedProxies;
 use crate::guardrails::{
-    AdminEdge, Fault, ListQuery, Reply, authenticate, bad_request, parse_id, read_json,
+    Fault, ListQuery, Reply, authenticate, bad_request, parse_id, read_json,
 };
 use crate::ops::json_response;
 
 const PREFIX: &str = "/admin/v1";
 
-pub struct GuardrailListsApi<A: ApiAuthentication, L, U> {
-    pub auth: Arc<A>,
+pub struct GuardrailListsApi<A: AdminAuthority, L, U> {
+    pub auth: A,
     pub lists: Arc<ContentFilterLists<L>>,
     pub usage: Arc<GuardrailUsage<U>>,
-    pub trusted_proxies: TrustedProxies,
-    pub identity_header_names: Vec<String>,
-    pub webhook_header_names: Vec<String>,
 }
 
 struct Call<L, U> {
@@ -58,21 +54,15 @@ struct Call<L, U> {
 async fn run<A, L, U, F, Fut>(
     api: &GuardrailListsApi<A, L, U>,
     req: Request,
-    route: &'static str,
     work: F,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     F: FnOnce(Call<L, U>) -> Fut,
     Fut: Future<Output = Reply>,
 {
     let (parts, body) = req.into_parts();
-    let edge = AdminEdge {
-        trusted_proxies: &api.trusted_proxies,
-        identity_header_names: &api.identity_header_names,
-        webhook_header_names: &api.webhook_header_names,
-    };
-    let actor = match authenticate(api.auth.as_ref(), edge, &parts, route).await {
+    let actor = match authenticate(&api.auth, &parts).await {
         Ok(actor) => actor,
         Err(response) => return *response,
     };
@@ -151,14 +141,13 @@ async fn list_lists<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/content-filter-lists",
         |call| async move {
             let query = ListQuery::parse(&call.parts)?;
             let after = query
@@ -184,14 +173,13 @@ async fn create_list<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/content-filter-lists",
         |call| async move {
             let body: CreateBody = read_json(call.body).await?;
             let owner = body
@@ -221,14 +209,13 @@ async fn validate_list<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/content-filter-lists/validate",
         |call| async move {
             let body: ValidateBody = read_json(call.body).await?;
             let verdict =
@@ -246,14 +233,13 @@ async fn get_list<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/content-filter-lists/{id}",
         |call| async move {
             let id = parse_id::<ContentFilterListId>(&id)?;
             let row = call.lists.get(&call.actor, id).await?;
@@ -269,14 +255,13 @@ async fn delete_list<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/content-filter-lists/{id}",
         |call| async move {
             let id = parse_id::<ContentFilterListId>(&id)?;
             call.lists.delete(&call.actor, id).await?;
@@ -311,14 +296,13 @@ async fn builtin_categories<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/content-filter-lists/builtin/categories",
         |call| async move { Ok(names_json(&call.lists.builtin_categories(&call.actor)?)) },
     )
     .await
@@ -330,14 +314,13 @@ async fn builtin_category<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/content-filter-lists/builtin/categories/{name}",
         |call| async move {
             let content = call.lists.builtin_category(&call.actor, &name)?;
             Ok(file_json(&name, content))
@@ -351,14 +334,13 @@ async fn builtin_templates<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/content-filter-lists/builtin/templates",
         |call| async move { Ok(names_json(&call.lists.builtin_templates(&call.actor)?)) },
     )
     .await
@@ -370,14 +352,13 @@ async fn builtin_template<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/content-filter-lists/builtin/templates/{name}",
         |call| async move {
             let content = call.lists.builtin_template(&call.actor, &name)?;
             Ok(file_json(&name, content))
@@ -391,14 +372,13 @@ async fn builtin_airlines<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/content-filter-lists/builtin/major-airlines",
         |call| async move {
             let content = call.lists.major_airlines(&call.actor)?;
             Ok(file_json("major_airlines", content))
@@ -524,14 +504,13 @@ async fn usage_overview<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/guardrail-usage/overview",
         |call| async move {
             let window = UsageQuery::parse(&call.parts)?.window()?;
             let buckets = call.usage.overview(&call.actor, window).await?;
@@ -550,14 +529,13 @@ async fn usage_detail<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/guardrail-usage/{id}",
         |call| async move {
             let id = parse_id::<GuardrailId>(&id)?;
             let window = UsageQuery::parse(&call.parts)?.window()?;
@@ -579,14 +557,13 @@ async fn usage_logs<A, L, U>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
     run(
         &api,
         req,
-        "/admin/v1/guardrail-usage/logs",
         |call| async move {
             let query = UsageQuery::parse(&call.parts)?;
             let window = query.window()?;
@@ -613,7 +590,7 @@ where
 
 pub fn router<A, L, U>(api: GuardrailListsApi<A, L, U>) -> Router
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {

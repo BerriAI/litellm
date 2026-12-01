@@ -3,7 +3,8 @@
 
 use http::{Method, StatusCode};
 use litellm_domain::authz::Role;
-use litellm_domain::ids::{OrgId, TeamId};
+use litellm_domain::identity::provider::ProviderKind;
+use litellm_domain::ids::{IdentityProviderId, OrgId, TeamId};
 use litellm_ports::tenancy::{NewMembership, NewOrg, NewTeam};
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -11,7 +12,6 @@ use ulid::Ulid;
 use super::admin_identity::{AdminRig, Browser, code};
 use super::{PASSWORD, Req, body_json};
 use crate::support::bounded;
-use crate::support::license_kit::Condition;
 
 fn idem() -> String {
     Ulid::new().to_string()
@@ -329,10 +329,13 @@ async fn scim_token_plaintext_is_in_the_creating_response_only() {
     bounded(async {
         let rig = AdminRig::new("admin_scim_plaintext_once").await;
         rig.bootstrap().await;
-        // A SCIM provider can only be created under a license; a lapsed one then refuses its tokens.
-        rig.base.grant(&["scim"]).await;
-        let provider = scim_provider(&rig, None, "plaintext-directory").await;
-        rig.base.condition(Condition::Lapsed, &["scim"]).await;
+        // A provider that exists while the deployment holds no SCIM license (a license that lapsed
+        // after the provider was made): the repository writes it past the gate, as the gate only
+        // guards the management write.
+        let provider = IdentityProviderId::new(Ulid::new());
+        rig.base
+            .provider(provider, None, ProviderKind::Scim, json!({}))
+            .await;
         let tokens = format!("/admin/v1/identity-providers/{provider}/scim-tokens");
 
         let unlicensed = rig

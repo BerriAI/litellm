@@ -170,7 +170,7 @@ use crate::config::{
 };
 use crate::console_assets;
 use crate::hot_reload::ConfigWatcher;
-use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
+use crate::identity_wiring::{self, Api, Identity, IdentityParts, PgGate};
 use crate::mcp_gateway;
 use crate::mcp_wiring;
 use crate::models_wiring;
@@ -798,7 +798,6 @@ async fn start(
             service: Arc::clone(service),
         }));
     }
-    let auth_headers = identity.auth_headers();
     let p8 = p8_wiring::build(
         P8Parts {
             cfg,
@@ -807,11 +806,9 @@ async fn start(
             keys: &keys,
             snapshot: &snapshot,
             gate: identity.gate.clone(),
-            api: Arc::clone(&identity.api),
+            admin_auth: identity.admin_auth(),
             metrics: Arc::clone(&metrics),
             instance,
-            identity_headers: auth_headers.identity(),
-            webhook_headers: auth_headers.webhook(),
             openai_bill_key: secrets.openai_bill_key.clone(),
         },
         p8_core,
@@ -845,6 +842,7 @@ async fn start(
     let ops_keys = keys.clone();
     let ops_sealer = Arc::clone(&team_sealer);
     let model_registry = Arc::clone(&providers.registry);
+    let agents_sealer = Arc::clone(&team_sealer);
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
@@ -873,6 +871,8 @@ async fn start(
                 harness,
                 p8: &p8,
                 request_log: request_log.clone(),
+                identity: &identity,
+                credential_service: &credential_service,
             })?;
             life.inference = Some(inference.shutdown_handles());
             inference.surface.load_routes().await.map_err(fail(
@@ -919,6 +919,19 @@ async fn start(
         None => None,
     };
     p8.start(role, life.tasks()).await;
+    // An instance without a data plane serves the agent routes with the search by meaning refused.
+    let agents_admin = serving.is_none().then(|| {
+        p9_wiring::agents_admin_without_pipeline(p9_wiring::AgentsAdminParts {
+            pools: &pools,
+            http: &boot.http,
+            cfg,
+            identity: &identity,
+            snapshot: &snapshot,
+            sealer: Arc::clone(&agents_sealer),
+            credentials: &credential_service,
+            resolver: &secrets.resolver,
+        })
+    });
     let admin_routes = p9_wiring::admin_routes(p9_wiring::AdminParts {
         identity: &identity,
         pools: &pools,
@@ -1016,7 +1029,8 @@ async fn start(
                 }))
                 .merge(ops_routes)
                 .merge(request_log_routes)
-                .merge(model_routes),
+                .merge(model_routes)
+                .merge(agents_admin.unwrap_or_default()),
         )
         .await?,
     );
@@ -1057,6 +1071,8 @@ struct Inference {
     surface: Surface,
     a2a: Option<Router>,
     harness: Option<Router>,
+    /// The agent management routes; the search by meaning embeds through this pipeline.
+    agents_admin: Router,
     /// `POST /v1/guardrails/{name}/apply`.
     apply: axum::Router,
 }
@@ -1106,6 +1122,8 @@ struct InferenceParts<'a> {
     harness: Option<Arc<p9_wiring::PgSessionService>>,
     p8: &'a P8,
     request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
+    identity: &'a Identity,
+    credential_service: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
 }
 
 /// The sealer of team data keys over the PostgreSQL key store.
@@ -1355,6 +1373,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         harness,
         p8,
         request_log,
+        identity,
+        credential_service,
     } = parts;
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -1596,6 +1616,19 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         router
     });
     let harness = harness.map(|service| p9_wiring::harness_routes(service, &services, &edge));
+    let agents_admin = p9_wiring::agents_admin_with_pipeline(
+        p9_wiring::AgentsAdminParts {
+            pools,
+            http: &boot.http,
+            cfg,
+            identity,
+            snapshot: &services.snapshot,
+            sealer: Arc::clone(&team_sealer),
+            credentials: credential_service,
+            resolver: &secrets.resolver,
+        },
+        Arc::clone(&services),
+    );
     let surface = p4_wiring::surface(
         &services,
         SurfaceParts {
@@ -1623,6 +1656,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         surface,
         a2a,
         harness,
+        agents_admin,
         apply,
     })
 }
@@ -2592,6 +2626,7 @@ async fn http_listen(
             surface,
             a2a,
             harness,
+            agents_admin,
             apply,
             mcp,
             ..
@@ -2610,10 +2645,12 @@ async fn http_listen(
                 Some(mcp) => mcp.merge(inference),
                 None => inference,
             };
-            apply.merge(surface.attach(match search {
-                Some(search) => search.merge(inference),
-                None => inference,
-            }))
+            apply
+                .merge(surface.attach(match search {
+                    Some(search) => search.merge(inference),
+                    None => inference,
+                }))
+                .merge(agents_admin)
         }
         None => Router::new(),
     };

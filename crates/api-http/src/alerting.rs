@@ -6,14 +6,13 @@
 //! fixed code and message, the only caller text it can carry is the caller's own field path.
 
 use std::future::Future;
-use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -25,7 +24,7 @@ use litellm_app::alerting::{
 };
 use litellm_app::auth::AuthError;
 use litellm_app::error::AppError;
-use litellm_app::identity::api_auth::ApiAuthentication;
+use crate::admin::extract::AdminAuthority;
 use litellm_app::integrations::Actor;
 use litellm_domain::alerting::{AlertPattern, AlertRoute, AlertType, Level, RouteScope};
 use litellm_domain::ids::{ChannelId, CredentialId, OrgId, TeamId};
@@ -34,8 +33,6 @@ use serde_json::{Value, json};
 use ulid::Ulid;
 
 use crate::admin::{data_reply, shape};
-use crate::auth::credentials;
-use crate::client_ip::{TrustedProxies, request_context};
 use crate::error::ErrorProtocol;
 use crate::inference::fail;
 use crate::ops::json_response;
@@ -44,12 +41,9 @@ use crate::ops::json_response;
 pub const MAX_BODY_BYTES: usize = 262_144;
 const PREFIX: &str = "/admin/v1";
 
-pub struct AlertingApi<A: ApiAuthentication> {
-    pub auth: Arc<A>,
+pub struct AlertingApi<A: AdminAuthority> {
+    pub auth: A,
     pub admin: Arc<AlertAdmin>,
-    pub trusted_proxies: TrustedProxies,
-    pub identity_header_names: Vec<String>,
-    pub webhook_header_names: Vec<String>,
 }
 
 struct Call {
@@ -138,16 +132,15 @@ fn admin_error(error: &AlertAdminError) -> Response {
 async fn run<A, F, Fut>(
     api: &AlertingApi<A>,
     req: Request,
-    route: &'static str,
     work: F,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Reply>,
 {
     let (parts, body) = req.into_parts();
-    let actor = match authenticate(api, &parts, route).await {
+    let actor = match authenticate(api, &parts).await {
         Ok(actor) => actor,
         Err(response) => return *response,
     };
@@ -166,30 +159,15 @@ where
 async fn authenticate<A>(
     api: &AlertingApi<A>,
     parts: &Parts,
-    route: &str,
 ) -> Result<Actor, Box<Response>>
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
 {
-    let refused = |error: AppError| Box::new(fail(&error, ErrorProtocol::OpenAi));
-    let creds = credentials(&parts.headers).map_err(|e| refused(e.into()))?;
-    let peer = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|connected| connected.0)
-        .ok_or_else(|| refused(AppError::Internal("the peer address is not available")))?;
-    let ctx = request_context(
-        parts,
-        peer,
-        &api.trusted_proxies,
-        route,
-        &api.identity_header_names,
-        &api.webhook_header_names,
-    );
     api.auth
-        .authenticate_admin(creds.as_ref(), &ctx)
+        .authenticate(parts)
         .await
-        .map_err(|e| refused(e.into()))
+        .map(|caller| caller.actor)
+        .map_err(|error| Box::new(error.into_response()))
 }
 
 async fn read_json<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Fault> {
@@ -514,22 +492,22 @@ fn data(items: Vec<Value>) -> Response {
     json_response(StatusCode::OK, &data_reply(items))
 }
 
-async fn list_channels<A: ApiAuthentication + 'static>(
+async fn list_channels<A: AdminAuthority>(
     State(api): State<Api<A>>,
     req: Request,
 ) -> Response {
-    run(&api, req, "/admin/v1/alert-channels", |call| async move {
+    run(&api, req, |call| async move {
         let rows = call.admin.channels(&call.actor).await?;
         Ok(data(rows.iter().map(channel_json).collect()))
     })
     .await
 }
 
-async fn create_channel<A: ApiAuthentication + 'static>(
+async fn create_channel<A: AdminAuthority>(
     State(api): State<Api<A>>,
     req: Request,
 ) -> Response {
-    run(&api, req, "/admin/v1/alert-channels", |call| async move {
+    run(&api, req, |call| async move {
         let body: ChannelBody = read_json(call.body).await?;
         let kind = ChannelKind::resolve(&body.kind).ok_or_else(bad_request)?;
         let row = call
@@ -549,7 +527,7 @@ async fn create_channel<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn get_channel<A: ApiAuthentication + 'static>(
+async fn get_channel<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(id): Path<String>,
     req: Request,
@@ -557,7 +535,6 @@ async fn get_channel<A: ApiAuthentication + 'static>(
     run(
         &api,
         req,
-        "/admin/v1/alert-channels/{id}",
         |call| async move {
             let row = call.admin.channel(&call.actor, parse_id(&id)?).await?;
             Ok(json_response(StatusCode::OK, &channel_json(&row)))
@@ -566,7 +543,7 @@ async fn get_channel<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn patch_channel<A: ApiAuthentication + 'static>(
+async fn patch_channel<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(id): Path<String>,
     req: Request,
@@ -574,7 +551,6 @@ async fn patch_channel<A: ApiAuthentication + 'static>(
     run(
         &api,
         req,
-        "/admin/v1/alert-channels/{id}",
         |call| async move {
             let id: ChannelId = parse_id(&id)?;
             let body: ChannelPatchBody = read_json(call.body).await?;
@@ -596,7 +572,7 @@ async fn patch_channel<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn delete_channel<A: ApiAuthentication + 'static>(
+async fn delete_channel<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(id): Path<String>,
     req: Request,
@@ -604,7 +580,6 @@ async fn delete_channel<A: ApiAuthentication + 'static>(
     run(
         &api,
         req,
-        "/admin/v1/alert-channels/{id}",
         |call| async move {
             call.admin
                 .delete_channel(&call.actor, parse_id(&id)?)
@@ -615,7 +590,7 @@ async fn delete_channel<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn test_channel<A: ApiAuthentication + 'static>(
+async fn test_channel<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(id): Path<String>,
     req: Request,
@@ -623,7 +598,6 @@ async fn test_channel<A: ApiAuthentication + 'static>(
     run(
         &api,
         req,
-        "/admin/v1/alert-channels/{id}/test",
         |call| async move {
             let result = call.admin.test_channel(&call.actor, parse_id(&id)?).await?;
             Ok(json_response(
@@ -638,22 +612,22 @@ async fn test_channel<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn list_routes<A: ApiAuthentication + 'static>(
+async fn list_routes<A: AdminAuthority>(
     State(api): State<Api<A>>,
     req: Request,
 ) -> Response {
-    run(&api, req, "/admin/v1/alert-routes", |call| async move {
+    run(&api, req, |call| async move {
         let rows = call.admin.routes(&call.actor).await?;
         Ok(data(rows.iter().map(route_json).collect()))
     })
     .await
 }
 
-async fn create_route<A: ApiAuthentication + 'static>(
+async fn create_route<A: AdminAuthority>(
     State(api): State<Api<A>>,
     req: Request,
 ) -> Response {
-    run(&api, req, "/admin/v1/alert-routes", |call| async move {
+    run(&api, req, |call| async move {
         let body: RouteBody = read_json(call.body).await?;
         let route = AlertRoute {
             pattern: pattern_of(&body.alert_type)?,
@@ -670,7 +644,7 @@ async fn create_route<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn delete_route<A: ApiAuthentication + 'static>(
+async fn delete_route<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(id): Path<String>,
     req: Request,
@@ -678,7 +652,6 @@ async fn delete_route<A: ApiAuthentication + 'static>(
     run(
         &api,
         req,
-        "/admin/v1/alert-routes/{id}",
         |call| async move {
             call.admin
                 .delete_route(&call.actor, parse_ulid(&id)?)
@@ -689,22 +662,22 @@ async fn delete_route<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn list_silences<A: ApiAuthentication + 'static>(
+async fn list_silences<A: AdminAuthority>(
     State(api): State<Api<A>>,
     req: Request,
 ) -> Response {
-    run(&api, req, "/admin/v1/alert-silences", |call| async move {
+    run(&api, req, |call| async move {
         let rows = call.admin.silences(&call.actor).await?;
         Ok(data(rows.iter().map(silence_json).collect()))
     })
     .await
 }
 
-async fn create_silence<A: ApiAuthentication + 'static>(
+async fn create_silence<A: AdminAuthority>(
     State(api): State<Api<A>>,
     req: Request,
 ) -> Response {
-    run(&api, req, "/admin/v1/alert-silences", |call| async move {
+    run(&api, req, |call| async move {
         let body: SilenceBody = read_json(call.body).await?;
         let stored = call
             .admin
@@ -725,7 +698,7 @@ async fn create_silence<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn delete_silence<A: ApiAuthentication + 'static>(
+async fn delete_silence<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(id): Path<String>,
     req: Request,
@@ -733,7 +706,6 @@ async fn delete_silence<A: ApiAuthentication + 'static>(
     run(
         &api,
         req,
-        "/admin/v1/alert-silences/{id}",
         |call| async move {
             call.admin
                 .delete_silence(&call.actor, parse_ulid(&id)?)
@@ -744,11 +716,11 @@ async fn delete_silence<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn alert_history<A: ApiAuthentication + 'static>(
+async fn alert_history<A: AdminAuthority>(
     State(api): State<Api<A>>,
     req: Request,
 ) -> Response {
-    run(&api, req, "/admin/v1/alerts", |call| async move {
+    run(&api, req, |call| async move {
         let query = Query::parse(&call.parts)?;
         let rows = call.admin.history(&call.actor, query.limit).await?;
         Ok(data(rows.iter().map(history_json).collect()))
@@ -756,18 +728,18 @@ async fn alert_history<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn list_detectors<A: ApiAuthentication + 'static>(
+async fn list_detectors<A: AdminAuthority>(
     State(api): State<Api<A>>,
     req: Request,
 ) -> Response {
-    run(&api, req, "/admin/v1/alert-detectors", |call| async move {
+    run(&api, req, |call| async move {
         let rows = call.admin.detector_settings(&call.actor).await?;
         Ok(data(rows.iter().map(detector_json).collect()))
     })
     .await
 }
 
-async fn patch_detector<A: ApiAuthentication + 'static>(
+async fn patch_detector<A: AdminAuthority>(
     State(api): State<Api<A>>,
     Path(name): Path<String>,
     req: Request,
@@ -775,7 +747,6 @@ async fn patch_detector<A: ApiAuthentication + 'static>(
     run(
         &api,
         req,
-        "/admin/v1/alert-detectors/{name}",
         |call| async move {
             let body: DetectorBody = read_json(call.body).await?;
             let setting = call
@@ -788,14 +759,13 @@ async fn patch_detector<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn list_email_events<A: ApiAuthentication + 'static>(
+async fn list_email_events<A: AdminAuthority>(
     State(api): State<Api<A>>,
     req: Request,
 ) -> Response {
     run(
         &api,
         req,
-        "/admin/v1/email-event-settings",
         |call| async move {
             let query = Query::parse(&call.parts)?;
             let rows = call
@@ -808,14 +778,13 @@ async fn list_email_events<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn patch_email_event<A: ApiAuthentication + 'static>(
+async fn patch_email_event<A: AdminAuthority>(
     State(api): State<Api<A>>,
     req: Request,
 ) -> Response {
     run(
         &api,
         req,
-        "/admin/v1/email-event-settings",
         |call| async move {
             let body: EmailEventBody = read_json(call.body).await?;
             let row = call
@@ -834,14 +803,13 @@ async fn patch_email_event<A: ApiAuthentication + 'static>(
     .await
 }
 
-async fn reset_email_events<A: ApiAuthentication + 'static>(
+async fn reset_email_events<A: AdminAuthority>(
     State(api): State<Api<A>>,
     req: Request,
 ) -> Response {
     run(
         &api,
         req,
-        "/admin/v1/email-event-settings/reset",
         |call| async move {
             let body: ResetBody = read_json(call.body).await?;
             call.admin
@@ -855,7 +823,7 @@ async fn reset_email_events<A: ApiAuthentication + 'static>(
 
 pub fn router<A>(api: AlertingApi<A>) -> Router
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
 {
     let p = |path: &str| format!("{PREFIX}{path}");
     Router::new()

@@ -383,7 +383,9 @@ mod gate {
             .filter(|line| line.starts_with('|'))
             .collect();
         let bridges = floor.terms.iter().find(|(n, _)| *n == "bridges").unwrap().1;
-        assert_eq!(bridges, region.len() as u64 - 20 + 144);
+        // ADR 010: one sample per lossy row (the table lines but the 10 headers and separators), and 2
+        // successes per (bridge, stream mode) over the 18 bridges and 2 modes.
+        assert_eq!(bridges, region.len() as u64 - 20 + 2 * 2 * 18);
         assert_eq!(
             floor
                 .terms

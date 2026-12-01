@@ -14,7 +14,6 @@ use axum::http::{Request, StatusCode, header};
 use futures_util::future::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
 use litellm_api_http::alerting::{AlertingApi, router};
-use litellm_api_http::client_ip::TrustedProxies;
 use litellm_app::UlidGen;
 use litellm_app::alerting::{AlertAdmin, AlertAdminParts, ChannelTester};
 use litellm_app::auth::{ApiCredentials, AuthError, Credentials, Principal, RequestContext};
@@ -146,6 +145,7 @@ impl Site {
             ids: Arc::new(UlidGen),
         });
         let tokens = BTreeMap::from([
+            (super::NOBODY.to_owned(), super::nobody()),
             (
                 PLATFORM.to_owned(),
                 actor(Role::PlatformAdmin, RoleScope::Platform),
@@ -154,14 +154,8 @@ impl Site {
             (ORG_B.to_owned(), actor(Role::OrgAdmin, RoleScope::Org(b))),
         ]);
         let app = router(AlertingApi {
-            auth: Arc::new(TokenAuth(tokens)),
+            auth: super::admin_auth(TokenAuth(tokens.clone()), &tokens),
             admin: Arc::new(admin),
-            trusted_proxies: TrustedProxies {
-                cidrs: Vec::new(),
-                xff_hops: 1,
-            },
-            identity_header_names: Vec::new(),
-            webhook_header_names: Vec::new(),
         });
         Site {
             w,
@@ -749,6 +743,30 @@ async fn channel_patch_revalidates_and_stays_in_its_owner_scope() {
             false,
             "another tenant changed nothing"
         );
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() {
+    bounded(async {
+        let s = Site::open("alerting_api_session_rules").await;
+        super::assert_session_rules(
+            &s.app,
+            super::SessionRules {
+                read: "/admin/v1/alert-channels",
+                write: "/admin/v1/alert-channels",
+                body: json!({ "kind": "slack", "owner_org": null,
+                              "config": { "webhook": "credential" } }),
+                reader: PLATFORM,
+                writer: PLATFORM,
+                nobody: super::NOBODY,
+                accepted: &[StatusCode::CREATED],
+            },
+        )
+        .await;
         s.close().await;
     })
     .await;

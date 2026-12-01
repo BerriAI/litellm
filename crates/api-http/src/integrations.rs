@@ -7,13 +7,12 @@
 //! fixed code and message, the only caller text it can carry is the caller's own field path.
 
 use std::future::Future;
-use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -21,7 +20,7 @@ use http::{HeaderValue, StatusCode, header};
 use jiff::Timestamp;
 use litellm_app::auth::AuthError;
 use litellm_app::error::AppError;
-use litellm_app::identity::api_auth::ApiAuthentication;
+use crate::admin::extract::AdminAuthority;
 use litellm_app::integrations::{
     Actor, AdminError, AdminStore, Consent, CursorState, DLQ_PAGE_MAX, ExportCursor, ExportRun,
     IntegrationAdmin, IntegrationPatch, IntegrationRecord, IntegrationStatus, KindInfo,
@@ -37,8 +36,6 @@ use serde_json::{Value, json};
 use ulid::Ulid;
 
 use crate::admin::{data_page_reply, data_reply, shape};
-use crate::auth::credentials;
-use crate::client_ip::{TrustedProxies, request_context};
 use crate::error::ErrorProtocol;
 use crate::inference::fail;
 use crate::ops::json_response;
@@ -48,12 +45,9 @@ pub const MAX_BODY_BYTES: usize = 1_048_576;
 const PREFIX: &str = "/admin/v1";
 
 /// What the routes need besides the use cases.
-pub struct IntegrationsApi<A: ApiAuthentication, S> {
-    pub auth: Arc<A>,
+pub struct IntegrationsApi<A: AdminAuthority, S> {
+    pub auth: A,
     pub admin: Arc<IntegrationAdmin<S>>,
-    pub trusted_proxies: TrustedProxies,
-    pub identity_header_names: Vec<String>,
-    pub webhook_header_names: Vec<String>,
 }
 
 /// Everything a handler works with once the caller is authenticated.
@@ -165,16 +159,15 @@ fn admin_error(error: &AdminError) -> Response {
 async fn run<A, S, F, Fut>(
     api: &IntegrationsApi<A, S>,
     req: Request,
-    route: &'static str,
     work: F,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     F: FnOnce(Call<S>) -> Fut,
     Fut: Future<Output = Reply>,
 {
     let (parts, body) = req.into_parts();
-    let actor = match authenticate(api, &parts, route).await {
+    let actor = match authenticate(api, &parts).await {
         Ok(actor) => actor,
         Err(response) => return *response,
     };
@@ -193,30 +186,15 @@ where
 async fn authenticate<A, S>(
     api: &IntegrationsApi<A, S>,
     parts: &Parts,
-    route: &str,
 ) -> Result<Actor, Box<Response>>
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
 {
-    let refused = |error: AppError| Box::new(fail(&error, ErrorProtocol::OpenAi));
-    let creds = credentials(&parts.headers).map_err(|e| refused(e.into()))?;
-    let peer = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|connected| connected.0)
-        .ok_or_else(|| refused(AppError::Internal("the peer address is not available")))?;
-    let ctx = request_context(
-        parts,
-        peer,
-        &api.trusted_proxies,
-        route,
-        &api.identity_header_names,
-        &api.webhook_header_names,
-    );
     api.auth
-        .authenticate_admin(creds.as_ref(), &ctx)
+        .authenticate(parts)
         .await
-        .map_err(|e| refused(e.into()))
+        .map(|caller| caller.actor)
+        .map_err(|error| Box::new(error.into_response()))
 }
 
 async fn read_json<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Fault> {
@@ -546,10 +524,10 @@ type Api<A, S> = Arc<IntegrationsApi<A, S>>;
 
 async fn list_integrations<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integrations", |call| async move {
+    run(&api, req, |call| async move {
         let query = ListQuery::parse(&call.parts)?;
         let after = query
             .cursor
@@ -570,10 +548,10 @@ where
 
 async fn create_integration<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integrations", |call| async move {
+    run(&api, req, |call| async move {
         let key = header_text(&call.parts, "idempotency-key").map(str::to_owned);
         let body: CreateBody = read_json(call.body).await?;
         let created = call
@@ -615,13 +593,12 @@ async fn get_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/integrations/{id}",
         |call| async move {
             let rec = call.admin.get(&call.actor, parse_id(&id)?).await?;
             Ok(record_response(StatusCode::OK, &rec))
@@ -636,13 +613,12 @@ async fn patch_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/integrations/{id}",
         |call| async move {
             let id: IntegrationId = parse_id(&id)?;
             let version = if_match(&call.parts)?;
@@ -675,13 +651,12 @@ async fn delete_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/integrations/{id}",
         |call| async move {
             call.admin.delete(&call.actor, parse_id(&id)?).await?;
             Ok(StatusCode::NO_CONTENT.into_response())
@@ -696,13 +671,12 @@ async fn test_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/integrations/{id}/test",
         |call| async move {
             let summary = call.admin.test(&call.actor, parse_id(&id)?).await?;
             let (delivered, phase) = match summary.verdict {
@@ -730,13 +704,12 @@ async fn integration_status<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/integrations/{id}/status",
         |call| async move {
             let status = call.admin.status(&call.actor, parse_id(&id)?).await?;
             Ok(json_response(StatusCode::OK, &status_json(&status)))
@@ -751,13 +724,12 @@ async fn pause_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/integrations/{id}/pause",
         |call| async move {
             let rec = call.admin.pause(&call.actor, parse_id(&id)?).await?;
             Ok(record_response(StatusCode::OK, &rec))
@@ -772,13 +744,12 @@ async fn resume_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/integrations/{id}/resume",
         |call| async move {
             let rec = call.admin.resume(&call.actor, parse_id(&id)?).await?;
             Ok(record_response(StatusCode::OK, &rec))
@@ -793,13 +764,12 @@ async fn rewind_integration<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/integrations/{id}/rewind",
         |call| async move {
             let id: IntegrationId = parse_id(&id)?;
             let body: RewindBody = read_json(call.body).await?;
@@ -821,13 +791,12 @@ async fn list_dead_letters<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/integrations/{id}/dlq",
         |call| async move {
             let query = ListQuery::parse(&call.parts)?;
             let limit = query.limit.map(|limit| limit.min(DLQ_PAGE_MAX));
@@ -861,13 +830,12 @@ async fn replay_dead_letter<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/integrations/{id}/dlq/{seq}/replay",
         |call| async move {
             let outcome = call
                 .admin
@@ -891,13 +859,12 @@ async fn discard_dead_letter<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/integrations/{id}/dlq/{seq}/discard",
         |call| async move {
             call.admin
                 .discard_dead_letter(&call.actor, parse_id(&id)?, seq)
@@ -910,13 +877,12 @@ where
 
 async fn integration_kinds<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/integration-kinds",
         |call| async move {
             let kinds: Vec<Value> = call.admin.kinds().iter().map(kind_json).collect();
             Ok(json_response(StatusCode::OK, &data_reply(kinds)))
@@ -927,10 +893,10 @@ where
 
 async fn list_exports<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/exports", |call| async move {
+    run(&api, req, |call| async move {
         let query = ListQuery::parse(&call.parts)?;
         let after = query.cursor.as_deref().map(export_cursor).transpose()?;
         let page = call
@@ -954,13 +920,12 @@ async fn run_export<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/exports/{integration_id}/run",
         |call| async move {
             call.admin.run_export(&call.actor, parse_id(&id)?).await?;
             Ok(StatusCode::ACCEPTED.into_response())
@@ -984,13 +949,12 @@ async fn get_policy<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/{owner}/{id}/logging-policy",
         |call| async move {
             let owner = policy_ref(call.parts.uri.path(), &id)?;
             let policy = call.admin.logging_policy(&call.actor, owner).await?;
@@ -1011,13 +975,12 @@ async fn put_policy<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/{owner}/{id}/logging-policy",
         |call| async move {
             let owner = policy_ref(call.parts.uri.path(), &id)?;
             let policy: Option<LoggingPolicy> = read_json(call.body).await?;
@@ -1037,10 +1000,10 @@ where
 
 async fn list_consents<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/plugin-consents", |call| async move {
+    run(&api, req, |call| async move {
         let consents = call.admin.consents(&call.actor).await?;
         Ok(json_response(
             StatusCode::OK,
@@ -1052,10 +1015,10 @@ where
 
 async fn put_consent<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/plugin-consents", |call| async move {
+    run(&api, req, |call| async move {
         let body: ConsentBody = read_json(call.body).await?;
         let consent = call
             .admin
@@ -1078,13 +1041,12 @@ async fn delete_consent<A, S>(
     req: Request,
 ) -> Response
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     run(
         &api,
         req,
-        "/admin/v1/plugin-consents/{org_id}/{target_kind}/{target_id}",
         |call| async move {
             call.admin
                 .delete_consent(
@@ -1103,7 +1065,7 @@ where
 /// The `/admin/v1` routes of integrations.
 pub fn router<A, S>(api: IntegrationsApi<A, S>) -> Router
 where
-    A: ApiAuthentication + 'static,
+    A: AdminAuthority,
     S: AdminStore,
 {
     let p = |path: &str| format!("{PREFIX}{path}");
