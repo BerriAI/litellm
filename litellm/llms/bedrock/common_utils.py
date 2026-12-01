@@ -526,7 +526,7 @@ def _sends_strict(tool: Mapping[str, object], supports_strict_tools: bool) -> bo
 
 
 def _without_strict_tools(params: Mapping[str, object], supports_strict_tools: bool) -> Mapping[str, object] | None:
-    tools: Final = _TOOLS_ADAPTER.validate_python(params.get("tools", ()))
+    tools: Final = _TOOLS_ADAPTER.validate_python(params.get("tools") or ())
     if not any(_sends_strict(tool, supports_strict_tools) for tool in tools):
         return None
     return {**params, "tools": [_without_strict(tool) for tool in tools]}
