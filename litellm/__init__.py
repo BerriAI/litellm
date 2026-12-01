@@ -2459,6 +2459,9 @@ if TYPE_CHECKING:
     from litellm.types.utils import ModelResponse as _ModelResponseType
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper as _CustomStreamWrapperType
     from litellm.proxy_auth import ProxyAuthHandler as _ProxyAuthHandlerType
+    from litellm.litellm_core_utils.tokenizer import Encoding as _Tokenizer
+
+    encoding: _Tokenizer
 
     # Cost calculator functions
     cost_per_token: Callable[..., Tuple[float, float]]
