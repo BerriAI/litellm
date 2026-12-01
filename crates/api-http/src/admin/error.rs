@@ -483,6 +483,11 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
                 "persistence_unavailable",
                 "persistence is unavailable",
             ),
+            F::KekRotating => AdminError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "kek_rotating",
+                "a key rotation is in progress, retry shortly",
+            ),
         }
     }
 }
