@@ -50,24 +50,24 @@ SKIP_REASONS: Final = MappingProxyType(
 )
 
 
-def _openai(model: str) -> Backend:
+def _openai(model: str, api: str = "") -> Backend:
     return _backend(
         "openai",
         model,
         "openai",
         Provider.OPENAI,
-        LiteLLMParamsBody(model=f"openai/{model}", api_key="os.environ/OPENAI_API_KEY"),
+        LiteLLMParamsBody(model=f"openai/{api}{model}", api_key="os.environ/OPENAI_API_KEY"),
     )
 
 
-def _azure(model: str) -> Backend:
+def _azure(model: str, api: str = "") -> Backend:
     return _backend(
         "azure",
         model,
         "azure_openai",
         Provider.AZURE,
         LiteLLMParamsBody(
-            model=f"azure/{model}", api_base="os.environ/AZURE_API_BASE", api_key="os.environ/AZURE_API_KEY"
+            model=f"azure/{api}{model}", api_base="os.environ/AZURE_API_BASE", api_key="os.environ/AZURE_API_KEY"
         ),
     )
 
@@ -92,9 +92,11 @@ def _backend(
 BACKENDS: Final = tuple(
     provider(model) for provider, model in itertools.product((_openai, _azure, _bedrock_mantle), MODELS)
 )
+AZURE_RESPONSES_API_BACKENDS: Final = tuple(_azure(model, "responses/") for model in MODELS)
+RESPONSES_API_BACKENDS: Final = (*(_openai(model, "responses/") for model in MODELS), *AZURE_RESPONSES_API_BACKENDS)
 
 
-def backends(surface: Surface, assertion: str) -> tuple[ParameterSet, ...]:
+def backends(surface: Surface, assertion: str, among: tuple[Backend, ...] = BACKENDS) -> tuple[ParameterSet, ...]:
     return tuple(
         pytest.param(
             backend,
@@ -117,7 +119,7 @@ def backends(surface: Surface, assertion: str) -> tuple[ParameterSet, ...]:
                 *((pytest.mark.skip(reason=backend.skip_reason),) if backend.skip_reason else ()),
             ),
         )
-        for backend in BACKENDS
+        for backend in among
     )
 
 
