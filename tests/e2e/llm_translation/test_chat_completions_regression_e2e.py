@@ -28,7 +28,7 @@ from pydantic import BaseModel
 from e2e_config import unique_marker
 from e2e_http import StreamingResponse, unwrap
 from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
-from exact_billing import assert_default_billed
+from exact_billing import assert_default_billed, billed_family_key
 from lifecycle import ResourceManager, owned_resources
 from models import (
     ChatBody,
@@ -687,7 +687,7 @@ class TestAzureOpenAIChatCompletions:
         self, client: PassthroughClient, basic_chat: ObservedChat
     ) -> None:
         assert_default_billed(
-            client.proxy, basic_chat, lambda row: served_snapshot_key(row.model_map_key, AZURE_OPENAI_BACKEND)
+            client.proxy, basic_chat, lambda row: billed_family_key(row, AZURE_OPENAI_BACKEND)
         )
 
     @pytest.mark.covers(

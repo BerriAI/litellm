@@ -15,6 +15,7 @@ from exact_billing import (
     ModelMapInformation,
     assert_billed,
     assert_billed_at_default_rate,
+    billed_family_key,
 )
 from models import CostMapEntry, TokenCharge, Usage
 
@@ -124,6 +125,7 @@ def _row(
     output_cost: float = CHARGE.output_cost,
     spend: float = CHARGE.total,
     service_tier: str | None = None,
+    model_map_key: str = "azure/gpt-5.4-nano-2026-03-17",
 ) -> BilledRow:
     return BilledRow(
         request_id="chatcmpl-billed",
@@ -134,7 +136,7 @@ def _row(
             cost_breakdown=BilledCostBreakdown(
                 input_cost=input_cost, output_cost=output_cost, service_tier=service_tier
             ),
-            model_map_information=ModelMapInformation(model_map_key="azure/gpt-5.4-nano-2026-03-17"),
+            model_map_information=ModelMapInformation(model_map_key=model_map_key),
         ),
     )
 
@@ -183,6 +185,21 @@ class TestAssertBilledAtDefaultRate:
     def test_a_response_without_usage_fails(self) -> None:
         with pytest.raises(AssertionError, match="no usage"):
             assert_billed_at_default_rate(_row(), None, RATES)
+
+
+class TestBilledFamilyKey:
+    @pytest.mark.parametrize(
+        "model_map_key", ["azure/gpt-5.4-nano", "azure/gpt-5.4-nano-2026-03-17"], ids=["deployment-model", "dated"]
+    )
+    def test_a_bill_on_the_deployment_model_or_its_snapshot_selects_that_row(self, model_map_key: str) -> None:
+        assert billed_family_key(_row(model_map_key=model_map_key), "azure/gpt-5.4-nano") == model_map_key
+
+    def test_a_bill_on_another_model_fails_instead_of_skipping(self) -> None:
+        with pytest.raises(AssertionError, match=r"azure/gpt-5\.4-mini"):
+            _ = billed_family_key(_row(model_map_key="azure/gpt-5.4-mini"), "azure/gpt-5.4-nano")
+
+    def test_a_bill_naming_no_row_leaves_the_price_unobservable(self) -> None:
+        assert billed_family_key(BilledRow(), "azure/gpt-5.4-nano") is None
 
 
 class TestModelMapKey:

@@ -13,7 +13,7 @@ from pydantic import BaseModel, RootModel
 
 from e2e_http import Result, Success, unwrap
 from e2e_metadata import step
-from models import CostMapEntry, SpendLogsParams, TokenCharge, Usage, default_token_charge
+from models import CostMapEntry, SpendLogsParams, TokenCharge, Usage, default_token_charge, served_snapshot_key
 from proxy_client import (
     Converged,
     ObservedChat,
@@ -124,6 +124,18 @@ def assert_billed_at_default_rate(row: BilledRow, usage: Usage | None, rates: Co
     assert row.metadata and row.metadata.cost_breakdown, f"spend row {row.request_id} has no cost breakdown"
     require_standard_tier(row.metadata.cost_breakdown.service_tier)
     assert_billed(row, uncached, default_token_charge(uncached, rates))
+
+
+def billed_family_key(row: BilledRow, deployment_model: str) -> str | None:
+    """The loaded row a bill names for a deployment answered by a dated snapshot of its model. None when the bill
+    names no row, which leaves the price unobservable; a bill naming another model's row fails."""
+    if not row.model_map_key:
+        return None
+    key: Final = served_snapshot_key(row.model_map_key, deployment_model)
+    assert key is not None, (
+        f"the bill priced row {row.model_map_key!r}, not {deployment_model} or a dated snapshot of it"
+    )
+    return key
 
 
 def assert_default_billed(proxy: ProxyClient, call: ObservedChat, select: Callable[[BilledRow], str | None]) -> None:
