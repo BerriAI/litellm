@@ -3,9 +3,9 @@ Behaviour tests for the graceful-shutdown health probes.
 
 Most tests build a minimal FastAPI app from the health router plus
 InFlightRequestsMiddleware so the probe responses can be asserted without
-standing up the full proxy. The connection-close tests and the queued and held
-request tests drive the full proxy app, in process and over a real uvicorn
-socket. One lifespan-drain test uses a FastAPI app with only
+standing up the full proxy. The connection-close tests drive the full proxy
+app, in process and over a real uvicorn socket, and the queued and held request
+tests drive it in process. One lifespan-drain test uses a FastAPI app with only
 InFlightRequestsMiddleware, which the drain layer does not wrap.
 """
 

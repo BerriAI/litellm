@@ -611,11 +611,11 @@ gateway:
   #
   # Prefer the proxy's /health/drain preStop hook over a fixed `sleep`: it
   # marks the pod NotReady and blocks until no request other than the drain
-  # calls is open, a websocket counting only until its handshake is answered,
-  # and the minimum below has passed (bounded by GRACEFUL_SHUTDOWN_TIMEOUT).
-  # Each HTTP/1.x response that starts during the drain carries
-  # `Connection: close`, so clients open their next connection to another pod.
-  # The /health/drain wait also holds at least
+  # calls is open and the minimum below has passed (bounded by
+  # GRACEFUL_SHUTDOWN_TIMEOUT). A websocket counts until it is accepted or
+  # closed, or until the last body message of the HTTP response that denies it
+  # is sent. Each HTTP/1.x response that starts during the drain carries
+  # `Connection: close`. The /health/drain wait also holds at least
   # GRACEFUL_SHUTDOWN_MIN_SECONDS (default 0) after the drain starts and after
   # the last response sent without that header ended, still bounded by
   # GRACEFUL_SHUTDOWN_TIMEOUT. The SIGTERM teardown does not hold this minimum.

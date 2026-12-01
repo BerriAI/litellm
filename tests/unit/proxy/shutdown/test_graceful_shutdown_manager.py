@@ -928,7 +928,7 @@ async def test_request_is_open_while_its_app_runs_and_stops_counting_once_the_ap
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer", ["websocket.accept", "websocket.close", "websocket.http.response.start"])
+@pytest.mark.parametrize("answer", ["websocket.accept", "websocket.close"])
 async def test_websocket_stops_counting_once_its_app_answers_the_handshake_while_the_app_keeps_running(answer):
     from litellm.proxy.shutdown.graceful_shutdown_manager import DrainConnectionCloseMiddleware
 
@@ -963,6 +963,73 @@ async def test_websocket_stops_counting_once_its_app_answers_the_handshake_while
     assert GracefulShutdownManager.open_requests() == 0
     assert len(sent) == 1
     assert sent[0] is message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_body_end", [{"more_body": False}, {}], ids=["more-body-false", "more-body-missing"])
+async def test_drain_waits_for_a_websocket_denied_with_a_response_until_its_last_body_message_is_sent(
+    monkeypatch, last_body_end
+):
+    from litellm.proxy.shutdown.graceful_shutdown_manager import DrainConnectionCloseMiddleware
+
+    monkeypatch.delenv("GRACEFUL_SHUTDOWN_TIMEOUT", raising=False)
+    clock: Final = _Clock()
+    app_send: Final[asyncio.Future[Send]] = asyncio.get_running_loop().create_future()
+    release: Final = asyncio.Event()
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        app_send.set_result(send)
+        await release.wait()
+
+    connection: Final = asyncio.create_task(
+        DrainConnectionCloseMiddleware(app)({"type": "websocket"}, _receive, _discard)
+    )
+    send: Final = await app_send
+    await send({"type": "websocket.http.response.start", "status": 403, "headers": []})
+    open_after_start: Final = GracefulShutdownManager.open_requests()
+    await send({"type": "websocket.http.response.body", "body": b"denied", "more_body": True})
+    open_after_first_body: Final = GracefulShutdownManager.open_requests()
+    clock.at(3.0, lambda: send({"type": "websocket.http.response.body", "body": b"", **last_body_end}))
+    drained: Final = await asyncio.wait_for(
+        GracefulShutdownManager.wait_for_drain(poll_interval=_POLL, clock=clock, sleep=clock.sleep), timeout=5
+    )
+    app_still_running: Final = not connection.done()
+    release.set()
+    await connection
+    assert open_after_start == 1
+    assert open_after_first_body == 1
+    assert drained == 1
+    assert 3.0 <= clock.now < 3.0 + _POLL
+    assert app_still_running
+
+
+@pytest.mark.asyncio
+async def test_drain_does_not_wait_for_an_accepted_websocket_whose_app_keeps_running(monkeypatch):
+    from litellm.proxy.shutdown.graceful_shutdown_manager import DrainConnectionCloseMiddleware
+
+    monkeypatch.delenv("GRACEFUL_SHUTDOWN_TIMEOUT", raising=False)
+    clock: Final = _Clock()
+    accepted: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        await send({"type": "websocket.accept"})
+        accepted.set()
+        await release.wait()
+
+    connection: Final = asyncio.create_task(
+        DrainConnectionCloseMiddleware(app)({"type": "websocket"}, _receive, _discard)
+    )
+    await accepted.wait()
+    drained: Final = await asyncio.wait_for(
+        GracefulShutdownManager.wait_for_drain(poll_interval=_POLL, clock=clock, sleep=clock.sleep), timeout=5
+    )
+    app_still_running: Final = not connection.done()
+    release.set()
+    await connection
+    assert drained == 0
+    assert clock.now == 0.0
+    assert app_still_running
 
 
 @pytest.mark.asyncio

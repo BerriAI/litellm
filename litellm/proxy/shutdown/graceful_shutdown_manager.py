@@ -14,16 +14,15 @@ too short for a long-running request. This manager instead waits until no
 request other than the waiting drain calls is still open, and never longer than
 ``GRACEFUL_SHUTDOWN_TIMEOUT``. ``DrainConnectionCloseMiddleware``, outside every
 other middleware layer, counts an HTTP request until its app returns (after its
-answer when a background task runs) and a websocket until its handshake is
-answered. In an app without that layer, ``InFlightRequestsMiddleware``'s count is
+answer when a background task runs) and a websocket until the app accepts or
+closes it, or until the last body message of the HTTP response that denies it is
+sent. In an app without that layer, ``InFlightRequestsMiddleware``'s count is
 used.
 
-During the drain each HTTP/1.x response that starts carries ``Connection: close``,
-so clients open their next connection to another pod. With
-``GRACEFUL_SHUTDOWN_MIN_SECONDS`` set, the ``/health/drain`` wait also holds that
-long after the drain starts and after the last response sent without that header
-ended. The lifespan teardown's wait at ``SIGTERM`` does not hold it, because
-uvicorn starts that teardown only after it closed every connection.
+During the drain each HTTP/1.x response that starts carries ``Connection: close``.
+With ``GRACEFUL_SHUTDOWN_MIN_SECONDS`` set, the ``/health/drain`` wait also holds
+that long after the drain starts and after the last response sent without that
+header ended. The lifespan teardown's wait at ``SIGTERM`` does not hold it.
 
 The state is process-scoped (class-level), so each uvicorn worker drains its
 own requests.
@@ -56,7 +55,7 @@ _DRAIN_LOG_INTERVAL: Final = 5.0
 _CONNECTION: Final = b"connection"
 _CONNECTION_CLOSE: Final = (_CONNECTION, b"close")
 _HTTP1_VERSIONS: Final = frozenset(("1.0", "1.1"))
-_HANDSHAKE_ANSWERS: Final = frozenset(("websocket.accept", "websocket.close", "websocket.http.response.start"))
+_HANDSHAKE_ANSWERS: Final = frozenset(("websocket.accept", "websocket.close"))
 
 
 def _parse_float(raw: str) -> float | None:
@@ -150,7 +149,8 @@ class GracefulShutdownManager:
         """
         Requests open in DrainConnectionCloseMiddleware: each HTTP request until its
         app returns, after its answer when a background task runs, and each
-        websocket until its handshake is answered.
+        websocket until the app accepts or closes it, sends the last body message of
+        the HTTP response that denies it, or returns.
         """
         return cls._open_requests
 
@@ -252,9 +252,6 @@ class GracefulShutdownManager:
                 ``get_min_seconds()``.
             clock: Monotonic clock shared with the shutdown timestamp.
             sleep: Waits between polls; injectable for tests.
-
-        Returns:
-            Number of requests that drained while waiting (>= 0).
         """
         existing: Final = cls._drain_task
         if existing is not None and (not exclude_self or existing.done()):
@@ -403,7 +400,11 @@ class _DrainAwareSend:
 
 
 class _HandshakeAwareSend:
-    """Counts a websocket as an open request from its creation until the app answers the handshake or end() runs."""
+    """
+    Counts a websocket as an open request from its creation until the app accepts
+    or closes it, the last body message of the HTTP response that denies it is
+    sent, or end() runs.
+    """
 
     def __init__(self, send: Send) -> None:
         self._send = send
@@ -414,6 +415,8 @@ class _HandshakeAwareSend:
         if message["type"] in _HANDSHAKE_ANSWERS:
             self.end()
         await self._send(message)
+        if message["type"] == "websocket.http.response.body" and not message.get("more_body", False):
+            self.end()
 
     def end(self) -> None:
         if not self._pending:
@@ -425,10 +428,10 @@ class _HandshakeAwareSend:
 class DrainConnectionCloseMiddleware:
     """
     ASGI middleware that counts each HTTP request as open until the app returns
-    or raises, and each websocket until the app answers its handshake, returns
-    or raises. It adds ``Connection: close`` to each HTTP/1.x response that
-    starts during the drain, and tracks how long the responses sent without that
-    header stay open.
+    or raises, and each websocket until the app accepts or closes it, sends the
+    last body message of the HTTP response that denies it, returns or raises. It
+    adds ``Connection: close`` to each HTTP/1.x response that starts during the
+    drain, and tracks how long the responses sent without that header stay open.
     """
 
     def __init__(self, app: ASGIApp, clock: Callable[[], float] = time.monotonic) -> None:
