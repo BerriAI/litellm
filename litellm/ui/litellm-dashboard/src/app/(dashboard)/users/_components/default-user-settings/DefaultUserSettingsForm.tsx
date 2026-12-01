@@ -6,6 +6,7 @@ import type { ParseKeys } from "i18next";
 import * as React from "react";
 import { useFieldArray, type Control } from "react-hook-form";
 import { useTranslation } from "react-i18next";
+import { z } from "zod";
 
 import { useInfiniteTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { ModelSelect, MODEL_SENTINEL_OPTIONS } from "@/components/ModelSelect/ModelSelect";
@@ -33,6 +34,19 @@ import {
 const DEFAULT_TEAM_ROLE = "user";
 
 const NO_RESET = "never";
+
+const RATE_LIMIT_FIELDS = [
+  {
+    name: "tpm_limit",
+    labelKey: "users.editView.fields.tpmLimit",
+    descriptionKey: "users.defaultSettings.fields.tpmLimitDescription",
+  },
+  {
+    name: "rpm_limit",
+    labelKey: "users.editView.fields.rpmLimit",
+    descriptionKey: "users.defaultSettings.fields.rpmLimitDescription",
+  },
+] as const;
 
 const BUDGET_DURATION_OPTIONS: readonly { value: string; labelKey: ParseKeys }[] = [
   { value: NO_RESET, labelKey: "users.defaultSettings.budgetDurations.noReset" },
@@ -63,8 +77,11 @@ const defaultFetchSettings = async (): Promise<InternalUserSettings> => {
   return data;
 };
 
-const defaultUpdateSettings = async (body: DefaultInternalUserParams): Promise<void> => {
-  await fetchClient.PATCH("/update/internal_user_settings", { body });
+const savedSettingsSchema = z.object({ settings: z.record(z.string(), z.unknown()) });
+
+const defaultUpdateSettings = async (body: DefaultInternalUserParams): Promise<InternalUserSettings["values"]> => {
+  const { data } = await fetchClient.PATCH("/update/internal_user_settings", { body });
+  return savedSettingsSchema.parse(data).settings;
 };
 
 interface RoleOption {
@@ -228,6 +245,11 @@ const SettingsView = ({ values, roleOptions }: SettingsViewProps) => {
         {values.max_budget === "" ? notSet : values.max_budget}
       </ViewRow>
       <ViewRow label={t("users.defaultSettings.fields.resetBudget")}>{durationLabel}</ViewRow>
+      {RATE_LIMIT_FIELDS.map(({ name, labelKey }) => (
+        <ViewRow key={name} label={t(labelKey)}>
+          {values[name] === "" ? notSet : values[name]}
+        </ViewRow>
+      ))}
       <ViewRow label={t("users.defaultSettings.fields.models")}>
         {values.models.length === 0
           ? notSet
@@ -261,7 +283,7 @@ const SettingsView = ({ values, roleOptions }: SettingsViewProps) => {
 interface SettingsFormProps {
   initialValues: DefaultUserSettingsFormValues;
   roleOptions: readonly RoleOption[];
-  updateSettings: (body: DefaultInternalUserParams) => Promise<void>;
+  updateSettings: NonNullable<DefaultUserSettingsFormProps["updateSettings"]>;
   onCancel: () => void;
   onSaved: () => void;
 }
@@ -278,10 +300,12 @@ const SettingsForm = ({ initialValues, roleOptions, updateSettings, onCancel, on
 
   const mutation = useMutation({
     mutationFn: (values: DefaultUserSettingsSubmitValues) => updateSettings(buildBody(values)),
-    onSuccess: (_result, values) => {
+    onSuccess: async (savedValues) => {
+      await queryClient.cancelQueries({ queryKey: SETTINGS_QUERY_KEY });
+      queryClient.setQueryData<InternalUserSettings>(SETTINGS_QUERY_KEY, (current) =>
+        current === undefined ? undefined : { ...current, values: savedValues },
+      );
       toast.success(t("users.defaultSettings.toasts.updated"));
-      queryClient.invalidateQueries({ queryKey: SETTINGS_QUERY_KEY });
-      form.reset(values);
       onSaved();
     },
     onError: (error: unknown) =>
@@ -357,6 +381,12 @@ const SettingsForm = ({ initialValues, roleOptions, updateSettings, onCancel, on
           )}
         </FormField>
 
+        {RATE_LIMIT_FIELDS.map(({ name, labelKey, descriptionKey }) => (
+          <FormField key={name} control={form.control} name={name} label={t(labelKey)} description={t(descriptionKey)}>
+            {({ ref, ...field }) => <Input {...field} ref={ref} type="number" step={1} min={0} />}
+          </FormField>
+        ))}
+
         <FormField
           control={form.control}
           name="models"
@@ -413,7 +443,7 @@ const SettingsCard = ({ action, children }: { action?: React.ReactNode; children
 export interface DefaultUserSettingsFormProps {
   possibleUIRoles?: Record<string, Record<string, string>> | null;
   fetchSettings?: () => Promise<InternalUserSettings>;
-  updateSettings?: (body: DefaultInternalUserParams) => Promise<void>;
+  updateSettings?: (body: DefaultInternalUserParams) => Promise<InternalUserSettings["values"]>;
 }
 
 export const DefaultUserSettingsForm = ({

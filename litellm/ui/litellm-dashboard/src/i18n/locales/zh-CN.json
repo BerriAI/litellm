@@ -20958,6 +20958,8 @@
         "maxBudgetDescription": "新用户的默认预算上限",
         "resetBudget": "重置预算",
         "resetBudgetDescription": "默认预算重置的频率",
+        "tpmLimitDescription": "新用户默认的每分钟 Token 数上限",
+        "rpmLimitDescription": "新用户默认的每分钟请求数上限",
         "models": "默认模型",
         "modelsDescription": "新用户可访问的模型",
         "teams": "默认团队"

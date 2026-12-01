@@ -6,6 +6,8 @@ import type { DefaultUserSettingsSubmitValues } from "./schema";
 const CONFIGURED_SETTINGS = {
   user_role: "internal_user",
   max_budget: 100.5,
+  tpm_limit: 12000,
+  rpm_limit: 120,
   budget_duration: "30d",
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-1", max_budget_in_team: 25, user_role: "admin" }],
@@ -14,6 +16,8 @@ const CONFIGURED_SETTINGS = {
 const UNCONFIGURED_SETTINGS = {
   user_role: "internal_user_viewer",
   max_budget: null,
+  tpm_limit: null,
+  rpm_limit: null,
   budget_duration: null,
   models: null,
   teams: null,
@@ -22,6 +26,8 @@ const UNCONFIGURED_SETTINGS = {
 const CONFIGURED_FORM = {
   user_role: "internal_user",
   max_budget: "100.5",
+  tpm_limit: "12000",
+  rpm_limit: "120",
   budget_duration: "30d",
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-1", max_budget_in_team: "25", user_role: "admin" }],
@@ -30,6 +36,8 @@ const CONFIGURED_FORM = {
 const UNCONFIGURED_FORM = {
   user_role: "internal_user_viewer",
   max_budget: "",
+  tpm_limit: "",
+  rpm_limit: "",
   budget_duration: "",
   models: [],
   teams: [],
@@ -68,6 +76,8 @@ describe("settingsToForm", () => {
 const formValues = (overrides: Partial<DefaultUserSettingsSubmitValues> = {}): DefaultUserSettingsSubmitValues => ({
   user_role: "internal_user",
   max_budget: "100",
+  tpm_limit: "12000",
+  rpm_limit: "0",
   budget_duration: "30d",
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-1", max_budget_in_team: "25", user_role: "admin" }],
@@ -77,16 +87,20 @@ const formValues = (overrides: Partial<DefaultUserSettingsSubmitValues> = {}): D
 const SAVED_BODY = {
   user_role: "internal_user",
   max_budget: 100,
+  tpm_limit: 12000,
+  rpm_limit: 0,
   budget_duration: "30d",
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-1", max_budget_in_team: 25, user_role: "admin" }],
 };
 
-const CLEARED_FORM = { user_role: "", max_budget: "", budget_duration: "", models: [], teams: [] };
+const CLEARED_FORM = { ...UNCONFIGURED_FORM, user_role: "" };
 
 const CLEARED_BODY = {
   user_role: null,
   max_budget: null,
+  tpm_limit: null,
+  rpm_limit: null,
   budget_duration: null,
   models: null,
   teams: null,

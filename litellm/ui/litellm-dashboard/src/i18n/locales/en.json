@@ -21049,6 +21049,8 @@
         "maxBudgetDescription": "Default maximum budget for new users",
         "resetBudget": "Reset Budget",
         "resetBudgetDescription": "How often the default budget resets",
+        "tpmLimitDescription": "Default tokens per minute for new users",
+        "rpmLimitDescription": "Default requests per minute for new users",
         "models": "Default Models",
         "modelsDescription": "Models new users can access",
         "teams": "Default Teams"

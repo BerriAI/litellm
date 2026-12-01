@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -50,6 +50,8 @@ const SETTINGS: InternalUserSettings = {
   values: {
     user_role: "internal_user",
     max_budget: 100,
+    tpm_limit: 12000,
+    rpm_limit: 120,
     budget_duration: "30d",
     models: ["gpt-5.2"],
     teams: [{ team_id: "team-alpha", max_budget_in_team: 25, user_role: "user" }],
@@ -60,6 +62,8 @@ const SETTINGS: InternalUserSettings = {
 const SAVED_BODY = {
   user_role: "internal_user",
   max_budget: 100,
+  tpm_limit: 12000,
+  rpm_limit: 120,
   budget_duration: "30d",
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-alpha", max_budget_in_team: 25, user_role: "user" }],
@@ -71,7 +75,7 @@ const renderForm = (overrides?: {
   possibleUIRoles?: typeof POSSIBLE_UI_ROLES | null;
 }) => {
   const fetchSettings = overrides?.fetchSettings ?? vi.fn().mockResolvedValue(SETTINGS);
-  const updateSettings = overrides?.updateSettings ?? vi.fn().mockResolvedValue(undefined);
+  const updateSettings = overrides?.updateSettings ?? vi.fn((body) => Promise.resolve(body));
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
   render(
@@ -115,6 +119,8 @@ describe("DefaultUserSettingsForm", () => {
 
     expect(await screen.findByText("Internal User")).toBeInTheDocument();
     expect(screen.getByText("100")).toBeInTheDocument();
+    expect(screen.getByText("12000")).toBeInTheDocument();
+    expect(screen.getByText("120")).toBeInTheDocument();
     expect(screen.getByText("monthly")).toBeInTheDocument();
     expect(screen.getByText("gpt-5.2")).toBeInTheDocument();
     expect(screen.getByText(/team-alpha/)).toBeInTheDocument();
@@ -188,6 +194,24 @@ describe("DefaultUserSettingsForm", () => {
       max_budget: 0.001,
       teams: [{ team_id: "team-alpha", max_budget_in_team: 0.002, user_role: "user" }],
     });
+  });
+
+  it("loads, edits, and clears default user rate limits", async () => {
+    const user = userEvent.setup();
+    const { updateSettings } = renderForm();
+    const expectedBody = { ...SAVED_BODY, tpm_limit: 0, rpm_limit: null };
+
+    await enterEditMode(user);
+    const tpm = screen.getByRole("spinbutton", { name: "TPM Limit" });
+    const rpm = screen.getByRole("spinbutton", { name: "RPM Limit" });
+    expect(tpm).toHaveValue(12000);
+    expect(rpm).toHaveValue(120);
+
+    fireEvent.change(tpm, { target: { value: "0" } });
+    fireEvent.change(rpm, { target: { value: "" } });
+    await user.click(await saveButton());
+
+    await waitFor(() => expect(updateSettings).toHaveBeenCalledWith(expectedBody));
   });
 
   it("clears an emptied budget with null", async () => {
@@ -294,6 +318,28 @@ describe("DefaultUserSettingsForm", () => {
     expect(toast.success).toHaveBeenCalledWith("Default user settings updated successfully");
 
     await enterEditMode(user);
+    expect(await saveButton()).toBeDisabled();
+  });
+
+  it("shows the saved rate limits even when a settings read still returns the previous values", async () => {
+    const user = userEvent.setup();
+    renderForm({
+      fetchSettings: vi.fn().mockResolvedValue(SETTINGS),
+      updateSettings: vi.fn().mockResolvedValue({ ...SAVED_BODY, tpm_limit: 24000, rpm_limit: 0 }),
+    });
+
+    await enterEditMode(user);
+    fireEvent.change(screen.getByRole("spinbutton", { name: "TPM Limit" }), { target: { value: "24000" } });
+    fireEvent.change(screen.getByRole("spinbutton", { name: "RPM Limit" }), { target: { value: "0" } });
+    await user.click(await saveButton());
+
+    expect(await screen.findByRole("button", { name: "Edit Settings" })).toBeInTheDocument();
+    expect(screen.getByText("24000")).toBeInTheDocument();
+    expect(screen.getByText("0")).toBeInTheDocument();
+
+    await enterEditMode(user);
+    expect(screen.getByRole("spinbutton", { name: "TPM Limit" })).toHaveValue(24000);
+    expect(screen.getByRole("spinbutton", { name: "RPM Limit" })).toHaveValue(0);
     expect(await saveButton()).toBeDisabled();
   });
 

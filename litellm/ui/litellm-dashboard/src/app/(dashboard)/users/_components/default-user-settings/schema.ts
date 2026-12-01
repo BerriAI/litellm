@@ -10,6 +10,12 @@ const amountOrEmpty = z
     error: () => i18n.t("users.defaultSettings.errors.nonNegative"),
   });
 
+const rateLimitOrEmpty = z
+  .string()
+  .refine((value) => isBlank(value) || (Number.isSafeInteger(Number(value)) && Number(value) >= 0), {
+    error: () => i18n.t("users.editView.errors.rateLimit"),
+  });
+
 const defaultTeamRowSchema = z.object({
   team_id: z
     .string()
@@ -31,6 +37,8 @@ const defaultUserSettingsShape = {
   user_role: z.string(),
   max_budget: amountOrEmpty,
   budget_duration: z.string(),
+  tpm_limit: rateLimitOrEmpty,
+  rpm_limit: rateLimitOrEmpty,
   models: z.array(z.string()),
   teams: z.array(defaultTeamRowSchema),
 };
