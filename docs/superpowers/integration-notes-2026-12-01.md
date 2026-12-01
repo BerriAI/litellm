@@ -23,9 +23,10 @@ cargo command was run: everything here is read-and-edit only.
 | 13 | openapi-types | NOT MERGED | see "Unmerged: openapi-types" |
 | 14 | p10-pages-data | 0 | same head as p10-pages (d8e1f2591a), already contained |
 
-Fix-up commits on top of the merges (these are NOT conflict resolutions, so `rerere` will not
-replay them when each branch is merged into main one by one; merge `feature/integration` itself,
-or re-apply them): the last six commits of the branch, `fix(integration)` and the Task 46 commit.
+Edits that are not conflict hunks do not replay: `920cdb177d` (settings rig), `404c5884b0` (Task 46), and
+three made inside merge commits (p10-ops: `StateConflict` for the KEK transition; p10-reqlogs: one
+`AdminSection` with `export_max_rows`; p10-maintenance: the billing import bound from
+`[admin.limits]`). To keep them, merge `feature/integration` itself into main (or re-apply them).
 
 ## Resolutions (branch pair, file, what was kept)
 
