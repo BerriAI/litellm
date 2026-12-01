@@ -197,6 +197,7 @@ impl BedrockAdapter {
             content_type,
             accept: ANY,
             target: None,
+            extra_headers: Vec::new(),
         };
         self.outbound_wire(attempt, url, S3_SERVICE, "", body, wire)
             .await

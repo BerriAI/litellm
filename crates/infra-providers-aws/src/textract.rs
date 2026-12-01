@@ -224,6 +224,7 @@ impl TextractAdapter {
             content_type: Some(CONTENT_TYPE),
             accept: ACCEPT,
             target: Some(TARGET),
+            extra_headers: Vec::new(),
         };
         let out = self
             .aws
