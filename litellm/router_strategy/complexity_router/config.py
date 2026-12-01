@@ -820,6 +820,13 @@ class OpenSourceClassifierConfig(LiteLLMBaseModel):
 JevClassifierConfig = OpenSourceClassifierConfig
 
 
+CLASSIFIER_FALLBACK_DEFAULT_MODEL_REQUIRED: Final = (
+    "classifier_fallback='default_model' requires a default model: set "
+    "complexity_router_default_model on the deployment or default_model in "
+    "complexity_router_config"
+)
+
+
 @dataclass(frozen=True, slots=True)
 class OpenSourceClassifierConnection:
     provider: Literal["jev", "laya", "bespoke", "databricks"]

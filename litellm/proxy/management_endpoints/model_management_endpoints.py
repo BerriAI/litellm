@@ -144,7 +144,6 @@ from litellm.repositories.team_repository import TeamRepository
 from litellm.router import Router
 from litellm.router_api import ChangeSet
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
-    COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED,
     GATED_AUTO_ROUTER_CAPABILITIES,
     STRATEGY_ROUTER_PARAM_FIELDS,
     GatedAutoRouterCapability,
@@ -152,10 +151,10 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import (
     capability_limit_violation,
     carries_complexity_router_settings,
     classify_strategy_router_model,
+    complexity_router_default_model_violation,
     count_capability_routers,
     gated_capabilities_of,
     is_complexity_router_model,
-    resolve_complexity_router_default_model,
     strategy_router_dependencies,
     validate_complexity_router_config_placement,
     validate_complexity_router_config_write,
@@ -513,9 +512,13 @@ def _strategy_router_write_violation(
         model=effective_model if isinstance(effective_model, str) else "",
         present_fields=present_fields,
     )
+    touches_default: Final = (
+        incoming_params.complexity_router_config is not None
+        or incoming_params.complexity_router_default_model is not None
+    )
     if (
         model_violation is not None
-        or incoming_params.complexity_router_config is None
+        or not touches_default
         or not isinstance(effective_model, str)
         or classify_strategy_router_model(effective_model) != "complexity"
     ):
@@ -526,13 +529,12 @@ def _strategy_router_write_violation(
         if incoming_params.complexity_router_default_model is not None
         else stored_default_model
     )
-    effective_config: Final = _effective_complexity_router_config(incoming_params, existing_params)
-    if resolve_complexity_router_default_model(effective_config, default_model) is not None:
-        return None
-    return (
-        f"{COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED}. "
-        "The router could not load this deployment, so the write is rejected instead."
+    default_violation: Final = complexity_router_default_model_violation(
+        _effective_complexity_router_config(incoming_params, existing_params), default_model
     )
+    if default_violation is None:
+        return None
+    return f"{default_violation}. The router could not load this deployment, so the write is rejected instead."
 
 
 def _raise_on_strategy_router_write_violation(

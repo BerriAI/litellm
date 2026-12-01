@@ -110,6 +110,7 @@ from .capability_classifier import (
 from .classification_rubrics import BUSINESS_TIER_CRITERIA, calibration_examples_section
 from .config import (
     CALIBRATION_EXAMPLES_HEADING,
+    CLASSIFIER_FALLBACK_DEFAULT_MODEL_REQUIRED,
     CUSTOM_PATTERN_SCAN_CHARS,
     DEFAULT_CLASSIFICATION_RUBRIC,
     DEFAULT_CODE_KEYWORDS,
@@ -1520,11 +1521,7 @@ class ComplexityRouter(CustomLogger):
         # applied just above, so a validator on the model would reject a deployment that
         # does have a default model, just not in that dict.
         if self.config.classifier_fallback == "default_model" and not self.config.default_model:
-            raise ValueError(
-                "classifier_fallback='default_model' requires a default model: set "
-                "complexity_router_default_model on the deployment or default_model in "
-                "complexity_router_config"
-            )
+            raise ValueError(CLASSIFIER_FALLBACK_DEFAULT_MODEL_REQUIRED)
 
         # Build effective keyword lists (use config overrides or defaults)
         self.code_keywords = self.config.code_keywords or DEFAULT_CODE_KEYWORDS

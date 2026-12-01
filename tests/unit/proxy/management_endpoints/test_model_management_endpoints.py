@@ -9691,22 +9691,21 @@ class TestTeamMemberAutoRouterWrites:
         return {"tiers": {"COMPLEX": "allowed"}, "classifier_fallback": "default_model", **extra}
 
     def _default_model_writes(
-        self, row: LiteLLM_ProxyModelTable, config: Mapping[str, object], deployment_default: str | None
+        self,
+        row: LiteLLM_ProxyModelTable,
+        create_params: Mapping[str, object],
+        update_params: Mapping[str, object],
     ) -> Mapping[str, Callable[[], Awaitable[object]]]:
         from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
 
         actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
         request: Final = updateDeployment(
-            litellm_params=updateLiteLLMParams(complexity_router_config=config),
+            litellm_params=updateLiteLLMParams.model_validate(update_params),
             model_info=ModelInfo(id=row.model_id),
         )
         deployment: Final = Deployment(
             model_name="defaulted-router",
-            litellm_params=LiteLLM_Params(
-                model="auto_router/complexity_router",
-                complexity_router_config=config,
-                complexity_router_default_model=deployment_default,
-            ),
+            litellm_params=LiteLLM_Params.model_validate({"model": "auto_router/complexity_router", **create_params}),
             model_info=ModelInfo(id=row.model_id),
         )
         return {
@@ -9717,27 +9716,59 @@ class TestTeamMemberAutoRouterWrites:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    @pytest.mark.parametrize(
+        "stored,create_default,update,required",
+        [
+            (
+                {"complexity_router_config": {"tiers": {"SIMPLE": "allowed"}, "default_model": "allowed"}},
+                None,
+                "config",
+                "complexity_router_default_model is required",
+            ),
+            (
+                {"complexity_router_default_model": "allowed"},
+                "",
+                "default",
+                "classifier_fallback='default_model' requires a default model",
+            ),
+        ],
+    )
     async def test_complexity_router_without_a_resolvable_default_model_is_rejected_before_persistence(
-        self, endpoint: str
+        self,
+        endpoint: str,
+        stored: Mapping[str, object],
+        create_default: str | None,
+        update: str,
+        required: str,
     ) -> None:
         original: Final = self._row()
         row: Final = original.model_copy(
             update={
                 "litellm_params": {
                     "model": "auto_router/complexity_router",
-                    "complexity_router_config": {"tiers": {"SIMPLE": "allowed"}, "default_model": "allowed"},
+                    "complexity_router_config": self._defaultless_config(),
+                    **stored,
                 }
             }
         )
         stored_params: Final = copy.deepcopy(row.litellm_params)
         database: Final = self._database(self._team(), row)
-        operations: Final = self._default_model_writes(row, self._defaultless_config(), None)
+        create_params: Final = {
+            "complexity_router_config": self._defaultless_config(),
+            "complexity_router_default_model": create_default,
+        }
+        update_params: Final = (
+            {"complexity_router_config": self._defaultless_config()}
+            if update == "config"
+            else {"complexity_router_default_model": ""}
+        )
+        operations: Final = self._default_model_writes(row, create_params, update_params)
         with self._environment(database, row):
             for _ in range(2):
                 with pytest.raises(ProxyException) as denied:
                     await operations[endpoint]()
                 assert denied.value.code == "400"
-                assert "complexity_router_default_model is required" in denied.value.message
+                assert required in denied.value.message
         database.db.litellm_proxymodeltable.create.assert_not_awaited()
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
         assert row.litellm_params == stored_params
@@ -9768,7 +9799,12 @@ class TestTeamMemberAutoRouterWrites:
         )
         database: Final = self._database(self._team(), row)
         operations: Final = self._default_model_writes(
-            row, config, "allowed" if default_source == "deployment" else None
+            row,
+            {
+                "complexity_router_config": config,
+                "complexity_router_default_model": "allowed" if default_source == "deployment" else None,
+            },
+            {"complexity_router_config": config},
         )
         with (
             self._environment(database, row),

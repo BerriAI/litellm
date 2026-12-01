@@ -433,6 +433,35 @@ def resolve_complexity_router_default_model(
     return ComplexityRouterConfig.model_validate(complexity_router_config).resolve_default_model(default_model)
 
 
+def complexity_router_default_model_violation(
+    complexity_router_config: Mapping[str, object] | None, default_model: str | None
+) -> str | None:
+    """Why a complexity router with this config and deployment default would fail to load: the
+    registry finds no default at all, or the router needs one for ``classifier_fallback`` and gets
+    an empty one. A stored config that no longer parses is left to the config check."""
+    from pydantic import ValidationError
+
+    from litellm.router_strategy.complexity_router.config import (
+        CLASSIFIER_FALLBACK_DEFAULT_MODEL_REQUIRED,
+        ComplexityRouterConfig,
+    )
+
+    try:
+        parsed: Final = (
+            ComplexityRouterConfig.model_validate(complexity_router_config)
+            if complexity_router_config
+            else ComplexityRouterConfig()
+        )
+    except ValidationError:
+        return None
+    resolved: Final = resolve_complexity_router_default_model(complexity_router_config, default_model)
+    if resolved is None:
+        return COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED
+    if parsed.classifier_fallback == "default_model" and not (resolved or parsed.default_model):
+        return CLASSIFIER_FALLBACK_DEFAULT_MODEL_REQUIRED
+    return None
+
+
 _COMPLEXITY_ROUTER_FIELDS: Final[frozenset[str]] = frozenset(
     field for group in _REQUIRED_FIELD_GROUPS["complexity"] for field in group
 )
