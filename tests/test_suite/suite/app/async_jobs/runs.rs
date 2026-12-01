@@ -206,6 +206,7 @@ async fn runs_world_with(
                 .with(run_endpoint)
                 .with(interaction_endpoint),
             snapshot: rig.svc.snapshot.clone(),
+            prices: Arc::clone(&book) as Arc<dyn PriceBook>,
             credentials: Arc::clone(&rig.svc.credentials),
             sealer: Arc::clone(&rig.bindings_sealer),
             instance: InstanceId::new(Ulid::new()),

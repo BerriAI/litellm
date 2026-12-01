@@ -225,6 +225,7 @@ async fn exec(
             ledger: Arc::new(w.rig.stack.repo.clone()),
             drivers: JobDrivers::default().with(runner.endpoint()),
             snapshot: svc.snapshot.clone(),
+            prices: super::prices_of(&w.rig),
             credentials: Arc::clone(&svc.credentials),
             sealer: Arc::clone(&w.rig.bindings_sealer),
             instance: InstanceId::new(Ulid::new()),

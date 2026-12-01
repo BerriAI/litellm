@@ -42,7 +42,7 @@ use litellm_app::passthrough::{
     PassthroughParts, PassthroughService, PassthroughSockets, RouteTable, SocketConfig,
     SocketParts,
 };
-use litellm_app::pricing::versions::StoredPriceBook;
+use litellm_app::pricing::versions::{PriceBook, StoredPriceBook};
 use litellm_app::resources::files::{FilesConfig, FilesEndpoint, FilesService};
 use litellm_app::resources::misc::{self, MiscConfig, UpstreamAccess};
 use litellm_app::resources::storage_meter::{
@@ -505,15 +505,16 @@ where
         svc.snapshot.clone(),
         Arc::clone(&clock),
     ));
+    let prices: Arc<dyn PriceBook> = Arc::new(StoredPriceBook::new(
+        PgCatalogStore::new(pools, Arc::new(UlidGen)),
+        PgPricingAdminRepo::new(pools),
+    ));
     let assistants = Arc::new(AssistantsRunsService::new(
         Arc::clone(&svc.jobs),
         Arc::clone(&assistants_endpoint),
         Arc::clone(&svc.resources),
         svc.snapshot.clone(),
-        Arc::new(StoredPriceBook::new(
-            PgCatalogStore::new(pools, Arc::new(UlidGen)),
-            PgPricingAdminRepo::new(pools),
-        )),
+        Arc::clone(&prices),
         Arc::clone(&clock),
     ));
     let interactions = Arc::new(InteractionsService::new(
@@ -539,6 +540,7 @@ where
             ledger: Arc::new(billing),
             drivers,
             snapshot: svc.snapshot.clone(),
+            prices,
             credentials: Arc::clone(&svc.credentials),
             sealer,
             instance,
