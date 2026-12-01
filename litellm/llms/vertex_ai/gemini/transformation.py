@@ -383,7 +383,7 @@ def _message_fields(raw: object) -> Mapping[object, object] | None:
     return dumped if isinstance(dumped, dict) else None
 
 
-def _openai_messages_may_need_sync_media_fetch(
+def openai_messages_may_need_sync_media_fetch(
     messages: Sequence[object],
     custom_llm_provider: str = "vertex_ai",
     model: str | None = None,
@@ -426,7 +426,7 @@ def _openai_messages_may_need_sync_media_fetch(
     return False
 
 
-_openai_messages_may_need_sync_gcs_metadata_fetch: Final = _openai_messages_may_need_sync_media_fetch
+_openai_messages_may_need_sync_gcs_metadata_fetch: Final = openai_messages_may_need_sync_media_fetch
 
 
 def _get_gcs_object_content_type(
@@ -1779,6 +1779,7 @@ def sync_transform_request_body(
         vertex_location=vertex_location,
         vertex_auth_header=vertex_auth_header,
         drop_params=drops_unsupported_params(request_settings.get("drop_params")),
+        litellm_params=request_settings,
     )
 
     return _with_default_output_budget(
@@ -1919,6 +1920,7 @@ async def async_transform_request_body(
         vertex_location=vertex_location,
         vertex_auth_header=vertex_auth_header,
         drop_params=drops_unsupported_params(request_settings.get("drop_params")),
+        litellm_params=request_settings,
     )
 
     inlined_messages: Final = await async_inline_remote_media(
@@ -1936,7 +1938,7 @@ async def async_transform_request_body(
     )
     request_body: Final[RequestBody] = (
         await asyncify(transform)()
-        if _openai_messages_may_need_sync_media_fetch(inlined_messages, custom_llm_provider, model)
+        if openai_messages_may_need_sync_media_fetch(inlined_messages, custom_llm_provider, model)
         else transform()
     )
     return _with_default_output_budget(

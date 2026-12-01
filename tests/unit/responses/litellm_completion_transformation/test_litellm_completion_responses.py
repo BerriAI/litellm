@@ -34,6 +34,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     TOOL_CALLS_CACHE,
     ChatCompletionSession,
     LiteLLMCompletionResponsesConfig,
+    _tool_call_status,
 )
 from litellm.types.llms.base import HiddenParams
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams, ResponsesAPIResponse
@@ -9283,3 +9284,23 @@ def test_responses_bridge_sends_gemini_slice_fields_only_to_gemini_models(
         keeps_slices,
         keeps_slices,
     )
+
+
+@pytest.mark.parametrize(
+    ("function", "expected"),
+    (
+        (Function(name="f", arguments="{}"), "completed"),
+        ({"status": "in_progress"}, "in_progress"),
+        ({"status": ""}, "completed"),
+        ({"status": "not-a-status"}, "not-a-status"),
+        ({"status": "incomplete"}, "incomplete"),
+        ({}, "completed"),
+    ),
+)
+def test_tool_call_status_passes_the_stored_value_through(function: object, expected: str) -> None:
+    assert _tool_call_status(function) == expected
+
+
+def test_tool_call_status_rejects_a_receiver_without_get() -> None:
+    with pytest.raises(AttributeError):
+        _tool_call_status(object())
