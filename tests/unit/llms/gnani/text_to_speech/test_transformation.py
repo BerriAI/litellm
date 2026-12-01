@@ -117,13 +117,15 @@ def test_speech_rejects_an_audio_config_that_is_not_an_object():
 
 @pytest.mark.parametrize("response_format", ["flac", "aac"])
 def test_speech_rejects_formats_gnani_cannot_encode(response_format: str):
-    with pytest.raises(litellm.UnsupportedParamsError, match=response_format):
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"{response_format}.*mp3, wav, pcm, opus"):
         _speak(response_format=response_format)
 
 
 def test_speech_rejects_instructions_gnani_cannot_honor():
-    with pytest.raises(litellm.UnsupportedParamsError, match="instructions"):
+    with pytest.raises(litellm.UnsupportedParamsError, match="instructions") as raised:
         _speak(instructions="Speak warmly")
+
+    assert "response_format" not in str(raised.value)
 
 
 @respx.mock
