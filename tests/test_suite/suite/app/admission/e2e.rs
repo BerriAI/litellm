@@ -601,6 +601,7 @@ impl Stack {
         bound: &str,
     ) -> PlannedOp {
         PlannedOp {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             key: OperationKey {
                 request_id: request,
                 attempt_index: 0,
@@ -683,6 +684,7 @@ impl Stack {
     /// The price-contract operation of a new request on the stack's tool, bounded by `bound`.
     pub(in crate::app) fn tool_op(&self, bound: &str) -> PlannedOp {
         PlannedOp {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             resource: ResourceRef::McpTool(self.tool),
             contract: SettlementContract::PriceContract,
             ..self.op(RequestId::from_ulid(Ulid::new()), 0, 0, bound)
@@ -1396,6 +1398,7 @@ async fn attached_and_fan_out_ops_share_transactions() {
         let main = plan.ops[0].key;
         let request = main.request_id;
         let attached = |slot: u16, role: AttachedRole, resource: ResourceRef| PlannedOp {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             role: OperationRole::Attached(role),
             parent: Some(main),
             resource,
@@ -2148,6 +2151,7 @@ async fn lost_lease_never_dispatches_reserved_attached_op() {
         let mut plan = s.plan(None);
         let main = plan.ops[0].key;
         let guard = PlannedOp {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             role: OperationRole::Attached(AttachedRole::GuardrailPost),
             parent: Some(main),
             resource: ResourceRef::Guardrail(GuardrailId::new(Ulid::new())),
@@ -3183,6 +3187,7 @@ async fn cache_hit_settles_beside_dispatched_attachments_and_releases_the_rest()
         let mut plan = s.plan(None);
         let main = plan.ops[0].key;
         let attached = |slot: u16, role: AttachedRole, bound: &str| PlannedOp {
+ priced_at: jiff::Timestamp::UNIX_EPOCH,
             role: OperationRole::Attached(role),
             parent: Some(main),
             resource: ResourceRef::Guardrail(GuardrailId::new(Ulid::new())),

@@ -64,3 +64,46 @@ pub trait SpecAttestationRepo: Send + Sync {
         deployment: DeploymentId,
     ) -> impl Future<Output = Result<bool, AttestationError>> + Send;
 }
+
+/// How a provider spec declares its trust (§7.4.3): `Builtin` ships with the gateway,
+/// `Unverified` is an appended spec nobody vouched for, `Attested` asks for an attestation of
+/// its exact hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecTrust {
+    Builtin,
+    Unverified,
+    Attested,
+}
+
+impl SpecTrust {
+    pub fn name(&self) -> &'static str {
+        match self {
+            SpecTrust::Builtin => "builtin",
+            SpecTrust::Unverified => "unverified",
+            SpecTrust::Attested => "attested",
+        }
+    }
+}
+
+/// A provider spec being served: its id, the hash of its canonical text and the trust it declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecInfo {
+    pub id: String,
+    pub hash: [u8; 32],
+    pub trust: SpecTrust,
+}
+
+/// The specs in force now: what an attestation must name the hash of.
+pub trait ActiveSpecs: Send + Sync {
+    fn active(&self) -> impl Future<Output = Result<Vec<SpecInfo>, AttestationError>> + Send;
+}
+
+/// Every attestation by `(spec_id, spec_hash)`; the value is whether a contract overage flagged it
+/// for review (a flagged attestation no longer counts).
+pub trait AttestationStates: Send + Sync {
+    fn states(
+        &self,
+    ) -> impl Future<
+        Output = Result<std::collections::BTreeMap<(String, [u8; 32]), bool>, AttestationError>,
+    > + Send;
+}

@@ -511,6 +511,7 @@ impl Target {
     ) -> Result<litellm_domain::cost::bound::UpperBound, litellm_domain::cost::bound::Unboundable>
     {
         let request = FrozenRequest {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             body,
             raw: Bytes::new(),
             input_tokens,
@@ -1827,6 +1828,7 @@ fn cost_bound_fails_closed() {
         "a client-run tool is not a server tool"
     );
     let request = FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: chat_frozen(json!({})),
         raw: Bytes::new(),
         input_tokens: None,

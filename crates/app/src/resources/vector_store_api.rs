@@ -42,7 +42,6 @@ use super::vector_stores::{
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
-use crate::catalog::lookup;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::count_tokens::counted_in_rate;
@@ -118,7 +117,7 @@ fn search_plan(
     deployment: &DeploymentRow,
     store: VectorStoreId,
     key: OperationKey,
-    bound: UpperBound,
+    (bound, priced_at): (UpperBound, jiff::Timestamp),
     unboundable: Option<Unboundable>,
 ) -> CallPlan {
     CallPlan {
@@ -150,6 +149,7 @@ fn search_plan(
             contract: SettlementContract::Metered,
             charge: ChargePolicy::Billable,
             bound,
+            priced_at,
         }],
         admit_effects: Vec::new(),
     }
@@ -275,19 +275,23 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
         let svc = &*self.svc;
         let snapshot = svc.snapshot.load();
         let price = price_version(&snapshot)?;
-        let entry = snapshot.catalog.as_deref().and_then(|catalog| {
-            lookup(
-                catalog,
-                &deployment.provider,
-                &upstream_model_of(&deployment, None),
-            )
-        });
-        let prices = entry.map(|e| e.lowered.prices.clone()).unwrap_or_default();
+        // One instant prices the call: the entry the bound and the settlement share is resolved at it.
+        let priced_at = svc.clock.now();
+        let entry = snapshot.priced_entry(
+            &deployment,
+            &upstream_model_of(&deployment, None),
+            priced_at,
+        );
+        let prices = entry
+            .as_ref()
+            .map(|e| e.lowered.prices.clone())
+            .unwrap_or_default();
         let adjustments = entry
+            .as_ref()
             .map(|e| e.lowered.adjustments.clone())
             .unwrap_or_default();
         let ctx = PricingContext {
-            at: svc.clock.now(),
+            at: priced_at,
             explicit_cache: false,
             price_version: price,
         };
@@ -301,7 +305,14 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             part_index: 0,
             slot: Slot::PRIMARY,
         };
-        let plan = search_plan(group, &deployment, store, key, bound, unboundable);
+        let plan = search_plan(
+            group,
+            &deployment,
+            store,
+            key,
+            (bound, priced_at),
+            unboundable,
+        );
         let mut ticket = svc
             .admission
             .admit(p, AdmissionShape::VECTOR_STORE_SEARCH, plan)

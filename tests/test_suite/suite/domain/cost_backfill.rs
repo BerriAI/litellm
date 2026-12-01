@@ -1,13 +1,18 @@
 use std::collections::BTreeSet;
 
 use litellm_domain::cost::apply::PricingContext;
+use litellm_domain::cost::apply::apply;
 use litellm_domain::cost::backfill::{
-    OverrideError, ParsedOverrides, adjustment, explicit_cache, parse_model_prices,
+    CostAdjustments, OverrideError, ParsedOverrides, adjustment, explicit_cache,
+    parse_model_prices, parse_org_prices,
 };
 use litellm_domain::cost::lower::{PriceError, lower_entry};
 use litellm_domain::cost::meter::{CacheReadMode, Meter, OutputUnit, TokenKind};
+use litellm_domain::cost::price::Markup;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::{CatalogVersionId, DeploymentId, McpServerId, McpToolId, ModelGroupId};
+use litellm_domain::ids::{
+    CatalogVersionId, DeploymentId, McpServerId, McpToolId, ModelGroupId, OrgId,
+};
 use litellm_domain::money::Money;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
@@ -211,4 +216,218 @@ fn adjustment_of_a_detail_without_metered_usage_adds_nothing() {
     assert!(result.lines.is_empty());
     assert!(result.price_missing.is_empty());
     assert_eq!(result.price_version, ctx().price_version);
+}
+
+fn adjustment_row(
+    id: &str,
+    target: Value,
+    margin: &str,
+    discount: &str,
+    from: &str,
+    to: Option<&str>,
+) -> Value {
+    let mut row = json!({
+        "id": id,
+        "margin": margin,
+        "discount": discount,
+        "effective_from": from,
+        "effective_to": to,
+    });
+    for (key, value) in target.as_object().unwrap() {
+        row[key] = value.clone();
+    }
+    row
+}
+
+fn adjustments_of(rows: Vec<Value>) -> CostAdjustments {
+    CostAdjustments::parse(&json!({ "cost_adjustments": rows })).unwrap()
+}
+
+fn group() -> ModelGroupId {
+    ModelGroupId::new(Ulid::from_parts(1, 1))
+}
+
+#[test]
+fn a_margin_and_a_discount_scale_every_billed_rate() {
+    let lowered = entry(both_priced());
+    let usage = match llm_call() {
+        UsageDetail::Llm { usage, .. } => usage,
+        _ => unreachable!(),
+    };
+    let base = apply(&lowered.prices, &lowered.adjustments, &usage, &ctx()).unwrap();
+    assert_eq!(base.total, money("0.0024"));
+    for (margin, discount, expected) in [
+        ("0.25", "0", "0.003"),
+        ("0", "0.5", "0.0012"),
+        ("0.5", "0.2", "0.00288"),
+        ("0", "0", "0.0024"),
+    ] {
+        let adjusted = lowered.adjustments.clone().with_markup(Markup {
+            id: "a".to_owned(),
+            margin: margin.parse().unwrap(),
+            discount: discount.parse().unwrap(),
+        });
+        let priced = apply(&lowered.prices, &adjusted, &usage, &ctx()).unwrap();
+        assert_eq!(
+            priced.total,
+            money(expected),
+            "margin {margin} discount {discount}"
+        );
+        assert!(priced.is_complete());
+        for (line, plain) in priced.lines.iter().zip(&base.lines) {
+            assert_eq!(line.quantity, plain.quantity);
+            assert_eq!(line.amount, line.unit_price.times(line.quantity).unwrap());
+        }
+    }
+}
+
+#[test]
+fn an_adjustment_applies_inside_its_interval_to_its_target_and_the_group_wins() {
+    let provider = json!({"provider": "openai"});
+    let by_group = json!({"model_group_id": group().to_string()});
+    let rows = adjustments_of(vec![
+        adjustment_row(
+            "p",
+            provider,
+            "0.1",
+            "0",
+            "2026-01-01T00:00:00Z",
+            Some("2026-06-01T00:00:00Z"),
+        ),
+        adjustment_row("g", by_group, "1", "0", "2026-03-01T00:00:00Z", None),
+    ]);
+    let at = |text: &str| -> jiff::Timestamp { text.parse().unwrap() };
+    let id = |found: Option<Markup>| found.map(|markup| markup.id);
+    // Before either starts, and for a provider the rows do not name.
+    assert_eq!(
+        id(rows.resolve("openai", Some(group()), at("2025-12-31T23:59:59Z"))),
+        None
+    );
+    assert_eq!(
+        id(rows.resolve("anthropic", None, at("2026-02-01T00:00:00Z"))),
+        None
+    );
+    // The provider's row alone, from its start.
+    assert_eq!(
+        id(rows.resolve("openai", Some(group()), at("2026-01-01T00:00:00Z"))).as_deref(),
+        Some("p")
+    );
+    assert_eq!(
+        id(rows.resolve("openai", None, at("2026-04-01T00:00:00Z"))).as_deref(),
+        Some("p")
+    );
+    // The group's row wins over the provider's while both are in force; rows never stack.
+    let both = rows
+        .resolve("openai", Some(group()), at("2026-04-01T00:00:00Z"))
+        .unwrap();
+    assert_eq!((both.id.as_str(), both.margin), ("g", Decimal::ONE));
+    // The end is exclusive: at the provider row's end only the group's row is left.
+    assert_eq!(
+        id(rows.resolve("openai", None, at("2026-06-01T00:00:00Z"))),
+        None
+    );
+    assert_eq!(
+        id(rows.resolve("anthropic", Some(group()), at("2026-06-01T00:00:00Z"))).as_deref(),
+        Some("g")
+    );
+}
+
+#[test]
+fn an_unreadable_adjustment_row_adjusts_nothing_and_is_reported() {
+    let provider = json!({"provider": "openai"});
+    let good = adjustment_row(
+        "ok",
+        provider.clone(),
+        "0.1",
+        "0",
+        "2026-01-01T00:00:00Z",
+        None,
+    );
+    let rows = adjustments_of(vec![
+        good,
+        adjustment_row(
+            "negative",
+            provider.clone(),
+            "-0.1",
+            "0",
+            "2026-01-01T00:00:00Z",
+            None,
+        ),
+        adjustment_row(
+            "full-discount",
+            provider.clone(),
+            "0",
+            "1",
+            "2026-01-01T00:00:00Z",
+            None,
+        ),
+        adjustment_row(
+            "no-target",
+            json!({}),
+            "0",
+            "0",
+            "2026-01-01T00:00:00Z",
+            None,
+        ),
+        adjustment_row("bad-time", provider, "0", "0", "yesterday", None),
+    ]);
+    let rejected: Vec<&str> = rows.rejected.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        rejected,
+        ["negative", "full-discount", "no-target", "bad-time"]
+    );
+    assert!(!rows.is_empty());
+    assert!(CostAdjustments::parse(&json!({})).unwrap().is_empty());
+    assert_eq!(
+        CostAdjustments::parse(&json!({"cost_adjustments": {}})).unwrap_err(),
+        OverrideError::Shape
+    );
+}
+
+#[test]
+fn organization_prices_are_read_per_organization_and_malformed_ones_refused_whole() {
+    let org_a = OrgId::new(Ulid::from_parts(5, 1));
+    let org_b = OrgId::new(Ulid::from_parts(5, 2));
+    let content = json!({
+        "model_price_overrides": {"gpt-4o": both_priced()},
+        "org_price_overrides": {
+            org_a.to_string(): {"gpt-4o": input_priced()},
+            org_b.to_string(): {"private-model": both_priced(), "broken": {"input_cost_per_token": "x"}},
+        },
+    });
+    let held = parse_org_prices(&content).unwrap();
+    assert_eq!(held.len(), 2);
+    assert!(held[&org_a].prices.lookup("openai", "gpt-4o").is_some());
+    assert!(
+        held[&org_a]
+            .prices
+            .lookup("openai", "private-model")
+            .is_none()
+    );
+    assert!(
+        held[&org_b]
+            .prices
+            .lookup("openai", "private-model")
+            .is_some()
+    );
+    assert!(held[&org_b].rejected.contains_key("broken"));
+    // The gateway-wide entries are not an organization's.
+    assert!(
+        parse_model_prices(&content)
+            .unwrap()
+            .prices
+            .lookup("openai", "private-model")
+            .is_none()
+    );
+    assert!(parse_org_prices(&json!({})).unwrap().is_empty());
+    for malformed in [
+        json!({"org_price_overrides": []}),
+        json!({"org_price_overrides": {"not-an-org": {}}}),
+        json!({"org_price_overrides": {org_a.to_string(): []}}),
+    ] {
+        assert_eq!(
+            parse_org_prices(&malformed).unwrap_err(),
+            OverrideError::Shape
+        );
+    }
 }

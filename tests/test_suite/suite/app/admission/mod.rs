@@ -1254,6 +1254,7 @@ async fn a_server_budget_reserves_only_its_own_servers_calls() {
             server: other,
             tool: other_tool,
             ops: vec![litellm_app::admission::PlannedOp {
+                priced_at: jiff::Timestamp::UNIX_EPOCH,
                 resource: ResourceRef::McpTool(other_tool),
                 ..s.tool_op("0.25")
             }],

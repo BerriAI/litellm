@@ -39,7 +39,7 @@ use litellm_test_suite::tenant::GroupPolicy;
 use ulid::Ulid;
 
 use super::{Recorder, World, completed_usage, money, world_limited};
-use crate::app::inference::rig::STUB_RESPONSES;
+use crate::app::inference::rig::{STUB_RESPONSES, offset_from_now, price_content};
 use crate::support::bounded;
 
 const PROVIDER_FILE_OUT: &str = "prov-file-OUT";
@@ -878,6 +878,52 @@ async fn create_and_passthrough_batch_registration_admit_alike() {
             assert_eq!(created, expected, "{case:?}: the batches endpoint");
             assert_eq!(announced, expected, "{case:?}: the passthrough");
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_margin_prices_a_batch_bound_and_a_batch_priced_before_it_settles_without_it() {
+    bounded(async {
+        let b = batches_world("batch_margin", hard("100"), None).await;
+        let owner = b.w.owner().await;
+        let early = b
+            .file(&owner, "batch", vec![bound(b.w.group, 10_000, 5_000)])
+            .await;
+        let late = b
+            .file(&owner, "batch", vec![bound(b.w.group, 10_000, 5_000)])
+            .await;
+        let first = b.create(&owner, &early).await.unwrap();
+        // The margin starts after the first batch was priced and before the second is.
+        b.w.rig
+            .publish_price_content(price_content(
+                Some((STUB_RESPONSES, "1", (offset_from_now(0), None))),
+                None,
+            ))
+            .await;
+        let second = b.create(&owner, &late).await.unwrap();
+        let first_op = b.job(&first.id).await.operation;
+        let second_op = b.job(&second.id).await.operation;
+        let (plain, marked) = (b.reserved(first_op).await, b.reserved(second_op).await);
+        assert!(plain > rust_decimal::Decimal::ZERO);
+        assert_eq!(
+            marked,
+            plain * rust_decimal::Decimal::TWO,
+            "the bound of a batch created under the margin carries it"
+        );
+        b.finish(&first.id, JobTerminal::Completed, true).await;
+        b.finish(&second.id, JobTerminal::Completed, true).await;
+        let settled_first = b.w.settled_amount(first_op).await.unwrap();
+        let settled_second = b.w.settled_amount(second_op).await.unwrap();
+        assert!(settled_first > rust_decimal::Decimal::ZERO);
+        assert_eq!(
+            settled_second,
+            settled_first * rust_decimal::Decimal::TWO,
+            "each batch settles under the adjustment of the instant it was priced at, whenever it is polled"
+        );
+        assert!(settled_first <= plain && settled_second <= marked);
+        b.w.close().await;
     })
     .await;
 }

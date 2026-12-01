@@ -58,7 +58,9 @@ use ulid::Ulid;
 use url::Url;
 
 use crate::app::admission::e2e::Setup;
-use crate::app::inference::rig::{Rig, closed_port, ollama_adapter};
+use crate::app::inference::rig::{
+    Rig, closed_port, offset_from_now, ollama_adapter, price_content,
+};
 use crate::infra_redis::limiter::connect;
 use crate::support::bounded;
 
@@ -1707,6 +1709,64 @@ async fn write_failure_does_not_change_breaker_state_or_probe_result() {
         );
         assert!(log.rows().is_empty());
         world.rig.close().await;
+    })
+    .await;
+}
+
+/// What one probe of `llama3` (4 tokens in, 1 out) settled at and was bounded at, on a world whose
+/// model carries rates of 1e-6 per input token and 2e-6 per output token and whose provider
+/// carries a margin of 100% over `window`.
+async fn probed_with_margin(
+    case: &str,
+    window: (jiff::Timestamp, Option<jiff::Timestamp>),
+) -> (rust_decimal::Decimal, rust_decimal::Decimal) {
+    let world = probe_world(case, Some(30), answer(Some((4, 1)))).await;
+    insert_system_team(&world.rig).await;
+    let mut content = price_content(Some((OLLAMA, "1", window)), None);
+    content["model_price_overrides"] = json!({
+        "llama3": { "input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002 }
+    });
+    world.rig.publish_price_content(content).await;
+    let job = world.job();
+    let lease = lease_of(&world.rig, PROBE, 1).await;
+    world.cool().await;
+    job.run_once(&lease).await.unwrap();
+    let events = world.events().await;
+    assert_eq!(events.len(), 1, "one spend event");
+    let bound = sqlx::query_scalar!(
+        "SELECT upper_bound FROM billing_operations WHERE deployment_id = $1",
+        to_uuid(world.deployment.ulid())
+    )
+    .fetch_one(&world.rig.stack.fx.h.pool)
+    .await
+    .unwrap();
+    let cost = events[0].cost;
+    world.rig.close().await;
+    (cost, bound)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_margin_prices_the_probe_bound_and_settlement() {
+    bounded(async {
+        let (cost, bound) =
+            probed_with_margin("jobs_p3_probe_margin", (offset_from_now(3600), None)).await;
+        assert_eq!(cost, "0.000012".parse().unwrap(), "6e-6 of tokens, doubled");
+        assert!(cost <= bound, "the settlement never exceeds the bound");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_probe_settles_at_the_instant_it_was_priced_by_the_clock_not_the_ledgers_event_time() {
+    bounded(async {
+        // The world's clock runs an hour ahead of the ledger's: the margin starts between the
+        // two, so only the clock's instant (the one the probe was priced at) is inside it.
+        let (cost, bound) =
+            probed_with_margin("jobs_p3_probe_anchor", (offset_from_now(-1800), None)).await;
+        assert_eq!(cost, "0.000012".parse().unwrap());
+        assert!(cost <= bound);
     })
     .await;
 }

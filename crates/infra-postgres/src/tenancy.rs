@@ -1064,7 +1064,7 @@ impl TenancyRepo for PgTenancyRepo {
                 .map_err(persistence)?;
         }
         let deployment_owners = sqlx::query_scalar!(
-            "UPDATE deployments SET deleted_at = now(), updated_at = now()
+            "UPDATE deployments SET deleted_at = now(), updated_at = now(), credential_id = NULL
               WHERE model_group_id = $1 AND deleted_at IS NULL
              RETURNING owner_org",
             id

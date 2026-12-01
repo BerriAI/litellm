@@ -1,0 +1,13 @@
+# Legacy cost tracking routes (appendix A.2 g35) and where they went (plan P10 Task 19).
+# disposition: route (new route), not_applicable (reason), other_phase (phase).
+# The "block requests for models without pricing" switch is the `pricing` namespace of settings.
+rows = [
+  ["GET", "/config/cost_margin_config", "route", "GET /admin/v1/cost-adjustments"],
+  ["PATCH", "/config/cost_margin_config", "route", "PATCH /admin/v1/cost-adjustments/{id}"],
+  ["GET", "/config/cost_discount_config", "route", "GET /admin/v1/cost-adjustments"],
+  ["PATCH", "/config/cost_discount_config", "route", "PATCH /admin/v1/cost-adjustments/{id}"],
+  ["GET", "/config/block_requests_for_models_without_pricing", "route", "GET /admin/v1/settings/{namespace}"],
+  ["PATCH", "/config/block_requests_for_models_without_pricing", "route", "PUT /admin/v1/settings/{namespace}"],
+  ["POST", "/cost/estimate", "route", "POST /admin/v1/pricing/estimate"],
+  ["POST", "/cost/predict-cache", "route", "POST /admin/v1/pricing/estimate"],
+]

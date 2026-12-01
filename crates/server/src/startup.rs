@@ -171,6 +171,7 @@ use crate::config::{
 use crate::console_assets;
 use crate::hot_reload::ConfigWatcher;
 use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
+use crate::models_wiring;
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
 use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
 use crate::mcp_gateway;
@@ -953,6 +954,16 @@ async fn start(
         credential_service: Arc::clone(&credential_service),
         team_sealer: Arc::clone(&team_sealer),
     })?;
+    let model_routes = models_wiring::routes(models_wiring::ModelsParts {
+        cfg,
+        identity: &identity,
+        pools: &pools,
+        http: &boot.http,
+        credentials: &credential_service,
+        snapshot: &snapshot,
+        registry: &providers.registry,
+        aliases: &boot.aliases,
+    });
     let search_routes = serving.as_ref().map(|inference| {
         p9_wiring::search_routes(
             &pools,
@@ -993,7 +1004,8 @@ async fn start(
                     keys: &mcp_keys,
                 }))
                 .merge(ops_routes)
-                .merge(request_log_routes),
+                .merge(request_log_routes)
+                .merge(model_routes),
         )
         .await?,
     );

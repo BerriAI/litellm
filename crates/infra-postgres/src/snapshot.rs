@@ -794,29 +794,29 @@ async fn fetch_deployments(
         .collect())
 }
 
-struct DeploymentRecord {
-    id: Uuid,
-    model_group_id: Uuid,
-    owner_org: Option<Uuid>,
-    provider: String,
-    endpoint: serde_json::Value,
-    credential_id: Option<Uuid>,
-    admin_state: String,
-    version: i64,
-    rpm: Option<i64>,
-    tpm: Option<i64>,
-    ptu_count: Option<i32>,
-    cost_per_ptu_per_hour: Option<Decimal>,
-    upstream_model: String,
-    protocol: Option<String>,
-    weight: i32,
-    region: Option<String>,
-    tags: Vec<String>,
-    params: serde_json::Value,
-    group_kind: String,
+pub(crate) struct DeploymentRecord {
+    pub(crate) id: Uuid,
+    pub(crate) model_group_id: Uuid,
+    pub(crate) owner_org: Option<Uuid>,
+    pub(crate) provider: String,
+    pub(crate) endpoint: serde_json::Value,
+    pub(crate) credential_id: Option<Uuid>,
+    pub(crate) admin_state: String,
+    pub(crate) version: i64,
+    pub(crate) rpm: Option<i64>,
+    pub(crate) tpm: Option<i64>,
+    pub(crate) ptu_count: Option<i32>,
+    pub(crate) cost_per_ptu_per_hour: Option<Decimal>,
+    pub(crate) upstream_model: String,
+    pub(crate) protocol: Option<String>,
+    pub(crate) weight: i32,
+    pub(crate) region: Option<String>,
+    pub(crate) tags: Vec<String>,
+    pub(crate) params: serde_json::Value,
+    pub(crate) group_kind: String,
 }
 
-fn deployment_row(r: DeploymentRecord) -> Result<DeploymentRow, SnapshotError> {
+pub(crate) fn deployment_row(r: DeploymentRecord) -> Result<DeploymentRow, SnapshotError> {
     const TABLE: &str = "deployments";
     let invalid =
         |field: &str, e: &dyn Display| decode(TABLE, from_uuid(r.id), format!("{field}: {e}"));
@@ -926,5 +926,5 @@ async fn fetch_overrides(
     };
     let revision = u64::try_from(row.revision)
         .map_err(|_| decode("price_override_versions", 0, "negative revision".to_owned()))?;
-    Ok((revision, (revision > 0).then_some(row.content)))
+    Ok((revision, Some(row.content)))
 }

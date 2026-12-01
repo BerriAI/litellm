@@ -12,6 +12,7 @@ use litellm_app::sandbox::{
 };
 use litellm_domain::cost::backfill::parse_model_prices;
 use litellm_domain::cost::catalog::{Capabilities, CatalogEntry};
+use litellm_domain::cost::price::Markup;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{HarnessSessionId, OperationId, SandboxProfileId};
 use litellm_domain::limits::ScopeKind;
@@ -28,6 +29,7 @@ use rust_decimal::Decimal;
 use serde_json::json;
 use ulid::Ulid;
 
+use crate::app::inference::rig::offset_from_now;
 use crate::infra_postgres::billing::{Ledger, Table, dec, monthly};
 use crate::support::bounded;
 
@@ -617,6 +619,123 @@ async fn the_reservation_is_renewed_by_any_instance_and_only_for_its_own_session
                 .renew(&[(HarnessSessionId::new(Ulid::new()), state.op)])
                 .await,
             0
+        );
+        f.ledger.close().await;
+    })
+    .await;
+}
+
+/// A price source that lays a margin of 100% over the profile's rates for the calls priced at an
+/// instant inside `window` (start, optional end), and prices every other instant, and the lookup
+/// that names no instant, at the plain rates.
+struct Margined {
+    base: Prices,
+    window: (jiff::Timestamp, Option<jiff::Timestamp>),
+}
+
+impl PriceLookup for Margined {
+    fn model(
+        &self,
+        version: &PriceVersion,
+        provider: &ProviderId,
+        model: &str,
+    ) -> Option<Arc<CatalogEntry>> {
+        self.base.model(version, provider, model)
+    }
+
+    fn model_at(
+        &self,
+        version: &PriceVersion,
+        provider: &ProviderId,
+        model: &str,
+        at: jiff::Timestamp,
+    ) -> Option<Arc<CatalogEntry>> {
+        let plain = self.model(version, provider, model)?;
+        let (from, to) = self.window;
+        if from <= at && to.is_none_or(|end| at < end) {
+            let markup = Markup {
+                id: "margin".to_owned(),
+                margin: Decimal::ONE,
+                discount: Decimal::ZERO,
+            };
+            return Some(Arc::new(CatalogEntry::clone(&plain).with_markup(markup)));
+        }
+        Some(plain)
+    }
+}
+
+/// Makes the fixture's billing price through [`Margined`] over `window`.
+fn with_margin(
+    f: &mut Fixture,
+    price: &SandboxPrice,
+    window: (jiff::Timestamp, Option<jiff::Timestamp>),
+) {
+    let base = Prices(BTreeMap::from([(
+        f.profile.to_string(),
+        entry(f.profile, price),
+    )]));
+    f.billing = SandboxBilling::new(
+        f.ledger.repo.clone(),
+        Arc::new(Margined { base, window }),
+        Arc::new(Version(f.ledger.price)),
+        SystemClock,
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_margin_prices_the_session_bound_and_each_turn_settlement() {
+    bounded(async {
+        let price = priced("0.01", "0.50");
+        let mut f = fixture("sandbox_billing_margin", Some(price), "10.00").await;
+        with_margin(&mut f, &price, (offset_from_now(3600), None));
+        let id = HarnessSessionId::new(Ulid::new());
+        let state = f.reserve(id).await;
+        assert_eq!(
+            f.reserved().await,
+            dec("3.00"),
+            "the session bound is the plain 1.50 with the margin"
+        );
+        next_of(f.turn(&stored(id, 0, 0, Some(state)), 0, 30).await);
+        assert_eq!(
+            f.settled().await,
+            dec("1.60"),
+            "30 seconds and the session, doubled"
+        );
+        assert_eq!(
+            f.reserved().await,
+            dec("1.40"),
+            "the next operation is bounded under the margin as well"
+        );
+        f.ledger.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_turn_settles_at_the_instant_its_operation_was_priced_not_when_it_settles() {
+    bounded(async {
+        let price = priced("0.01", "0.50");
+        let mut f = fixture("sandbox_billing_anchor", Some(price), "10.00").await;
+        with_margin(&mut f, &price, (offset_from_now(60), None));
+        let id = HarnessSessionId::new(Ulid::new());
+        let state = f.reserve(id).await;
+        assert_eq!(
+            f.reserved().await,
+            dec("3.00"),
+            "the margin is in force now"
+        );
+        // The operation was priced before the margin started, whatever the time of settlement.
+        let anchored = SessionBillingState {
+            priced_at: Some(offset_from_now(7200)),
+            ..state
+        };
+        next_of(f.turn(&stored(id, 0, 0, Some(anchored)), 0, 30).await);
+        assert_eq!(
+            f.settled().await,
+            dec("0.80"),
+            "the settlement uses the recorded pricing instant, so no margin"
         );
         f.ledger.close().await;
     })

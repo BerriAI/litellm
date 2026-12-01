@@ -375,7 +375,10 @@ impl AdminRig {
             gate(),
             30,
             Default::default(),
-        ));
+        )
+        .with_global_groups(Arc::new(
+            litellm_infra_postgres::admin_models::PgModelAdminRepo::new(&base.pools),
+        )));
         let settings_routes = litellm_api_http::admin::settings::router(
             admin_auth.clone(),
             Arc::clone(&settings),
@@ -596,6 +599,10 @@ impl AdminRig {
             admin_auth.clone(),
             public_edge.clone(),
         );
+        let models_routes = super::admin_models::routes(&base, admin_auth.clone(), public_edge.clone());
+        let pricing_routes = super::admin_pricing::routes(&base, admin_auth.clone(), public_edge.clone());
+        let passthrough_routes =
+            super::admin_passthrough::routes(&base, admin_auth.clone(), public_edge.clone());
         let app = admin_router(state)
             .merge(me_routes)
             .merge(ops_routes)
@@ -618,6 +625,9 @@ impl AdminRig {
             .merge(team_routes)
             .merge(audit_routes)
             .merge(ui_config_routes)
+            .merge(models_routes)
+            .merge(pricing_routes)
+            .merge(passthrough_routes)
             .merge(public);
         AdminRig {
             base,

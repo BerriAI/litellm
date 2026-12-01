@@ -268,6 +268,7 @@ fn polly_bounds_a_call_by_the_characters_of_its_input() {
     let polly = PollyAdapter::new(deps()).unwrap();
     let target = Target::new("http://127.0.0.1:1", "neural", &REGION);
     let request = FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Media(MediaBody::Speech(speech_request(
             json!({"input": "x".repeat(100)}),
         ))),
@@ -579,6 +580,7 @@ fn textract_is_refused_at_admission_while_the_catalog_has_no_price_for_it() {
     let textract = TextractAdapter::new(deps()).unwrap();
     let target = Target::new("http://127.0.0.1:1", TEXTRACT_MODEL, &REGION);
     let request = FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Media(MediaBody::Ocr(OcrCall {
             request: ocr_request(document("image/png", b"x")),
             pages: None,

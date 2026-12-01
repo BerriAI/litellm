@@ -2065,6 +2065,7 @@ PG outbox 只传播已提交事实，不负责财务结算：业务事务只写�
   - 补价：管理员为未定价模型补充覆盖价后，后台任务按新版本生成 `spend_adjustment` 事件（新事件，原事件不改写，§8.4.2.3）。
   - 启动时，二进制内嵌快照以内容 hash 幂等 upsert 为一个目录版本，但**只有** DB 中标记为 active 的版本被使用；滚动发布期间新旧二进制的内嵌快照不同，也不会导致不同实例使用不同价格。
 - **供应链信任**：官方默认源是 GitHub raw 上的 `BerriAI/litellm` main 分支。默认**不开启**远程刷新；开启时 URL 必须显式配置，并可配置期望的内容签名或固定 commit。
+- **实现期回写（P10 models 追加，协调者裁定 2026-12-01）**：① 组织级价格覆盖：价格覆盖版本内容增加 `org_price_overrides: {<org_id>: {<model>: {<价格字段>}}}`（无 DDL 变更，仍是同一条不可变版本线，写入同样 bump global revision 与 `overrides_revision`）。`org_admin` 只能读写本组织的条目（`price-overrides` 的 `org_id` 参数；全局条目仍只有平台可写，org_admin 对全局为 403；看不到的组织一律 404），条目必须指向本组织某个私有 deployment 的上游模型（`<model>` 或 `<provider>/<model>`），否则 422。快照为有覆盖的组织各持一份叠加了该组织条目的目录（`Snapshot.org_catalogs`），**只**用于该组织私有 deployment 的计价、费用上界、`catalog_only` 判定与 `info`；全局 deployment 与其他组织永远用全局目录，因此组织无法压低平台模型的价格。② 成本调整运行期生效：`cost_adjustments` 随版本读入快照（`Snapshot.cost_adjustments`），按 deployment 的 provider 与 model group 在 `event_at` 解析出至多一条（model group 优先于 provider，不叠加，区间左闭右开），折入条目的 `Adjustments` 作为 `Markup`，每条费率乘 `(1 + margin) × (1 - discount)`；准入费用上界（`apply_peak`）、结算（`apply`）与 `pricing/estimate` 走同一函数，所以三者一致。结算的 `evidence.cost_adjustment = {id, margin, discount}` 记录所用调整；估算响应带同名字段，`pricing/estimate` 新增可选 `model_group_id` 与 `org_id`。
 
 ### 8.9 可观测性
 
