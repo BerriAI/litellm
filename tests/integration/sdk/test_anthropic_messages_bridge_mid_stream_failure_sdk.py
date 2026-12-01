@@ -19,7 +19,7 @@ from integration._support.anthropic_sse import (
     user_prompt,
 )
 from integration._support.client import eventually, object_value
-from integration._support.openai_wire import answering_model_discovery, chat_stream, posted_targets
+from integration._support.openai_wire import answering_model_discovery, chat_stream, posted_targets, responses_stream
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import TypeAdapter
 
@@ -238,3 +238,65 @@ async def test_sdk_router_stream_retried_before_content_logs_the_message_id_the_
         TypeAdapter(tuple[object, object]).validate_python(successes[0])[1]
     )
     assert logged["id"] == message_id(events) == "msg_attempt_1"
+
+
+@pytest.mark.parametrize("caching", [False, True], ids=["uncached", "cache-miss"])
+@pytest.mark.parametrize(
+    ("provider_model", "target", "stream"),
+    [
+        (f"hosted_vllm/{_BACKEND}", "/v1/chat/completions", chat_stream),
+        (f"openai/{_BACKEND}", "/v1/responses", responses_stream),
+    ],
+    ids=["chat-completions-bridge", "responses-bridge"],
+)
+async def test_sdk_router_bridged_stream_retried_before_content_logs_the_message_id_the_client_saw(
+    provider_model: str,
+    target: str,
+    stream: Callable[[str, str, str], tuple[bytes, bytes, bytes]],
+    caching: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", litellm.Cache() if caching else litellm.cache)
+    probe: Final = _CallbackProbe()
+    litellm.callbacks.append(probe)
+    marker: Final = uuid.uuid4().hex
+    attempts: Final = Attempts()
+
+    def respond(request: Request) -> Reply:
+        assert (request.method, request.target) == ("POST", target), request
+        assert marker in request.body.decode(), request.body
+        attempt: Final = attempts.record(marker)
+        chunks: Final = stream(f"upstream-{marker}-a{attempt}", _BACKEND, _TEXT)
+        return dropping_reply(chunks, abort_after=1) if attempt == 1 else stream_reply(chunks)
+
+    with wire_server(answering_model_discovery(respond)) as wire:
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "bridged",
+                    "litellm_params": {"model": provider_model, "api_base": wire.url + "/v1", "api_key": _PROVIDER_KEY},
+                }
+            ],
+            num_retries=1,
+        )
+        response: Final = await router.aanthropic_messages(
+            model="bridged",
+            max_tokens=16,
+            stream=True,
+            messages=[{"role": "user", "content": marker}],
+            caching=caching,
+        )
+        assert isinstance(response, AsyncIterable), response
+        frames: Final = [frame async for frame in response]
+        events: Final = parse_sse(b"".join(frame for frame in frames if isinstance(frame, bytes)).decode())
+        assert delta_text(events) == _TEXT, events
+        assert event_types(events).count("message_start") == 1, events
+        assert attempts.count(marker) == 2
+        await _settled(probe.successes)
+        await GLOBAL_LOGGING_WORKER.flush()
+    successes: Final = probe.successes()
+    assert len(successes) == 1, successes
+    logged: Final = TypeAdapter(dict[str, object]).validate_python(
+        TypeAdapter(tuple[object, object]).validate_python(successes[0])[1]
+    )
+    assert logged["id"] == message_id(events), (logged["id"], message_id(events))

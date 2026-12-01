@@ -10,6 +10,7 @@ from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
     AnthropicMessagesStreamingResponse,
     BaseAnthropicMessagesStreamingIterator,
     aclose_if_supported,
+    inner_litellm_logging_obj,
     is_message_stop_chunk,
     is_provider_error_chunk,
 )
@@ -54,7 +55,7 @@ class AnthropicMessagesStreamCacheWriter:
 
     @property
     def litellm_logging_obj(self) -> "LiteLLMLoggingObj | None":
-        return self.stream.litellm_logging_obj if isinstance(self.stream, AnthropicMessagesStreamingResponse) else None
+        return inner_litellm_logging_obj(self.stream)
 
     @property
     def chunks(self) -> "list[ModelResponseStream] | None":

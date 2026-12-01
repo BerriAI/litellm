@@ -479,6 +479,11 @@ async def sse_frames(stream: AsyncIterator[bytes]) -> AsyncGenerator[bytes, None
         await reads.aclose()
 
 
+def inner_litellm_logging_obj(stream: object) -> LiteLLMLoggingObj | None:
+    logging_obj: Final = getattr(stream, "litellm_logging_obj", None)
+    return logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None
+
+
 class SafeguardedAnthropicSSEStream:
     def __init__(self, stream: AsyncIterator[bytes], evaluator: "SafeguardsEvaluator") -> None:
         self._stream: Final = stream
