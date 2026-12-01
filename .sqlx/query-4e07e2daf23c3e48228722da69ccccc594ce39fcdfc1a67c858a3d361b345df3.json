@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome, org_id, user_id,\n                                     client_ip, user_agent, body_stored, session_id, trace_id, tags,\n                                     error_message)\n           VALUES ($1, timestamptz 'epoch' + $2::bigint * interval '1 microsecond', 'inference', 'chat', 'success',\n                   $3, $4, '10.0.0.9'::inet, 'ua', $5,\n                   'session-1', 'trace-1', ARRAY['tag'], 'error text')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4e07e2daf23c3e48228722da69ccccc594ce39fcdfc1a67c858a3d361b345df3"
+}

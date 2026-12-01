@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT team_id, request_body, response_body, upstream_request, truncated\n                 FROM request_log_bodies\n                WHERE request_id = $1\n                  AND started_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "request_body",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 2,
+        "name": "response_body",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 3,
+        "name": "upstream_request",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 4,
+        "name": "truncated",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "43856503ec56f0275e8f63691ec3c2edb7121d55faa1cee4d90583d4091e6e4a"
+}

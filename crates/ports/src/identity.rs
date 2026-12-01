@@ -307,13 +307,13 @@ pub trait IdentityRepo: Send + Sync {
         &self,
     ) -> impl Future<Output = Result<(AuthSettings, u64), IdentityRepoError>> + Send;
 
+    /// `confirmed_lockout`: the change took the caller's own address out of an allowlist and the
+    /// caller confirmed it; it is recorded in the audit details as `confirmed_lockout`.
     fn update_auth_settings(
         &self,
         audit: &AuditEntry,
         expected_version: u64,
         settings: &AuthSettings,
-        /// The change took the caller's own address out of an allowlist and the caller confirmed it:
-        /// recorded in the audit details as `confirmed_lockout`.
         confirmed_lockout: bool,
     ) -> impl Future<Output = Result<u64, IdentityRepoError>> + Send;
 

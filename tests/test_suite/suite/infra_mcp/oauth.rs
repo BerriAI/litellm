@@ -3763,13 +3763,19 @@ mod draft_relay {
         let alice = env.user(ALICE).await;
         let bob = env.user("bob@example.com").await;
         let draft_id = McpServerId::new(Ulid::new());
-        let target = |user: &GatewayUser| FlowTarget {
-            draft: draft_id,
-            user: user.id,
-            org: user.org,
-            email: user.email.as_deref(),
-            def: &def,
-        };
+        fn flow_target<'a>(
+            draft: McpServerId,
+            def: &'a McpServerDef,
+            user: &'a GatewayUser,
+        ) -> FlowTarget<'a> {
+            FlowTarget {
+                draft,
+                user: user.id,
+                org: user.org,
+                email: user.email.as_deref(),
+                def,
+            }
+        }
         let client = FlowClient {
             issuer: &registered.issuer,
             client_id: &registered.client_id,
@@ -3778,7 +3784,12 @@ mod draft_relay {
         };
         let scopes = vec!["mcp.read".to_owned()];
         let url = relay
-            .authorize(&target(&alice), &client, &redirect(), &scopes)
+            .authorize(
+                &flow_target(draft_id, &def, &alice),
+                &client,
+                &redirect(),
+                &scopes,
+            )
             .await
             .unwrap();
         let sent = query_of(&url);
@@ -3790,7 +3801,7 @@ mod draft_relay {
         assert!(
             relay
                 .redeem(
-                    &target(&bob),
+                    &flow_target(draft_id, &def, &bob),
                     &client,
                     &callback.code,
                     &callback.state,
@@ -3800,13 +3811,18 @@ mod draft_relay {
                 .is_err()
         );
         let url = relay
-            .authorize(&target(&alice), &client, &redirect(), &scopes)
+            .authorize(
+                &flow_target(draft_id, &def, &alice),
+                &client,
+                &redirect(),
+                &scopes,
+            )
             .await
             .unwrap();
         let callback = env.visit(&url).await;
         let grant = relay
             .redeem(
-                &target(&alice),
+                &flow_target(draft_id, &def, &alice),
                 &client,
                 &callback.code,
                 &callback.state,
@@ -3818,7 +3834,7 @@ mod draft_relay {
         assert_eq!(grant.scopes, ["mcp.read"]);
         let replay = relay
             .redeem(
-                &target(&alice),
+                &flow_target(draft_id, &def, &alice),
                 &client,
                 &callback.code,
                 &callback.state,

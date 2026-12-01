@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO limit_policy_templates (id, owner_org, name, policy) VALUES ($1, NULL, 'gold', '{}')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "90b226f7afc8b8f68871f39814f646ca39161a3c07f33752515eb27d62ecc51c"
+}

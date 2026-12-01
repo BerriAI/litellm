@@ -179,6 +179,8 @@ impl Rig {
                     NewTeam {
                         org,
                         name: format!("team-{name}"),
+                        limit_policy: None,
+                        allowed_models: None,
                     },
                 )
                 .await
@@ -234,7 +236,13 @@ impl Rig {
         let routing = RoutingAdmin::new(
             PgModelAdminRepo::new(&pools),
             UlidGen,
-            SettingsAdmin::new(PgSettingsRepo::new(&pools), UlidGen, gate(), 30),
+            SettingsAdmin::new(
+                PgSettingsRepo::new(&pools),
+                UlidGen,
+                gate(),
+                30,
+                Default::default(),
+            ),
         );
         Rig {
             db_url: db.url(),

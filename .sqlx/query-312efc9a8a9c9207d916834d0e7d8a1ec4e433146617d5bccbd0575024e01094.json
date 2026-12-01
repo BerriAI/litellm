@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spend_events\n             (event_at, event_id, operation_id, request_id, attempt_index, part_index, slot,\n              role, attached_role, origin, parent_operation_id, parent_request_id, org_id,\n              team_id, project_id, key_id, user_id, end_user_id, tags, resource_kind,\n              resource_id, deployment_id, provider, charge_policy, settlement_basis, status,\n              catalog_version_id, overrides_revision, cost, price_missing, detail,\n              cost_breakdown, evidence, requested_group_id, served_group_id, cache_hit)\n           SELECT timestamptz 'epoch' + $1::bigint * interval '1 microsecond', $2, $3, $4, $5,\n                  $6, $7, $8, $9, $10, $11,\n                  (SELECT p.request_id FROM billing_operations p WHERE p.id = $11::uuid),\n                  $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26,\n                  $27, $28, $29, $30, $31, $32, $33, $34, $35",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int8",
+        "Int4",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "TextArray",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Int8",
+        "Numeric",
+        "Bool",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb",
+        "Uuid",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "312efc9a8a9c9207d916834d0e7d8a1ec4e433146617d5bccbd0575024e01094"
+}

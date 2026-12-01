@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, request_log_retention_days AS \"days!\" FROM organizations\n                WHERE deleted_at IS NULL AND request_log_retention_days IS NOT NULL\n                  AND request_log_retention_days < $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "days!",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "7bd9a5e9b8f741dce6f701ba82aede44375541602afa58a12754d8d4a998fc24"
+}

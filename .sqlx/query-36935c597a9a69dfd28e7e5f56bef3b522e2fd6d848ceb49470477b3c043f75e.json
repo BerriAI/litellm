@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.id AS \"id!\"\n             FROM budget_accounts a\n             JOIN unnest($1::text[], $2::text[]) AS s(kind, id)\n               ON a.scope_kind = s.kind AND a.scope_id = s.id\n             JOIN unnest($3::text[], $4::text[]) AS p(period, start)\n               ON a.period_type = p.period AND a.period_start = p.start::date\n            WHERE a.resource_kind IS NULL\n               OR (a.resource_kind = $5 AND a.resource_id = $6)\n            ORDER BY a.id\n              FOR UPDATE OF a",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "36935c597a9a69dfd28e7e5f56bef3b522e2fd6d848ceb49470477b3c043f75e"
+}

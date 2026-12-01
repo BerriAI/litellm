@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE teams SET limit_template_id = $3, limit_policy = NULL,\n                              version = version + 1, updated_at = now()\n                        WHERE id = $1 AND version = $2 AND deleted_at IS NULL\n                    RETURNING org_id, version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "6630c579b478c0fe2be675609a160fe129516adf886409e90730d84bf5c49e0f"
+}

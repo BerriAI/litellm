@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g.owner_org AS \"owner_org?\",\n                      (SELECT d.provider FROM deployments d\n                        WHERE d.model_group_id = g.id AND d.deleted_at IS NULL\n                          AND d.owner_org IS NOT DISTINCT FROM g.owner_org\n                          AND (d.upstream_model = $2 OR d.provider || '/' || d.upstream_model = $2)\n                        ORDER BY d.id LIMIT 1) AS \"provider?\"\n                 FROM model_groups g\n                WHERE g.id = $1 AND g.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_org?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "provider?",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      null
+    ]
+  },
+  "hash": "0c4b5cb1834b63aff5b3f76ec41a6d36615e2c4a868dad836cef091bf93ef398"
+}

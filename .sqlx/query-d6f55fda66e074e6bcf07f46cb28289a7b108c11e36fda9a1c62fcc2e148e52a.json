@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO access_group_members (id, access_group_id, model_group_id)\n                 SELECT gen_random_uuid(), $1, m FROM unnest($2::uuid[]) AS m",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d6f55fda66e074e6bcf07f46cb28289a7b108c11e36fda9a1c62fcc2e148e52a"
+}

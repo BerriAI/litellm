@@ -6,7 +6,6 @@ use serde_json::Value;
 use url::Url;
 
 use super::bridge::BridgeConfig;
-use super::bridge::BridgeConfig;
 use super::kill_switch::{KillAuth, KillSwitchConfig};
 use super::price::AgentPrice;
 use crate::ids::{AgentId, CredentialId, OrgId, UserId};

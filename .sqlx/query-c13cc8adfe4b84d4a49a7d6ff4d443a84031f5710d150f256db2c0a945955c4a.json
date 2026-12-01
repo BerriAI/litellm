@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) FILTER (WHERE user_id IS NOT NULL) AS \"named!\",\n                  count(*) FILTER (WHERE client_ip IS NOT NULL OR user_agent IS NOT NULL) AS \"traced!\"\n             FROM request_logs WHERE org_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "named!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "traced!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "c13cc8adfe4b84d4a49a7d6ff4d443a84031f5710d150f256db2c0a945955c4a"
+}

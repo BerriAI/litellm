@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE kek_state SET active_kek_id = 'kek-next'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "c3974307f35a5a9b7a8d0cc07aa376623cfa442d06a76c4ce982b73d987ab285"
+}

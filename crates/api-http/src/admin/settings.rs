@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::to_bytes;
-use axum::extract::{Path, Query, RawQuery, Request, State};
+use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
@@ -19,7 +19,7 @@ use serde_json::Value;
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, json_body};
 use super::openapi::SettingReply;
-use super::{ok, path_id, query_param, shape};
+use super::{ok, query_param, shape};
 use crate::session::PublicEdge;
 
 /// The routes behind a management session or key.
@@ -66,27 +66,16 @@ pub fn public_router<S: SettingsFlows>(service: Arc<S>) -> Router {
 }
 
 /// `?org_id=` and `?team_id=`: the override of an organization or of a team inside it, which only the
-/// request log policy has.
-#[derive(serde::Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct OverrideQuery {
-    org_id: Option<String>,
-    team_id: Option<String>,
-}
-
-impl OverrideQuery {
-    /// The override this names; `None` for the platform value. A team needs its organization.
-    fn target(&self) -> Result<Option<(OrgId, Option<TeamId>)>, AdminError> {
-        match (&self.org_id, &self.team_id) {
-            (None, None) => Ok(None),
-            (Some(org), team) => Ok(Some((
-                path_id::<OrgId>(org)?,
-                team.as_deref().map(path_id::<TeamId>).transpose()?,
-            ))),
-            (None, Some(_)) => Err(AdminError::bad_request(
-                "`team_id` needs `org_id`, the organization the team belongs to",
-            )),
-        }
+/// request log policy has; `None` for the platform value. A team needs its organization.
+fn override_target(query: &Option<String>) -> Result<Option<(OrgId, Option<TeamId>)>, AdminError> {
+    let org: Option<OrgId> = query_param(query, "org_id")?;
+    let team: Option<TeamId> = query_param(query, "team_id")?;
+    match (org, team) {
+        (None, None) => Ok(None),
+        (Some(org), team) => Ok(Some((org, team))),
+        (None, Some(_)) => Err(AdminError::bad_request(
+            "`team_id` needs `org_id`, the organization the team belongs to",
+        )),
     }
 }
 
@@ -126,10 +115,10 @@ async fn read<Au: AdminAuthority, S: SettingsFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
     Path(raw): Path<String>,
-    Query(over): Query<OverrideQuery>,
+    RawQuery(query): RawQuery,
 ) -> Result<Response, AdminError> {
     let ns = namespace(&raw)?;
-    if let Some((org, team)) = over.target()? {
+    if let Some((org, team)) = override_target(&query)? {
         let setting = st
             .service
             .get_override(&caller.actor, ns, org, team)
@@ -179,12 +168,12 @@ async fn write<Au: AdminAuthority, S: SettingsFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
     Path(raw): Path<String>,
-    Query(over): Query<OverrideQuery>,
+    RawQuery(query): RawQuery,
     if_match: IfMatch,
     req: Request,
 ) -> Result<Response, AdminError> {
     let ns = namespace(&raw)?;
-    put_value(&st, &caller, ns, over.target()?, if_match, req).await
+    put_value(&st, &caller, ns, override_target(&query)?, if_match, req).await
 }
 
 async fn write_fixed<Au: AdminAuthority, S: SettingsFlows, const W: u8>(

@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(client_kind, 'other') AS \"kind!\", user_id AS \"user_id!\",\n                      sum(requests)::bigint AS \"requests!\"\n                 FROM request_rollups\n                WHERE day >= $1::text::date AND day < $2::text::date AND user_id IS NOT NULL\n                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)\n                       OR (user_id = $7 AND team_id = ANY($8)))\n                GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2 LIMIT 1000",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "user_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "requests!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      null
+    ]
+  },
+  "hash": "a59a63188963ca1383bfe3d16e2cd40fceede8f46326ca2b16f788243ade8059"
+}

@@ -1,0 +1,56 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, name, version, allowed_models, end_user_auto_create, end_user_cap\n               FROM organizations\n              WHERE ($1 OR id = ANY($2) OR id IN (SELECT org_id FROM teams WHERE id = ANY($3)))\n                AND deleted_at IS NULL AND ($4::uuid IS NULL OR id > $4)\n              ORDER BY id LIMIT $5",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "allowed_models",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 4,
+        "name": "end_user_auto_create",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 5,
+        "name": "end_user_cap",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "ab2b9fad3b953dbee62b613b97aa70dc7483a21e298f0fceb97b2cdcf2f4bba9"
+}

@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT http_status, sum(requests)::bigint AS \"requests!\"\n                 FROM request_rollups\n                WHERE day >= $1::text::date AND day < $2::text::date AND errors > 0\n                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)\n                       OR (user_id = $7 AND team_id = ANY($8)))\n                GROUP BY http_status ORDER BY 2 DESC, 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "http_status",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 1,
+        "name": "requests!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      true,
+      null
+    ]
+  },
+  "hash": "0e09924fc4f2e72590319c5b830e610ff28b626b8706ad19d53d4d2217b51472"
+}

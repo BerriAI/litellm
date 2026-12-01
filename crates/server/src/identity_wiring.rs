@@ -447,7 +447,7 @@ pub(crate) async fn build(
             ProviderDiagnostics::new(
                 directory.clone(),
                 oidc,
-                jwt,
+                jwt.clone(),
                 secrets(&parts),
                 introspector,
                 webhooks(&parts, &policy),
@@ -676,7 +676,7 @@ pub(crate) async fn build(
     let surfaces = auth_v1::router(AuthV1State {
         sso,
         local,
-        sessions,
+        sessions: Arc::clone(&sessions),
         edge: edge.clone(),
     })
     .merge(onboarding::router(OnboardingState {
@@ -770,28 +770,23 @@ impl Identity {
         self.surfaces.clone()
     }
 
-    /// The license handle, for the groups other phases mount.
+    /// The license handle, for the groups other phases mount and the system warnings.
     pub(crate) fn license(&self) -> LicenseHandle {
         self.license.clone()
     }
 
-    /// The authentication of the management routes, for the groups other phases mount.
     /// The login sessions, which the authorization server authenticates its browser steps with.
     pub(crate) fn sessions(&self) -> Arc<PgSessions> {
         Arc::clone(&self.sessions)
     }
 
+    /// The authentication of the management routes, for the groups other phases mount.
     pub(crate) fn admin_auth(&self) -> PgAdminAuth {
         self.admin_auth.clone()
     }
 
     pub(crate) fn edge(&self) -> PublicEdge {
         self.edge.clone()
-    }
-
-    /// The published license evaluation, for the system warnings.
-    pub(crate) fn license(&self) -> LicenseHandle {
-        self.license.clone()
     }
 
     /// The leader-elected jobs of the license and the identity domain claims (§8.16, D35), on

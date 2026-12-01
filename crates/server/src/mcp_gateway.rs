@@ -108,8 +108,8 @@ use crate::config::BootstrapConfig;
 use crate::identity_wiring::{Identity, PgGate, public_base_url};
 use crate::mcp_adapters::{
     CredentialByok, DirectoryIdpKinds, InstanceSink, LateDirectory, OidcAssertionRenewer,
-    OptionalRunner, PgTeams, ServerStdioInputs, Shared, SnapshotIdJagDirectory, SnapshotResources,
-    StoredSpecs, UpstreamConnect, UserActors, UserOAuthAdapter,
+    OptionalRunner, PgTeams, Shared, SnapshotIdJagDirectory, SnapshotResources, StoredSpecs,
+    UpstreamConnect, UserActors, UserOAuthAdapter,
 };
 use crate::mcp_wiring::redis_config;
 use crate::startup::{Exit, SCHEDULER, StartupError, Tasks, fail};

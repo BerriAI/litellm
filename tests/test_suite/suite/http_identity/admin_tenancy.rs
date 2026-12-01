@@ -661,9 +661,10 @@ async fn project_delete_is_for_platform_and_org_admins_and_refused_while_keys_ar
     };
     let project = new_project("doomed").await.unwrap();
     let uri = format!("/admin/v1/projects/{project}");
+    let app = &rig.app;
     let delete = |who: &Browser, uri: String| {
         let req = who.write(Method::DELETE, &uri);
-        async move { req.send(&rig.app).await.status() }
+        async move { req.send(app).await.status() }
     };
 
     // A team administrator and a plain member may not delete it; nothing changes.

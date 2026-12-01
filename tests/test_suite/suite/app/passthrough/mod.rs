@@ -61,8 +61,6 @@ pub(crate) struct Seen {
     pub(crate) target: String,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
-    /// How long the upstream takes before it answers.
-    pub(crate) delay: Duration,
 }
 
 impl Seen {

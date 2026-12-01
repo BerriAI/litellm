@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deployment_contract_pauses (deployment_id, operation_id, meters)\n         VALUES ($1, $2, '{}')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "33fea8a25c4f99180f65fb117741adf825946d648713c5652def24eed3ff06fe"
+}

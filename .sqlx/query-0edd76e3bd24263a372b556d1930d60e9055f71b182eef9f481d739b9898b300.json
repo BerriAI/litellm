@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO passthrough_endpoints\n                 (id, org_id, path, target, inject_credential_id, auth, cost_per_request,\n                  max_cost_per_request, usage_parser, body_limit_bytes, allow_streaming,\n                  methods, include_subpath, allowed_headers)\n               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)\n               RETURNING version AS \"version!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Numeric",
+        "Numeric",
+        "Jsonb",
+        "Int8",
+        "Bool",
+        "TextArray",
+        "Bool",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0edd76e3bd24263a372b556d1930d60e9055f71b182eef9f481d739b9898b300"
+}

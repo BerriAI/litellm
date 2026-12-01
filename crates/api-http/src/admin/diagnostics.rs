@@ -18,7 +18,7 @@ use litellm_app::identity::diagnostics::{Check, DiagnosticsFlows};
 use litellm_app::identity::sso::SsoError;
 use litellm_domain::ids::IdentityProviderId;
 use litellm_util::secret::SecretValue;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group};

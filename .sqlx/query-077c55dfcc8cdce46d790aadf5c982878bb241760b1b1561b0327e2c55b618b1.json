@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cost_adjustments\n                SET deleted_at = now(), overrides_revision = $2, version = version + 1\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "077c55dfcc8cdce46d790aadf5c982878bb241760b1b1561b0327e2c55b618b1"
+}

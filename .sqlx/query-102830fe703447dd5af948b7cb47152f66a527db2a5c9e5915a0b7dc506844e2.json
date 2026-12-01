@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT subject_id, decision, sum(count)::bigint AS \"count!\", sum(duration_ms_sum)::bigint AS \"duration!\"\n                 FROM guardrail_rollups\n                WHERE subject_kind = 'guardrail' AND day >= $1::text::date AND day < $2::text::date\n                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5))\n                  AND ($6::uuid IS NULL OR subject_id = $6)\n                GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "subject_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "decision",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "count!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "duration!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "102830fe703447dd5af948b7cb47152f66a527db2a5c9e5915a0b7dc506844e2"
+}

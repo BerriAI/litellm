@@ -147,7 +147,13 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
     let routing = Arc::new(RoutingAdmin::new(
         PgModelAdminRepo::new(&base.pools),
         UlidGen,
-        SettingsAdmin::new(PgSettingsRepo::new(&base.pools), UlidGen, gate(), 30),
+        SettingsAdmin::new(
+            PgSettingsRepo::new(&base.pools),
+            UlidGen,
+            gate(),
+            30,
+            Default::default(),
+        ),
     ));
     litellm_api_http::admin::models::router(auth.clone(), Arc::clone(&models), edge.clone())
         .merge(litellm_api_http::admin::deployments::router(

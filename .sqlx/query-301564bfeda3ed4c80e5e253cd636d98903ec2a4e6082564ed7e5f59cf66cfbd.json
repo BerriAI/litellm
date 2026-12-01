@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH cur AS (SELECT id, org_id, version,\n                           COALESCE(limit_policy, (SELECT p.policy FROM limit_policy_templates p\n                                                    WHERE p.id = end_users.limit_template_id AND p.deleted_at IS NULL)) AS limit_policy\n                      FROM end_users WHERE id = $1 FOR UPDATE),\n                    upd AS (UPDATE end_users e SET limit_policy = $2, limit_template_id = NULL, version = e.version + 1\n                              FROM cur WHERE e.id = cur.id AND cur.version = $3\n                            RETURNING e.version)\n               SELECT cur.org_id AS \"org!\", cur.id AS \"owner!\", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "old",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 3,
+        "name": "updated",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "301564bfeda3ed4c80e5e253cd636d98903ec2a4e6082564ed7e5f59cf66cfbd"
+}

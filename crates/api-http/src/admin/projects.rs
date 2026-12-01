@@ -51,7 +51,7 @@ where
         })
 }
 
-fn project_json(row: &ProjectRow) -> Value {
+fn project_json(row: &ProjectRow) -> serde_json::Value {
     shape(&ProjectView {
         id: row.id.to_string(),
         org_id: row.org.to_string(),

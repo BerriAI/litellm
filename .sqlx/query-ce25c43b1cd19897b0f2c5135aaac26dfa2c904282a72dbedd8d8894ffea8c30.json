@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT key_id AS \"key_id!\", count(*)::bigint AS \"requests!\",\n                      sum(COALESCE((usage_summary->>'cache_write_5m')::bigint, 0)\n                          + COALESCE((usage_summary->>'cache_write_1h')::bigint, 0)\n                          + COALESCE((usage_summary->>'cache_write_12h')::bigint, 0))::bigint AS \"writes!\"\n                 FROM request_logs\n                WHERE started_at >= ($1::text || ' 00:00:00+00')::timestamptz\n                  AND started_at < ($2::text || ' 00:00:00+00')::timestamptz\n                  AND key_id IS NOT NULL AND usage_summary IS NOT NULL\n                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)\n                       OR (user_id = $7 AND team_id = ANY($8)))\n                GROUP BY key_id\n               HAVING sum(COALESCE((usage_summary->>'cache_write_5m')::bigint, 0)\n                          + COALESCE((usage_summary->>'cache_write_1h')::bigint, 0)\n                          + COALESCE((usage_summary->>'cache_write_12h')::bigint, 0)) > 0\n                  AND sum(COALESCE((usage_summary->>'cache_read')::bigint, 0)) = 0\n                ORDER BY 3 DESC, 1 LIMIT 200",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "requests!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "writes!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "ce25c43b1cd19897b0f2c5135aaac26dfa2c904282a72dbedd8d8894ffea8c30"
+}

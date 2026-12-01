@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
-use litellm_app::SystemClock;
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::error::AppError;
 use litellm_app::guardrails::billing::GuardrailAttached;
@@ -260,7 +259,6 @@ async fn prepare_group(
     publish_all(&mut rig).await;
     wire(&rig, registry, Arc::new(NoModelCalls));
     rig.attached.delegate(Arc::new(GuardrailAttached::new(
-        Arc::new(SystemClock),
         case.output_chars_per_token,
     )));
     (rig, calls, guardrail)

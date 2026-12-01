@@ -367,7 +367,7 @@ impl RequestLogQuery for PgRequestLogQuery {
             .collect();
         lines.extend(events.into_iter().map(|e| LedgerLine {
             kind: "spend_event",
-            id: e.event_id,
+            id: from_uuid(e.event_id),
             state: "settled".to_owned(),
             cost: Some(e.cost),
         }));
@@ -471,7 +471,7 @@ impl RequestLogQuery for PgRequestLogQuery {
                 org,
                 team: None,
             },
-            &serde_json::json!({ "subject_kind": kind, "subject_id": user.or(end_user) }),
+            &serde_json::json!({ "subject_kind": kind, "subject_id": user.or(end_user).map(|id| id.to_string()) }),
         )
         .await
         .map_err(storage)?;

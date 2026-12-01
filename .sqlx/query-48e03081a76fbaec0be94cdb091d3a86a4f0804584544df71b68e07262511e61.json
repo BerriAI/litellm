@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys e SET limit_template_id = $3, limit_policy = NULL,\n                              limit_version = e.limit_version + 1, updated_at = now()\n                         FROM (SELECT r.id FROM api_keys k JOIN api_keys r ON r.id = k.lineage_root_id\n                                WHERE k.id = $1 AND k.deleted_at IS NULL FOR UPDATE OF r) cur\n                        WHERE e.id = cur.id AND e.limit_version = $2\n                    RETURNING e.org_id, e.limit_version AS \"version!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "version!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "48e03081a76fbaec0be94cdb091d3a86a4f0804584544df71b68e07262511e61"
+}

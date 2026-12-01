@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.team_id AS \"team_id!\"\n                 FROM memberships m JOIN teams t ON t.id = m.team_id AND t.deleted_at IS NULL\n                WHERE m.user_id = $1 AND m.team_id IS NOT NULL\n                  AND ($2::uuid IS NULL OR m.org_id = $2)\n                ORDER BY m.team_id\n                LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "team_id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "488150204f1af6c23f6ec58139c090df097a1b6eea73dbdbffdc25614d838c22"
+}

@@ -4001,7 +4001,7 @@ const TABLE_ROUTES: &[TableRoute] = &[
 
 /// The list components (`<item>Page`, `<item>DataPage`, `<item>Data`) the table's
 /// list replies refer to.
-fn add_list_schemas(api: &mut OpenApi) {
+fn add_list_schemas(api: &mut utoipa::openapi::OpenApi) {
     let components = api.components.get_or_insert_with(Default::default);
     for (.., reply, _) in TABLE_ROUTES {
         if let Some((name, schema)) = reply.list_schema() {

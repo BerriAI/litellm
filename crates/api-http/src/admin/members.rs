@@ -14,7 +14,7 @@ use litellm_app::admin::types::{MemberRow, NewMembership};
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{MembershipId, OrgId, TeamId, UserId};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::etag::with_etag;

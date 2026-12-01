@@ -10,13 +10,14 @@ use litellm_app::mcp::server_credentials::{SecretFailure, ServerSecret, ServerSe
 use litellm_app::mcp::stdio_inputs::{ServerRows, ServerStdioInputs};
 use litellm_domain::ids::{CredentialId, McpServerId, McpStdioSpecId, OrgId, UserId};
 use litellm_domain::mcp::auth::UpstreamAuth;
+use litellm_domain::mcp::filter::ServerFilter;
 use litellm_domain::mcp::server::{
     ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, UpstreamTransport, Visibility,
 };
 use litellm_domain::mcp::variable::{McpVariable, Resolved, VarScope};
-use litellm_domain::sandbox::wire::{WireEnv, WireSpec};
+use litellm_domain::sandbox::wire::WireSpec;
 use litellm_domain::secret_ref::SecretRef;
-use litellm_ports::config::{McpServerRow, ServerFilter};
+use litellm_ports::config::McpServerRow;
 use litellm_ports::mcp::{
     CallContext, CallerScope, CredentialSource, NewStdioSpec, OutboundHeaders, ResolvedCredential,
     StdioInputError, StdioInputs, StdioSpecRepo, StdioSpecRepoError, StoredStdioSpec,

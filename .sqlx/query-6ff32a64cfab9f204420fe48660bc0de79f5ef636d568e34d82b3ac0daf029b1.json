@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys SET allowed_tags = ARRAY[$2, 'other'], default_tags = ARRAY[$2] WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6ff32a64cfab9f204420fe48660bc0de79f5ef636d568e34d82b3ac0daf029b1"
+}

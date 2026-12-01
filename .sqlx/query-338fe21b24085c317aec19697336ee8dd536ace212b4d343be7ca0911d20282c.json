@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spend_rollups\n           (scope_type, scope_id, period_type, period_start, resource_kind, resource_id, provider,\n            cost, requests)\n         SELECT 'org_team', $1, 'day', DATE '2026-03-10', 'model_group', gen_random_uuid(),\n                'provider-' || (n % 7), (n % 1000)::numeric / 100, n\n           FROM generate_series(1, 90000) AS n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "338fe21b24085c317aec19697336ee8dd536ace212b4d343be7ca0911d20282c"
+}

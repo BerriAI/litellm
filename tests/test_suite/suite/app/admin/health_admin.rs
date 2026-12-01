@@ -78,33 +78,39 @@ struct FakePods {
     lookups: AtomicU32,
 }
 
-impl PodLookup for Arc<FakePods> {
+/// The rig keeps its own handle on the pods; the service holds this wrapper.
+struct SharedPods(Arc<FakePods>);
+
+impl PodLookup for SharedPods {
     fn fresh_pods(
         &self,
         _deployment: DeploymentId,
         _endpoint: &K8sEndpoint,
     ) -> BoxFuture<'_, Result<Vec<IpAddr>, String>> {
-        self.lookups.fetch_add(1, Ordering::SeqCst);
+        self.0.lookups.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(vec!["10.0.0.7".parse().unwrap()]) })
     }
 }
 
 type Service = HealthAdmin<
     PgHealthChecks,
-    Arc<FakeProbe>,
+    SharedProbe,
     PgBillingRepo,
     PgIdempotencyRepo,
-    Arc<FakePods>,
+    SharedPods,
     RedisManualCheckGate,
 >;
 
-impl DeploymentProbe for Arc<FakeProbe> {
+/// The rig keeps its own handle on the probe; the service holds this wrapper.
+struct SharedProbe(Arc<FakeProbe>);
+
+impl DeploymentProbe for SharedProbe {
     fn check(
         &self,
         deployment: DeploymentId,
         requested_by: String,
     ) -> BoxFuture<'_, Result<HealthCheckEntry, ManualCheckError>> {
-        (**self).check(deployment, requested_by)
+        self.0.check(deployment, requested_by)
     }
 }
 
@@ -130,9 +136,11 @@ async fn rig(case: &str) -> Rig {
     let pods = Arc::new(FakePods::default());
     let service = HealthAdmin::new(HealthParts {
         reads: log.clone(),
-        probe: Arc::clone(&probe),
-        store: Arc::new(RedisHealthStore::new(client, KeySpace::new(redis.prefix())))
-            as Arc<dyn HealthStore>,
+        probe: SharedProbe(Arc::clone(&probe)),
+        store: Arc::new(RedisHealthStore::new(
+            client.clone(),
+            KeySpace::new(redis.prefix()),
+        )) as Arc<dyn HealthStore>,
         billing: PgBillingRepo::new(
             &fx.h.pools,
             BillingConfig {
@@ -142,7 +150,7 @@ async fn rig(case: &str) -> Rig {
             Arc::new(UlidGen),
         ),
         idempotency: PgIdempotencyRepo::new(&fx.h.pools),
-        pods: Arc::clone(&pods),
+        pods: SharedPods(Arc::clone(&pods)),
         limiter: RedisManualCheckGate::new(client.clone(), KeySpace::new(redis.prefix())),
         redactor: SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap(),
     });
@@ -278,7 +286,7 @@ async fn the_manual_check_window_holds_across_instances_sharing_redis() {
         let client = connect(&first._redis).await;
         let second = HealthAdmin::new(HealthParts {
             reads: first.log.clone(),
-            probe: Arc::clone(&first.probe),
+            probe: SharedProbe(Arc::clone(&first.probe)),
             store: Arc::new(RedisHealthStore::new(
                 client.clone(),
                 KeySpace::new(first._redis.prefix()),
@@ -292,7 +300,7 @@ async fn the_manual_check_window_holds_across_instances_sharing_redis() {
                 Arc::new(UlidGen),
             ),
             idempotency: PgIdempotencyRepo::new(&first.fx.h.pools),
-            pods: Arc::clone(&first.pods),
+            pods: SharedPods(Arc::clone(&first.pods)),
             limiter: RedisManualCheckGate::new(client, KeySpace::new(first._redis.prefix())),
             redactor: SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap(),
         });

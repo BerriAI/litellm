@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT team_id, dek_id, request_body, response_body, upstream_request, truncated FROM request_log_bodies WHERE request_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "dek_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "request_body",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 3,
+        "name": "response_body",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 4,
+        "name": "upstream_request",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 5,
+        "name": "truncated",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "699e2bc5e159ed0f1d667004baa8aac32255119dd2175c3f5b79028ca8f3d984"
+}

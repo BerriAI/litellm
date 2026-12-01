@@ -3,7 +3,6 @@
 //! policies. Every write bumps the revision of the owner scope and writes its audit entry in the
 //! same transaction.
 
-use std::collections::BTreeSet;
 use std::future::Future;
 
 use litellm_domain::ids::{

@@ -20,6 +20,7 @@ use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::system_admin::PgSystemRepo;
+use litellm_ports::clock::Clock;
 use litellm_ports::config::RevisionVector;
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, Role as InstanceRole};
 use litellm_ports::secrets::KekStore;
@@ -58,9 +59,8 @@ fn warnings_cover_each_documented_condition() {
         kinds(&snapshot()).is_empty(),
         "a healthy system warns of nothing"
     );
-    let day = SignedDuration::from_hours(24);
     let expiring = |days: i64| OpsSnapshot {
-        license_expires_at: Some(now() + day * days),
+        license_expires_at: Some(now() + SignedDuration::from_hours(24 * days)),
         ..snapshot()
     };
     assert_eq!(kinds(&expiring(29)), ["license_expires_30d"]);

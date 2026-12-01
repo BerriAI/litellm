@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.id, c.name, c.allowed_provider, c.owner_org\n                 FROM credentials c\n                WHERE c.per_user_oauth AND c.name = $2\n                  AND (c.owner_org IS NULL\n                       OR c.owner_org IN (SELECT m.org_id FROM memberships m WHERE m.user_id = $1))\n                ORDER BY c.owner_org NULLS LAST\n                LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "allowed_provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "71f3998711e9612df6e3c608cd154ed25731fb76b915ab99ccc15e3b130b4a5e"
+}

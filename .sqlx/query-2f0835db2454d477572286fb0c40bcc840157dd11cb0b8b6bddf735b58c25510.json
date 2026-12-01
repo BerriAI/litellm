@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE teams\n                    SET allowed_tags = array_remove(allowed_tags, $2),\n                        default_tags = array_remove(default_tags, $2),\n                        version = version + 1, updated_at = now()\n                  WHERE org_id = $1 AND ($2 = ANY(allowed_tags) OR $2 = ANY(default_tags))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2f0835db2454d477572286fb0c40bcc840157dd11cb0b8b6bddf735b58c25510"
+}

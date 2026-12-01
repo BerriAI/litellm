@@ -4,6 +4,8 @@
 //! local server that records what it receives and answers what the test says; the credential
 //! comes from the typed stand-in of the A2A tests.
 
+use std::sync::Arc;
+
 use litellm_domain::billing::SettlementBasis;
 use litellm_domain::money::{Money, UnitPrice};
 use litellm_domain::platform::agent::price::AgentPrice;

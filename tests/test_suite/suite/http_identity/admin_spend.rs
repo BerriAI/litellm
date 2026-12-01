@@ -85,6 +85,8 @@ pub(super) async fn second_team(rig: &AdminRig) -> TeamId {
             NewTeam {
                 org: rig.base.org,
                 name: "other".to_owned(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -112,6 +114,8 @@ pub(super) async fn foreign_team(rig: &AdminRig) -> (litellm_domain::ids::OrgId,
             NewTeam {
                 org,
                 name: "elsewhere-team".to_owned(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await

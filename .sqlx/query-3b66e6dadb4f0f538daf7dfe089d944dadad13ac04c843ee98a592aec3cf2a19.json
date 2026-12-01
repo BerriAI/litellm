@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO request_rollups (day, org_id, team_id, route_family, http_status, cache_hit, client_kind, requests, errors)\n           VALUES (current_date, $1, $2, 'chat', $3, false, 'curl', $4, 0)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int2",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3b66e6dadb4f0f538daf7dfe089d944dadad13ac04c843ee98a592aec3cf2a19"
+}

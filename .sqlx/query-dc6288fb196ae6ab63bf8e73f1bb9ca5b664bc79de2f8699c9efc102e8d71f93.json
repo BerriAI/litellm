@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (org_id IS NOT DISTINCT FROM $2 AND user_id IS NOT DISTINCT FROM $3\n                           AND end_user_id IS NOT DISTINCT FROM $4) AS \"same!\" FROM request_log_erasures WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "same!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "dc6288fb196ae6ab63bf8e73f1bb9ca5b664bc79de2f8699c9efc102e8d71f93"
+}

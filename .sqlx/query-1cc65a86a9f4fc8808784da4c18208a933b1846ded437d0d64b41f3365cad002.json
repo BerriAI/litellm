@@ -1,0 +1,58 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT u.id, u.email, u.status, u.platform_role, u.display_name, u.version\n                 FROM users u\n                WHERE u.deleted_at IS NULL\n                  AND ($1 OR u.home_org_id = ANY($2)\n                       OR EXISTS (SELECT 1 FROM memberships m\n                                   WHERE m.user_id = u.id AND m.org_id = ANY($2)))\n                  AND ($3::text IS NULL OR strpos(lower(u.email), lower($3)) > 0)\n                  AND ($4::text IS NULL OR u.platform_role = $4\n                       OR EXISTS (SELECT 1 FROM memberships m\n                                   WHERE m.user_id = u.id AND m.role = $4))\n                  AND ($5::uuid IS NULL OR u.home_org_id = $5\n                       OR EXISTS (SELECT 1 FROM memberships m\n                                   WHERE m.user_id = u.id AND m.org_id = $5))\n                  AND ($6::uuid IS NULL OR u.id > $6)\n                ORDER BY u.id\n                LIMIT $7",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "email",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "platform_role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "display_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "1cc65a86a9f4fc8808784da4c18208a933b1846ded437d0d64b41f3365cad002"
+}

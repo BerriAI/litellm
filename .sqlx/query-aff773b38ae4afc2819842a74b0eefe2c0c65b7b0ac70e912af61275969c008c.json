@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT extract(epoch FROM expires_at - created_at)::float8 AS \"secs!\"\n             FROM spend_exports LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "secs!",
+        "type_info": "Float8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "aff773b38ae4afc2819842a74b0eefe2c0c65b7b0ac70e912af61275969c008c"
+}

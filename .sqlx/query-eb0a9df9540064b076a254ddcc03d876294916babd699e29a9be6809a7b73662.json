@@ -1,0 +1,67 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT x.id AS \"id!\", x.kind AS \"kind!\", x.resource AS \"resource!\", x.org_id,\n                      x.team_id, x.project_id, x.created_by AS \"created_by!\"\n                 FROM (SELECT g.id, g.org_id, g.team_id, g.project_id, g.created_by_user_id AS created_by,\n                              CASE WHEN g.model_group_id IS NOT NULL THEN 'model_group'\n                                   WHEN g.access_group_id IS NOT NULL THEN 'access_group'\n                                   WHEN g.mcp_server_id IS NOT NULL THEN 'mcp_server'\n                                   WHEN g.mcp_toolset_id IS NOT NULL THEN 'mcp_toolset'\n                                   WHEN g.search_tool_id IS NOT NULL THEN 'search_tool'\n                                   WHEN g.claude_code_plugin_id IS NOT NULL THEN 'claude_code_plugin'\n                                   WHEN g.prompt_id IS NOT NULL THEN 'prompt'\n                                   WHEN g.skill_id IS NOT NULL THEN 'skill'\n                                   WHEN g.agent_id IS NOT NULL THEN 'agent'\n                                   ELSE 'sandbox_profile' END AS kind,\n                              COALESCE(g.model_group_id, g.access_group_id, g.mcp_server_id,\n                                       g.mcp_toolset_id, g.search_tool_id, g.claude_code_plugin_id,\n                                       g.prompt_id, g.skill_id, g.agent_id, g.sandbox_profile_id) AS resource\n                         FROM grants g\n                        WHERE ($1 OR g.org_id = ANY($2) OR g.team_id = ANY($3) OR g.project_id = ANY($4)\n                               OR g.team_id IN (SELECT id FROM teams WHERE org_id = ANY($2))\n                               OR g.project_id IN (SELECT id FROM projects\n                                                    WHERE org_id = ANY($2) OR team_id = ANY($3)))\n                          AND ($5::uuid IS NULL OR g.org_id = $5)\n                          AND ($6::uuid IS NULL OR g.team_id = $6)\n                          AND ($7::uuid IS NULL OR g.project_id = $7)\n                          AND ($8::uuid IS NULL OR g.id > $8)) x\n                WHERE $9::text IS NULL OR x.kind = $9\n                ORDER BY x.id\n                LIMIT $10",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "resource!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "project_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "created_by!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "eb0a9df9540064b076a254ddcc03d876294916babd699e29a9be6809a7b73662"
+}
