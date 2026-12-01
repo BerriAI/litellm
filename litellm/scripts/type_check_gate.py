@@ -95,11 +95,8 @@ PRISMA_SCHEMA = REPO_ROOT / "litellm" / "proxy" / "schema.prisma"
 # caller-set value while preserving the caller's other NODE_OPTIONS flags.
 NODE_HEAP_OPTION = "--max-old-space-size=8192"
 
-# Each basedpyright worker holds about 4-5 GB on this repo, and the main process
-# as much again. Four workers need about 19 GB, which is all the RAM and swap of
-# a 16 GB GitHub runner: the kernel OOM killer then takes the runner down
-# ("The runner has received a shutdown signal", exit 143). Two workers leave
-# about 4 GB free there and finish sooner than four that swap.
+# A basedpyright worker holds about 4-5 GB on this repo and the main process as much again, so four
+# workers use all the RAM and swap of a 16 GB runner and the kernel OOM killer stops the runner.
 BASEDPYRIGHT_MAX_THREADS: Final = 4
 BYTES_PER_BASEDPYRIGHT_THREAD: Final = 6 * 1024**3
 
