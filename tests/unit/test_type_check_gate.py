@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import subprocess
 from pathlib import Path
 from typing import Final
 
@@ -130,11 +131,16 @@ def test_worker_count_is_sized_from_this_machines_cpus_and_memory() -> None:
 
 
 def test_run_basedpyright_passes_the_sized_worker_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: Final = tmp_path / "argv.txt"
-    env_dir: Final = _stub_env(tmp_path, f'echo "$@" > "{captured}"\necho \'{{"generalDiagnostics": []}}\'')
+    commands: Final[list[list[str]]] = []
+
+    def record(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        commands.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", record)
     monkeypatch.setattr(gate, "BASEDPYRIGHT_THREADS", 3)
-    gate.run_basedpyright(cwd=tmp_path, env_dir=env_dir)
-    argv: Final = captured.read_text().split()
+    gate.run_basedpyright(cwd=tmp_path, env_dir=tmp_path)
+    [argv] = commands
     assert argv[argv.index("--threads") + 1] == "3"
 
 
