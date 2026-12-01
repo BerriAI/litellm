@@ -708,3 +708,30 @@ def test_refresh_error_publication_roundtrips_the_exact_failure_class():
 
 def test_refresh_error_publication_never_encodes_a_token():
     assert _encode_refresh_error(Ok(OAuthToken(access_token="secret-access-token"))) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalidated", [True, False])
+async def test_revoke_credential_evicts_shared_token_cache_only_when_grant_invalidated(
+    monkeypatch: pytest.MonkeyPatch, invalidated: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import db, mcp_server_manager
+    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _revoke_credential
+
+    evicted: Final[list[tuple[str, str]]] = []
+
+    async def _fake_invalidate_db(
+        _prisma: object, _user_id: str, _server_id: str, _access: str, _refresh: str | None
+    ) -> bool:
+        return invalidated
+
+    async def _fake_evict(user_id: str, server_id: str) -> None:
+        evicted.append((user_id, server_id))
+
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(db, "invalidate_user_oauth_credential_if_grant_matches", _fake_invalidate_db)
+    monkeypatch.setattr(mcp_server_manager.global_mcp_server_manager, "invalidate_user_oauth_token_cache", _fake_evict)
+
+    await _revoke_credential("user-1", "srv-1", "dead-at", "dead-rt")
+    assert evicted == ([("user-1", "srv-1")] if invalidated else [])
