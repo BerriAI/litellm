@@ -7,8 +7,10 @@ import io
 import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Union, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Union, cast
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import TypeAdapter
@@ -21,6 +23,7 @@ from litellm._logging import verbose_logger
 from litellm.anthropic_beta_headers_manager import (
     update_request_with_filtered_beta,
 )
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.exceptions import with_provider_reply
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
@@ -360,20 +363,74 @@ def make_sync_call(
     return completion_stream, response.headers
 
 
-def _messages_repaired_after(messages: object, error: AnthropicError) -> Sequence[object] | None:
+@dataclass(frozen=True, slots=True)
+class _RequestTarget:
+    api_base: str
+    model: str
+
+    @property
+    def key(self) -> str:
+        return f"{self.model} {self.api_base}"
+
+
+class _RejectionMemory(Protocol):
+    def get_cache(self, key: str) -> object: ...
+
+    def set_cache(self, key: str, value: bool) -> None: ...
+
+
+_UNSIGNED_THINKING_REJECTION_MEMORY_SECONDS: Final = 3600
+_TARGETS_REJECTING_UNSIGNED_THINKING: Final[_RejectionMemory] = InMemoryCache(
+    max_size_in_memory=1000, default_ttl=_UNSIGNED_THINKING_REJECTION_MEMORY_SECONDS
+)
+
+
+def _with_messages(request: Mapping[str, object], messages: Sequence[object] | None) -> Mapping[str, object] | None:
+    return None if messages is None else {**request, "messages": list(messages)}
+
+
+def _remember_unsigned_thinking_rejection(
+    target: _RequestTarget, memory: _RejectionMemory = _TARGETS_REJECTING_UNSIGNED_THINKING
+) -> None:
+    verbose_logger.warning(
+        "%s at %s rejected unsigned thinking blocks, so LiteLLM resent the request without them "
+        "and leaves them out of requests to it for the next %s seconds",
+        target.model,
+        urlparse(target.api_base).hostname,
+        _UNSIGNED_THINKING_REJECTION_MEMORY_SECONDS,
+    )
+    memory.set_cache(target.key, True)
+
+
+def _request_the_target_accepts(
+    request: Mapping[str, object],
+    target: _RequestTarget,
+    memory: _RejectionMemory = _TARGETS_REJECTING_UNSIGNED_THINKING,
+) -> Mapping[str, object]:
+    if memory.get_cache(target.key) is None:
+        return request
+    without_unsigned_thinking: Final = _with_messages(
+        request, messages_without_unsignable_thinking(request.get("messages"))
+    )
+    return request if without_unsigned_thinking is None else without_unsigned_thinking
+
+
+def _repaired_request(
+    request: Mapping[str, object], error: AnthropicError, target: _RequestTarget
+) -> Mapping[str, object] | None:
     if error.status_code != 400:
         return None
     error_text: Final = str(error)
     if is_anthropic_tool_use_id_pattern_error(error_text):
-        return messages_with_renamed_tool_use_ids(messages)
-    if is_anthropic_invalid_thinking_block_error(error_text):
-        return messages_without_unsignable_thinking(messages)
-    return None
-
-
-def _repaired_request(request: Mapping[str, object], error: AnthropicError) -> Mapping[str, object] | None:
-    repaired_messages: Final = _messages_repaired_after(request.get("messages"), error)
-    return None if repaired_messages is None else {**request, "messages": list(repaired_messages)}
+        return _with_messages(request, messages_with_renamed_tool_use_ids(request.get("messages")))
+    if not is_anthropic_invalid_thinking_block_error(error_text):
+        return None
+    without_unsigned_thinking: Final = _with_messages(
+        request, messages_without_unsignable_thinking(request.get("messages"))
+    )
+    if without_unsigned_thinking is not None:
+        _remember_unsigned_thinking_rejection(target)
+    return without_unsigned_thinking
 
 
 _MAX_REQUEST_REPAIRS: Final = 2
@@ -382,29 +439,31 @@ _MAX_REQUEST_REPAIRS: Final = 2
 def _send_repairing_rejected_requests(
     send: Callable[[Mapping[str, object]], "ModelResponse | CustomStreamWrapper"],
     request: Mapping[str, object],
+    target: _RequestTarget,
     repairs_left: int = _MAX_REQUEST_REPAIRS,
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
         return send(request)
     except AnthropicError as error:
-        repaired_request: Final = _repaired_request(request, error) if repairs_left > 0 else None
+        repaired_request: Final = _repaired_request(request, error, target) if repairs_left > 0 else None
         if repaired_request is None:
             raise
-        return _send_repairing_rejected_requests(send, repaired_request, repairs_left - 1)
+        return _send_repairing_rejected_requests(send, repaired_request, target, repairs_left - 1)
 
 
 async def _asend_repairing_rejected_requests(
     send: Callable[[Mapping[str, object]], Awaitable["ModelResponse | CustomStreamWrapper"]],
     request: Mapping[str, object],
+    target: _RequestTarget,
     repairs_left: int = _MAX_REQUEST_REPAIRS,
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
         return await send(request)
     except AnthropicError as error:
-        repaired_request: Final = _repaired_request(request, error) if repairs_left > 0 else None
+        repaired_request: Final = _repaired_request(request, error, target) if repairs_left > 0 else None
         if repaired_request is None:
             raise
-        return await _asend_repairing_rejected_requests(send, repaired_request, repairs_left - 1)
+        return await _asend_repairing_rejected_requests(send, repaired_request, target, repairs_left - 1)
 
 
 class AnthropicChatCompletion(BaseLLM):
@@ -587,6 +646,7 @@ class AnthropicChatCompletion(BaseLLM):
             raise ValueError(f"Provider config not found for model: {model} and provider: {custom_llm_provider}")
 
         transform_params: Final = {**optional_params, "is_vertex_request": is_vertex_request}
+        target: Final = _RequestTarget(api_base=api_base, model=model)
 
         def finish_request(request_data: dict) -> tuple[dict, dict]:  # mutable-ok: rewritten in place downstream
             """Filter beta headers and emit pre_call, returning `(headers, data)`.
@@ -615,15 +675,19 @@ class AnthropicChatCompletion(BaseLLM):
             """Translate then send, so the provider config can inline remote media off the event loop."""
             return await _asend_repairing_rejected_requests(
                 asend,
-                _STR_KEYED_MAPPING.validate_python(
-                    await config.async_transform_request(
-                        model=model,
-                        messages=messages,
-                        optional_params=transform_params,
-                        litellm_params=litellm_params,
-                        headers=headers,
-                    )
+                _request_the_target_accepts(
+                    _STR_KEYED_MAPPING.validate_python(
+                        await config.async_transform_request(
+                            model=model,
+                            messages=messages,
+                            optional_params=transform_params,
+                            litellm_params=litellm_params,
+                            headers=headers,
+                        )
+                    ),
+                    target,
                 ),
+                target,
             )
 
         async def asend(request: Mapping[str, object]) -> "ModelResponse | CustomStreamWrapper":
@@ -757,15 +821,19 @@ class AnthropicChatCompletion(BaseLLM):
             return acompletion_dispatch()
         return _send_repairing_rejected_requests(
             send,
-            _STR_KEYED_MAPPING.validate_python(
-                config.transform_request(
-                    model=model,
-                    messages=messages,
-                    optional_params=transform_params,
-                    litellm_params=litellm_params,
-                    headers=headers,
-                )
+            _request_the_target_accepts(
+                _STR_KEYED_MAPPING.validate_python(
+                    config.transform_request(
+                        model=model,
+                        messages=messages,
+                        optional_params=transform_params,
+                        litellm_params=litellm_params,
+                        headers=headers,
+                    )
+                ),
+                target,
             ),
+            target,
         )
 
     def embedding(self):

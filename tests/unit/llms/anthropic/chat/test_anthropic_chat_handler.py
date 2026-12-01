@@ -4054,6 +4054,15 @@ async def test_anthropic_chat_retries_once_with_renamed_tool_call_ids_when_the_u
 _MISSING_SIGNATURE_REJECTION: Final = "messages.1.content.0.thinking.signature: Field required"
 
 
+@pytest.fixture
+def gateway_base() -> str:
+    return f"http://gateway-{uuid.uuid4().hex}.test"
+
+
+def _rejection(message: str) -> httpx.Response:
+    return httpx.Response(400, json={"type": "error", "error": {"type": "invalid_request_error", "message": message}})
+
+
 async def _replies(
     request: dict[str, object], is_async: bool, stream: bool
 ) -> list[litellm.ModelResponse | ModelResponseStream]:
@@ -4113,6 +4122,7 @@ async def test_anthropic_chat_resends_without_unsigned_thinking_only_when_the_up
     rejection: str,
     sent_blocks: list[list[str]],
     outcome: str,
+    gateway_base: str,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     success: Final = (
@@ -4122,11 +4132,9 @@ async def test_anthropic_chat_resends_without_unsigned_thinking_only_when_the_up
     )
     tool_round: Final = [_KIMI_TOOL_ROUND[0], {**_KIMI_TOOL_ROUND[1], **assistant_reasoning}, _KIMI_TOOL_ROUND[2]]
     with respx.mock as upstream:
-        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
             side_effect=[
-                httpx.Response(
-                    400, json={"type": "error", "error": {"type": "invalid_request_error", "message": rejection}}
-                ),
+                _rejection(rejection),
                 success,
             ]
         )
@@ -4134,7 +4142,7 @@ async def test_anthropic_chat_resends_without_unsigned_thinking_only_when_the_up
             "model": "anthropic/sonnet-prod",
             "messages": tool_round,
             "tools": [_BASH_TOOL],
-            "api_base": "http://gateway.test",
+            "api_base": gateway_base,
             "api_key": "sk-test",
             "stream": stream,
         }
@@ -4152,15 +4160,12 @@ async def test_anthropic_chat_resends_without_unsigned_thinking_only_when_the_up
     ],
 )
 def test_anthropic_chat_repairs_both_rejections_when_the_upstream_reports_them_one_at_a_time(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, rejections: tuple[str, str]
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, rejections: tuple[str, str], gateway_base: str
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    route: Final = respx_mock.post("http://gateway.test/v1/messages").mock(
+    route: Final = respx_mock.post(f"{gateway_base}/v1/messages").mock(
         side_effect=[
-            *(
-                httpx.Response(400, json={"type": "error", "error": {"type": "invalid_request_error", "message": text}})
-                for text in rejections
-            ),
+            *map(_rejection, rejections),
             httpx.Response(200, json=_DONE_MESSAGE),
         ]
     )
@@ -4174,10 +4179,52 @@ def test_anthropic_chat_repairs_both_rejections_when_the_upstream_reports_them_o
         model="anthropic/sonnet-prod",
         messages=tool_round,
         tools=[_BASH_TOOL],
-        api_base="http://gateway.test",
+        api_base=gateway_base,
         api_key="sk-test",
     )
 
     assert response.choices[0].finish_reason == "stop"
     assert _sent_assistant_block_types(route.calls.last.request) == ["tool_use"]
     assert _sent_tool_use_ids(route.calls.last.request) == ("functions_Bash_0", "functions_Bash_0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_anthropic_chat_leaves_unsigned_thinking_out_of_later_turns_to_the_model_that_rejected_it(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[
+                _rejection(_MISSING_SIGNATURE_REJECTION),
+                *(httpx.Response(200, json=_DONE_MESSAGE) for _ in range(3)),
+            ]
+        )
+        outcomes: Final = [
+            await _completion_outcome(
+                {
+                    "model": model,
+                    "messages": tool_round,
+                    "tools": [_BASH_TOOL],
+                    "api_base": gateway_base,
+                    "api_key": "sk-test",
+                },
+                is_async=is_async,
+                stream=False,
+            )
+            for model in ("anthropic/sonnet-prod", "anthropic/sonnet-prod", "anthropic/kimi-prod")
+        ]
+
+    assert outcomes == ["answered", "answered", "answered"]
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [
+        ["thinking", "tool_use"],
+        ["tool_use"],
+        ["tool_use"],
+        ["thinking", "tool_use"],
+    ]
