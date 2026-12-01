@@ -37,14 +37,14 @@ proxy + SpendLogs rows. Status: `covered` / `partial` / `gap`.
 
 ## Exact basic chat price per provider route
 
-Default rows bill on the named translation test's own call, at the pinned catalog row. 8 provider calls, 3 more than before.
+Each default-price test reuses its translation test's call and checks the bill against the rows every billing replica held in memory before and after it, skipping when that price cannot be observed. 8 provider calls, 3 more than before.
 
 | Route | Default price | Custom price (`test_custom_pricing_e2e.py`) |
 |-------|---------------|---------------------------------------------|
-| Gemini | `test_chat_completion_writes_nonzero_spend_row`, row `gemini/gemini-3.8-flash` | `test_custom_pricing_is_billed_at_configured_rate[gemini]` |
-| Vertex, global | `TestVertexChatCompletions::test_vertex_chat_returns_content`, row `vertex_ai/gemini-3.8-flash` | `[vertex_ai]` (new call) |
-| Bedrock Converse | `TestBedrockConverseChatCompletions::test_bedrock_converse_chat_returns_content`, row `us.anthropic.claude-haiku-4-5-20251001-v1:0` | `[bedrock]` (new call) |
-| Azure OpenAI | `TestAzureOpenAIChatCompletions::test_azure_openai_chat_returns_content`, row `azure/gpt-5.4-nano` or the dated snapshot the bill names | `[azure]` (new call) |
+| Gemini | `test_chat_completion_bills_at_loaded_default_price`, row `gemini/gemini-3.8-flash` | `test_custom_pricing_is_billed_at_configured_rate[gemini]` |
+| Vertex, global | `TestVertexChatCompletions::test_vertex_chat_bills_at_loaded_default_price`, row `vertex_ai/gemini-3.8-flash` | `[vertex_ai]` (new call) |
+| Bedrock Converse | `TestBedrockConverseChatCompletions::test_bedrock_converse_chat_bills_at_loaded_default_price`, row `us.anthropic.claude-haiku-4-5-20251001-v1:0` | `[bedrock]` (new call) |
+| Azure OpenAI | `TestAzureOpenAIChatCompletions::test_azure_openai_chat_bills_at_loaded_default_price`, row `azure/gpt-5.4-nano` or the dated snapshot the bill names | `[azure]` (new call) |
 
 ## Entity spend aggregation
 
@@ -70,7 +70,7 @@ Default rows bill on the named translation test's own call, at the pinned catalo
 
 | Test | Invariant |
 |------|-----------|
-| `test_chat_completion_writes_nonzero_spend_row` | nonzero cost, token arithmetic, status, row findable by `response.id`, input/output cost and spend equal to the returned usage at the pinned cost map's default rates |
+| `test_chat_completion_writes_nonzero_spend_row` | nonzero cost, token arithmetic, status, row findable by `response.id` |
 | `test_streaming_chat_completion_tracks_spend` | streamed responses still costed |
 | `test_embedding_writes_nonzero_spend_row` | embedding cost, `completion_tokens == 0` |
 | `test_cache_hit_is_zero_cost_and_suffixed` | cache hits not double-charged; `_cache_hit` suffix |

@@ -18,6 +18,7 @@ from functools import reduce
 from types import MappingProxyType
 from typing import Final, Literal
 
+import pytest
 from e2e_config import (
     CONTROL_PLANE_BASE_URL,
     ENV_STACK,
@@ -53,7 +54,6 @@ from models import (
     ConfigListParams,
     CostMap,
     CostMapEntry,
-    CostMapParams,
     CostMapSource,
     CountTokensBody,
     CountTokensResponse,
@@ -72,6 +72,7 @@ from models import (
     KeyInfoParams,
     KeyInfoResponse,
     LiteLLMParamsBody,
+    LoadedCostMap,
     MemorySummaryResponse,
     ModelDeleteBody,
     ModelInfoBody,
@@ -107,11 +108,13 @@ from models import (
     ToolsetCreateBody,
     ToolsetRow,
     ToolsetUpdateBody,
+    Usage,
     UserDeleteBody,
     UserDeleteResponse,
+    has_cache_tokens,
 )
 from provider_cache_routing import route_cache_model
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 from transport import HttpTransport, SplitTransport, Transport, is_control_plane_path
 
 RowsPredicate = Callable[[list[SpendLogRow]], bool]
@@ -459,40 +462,164 @@ CredentialKind = Literal["master", "direct_jwt", "virtual_key", "dashboard_sessi
 
 
 COST_MAP_SOURCE_PATH: Final = "/model/cost_map/source"
-COST_MAP_CATALOG_PATH: Final = "/public/litellm_model_cost_map"
+COST_MAP_PATH: Final = "/public/litellm_model_cost_map"
 
 
 @dataclass(frozen=True, slots=True)
-class CostMapPinned:
-    revision: str
+class LoadedPrices:
+    """The rows a test prices against, as a billing replica holds them in memory, and its map's source revision."""
+
+    revision: str | None
+    rows: Mapping[str, CostMapEntry]
 
 
 @dataclass(frozen=True, slots=True)
-class CostMapNotPinned:
+class PricesUnavailable:
     reason: str
 
 
-def _is_pinned(source: CostMapSource) -> bool:
-    return source.source == "local" and source.is_env_forced and source.source_revision is not None
+@dataclass(frozen=True, slots=True)
+class PriceReadFailed:
+    reason: str
 
 
-def cost_map_pin(reads: Mapping[str, Result[CostMapSource]]) -> CostMapPinned | CostMapNotPinned:
-    """Whether every billing replica's own /model/cost_map/source read shows the same bundled revision forced at
-    startup. A replica that does not answer fails closed, which is what a split stack's data-plane pods do when they
-    trim management routes, since nothing else observes what those pods loaded."""
-    if not reads:
-        return CostMapNotPinned("no billing replica is configured")
-    unanswered: Final = tuple((url, read) for url, read in reads.items() if not isinstance(read, Success))
-    if unanswered:
-        return CostMapNotPinned(f"these billing replicas did not report their own cost map source: {unanswered}")
-    sources: Final = MappingProxyType({url: read.data for url, read in reads.items() if isinstance(read, Success)})
-    unpinned: Final = MappingProxyType({url: source for url, source in sources.items() if not _is_pinned(source)})
-    if unpinned:
-        return CostMapNotPinned(f"these billing replicas did not load the env-forced bundled map: {dict(unpinned)}")
-    revisions: Final = frozenset(source.source_revision for source in sources.values() if source.source_revision)
-    if len(revisions) != 1:
-        return CostMapNotPinned(f"billing replicas loaded different cost map revisions: {dict(sources)}")
-    return CostMapPinned(revision=next(iter(revisions)))
+type PriceObservation = LoadedPrices | PricesUnavailable | PriceReadFailed
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedChat:
+    """One chat call and the loaded prices read from every billing replica just before and just after it."""
+
+    key: str
+    response: Result[ChatResponse]
+    before: PriceObservation
+    after: PriceObservation
+
+
+def _price_read[R: BaseModel](replica: str, path: str, read: Result[R]) -> R | PricesUnavailable | PriceReadFailed:
+    match read:
+        case Success(data=data):
+            return data
+        case UnknownApiError(status_code=404):
+            return PricesUnavailable(f"billing replica {replica} does not serve {path}")
+        case _:
+            return PriceReadFailed(f"billing replica {replica} answered {path} with {read}")
+
+
+RATE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token", "output_cost_per_reasoning_token")
+
+
+def _is_rate(value: JsonValue) -> bool:
+    return value is None or (isinstance(value, int | float) and not isinstance(value, bool))
+
+
+def _loaded_row(raw: JsonValue) -> CostMapEntry | None:
+    """The token rates of one loaded row, or None when the row or one of its rate fields is not shaped like a price.
+    Only the rate fields are read, so other fields on the row never make it unreadable."""
+    if not isinstance(raw, dict) or not all(_is_rate(raw.get(field)) for field in RATE_FIELDS):
+        return None
+    return CostMapEntry.model_validate({field: raw.get(field) for field in RATE_FIELDS})
+
+
+def replica_prices(
+    replica: str, source: Result[CostMapSource], cost_map: Result[LoadedCostMap], relevant: Callable[[str], bool]
+) -> PriceObservation:
+    """One replica's loaded rows for the keys `relevant` accepts. A 404 means the replica cannot show its prices and
+    a relevant row with malformed rates cannot be priced from, which both leave the price unobservable; any other
+    non-success answer, a body that is not a JSON object of rows included, is a failure to read it."""
+    loaded_source: Final = _price_read(replica, COST_MAP_SOURCE_PATH, source)
+    loaded_map: Final = _price_read(replica, COST_MAP_PATH, cost_map)
+    if isinstance(loaded_source, PriceReadFailed):
+        return loaded_source
+    if isinstance(loaded_map, PriceReadFailed):
+        return loaded_map
+    if isinstance(loaded_source, PricesUnavailable):
+        return loaded_source
+    if isinstance(loaded_map, PricesUnavailable):
+        return loaded_map
+    rows: Final = MappingProxyType({key: _loaded_row(raw) for key, raw in loaded_map.root.items() if relevant(key)})
+    malformed: Final = tuple(key for key, row in rows.items() if row is None)
+    if malformed:
+        return PricesUnavailable(f"billing replica {replica} holds malformed rates for {malformed}")
+    return LoadedPrices(
+        revision=loaded_source.source_revision,
+        rows=MappingProxyType({key: row for key, row in rows.items() if row is not None}),
+    )
+
+
+def agreed_prices(reads: Mapping[str, PriceObservation]) -> PriceObservation:
+    """The prices every billing replica agrees on. A failed read wins, then an unavailable one, and replicas that
+    loaded different rows or revisions leave the price unobservable."""
+    failed: Final = next((read for read in reads.values() if isinstance(read, PriceReadFailed)), None)
+    if failed is not None:
+        return failed
+    unavailable: Final = next((read for read in reads.values() if isinstance(read, PricesUnavailable)), None)
+    if unavailable is not None:
+        return unavailable
+    loaded: Final = tuple(read for read in reads.values() if isinstance(read, LoadedPrices))
+    if not loaded:
+        return PricesUnavailable("no billing replica is configured")
+    if any(read != loaded[0] for read in loaded[1:]):
+        return PricesUnavailable(f"billing replicas hold different prices: {dict(reads)}")
+    return loaded[0]
+
+
+def stable_prices(before: PriceObservation, after: PriceObservation) -> PriceObservation:
+    """The prices held both before and after a call. A change across the call leaves the price it billed at
+    unobservable. Equal reads do not rule out a change and change back in between."""
+    if isinstance(before, PriceReadFailed):
+        return before
+    if isinstance(after, PriceReadFailed):
+        return after
+    if isinstance(before, PricesUnavailable):
+        return before
+    if isinstance(after, PricesUnavailable):
+        return after
+    if before != after:
+        return PricesUnavailable(f"the loaded prices changed across the call: {before} -> {after}")
+    return before
+
+
+def _has_token_rates(rates: CostMapEntry) -> bool:
+    return rates.input_cost_per_token is not None and rates.output_cost_per_token is not None
+
+
+def loaded_rows(prices: PriceObservation) -> Mapping[str, CostMapEntry]:
+    """The stable loaded rows that carry token rates, failing the test on a failed read and skipping it when the
+    price is unobservable, including when no row for the route has input and output rates."""
+    match prices:
+        case PriceReadFailed(reason=reason):
+            pytest.fail(f"could not read the loaded prices: {reason}")
+        case PricesUnavailable(reason=reason):
+            pytest.skip(f"the default price is unobservable: {reason}")
+        case LoadedPrices(rows=rows):
+            priced: Final = MappingProxyType({key: row for key, row in rows.items() if _has_token_rates(row)})
+            if not priced:
+                pytest.skip(f"the default price is unobservable: no loaded row for the route has token rates: {rows}")
+            return priced
+
+
+def selected_rates(rows: Mapping[str, CostMapEntry], selected: str | None) -> CostMapEntry:
+    """The loaded row the bill was priced from, skipping the test when no loaded row with token rates matches."""
+    rates: Final = rows.get(selected) if selected is not None else None
+    if rates is None or not _has_token_rates(rates):
+        pytest.skip(f"the default price is unobservable: no loaded token rates for {selected!r} in {dict(rows)}")
+    return rates
+
+
+def require_uncached_usage(usage: Usage | None) -> Usage:
+    """The returned usage the default price applies to. Missing usage fails; cache tokens skip, because their
+    loaded rates are not part of this check."""
+    assert usage is not None, "the response carried no usage to bill"
+    if has_cache_tokens(usage):
+        pytest.skip(f"the default price is unobservable: the response reports cache tokens: {usage}")
+    return usage
+
+
+def require_standard_tier(service_tier: str | None) -> None:
+    """Skip when the provider served the call on another tier, since the standard rows are then not its price."""
+    if service_tier is not None:
+        pytest.skip(f"the default price is unobservable: the provider served the call on tier {service_tier!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -672,42 +799,42 @@ class ProxyClient:
             )
         ).root
 
-    @step("Read the cost map catalog every billing replica pinned at startup")
-    def pinned_cost_catalog(self) -> dict[str, CostMapEntry]:
-        """The loaded catalog rows, without runtime registrations, read from a configured data-plane replica (the
-        replicas that bill) once every one of them reports on its own the bundled map forced at startup by
-        LITELLM_LOCAL_MODEL_COST_MAP=True. A reload then reinstalls the same file, so the rows read here are the rates
-        those replicas bill at for the rest of the run. The control plane never answers for a data-plane replica,
-        neither its source nor its catalog."""
-        pin: Final = cost_map_pin(
+    @step("Read the loaded prices from every billing replica")
+    def observe_prices(self, relevant: Callable[[str], bool]) -> PriceObservation:
+        """Each configured data-plane replica's own /model/cost_map/source and in-memory cost map, so the rows are
+        what that replica bills from, whether it loaded the bundled or a downloaded map. Never raises: a failed read
+        is a value the pricing check reports after the call it brackets."""
+        return agreed_prices(
             MappingProxyType(
                 {
-                    url: transport.get(
-                        COST_MAP_SOURCE_PATH,
-                        headers=self.management_headers(transport=transport),
-                        params=NoBody(),
-                        response_type=CostMapSource,
+                    url: replica_prices(
+                        url,
+                        transport.get(
+                            COST_MAP_SOURCE_PATH,
+                            headers=self.management_headers(transport=transport),
+                            params=NoBody(),
+                            response_type=CostMapSource,
+                        ),
+                        transport.get(
+                            COST_MAP_PATH,
+                            headers=self.management_headers(transport=transport),
+                            params=NoBody(),
+                            response_type=LoadedCostMap,
+                        ),
+                        relevant,
                     )
                     for url, transport in self.replicas.items()
                 }
             )
         )
-        match pin:
-            case CostMapNotPinned(reason=reason):
-                raise AssertionError(
-                    f"default-price checks need every billing replica started with LITELLM_LOCAL_MODEL_COST_MAP=True "
-                    f"and answering {COST_MAP_SOURCE_PATH}: {reason}"
-                )
-            case CostMapPinned():
-                replica, transport = next(iter(self.replicas.items()))
-                catalog: Final = transport.get(
-                    COST_MAP_CATALOG_PATH,
-                    headers=self.management_headers(transport=transport),
-                    params=CostMapParams(catalog_only=True),
-                    response_type=CostMap,
-                )
-                assert isinstance(catalog, Success), f"billing replica {replica} did not serve its catalog: {catalog}"
-                return catalog.data.root
+
+    @step("Send one chat call between two reads of the loaded prices")
+    def observe_chat(
+        self, key: str, relevant: Callable[[str], bool], send: Callable[[], Result[ChatResponse]]
+    ) -> ObservedChat:
+        before: Final = self.observe_prices(relevant)
+        response: Final = send()
+        return ObservedChat(key=key, response=response, before=before, after=self.observe_prices(relevant))
 
     @step("List files from /v1/files")
     def list_files(self, key: str) -> Result[FileListResponse]:

@@ -1296,9 +1296,9 @@ class CostMap(RootModel[dict[str, CostMapEntry]]):
     pass
 
 
-class CostMapParams(BaseModel):
-    model_config = ConfigDict(frozen=True)
-    catalog_only: bool
+class LoadedCostMap(RootModel[dict[str, JsonValue]], frozen=True):
+    """A cost map read structurally, so one malformed row elsewhere in a live map cannot make the relevant rows
+    unreadable."""
 
 
 class CostMapSource(BaseModel):
@@ -1306,7 +1306,6 @@ class CostMapSource(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="ignore")
     source: str
-    is_env_forced: bool
     source_revision: str | None = None
 
 
@@ -1320,6 +1319,18 @@ class TokenCharge(BaseModel):
         return self.input_cost + self.output_cost
 
 
+def has_cache_tokens(usage: Usage) -> bool:
+    details: Final = usage.prompt_tokens_details
+    return any(
+        (
+            usage.cache_read_input_tokens,
+            usage.cache_creation_input_tokens,
+            details.cached_tokens if details else None,
+            details.cache_write_tokens if details else None,
+        )
+    )
+
+
 def uncached_token_charge(usage: Usage, *, input_rate: float, output_rate: float, reasoning_rate: float) -> TokenCharge:
     """The charge for a call's returned usage at the given rates, computed here rather than by litellm's
     cost calculator. Only prices plain prompt, output and reasoning tokens, so usage carrying cache tokens
@@ -1327,14 +1338,10 @@ def uncached_token_charge(usage: Usage, *, input_rate: float, output_rate: float
     prompt: Final = usage.prompt_tokens or 0
     completion: Final = usage.completion_tokens or 0
     reasoning: Final = (usage.completion_tokens_details.reasoning_tokens or 0) if usage.completion_tokens_details else 0
-    cache_tokens: Final = (
-        (usage.cache_read_input_tokens or 0),
-        (usage.cache_creation_input_tokens or 0),
-        (usage.prompt_tokens_details.cached_tokens or 0) if usage.prompt_tokens_details else 0,
-        (usage.prompt_tokens_details.cache_write_tokens or 0) if usage.prompt_tokens_details else 0,
-    )
     assert prompt > 0 and completion > 0, f"response usage has no billable prompt and completion tokens: {usage}"
-    assert not any(cache_tokens), f"the prompt is meant to be uncached, but the response reports cache tokens: {usage}"
+    assert not has_cache_tokens(usage), (
+        f"the prompt is meant to be uncached, but the response reports cache tokens: {usage}"
+    )
     assert reasoning <= completion, f"reasoning tokens are expected inside completion_tokens: {usage}"
     return TokenCharge(
         input_cost=prompt * input_rate,

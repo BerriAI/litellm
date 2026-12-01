@@ -4,17 +4,27 @@ input and output costs and a persisted spend equal to a charge the test computes
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
+from collections.abc import Callable
 from math import isclose
 from typing import Final
 
 import pytest
 from pydantic import BaseModel, RootModel
 
-from e2e_http import Result, Success
+from e2e_http import Result, Success, unwrap
 from e2e_metadata import step
 from models import CostMapEntry, SpendLogsParams, TokenCharge, Usage, default_token_charge
-from proxy_client import Converged, ProxyClient, await_converged
+from proxy_client import (
+    Converged,
+    ObservedChat,
+    ProxyClient,
+    await_converged,
+    loaded_rows,
+    require_standard_tier,
+    require_uncached_usage,
+    selected_rates,
+    stable_prices,
+)
 
 
 class BilledCostBreakdown(BaseModel, frozen=True):
@@ -107,15 +117,20 @@ def assert_billed(row: BilledRow, usage: Usage, expected: TokenCharge) -> None:
     )
 
 
-def assert_billed_at_catalog_rate(
-    row: BilledRow, usage: Usage | None, catalog: Mapping[str, CostMapEntry], catalog_key: str
-) -> None:
-    """The call billed at its standard-tier row of the pinned catalog. A provider that served it on another
-    tier is a setup gap, not a misprice, since the standard row then does not apply."""
-    assert usage is not None, "the response carried no usage to bill"
+def assert_billed_at_default_rate(row: BilledRow, usage: Usage | None, rates: CostMapEntry) -> None:
+    """The call billed at the standard-tier rates of its loaded row. Another tier or cached usage skip, because the
+    loaded standard token rates are then not the whole price; missing usage or a missing breakdown fail."""
+    uncached: Final = require_uncached_usage(usage)
     assert row.metadata and row.metadata.cost_breakdown, f"spend row {row.request_id} has no cost breakdown"
-    tier: Final = row.metadata.cost_breakdown.service_tier
-    assert tier is None, f"the provider served the call on tier {tier!r}, so the standard rows do not apply"
-    rates: Final = catalog.get(catalog_key)
-    assert rates is not None, f"the loaded cost map has no {catalog_key} row"
-    assert_billed(row, usage, default_token_charge(usage, rates))
+    require_standard_tier(row.metadata.cost_breakdown.service_tier)
+    assert_billed(row, uncached, default_token_charge(uncached, rates))
+
+
+def assert_default_billed(proxy: ProxyClient, call: ObservedChat, select: Callable[[BilledRow], str | None]) -> None:
+    """The call's bill matches its usage at the loaded row `select` names for it. The prices are resolved before
+    the bill is polled, so a failed price read fails and an unobservable price skips without waiting on the bill."""
+    response: Final = unwrap(call.response)
+    rows: Final = loaded_rows(stable_prices(call.before, call.after))
+    usage: Final = require_uncached_usage(response.usage)
+    row: Final = poll_billed_row(proxy, call.key, response.id)
+    assert_billed_at_default_rate(row, usage, selected_rates(rows, select(row)))

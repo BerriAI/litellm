@@ -27,13 +27,14 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from e2e_config import StackEndpoints, parse_control_plane_replica_urls, parse_replica_urls
-from e2e_http import NoBody, Result, Success, UnknownApiError, without_retries
+from e2e_http import NoBody, Result, Success, without_retries
 from idp import Keycloak
 from lifecycle import ResourceManager
 from management.jwt_actors import ActorFactory
 from management.management_client import ManagementClient
 from models import (
     ConnectionTestBody,
+    CostMapEntry,
     CostMapSource,
     CredentialCreateBody,
     KeyGenerateBody,
@@ -56,18 +57,17 @@ from models import (
     TeamUpdateBody,
     ToolsetCreateBody,
     ToolsetUpdateBody,
+    Usage,
     UserNewBody,
     UserUpdateBody,
 )
 from proxy_client import (
-    COST_MAP_SOURCE_PATH,
     Caller,
     Converged,
     ConvergeOutcome,
-    CostMapNotPinned,
-    CostMapPinned,
     CredentialKind,
     EverywhereConverged,
+    LoadedPrices,
     ModelNotRegistered,
     ModelRegistered,
     ModelsPoller,
@@ -75,6 +75,9 @@ from proxy_client import (
     NotConverged,
     NotServableOn,
     Poller,
+    PriceObservation,
+    PriceReadFailed,
+    PricesUnavailable,
     ProxyClient,
     ReplicaRead,
     Servable,
@@ -83,8 +86,12 @@ from proxy_client import (
     await_servable_everywhere,
     build_proxy_client,
     converge_timeout_message,
-    cost_map_pin,
     first_lagging_replica,
+    loaded_rows,
+    require_standard_tier,
+    require_uncached_usage,
+    selected_rates,
+    stable_prices,
 )
 from transport import Transport
 
@@ -787,46 +794,33 @@ class TestRegisterModels:
             assert deleted.empty()
 
 
-PINNED: Final = CostMapSource(source="local", is_env_forced=True, source_revision="blob-a")
-PINNED_BODY: Final = PINNED.model_dump_json().encode()
+REMOTE_SOURCE: Final = CostMapSource(source="remote", source_revision="blob-a")
+LIVE_RATE: Final = 1e-06
+SOURCE_PATH: Final = "/model/cost_map/source"
+MAP_PATH: Final = "/public/litellm_model_cost_map"
+CATALOG_RATE: Final = 9e-06
 
 
-def _source(source: CostMapSource) -> Result[CostMapSource]:
-    return Success(status_code=200, data=source)
-
-
-class TestCostMapPin:
-    def test_every_billing_replica_pinned_to_one_revision_is_pinned(self) -> None:
-        assert cost_map_pin({"gateway-1": _source(PINNED), "gateway-2": _source(PINNED)}) == CostMapPinned("blob-a")
-
-    @pytest.mark.parametrize(
-        "unpinned",
-        [
-            _source(PINNED.model_copy(update={"source": "remote"})),
-            _source(PINNED.model_copy(update={"is_env_forced": False})),
-            _source(PINNED.model_copy(update={"source_revision": "blob-b"})),
-            _source(PINNED.model_copy(update={"source_revision": None})),
-            UnknownApiError(status_code=404, body="Not Found"),
-        ],
-        ids=["remote-source", "not-env-forced", "other-revision", "no-revision", "route-trimmed"],
-    )
-    def test_any_billing_replica_off_the_pin_fails_closed_naming_it(self, unpinned: Result[CostMapSource]) -> None:
-        pin: Final = cost_map_pin({"gateway-1": _source(PINNED), "gateway-2": unpinned})
-        assert isinstance(pin, CostMapNotPinned) and "gateway-2" in pin.reason
-
-    def test_no_billing_replica_fails_closed(self) -> None:
-        assert isinstance(cost_map_pin({}), CostMapNotPinned)
-
-
-FASTAPI_BOOLS: Final = MappingProxyType(
-    {"true": True, "1": True, "yes": True, "on": True, "false": False, "0": False, "no": False, "off": False}
-)
+def _relevant(name: str) -> bool:
+    return name == "priced-model"
 
 
 @contextmanager
-def cost_map_server(*, source_status: int = 200, catalog_status: int = 200, input_rate: float = 0.0) -> Generator[str]:
-    catalog: Final = json.dumps({"priced-model": {"input_cost_per_token": input_rate}}).encode()
-    runtime: Final = json.dumps({"priced-model": {"input_cost_per_token": input_rate + 5e-06}}).encode()
+def cost_map_server(
+    *,
+    source_status: int = 200,
+    map_status: int = 200,
+    live_rate: float | str = LIVE_RATE,
+    revision: str = "blob-a",
+    map_body: bytes | None = None,
+) -> Generator[str]:
+    """A billing replica whose in-memory map (`live_rate`) differs from its loaded catalog (`CATALOG_RATE`) and
+    also holds a malformed row the route never prices from."""
+    source: Final = REMOTE_SOURCE.model_copy(update={"source_revision": revision}).model_dump_json().encode()
+
+    def cost_map(rate: float | str) -> bytes:
+        priced: Final = {"input_cost_per_token": rate, "output_cost_per_token": rate, "mode": ["not", "a", "mode"]}
+        return map_body or json.dumps({"priced-model": priced, "other-model": {"input_cost_per_token": "n/a"}}).encode()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -834,20 +828,12 @@ def cost_map_server(*, source_status: int = 200, catalog_status: int = 200, inpu
 
         def do_GET(self) -> None:
             url: Final = urlsplit(self.path)
-            flag: Final = parse_qs(url.query).get("catalog_only", ["false"])[-1].lower()
-            status: Final = (
-                source_status
-                if url.path == COST_MAP_SOURCE_PATH
-                else 404
-                if url.path != "/public/litellm_model_cost_map"
-                else catalog_status
-                if flag in FASTAPI_BOOLS
-                else 422
-            )
-            self.send_response(status)
+            catalog_only: Final = "catalog_only" in parse_qs(url.query)
+            status: Final = source_status if url.path == SOURCE_PATH else map_status
+            self.send_response(status if url.path in (SOURCE_PATH, MAP_PATH) else 404)
             self.end_headers()
             self.wfile.write(
-                PINNED_BODY if url.path == COST_MAP_SOURCE_PATH else catalog if FASTAPI_BOOLS.get(flag) else runtime
+                source if url.path == SOURCE_PATH else cost_map(CATALOG_RATE if catalog_only else live_rate)
             )
 
     server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -861,30 +847,122 @@ def cost_map_server(*, source_status: int = 200, catalog_status: int = 200, inpu
         thread.join(timeout=5)
 
 
-def _split_proxy(data: str, control: str) -> ProxyClient:
+def _billing_replicas(*urls: str) -> ProxyClient:
     return build_proxy_client(
-        base_url=data, control_plane_base_url=control, replica_urls=(data,), control_replica_urls=(control,)
+        base_url=urls[0], control_plane_base_url=urls[0], replica_urls=urls, control_replica_urls=urls[:1]
     )
 
 
-class TestPinnedCostCatalog:
-    def test_a_pinned_monolith_returns_its_catalog(self) -> None:
-        with cost_map_server(input_rate=1e-06) as url, without_retries():
-            proxy: Final = build_proxy_client(
-                base_url=url, control_plane_base_url=url, replica_urls=(url,), control_replica_urls=(url,)
-            )
-            assert proxy.pinned_cost_catalog()["priced-model"].input_cost_per_token == 1e-06
+def _loaded(rate: float, revision: str = "blob-a") -> LoadedPrices:
+    return LoadedPrices(
+        revision=revision,
+        rows=MappingProxyType(
+            {"priced-model": CostMapEntry(input_cost_per_token=rate, output_cost_per_token=rate)}
+        ),
+    )
 
-    def test_a_pinned_control_plane_never_certifies_a_silent_data_plane(self) -> None:
-        with cost_map_server(source_status=404) as data, cost_map_server() as control, without_retries():
-            with pytest.raises(AssertionError, match=data):
-                _split_proxy(data, control).pinned_cost_catalog()
 
-    def test_rates_come_from_the_billing_replica_never_the_control_plane_catalog(self) -> None:
-        with cost_map_server(input_rate=1e-06) as data, cost_map_server(input_rate=9e-06) as control, without_retries():
-            assert _split_proxy(data, control).pinned_cost_catalog()["priced-model"].input_cost_per_token == 1e-06
+class TestObservePrices:
+    def test_a_remote_map_is_read_from_the_billing_replicas_memory(self) -> None:
+        with cost_map_server() as url, without_retries():
+            assert _billing_replicas(url).observe_prices(_relevant) == _loaded(LIVE_RATE)
 
-    def test_a_billing_replica_without_its_catalog_fails_closed(self) -> None:
-        with cost_map_server(catalog_status=404) as data, cost_map_server() as control, without_retries():
-            with pytest.raises(AssertionError, match=data):
-                _split_proxy(data, control).pinned_cost_catalog()
+    def test_a_relevant_row_with_malformed_rates_leaves_the_price_unavailable(self) -> None:
+        with cost_map_server(live_rate="n/a") as url, without_retries():
+            prices: Final = _billing_replicas(url).observe_prices(_relevant)
+        assert isinstance(prices, PricesUnavailable) and "malformed rates" in prices.reason
+
+    @pytest.mark.parametrize("map_body", [b"[]", b"not json"], ids=["not-an-object", "not-json"])
+    def test_a_map_body_that_is_not_an_object_of_rows_is_a_failed_read(self, map_body: bytes) -> None:
+        with cost_map_server(map_body=map_body) as url, without_retries():
+            assert isinstance(_billing_replicas(url).observe_prices(_relevant), PriceReadFailed)
+
+    @pytest.mark.parametrize(
+        ("source_status", "map_status"), [(404, 200), (200, 404)], ids=["source-route-absent", "map-route-absent"]
+    )
+    def test_a_route_the_replica_does_not_serve_leaves_the_price_unavailable(
+        self, source_status: int, map_status: int
+    ) -> None:
+        with cost_map_server(source_status=source_status, map_status=map_status) as url, without_retries():
+            assert isinstance(_billing_replicas(url).observe_prices(_relevant), PricesUnavailable)
+
+    @pytest.mark.parametrize(
+        ("source_status", "map_status"),
+        [(401, 200), (200, 401), (500, 200), (200, 500)],
+        ids=["source-unauthorized", "map-unauthorized", "source-server-error", "map-server-error"],
+    )
+    def test_an_unexpected_answer_is_a_failed_read(self, source_status: int, map_status: int) -> None:
+        with cost_map_server(source_status=source_status, map_status=map_status) as url, without_retries():
+            assert isinstance(_billing_replicas(url).observe_prices(_relevant), PriceReadFailed)
+
+    @pytest.mark.parametrize(
+        ("other_rate", "other_revision"), [(2e-06, "blob-a"), (LIVE_RATE, "blob-b")], ids=["rates", "revision"]
+    )
+    def test_billing_replicas_that_disagree_leave_the_price_unavailable(
+        self, other_rate: float, other_revision: str
+    ) -> None:
+        with (
+            cost_map_server() as first,
+            cost_map_server(live_rate=other_rate, revision=other_revision) as second,
+            without_retries(),
+        ):
+            assert isinstance(_billing_replicas(first, second).observe_prices(_relevant), PricesUnavailable)
+
+
+class TestStablePrices:
+    def test_the_same_prices_on_both_sides_of_the_call_are_kept(self) -> None:
+        assert stable_prices(_loaded(LIVE_RATE), _loaded(LIVE_RATE)) == _loaded(LIVE_RATE)
+
+    @pytest.mark.parametrize(
+        "after",
+        [_loaded(2e-06), _loaded(LIVE_RATE, "blob-b"), PricesUnavailable("gone")],
+        ids=["rates", "revision", "unavailable"],
+    )
+    def test_prices_that_change_across_the_call_are_unavailable(self, after: PriceObservation) -> None:
+        assert isinstance(stable_prices(_loaded(LIVE_RATE), after), PricesUnavailable)
+
+    def test_a_failed_read_on_either_side_wins(self) -> None:
+        failed: Final = PriceReadFailed("401")
+        assert stable_prices(PricesUnavailable("404"), failed) == failed
+        assert stable_prices(failed, _loaded(LIVE_RATE)) == failed
+
+
+class TestPricingOutcome:
+    def test_a_failed_read_fails_the_pricing_test(self) -> None:
+        with pytest.raises(pytest.fail.Exception, match="401"):
+            _ = loaded_rows(PriceReadFailed("billing replica answered 401"))
+
+    def test_an_unobservable_price_skips_the_pricing_test(self) -> None:
+        with pytest.raises(pytest.skip.Exception, match="changed"):
+            _ = loaded_rows(PricesUnavailable("the loaded prices changed across the call"))
+
+    @pytest.mark.parametrize("selected", ["missing-model", None], ids=["no-loaded-row", "unknown-family"])
+    def test_a_bill_on_a_row_without_loaded_rates_skips(self, selected: str | None) -> None:
+        with pytest.raises(pytest.skip.Exception, match="no loaded token rates"):
+            _ = selected_rates(_loaded(LIVE_RATE).rows, selected)
+
+    def test_the_selected_loaded_row_is_returned(self) -> None:
+        assert selected_rates(loaded_rows(_loaded(LIVE_RATE)), "priced-model").input_cost_per_token == LIVE_RATE
+
+    @pytest.mark.parametrize(
+        "rows",
+        [{}, {"priced-model": CostMapEntry(input_cost_per_token=LIVE_RATE)}],
+        ids=["no-row", "row-without-output-rate"],
+    )
+    def test_no_loaded_row_with_token_rates_skips_before_the_bill_is_awaited(
+        self, rows: dict[str, CostMapEntry]
+    ) -> None:
+        with pytest.raises(pytest.skip.Exception, match="no loaded row for the route has token rates"):
+            _ = loaded_rows(LoadedPrices(revision="blob-a", rows=MappingProxyType(rows)))
+
+    def test_cached_usage_skips_and_missing_usage_fails(self) -> None:
+        with pytest.raises(pytest.skip.Exception, match="cache tokens"):
+            _ = require_uncached_usage(Usage(prompt_tokens=30, completion_tokens=5, cache_creation_input_tokens=1))
+        with pytest.raises(AssertionError, match="no usage"):
+            _ = require_uncached_usage(None)
+        assert require_uncached_usage(Usage(prompt_tokens=30, completion_tokens=5)).prompt_tokens == 30
+
+    def test_another_service_tier_skips_and_the_standard_tier_passes(self) -> None:
+        with pytest.raises(pytest.skip.Exception, match="tier 'flex'"):
+            require_standard_tier("flex")
+        require_standard_tier(None)
