@@ -8,7 +8,7 @@ import litellm
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import get_model_from_request
-from litellm.proxy.auth.user_api_key_auth import normalize_model_for_auth
+from litellm.proxy.auth.user_api_key_auth import normalize_model_for_auth, user_api_key_auth
 from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
 from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -204,6 +204,24 @@ async def test_a_latest_alias_in_a_google_native_url_is_authorized_and_served_as
         request.path_params["model_name"],
         (await request.json())["contents"],
     ) == ("a", "a", body["contents"])
+
+
+@pytest.mark.asyncio
+async def test_a_custom_auth_request_for_a_latest_alias_is_served_as_the_versioned_config_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def custom_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, models=["a"])
+
+    server = litellm.proxy.proxy_server
+    monkeypatch.setattr(server, "user_custom_auth", custom_auth)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "prisma_client", None)
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "llm_router", _router(("flash-latest", ALIAS), ("a", VERSIONED)))
+    request, _ = _chat_request("flash-latest")
+    await user_api_key_auth(request=request, api_key="Bearer external-token")
+    assert get_model_from_request(await request.json(), "/v1/chat/completions", request=request) == "a"
 
 
 @pytest.mark.asyncio

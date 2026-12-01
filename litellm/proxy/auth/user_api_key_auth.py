@@ -3341,9 +3341,7 @@ async def _authorize_authenticated_request(
     """
     ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
     RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
-    await _normalize_claude_model(request_data, user_api_key_auth_obj, request, route)
-    await _resolve_router_settings_model_group_alias(request_data, user_api_key_auth_obj, request, route)
-    _resolve_codex_native_chatgpt_model(request_data, user_api_key_auth_obj, request, route)
+    await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth
     from litellm.proxy.proxy_server import llm_router as billing_router
