@@ -7,7 +7,7 @@ leaves the adapter, in the shape the target expects.
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import httpx
@@ -369,7 +369,7 @@ async def _body_sent_upstream(
     model_info: Mapping[str, object],
     upstream_url: str,
     upstream_body: Mapping[str, object],
-    messages: list[dict[str, object]] = MESSAGES,
+    messages: Sequence[Mapping[str, object]] = MESSAGES,
     **messages_params: object,
 ) -> Mapping[str, object]:
     route: Final = respx_mock.post(url__regex=upstream_url).mock(return_value=httpx.Response(200, json=upstream_body))

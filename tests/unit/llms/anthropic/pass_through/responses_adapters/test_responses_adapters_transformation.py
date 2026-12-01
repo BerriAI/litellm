@@ -1233,6 +1233,10 @@ class TestTranslateThinkingToReasoning:
         assert result == {"effort": "minimal"}
         assert result is not None and "summary" not in result
 
+    def test_nan_budget_reads_like_a_missing_one(self) -> None:
+        nan_budget: Final = _ADAPTER.translate_thinking_to_reasoning({"type": "enabled", "budget_tokens": float("nan")})
+        assert nan_budget == _ADAPTER.translate_thinking_to_reasoning({"type": "enabled"})
+
     def test_summary_added_when_auto_summary_enabled(self):
         """When reasoning_auto_summary is True, summary='detailed' is included."""
         import litellm

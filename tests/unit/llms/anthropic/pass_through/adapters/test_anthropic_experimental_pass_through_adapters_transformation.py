@@ -15,7 +15,9 @@ import respx
 import litellm
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -40,7 +42,7 @@ from litellm.llms.anthropic.pass_through.adapters.transformation import (
 from litellm.llms.anthropic.pass_through.messages.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
 )
-from litellm.llms.anthropic.pass_through.utils import normalize_reasoning_effort_value
+from litellm.router_utils.reasoning_effort_capability import REASONING_EFFORT_STRENGTH_RANK
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.anthropic import (
     AnthopicMessagesAssistantMessageParam,
@@ -3417,30 +3419,60 @@ def test_translate_completion_input_params_keeps_provider_native_tools():
     assert translated["tools"] == [{"googleMaps": {}}]
 
 
-def _effort_request(budget: float, **extra: object) -> dict[str, object]:
+def _gpt_request_with_budget(budget: float) -> dict[str, object]:
     return {
         "model": "gpt-5.2",
         "max_tokens": 32000,
         "messages": [{"role": "user", "content": "Say ok"}],
         "thinking": {"type": "enabled", "budget_tokens": budget},
-        **extra,
     }
+
+
+def _effort_sent_to_a_model_accepting(
+    levels: Sequence[str], budget_tokens: int, effort: str, monkeypatch: pytest.MonkeyPatch
+) -> str | None:
+    model: Final = "reasoning-chat-model-with-its-own-levels"
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {"litellm_provider": "openai", "mode": "chat", "supports_reasoning": True, "reasoning_effort_levels": [*levels]},
+    )
+    translated: Final = AnthropicAdapter().translate_completion_input_params(
+        {
+            "model": model,
+            "max_tokens": 32000,
+            "messages": [{"role": "user", "content": "Say ok"}],
+            "thinking": {"type": "enabled", "budget_tokens": budget_tokens},
+            "output_config": {"effort": effort},
+        }
+    )
+    assert translated is not None
+    return reasoning_effort_level(translated["reasoning_effort"])
 
 
 def test_translate_completion_input_params_lowers_max_effort_to_the_models_strongest_level_beside_a_big_budget(
     monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(litellm, "drop_params", False)
-    translated: Final = AnthropicAdapter().translate_completion_input_params(
-        _effort_request(20000, output_config={"effort": "max"})
+) -> None:
+    sent: Final = _effort_sent_to_a_model_accepting(
+        ("low", "medium", "high"), DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET, "max", monkeypatch
     )
-    assert translated is not None
-    assert reasoning_effort_level(translated["reasoning_effort"]) == normalize_reasoning_effort_value("max", "gpt-5.2")
+    assert sent == "high"
 
 
-def test_translate_completion_input_params_reads_a_nan_budget_like_an_empty_one():
-    translated: Final = AnthropicAdapter().translate_completion_input_params(_effort_request(float("nan")))
-    empty_budget: Final = AnthropicAdapter().translate_completion_input_params(_effort_request(0))
+def test_translate_completion_input_params_stays_within_the_budget_when_the_model_accepts_only_stronger_levels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: Final = _effort_sent_to_a_model_accepting(
+        ("none", "max"), DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET, "xhigh", monkeypatch
+    )
+    assert sent is not None
+    assert REASONING_EFFORT_STRENGTH_RANK[sent] <= REASONING_EFFORT_STRENGTH_RANK["xhigh"]
+
+
+def test_translate_completion_input_params_reads_a_nan_budget_like_an_empty_one() -> None:
+    translated: Final = AnthropicAdapter().translate_completion_input_params(_gpt_request_with_budget(float("nan")))
+    empty_budget: Final = AnthropicAdapter().translate_completion_input_params(_gpt_request_with_budget(0))
     assert translated is not None and empty_budget is not None
     assert translated["reasoning_effort"] == empty_budget["reasoning_effort"]
 
