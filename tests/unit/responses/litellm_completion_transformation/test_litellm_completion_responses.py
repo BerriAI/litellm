@@ -9362,3 +9362,30 @@ def test_a_tool_output_with_no_call_id_on_a_stored_follow_up_reaches_the_model_a
         ("assistant", "Done."),
         ("user", _HEARTBEAT),
     ]
+
+
+def test_an_unpaired_tool_output_with_a_tool_reference_passes_the_user_message_check_with_the_tool_name_kept() -> None:
+    from litellm.utils import validate_chat_completion_user_messages
+
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=cast(
+            ResponseInputParam,
+            [
+                *_WATCH_TURN,
+                {
+                    "type": "function_call_output",
+                    "call_id": None,
+                    "output": [
+                        {"type": "input_text", "text": "Loaded tools:"},
+                        {"type": "tool_reference", "tool_name": "get_weather"},
+                    ],
+                },
+            ],
+        ),
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    validate_chat_completion_user_messages(chat_request["messages"])
+    assert _roles_and_texts(chat_request["messages"])[-1] == ("user", "Loaded tools:[tool reference: get_weather]")

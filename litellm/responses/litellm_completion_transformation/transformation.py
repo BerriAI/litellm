@@ -980,9 +980,19 @@ def _call_ids_with_a_tool_output(messages: Sequence[object]) -> frozenset[str]:
     return frozenset(filter(None, map(_tool_output_call_id, messages)))
 
 
+def _as_user_content_part(part: object) -> object:
+    match part:
+        case {"type": "tool_reference", "tool_name": str(tool_name)}:
+            return ChatCompletionTextObject(type="text", text=f"[tool reference: {tool_name}]")
+        case _:
+            return part
+
+
 def _tool_output_as_user_turn(tool_message: object) -> ChatCompletionUserMessage:
-    content: Final = cast(  # cast-ok: a tool message's text and image parts are valid user content
-        OpenAIMessageContent, message_field(tool_message, "content") or ""
+    tool_content: Final = message_field(tool_message, "content") or ""
+    content: Final = cast(  # cast-ok: tool references are now text, and a tool message's other parts are user content
+        OpenAIMessageContent,
+        tool_content if isinstance(tool_content, str) else list(map(_as_user_content_part, parts_of(tool_content))),
     )
     cache_control: Final = _validated_cache_control(message_field(tool_message, "cache_control"))
     if cache_control is None:
