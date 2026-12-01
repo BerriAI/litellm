@@ -54,9 +54,31 @@ pub trait UserTeams: Send + Sync {
     ) -> impl Future<Output = Result<Vec<TeamChoice>, OAuthError>> + Send;
 }
 
+/// Which authorization server speaks for a resource, as its protected resource metadata says
+/// (RFC 9728).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceAuth {
+    /// The aggregate, a toolset, or a server whose clients authenticate to the gateway: the
+    /// gateway's own authorization server.
+    Gateway,
+    /// A server with its own per-server authorization server at `{base}/{server}`, relayed by
+    /// the gateway.
+    Relay,
+    /// A server whose clients authorize at the upstream: its own protected resource document is
+    /// fetched from `metadata` and relayed. `org` is the owner whose outbound policy applies, a
+    /// global server uses the platform's.
+    Passthrough {
+        metadata: Url,
+        org: Option<litellm_domain::ids::OrgId>,
+    },
+}
+
 /// Which resources exist: an authorization is only for a route the gateway serves.
 pub trait ResourceDirectory: Send + Sync {
     fn exists(&self, scope: &RouteScope) -> bool;
+
+    /// How `scope` authorizes; only asked for a resource that exists.
+    fn auth(&self, scope: &RouteScope) -> ResourceAuth;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

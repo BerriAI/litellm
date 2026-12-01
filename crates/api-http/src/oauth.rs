@@ -21,7 +21,7 @@ use http::request::Parts;
 use http::{HeaderValue, StatusCode};
 use litellm_app::identity::sessions::SessionFlows;
 use litellm_app::oauth::authorize::{
-    AuthorizeFailure, AuthorizeRequest, AuthorizeStep, UpstreamResult,
+    AuthorizeFailure, AuthorizeRequest, AuthorizeStep, ResourceAuth, UpstreamResult,
 };
 use litellm_app::oauth::grants::IssuedTokens;
 use litellm_app::oauth::token::CodeExchange;
@@ -33,6 +33,7 @@ use litellm_domain::oauth::client::RegistrationRequest;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 
+use crate::admin::extract::AdminAuthority;
 use crate::mcp::public::IpLimiter;
 use crate::session::{CookieConfig, PublicEdge, public_context, read_cookies};
 use crate::session::{form_pairs, only};
@@ -93,6 +94,7 @@ pub fn router<S: OAuthFlows, A: SessionFlows>(
             get(protected_resource::<S, A>),
         )
         .route("/.well-known/jwks.json", get(jwks::<S, A>))
+        .route("/oauth/client-metadata.json", get(client_metadata::<S, A>))
         .route("/.well-known/litellm-cli-auth", get(cli_contract::<S, A>))
         .route("/register", post(register::<S, A>))
         .route("/authorize", get(authorize::<S, A>))
@@ -109,6 +111,7 @@ pub fn router<S: OAuthFlows, A: SessionFlows>(
         )
         .route("/{server}/authorize", get(authorize::<S, A>))
         .route("/{server}/token", post(token::<S, A>))
+        .route("/{server}/register", post(register::<S, A>))
         .with_state(state)
 }
 
@@ -228,17 +231,44 @@ fn configured<S: OAuthFlows>(service: &S) -> Result<(), Response> {
     }
 }
 
+/// The authorization server metadata of the gateway, or of one server's relay when the path names
+/// a server whose authorization is relayed (`/.well-known/oauth-authorization-server/{server}`).
 async fn authorization_server<S: OAuthFlows, A: SessionFlows>(
     State(st): State<OAuthState<S, A>>,
     _admitted: Admitted,
+    path: Option<Path<String>>,
 ) -> Response {
+    if let Err(response) = configured(st.service.as_ref()) {
+        return response;
+    }
     let cfg = st.service.config();
+    let rest = path.map(|Path(rest)| rest).unwrap_or_default();
+    let prefix = match rest.trim_matches('/') {
+        "" | "mcp" => String::new(),
+        name => {
+            let scope = RouteScope::Server(name.to_owned());
+            if st.service.resource_exists(&scope)
+                && st.service.resource_auth(&scope) == ResourceAuth::Relay
+            {
+                format!("{name}/")
+            } else {
+                return no_store(StatusCode::NOT_FOUND.into_response());
+            }
+        }
+    };
+    let url = |tail: &str| cfg.url(&format!("{prefix}{tail}"));
+    let issuer = if prefix.is_empty() {
+        cfg.issuer()
+    } else {
+        url("").trim_end_matches('/').to_owned()
+    };
     json_ok(&json!({
-        "issuer": cfg.issuer(),
-        "authorization_endpoint": cfg.url("authorize"),
-        "token_endpoint": cfg.url("token"),
-        "registration_endpoint": cfg.url("register"),
+        "issuer": issuer,
+        "authorization_endpoint": url("authorize"),
+        "token_endpoint": url("token"),
+        "registration_endpoint": url("register"),
         "revocation_endpoint": cfg.url("revoke"),
+        "introspection_endpoint": cfg.url("introspect"),
         "device_authorization_endpoint": cfg.url("oauth/device_authorization"),
         "jwks_uri": cfg.url(".well-known/jwks.json"),
         "response_types_supported": ["code"],
@@ -254,25 +284,95 @@ async fn authorization_server<S: OAuthFlows, A: SessionFlows>(
     }))
 }
 
+/// The resource a protected resource metadata request names: the aggregate (`""`, `mcp`), one
+/// server by the legacy `mcp/{server}` form, or an exact resource path such as `{server}/mcp`.
+fn resource_of_well_known(
+    rest: &str,
+    cfg: &litellm_app::oauth::OAuthConfig,
+) -> Result<(RouteScope, String), OAuthError> {
+    let rest = rest.trim_matches('/');
+    let path = match rest.split('/').collect::<Vec<_>>().as_slice() {
+        [""] | ["mcp"] => "mcp".to_owned(),
+        ["mcp", server] => format!("{server}/mcp"),
+        _ => rest.to_owned(),
+    };
+    let resource = cfg.url(&path);
+    litellm_app::oauth::authorize::resource_route(&resource, cfg).map(|scope| (scope, resource))
+}
+
+/// The protected resource metadata of one route (RFC 9728): the aggregate and gateway
+/// authenticated servers point at the gateway's authorization server, a relayed server at its
+/// per-server issuer, a passthrough server serves the upstream's own document under the
+/// gateway's resource URL.
 async fn protected_resource<S: OAuthFlows, A: SessionFlows>(
     State(st): State<OAuthState<S, A>>,
     _admitted: Admitted,
     path: Option<Path<String>>,
 ) -> Response {
+    if let Err(response) = configured(st.service.as_ref()) {
+        return response;
+    }
     let cfg = st.service.config();
     let rest = path.map(|Path(rest)| rest).unwrap_or_default();
-    let resource = match litellm_app::oauth::authorize::resource_route(
-        &cfg.url(rest.trim_matches('/')),
-        cfg,
-    ) {
-        Ok(_) => cfg.url(rest.trim_matches('/')),
-        Err(_) if rest.is_empty() || rest.trim_matches('/') == "mcp" => cfg.url("mcp"),
+    let (scope, resource) = match resource_of_well_known(&rest, cfg) {
+        Ok(found) => found,
         Err(error) => return error_body(&error),
     };
+    if !st.service.resource_exists(&scope) {
+        return error_body(&OAuthError::new(
+            litellm_app::oauth::OAuthErrorKind::InvalidTarget,
+            "the resource is not served here",
+        ));
+    }
+    let relay_issuer = |scope: &RouteScope| match scope {
+        RouteScope::Server(name) => cfg.url(name),
+        RouteScope::Aggregate | RouteScope::Proxy | RouteScope::Toolset(_) => cfg.issuer(),
+    };
+    match st.service.resource_auth(&scope) {
+        ResourceAuth::Gateway => json_ok(&json!({
+            "resource": resource,
+            "authorization_servers": [cfg.issuer()],
+            "bearer_methods_supported": ["header"],
+        })),
+        ResourceAuth::Relay => json_ok(&json!({
+            "resource": resource,
+            "authorization_servers": [relay_issuer(&scope)],
+            "bearer_methods_supported": ["header"],
+        })),
+        ResourceAuth::Passthrough { metadata, org } => {
+            match st.service.passthrough_document(&metadata, org).await {
+                Ok(Value::Object(mut document)) => {
+                    document.insert("resource".to_owned(), Value::String(resource));
+                    json_ok(&Value::Object(document))
+                }
+                Ok(_) => error_body(&OAuthError::unavailable()),
+                Err(error) => error_body(&error),
+            }
+        }
+    }
+}
+
+/// The client metadata document the gateway publishes as a client of upstream authorization
+/// servers (`client_id` is this document's URL), which needs an HTTPS external base.
+async fn client_metadata<S: OAuthFlows, A: SessionFlows>(
+    State(st): State<OAuthState<S, A>>,
+    _admitted: Admitted,
+) -> Response {
+    if let Err(response) = configured(st.service.as_ref()) {
+        return response;
+    }
+    let cfg = st.service.config();
+    if cfg.public_base.scheme() != "https" {
+        return no_store(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
     json_ok(&json!({
-        "resource": resource,
-        "authorization_servers": [cfg.issuer()],
-        "bearer_methods_supported": ["header"],
+        "client_id": cfg.url("oauth/client-metadata.json"),
+        "client_name": "LiteLLM Gateway",
+        "client_uri": cfg.issuer(),
+        "redirect_uris": [cfg.callback_url()],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
     }))
 }
 
@@ -287,6 +387,9 @@ async fn cli_contract<S: OAuthFlows, A: SessionFlows>(
     State(st): State<OAuthState<S, A>>,
     _admitted: Admitted,
 ) -> Response {
+    if let Err(response) = configured(st.service.as_ref()) {
+        return response;
+    }
     let cfg = st.service.config();
     json_ok(&json!({
         "contract_version": 1,
@@ -785,5 +888,99 @@ async fn device_decide<S: OAuthFlows, A: SessionFlows>(
             "<p>You can return to your terminal.</p>",
         ),
         Err(error) => error_page(&error),
+    }
+}
+
+struct IntrospectState<S, Au> {
+    service: Arc<S>,
+    auth: Au,
+    limiter: Arc<IpLimiter>,
+    edge: PublicEdge,
+}
+
+impl<S, Au: Clone> Clone for IntrospectState<S, Au> {
+    fn clone(&self) -> Self {
+        IntrospectState {
+            service: Arc::clone(&self.service),
+            auth: self.auth.clone(),
+            limiter: Arc::clone(&self.limiter),
+            edge: self.edge.clone(),
+        }
+    }
+}
+
+/// `POST /introspect` (RFC 7662). The caller presents a gateway credential, a key or a login
+/// session, and sees its own tokens; a caller that reads every user's MCP credentials sees any
+/// token. Anything else about a token, including whether it exists, stays hidden.
+pub fn introspect_router<S: OAuthFlows, Au: AdminAuthority>(
+    service: Arc<S>,
+    auth: Au,
+    limiter: Arc<IpLimiter>,
+    edge: PublicEdge,
+) -> Router {
+    Router::new()
+        .route("/introspect", post(introspect::<S, Au>))
+        .with_state(IntrospectState {
+            service,
+            auth,
+            limiter,
+            edge,
+        })
+}
+
+async fn introspect<S: OAuthFlows, Au: AdminAuthority>(
+    State(st): State<IntrospectState<S, Au>>,
+    request: Request,
+) -> Response {
+    if let Err(response) = configured(st.service.as_ref()) {
+        return response;
+    }
+    let (parts, body) = request.into_parts();
+    let ctx = match public_context(&parts, &st.edge, parts.uri.path()) {
+        Ok(ctx) => ctx,
+        Err(early) => return *early,
+    };
+    if !st.limiter.admit(ctx.client_ip, Instant::now()) {
+        return no_store(
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(CONTENT_TYPE, "application/json")],
+                json!({"error": "slow_down"}).to_string(),
+            )
+                .into_response(),
+        );
+    }
+    let Ok(caller) = st.auth.authenticate(&parts).await else {
+        return error_body(&OAuthError::invalid_client(
+            "a gateway credential is required",
+        ));
+    };
+    let bytes = match crate::session::read_body(body, BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(early) => return *early,
+    };
+    let form = form_pairs(&bytes);
+    let Some(token) = only(&form, "token").map(SecretValue::new) else {
+        return error_body(&OAuthError::invalid_request("token is required"));
+    };
+    let answer = st
+        .service
+        .introspect(
+            &token,
+            acting_user(&caller.actor),
+            litellm_app::oauth::reads_all_grants(&caller.actor),
+        )
+        .await;
+    match answer {
+        Ok(found) if found.active => json_ok(&json!({
+            "active": true,
+            "token_type": "Bearer",
+            "sub": found.sub.map(|user| user.to_string()),
+            "client_id": found.client_id,
+            "scope": found.scope,
+            "exp": found.exp.map(|exp| exp.as_second()),
+        })),
+        Ok(_) => json_ok(&json!({"active": false})),
+        Err(error) => error_body(&error),
     }
 }

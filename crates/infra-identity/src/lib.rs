@@ -16,7 +16,9 @@ mod password;
 pub mod saml;
 mod webhook;
 
-pub use gateway_tokens::{GatewayKeys, GatewayTokenSigner, GatewayTokenVerifier, KeyRingError};
+pub use gateway_tokens::{
+    GatewayKeys, GatewayTokenSigner, GatewayTokenVerifier, KeyLoadError, KeyRingError,
+};
 pub use hibp::HibpClient;
 pub use introspection::{HttpIntrospector, IntrospectionSettings};
 pub use jwt::{JwtSettings, JwtVerifier};
