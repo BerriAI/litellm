@@ -2143,7 +2143,7 @@ async def record_suppressed_failure_guardrail_metrics(
     original_exception: Exception,
     *,
     request_evaluations: Sequence[StandardLoggingGuardrailInformation] | None = None,
-) -> AsyncIterator[None]:
+) -> AsyncGenerator[None]:
     from litellm.proxy.auth.auth_utils import is_authentication_failure
 
     if not _record_suppressed_guardrail_metrics():
