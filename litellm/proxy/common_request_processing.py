@@ -135,14 +135,14 @@ from litellm.litellm_core_utils.served_output_texts import (
     served_output_texts,
 )
 from litellm.litellm_core_utils.stream_cost_injection import (
-    _completion_cost_or_none,
-    _inject_cost_into_sse_frame_str,
-    _inject_cost_into_usage_dict,
-    _logging_obj_cost_or_none,
-    _openai_stream_usage,
-    _stream_usage_for_event,
-    _streamed_usage_cost,
+    completion_cost_or_none,
+    inject_cost_into_sse_frame_str,
+    inject_cost_into_usage_dict,
+    logging_obj_cost_or_none,
+    openai_stream_usage,
     process_chunk_with_cost_injection,
+    stream_usage_for_event,
+    streamed_usage_cost,
 )
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
 from litellm.litellm_core_utils.streaming_handler import (
@@ -5995,7 +5995,7 @@ class ProxyBaseLLMRequestProcessing:
                         str_so_far += str(chunk.get("content", ""))
 
                     model_name = request_data.get("model", "")
-                    chunk = ProxyBaseLLMRequestProcessing.process_chunk_with_cost_injection(
+                    chunk = process_chunk_with_cost_injection(
                         chunk, model_name, request_data.get("litellm_logging_obj"), request_headers=request_headers
                     )
 
@@ -6132,13 +6132,13 @@ class ProxyBaseLLMRequestProcessing:
 
     process_chunk_with_cost_injection = staticmethod(process_chunk_with_cost_injection)
     _process_chunk_with_cost_injection = process_chunk_with_cost_injection
-    _inject_cost_into_sse_frame_str = staticmethod(_inject_cost_into_sse_frame_str)
-    _openai_stream_usage = staticmethod(_openai_stream_usage)
-    _stream_usage_for_event = staticmethod(_stream_usage_for_event)
-    _completion_cost_or_none = staticmethod(_completion_cost_or_none)
-    _logging_obj_cost_or_none = staticmethod(_logging_obj_cost_or_none)
-    _streamed_usage_cost = staticmethod(_streamed_usage_cost)
-    _inject_cost_into_usage_dict = staticmethod(_inject_cost_into_usage_dict)
+    _inject_cost_into_sse_frame_str = staticmethod(inject_cost_into_sse_frame_str)
+    _openai_stream_usage = staticmethod(openai_stream_usage)
+    _stream_usage_for_event = staticmethod(stream_usage_for_event)
+    _completion_cost_or_none = staticmethod(completion_cost_or_none)
+    _logging_obj_cost_or_none = staticmethod(logging_obj_cost_or_none)
+    _streamed_usage_cost = staticmethod(streamed_usage_cost)
+    _inject_cost_into_usage_dict = staticmethod(inject_cost_into_usage_dict)
 
     def maybe_get_model_id(self, _logging_obj: LiteLLMLoggingObj | None) -> object:
         """

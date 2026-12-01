@@ -2,13 +2,14 @@
 
 import json
 from collections.abc import Mapping
-from typing import Any, Final, overload
+from typing import Final, overload
 
 from pydantic import TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import stream_cost_injection_requested
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.types.utils import ModelResponse, Usage
@@ -60,21 +61,21 @@ def process_chunk_with_cost_injection(
 
     try:
         if isinstance(chunk, dict):
-            maybe_modified: Final = _inject_cost_into_usage_dict(chunk, model_name, litellm_logging_obj)
+            maybe_modified: Final = inject_cost_into_usage_dict(chunk, model_name, litellm_logging_obj)
             if maybe_modified is not None:
                 return maybe_modified
         elif isinstance(chunk, (bytes, bytearray)):
             try:
                 s: Final = chunk.decode("utf-8")
                 if s.endswith(("\n\n", "\r\n\r\n")):
-                    maybe_mod = _inject_cost_into_sse_frame_str(s, model_name, litellm_logging_obj)
+                    maybe_mod = inject_cost_into_sse_frame_str(s, model_name, litellm_logging_obj)
                     if maybe_mod is not None:
                         return maybe_mod.encode("utf-8")
             except Exception:
                 pass
         elif isinstance(chunk, str):
             # Try to parse SSE frame and inject cost into the data line
-            maybe_mod = _inject_cost_into_sse_frame_str(chunk, model_name, litellm_logging_obj)
+            maybe_mod = inject_cost_into_sse_frame_str(chunk, model_name, litellm_logging_obj)
             if maybe_mod is not None:
                 # Ensure trailing frame separator
                 return maybe_mod if maybe_mod.endswith("\n\n") else (maybe_mod + "\n\n")
@@ -85,7 +86,7 @@ def process_chunk_with_cost_injection(
     return chunk
 
 
-def _inject_cost_into_sse_frame_str(
+def inject_cost_into_sse_frame_str(
     frame_str: str, model_name: str, litellm_logging_obj: LiteLLMLoggingObj | None = None
 ) -> str | None:
     """
@@ -110,7 +111,7 @@ def _inject_cost_into_sse_frame_str(
                     obj: object = _DECODED_JSON.validate_python(json.loads(json_part))
                     if not isinstance(obj, dict):
                         return None
-                    maybe_modified = _inject_cost_into_usage_dict(obj, model_name, litellm_logging_obj)
+                    maybe_modified = inject_cost_into_usage_dict(obj, model_name, litellm_logging_obj)
                     if maybe_modified is not None:
                         lines[idx] = (
                             "data: "
@@ -123,40 +124,45 @@ def _inject_cost_into_sse_frame_str(
         return None
 
 
-def _openai_stream_usage(usage: Mapping[str, Any]) -> Usage:
-    prompt_tokens: Final = int(usage.get("prompt_tokens", 0) or 0)
-    completion_tokens: Final = int(usage.get("completion_tokens", 0) or 0)
-    total_tokens: Final = int(
-        usage.get("total_tokens", prompt_tokens + completion_tokens) or (prompt_tokens + completion_tokens)
-    )
+def _token_count(value: object) -> int:
+    return int(value) if isinstance(value, (int, float, str)) and value else 0
+
+
+def _details(value: object) -> dict[str, object] | None:
+    return value if is_str_keyed_dict(value) else None
+
+
+def openai_stream_usage(usage: Mapping[str, object]) -> Usage:
+    prompt_tokens: Final = _token_count(usage.get("prompt_tokens"))
+    completion_tokens: Final = _token_count(usage.get("completion_tokens"))
     return Usage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
-        total_tokens=total_tokens,
-        completion_tokens_details=usage.get("completion_tokens_details"),
-        prompt_tokens_details=usage.get("prompt_tokens_details"),
-        server_tool_use=usage.get("server_tool_use"),
+        total_tokens=_token_count(usage.get("total_tokens")) or (prompt_tokens + completion_tokens),
+        completion_tokens_details=_details(usage.get("completion_tokens_details")),
+        prompt_tokens_details=_details(usage.get("prompt_tokens_details")),
+        server_tool_use=_details(usage.get("server_tool_use")),
     )
 
 
-def _stream_usage_for_event(obj: Mapping[str, object], usage: Mapping[str, object]) -> Usage | None:
+def stream_usage_for_event(obj: Mapping[str, object], usage: Mapping[str, object]) -> Usage | None:
     # Anthropic reports input_tokens excluding cache tokens, so reuse the non-streaming
     # transformation to total the prompt and keep the 5m/1h cache creation split
     if obj.get("type") == "message_delta":
         return AnthropicConfig().calculate_usage(usage_object=usage, reasoning_content=None)
     if obj.get("object") == "chat.completion.chunk":
-        return _openai_stream_usage(usage)
+        return openai_stream_usage(usage)
     return None
 
 
-def _completion_cost_or_none(model_response: ModelResponse, model_name: str, service_tier: str | None) -> float | None:
+def completion_cost_or_none(model_response: ModelResponse, model_name: str, service_tier: str | None) -> float | None:
     try:
         return litellm.completion_cost(completion_response=model_response, model=model_name, service_tier=service_tier)
     except Exception:
         return None
 
 
-def _logging_obj_cost_or_none(model_response: ModelResponse, litellm_logging_obj: LiteLLMLoggingObj) -> float | None:
+def logging_obj_cost_or_none(model_response: ModelResponse, litellm_logging_obj: LiteLLMLoggingObj) -> float | None:
     # Pricing a frame stamps cost_breakdown and, on failure, the cost-failure debug key onto
     # the live logging object. The pass-through handlers never recompute either one, so a
     # frame-derived breakdown would outlive the stream and land in the spend log. Snapshot
@@ -181,7 +187,7 @@ def _logging_obj_cost_or_none(model_response: ModelResponse, litellm_logging_obj
     return float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
 
 
-def _streamed_usage_cost(
+def streamed_usage_cost(
     model_response: ModelResponse,
     model_name: str,
     service_tier: str | None,
@@ -190,14 +196,14 @@ def _streamed_usage_cost(
     # Pricing via the logging object inherits the deployment's custom pricing, so the
     # streamed cost matches what the logging callback records instead of sticker price
     cost_from_logging_obj: Final = (
-        _logging_obj_cost_or_none(model_response, litellm_logging_obj) if litellm_logging_obj is not None else None
+        logging_obj_cost_or_none(model_response, litellm_logging_obj) if litellm_logging_obj is not None else None
     )
     if cost_from_logging_obj is not None:
         return cost_from_logging_obj
-    return _completion_cost_or_none(model_response, model_name, service_tier)
+    return completion_cost_or_none(model_response, model_name, service_tier)
 
 
-def _inject_cost_into_usage_dict(
+def inject_cost_into_usage_dict(
     obj: Mapping[str, object], model_name: str, litellm_logging_obj: LiteLLMLoggingObj | None = None
 ) -> dict[str, object] | None:
     """
@@ -217,12 +223,12 @@ def _inject_cost_into_usage_dict(
         return None
     if "cost" in usage and getattr(litellm_logging_obj, "route_prices_call", False) is True:
         return None
-    stream_usage: Final = _stream_usage_for_event(obj, usage)
+    stream_usage: Final = stream_usage_for_event(obj, usage)
     if stream_usage is None:
         return None
     service_tier: Final = obj.get("service_tier")
     served_model: Final = litellm_logging_obj.model if litellm_logging_obj is not None else None
-    cost_val: Final = _streamed_usage_cost(
+    cost_val: Final = streamed_usage_cost(
         ModelResponse(model=served_model, usage=stream_usage),
         model_name,
         service_tier if isinstance(service_tier, str) else None,
