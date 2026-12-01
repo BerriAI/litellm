@@ -40,10 +40,9 @@ use litellm_domain::money::Money;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::async_jobs::{NewAsyncJob, StreamedRun};
 use litellm_ports::billing::{
-    AdjustOutcome,
-    Accrual, AdmissionAlert, AdmissionBatch, AdmitError, Admitted, ArmedTurn, BacklogSnapshot,
-    BillingError, BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope,
-    SettleEffect, SettleOutcome, Settled, SettlementBatch, Suspension,
+    Accrual, AdjustOutcome, AdmissionAlert, AdmissionBatch, AdmitError, Admitted, ArmedTurn,
+    BacklogSnapshot, BillingError, BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease,
+    OperationScope, SettleEffect, SettleOutcome, Settled, SettlementBatch, Suspension,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey};
@@ -183,6 +182,42 @@ impl Statements {
             let held = u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX);
             span.record("db.lock_held_us", held);
         }
+    }
+}
+
+impl litellm_ports::billing_ops::AuditedResolver for PgBillingRepo {
+    async fn resolve_audited(
+        &self,
+        op: OperationId,
+        lease: Lease,
+        verified: Option<Money>,
+        evidence: serde_json::Value,
+        actor: UserId,
+        record: &litellm_ports::billing_ops::ResolveRecord<'_>,
+    ) -> Result<litellm_ports::billing_ops::ResolveOutcome, BillingError> {
+        let event = if verified.is_some() {
+            BillingEvent::Resolve
+        } else {
+            BillingEvent::ResolveNotExecuted
+        };
+        let item = Item {
+            op,
+            event,
+            claim: None,
+            payload: Payload::Resolution(Resolution {
+                verified,
+                evidence,
+                actor,
+            }),
+        };
+        let span = txn_span!("billing.resolve_txn");
+        let mut n = Statements::default();
+        let result =
+            settle::transact_resolution(&self.jobs, &*self.ids, lease, item, record, &mut n)
+                .instrument(span.clone())
+                .await;
+        n.record(&span);
+        result
     }
 }
 

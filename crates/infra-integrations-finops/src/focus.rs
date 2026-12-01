@@ -267,7 +267,7 @@ pub fn to_csv(rows: &[FocusRow]) -> Vec<u8> {
 
 /// A cost scaled to the parquet decimal: at most 18 places are kept (the rest rounds), a value
 /// that needs more than 38 digits is an error.
-fn scaled(value: Decimal) -> Result<i128, FocusError> {
+pub(crate) fn scaled(value: Decimal) -> Result<i128, FocusError> {
     let rounded = value.round_dp(u32::try_from(DECIMAL_SCALE).unwrap_or(18));
     let shift = u32::try_from(DECIMAL_SCALE)
         .unwrap_or(18)

@@ -45,6 +45,9 @@ use litellm_app::inference::{
 use litellm_app::integrations::{
     ContentRecorder, PayloadStore, PolicyEventControls, SnapshotPolicies,
 };
+use litellm_app::admin::exports::{SpendExportCleanup, SpendExportJob};
+use litellm_infra_integrations_finops::spend_export::SpendExportEncoders;
+use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_app::jobs::{
     ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, DynJob,
     IdempotencyCleanup, JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery,
@@ -551,6 +554,7 @@ async fn start(
             license,
             counters: Arc::new(GateCounters::default()),
             login_capture: Some(mcp_credentials.capture()),
+            instance,
         },
         license_writer,
         p8_core.invitation_delivery(),
@@ -2041,6 +2045,14 @@ fn scheduler(
         ids: UlidGen,
         retention: MONTH_BOUND.saturating_mul(retention.spend_events.saturating_add(1)),
         batch: PRICE_BACKFILL_BATCH,
+    }));
+    jobs.register(Box::new(SpendExportJob {
+        repo: PgSpendExports::new(pools),
+        encoders: SpendExportEncoders,
+        max_rows: cfg.admin.limits.export_max_rows,
+    }));
+    jobs.register(Box::new(SpendExportCleanup {
+        repo: PgSpendExports::new(pools),
     }));
     for job in p4_wiring::leader_jobs(cfg, pools, billing, &upstream.snapshot) {
         jobs.register(job);
