@@ -41,6 +41,7 @@ mod admin_catalog;
 mod admin_me;
 mod downstream;
 mod legacy;
+mod oauth;
 mod rest;
 mod servers;
 mod sessions;

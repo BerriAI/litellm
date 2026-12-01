@@ -168,10 +168,31 @@ use litellm_ports::oauth::{GrantRepo, OAuthClientRepo};
 use litellm_ports::sessions::FlowStore;
 use litellm_util::secret::SecretValue as Secret;
 
+use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize as decide};
+use litellm_domain::ids::OrgId;
+use litellm_ports::media::{DocumentFetcher, FetchScope};
+use litellm_ports::tenancy::Actor;
+
 use self::authorize::{
-    AuthorizeFailure, AuthorizeRequest, AuthorizeService, AuthorizeStep, FlowView,
+    AuthorizeFailure, AuthorizeRequest, AuthorizeService, AuthorizeStep, FlowView, ResourceAuth,
     ResourceDirectory, UpstreamAuthorizer, UpstreamResult, UserTeams,
 };
+
+/// The largest protected resource document of an upstream the gateway relays.
+const MAX_PASSTHROUGH_BYTES: u64 = 64 * 1024;
+
+/// Whether `actor` may introspect the tokens of every user: the platform wide read of per-user MCP
+/// credentials. Anyone else sees only their own tokens.
+pub fn reads_all_grants(actor: &Actor) -> bool {
+    matches!(
+        decide(
+            &actor.subject,
+            &Action::Read(AdminResource::McpUserCredentials),
+            &Target::default()
+        ),
+        Decision::Allow
+    )
+}
 use self::device::{DevicePrompt, DeviceService, DeviceStart};
 use self::grants::{GrantService, Introspection, IssuedTokens};
 use self::registration::RegistrationService;
@@ -183,6 +204,16 @@ pub trait OAuthFlows: Send + Sync + 'static {
     fn config(&self) -> &OAuthConfig;
 
     fn resource_exists(&self, scope: &RouteScope) -> bool;
+
+    /// How a resource that exists authorizes: which protected resource document it serves.
+    fn resource_auth(&self, scope: &RouteScope) -> ResourceAuth;
+
+    /// The protected resource document of an upstream, fetched through the outbound URL policy.
+    fn passthrough_document(
+        &self,
+        metadata: &Url,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<serde_json::Value, OAuthError>> + Send;
 
     fn register(
         &self,
@@ -286,7 +317,8 @@ pub struct OAuthServer<R, F, G, T, U, D> {
     tokens: TokenService<RegistrationService<R, F>, F, G>,
     device: DeviceService<RegistrationService<R, F>, F, G, T>,
     grants: Arc<GrantService<G>>,
-    resources: Arc<dyn Fn(&RouteScope) -> bool + Send + Sync>,
+    resources: Arc<dyn ResourceDirectory>,
+    fetcher: Arc<dyn DocumentFetcher>,
     jwks: serde_json::Value,
 }
 
@@ -311,9 +343,10 @@ where
         keys: SharedKeys,
         rng: Arc<dyn SecretRng>,
         clock: Arc<dyn litellm_ports::clock::Clock>,
+        fetcher: Arc<dyn DocumentFetcher>,
         jwks: serde_json::Value,
     ) -> OAuthServer<R, F, G, T, U, D> {
-        let probe = resources.clone();
+        let directory: Arc<dyn ResourceDirectory> = Arc::new(resources.clone());
         OAuthServer {
             authorize: AuthorizeService::new(
                 Arc::clone(&registration),
@@ -346,7 +379,8 @@ where
             cfg,
             registration,
             grants,
-            resources: Arc::new(move |scope| probe.exists(scope)),
+            resources: directory,
+            fetcher,
             jwks,
         }
     }
@@ -366,7 +400,28 @@ where
     }
 
     fn resource_exists(&self, scope: &RouteScope) -> bool {
-        (self.resources)(scope)
+        self.resources.exists(scope)
+    }
+
+    fn resource_auth(&self, scope: &RouteScope) -> ResourceAuth {
+        self.resources.auth(scope)
+    }
+
+    fn passthrough_document(
+        &self,
+        metadata: &Url,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<serde_json::Value, OAuthError>> + Send {
+        let fetcher = Arc::clone(&self.fetcher);
+        let metadata = metadata.clone();
+        async move {
+            let scope = org.map_or(FetchScope::Platform, FetchScope::Org);
+            let fetched = fetcher
+                .fetch(scope, &metadata, MAX_PASSTHROUGH_BYTES)
+                .await
+                .map_err(|_| OAuthError::unavailable())?;
+            serde_json::from_slice(&fetched.data).map_err(|_| OAuthError::unavailable())
+        }
     }
 
     fn register(

@@ -320,3 +320,16 @@ impl<G: GrantRepo> GrantService<G> {
         })
     }
 }
+
+/// Ends every grant of a user whose login session ended by logout.
+pub struct RevokeGrantsOnLogout<G>(pub Arc<GrantService<G>>);
+
+impl<G: GrantRepo + 'static> crate::identity::sessions::LogoutHook for RevokeGrantsOnLogout<G> {
+    fn logged_out(&self, user: UserId) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Err(error) = self.0.revoke_for_user(user).await {
+                tracing::error!(%user, error = %error.description, "oauth_grants_not_revoked_on_logout");
+            }
+        })
+    }
+}

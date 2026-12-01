@@ -1,0 +1,733 @@
+//! The authorization server routes (design §8.10.12, plan P7 Tasks 25 to 28): the real router and
+//! the real use cases over in-memory stores. What is tested here is the transport: which base the
+//! metadata names, the status and cache headers, the error body form, the per address limit and
+//! the shape of every protected resource document.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::ConnectInfo;
+use futures_util::future::BoxFuture;
+use http::header::CACHE_CONTROL;
+use http::request::Parts;
+use http::{HeaderMap, Request, StatusCode};
+use http_body_util::BodyExt;
+use litellm_api_http::admin::error::AdminError;
+use litellm_api_http::admin::extract::{AdminAuthority, AdminCaller};
+use litellm_api_http::client_ip::{TrustedProxies, request_context};
+use litellm_api_http::mcp::public::{IpLimiter, PublicRateLimit};
+use litellm_api_http::oauth::{introspect_router, router};
+use litellm_api_http::session::{CookieConfig, PublicEdge};
+use litellm_app::OsSecretRng;
+use litellm_app::admin::Actor;
+use litellm_app::auth::{AuthError, RequestContext};
+use litellm_app::identity::sessions::{SessionError, SessionFlows};
+use litellm_app::oauth::authorize::{ResourceAuth, ResourceDirectory};
+use litellm_app::oauth::{OAuthConfig, OAuthServer};
+use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::ids::{OrgId, UserId};
+use litellm_domain::mcp::session::RouteScope;
+use litellm_domain::oauth::redirect::RedirectPolicy;
+use litellm_ports::media::{DocumentFetcher, FetchError, FetchScope, FetchedDocument};
+use litellm_util::secret::SecretValue;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use ulid::Ulid;
+use url::Url;
+
+use litellm_app::oauth::grants::NewGrant;
+use litellm_domain::oauth::client::RegistrationRequest;
+use litellm_domain::oauth::grant::GrantKind;
+
+use crate::app::oauth::support::{
+    BASE, MemClients, MemFlows, MemGrants, REDIRECT, Rig, Teams, Upstream, rig, scopes_of,
+    shared_keys,
+};
+
+const PEER: [u8; 4] = [203, 0, 113, 9];
+const UPSTREAM_DOC: &str = "https://upstream.example.test/.well-known/oauth-protected-resource";
+
+/// Four shapes of resource: the aggregate and `files` authenticate at the gateway, `relay` has
+/// its own per server issuer, `upstream` hands the client to the upstream's authorization server.
+#[derive(Clone)]
+struct Directory;
+
+impl ResourceDirectory for Directory {
+    fn exists(&self, scope: &RouteScope) -> bool {
+        match scope {
+            RouteScope::Aggregate => true,
+            RouteScope::Server(name) => ["files", "relay", "upstream"].contains(&name.as_str()),
+            RouteScope::Proxy | RouteScope::Toolset(_) => false,
+        }
+    }
+
+    fn auth(&self, scope: &RouteScope) -> ResourceAuth {
+        match scope {
+            RouteScope::Server(name) if name == "relay" => ResourceAuth::Relay,
+            RouteScope::Server(name) if name == "upstream" => ResourceAuth::Passthrough {
+                metadata: Url::parse(UPSTREAM_DOC).unwrap(),
+                org: None,
+            },
+            _ => ResourceAuth::Gateway,
+        }
+    }
+}
+
+struct UpstreamDocs;
+
+impl DocumentFetcher for UpstreamDocs {
+    fn fetch<'a>(
+        &'a self,
+        _: FetchScope,
+        url: &'a Url,
+        _: u64,
+    ) -> BoxFuture<'a, Result<FetchedDocument, FetchError>> {
+        Box::pin(async move {
+            if url.as_str() != UPSTREAM_DOC {
+                return Err(FetchError::Refused);
+            }
+            Ok(FetchedDocument {
+                content_type: Some("application/json".to_owned()),
+                data: Bytes::from(
+                    json!({
+                        "resource": "https://upstream.example.test/mcp",
+                        "authorization_servers": ["https://idp.example.test"],
+                        "scopes_supported": ["read"],
+                    })
+                    .to_string(),
+                ),
+            })
+        })
+    }
+}
+
+/// No login session exists: every browser step answers as unauthenticated.
+struct NoSessions;
+
+impl SessionFlows for NoSessions {
+    async fn authenticate(
+        &self,
+        _: &SecretValue,
+        _: Option<&SecretValue>,
+        _: Option<&SecretValue>,
+        _: bool,
+        _: &RequestContext,
+    ) -> Result<Actor, AuthError> {
+        Err(AuthError::Unauthenticated)
+    }
+
+    async fn logout(&self, _: &SecretValue) -> Result<Option<Url>, SessionError> {
+        Ok(None)
+    }
+}
+
+/// A gateway credential is any `authorization` header; `x-actor` picks the roles and `x-user`
+/// the user.
+#[derive(Clone)]
+struct HeaderAuthority(TrustedProxies);
+
+impl AdminAuthority for HeaderAuthority {
+    async fn authenticate(&self, parts: &Parts) -> Result<AdminCaller, AdminError> {
+        if !parts.headers.contains_key("authorization") {
+            return Err(AdminError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+                "no credential",
+            ));
+        }
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|connected| connected.0)
+            .unwrap();
+        let user = parts
+            .headers
+            .get("x-user")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.parse::<UserId>().ok())
+            .unwrap_or_else(|| UserId::new(Ulid::new()));
+        let role = match parts.headers.get("x-actor").and_then(|v| v.to_str().ok()) {
+            Some("platform") => RoleGrant {
+                role: Role::PlatformAdmin,
+                scope: RoleScope::Platform,
+            },
+            _ => RoleGrant {
+                role: Role::Member,
+                scope: RoleScope::Org(OrgId::new(Ulid::new())),
+            },
+        };
+        Ok(AdminCaller {
+            actor: Actor {
+                subject: Subject {
+                    caller: Caller::Session { user },
+                    grants: vec![role],
+                },
+                audit_id: "suite".to_owned(),
+            },
+            ctx: request_context(parts, peer, &self.0, "/introspect", &[], &[]),
+        })
+    }
+}
+
+type Server = OAuthServer<MemClients, MemFlows, MemGrants, Teams, Upstream, Directory>;
+
+fn config(base: &str) -> Arc<OAuthConfig> {
+    let base = Url::parse(base).unwrap();
+    Arc::new(OAuthConfig::new(
+        base.clone(),
+        RedirectPolicy {
+            gateway_origin: base,
+            trusted_https: Vec::new(),
+            native_callbacks: Vec::new(),
+        },
+    ))
+}
+
+fn server(rig: &Rig, cfg: Arc<OAuthConfig>) -> Arc<Server> {
+    Arc::new(OAuthServer::new(
+        cfg,
+        Arc::clone(&rig.registration),
+        Arc::clone(&rig.grants),
+        rig.flows.clone(),
+        Teams(Vec::new()),
+        rig.upstream.clone(),
+        Directory,
+        shared_keys(),
+        Arc::new(OsSecretRng),
+        Arc::new(rig.clock.clone()),
+        Arc::new(UpstreamDocs),
+        rig.keys.jwks().clone(),
+    ))
+}
+
+fn app_for(base: &str, limit: u32, trusted: &[&str]) -> (Router, Rig) {
+    let rig = rig();
+    let service = server(&rig, config(base));
+    let proxies = TrustedProxies {
+        cidrs: trusted.iter().map(|c| c.parse().unwrap()).collect(),
+        xff_hops: 1,
+    };
+    let edge = PublicEdge {
+        trusted_proxies: proxies.clone(),
+        cookies: CookieConfig {
+            secure: false,
+            domain: None,
+        },
+    };
+    let limiter = Arc::new(IpLimiter::new(
+        PublicRateLimit {
+            requests: limit,
+            window: Duration::from_secs(60),
+        },
+        100,
+    ));
+    let app = router(
+        Arc::clone(&service),
+        Arc::new(NoSessions),
+        Arc::clone(&limiter),
+        edge.clone(),
+    )
+    .merge(introspect_router(
+        service,
+        HeaderAuthority(proxies),
+        limiter,
+        edge,
+    ));
+    (app, rig)
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Value,
+}
+
+async fn call(
+    app: &Router,
+    method: &str,
+    path: &str,
+    peer: [u8; 4],
+    headers: &[(&str, &str)],
+    body: Option<(&str, String)>,
+) -> Reply {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "gateway.test");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let body = match body {
+        Some((content_type, text)) => {
+            builder = builder.header("content-type", content_type);
+            Body::from(text)
+        }
+        None => Body::empty(),
+    };
+    let mut request = builder.body(body).unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((peer, 40_000))));
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    Reply {
+        status,
+        headers,
+        body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    }
+}
+
+async fn get(app: &Router, path: &str) -> Reply {
+    call(app, "GET", path, PEER, &[], None).await
+}
+
+fn registration_body() -> (&'static str, String) {
+    (
+        "application/json",
+        json!({"redirect_uris": ["http://127.0.0.1:7777/callback"]}).to_string(),
+    )
+}
+
+#[tokio::test]
+async fn metadata_endpoints_use_public_base_url_never_host_header() {
+    let (app, _) = app_for(BASE, 100, &[]);
+    for path in [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/litellm-cli-auth",
+    ] {
+        let reply = call(
+            &app,
+            "GET",
+            path,
+            PEER,
+            &[
+                ("host", "evil.example.test"),
+                ("x-forwarded-host", "evil.example.test"),
+                ("x-forwarded-proto", "http"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+        assert!(!reply.body.to_string().contains("evil"), "{path}");
+    }
+    let doc = get(&app, "/.well-known/oauth-authorization-server")
+        .await
+        .body;
+    assert_eq!(doc["issuer"], BASE);
+    assert_eq!(doc["token_endpoint"], format!("{BASE}/token"));
+    assert_eq!(doc["authorization_endpoint"], format!("{BASE}/authorize"));
+    assert_eq!(doc["registration_endpoint"], format!("{BASE}/register"));
+}
+
+#[tokio::test]
+async fn oauth_endpoints_return_503_without_public_base_url() {
+    let (app, _) = app_for("unix:/gateway", 100, &[]);
+    for path in [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/litellm-cli-auth",
+        "/oauth/client-metadata.json",
+    ] {
+        assert_eq!(
+            get(&app, path).await.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path}"
+        );
+    }
+    for path in ["/register", "/token", "/oauth/device_authorization"] {
+        let reply = call(
+            &app,
+            "POST",
+            path,
+            PEER,
+            &[],
+            Some(("application/json", "{}".to_owned())),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn metadata_announces_only_s256_and_no_store_cache_headers() {
+    let (app, _) = app_for(BASE, 100, &[]);
+    let doc = get(&app, "/.well-known/oauth-authorization-server").await;
+    assert_eq!(
+        doc.body["code_challenge_methods_supported"],
+        json!(["S256"])
+    );
+    assert_eq!(
+        doc.body["token_endpoint_auth_methods_supported"],
+        json!(["none"])
+    );
+    let cli = get(&app, "/.well-known/litellm-cli-auth").await;
+    assert_eq!(
+        cli.body["code_challenge_methods_supported"],
+        json!(["S256"])
+    );
+    assert_eq!(cli.body["contract_version"], 1);
+    for path in [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/jwks.json",
+        "/.well-known/litellm-cli-auth",
+        "/oauth/client-metadata.json",
+    ] {
+        let reply = get(&app, path).await;
+        assert_eq!(
+            reply
+                .headers
+                .get(CACHE_CONTROL)
+                .map(|v| v.to_str().unwrap()),
+            Some("no-store"),
+            "{path}"
+        );
+    }
+    let error = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &[],
+        Some(("application/x-www-form-urlencoded", String::new())),
+    )
+    .await;
+    assert_eq!(
+        error
+            .headers
+            .get(CACHE_CONTROL)
+            .map(|v| v.to_str().unwrap()),
+        Some("no-store")
+    );
+}
+
+#[tokio::test]
+async fn registration_is_ip_rate_limited() {
+    let (app, _) = app_for(BASE, 2, &[]);
+    for _ in 0..2 {
+        let reply = call(
+            &app,
+            "POST",
+            "/register",
+            PEER,
+            &[],
+            Some(registration_body()),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        assert_eq!(reply.body["token_endpoint_auth_method"], "none");
+        assert!(reply.body.get("client_secret").is_none());
+    }
+    let limited = call(
+        &app,
+        "POST",
+        "/register",
+        PEER,
+        &[],
+        Some(registration_body()),
+    )
+    .await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.body["error"], "slow_down");
+    // Another address has its own budget.
+    let other = call(
+        &app,
+        "POST",
+        "/register",
+        [198, 51, 100, 7],
+        &[],
+        Some(registration_body()),
+    )
+    .await;
+    assert_eq!(other.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn forwarded_headers_are_honored_only_from_trusted_proxies() {
+    let (app, _) = app_for(BASE, 1, &["10.0.0.0/8"]);
+    // A peer that is not a proxy is the client, whatever the header claims: both requests share
+    // its one budget.
+    let first = call(
+        &app,
+        "GET",
+        "/.well-known/jwks.json",
+        PEER,
+        &[("x-forwarded-for", "198.51.100.1")],
+        None,
+    )
+    .await;
+    let second = call(
+        &app,
+        "GET",
+        "/.well-known/jwks.json",
+        PEER,
+        &[("x-forwarded-for", "198.51.100.2")],
+        None,
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS);
+    // A trusted proxy's header names the client: two clients, two budgets, and the same client
+    // behind it is limited.
+    let proxy = [10, 0, 0, 1];
+    let a = call(
+        &app,
+        "GET",
+        "/.well-known/jwks.json",
+        proxy,
+        &[("x-forwarded-for", "198.51.100.1")],
+        None,
+    )
+    .await;
+    let b = call(
+        &app,
+        "GET",
+        "/.well-known/jwks.json",
+        proxy,
+        &[("x-forwarded-for", "198.51.100.2")],
+        None,
+    )
+    .await;
+    let again = call(
+        &app,
+        "GET",
+        "/.well-known/jwks.json",
+        proxy,
+        &[("x-forwarded-for", "198.51.100.1")],
+        None,
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK);
+    assert_eq!(b.status, StatusCode::OK);
+    assert_eq!(again.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn oauth_error_bodies_follow_rfc6749_not_admin_envelope() {
+    let (app, _) = app_for(BASE, 100, &[]);
+    let form = "application/x-www-form-urlencoded";
+    let missing_client = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &[],
+        Some((form, "grant_type=authorization_code".to_owned())),
+    )
+    .await;
+    assert_eq!(missing_client.status, StatusCode::UNAUTHORIZED);
+    let unsupported = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &[],
+        Some((form, "grant_type=password&client_id=x".to_owned())),
+    )
+    .await;
+    assert_eq!(unsupported.body["error"], "unsupported_grant_type");
+    for reply in [&missing_client, &unsupported] {
+        let keys: Vec<&str> = reply
+            .body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            keys.iter()
+                .all(|k| matches!(*k, "error" | "error_description")),
+            "{keys:?}"
+        );
+        assert!(reply.body["error"].is_string());
+    }
+}
+
+#[tokio::test]
+async fn protected_resource_metadata_per_route_shape() {
+    let (app, _) = app_for(BASE, 100, &[]);
+    let aggregate = get(&app, "/.well-known/oauth-protected-resource")
+        .await
+        .body;
+    assert_eq!(aggregate["resource"], format!("{BASE}/mcp"));
+    assert_eq!(aggregate["authorization_servers"], json!([BASE]));
+
+    let server_doc = get(&app, "/.well-known/oauth-protected-resource/files/mcp")
+        .await
+        .body;
+    assert_eq!(server_doc["resource"], format!("{BASE}/files/mcp"));
+    assert_eq!(server_doc["authorization_servers"], json!([BASE]));
+    let legacy = get(&app, "/.well-known/oauth-protected-resource/mcp/files")
+        .await
+        .body;
+    assert_eq!(legacy["resource"], format!("{BASE}/files/mcp"));
+
+    let relay = get(&app, "/.well-known/oauth-protected-resource/relay/mcp")
+        .await
+        .body;
+    assert_eq!(relay["resource"], format!("{BASE}/relay/mcp"));
+    assert_eq!(
+        relay["authorization_servers"],
+        json!([format!("{BASE}/relay")])
+    );
+
+    // A passthrough server serves the upstream's document under the gateway's resource URL.
+    let passthrough = get(&app, "/.well-known/oauth-protected-resource/upstream/mcp")
+        .await
+        .body;
+    assert_eq!(passthrough["resource"], format!("{BASE}/upstream/mcp"));
+    assert_eq!(
+        passthrough["authorization_servers"],
+        json!(["https://idp.example.test"])
+    );
+    assert_eq!(passthrough["scopes_supported"], json!(["read"]));
+
+    let unknown = get(&app, "/.well-known/oauth-protected-resource/nope/mcp").await;
+    assert!(unknown.status.is_client_error());
+    assert_eq!(unknown.body["error"], "invalid_target");
+    let foreign = get(&app, "/.well-known/oauth-protected-resource/files/other").await;
+    assert_eq!(foreign.body["error"], "invalid_target");
+
+    // The relay's own authorization server metadata names the per server endpoints; a server
+    // that authenticates at the gateway has none.
+    let relay_as = get(&app, "/.well-known/oauth-authorization-server/relay")
+        .await
+        .body;
+    assert_eq!(relay_as["issuer"], format!("{BASE}/relay"));
+    assert_eq!(
+        relay_as["authorization_endpoint"],
+        format!("{BASE}/relay/authorize")
+    );
+    assert_eq!(relay_as["token_endpoint"], format!("{BASE}/relay/token"));
+    assert_eq!(
+        get(&app, "/.well-known/oauth-authorization-server/files")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn client_metadata_document_names_the_callback_and_needs_an_https_base() {
+    let (app, _) = app_for(BASE, 100, &[]);
+    let doc = get(&app, "/oauth/client-metadata.json").await.body;
+    assert_eq!(
+        doc["client_id"],
+        format!("{BASE}/oauth/client-metadata.json")
+    );
+    assert_eq!(doc["redirect_uris"], json!([format!("{BASE}/callback")]));
+    assert_eq!(doc["token_endpoint_auth_method"], "none");
+    let (plain, _) = app_for("http://gateway.test", 100, &[]);
+    assert_eq!(
+        get(&plain, "/oauth/client-metadata.json").await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn jwks_endpoint_publishes_only_public_keys() {
+    let (app, rig) = app_for(BASE, 100, &[]);
+    let reply = get(&app, "/.well-known/jwks.json").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(&reply.body, rig.keys.jwks());
+    let text = reply.body.to_string();
+    assert!(!text.contains("\"d\""), "{text}");
+    assert_eq!(reply.body["keys"][0]["kty"], "OKP");
+}
+
+#[tokio::test]
+async fn introspect_route_needs_a_credential_and_hides_other_users_tokens() {
+    let (app, rig) = app_for(BASE, 100, &[]);
+    let client = rig
+        .registration
+        .register(RegistrationRequest {
+            redirect_uris: vec![REDIRECT.to_owned()],
+            client_name: None,
+            software_id: None,
+        })
+        .await
+        .unwrap();
+    let record = rig
+        .registration
+        .resolve_client(&client.client_id.to_string())
+        .await
+        .unwrap();
+    let alice = UserId::new(Ulid::new());
+    let issued = rig
+        .grants
+        .issue(NewGrant {
+            user: alice,
+            client: &record,
+            team: rig.team,
+            kind: GrantKind::Mcp,
+            scopes: scopes_of(&["mcp"]),
+            audience: Url::parse(&format!("{BASE}/mcp")).unwrap(),
+        })
+        .await
+        .unwrap();
+    let form = "application/x-www-form-urlencoded";
+    let body = || Some((form, format!("token={}", issued.access_token.expose())));
+    let alice_text = alice.to_string();
+
+    let anonymous = call(&app, "POST", "/introspect", PEER, &[], body()).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.body["error"], "invalid_client");
+
+    let own = call(
+        &app,
+        "POST",
+        "/introspect",
+        PEER,
+        &[("authorization", "Bearer key"), ("x-user", &alice_text)],
+        body(),
+    )
+    .await;
+    assert_eq!(own.status, StatusCode::OK);
+    assert_eq!(own.body["active"], true);
+    assert_eq!(own.body["sub"], alice_text);
+    assert_eq!(own.body["scope"], "mcp");
+    assert!(!own.body.to_string().contains(issued.access_token.expose()));
+
+    // Another user learns nothing, not even that the token exists.
+    let other = call(
+        &app,
+        "POST",
+        "/introspect",
+        PEER,
+        &[("authorization", "Bearer key")],
+        body(),
+    )
+    .await;
+    assert_eq!(other.body, json!({"active": false}));
+
+    let admin = call(
+        &app,
+        "POST",
+        "/introspect",
+        PEER,
+        &[("authorization", "Bearer key"), ("x-actor", "platform")],
+        body(),
+    )
+    .await;
+    assert_eq!(admin.body["active"], true);
+    assert_eq!(admin.body["sub"], alice_text);
+
+    let unknown = call(
+        &app,
+        "POST",
+        "/introspect",
+        PEER,
+        &[("authorization", "Bearer key"), ("x-actor", "platform")],
+        Some((form, "token=not-a-token".to_owned())),
+    )
+    .await;
+    assert_eq!(unknown.body, json!({"active": false}));
+}

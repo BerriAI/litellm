@@ -756,3 +756,61 @@ async fn user_code_guessing_is_locked_out() {
         OAuthErrorKind::AccessDenied
     );
 }
+
+#[tokio::test]
+async fn logout_revokes_every_grant_of_the_user_and_only_theirs() {
+    use litellm_app::identity::sessions::LogoutHook;
+    use litellm_app::oauth::grants::RevokeGrantsOnLogout;
+
+    let rig = rig();
+    let client = register(&rig).await;
+    let (alice, bob) = (UserId::new(Ulid::new()), UserId::new(Ulid::new()));
+    let tokens = token_service(&rig);
+    let mut issued = Vec::new();
+    for user in [alice, alice, bob] {
+        let (code, _) = code_for(&rig, &client, user).await;
+        issued.push(
+            exchange(&tokens, &client, &code, Some(REDIRECT), VERIFIER)
+                .await
+                .unwrap(),
+        );
+    }
+    RevokeGrantsOnLogout(std::sync::Arc::clone(&rig.grants))
+        .logged_out(alice)
+        .await;
+    assert!(!rig.grants.is_active(issued[0].grant).await.unwrap());
+    assert!(!rig.grants.is_active(issued[1].grant).await.unwrap());
+    assert!(rig.grants.is_active(issued[2].grant).await.unwrap());
+    let refused = rig
+        .grants
+        .refresh(
+            &issued[0].refresh_token,
+            &rig.registration.resolve_client(&client).await.unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, OAuthErrorKind::InvalidGrant);
+}
+
+#[test]
+fn introspection_of_every_user_needs_the_platform_credential_read() {
+    use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+    use litellm_ports::tenancy::Actor;
+
+    let user = UserId::new(Ulid::new());
+    let actor = |role: Role, scope: RoleScope| Actor {
+        subject: Subject {
+            caller: Caller::Session { user },
+            grants: vec![RoleGrant { role, scope }],
+        },
+        audit_id: "test".to_owned(),
+    };
+    assert!(litellm_app::oauth::reads_all_grants(&actor(
+        Role::PlatformAdmin,
+        RoleScope::Platform
+    )));
+    assert!(!litellm_app::oauth::reads_all_grants(&actor(
+        Role::Member,
+        RoleScope::Org(litellm_domain::ids::OrgId::new(Ulid::new()))
+    )));
+}

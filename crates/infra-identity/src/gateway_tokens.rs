@@ -14,11 +14,13 @@ use std::time::Duration;
 use jiff::Timestamp;
 use litellm_domain::ids::{OAuthGrantId, TeamId, UserId};
 use litellm_domain::oauth::scope::OAuthScope;
+use litellm_domain::secret_ref::SecretRef;
 use litellm_ports::clock::{Clock, SecretRng};
 use litellm_ports::oauth::{
     AccessClaims, AccessTokenSigner, AccessTokenVerifier, EnvelopeJws, SignError, VerifiedAccess,
     VerifyError,
 };
+use litellm_ports::secrets::SecretResolver;
 use litellm_util::jws::{Algorithm, Jws, JwsError, KeySet, SigningKey, sign_compact};
 use litellm_util::secret::SecretValue;
 use serde_json::{Map, Value, json};
@@ -38,6 +40,18 @@ pub enum KeyRingError {
     NotEd25519(usize),
     #[error("the public key set could not be built")]
     PublicSet,
+}
+
+/// Why the signing key ring of `oauth.signing_keys` could not be loaded. Entries are named by
+/// their position and key id; no variant carries a reference, a secret or key material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum KeyLoadError {
+    #[error("signing key {0} could not be resolved")]
+    Unresolved(usize),
+    #[error("signing key {0} is not an unencrypted PEM private key")]
+    NotPem(usize),
+    #[error(transparent)]
+    Ring(#[from] KeyRingError),
 }
 
 /// The gateway's signing keys. The last entry is the newest and signs; every entry verifies, so a
@@ -78,6 +92,26 @@ impl GatewayKeys {
             public,
             jwks,
         })
+    }
+
+    /// Resolves the ring from `oauth.signing_keys`: each `(kid, reference)` names a secret whose
+    /// value is an Ed25519 private key in PEM. The order is the ring's: the last entry signs,
+    /// every entry verifies. An entry that does not resolve or parse refuses the whole ring, so a
+    /// gateway never starts with a key set it was not given.
+    pub async fn resolve<R: SecretResolver>(
+        resolver: &R,
+        entries: &[(String, SecretRef)],
+    ) -> Result<GatewayKeys, KeyLoadError> {
+        let mut keys = Vec::with_capacity(entries.len());
+        for (index, (kid, reference)) in entries.iter().enumerate() {
+            let secret = resolver
+                .resolve(reference)
+                .await
+                .map_err(|_| KeyLoadError::Unresolved(index))?;
+            let key = SigningKey::from_pem(secret.expose()).ok_or(KeyLoadError::NotPem(index))?;
+            keys.push((kid.clone(), key));
+        }
+        Ok(GatewayKeys::new(keys)?)
     }
 
     /// The JWK Set `GET /.well-known/jwks.json` publishes: public keys only.

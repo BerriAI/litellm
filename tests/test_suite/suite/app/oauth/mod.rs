@@ -2,4 +2,4 @@
 //! code grant with PKCE, refresh families, revocation, the device flow and bridge envelopes.
 
 mod flows;
-mod support;
+pub(crate) mod support;

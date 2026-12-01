@@ -67,11 +67,18 @@ pub struct SessionInfo {
     pub client_ip: IpAddr,
 }
 
+/// What happens to a user whose session ended by logout: the authorization server revokes the
+/// grants of that user (design §8.10.12). A failure is logged by the hook; logout is not undone.
+pub trait LogoutHook: Send + Sync {
+    fn logged_out(&self, user: UserId) -> futures_util::future::BoxFuture<'_, ()>;
+}
+
 pub struct Sessions<L, S, C, I> {
     repo: Arc<L>,
     store: S,
     directory: IdentityDirectory<I>,
     clock: C,
+    on_logout: Option<Arc<dyn LogoutHook>>,
 }
 
 pub(crate) fn random_token() -> SecretValue {
@@ -148,7 +155,14 @@ where
             store,
             directory,
             clock,
+            on_logout: None,
         }
+    }
+
+    /// Runs `hook` for the user of every session that ends by logout.
+    pub fn with_logout_hook(mut self, hook: Arc<dyn LogoutHook>) -> Sessions<L, S, C, I> {
+        self.on_logout = Some(hook);
+        self
     }
 
     pub(crate) fn repo(&self) -> &L {
@@ -311,6 +325,9 @@ where
             store_failed(error);
             SessionError::Unavailable
         })?;
+        if let (Some(hook), Some(rec)) = (&self.on_logout, &rec) {
+            hook.logged_out(rec.user_id).await;
+        }
         let Some(provider) = rec.and_then(|r| r.provider_id) else {
             return Ok(None);
         };

@@ -6,8 +6,8 @@ use std::time::Duration;
 use jiff::Timestamp;
 use litellm_app::OsSecretRng;
 use litellm_app::oauth::authorize::{
-    AuthorizeService, ConnectServer, ResourceDirectory, TeamChoice, UpstreamAuthError,
-    UpstreamAuthorizer, UserTeams,
+    AuthorizeService, ConnectServer, ResourceAuth, ResourceDirectory, TeamChoice,
+    UpstreamAuthError, UpstreamAuthorizer, UserTeams,
 };
 use litellm_app::oauth::grants::GrantService;
 use litellm_app::oauth::registration::RegistrationService;
@@ -287,6 +287,10 @@ impl ResourceDirectory for Resources {
     fn exists(&self, scope: &RouteScope) -> bool {
         matches!(scope, RouteScope::Aggregate | RouteScope::Proxy)
             || matches!(scope, RouteScope::Server(name) if name == "files")
+    }
+
+    fn auth(&self, _: &RouteScope) -> ResourceAuth {
+        ResourceAuth::Gateway
     }
 }
 

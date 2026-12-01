@@ -804,8 +804,8 @@ fn jws_implementation_lives_only_in_util() {
         while let Some(path) = stack.pop() {
             for entry in std::fs::read_dir(&path).unwrap() {
                 let path = entry.unwrap().path();
-                let in_src_or_manifest = path.is_dir()
-                    || path.extension().is_some_and(|e| e == "rs" || e == "toml");
+                let in_src_or_manifest =
+                    path.is_dir() || path.extension().is_some_and(|e| e == "rs" || e == "toml");
                 if path.is_dir() {
                     stack.push(path);
                 } else if in_src_or_manifest {
@@ -836,9 +836,7 @@ mod gateway_tokens {
         GatewayKeys, GatewayTokenSigner, GatewayTokenVerifier, KeyRingError,
     };
     use litellm_ports::clock::Clock;
-    use litellm_ports::oauth::{
-        AccessClaims, AccessTokenSigner, AccessTokenVerifier, VerifyError,
-    };
+    use litellm_ports::oauth::{AccessClaims, AccessTokenSigner, AccessTokenVerifier, VerifyError};
     use litellm_util::jws::{SigningKey, sign_compact};
     use litellm_util::secret::SecretValue;
     use serde_json::{Map, Value, json};
@@ -1025,6 +1023,86 @@ mod gateway_tokens {
         assert_eq!(
             GatewayKeys::new(vec![("p".to_owned(), p256)]).unwrap_err(),
             KeyRingError::NotEd25519(0)
+        );
+    }
+
+    struct PemSecrets(std::collections::HashMap<String, String>);
+
+    impl litellm_ports::secrets::SecretResolver for PemSecrets {
+        async fn resolve(
+            &self,
+            r: &litellm_domain::secret_ref::SecretRef,
+        ) -> Result<SecretValue, litellm_ports::secrets::SecretError> {
+            self.0
+                .get(&r.to_string())
+                .map(|value| SecretValue::new(value.clone()))
+                .ok_or(litellm_ports::secrets::SecretError::NotFound)
+        }
+    }
+
+    /// An unencrypted PKCS#8 Ed25519 private key in PEM: the fixed v1 prefix, then the seed.
+    fn pem_of(seed: u8) -> String {
+        let mut der = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        der.extend_from_slice(&[seed; 32]);
+        format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(der)
+        )
+    }
+
+    fn reference(var: &str) -> litellm_domain::secret_ref::SecretRef {
+        format!("secret://env/{var}").parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn signing_keys_are_resolved_through_the_secret_resolver_and_refuse_bad_entries() {
+        use litellm_infra_identity::KeyLoadError;
+
+        let secrets = PemSecrets(
+            [
+                ("secret://env/KEY_ONE".to_owned(), pem_of(1)),
+                ("secret://env/KEY_TWO".to_owned(), pem_of(2)),
+                (
+                    "secret://env/NOT_A_KEY".to_owned(),
+                    "hunter2-not-pem".to_owned(),
+                ),
+            ]
+            .into(),
+        );
+        let entries = vec![
+            ("k1".to_owned(), reference("KEY_ONE")),
+            ("k2".to_owned(), reference("KEY_TWO")),
+        ];
+        let resolved = Arc::new(GatewayKeys::resolve(&secrets, &entries).await.unwrap());
+        let expected = ring(vec![("k1", ed(1)), ("k2", ed(2))]);
+        assert_eq!(resolved.jwks(), expected.jwks());
+        // The last entry is the newest and signs.
+        let token = signer(&resolved, at(0)).sign(&claims()).unwrap();
+        let header = token.expose().split('.').next().unwrap();
+        let header: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).unwrap()).unwrap();
+        assert_eq!(header["kid"], "k2");
+        assert!(verifier(&expected).verify(&token, at(1)).is_ok());
+
+        let missing = vec![
+            ("k1".to_owned(), reference("KEY_ONE")),
+            ("k2".to_owned(), reference("ABSENT")),
+        ];
+        assert_eq!(
+            GatewayKeys::resolve(&secrets, &missing).await.unwrap_err(),
+            KeyLoadError::Unresolved(1)
+        );
+        let garbage = vec![("k1".to_owned(), reference("NOT_A_KEY"))];
+        let refused = GatewayKeys::resolve(&secrets, &garbage).await.unwrap_err();
+        assert_eq!(refused, KeyLoadError::NotPem(0));
+        let rendered = format!("{refused} {refused:?}");
+        assert!(!rendered.contains("hunter2") && !rendered.contains("NOT_A_KEY"));
+        assert_eq!(
+            GatewayKeys::resolve(&secrets, &[]).await.unwrap_err(),
+            KeyLoadError::Ring(KeyRingError::Empty)
         );
     }
 }
