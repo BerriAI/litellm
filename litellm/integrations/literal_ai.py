@@ -32,6 +32,15 @@ class _LiteralAILoggingKwargs(TypedDict, total=False, extra_items=object):
     standard_logging_object: ReadOnly[StandardLoggingPayload | None]
 
 
+def _first_message(response: object) -> object:
+    """The first choice's message of a logged chat response, else None."""
+    match parse_logged_response(response):
+        case LoggedChatResponse(choices=(first_choice, *_)):
+            return first_choice.message if first_choice.message is not None else first_choice.extra["message"]
+        case LoggedChatResponse() | LoggedTextResponse() | LoggedItemsResponse() | LoggedOtherResponse() | None:
+            return None
+
+
 class LiteralAILogger(CustomBatchLogger):
     def __init__(
         self,
@@ -197,13 +206,7 @@ class LiteralAILogger(CustomBatchLogger):
         settings: Final = logging_payload["model_parameters"]
         messages: Final = logging_payload["messages"]
         response: Final = logging_payload["response"]
-        match parse_logged_response(response):
-            case LoggedChatResponse(choices=(first_choice, *_)):
-                message_completion = (
-                    first_choice.message if first_choice.message is not None else first_choice.extra["message"]
-                )
-            case LoggedChatResponse() | LoggedTextResponse() | LoggedItemsResponse() | LoggedOtherResponse() | None:
-                message_completion = None
+        message_completion: Final = _first_message(response)
         prompt_id = None
         variables = None
 
