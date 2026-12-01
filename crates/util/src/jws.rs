@@ -367,6 +367,22 @@ impl SigningKey {
         }
     }
 
+    /// The public half of an Ed25519 key as a JWK for a JWK Set (RFC 8037); `None` for the other
+    /// families, which the gateway does not sign its own tokens with.
+    pub fn ed25519_public_jwk(&self, kid: &str) -> Option<Value> {
+        let SigningKey::Ed25519(key) = self else {
+            return None;
+        };
+        Some(serde_json::json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()),
+            "kid": kid,
+            "alg": Algorithm::EdDsa.name(),
+            "use": "sig",
+        }))
+    }
+
     /// Parses an unencrypted PEM private key: PKCS#8 of any family, SEC1 `EC PRIVATE KEY` (P-256)
     /// or PKCS#1 `RSA PRIVATE KEY`. `None` for anything else, including public keys.
     pub fn from_pem(pem: &str) -> Option<SigningKey> {
