@@ -15272,8 +15272,8 @@ async def test_managed_code_exchange_preserves_requested_scope_only_when_omitted
 @pytest.mark.asyncio
 @pytest.mark.parametrize("advertised, expected", [(True, "tools.read offline_access"), (False, "tools.read")])
 async def test_managed_authorize_requests_only_selected_scope_and_supported_refresh_access(
-    monkeypatch: pytest.MonkeyPatch, advertised: bool, expected: str
-) -> None:
+    monkeypatch, advertised, expected
+):
     from urllib.parse import parse_qs, urlsplit
 
     from mcp.shared.auth import OAuthMetadata
