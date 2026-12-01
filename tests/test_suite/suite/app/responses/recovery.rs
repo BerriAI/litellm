@@ -367,6 +367,7 @@ async fn executor_loss_through_a_real_expired_ledger_operation() {
                 interval: Duration::from_millis(100),
                 batch: 100,
                 lease_ttl: Duration::from_millis(200),
+                paused: false,
             },
             Arc::from(vec![Arc::new(hook(&w)) as Arc<dyn ExpiredOpHook>]),
             stop.clone(),

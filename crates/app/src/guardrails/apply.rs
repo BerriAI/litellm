@@ -41,7 +41,6 @@ use super::runner::{GuardrailInstance, GuardrailRunner, RunCtx, RunOutcome};
 use crate::admission::{AdmissionShape, CallPlan, PlannedOp, Ticket};
 use crate::auth::{AuthError, Principal};
 use crate::billing::{Pricing, settle_item_for_end};
-use crate::catalog::lookup;
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::inference::{CallAdmission, price_version, settle_with_retries, zero_bound};
@@ -361,15 +360,12 @@ impl GuardrailApplier {
         let chars = instance.scan.max_input_chars.map_or(chars, |max| {
             chars.min(u64::try_from(max).unwrap_or(u64::MAX))
         });
-        let (bound, unboundable) = match priced_bound(
-            snapshot.catalog.as_deref(),
-            (price, self.p.clock.now()),
-            &metering,
-            (chars, 0),
-        ) {
-            Ok(bound) => (bound, None),
-            Err(reason) => (zero_bound(price), Some(reason)),
-        };
+        let priced_at = self.p.clock.now();
+        let (bound, unboundable) =
+            match priced_bound(&snapshot, (price, priced_at), &metering, (chars, 0)) {
+                Ok(bound) => (bound, None),
+                Err(reason) => (zero_bound(price), Some(reason)),
+            };
         let in_spend = named
             .row
             .params
@@ -395,6 +391,7 @@ impl GuardrailApplier {
                 ChargePolicy::MeteredOnly
             },
             bound: bound.clone(),
+            priced_at,
         };
         let mut ticket = self
             .p
@@ -428,12 +425,12 @@ impl GuardrailApplier {
     ) -> Option<SettleItem> {
         let metered = books.metered.as_ref()?;
         let op = books.ticket.operation(&metered.key)?;
-        let event_at = books
+        let admitted = books
             .ticket
             .operations()
             .iter()
-            .find(|admitted| admitted.key == metered.key)?
-            .event_at;
+            .find(|admitted| admitted.key == metered.key)?;
+        let event_at = admitted.event_at;
         let run = settled(
             (ResourceRef::Guardrail(id), &metered.bound),
             id,
@@ -442,13 +439,16 @@ impl GuardrailApplier {
         );
         let snapshot = self.p.snapshot.load();
         let entry = run.priced_as.as_ref().and_then(|priced| {
-            snapshot
-                .catalog
-                .as_deref()
-                .and_then(|catalog| lookup(catalog, &priced.provider, &priced.model))
+            let markup =
+                snapshot.adjustment_for(&priced.provider, None, admitted.pricing_instant());
+            snapshot.entry_for(None, &priced.provider, &priced.model, markup)
         });
-        let prices = entry.map(|e| e.lowered.prices.clone()).unwrap_or_default();
+        let prices = entry
+            .as_ref()
+            .map(|e| e.lowered.prices.clone())
+            .unwrap_or_default();
         let adjustments = entry
+            .as_ref()
             .map(|e| e.lowered.adjustments.clone())
             .unwrap_or_default();
         let pricing = Pricing {

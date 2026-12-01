@@ -357,8 +357,7 @@ impl VideoService {
     /// The label of the dearest resolution the entry prices, for a request that names no size.
     fn dearest(snapshot: &Snapshot, deployment: &DeploymentRow, model: &str) -> String {
         snapshot
-            .catalog
-            .as_deref()
+            .catalog_for(deployment.owner_org)
             .and_then(|catalog| lookup(catalog, &deployment.provider, model))
             .and_then(|entry| {
                 entry
@@ -588,6 +587,7 @@ impl VideoService {
     ) -> Result<video::Video, AppError> {
         let snapshot = self.snapshot.load();
         let version = current_price_version(&snapshot)?;
+        let priced_at = self.clock.now();
         let bound = service_bound(
             &snapshot,
             &job.deployment,
@@ -599,7 +599,7 @@ impl VideoService {
                 Quantity::from_u64(job.seconds),
             )]),
             version,
-            self.clock.now(),
+            priced_at,
         );
         let metadata = json!({
             "operation": job.operation,
@@ -609,7 +609,7 @@ impl VideoService {
             "size": job.size,
             "source": job.source,
         });
-        let admission = JobAdmission::for_service(bound, version, metadata);
+        let admission = JobAdmission::for_service(bound, (version, priced_at), metadata);
         let row = self
             .jobs
             .create(

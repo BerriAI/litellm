@@ -1,17 +1,31 @@
 //! MCP gateway use cases (design §8.10).
 
+pub mod access;
 pub mod authz;
 pub mod bridge;
 pub mod call;
 pub mod catalog;
+pub mod continuation;
 pub mod credentials;
 pub mod discovery;
+pub mod embedded_catalog;
 pub mod features;
-pub mod sandbox_instances;
-pub mod settings;
+pub mod me;
+pub mod openapi_specs;
+pub mod permissions;
+pub mod public_registry;
 pub mod round;
+pub mod sandbox_instances;
 pub mod server_credentials;
+pub mod server_ops;
+pub mod servers;
+pub mod session;
+pub mod sessions;
+pub mod settings;
+pub mod stdio_inputs;
 pub mod stdio_specs;
+pub mod tool_registry;
+pub mod toolsets;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -189,5 +203,31 @@ impl McpCallHooks for NoMcpHooks {
         _batch: &[ToolDef],
     ) -> Result<BTreeMap<String, ScanVerdict>, ScanUnavailable> {
         Ok(BTreeMap::new())
+    }
+}
+
+impl McpPrincipal {
+    /// What a stdio server's launch may depend on: the user and organization the call is made
+    /// for, and the downstream headers, without those that carried gateway credentials. The
+    /// gateway session is the caller's to add: it is not part of the principal.
+    pub fn caller_scope(&self) -> litellm_ports::mcp::CallerScope {
+        litellm_ports::mcp::CallerScope {
+            org: Some(self.principal.org),
+            user: self.principal.user,
+            session: None,
+            headers: self
+                .headers
+                .iter()
+                .filter(|(name, _)| !self.consumed.contains(*name))
+                .filter_map(|(name, value)| {
+                    value.to_str().ok().map(|text| {
+                        (
+                            name.as_str().to_owned(),
+                            litellm_util::secret::SecretValue::new(text),
+                        )
+                    })
+                })
+                .collect(),
+        }
     }
 }

@@ -6,6 +6,7 @@ import { loginPath } from './auth/session';
 import { Aria } from './aria/Aria';
 import { Layout } from './shell/Layout';
 import { Login } from './shell/Login';
+import { pageElement, publicPageIds } from './pages/registry';
 import { landingPath, pages } from './routes';
 import { legacyPageRedirect } from './routes/legacy';
 
@@ -42,12 +43,29 @@ export function App() {
   return (
     <Routes>
       <Route path="/login" element={<Login />} />
+      {pages
+        .filter((page) => publicPageIds.has(page.id))
+        .map((page) => (
+          <Route
+            key={page.id}
+            path={page.path}
+            element={
+              <main id="main" tabIndex={-1}>
+                {pageElement(page) ?? <PageStub id={page.id} />}
+              </main>
+            }
+          />
+        ))}
       <Route element={<Protected />}>
         <Route index element={<Landing />} />
         {pages
-          .filter((page) => page.id !== 'login')
+          .filter((page) => page.id !== 'login' && !publicPageIds.has(page.id))
           .map((page) => (
-            <Route key={page.id} path={page.path} element={<PageStub id={page.id} />} />
+            <Route
+              key={page.id}
+              path={page.path}
+              element={pageElement(page) ?? <PageStub id={page.id} />}
+            />
           ))}
         <Route path="*" element={<p role="alert">{t('shell.notFound')}</p>} />
       </Route>

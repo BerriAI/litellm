@@ -141,6 +141,7 @@ struct AgentDbRow {
     require_trace_id: bool,
     guardrails: Vec<String>,
     limit_policy: Option<Value>,
+    bridge_config: Option<Value>,
     visibility: String,
     identity_managed: bool,
     created_by_user_id: Option<Uuid>,
@@ -213,6 +214,7 @@ impl AgentDbRow {
                 require_trace_id: self.require_trace_id,
                 guardrails: self.guardrails,
                 limit_policy: self.limit_policy,
+                bridge_config: self.bridge_config,
             },
             visibility: parsed::<Publicity>("visibility", &self.visibility)?,
             identity_managed: self.identity_managed,
@@ -274,7 +276,8 @@ async fn fetch_agent<S: AgentSealer>(
         AgentDbRow,
         r#"SELECT id, owner_org, name, card, card_version, backend_kind, backend_url, credential_id,
                   passthrough_headers, secrets, secrets_team, enabled, execution_mode, price,
-                  require_trace_id, guardrails, limit_policy, visibility, identity_managed,
+                  require_trace_id, guardrails, limit_policy, bridge_config, visibility,
+                  identity_managed,
                   created_by_user_id,
                   (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
                   (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
@@ -341,8 +344,8 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind, backend_url,
                                  credential_id, secrets, passthrough_headers, secrets_team,
                                  enabled, execution_mode, price, require_trace_id, guardrails,
-                                 limit_policy, created_by_user_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+                                 limit_policy, bridge_config, created_by_user_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
             to_uuid(id.ulid()),
             org_uuid(spec.owner_org),
             spec.name,
@@ -360,6 +363,7 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             spec.require_trace_id,
             &spec.guardrails,
             spec.limit_policy,
+            spec.bridge_config,
             created_by.map(|u| to_uuid(u.ulid()))
         )
         .execute(&mut *tx)
@@ -418,7 +422,7 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             AgentDbRow,
             r#"SELECT id, owner_org, name, card, card_version, backend_kind, backend_url,
                       credential_id, passthrough_headers, secrets, secrets_team, enabled,
-                      execution_mode, price, require_trace_id, guardrails, limit_policy,
+                      execution_mode, price, require_trace_id, guardrails, limit_policy, bridge_config,
                       visibility, identity_managed, created_by_user_id,
                       (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
                       (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
@@ -441,7 +445,7 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             r#"SELECT a.id, a.owner_org, a.name, a.card, a.card_version, a.backend_kind,
                       a.backend_url, a.credential_id, a.passthrough_headers, a.secrets,
                       a.secrets_team, a.enabled, a.execution_mode, a.price, a.require_trace_id,
-                      a.guardrails, a.limit_policy, a.visibility, a.identity_managed,
+                      a.guardrails, a.limit_policy, a.bridge_config, a.visibility, a.identity_managed,
                       a.created_by_user_id,
                       (extract(epoch from a.created_at) * 1000000)::bigint AS "created_us!",
                       (extract(epoch from a.updated_at) * 1000000)::bigint AS "updated_us!",
@@ -488,7 +492,7 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
                     backend_url = $8, credential_id = $9, secrets = $10,
                     passthrough_headers = $11, secrets_team = $12, enabled = $13,
                     execution_mode = $14, price = $15, require_trace_id = $16, guardrails = $17,
-                    limit_policy = $18, version = version + 1, updated_at = now()
+                    limit_policy = $18, bridge_config = $19, version = version + 1, updated_at = now()
               WHERE id = $1 AND version = $2 AND deleted_at IS NULL
                 AND owner_org IS NOT DISTINCT FROM $3
           RETURNING version",
@@ -509,7 +513,8 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             encoded.price,
             spec.require_trace_id,
             &spec.guardrails,
-            spec.limit_policy
+            spec.limit_policy,
+            spec.bridge_config
         )
         .fetch_optional(&mut *tx)
         .await

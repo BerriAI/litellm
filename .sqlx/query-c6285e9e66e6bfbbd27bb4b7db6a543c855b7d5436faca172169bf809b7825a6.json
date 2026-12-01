@@ -1,0 +1,58 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g.id, COALESCE(g.mcp_server_id, m.mcp_server_id) AS server_id, g.mcp_toolset_id,\n                  g.org_id, g.team_id, g.project_id,\n                  COALESCE(g.org_id, t.org_id, p.org_id) AS \"grantee_org!\"\n             FROM grants g\n             LEFT JOIN teams t ON t.id = g.team_id\n             LEFT JOIN projects p ON p.id = g.project_id\n             LEFT JOIN access_groups ag ON ag.id = g.access_group_id\n             LEFT JOIN access_group_members m\n               ON m.access_group_id = g.access_group_id AND m.mcp_server_id IS NOT NULL\n             LEFT JOIN mcp_servers s ON s.id = COALESCE(g.mcp_server_id, m.mcp_server_id)\n             LEFT JOIN mcp_toolsets ts ON ts.id = g.mcp_toolset_id\n            WHERE (g.mcp_server_id IS NOT NULL OR g.mcp_toolset_id IS NOT NULL\n                   OR m.mcp_server_id IS NOT NULL)\n              AND (ag.owner_org IS NULL OR ag.owner_org = COALESCE(g.org_id, t.org_id, p.org_id))\n              AND COALESCE(g.org_id, t.org_id, p.org_id) = ANY($1)\n              AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND s.deleted_at IS NULL\n              AND (s.owner_org IS NULL OR s.owner_org = COALESCE(g.org_id, t.org_id, p.org_id))\n              AND (ts.owner_org IS NULL OR ts.owner_org = COALESCE(g.org_id, t.org_id, p.org_id))\n            ORDER BY g.id, m.mcp_server_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "server_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "mcp_toolset_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "project_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "grantee_org!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      true,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "c6285e9e66e6bfbbd27bb4b7db6a543c855b7d5436faca172169bf809b7825a6"
+}

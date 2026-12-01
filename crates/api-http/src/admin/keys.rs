@@ -257,6 +257,7 @@ use axum::extract::RawQuery;
 use axum::routing::get;
 use litellm_app::admin::key_views::{BulkStart, KeyListFilter, KeyPatch, KeyRow, KeyViewFlows};
 
+use super::etag::with_etag;
 use super::extract::{IfMatch, Page};
 use super::{ok, query_param};
 
@@ -354,11 +355,7 @@ async fn read<Au: AdminAuthority, V: KeyViewFlows>(
     Path(id): Path<String>,
 ) -> Result<Response, AdminError> {
     let key = st.service.get(&caller.actor, path_id(&id)?).await?;
-    let mut resp = ok(&key_json(&key));
-    if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{}\"", key.version)) {
-        resp.headers_mut().insert(http::header::ETAG, etag);
-    }
-    Ok(resp)
+    Ok(with_etag(ok(&key_json(&key)), key.version))
 }
 
 #[derive(Deserialize, Default, utoipa::ToSchema)]
@@ -371,6 +368,19 @@ struct PatchBody {
     policies: Option<Vec<String>>,
     allowed_prompts: Option<Vec<String>>,
     allowed_search_tools: Option<Vec<String>>,
+    /// Absent: unchanged; null: back to the default (no list); a list: the new list.
+    #[serde(default, deserialize_with = "nullable_list")]
+    #[schema(value_type = Option<Vec<String>>)]
+    allowed_passthrough_routes: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "nullable_list")]
+    #[schema(value_type = Option<Vec<String>>)]
+    denied_passthrough_routes: Option<Option<Vec<String>>>,
+}
+
+fn nullable_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<Vec<String>>>, D::Error> {
+    <Option<Vec<String>> as Deserialize>::deserialize(deserializer).map(Some)
 }
 
 impl From<PatchBody> for KeyPatch {
@@ -383,6 +393,8 @@ impl From<PatchBody> for KeyPatch {
             policies: body.policies,
             allowed_prompts: body.allowed_prompts,
             allowed_search_tools: body.allowed_search_tools,
+            allowed_passthrough_routes: body.allowed_passthrough_routes,
+            denied_passthrough_routes: body.denied_passthrough_routes,
         }
     }
 }
@@ -402,11 +414,7 @@ async fn update<Au: AdminAuthority, V: KeyViewFlows>(
         .service
         .update(&caller.actor, path_id(&id)?, version, patch.into())
         .await?;
-    let mut resp = ok(&json!({"version": new_version}));
-    if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{new_version}\"")) {
-        resp.headers_mut().insert(http::header::ETAG, etag);
-    }
-    Ok(resp)
+    Ok(with_etag(ok(&json!({"version": new_version})), new_version))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

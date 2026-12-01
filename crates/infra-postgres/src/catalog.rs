@@ -206,15 +206,15 @@ async fn mark_active(conn: &mut PgConnection, id: uuid::Uuid) -> Result<(), Cata
 }
 
 /// A catalog document prepared for storage.
-struct EncodedVersion {
-    content_gz: Vec<u8>,
-    entry_count: i32,
-    load_report: serde_json::Value,
+pub(crate) struct EncodedVersion {
+    pub(crate) content_gz: Vec<u8>,
+    pub(crate) entry_count: i32,
+    pub(crate) load_report: serde_json::Value,
 }
 
 impl EncodedVersion {
     /// Checks that `raw` is the document `doc` was parsed from, then compresses and encodes it.
-    fn new(raw: &[u8], doc: &CatalogDocument) -> Result<Self, CatalogStoreError> {
+    pub(crate) fn new(raw: &[u8], doc: &CatalogDocument) -> Result<Self, CatalogStoreError> {
         if content_sha256(raw) != doc.content_sha256 {
             return Err(CatalogStoreError::Mismatch);
         }
@@ -234,7 +234,7 @@ impl EncodedVersion {
 
 /// Serializes concurrent activations: a second transaction waits here and then sees the first
 /// one's active row instead of hitting `catalog_versions_one_active`.
-async fn lock_global_revision(conn: &mut PgConnection) -> Result<(), CatalogStoreError> {
+pub(crate) async fn lock_global_revision(conn: &mut PgConnection) -> Result<(), CatalogStoreError> {
     sqlx::query_scalar!("SELECT revision FROM config_revision WHERE org_id IS NULL FOR UPDATE")
         .fetch_one(conn)
         .await
@@ -245,7 +245,7 @@ async fn lock_global_revision(conn: &mut PgConnection) -> Result<(), CatalogStor
 /// Inserts the version keyed by its document and spec digests (an existing row is kept as is),
 /// pins `specs` to it and returns its id. `url` is the remote source; `None` stores an embedded
 /// version.
-async fn insert_version(
+pub(crate) async fn insert_version(
     conn: &mut PgConnection,
     ids: &dyn IdGen,
     new: NewVersion<'_>,
@@ -280,12 +280,12 @@ async fn insert_version(
     Ok(id)
 }
 
-struct NewVersion<'a> {
-    kind: DocKind,
-    encoded: &'a EncodedVersion,
-    doc: &'a CatalogDocument,
-    url: Option<&'a str>,
-    specs: &'a [StoredSpec],
+pub(crate) struct NewVersion<'a> {
+    pub(crate) kind: DocKind,
+    pub(crate) encoded: &'a EncodedVersion,
+    pub(crate) doc: &'a CatalogDocument,
+    pub(crate) url: Option<&'a str>,
+    pub(crate) specs: &'a [StoredSpec],
 }
 
 async fn version_id(
@@ -336,7 +336,7 @@ async fn repinned_version(
 
 /// Makes `id` the only active version of `kind` and bumps the global revision; a no-op when it
 /// already is. Returns whether it changed.
-async fn switch_active(
+pub(crate) async fn switch_active(
     conn: &mut PgConnection,
     kind: DocKind,
     current: Option<uuid::Uuid>,
@@ -399,7 +399,7 @@ pub(crate) async fn fetch_active_meta(
     .transpose()
 }
 
-fn kind_name(kind: DocKind) -> &'static str {
+pub(crate) fn kind_name(kind: DocKind) -> &'static str {
     match kind {
         DocKind::PriceCatalog => "price_catalog",
         DocKind::BetaHeaders => "beta_headers",

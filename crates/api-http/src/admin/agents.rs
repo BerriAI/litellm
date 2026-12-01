@@ -173,6 +173,7 @@ pub(crate) fn agent_json(agent: &Agent) -> Value {
         require_trace_id: spec.require_trace_id,
         guardrails: spec.guardrails.clone(),
         limit_policy: spec.limit_policy.clone(),
+        bridge_config: spec.bridge_config.clone(),
         visibility: agent.visibility.as_str().to_owned(),
         identity_managed: agent.identity_managed,
         created_at: agent.created_at.to_string(),
@@ -231,6 +232,9 @@ pub(crate) struct AgentBody {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     limit_policy: Option<Value>,
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    bridge_config: Option<Value>,
 }
 
 fn edit_of(sent: Option<Option<CredentialId>>) -> CredentialEdit {
@@ -292,6 +296,7 @@ fn spec_of(body: AgentBody) -> Result<(AgentSpec, CredentialEdits), AdminError> 
         require_trace_id: body.require_trace_id,
         guardrails: body.guardrails,
         limit_policy: body.limit_policy,
+        bridge_config: body.bridge_config,
     };
     let edits = CredentialEdits {
         backend: edit_of(body.credential_id),
@@ -636,6 +641,8 @@ pub struct AgentView {
     pub guardrails: Vec<String>,
     #[schema(value_type = Option<Object>)]
     pub limit_policy: Option<Value>,
+    #[schema(value_type = Option<Object>)]
+    pub bridge_config: Option<Value>,
     pub visibility: String,
     pub identity_managed: bool,
     pub created_at: String,

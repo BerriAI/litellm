@@ -1882,7 +1882,15 @@ impl Rig {
         field: &str,
         value: serde_json::Value,
     ) {
-        let content = serde_json::json!({ "model_price_overrides": { model: { field: value } } });
+        self.publish_price_content(
+            serde_json::json!({ "model_price_overrides": { model: { field: value } } }),
+        )
+        .await;
+    }
+
+    /// Publishes `content` as the next price-override version (it may also hold
+    /// `org_price_overrides` and `cost_adjustments`) and waits for the snapshot to carry it.
+    pub(in crate::app) async fn publish_price_content(&self, content: serde_json::Value) {
         let mut tx = self.stack.fx.h.pool.begin().await.unwrap();
         let revision = sqlx::query_scalar!(
             r#"INSERT INTO price_override_versions (revision, content)
@@ -1901,6 +1909,44 @@ impl Rig {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+/// `seconds` before (negative: after) now.
+pub(in crate::app) fn offset_from_now(seconds: i64) -> jiff::Timestamp {
+    let at = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_secs(seconds))
+        .unwrap();
+    // The ledger stores instants in microseconds.
+    jiff::Timestamp::from_microsecond(at.as_microsecond()).unwrap()
+}
+
+/// An override version holding one margin of `provider` over `window` (start, optional end) and,
+/// when given, the price fields `org_prices` of `model` for `org`.
+pub(in crate::app) fn price_content(
+    margin: Option<(&str, &str, (jiff::Timestamp, Option<jiff::Timestamp>))>,
+    org_prices: Option<(litellm_domain::ids::OrgId, &str, serde_json::Value)>,
+) -> serde_json::Value {
+    let mut content = serde_json::Map::new();
+    if let Some((provider, margin, (from, to))) = margin {
+        content.insert(
+            "cost_adjustments".to_owned(),
+            serde_json::json!([{
+                "id": format!("margin-{provider}"),
+                "provider": provider,
+                "margin": margin,
+                "discount": "0",
+                "effective_from": from.to_string(),
+                "effective_to": to.map(|end| end.to_string()),
+            }]),
+        );
+    }
+    if let Some((org, model, fields)) = org_prices {
+        content.insert(
+            "org_price_overrides".to_owned(),
+            serde_json::json!({ org.to_string(): { model: fields } }),
+        );
+    }
+    serde_json::Value::Object(content)
 }
 
 /// The provider id of [`StubMessages`].

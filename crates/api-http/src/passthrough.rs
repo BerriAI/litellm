@@ -15,7 +15,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
-use http::{HeaderName, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use litellm_app::auth::{AuthError, Principal};
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
@@ -30,10 +30,13 @@ use litellm_domain::passthrough::usage::Handler;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::auth::{is_websocket_upgrade, offered_subprotocols};
+use crate::auth::{credentials, is_websocket_upgrade, offered_subprotocols, websocket_credentials};
 use crate::error::{ErrorProtocol, ratelimit_headers};
 use crate::inference::{Http, detached, fail, read_limited_body, traced};
 use crate::realtime::{ReadEnd, header_bytes, is_capacity};
+use crate::request_log_mw::{SocketClosing, claim, context_of, note_socket_close};
+use litellm_app::request_log::RequestLogContext;
+use litellm_domain::request_log::Surface;
 
 const ROUTE_LABEL: &str = "passthrough";
 const MAX_QUERY_BYTES: usize = 4096;
@@ -53,6 +56,18 @@ pub fn attach(router: Router, service: Arc<PassthroughService>) -> Router {
 /// it an upgrade request to a registered path is refused, never served as a plain request.
 pub fn attach_sockets(router: Router, sockets: Arc<PassthroughSockets>) -> Router {
     router.layer(Extension(sockets))
+}
+
+/// A failed authentication keeps the caller-supplied key prefix in the log, never the credential.
+fn note_presented_key(log: &RequestLogContext, headers: &HeaderMap, upgrade: bool) {
+    let creds = if upgrade {
+        websocket_credentials(headers)
+    } else {
+        credentials(headers)
+    };
+    if let Ok(Some(creds)) = creds {
+        log.set_presented_key(creds.token().expose());
+    }
 }
 
 fn headers_of(parts: &http::request::Parts) -> Vec<(String, String)> {
@@ -136,12 +151,19 @@ pub(crate) async fn intercept<A: ApiAuthentication + 'static>(
     }
     let sockets = req.extensions().get::<Arc<PassthroughSockets>>().cloned();
     let (parts, body) = req.into_parts();
+    let log = context_of(&parts.extensions);
+    if let Some(log) = &log {
+        note_presented_key(log, &parts.headers, upgrade);
+    }
     let (principal, served) = if let (true, Hit::Endpoint(first)) = (open, global) {
         (None, Served::Endpoint(first))
     } else {
         let principal = match http.authenticate(&parts, ROUTE_LABEL).await {
             Ok(principal) => principal,
-            Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+            Err(error) => {
+                claim(log.as_ref(), Surface::Passthrough, "passthrough");
+                return fail(&error, ErrorProtocol::OpenAi);
+            }
         };
         match service
             .table()
@@ -162,6 +184,15 @@ pub(crate) async fn intercept<A: ApiAuthentication + 'static>(
         Served::Endpoint(target) => target.auth == Auth::Required,
         Served::Provider(_) => true,
     });
+    let family = match (&served, upgrade) {
+        (Served::Endpoint(_), true) => "passthrough_socket",
+        (Served::Endpoint(_), false) => "passthrough",
+        (Served::Provider(_), _) => "passthrough_provider",
+    };
+    claim(log.as_ref(), Surface::Passthrough, family);
+    if let (Some(log), Some(principal)) = (&log, &principal) {
+        log.set_principal(principal);
+    }
     if upgrade {
         let (Some(sockets), Served::Endpoint(target)) = (sockets, served) else {
             return fail(&AppError::NotFound, ErrorProtocol::OpenAi);
@@ -227,6 +258,7 @@ async fn socket_upgrade<A: ApiAuthentication + 'static>(
     target: Arc<PassthroughTarget>,
     mut parts: http::request::Parts,
 ) -> Response {
+    let hold = context_of(&parts.extensions).map(|log| log.hold_end());
     let headers = parts.headers.clone();
     let shared = Arc::clone(&http);
     traced(&http, &headers, ROUTE_LABEL, |entry| async move {
@@ -285,7 +317,7 @@ async fn socket_upgrade<A: ApiAuthentication + 'static>(
                     drop(in_flight);
                     summary
                 });
-                bridge(socket, session, to_session, from_session, limit).await;
+                bridge(socket, session, to_session, from_session, limit, hold).await;
             })
     })
     .await
@@ -352,6 +384,9 @@ async fn bridge(
         None
     };
     let ended = session.await.ok();
+    if let Some(hold) = &hold {
+        note_socket_close(hold, &closing_of(read, ended));
+    }
     if let Some((code, reason)) = close_for(read, ended) {
         let frame = CloseFrame {
             code,
@@ -360,6 +395,24 @@ async fn bridge(
         if sink.send(Message::Close(Some(frame))).await.is_err() {
             tracing::debug!(event = "passthrough_socket_close_frame_not_delivered", code);
         }
+    }
+}
+
+/// How the connection ended for the request log, from the same two ends the close code is.
+fn closing_of(read: Option<ReadEnd>, ended: Option<SocketSummary>) -> SocketClosing<'static> {
+    if read == Some(ReadEnd::TooLarge) {
+        return SocketClosing::FrameTooLarge;
+    }
+    let Some(summary) = ended else {
+        return SocketClosing::SessionLost;
+    };
+    match summary.end {
+        SocketEnd::ClientClosed if read == Some(ReadEnd::Failed) => SocketClosing::ClientFailed,
+        SocketEnd::ClientClosed => SocketClosing::ClientClosed,
+        SocketEnd::UpstreamEnded => SocketClosing::UpstreamEnded,
+        SocketEnd::Limit(_) | SocketEnd::NextWindowRefused => SocketClosing::LimitReached,
+        SocketEnd::FrameRejected => SocketClosing::FrameRejected,
+        SocketEnd::Shutdown => SocketClosing::Shutdown,
     }
 }
 

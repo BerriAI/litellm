@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_pinned_catalogs (server_id, tool_name, description, input_schema, pinned_by_user_id)\n             SELECT $1, t.tool_name, t.description, t.input_schema, $5\n               FROM UNNEST($2::text[], $3::text[], $4::jsonb[])\n                    AS t(tool_name, description, input_schema)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray",
+        "JsonbArray",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "96dbfd6112853c0d75723468453e3c59bcffdbfcd7747d535c16b6e1529932ef"
+}

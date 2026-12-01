@@ -29,9 +29,15 @@ use super::credentials::{
     CredError, ExchangeSubjects, ServerCredentials, SubjectError, SubjectRequest, TokenOutcome,
     UserUpstream,
 };
+use super::server_ops::{CredentialIssue, ProbeCredentials};
 use crate::integrations::CredentialRows;
 use crate::secrets::CredentialService;
+use futures_util::future::BoxFuture;
+use http::{HeaderMap, HeaderName};
 use litellm_domain::authz::AuthMethod;
+use litellm_domain::ids::IdentityProviderId;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 /// What a server's own credential holds, by kind.
 #[derive(Debug, Clone)]
@@ -203,6 +209,49 @@ fn owner_source(def: &McpServerDef) -> CredentialSource {
         .map_or(CredentialSource::Platform, CredentialSource::Org)
 }
 
+/// Who a credential is resolved for: a gateway caller, or an administrator probing a saved server.
+pub(crate) struct Caller<'a> {
+    user: Option<UserId>,
+    idp: Option<IdentityProviderId>,
+    downstream: Option<&'a SecretValue>,
+    headers: &'a HeaderMap,
+    consumed: &'a HashSet<HeaderName>,
+    digest: [u8; 32],
+}
+
+impl<'a> Caller<'a> {
+    fn of(principal: &'a McpPrincipal) -> Caller<'a> {
+        Caller {
+            user: principal.principal.user,
+            idp: idp_of(&principal.principal.via),
+            downstream: principal.upstream_credential.as_ref(),
+            headers: &principal.headers,
+            consumed: &principal.consumed,
+            digest: principal.digest(),
+        }
+    }
+
+    /// An administrator with no downstream request: no inbound headers, no downstream credential
+    /// and no identity provider, so only what the administrator owns resolves.
+    fn administrator(
+        user: UserId,
+        headers: &'a HeaderMap,
+        consumed: &'a HashSet<HeaderName>,
+    ) -> Caller<'a> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"litellm-mcp-probe-v1");
+        hasher.update(user.to_string().as_bytes());
+        Caller {
+            user: Some(user),
+            idp: None,
+            downstream: None,
+            headers,
+            consumed,
+            digest: hasher.finalize().into(),
+        }
+    }
+}
+
 fn idp_of(method: &AuthMethod) -> Option<litellm_domain::ids::IdentityProviderId> {
     match method {
         AuthMethod::Jwt { provider }
@@ -294,10 +343,10 @@ where
 
     async fn credential_user(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
     ) -> Result<CredentialUser, AccessIssue> {
-        let id = principal.principal.user.ok_or(AccessIssue::AuthRequired)?;
+        let id = principal.user.ok_or(AccessIssue::AuthRequired)?;
         match self.directory.resolve(id).await {
             Ok(Some(user)) => Ok(user),
             Ok(None) => Err(internal(row, "the caller is not a gateway user")),
@@ -314,17 +363,17 @@ where
 
     async fn subject(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
     ) -> Result<litellm_ports::mcp::SubjectToken, AccessIssue> {
-        let user = principal.principal.user.ok_or(AccessIssue::AuthRequired)?;
+        let user = principal.user.ok_or(AccessIssue::AuthRequired)?;
         self.subjects
             .subject(&SubjectRequest {
                 server_id: row.id,
                 server: &row.def,
                 user,
-                idp: idp_of(&principal.principal.via),
-                downstream: principal.upstream_credential.as_ref(),
+                idp: principal.idp,
+                downstream: principal.downstream,
             })
             .await
             .map_err(|error| subject_issue(row, error))
@@ -401,7 +450,7 @@ where
 
     async fn id_jag(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
         user: &CredentialUser,
         resource_client_id: &str,
@@ -440,7 +489,7 @@ where
 
     async fn exchange(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
     ) -> Result<UpstreamSecret, AccessIssue> {
         let client = match self.server_secret(row).await? {
@@ -468,7 +517,7 @@ where
 
     async fn prepare(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
         user: Option<&CredentialUser>,
         outcome: Option<TokenOutcome>,
@@ -560,7 +609,7 @@ where
 
     async fn access(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
     ) -> Result<ServerAccess, AccessIssue> {
         let def = &row.def;
@@ -649,7 +698,7 @@ where
 
     fn without_url(
         &self,
-        principal: &McpPrincipal,
+        principal: &Caller<'_>,
         row: &McpServerRow,
     ) -> Result<ServerAccess, AccessIssue> {
         if !matches!(row.def.auth, UpstreamAuth::None) || row.credential_id.is_some() {
@@ -669,7 +718,7 @@ where
     }
 }
 
-fn scope_of(principal: &McpPrincipal, row: &McpServerRow, user: Option<UserId>) -> CredentialScope {
+fn scope_of(principal: &Caller<'_>, row: &McpServerRow, user: Option<UserId>) -> CredentialScope {
     let def = &row.def;
     let per_user = matches!(
         def.auth,
@@ -681,10 +730,10 @@ fn scope_of(principal: &McpPrincipal, row: &McpServerRow, user: Option<UserId>) 
     let caller_dependent = def.auth.forwards_caller_credential()
         || !def.forward_headers.is_empty()
         || row.allow_caller_credential_override;
-    match (per_user, user.or(principal.principal.user)) {
+    match (per_user, user.or(principal.user)) {
         (true, Some(user)) => CredentialScope::User(user),
-        (true, None) => CredentialScope::Principal(principal.digest()),
-        (false, _) if caller_dependent => CredentialScope::Principal(principal.digest()),
+        (true, None) => CredentialScope::Principal(principal.digest),
+        (false, _) if caller_dependent => CredentialScope::Principal(principal.digest),
         (false, _) => CredentialScope::Shared,
     }
 }
@@ -699,11 +748,40 @@ where
     Sub: ExchangeSubjects,
     Dir: CredentialUsers,
 {
-    fn resolve(
+    async fn resolve(
         &self,
         principal: &McpPrincipal,
         server: &McpServerRow,
-    ) -> impl Future<Output = Result<ServerAccess, AccessIssue>> + Send {
-        self.access(principal, server)
+    ) -> Result<ServerAccess, AccessIssue> {
+        let caller = Caller::of(principal);
+        self.access(&caller, server).await
+    }
+}
+
+impl<Sec, Hdr, Tok, Usr, Sub, Dir> ProbeCredentials
+    for ServerCredentialResolver<Sec, Hdr, Tok, Usr, Sub, Dir>
+where
+    Sec: ServerSecrets,
+    Hdr: UpstreamHeaders,
+    Tok: UpstreamTokens,
+    Usr: UserUpstream,
+    Sub: ExchangeSubjects,
+    Dir: CredentialUsers,
+{
+    fn resolve<'a>(
+        &'a self,
+        server: &'a McpServerRow,
+        admin: UserId,
+    ) -> BoxFuture<'a, Result<ResolvedCredential, CredentialIssue>> {
+        Box::pin(async move {
+            let headers = HeaderMap::new();
+            let consumed = HashSet::new();
+            let caller = Caller::administrator(admin, &headers, &consumed);
+            match self.access(&caller, server).await {
+                Ok(access) => Ok(access.credential),
+                Err(AccessIssue::AuthRequired) => Err(CredentialIssue::Missing),
+                Err(AccessIssue::Internal) => Err(CredentialIssue::Internal),
+            }
+        })
     }
 }

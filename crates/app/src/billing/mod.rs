@@ -33,7 +33,7 @@ use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{
     AdmissionBatch, AdmitEffect, Attribution, BillingError, BillingRepo, BudgetScope, EventMeta,
-    OperationSpec, PeriodAnchor, SettleItem, SettleOutcome,
+    Lease, OperationSpec, PeriodAnchor, SettleItem, SettleOutcome,
 };
 
 use crate::auth::Principal;
@@ -135,7 +135,7 @@ pub fn settle_item_for_end(
         event,
         usage_detail: detail,
         cost,
-        evidence: None,
+        evidence: priced_under_adjustment(None, pricing, basis != SettlementBasis::ProvenZero),
         meta: EventMeta::default(),
         free_quota: None,
     })
@@ -164,7 +164,7 @@ pub fn settle_item_for_job(
         event,
         usage_detail: detail,
         cost,
-        evidence,
+        evidence: priced_under_adjustment(evidence, pricing, basis != SettlementBasis::ProvenZero),
         meta: EventMeta::default(),
         free_quota: None,
     })
@@ -265,7 +265,7 @@ pub fn settle_item_partial_usage(
         },
         usage_detail: detail,
         cost,
-        evidence: Some(evidence),
+        evidence: priced_under_adjustment(Some(evidence), pricing, true),
         meta: EventMeta::default(),
         free_quota: None,
     })
@@ -296,8 +296,7 @@ impl<R: BillingRepo> ManualResolution<R> {
         verified: Money,
         evidence: serde_json::Value,
     ) -> Result<SettleOutcome, BillingError> {
-        let user = self.authorize_resolution(actor, op).await?;
-        let lease = self.repo.take_over(op, self.instance).await?;
+        let (user, lease) = self.prepare(actor, op).await?;
         self.repo.resolve(op, lease, verified, evidence, user).await
     }
 
@@ -309,11 +308,27 @@ impl<R: BillingRepo> ManualResolution<R> {
         op: OperationId,
         evidence: serde_json::Value,
     ) -> Result<SettleOutcome, BillingError> {
-        let user = self.authorize_resolution(actor, op).await?;
-        let lease = self.repo.take_over(op, self.instance).await?;
+        let (user, lease) = self.prepare(actor, op).await?;
         self.repo
             .resolve_not_executed(op, lease, evidence, user)
             .await
+    }
+
+    /// The ledger this resolution runs on.
+    pub fn repo(&self) -> &R {
+        &self.repo
+    }
+
+    /// Authorizes `actor` for `op` and takes its lease over: the resolver's user and the lease
+    /// the resolution must present.
+    pub async fn prepare(
+        &self,
+        actor: &Subject,
+        op: OperationId,
+    ) -> Result<(UserId, Lease), BillingError> {
+        let user = self.authorize_resolution(actor, op).await?;
+        let lease = self.repo.take_over(op, self.instance).await?;
+        Ok((user, lease))
     }
 
     /// The user recorded as the resolver, once `actor` may resolve `op`. The target is built
@@ -430,6 +445,32 @@ fn price(detail: &UsageDetail, pricing: &Pricing<'_>) -> Result<CostBreakdown, B
     };
     apply(pricing.prices, pricing.adjustments, usage, &pricing.ctx)
         .map_err(|_| BillingError::InvalidBatch("the usage cannot be priced"))
+}
+
+/// `evidence` of a settlement, with the cost adjustment its price carries (§8.8) recorded under
+/// `cost_adjustment`: which adjustment row priced it and its margin and discount, so the amount
+/// can be explained and recomputed. A settlement at zero (`priced` false) or under no
+/// adjustment keeps `evidence` as it is.
+fn priced_under_adjustment(
+    evidence: Option<serde_json::Value>,
+    pricing: &Pricing<'_>,
+    priced: bool,
+) -> Option<serde_json::Value> {
+    let Some(markup) = pricing.adjustments.markup().filter(|_| priced) else {
+        return evidence;
+    };
+    let applied = serde_json::json!({
+        "id": markup.id,
+        "margin": markup.margin.to_string(),
+        "discount": markup.discount.to_string(),
+    });
+    let mut evidence = match evidence {
+        Some(serde_json::Value::Object(fields)) => fields,
+        Some(other) => serde_json::Map::from_iter([("evidence".to_owned(), other)]),
+        None => serde_json::Map::new(),
+    };
+    evidence.insert("cost_adjustment".to_owned(), applied);
+    Some(serde_json::Value::Object(evidence))
 }
 
 /// A zero cost under the pricing's version (a proven-zero settlement).

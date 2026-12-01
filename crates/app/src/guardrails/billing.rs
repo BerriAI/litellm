@@ -9,13 +9,12 @@
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use litellm_domain::billing::{AttachedRole, CallEnd, ChargePolicy};
 use jiff::Timestamp;
+use litellm_domain::billing::{AttachedRole, CallEnd, ChargePolicy};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
     BoundInputs, BoundUnit, Unboundable, UpperBound, price_upper_bound, unit_upper_bound,
 };
-use litellm_domain::cost::catalog::CatalogDocument;
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::guardrails::Mode;
@@ -32,7 +31,7 @@ use crate::plugins::{Hook, SettlementLog};
 use super::binder::MeteredGuardrail;
 use super::plugin::plugin_id;
 use crate::admission::AdmissionFailure;
-use crate::catalog::lookup;
+use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::inference::{
     AttachedCall, AttachedDraft, AttachedItem, AttachedPlan, AttachedRun, AttachedRuntime, Phase,
@@ -67,8 +66,8 @@ impl GuardrailAttached {
         images: u64,
     ) -> Result<UpperBound, Unboundable> {
         priced_bound(
-            call.snapshot.catalog.as_deref(),
-            (call.price, self.clock.now()),
+            &call.snapshot,
+            (call.price, call.priced_at),
             metering,
             (chars, images),
         )
@@ -114,7 +113,7 @@ impl GuardrailAttached {
 /// The most a check of `chars` characters and `images` images can cost under the catalog
 /// (`at` is when it is priced), or why that cannot be bounded.
 pub(super) fn priced_bound(
-    catalog: Option<&CatalogDocument>,
+    snapshot: &Snapshot,
     (price, at): (PriceVersion, Timestamp),
     metering: &Metering,
     (chars, images): (u64, u64),
@@ -134,8 +133,9 @@ pub(super) fn priced_bound(
             .collect::<Result<_, Unboundable>>()?,
         ..Usage::default()
     };
-    let entry = catalog
-        .and_then(|catalog| lookup(catalog, &metering.provider, &metering.model))
+    let markup = snapshot.adjustment_for(&metering.provider, None, at);
+    let entry = snapshot
+        .entry_for(None, &metering.provider, &metering.model, markup)
         .ok_or(UNPRICED)?;
     price_upper_bound(
         &entry.lowered.prices,

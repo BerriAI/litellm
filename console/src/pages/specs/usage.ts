@@ -1,0 +1,193 @@
+import type { ListPanel, PageSpec, WindowSpec } from '../kit/types';
+import { list, note, report, unavailable, widget } from './helpers';
+
+/** Contracts below mirror feature/p10-reqlogs (request-logs, sessions, analytics), feature/p10-spend
+ * (spend, spend exports) and feature/p10-tenancy (audit-logs, deleted keys and teams); the generated
+ * `schema.d.ts` has these routes only after those branches merge. */
+
+const REQUEST_LOGS = '/admin/v1/request-logs';
+
+/** Analytics days, `to` included; the leak reports reach back at most 31 days. */
+const DAYS: WindowSpec = { days: 7, maxDays: 366, inclusive: true };
+const MONTH: WindowSpec = { days: 7, maxDays: 31, inclusive: true };
+/** Spend rollups: `[from, to)` of whole days. */
+const SPEND: WindowSpec = { days: 30, maxDays: 366 };
+/** Request logs: instants, at most 31 days (a window over 7 days needs a narrowing filter). */
+const INSTANTS: WindowSpec = { days: 1, maxDays: 31, timestamps: true };
+
+const LOG_COLUMNS = [
+  'request_id',
+  'started_at',
+  'outcome',
+  'http_status',
+  'requested_model',
+  'provider',
+  'route_family',
+  'duration_ms',
+  'key_prefix',
+  'session_id',
+  'trace_id',
+  'sample_weight',
+  'sampled',
+];
+
+const LOG_FILTERS = [
+  'org_id',
+  'team_id',
+  'key_id',
+  'user_id',
+  'model_group_id',
+  'provider',
+  'route_family',
+  'outcome',
+  'http_status',
+  'session_id',
+  'tag',
+  'guardrail_id',
+  'tool',
+  'min_duration_ms',
+  'request_id_prefix',
+  'trace_id',
+];
+
+const DETAIL = {
+  path: `${REQUEST_LOGS}/{request_id}`,
+  body: { path: `${REQUEST_LOGS}/{request_id}/body`, needs: 'request_logs:read_body' },
+};
+
+const SAMPLED = { field: 'sampled', text: 'logs.sampled_notice' };
+
+/** The request logs of one session: the route takes no window, a session is read whole. */
+const sessionLogs = (): ListPanel =>
+  list('/admin/v1/sessions/{session_id}/request-logs', { idField: 'request_id', columns: LOG_COLUMNS, detail: DETAIL, flag: SAMPLED });
+
+/** Request logs of one narrowing, with each row's detail and, for who may read bodies, its body. */
+const logs = (path: string, rest: Omit<ListPanel, 'kind' | 'path'> = {}): ListPanel =>
+  list(path, { idField: 'request_id', columns: LOG_COLUMNS, window: INSTANTS, detail: DETAIL, flag: SAMPLED, ...rest });
+
+const spend = (): ListPanel =>
+  list('/admin/v1/spend?scope_type={scope_type}&scope_id={scope_id}', {
+    idField: 'resource_id',
+    filters: ['group_by', 'granularity'],
+    columns: [
+      'period_start',
+      'resource_kind',
+      'resource_id',
+      'provider',
+      'user_id',
+      'cost',
+      'metered_only_cost',
+      'requests',
+      'input_tokens',
+      'output_tokens',
+      'cache_read_tokens',
+      'cache_write_tokens',
+    ],
+    window: SPEND,
+  });
+
+/** Usage, log and analytics pages. */
+export const usageSpecs: Readonly<Record<string, PageSpec>> = {
+  home: {
+    overview_cards: report('/admin/v1/analytics/overview', { window: { ...DAYS, fixed: true } }),
+    recent_requests: list(`${REQUEST_LOGS}?limit=10`, {
+      idField: 'request_id',
+      columns: ['request_id', 'started_at', 'outcome', 'http_status', 'requested_model', 'provider', 'duration_ms'],
+      window: { days: 6, maxDays: 31, timestamps: true, fixed: true },
+    }),
+    bundled_release_notes_without_network: widget('release_notes'),
+  },
+  usage: {
+    cost_models_keys_users_mcp_endpoints_errors_tabs: [
+      spend(),
+      report('/admin/v1/analytics/requests', { filters: ['group_by'], window: DAYS }),
+      report('/admin/v1/analytics/errors', { window: DAYS }),
+      report('/admin/v1/analytics/tools', { window: DAYS }),
+    ],
+    entity_views_team_org_tag_customer_agent: [
+      spend(),
+      report('/admin/v1/analytics/tags', { window: DAYS }),
+      note('usage.agent_spend_note'),
+    ],
+    user_agent_analytics: report('/admin/v1/analytics/user-agents', { window: DAYS }),
+    subscription_accounts: unavailable('/admin/v1/subscription-accounts'),
+    export_with_progress: widget('spend_export', 'spend:read'),
+  },
+  'model-insights': {
+    daily_weekly_share_and_change: report('/admin/v1/analytics/model-insights', {
+      filters: ['granularity'],
+      window: { days: 30, maxDays: 366, inclusive: true },
+    }),
+  },
+  logs: {
+    request_logs_filter_detail_session_body_permission: [
+      note('logs.cost_display_note'),
+      logs(REQUEST_LOGS, { filters: LOG_FILTERS }),
+      sessionLogs(),
+    ],
+    audit_logs: list('/admin/v1/audit-logs', {
+      filters: ['org_id', 'actor_id', 'target_kind', 'target_id', 'action'],
+      columns: ['id', 'at', 'actor_kind', 'actor_id', 'action', 'target_kind', 'target_id', 'org_id'],
+      window: { days: 7, maxDays: 31, timestamps: true },
+    }),
+    deleted_keys: list('/admin/v1/keys?state=deleted', { columns: ['id', 'name', 'state', 'team_id', 'prefix', 'expires_at'] }),
+    deleted_teams: list('/admin/v1/teams?state=deleted'),
+    sampled_data_notice: note('logs.sampled_notice'),
+  },
+  'cost-optimization': {
+    usage_tab: report('/admin/v1/analytics/model-insights', { window: { days: 30, maxDays: 366, inclusive: true } }),
+    prompt_caching_leaks: [
+      report('/admin/v1/analytics/prompt-caching', { window: MONTH }),
+      report('/admin/v1/analytics/prompt-caching/leaky-keys', { window: MONTH }),
+    ],
+    prompt_compression: list('/admin/v1/plugins', {
+      columns: ['id', 'kind', 'enabled', 'position', 'owner_org', 'credential_id', 'version'],
+      create: {
+        method: 'POST',
+        path: '/admin/v1/plugins',
+        needs: 'plugins:write',
+        fields: [
+          { name: 'kind', required: true },
+          { name: 'position', type: 'number', required: true },
+          { name: 'params', type: 'json' },
+          { name: 'credential_id' },
+          { name: 'owner_org' },
+        ],
+      },
+      rowActions: [
+        {
+          key: 'delete',
+          method: 'DELETE',
+          path: '/admin/v1/plugins/{id}',
+          confirm: true,
+          etagFrom: '/admin/v1/plugins/{id}',
+          needs: 'plugins:write',
+        },
+      ],
+    }),
+    router_benchmarks: unavailable('/admin/v1/router-profiles/{id}/benchmarks'),
+    shadow_eval: unavailable('/admin/v1/router-profiles/{id}/shadow-evals'),
+  },
+  'guardrails-monitor': {
+    overview: report('/admin/v1/analytics/guardrails', { window: DAYS }),
+    detail_and_distribution: report('/admin/v1/analytics/guardrails/{id}', { window: DAYS }),
+    log_drilldown: logs(`${REQUEST_LOGS}?guardrail_id={guardrail_id}`),
+    evaluation_settings: unavailable('guardrail evaluation settings (no management route is defined)'),
+    compliance_checks: unavailable('/admin/v1/compliance-checks'),
+  },
+  'tool-policies': {
+    registry_and_default_policy: unavailable('/admin/v1/tools', '/admin/v1/tools/{id}/policy'),
+    per_key_team_overrides: unavailable('/admin/v1/tools/{id}/overrides'),
+    detail_logs_and_spend: [
+      report('/admin/v1/analytics/tools', { window: DAYS }),
+      logs(`${REQUEST_LOGS}?tool={tool}`),
+    ],
+  },
+  lens: {
+    basic_trace_browser_by_trace_id_and_session: [
+      logs(`${REQUEST_LOGS}?trace_id={trace_id}`),
+      sessionLogs(),
+    ],
+    jump_to_own_otel_backend_via_template: widget('trace_link'),
+  },
+};

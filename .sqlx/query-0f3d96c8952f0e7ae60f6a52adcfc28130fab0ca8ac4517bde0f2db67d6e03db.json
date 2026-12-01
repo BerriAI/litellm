@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id!\", owner_org, name AS \"name!\", source_url, content AS \"content!\",\n                  content_sha256 AS \"sha!\",\n                  (extract(epoch from fetched_at) * 1000000)::bigint AS fetched_us,\n                  version AS \"version!\"\n             FROM mcp_openapi_specs WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "source_url",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "content!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "sha!",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 6,
+        "name": "fetched_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "version!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "0f3d96c8952f0e7ae60f6a52adcfc28130fab0ca8ac4517bde0f2db67d6e03db"
+}

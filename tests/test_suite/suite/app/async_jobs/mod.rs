@@ -333,6 +333,7 @@ impl World {
 
     pub(super) fn admission(&self, bound: &str) -> JobAdmission {
         JobAdmission {
+            priced_at: jiff::Timestamp::UNIX_EPOCH,
             bound: UpperBound {
                 amount: money(bound),
                 units: BTreeMap::new(),
@@ -364,6 +365,15 @@ impl World {
         &self,
         p: &Principal,
     ) -> Result<AsyncJobRow, litellm_app::error::AppError> {
+        self.create_with(p, self.admission("5")).await
+    }
+
+    /// Creates a job as `p` admitted under `admission`.
+    pub(super) async fn create_with(
+        &self,
+        p: &Principal,
+        admission: JobAdmission,
+    ) -> Result<AsyncJobRow, litellm_app::error::AppError> {
         let deployment = self.deployment_row(p);
         self.rig
             .svc
@@ -376,7 +386,7 @@ impl World {
                     group: self.group,
                     deployment: &deployment,
                     req: &(),
-                    admission: self.admission("5"),
+                    admission,
                 },
             )
             .await

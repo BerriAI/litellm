@@ -12,7 +12,7 @@ use crate::parity::ratchet::{
     compare, compare_waivers, is_ancestor, load_at, load_rc_report, waiver_findings,
 };
 use crate::parity::results::load as load_run;
-use crate::parity::rows::extract_a1_a2;
+use crate::parity::rows::{extract_all, extract_base_rows};
 use crate::repo::{git_text, tip_valid};
 
 pub const USAGE: &str = "usage: xtask parity --profile rc|cutover --design <path> --ledger <path> --runs <dir>... [--against <rev>] [--rc-report <file>] [--out <file>]";
@@ -139,7 +139,7 @@ fn ratchet_findings(
     let waivers_rel = rel(root, &args.ledger.with_file_name("waivers.toml"));
     let design_rel = rel(root, &args.design);
     let base_ledger = Ledger::parse(&load_at(root, &base_rev, &ledger_rel)?)?;
-    let base_rows = extract_a1_a2(&load_at(root, &base_rev, &design_rel)?)?.rows;
+    let base_rows = extract_base_rows(&load_at(root, &base_rev, &design_rel)?)?;
     let base_waivers = parse_waivers(&load_at(root, &base_rev, &waivers_rel)?)?;
     let mut findings = compare(&base_ledger, ledger, &base_rows, head_rows);
     findings.extend(compare_waivers(&base_waivers, waivers));
@@ -148,7 +148,7 @@ fn ratchet_findings(
 
 pub fn run(root: &Path, args: &Args, as_of: Timestamp) -> Result<Report, XtaskError> {
     let strict = args.profile == Profile::Cutover;
-    let inventory = extract_a1_a2(&std::fs::read_to_string(&args.design)?)?;
+    let inventory = extract_all(&std::fs::read_to_string(&args.design)?)?;
     let ledger = Ledger::load(&args.ledger)?;
     let waivers = load_waivers(&args.ledger.with_file_name("waivers.toml"))?;
     let approvers_path = args.ledger.with_file_name("approvers.toml");

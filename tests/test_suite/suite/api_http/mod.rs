@@ -38,33 +38,35 @@ use ulid::Ulid;
 use crate::support::{LogBuf, bounded};
 
 mod a2a_routes;
-mod search_routes;
 mod admission_http;
+mod agents_list_routes;
 mod alerting;
 mod apply_guardrail;
-mod agents_list_routes;
 mod decisions;
 mod error;
+mod files_routes;
+mod gemini_routes;
 mod guardrail_errors;
 mod guardrail_lists;
 mod guardrails;
+mod harness;
 mod inference;
 mod integrations;
-mod ops;
-mod platform_errors;
-mod session_summary;
-mod skills_routes;
-mod files_routes;
-mod gemini_routes;
-mod harness;
+mod legacy_route_parity;
 mod media_routes;
 mod memory_routes;
+mod openapi_doc;
+mod ops;
 mod passthrough_routes;
 mod passthrough_ws_routes;
+mod platform_errors;
 mod realtime_routes;
-mod openapi_doc;
+mod request_log_mw;
 mod resources_routes;
 mod responses_routes;
+mod search_routes;
+mod session_summary;
+mod skills_routes;
 mod workflows_routes;
 
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
@@ -810,10 +812,17 @@ fn ready_status_names_match_the_wire_contract() {
         ReadyStatus::Ready,
         ReadyStatus::NotReady,
         ReadyStatus::ShuttingDown,
+        ReadyStatus::Maintenance,
     ]
     .map(ReadyStatus::as_str);
     assert_eq!(
         names.into_iter().collect::<BTreeSet<_>>(),
-        BTreeSet::from(["starting", "ready", "not_ready", "shutting_down"])
+        BTreeSet::from([
+            "starting",
+            "ready",
+            "not_ready",
+            "shutting_down",
+            "maintenance"
+        ])
     );
 }

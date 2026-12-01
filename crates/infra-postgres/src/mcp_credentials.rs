@@ -13,6 +13,7 @@ use litellm_ports::mcp::{
     UserCredentialKind, UserCredentialMeta, UserVariableStore,
 };
 use litellm_ports::secrets::{OrgDekError, OrgRowSealer, OrgSealError, UserSealed};
+use litellm_ports::tenancy::AuditEntry;
 use litellm_util::secret::SecretValue;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -22,6 +23,7 @@ use zeroize::Zeroizing;
 
 use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::pools::PgPools;
+use crate::tenancy::{Audited, write_audit_details};
 
 const MAX_PUT_ATTEMPTS: usize = 5;
 
@@ -60,7 +62,11 @@ fn seal_failure(e: OrgSealError) -> UserCredentialError {
 }
 
 fn aad(user: UserId, server: McpServerId, kind: UserCredentialKind, version: u64) -> Vec<u8> {
-    format!("lgw-mcp-user-credential-v1|{user}|{server}|{}|{version}", kind.name()).into_bytes()
+    format!(
+        "lgw-mcp-user-credential-v1|{user}|{server}|{}|{version}",
+        kind.name()
+    )
+    .into_bytes()
 }
 
 fn version(raw: i64) -> Result<u64, UserCredentialError> {
@@ -68,7 +74,8 @@ fn version(raw: i64) -> Result<u64, UserCredentialError> {
 }
 
 fn kind_of(name: &str) -> Result<UserCredentialKind, UserCredentialError> {
-    UserCredentialKind::from_name(name).ok_or_else(|| db(format!("unknown credential kind `{name}`")))
+    UserCredentialKind::from_name(name)
+        .ok_or_else(|| db(format!("unknown credential kind `{name}`")))
 }
 
 fn timestamp(micros: Option<i64>) -> Result<Option<Timestamp>, UserCredentialError> {
@@ -105,11 +112,14 @@ impl<S: OrgRowSealer> PgUpstreamCredentials<S> {
         current.map_or(Ok(0), version)
     }
 
+    /// Inserts the first version. With `audit` the audit row is written in the same transaction.
     async fn insert_first(
         &self,
         credential: &NewUserCredential,
+        audit: Option<&AuditEntry>,
     ) -> Result<bool, UserCredentialError> {
         let sealed = self.sealed(credential, 1).await?;
+        let mut tx = self.pool.begin().await.map_err(db)?;
         let inserted = sqlx::query!(
             "INSERT INTO mcp_user_credentials
                 (id, user_id, org_id, server_id, kind, ciphertext, dek_wrapped, expires_at,
@@ -131,11 +141,113 @@ impl<S: OrgRowSealer> PgUpstreamCredentials<S> {
             credential.subject.as_deref(),
             credential.binding_proof.as_deref()
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db)?;
-        Ok(inserted.rows_affected() == 1)
+        if inserted.rows_affected() != 1 {
+            return Ok(false);
+        }
+        if let Some(audit) = audit {
+            record_credential(
+                &mut tx,
+                audit,
+                "mcp_user_credential_write",
+                "mcp_user_credential",
+                credential.org,
+                credential.user,
+                credential.server,
+                credential.kind.name(),
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(true)
     }
+
+    /// Replaces the row if it is still at `expected_version`. With `audit` the audit row is
+    /// written in the same transaction.
+    async fn update_if_version(
+        &self,
+        credential: &NewUserCredential,
+        expected_version: u64,
+        audit: Option<&AuditEntry>,
+    ) -> Result<PutOutcome, UserCredentialError> {
+        let next = expected_version
+            .checked_add(1)
+            .ok_or_else(|| db("credential version overflow"))?;
+        let sealed = self.sealed(credential, next).await?;
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let updated = sqlx::query!(
+            "UPDATE mcp_user_credentials
+                SET org_id = $4, ciphertext = $5, dek_wrapped = $6,
+                    expires_at = timestamptz 'epoch' + $7::bigint * interval '1 microsecond',
+                    scopes = $8, issuer = $9, subject = $10, binding_proof = $11,
+                    version = $12, updated_at = now()
+              WHERE user_id = $1 AND server_id = $2 AND kind = $3 AND version = $13",
+            to_uuid(credential.user.ulid()),
+            to_uuid(credential.server.ulid()),
+            credential.kind.name(),
+            to_uuid(credential.org.ulid()),
+            sealed.ciphertext,
+            sealed.dek_wrapped,
+            credential.expires_at.map(ts_to_micros),
+            &credential.scopes,
+            credential.issuer.as_deref(),
+            credential.subject.as_deref(),
+            credential.binding_proof.as_deref(),
+            i64::try_from(next).map_err(|_| db("credential version overflow"))?,
+            i64::try_from(expected_version).map_err(|_| db("credential version overflow"))?
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        if updated.rows_affected() != 1 {
+            return Ok(PutOutcome::Stale);
+        }
+        if let Some(audit) = audit {
+            record_credential(
+                &mut tx,
+                audit,
+                "mcp_user_credential_write",
+                "mcp_user_credential",
+                credential.org,
+                credential.user,
+                credential.server,
+                credential.kind.name(),
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(PutOutcome::Stored { version: next })
+    }
+}
+
+/// The `audit_log` row (and its outbox event) of a credential or variable write. It names the user,
+/// the server and the credential kind, never a value.
+async fn record_credential(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    audit: &AuditEntry,
+    action: &str,
+    target_kind: &str,
+    org: OrgId,
+    user: UserId,
+    server: McpServerId,
+    kind: &str,
+) -> Result<(), UserCredentialError> {
+    write_audit_details(
+        &mut **tx,
+        audit,
+        Audited {
+            action,
+            target_kind,
+            target_id: format!("{user}:{server}"),
+            org: Some(org),
+            team: None,
+        },
+        &serde_json::json!({ "user": user.to_string(), "server": server.to_string(), "kind": kind }),
+    )
+    .await
+    .map_err(db)
 }
 
 impl<S: OrgRowSealer> UpstreamCredentialStore for PgUpstreamCredentials<S> {
@@ -174,8 +286,8 @@ impl<S: OrgRowSealer> UpstreamCredentialStore for PgUpstreamCredentials<S> {
             )
             .await
             .map_err(seal_failure)?;
-        let secret = String::from_utf8(plain.to_vec())
-            .map_err(|_| UserCredentialError::Unreadable)?;
+        let secret =
+            String::from_utf8(plain.to_vec()).map_err(|_| UserCredentialError::Unreadable)?;
         Ok(Some(StoredUserCredential {
             user,
             org,
@@ -191,17 +303,22 @@ impl<S: OrgRowSealer> UpstreamCredentialStore for PgUpstreamCredentials<S> {
         }))
     }
 
-    async fn put(&self, credential: &NewUserCredential) -> Result<u64, UserCredentialError> {
+    async fn put(
+        &self,
+        credential: &NewUserCredential,
+        audit: &AuditEntry,
+    ) -> Result<u64, UserCredentialError> {
         for _ in 0..MAX_PUT_ATTEMPTS {
             let expected = self.current_version(credential).await?;
             if expected == 0 {
-                if self.insert_first(credential).await? {
+                if self.insert_first(credential, Some(audit)).await? {
                     return Ok(1);
                 }
                 continue;
             }
-            if let PutOutcome::Stored { version } =
-                self.put_if_version(credential, expected).await?
+            if let PutOutcome::Stored { version } = self
+                .update_if_version(credential, expected, Some(audit))
+                .await?
             {
                 return Ok(version);
             }
@@ -209,44 +326,14 @@ impl<S: OrgRowSealer> UpstreamCredentialStore for PgUpstreamCredentials<S> {
         Err(db("credential row kept changing under concurrent writers"))
     }
 
+    /// A refresh rotation: a system write that is not an administrative event and carries no audit.
     async fn put_if_version(
         &self,
         credential: &NewUserCredential,
         expected_version: u64,
     ) -> Result<PutOutcome, UserCredentialError> {
-        let next = expected_version
-            .checked_add(1)
-            .ok_or_else(|| db("credential version overflow"))?;
-        let sealed = self.sealed(credential, next).await?;
-        let updated = sqlx::query!(
-            "UPDATE mcp_user_credentials
-                SET org_id = $4, ciphertext = $5, dek_wrapped = $6,
-                    expires_at = timestamptz 'epoch' + $7::bigint * interval '1 microsecond',
-                    scopes = $8, issuer = $9, subject = $10, binding_proof = $11,
-                    version = $12, updated_at = now()
-              WHERE user_id = $1 AND server_id = $2 AND kind = $3 AND version = $13",
-            to_uuid(credential.user.ulid()),
-            to_uuid(credential.server.ulid()),
-            credential.kind.name(),
-            to_uuid(credential.org.ulid()),
-            sealed.ciphertext,
-            sealed.dek_wrapped,
-            credential.expires_at.map(ts_to_micros),
-            &credential.scopes,
-            credential.issuer.as_deref(),
-            credential.subject.as_deref(),
-            credential.binding_proof.as_deref(),
-            i64::try_from(next).map_err(|_| db("credential version overflow"))?,
-            i64::try_from(expected_version).map_err(|_| db("credential version overflow"))?
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(db)?;
-        Ok(if updated.rows_affected() == 1 {
-            PutOutcome::Stored { version: next }
-        } else {
-            PutOutcome::Stale
-        })
+        self.update_if_version(credential, expected_version, None)
+            .await
     }
 
     async fn delete(
@@ -254,17 +341,35 @@ impl<S: OrgRowSealer> UpstreamCredentialStore for PgUpstreamCredentials<S> {
         user: UserId,
         server: McpServerId,
         kind: UserCredentialKind,
+        audit: &AuditEntry,
     ) -> Result<bool, UserCredentialError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
         let deleted = sqlx::query!(
-            "DELETE FROM mcp_user_credentials WHERE user_id = $1 AND server_id = $2 AND kind = $3",
+            "DELETE FROM mcp_user_credentials WHERE user_id = $1 AND server_id = $2 AND kind = $3
+             RETURNING org_id",
             to_uuid(user.ulid()),
             to_uuid(server.ulid()),
             kind.name()
         )
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
-        Ok(deleted.rows_affected() > 0)
+        let Some(row) = deleted else {
+            return Ok(false);
+        };
+        record_credential(
+            &mut tx,
+            audit,
+            "mcp_user_credential_delete",
+            "mcp_user_credential",
+            OrgId::new(from_uuid(row.org_id)),
+            user,
+            server,
+            kind.name(),
+        )
+        .await?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
     }
 
     async fn list_for_server(
@@ -376,8 +481,10 @@ impl<S: OrgRowSealer> PgUserVariables<S> {
         org: OrgId,
         server: McpServerId,
         values: &Resolved,
+        audit: &AuditEntry,
     ) -> Result<bool, UserCredentialError> {
         let sealed = self.sealed(user, org, server, values, 1).await?;
+        let mut tx = self.pool.begin().await.map_err(db)?;
         let inserted = sqlx::query!(
             "INSERT INTO mcp_user_variables (id, user_id, org_id, server_id, ciphertext, dek_wrapped)
              VALUES ($1, $2, $3, $4, $5, $6)
@@ -389,10 +496,25 @@ impl<S: OrgRowSealer> PgUserVariables<S> {
             sealed.ciphertext,
             sealed.dek_wrapped
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db)?;
-        Ok(inserted.rows_affected() == 1)
+        if inserted.rows_affected() != 1 {
+            return Ok(false);
+        }
+        record_credential(
+            &mut tx,
+            audit,
+            "mcp_user_variables_write",
+            "mcp_user_variables",
+            org,
+            user,
+            server,
+            "variables",
+        )
+        .await?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
     }
 
     async fn update_if_version(
@@ -402,11 +524,13 @@ impl<S: OrgRowSealer> PgUserVariables<S> {
         server: McpServerId,
         values: &Resolved,
         expected: u64,
+        audit: &AuditEntry,
     ) -> Result<Option<u64>, UserCredentialError> {
         let next = expected
             .checked_add(1)
             .ok_or_else(|| db("variables version overflow"))?;
         let sealed = self.sealed(user, org, server, values, next).await?;
+        let mut tx = self.pool.begin().await.map_err(db)?;
         let updated = sqlx::query!(
             "UPDATE mcp_user_variables
                 SET org_id = $3, ciphertext = $4, dek_wrapped = $5, version = $6, updated_at = now()
@@ -419,10 +543,25 @@ impl<S: OrgRowSealer> PgUserVariables<S> {
             i64::try_from(next).map_err(|_| db("variables version overflow"))?,
             i64::try_from(expected).map_err(|_| db("variables version overflow"))?
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db)?;
-        Ok((updated.rows_affected() == 1).then_some(next))
+        if updated.rows_affected() != 1 {
+            return Ok(None);
+        }
+        record_credential(
+            &mut tx,
+            audit,
+            "mcp_user_variables_write",
+            "mcp_user_variables",
+            org,
+            user,
+            server,
+            "variables",
+        )
+        .await?;
+        tx.commit().await.map_err(db)?;
+        Ok(Some(next))
     }
 }
 
@@ -474,17 +613,18 @@ impl<S: OrgRowSealer> UserVariableStore for PgUserVariables<S> {
         org: OrgId,
         server: McpServerId,
         values: &Resolved,
+        audit: &AuditEntry,
     ) -> Result<u64, UserCredentialError> {
         for _ in 0..MAX_PUT_ATTEMPTS {
             let expected = self.current_version(user, server).await?;
             if expected == 0 {
-                if self.insert_first(user, org, server, values).await? {
+                if self.insert_first(user, org, server, values, audit).await? {
                     return Ok(1);
                 }
                 continue;
             }
             if let Some(next) = self
-                .update_if_version(user, org, server, values, expected)
+                .update_if_version(user, org, server, values, expected, audit)
                 .await?
             {
                 return Ok(next);
@@ -493,16 +633,38 @@ impl<S: OrgRowSealer> UserVariableStore for PgUserVariables<S> {
         Err(db("variables row kept changing under concurrent writers"))
     }
 
-    async fn delete(&self, user: UserId, server: McpServerId) -> Result<bool, UserCredentialError> {
+    async fn delete(
+        &self,
+        user: UserId,
+        server: McpServerId,
+        audit: &AuditEntry,
+    ) -> Result<bool, UserCredentialError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
         let deleted = sqlx::query!(
-            "DELETE FROM mcp_user_variables WHERE user_id = $1 AND server_id = $2",
+            "DELETE FROM mcp_user_variables WHERE user_id = $1 AND server_id = $2
+             RETURNING org_id",
             to_uuid(user.ulid()),
             to_uuid(server.ulid())
         )
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
-        Ok(deleted.rows_affected() > 0)
+        let Some(row) = deleted else {
+            return Ok(false);
+        };
+        record_credential(
+            &mut tx,
+            audit,
+            "mcp_user_variables_delete",
+            "mcp_user_variables",
+            OrgId::new(from_uuid(row.org_id)),
+            user,
+            server,
+            "variables",
+        )
+        .await?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
     }
 }
 

@@ -7,6 +7,7 @@ mod usage;
 
 pub mod focus;
 pub mod focus_export;
+pub mod spend_export;
 
 pub mod cloudzero;
 pub mod datadog_cost;

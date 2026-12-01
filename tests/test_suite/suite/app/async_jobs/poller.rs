@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use litellm_app::jobs::async_jobs::JobAdmission;
 use litellm_domain::cost::apply::{PricingContext, apply};
 use litellm_domain::jobs::{JobKind, JobTerminal};
 use litellm_domain::state::async_job::AsyncJobState;
@@ -13,6 +14,7 @@ use litellm_ports::provider::CancelAck;
 use litellm_ports::resources::ResourceRepo;
 
 use super::{LEAK, Poll, completed_usage, leaky, locked, world};
+use crate::app::inference::rig::{STUB_RESPONSES, offset_from_now, price_content};
 use crate::support::bounded;
 
 fn priced(w: &super::World, input: u64, output: u64) -> rust_decimal::Decimal {
@@ -447,6 +449,70 @@ async fn slow_poller_cannot_overwrite_a_newer_claim() {
         );
         assert_eq!(w.op_state(row.operation).await, "settled");
         Arc::try_unwrap(w).ok().expect("the world is released").close().await;
+    })
+    .await;
+}
+
+/// A job admitted at `priced_at`, polled to completion on a world whose provider carries `margin`
+/// over `window`; what its settlement came to.
+async fn settled_with_margin(
+    case: &str,
+    window: (jiff::Timestamp, Option<jiff::Timestamp>),
+    priced_at: jiff::Timestamp,
+) -> (rust_decimal::Decimal, rust_decimal::Decimal) {
+    let w = world(case).await;
+    w.rig
+        .publish_price_content(price_content(Some((STUB_RESPONSES, "1", window)), None))
+        .await;
+    let owner = w.owner().await;
+    let row = w
+        .create_with(
+            &owner,
+            JobAdmission {
+                priced_at,
+                ..w.admission("5")
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        w.row(&row.job).await.priced_at,
+        Some(priced_at),
+        "the pricing instant is read back from the operation"
+    );
+    w.stub.script([Poll::Terminal(JobTerminal::Completed)]);
+    w.due(&row.job).await;
+    w.pass().await;
+    assert_eq!(w.op_state(row.operation).await, "settled");
+    let settled = w.settled_amount(row.operation).await.unwrap();
+    let plain = priced(&w, 1000, 500);
+    w.close().await;
+    (settled, plain)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_polled_job_settles_under_the_margin_in_force_at_its_recorded_instant() {
+    bounded(async {
+        // The margin ended before the poll; the job was priced while it was in force.
+        let window = (offset_from_now(3 * 3600), Some(offset_from_now(3600)));
+        let (settled, plain) =
+            settled_with_margin("jobs_margin_recorded", window, offset_from_now(7200)).await;
+        assert!(plain > rust_decimal::Decimal::ZERO);
+        assert_eq!(settled, plain * rust_decimal::Decimal::TWO);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_margin_that_starts_after_a_job_was_priced_does_not_price_its_settlement() {
+    bounded(async {
+        // The margin is in force when the job is polled; the job was priced before it started.
+        let window = (offset_from_now(3600), None);
+        let (settled, plain) =
+            settled_with_margin("jobs_margin_after_pricing", window, offset_from_now(7200)).await;
+        assert_eq!(settled, plain);
     })
     .await;
 }

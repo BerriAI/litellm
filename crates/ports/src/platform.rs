@@ -1643,6 +1643,8 @@ pub struct NewHarnessSession {
 pub struct SessionBillingState {
     pub op: litellm_domain::ids::OperationId,
     pub event_at: jiff::Timestamp,
+    /// The instant the operation was priced at; `None` for one admitted before it was recorded.
+    pub priced_at: Option<jiff::Timestamp>,
     pub price_version: litellm_domain::cost::version::PriceVersion,
 }
 

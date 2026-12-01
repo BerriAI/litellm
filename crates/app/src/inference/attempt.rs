@@ -795,8 +795,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let model = upstream_model_of(row, target.captured.as_deref()).into_owned();
         let entry = f
             .snapshot
-            .catalog
-            .as_deref()
+            .catalog_for(row.owner_org)
             .and_then(|catalog| lookup(catalog, &row.provider, &model));
         let caps = entry.map_or_else(Default::default, |entry| {
             crate::bridge::ModelCaps::of_catalog(&entry.capabilities)
@@ -962,8 +961,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             provider_params: &prepared.row.params.provider,
             flags: f
                 .snapshot
-                .catalog
-                .as_deref()
+                .catalog_for(prepared.row.owner_org)
                 .and_then(|catalog| {
                     lookup(
                         catalog,
@@ -1134,14 +1132,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         deployment: &DeploymentRow,
         captured: Option<&str>,
     ) -> OwnedPricing {
-        let entry = f.snapshot.catalog.as_deref().and_then(|catalog| {
-            lookup(
-                catalog,
-                &deployment.provider,
-                &upstream_model_of(deployment, captured),
-            )
-        });
-        OwnedPricing::new(entry, event_at, f.price)
+        // The adjustment is the one the call was bounded under: the instant its operation persists.
+        let entry = f.snapshot.priced_entry(
+            deployment,
+            &upstream_model_of(deployment, captured),
+            f.frozen.priced_at,
+        );
+        OwnedPricing::new(entry.as_ref(), event_at, f.price)
     }
 
     /// Steps 7–10 of a completed call: the plugin checks, the settlement (whose commit is what

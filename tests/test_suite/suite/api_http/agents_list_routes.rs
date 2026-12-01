@@ -88,6 +88,7 @@ fn agent() -> Agent {
             require_trace_id: false,
             guardrails: Vec::new(),
             limit_policy: None,
+            bridge_config: None,
         },
         visibility: Publicity::Private,
         identity_managed: false,

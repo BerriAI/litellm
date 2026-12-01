@@ -1,0 +1,13 @@
+# Legacy cache routes (appendix A.2 g38) and where they went (plan P10 Task 23).
+rows = [
+  ["POST", "/cache/delete", "route", "POST /admin/v1/cache/keys:delete"],
+  ["POST", "/cache/flushall", "route", "POST /admin/v1/cache/flush"],
+  ["GET", "/cache/ping", "route", "GET /admin/v1/cache/ping"],
+  ["GET", "/cache/redis/info", "route", "GET /admin/v1/cache/info"],
+  ["GET", "/cache/settings", "not_applicable", "replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9)"],
+  ["POST", "/cache/settings", "not_applicable", "replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9)"],
+  ["POST", "/cache/settings/test", "not_applicable", "replaced by bootstrap configuration, connection test via POST /admin/v1/system/dependencies:test (design 8.11.9)"],
+  ["GET", "/coordination_redis/settings", "not_applicable", "replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9)"],
+  ["POST", "/coordination_redis/settings", "not_applicable", "replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9)"],
+  ["POST", "/coordination_redis/settings/test", "not_applicable", "replaced by bootstrap configuration, connection test via POST /admin/v1/system/dependencies:test (design 8.11.9)"],
+]

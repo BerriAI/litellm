@@ -328,6 +328,7 @@ fn admission_status(failure: &AdmissionFailure) -> StatusCode {
         | AdmissionFailure::RateLimiterUnavailable
         | AdmissionFailure::PersistenceUnavailable
         | AdmissionFailure::NotReady
+        | AdmissionFailure::Maintenance
         | AdmissionFailure::LeaseLost => StatusCode::SERVICE_UNAVAILABLE,
         AdmissionFailure::InvalidPlan(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }

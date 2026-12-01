@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures_util::StreamExt;
 use litellm_domain::ids::InstanceId;
 use litellm_domain::mcp::session::SessionId;
-use litellm_ports::mcp::{InstanceMsg, McpEventBus, McpStoreError};
+use litellm_ports::mcp::{InstanceMsg, LegacySender, McpEventBus, McpStoreError};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -97,6 +97,24 @@ pub trait ClientResponseSink: Send + Sync {
         rpc_id: String,
         body: Value,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+
+    /// A forwarded message of a legacy SSE session this instance holds. Instances without legacy
+    /// sessions have nothing to deliver it to.
+    fn deliver_legacy(
+        &self,
+        sid: SessionId,
+        sender: LegacySender,
+        body: Value,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let _ = (sid, sender, body);
+        Box::pin(async {})
+    }
+
+    /// The session was revoked: close the legacy SSE session of that id this instance holds.
+    fn revoke_legacy(&self, sid: SessionId) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let _ = sid;
+        Box::pin(async {})
+    }
 }
 
 /// Subscribes to this instance's channel and applies messages until the process ends. The first
@@ -134,8 +152,14 @@ pub async fn spawn_listener<B: McpEventBus + 'static>(
 
 async fn apply(channel: &InstanceChannel, sink: &dyn ClientResponseSink, message: InstanceMsg) {
     match message {
-        InstanceMsg::Revoke { sid, epoch } => channel.revoke(&sid, epoch),
+        InstanceMsg::Revoke { sid, epoch } => {
+            channel.revoke(&sid, epoch);
+            sink.revoke_legacy(sid).await;
+        }
         InstanceMsg::ClientResponse { sid, rpc_id, body } => sink.deliver(sid, rpc_id, body).await,
+        InstanceMsg::LegacyMessage { sid, sender, body } => {
+            sink.deliver_legacy(sid, sender, body).await;
+        }
         InstanceMsg::NewEvents(_) => {}
     }
 }

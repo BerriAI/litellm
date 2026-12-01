@@ -327,6 +327,8 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
             global: Arc::clone(&applied.global),
             orgs,
             catalog: applied.catalog.clone(),
+            org_catalogs: applied.org_catalogs.clone(),
+            cost_adjustments: Arc::clone(&applied.cost_adjustments),
             generation,
         }));
         self.mark_synced();
@@ -348,6 +350,7 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
         let data = self.source.load_full().await?;
         let prev = self.shared.snapshot.load_full();
         let catalog = self.resolve_catalog(&prev, &data.global).await?;
+        let (org_catalogs, cost_adjustments) = price_overlays(&prev, &catalog, &data.global);
         let global = if *prev.global == data.global {
             Arc::clone(&prev.global)
         } else {
@@ -367,6 +370,8 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
             global,
             orgs,
             catalog,
+            org_catalogs,
+            cost_adjustments,
             generation,
         }));
         self.mark_synced();
@@ -481,4 +486,86 @@ fn overlaid(
         );
     }
     Arc::new(document.with_price_overrides(&parsed.prices))
+}
+
+type OrgCatalogs = im::HashMap<OrgId, Arc<litellm_domain::cost::catalog::CatalogDocument>>;
+
+/// The organization catalogs and the cost adjustments of the price version `global` holds (§8.8),
+/// reused from `prev` while the catalog and the overrides revision are those it was built from.
+/// A document that cannot be read yields none, which prices an organization's private
+/// deployment from the active catalog and adjusts nothing; the error is logged each time the
+/// version is loaded.
+fn price_overlays(
+    prev: &Snapshot,
+    catalog: &Option<Arc<litellm_domain::cost::catalog::CatalogDocument>>,
+    global: &GlobalConfig,
+) -> (
+    OrgCatalogs,
+    Arc<litellm_domain::cost::backfill::CostAdjustments>,
+) {
+    let unchanged = match (&prev.catalog, catalog) {
+        (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+        (None, None) => true,
+        _ => false,
+    };
+    if unchanged && prev.global.overrides_revision == global.overrides_revision {
+        return (
+            prev.org_catalogs.clone(),
+            Arc::clone(&prev.cost_adjustments),
+        );
+    }
+    let Some(content) = &global.price_overrides else {
+        return Default::default();
+    };
+    let adjustments = match litellm_domain::cost::backfill::CostAdjustments::parse(content) {
+        Ok(adjustments) => {
+            for (id, reason) in &adjustments.rejected {
+                tracing::error!(
+                    revision = global.overrides_revision,
+                    adjustment = id,
+                    reason,
+                    "cost_adjustment_rejected"
+                );
+            }
+            adjustments
+        }
+        Err(error) => {
+            tracing::error!(
+                revision = global.overrides_revision,
+                %error,
+                "cost_adjustments_unreadable"
+            );
+            Default::default()
+        }
+    };
+    let org_catalogs = match (
+        catalog,
+        litellm_domain::cost::backfill::parse_org_prices(content),
+    ) {
+        (Some(document), Ok(orgs)) => orgs
+            .into_iter()
+            .map(|(org, parsed)| {
+                for (model, error) in &parsed.rejected {
+                    tracing::error!(
+                        revision = global.overrides_revision,
+                        org = %org,
+                        model,
+                        %error,
+                        "org_price_override_rejected"
+                    );
+                }
+                (org, Arc::new(document.with_price_overrides(&parsed.prices)))
+            })
+            .collect(),
+        (_, Err(error)) => {
+            tracing::error!(
+                revision = global.overrides_revision,
+                %error,
+                "org_price_overrides_unreadable"
+            );
+            OrgCatalogs::new()
+        }
+        (None, Ok(_)) => OrgCatalogs::new(),
+    };
+    (org_catalogs, Arc::new(adjustments))
 }

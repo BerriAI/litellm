@@ -67,11 +67,18 @@ pub struct SessionInfo {
     pub client_ip: IpAddr,
 }
 
+/// What happens to a user whose session ended by logout: the authorization server revokes the
+/// grants of that user (design §8.10.12). A failure is logged by the hook; logout is not undone.
+pub trait LogoutHook: Send + Sync {
+    fn logged_out(&self, user: UserId) -> futures_util::future::BoxFuture<'_, ()>;
+}
+
 pub struct Sessions<L, S, C, I> {
     repo: Arc<L>,
     store: S,
     directory: IdentityDirectory<I>,
     clock: C,
+    on_logout: Option<Arc<dyn LogoutHook>>,
 }
 
 pub(crate) fn random_token() -> SecretValue {
@@ -148,7 +155,14 @@ where
             store,
             directory,
             clock,
+            on_logout: None,
         }
+    }
+
+    /// Runs `hook` for the user of every session that ends by logout.
+    pub fn with_logout_hook(mut self, hook: Arc<dyn LogoutHook>) -> Sessions<L, S, C, I> {
+        self.on_logout = Some(hook);
+        self
     }
 
     pub(crate) fn repo(&self) -> &L {
@@ -169,6 +183,18 @@ where
         &self,
         user: UserId,
         provider: Option<IdentityProviderId>,
+        ctx: &RequestContext,
+    ) -> Result<IssuedSession, LoginError> {
+        self.issue_asserting(user, provider, None, ctx).await
+    }
+
+    /// [`Sessions::issue`] for a single sign-on login: `sso_verified_email` is the address the
+    /// provider asserted as verified, kept on the session record.
+    pub async fn issue_asserting(
+        &self,
+        user: UserId,
+        provider: Option<IdentityProviderId>,
+        sso_verified_email: Option<String>,
         ctx: &RequestContext,
     ) -> Result<IssuedSession, LoginError> {
         let subject = self
@@ -199,6 +225,7 @@ where
             absolute_expires_at,
             csrf_sha256: token_hash(&csrf).0,
             client_ip: ctx.client_ip,
+            sso_verified_email,
         };
         let hash = SessionHash(token_hash(&session_id).0);
         self.store
@@ -214,6 +241,24 @@ where
             csrf,
             absolute_expires_at,
         })
+    }
+
+    /// The address the live session `session_id` was asserted verified for by its single sign-on
+    /// provider; `None` for a password session, an unknown, expired or malformed session.
+    pub async fn verified_email(&self, session_id: &SecretValue) -> Option<String> {
+        if !well_formed(session_id) {
+            return None;
+        }
+        let hash = SessionHash(token_hash(session_id).0);
+        let rec = self.store.get(&hash).await.map_err(store_failed).ok()??;
+        let now = self.clock.now();
+        let policy = self.directory.auth_settings().session;
+        if now >= rec.absolute_expires_at
+            || !session_alive(rec.created_at, rec.last_seen_at, now, &policy)
+        {
+            return None;
+        }
+        rec.sso_verified_email
     }
 
     /// The actor behind a session cookie. `Unauthenticated` for an unknown, expired or stale
@@ -311,6 +356,9 @@ where
             store_failed(error);
             SessionError::Unavailable
         })?;
+        if let (Some(hook), Some(rec)) = (&self.on_logout, &rec) {
+            hook.logged_out(rec.user_id).await;
+        }
         let Some(provider) = rec.and_then(|r| r.provider_id) else {
             return Ok(None);
         };

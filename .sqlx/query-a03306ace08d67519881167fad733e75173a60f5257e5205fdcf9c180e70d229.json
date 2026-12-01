@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE mcp_openapi_specs\n                SET content = $3, content_sha256 = $4,\n                    fetched_at = to_timestamp($5::bigint::double precision / 1000000.0),\n                    version = version + 1, updated_at = now()\n              WHERE id = $1 AND version = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Bytea",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a03306ace08d67519881167fad733e75173a60f5257e5205fdcf9c180e70d229"
+}

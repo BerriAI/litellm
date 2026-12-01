@@ -1521,13 +1521,13 @@ impl CostBoundProvider for CohereAdapter {
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
         if let FrozenBody::Media(body) = &req.body {
-            return self.rerank_bound(d, body, price);
+            return self.rerank_bound(d, body, price, req.priced_at);
         }
         let model = upstream_model_of(d.row, d.captured_model);
         let entry = self
             .deps
             .prices
-            .model(price, &self.id(), &model)
+            .model_for(price, d.row, &self.id(), &model, req.priced_at)
             .ok_or(fail("cost", "price_missing"))?;
         let caps = &entry.capabilities;
         if req.has_images {

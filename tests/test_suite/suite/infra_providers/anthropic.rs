@@ -1516,6 +1516,7 @@ fn frozen_messages(extra: Value, input_tokens: Option<u64>) -> FrozenRequest {
         target.extend(more);
     }
     FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Messages(serde_json::from_value(body).unwrap()),
         raw: bytes::Bytes::new(),
         input_tokens,
@@ -1585,6 +1586,7 @@ async fn cost_bound_output_is_the_cap_the_call_sends() {
     assert!(small < large);
 
     let chat_request = |body: Value| FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
         body: FrozenBody::Chat(serde_json::from_value(body).unwrap()),
         raw: bytes::Bytes::new(),
         input_tokens: Some(500),

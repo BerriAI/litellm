@@ -1,0 +1,5 @@
+# Legacy spend-capture route (appendix A.2 g33) and where it went (plan P10 Task 26).
+# disposition: route (new route), not_applicable (reason), other_phase (phase).
+rows = [
+  ["GET", "/spend/capture_rate", "route", "GET /admin/v1/spend/capture-rate"],
+]

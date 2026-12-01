@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM mcp_toolset_tools WHERE toolset_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "576a5b8b893c1170a0600e069a3f268a97f2e82bb19b3c7f6b1784d5cea20c38"
+}

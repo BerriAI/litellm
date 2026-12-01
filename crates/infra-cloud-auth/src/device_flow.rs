@@ -440,3 +440,184 @@ impl OauthExchanger for OauthTokenExchange {
         }
     }
 }
+
+impl DeviceChallenge {
+    /// The device code, for a caller that must keep the flow across requests (sealed, never
+    /// logged).
+    pub fn device_code(&self) -> &SecretValue {
+        &self.device_code
+    }
+
+    /// A challenge rebuilt from what [`DeviceChallenge::device_code`] and the public fields gave.
+    pub fn restore(
+        device_code: SecretValue,
+        verification_uri: Url,
+        interval: Duration,
+        expires_in: Duration,
+    ) -> DeviceChallenge {
+        DeviceChallenge {
+            device_code,
+            user_code: SecretValue::new(String::new()),
+            verification_uri,
+            interval,
+            expires_in,
+        }
+    }
+}
+
+const GITHUB_USER_URL: &str = "https://api.github.com/user";
+
+/// The login name of a GitHub token's account.
+pub struct GithubIdentity {
+    egress: TokenEgress,
+    endpoint: Url,
+}
+
+impl std::fmt::Debug for GithubIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GithubIdentity").finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize)]
+struct GithubUser {
+    login: String,
+}
+
+impl GithubIdentity {
+    pub fn new(egress: TokenEgress, endpoint: Url) -> Result<GithubIdentity, CloudAuthError> {
+        egress.check_endpoint(&endpoint)?;
+        Ok(GithubIdentity { egress, endpoint })
+    }
+
+    /// The endpoint GitHub serves the account at.
+    pub fn github_url() -> Result<Url, CloudAuthError> {
+        Url::parse(GITHUB_USER_URL)
+            .map_err(|_| token_error("the GitHub user endpoint is not a url"))
+    }
+
+    /// `None` when GitHub does not answer a login: the connection still works without it.
+    pub async fn login(&self, github_token: &SecretValue) -> Option<String> {
+        let request = http::Request::get(self.endpoint.as_str())
+            .header(http::header::ACCEPT, "application/json")
+            .header(
+                http::header::AUTHORIZATION,
+                format!("token {}", github_token.expose()),
+            )
+            .header(http::header::USER_AGENT, "litellm-gateway")
+            .body(Bytes::new())
+            .ok()?;
+        let reply = self.egress.send("github_user", request).await.ok()?;
+        if !reply.status.is_success() {
+            return None;
+        }
+        serde_json::from_slice::<GithubUser>(&reply.body)
+            .ok()
+            .map(|user| user.login)
+            .filter(|login| !login.is_empty())
+    }
+}
+
+/// The GitHub Copilot connection of a user: the device flow, the seat check and the account's
+/// login, as the personal flow the management API drives.
+pub struct GithubPersonalFlow {
+    device: DeviceFlow,
+    seat: CopilotTokenExchange,
+    identity: Option<GithubIdentity>,
+    host: String,
+}
+
+impl GithubPersonalFlow {
+    pub fn new(
+        device: DeviceFlow,
+        seat: CopilotTokenExchange,
+        identity: Option<GithubIdentity>,
+        host: String,
+    ) -> GithubPersonalFlow {
+        GithubPersonalFlow {
+            device,
+            seat,
+            identity,
+            host,
+        }
+    }
+}
+
+impl litellm_ports::provider_connections::PersonalFlow for GithubPersonalFlow {
+    fn host(&self) -> &str {
+        &self.host
+    }
+
+    fn start(
+        &self,
+    ) -> futures_util::future::BoxFuture<
+        '_,
+        Result<
+            litellm_ports::provider_connections::FlowStart,
+            litellm_ports::provider_connections::FlowError,
+        >,
+    > {
+        Box::pin(async move {
+            let challenge = self.device.start().await.map_err(|error| {
+                litellm_ports::provider_connections::FlowError::Provider(error.to_string())
+            })?;
+            Ok(litellm_ports::provider_connections::FlowStart {
+                user_code: challenge.user_code().expose().to_owned(),
+                verification_uri: challenge.verification_uri.to_string(),
+                interval_s: challenge.interval.as_secs(),
+                expires_in_s: challenge.expires_in.as_secs(),
+                host: self.host.clone(),
+                device_code: challenge.device_code().clone(),
+            })
+        })
+    }
+
+    fn poll<'a>(
+        &'a self,
+        resume: &'a litellm_ports::provider_connections::FlowResume,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<
+            litellm_ports::provider_connections::FlowPoll,
+            litellm_ports::provider_connections::FlowError,
+        >,
+    > {
+        use litellm_ports::provider_connections::{FlowError, FlowPoll};
+        Box::pin(async move {
+            let uri = Url::parse(&resume.verification_uri)
+                .map_err(|_| FlowError::Provider("the flow handle is unusable".to_owned()))?;
+            let challenge = DeviceChallenge::restore(
+                resume.device_code.clone(),
+                uri,
+                Duration::from_secs(resume.interval_s),
+                Duration::from_secs(resume.expires_in_s),
+            );
+            match self
+                .device
+                .poll(&challenge)
+                .await
+                .map_err(|error| FlowError::Provider(error.to_string()))?
+            {
+                PollOutcome::Pending => Ok(FlowPoll::Pending),
+                PollOutcome::SlowDown => Ok(FlowPoll::SlowDown),
+                PollOutcome::Denied => Ok(FlowPoll::Denied),
+                PollOutcome::Expired => Ok(FlowPoll::Expired),
+                PollOutcome::Granted(RefreshToken(token)) => {
+                    match self.seat.exchange(&token).await {
+                        Err(CopilotExchangeError::Rejected) => Ok(FlowPoll::NoCopilotSeat),
+                        Err(CopilotExchangeError::Failed(error)) => {
+                            Err(FlowError::Provider(error.to_string()))
+                        }
+                        Ok(_) => {
+                            let login = match &self.identity {
+                                Some(identity) => identity.login(&token).await,
+                                None => None,
+                            };
+                            Ok(FlowPoll::Granted { token, login })
+                        }
+                    }
+                }
+            }
+        })
+    }
+}

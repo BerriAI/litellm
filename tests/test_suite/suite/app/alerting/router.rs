@@ -186,6 +186,7 @@ impl World {
                 admin: 4,
                 jobs: 4,
                 analytics: 2,
+                logging: 1,
             },
             acquire_timeout: Duration::from_secs(10),
             analytics_statement_timeout: Duration::from_secs(30),

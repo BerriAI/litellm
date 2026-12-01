@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.server_id, m.tool_name, o.key_id, o.team_id, o.policy,\n                  COALESCE(k.org_id, tm.org_id) AS \"org_id!\"\n             FROM tool_policy_overrides o\n             JOIN tools t ON t.id = o.tool_id\n             JOIN mcp_tools m ON m.id = t.mcp_tool_id\n             LEFT JOIN api_keys k ON k.id = o.key_id\n             LEFT JOIN teams tm ON tm.id = o.team_id\n            WHERE COALESCE(k.org_id, tm.org_id) = ANY($1)\n            ORDER BY m.server_id, m.tool_name, o.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "tool_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "policy",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "org_id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "5e2c4c3d176c66741a1de91182825cbbc767db39cf66156b987674ce5a174f7f"
+}

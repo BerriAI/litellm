@@ -12,6 +12,8 @@ export interface Seed {
   admin: Credentials;
   member: Credentials & { team_id: string };
   org_admin: Credentials & { team_id: string; org_id: string };
+  /** A user with no grant at all: holds no permission. */
+  bare: Credentials;
 }
 
 export function seed(): Seed {

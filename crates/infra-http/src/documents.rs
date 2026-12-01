@@ -52,7 +52,7 @@ impl DocumentFetcher for HttpDocumentFetcher {
     ) -> BoxFuture<'a, Result<FetchedDocument, FetchError>> {
         Box::pin(async move {
             let policy = match scope {
-                FetchScope::Org(_) => &self.org,
+                FetchScope::Org(_) | FetchScope::Anonymous => &self.org,
                 FetchScope::Platform => &self.platform,
             };
             policy.check_url(url).map_err(|_| FetchError::Refused)?;

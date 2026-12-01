@@ -185,16 +185,18 @@ where
         );
         return None;
     };
+    let client = Arc::new(HttpA2aClient::new(
+        Arc::new(http.clone()),
+        cfg.http.private_networks(),
+        cfg.a2a.limits(),
+    ));
     let caller = AgentCaller::new(AgentCallParts {
         repo: Arc::new(PgAgentRepo::new(
             pools,
             SystemTeamSealer::new(sealer, services.snapshot.clone()),
         )),
-        client: Arc::new(HttpA2aClient::new(
-            Arc::new(http.clone()),
-            cfg.http.private_networks(),
-            cfg.a2a.limits(),
-        )),
+        bridges: litellm_infra_a2a::all_bridges(&client),
+        client,
         credentials,
         admission: Arc::clone(&services.admission),
         snapshot: services.snapshot.clone(),
@@ -213,6 +215,7 @@ where
         sse_keepalive: Some(cfg.a2a.sse_keepalive),
         tasks: services.tasks.clone(),
         shutdown: edge.shutdown.clone(),
+        request_log: edge.request_log.clone(),
     });
     Some((router, caller))
 }
@@ -357,9 +360,12 @@ fn unreadable(error: std::io::Error) -> StartupError {
     fail(HARNESS_STEP, Exit::Config, "runner_file_unreadable")(error)
 }
 
-async fn runner_client(
+/// The runner client of the connection `settings` describe; `specs` resolves the stdio spec a
+/// request names (the harness needs none).
+pub(crate) async fn runner_client(
     settings: RunnerSettings<'_>,
     resolver: &Resolver,
+    specs: Arc<dyn SpecResolver>,
 ) -> Result<SandboxClient, StartupError> {
     let runner_ca_pem = tokio::fs::read(settings.ca_file)
         .await
@@ -385,7 +391,7 @@ async fn runner_client(
             envelope_public_key_pem,
             timeout: settings.request_timeout,
         },
-        Arc::new(NoStdioSpecs),
+        specs,
     )
     .map_err(fail(HARNESS_STEP, Exit::Config, "runner_client_invalid"))
 }
@@ -432,7 +438,7 @@ pub(crate) async fn harness_service(
         event = "harness_runner_configured",
         callback_base = %session_cfg.callback_base_url,
     );
-    let runner = runner_client(settings, resolver).await?;
+    let runner = runner_client(settings, resolver, Arc::new(NoStdioSpecs)).await?;
     let service = SessionService::new(
         SessionParts {
             sessions: PgHarnessSessionRepo::new(pools),

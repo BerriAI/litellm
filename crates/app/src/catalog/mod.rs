@@ -51,10 +51,44 @@ impl PriceLookup for SnapshotPrices {
             return None;
         }
         snapshot
-            .catalog
-            .as_deref()
-            .and_then(|catalog| lookup(catalog, provider.0.as_str(), model))
-            .cloned()
+            .entry_for(None, provider.0.as_str(), model, None)
+            .map(Arc::new)
+    }
+
+    fn model_at(
+        &self,
+        version: &PriceVersion,
+        provider: &ProviderId,
+        model: &str,
+        at: jiff::Timestamp,
+    ) -> Option<Arc<CatalogEntry>> {
+        let snapshot = self.snapshot.load();
+        let active = snapshot.global.active_catalog.as_ref()?;
+        if active.id != version.catalog {
+            return None;
+        }
+        let markup = snapshot.adjustment_for(provider.0.as_str(), None, at);
+        snapshot
+            .entry_for(None, provider.0.as_str(), model, markup)
+            .map(Arc::new)
+    }
+
+    fn model_for(
+        &self,
+        version: &PriceVersion,
+        row: &DeploymentRow,
+        provider: &ProviderId,
+        model: &str,
+        at: jiff::Timestamp,
+    ) -> Option<Arc<CatalogEntry>> {
+        let snapshot = self.snapshot.load();
+        let active = snapshot.global.active_catalog.as_ref()?;
+        if active.id != version.catalog {
+            return None;
+        }
+        let markup = snapshot.adjustment_for(&row.provider, Some(row.model_group_id), at);
+        snapshot
+            .entry_for(row.owner_org, provider.0.as_str(), model, markup)
             .map(Arc::new)
     }
 }

@@ -91,6 +91,7 @@ fn agent() -> Agent {
         require_trace_id: false,
         guardrails: Vec::new(),
         limit_policy: None,
+        bridge_config: None,
     };
     Agent {
         id: AgentId::new(Ulid::new()),

@@ -1,0 +1,8 @@
+# Legacy health routes (appendix A.2 g49, g31) and where they went (plan P10 Task 21).
+rows = [
+  ["GET", "/health", "route", "GET /admin/v1/health/latest"],
+  ["GET", "/health/latest", "route", "GET /admin/v1/health/latest"],
+  ["GET", "/health/history", "route", "GET /admin/v1/deployments/{id}/health-checks"],
+  ["POST", "/health/test_connection", "other_phase", "POST /admin/v1/deployments/{id}/test-connection (P10 Task 17)"],
+  ["GET", "/model/{model_id}/kubernetes_pods", "route", "GET /admin/v1/deployments/{id}/k8s-pods"],
+]

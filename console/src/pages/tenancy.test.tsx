@@ -1,0 +1,137 @@
+import { cleanup, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { request, runtime } from '../api/request';
+import { clearBrowserCookies } from '../test/gateway';
+import { strictI18n } from '../test/harness';
+import { definePageCases, openAs, say, sectionOf } from '../test/pages';
+import { specs } from './registry';
+import { panelsOf } from './kit/types';
+
+beforeEach(async () => {
+  await strictI18n();
+});
+
+afterEach(() => {
+  cleanup();
+  clearBrowserCookies();
+});
+
+const PAGES = [
+  'api-keys',
+  'access-groups',
+  'budgets',
+  'organizations',
+  'projects',
+  'tag-management',
+  'teams',
+  'users',
+] as const;
+
+async function createKey(teamId: string, name: string): Promise<string> {
+  const reply = await request<{ key_id: string }>('POST', '/admin/v1/keys', {
+    body: { team_id: teamId, name, scopes: ['inference'] },
+    idempotencyKey: crypto.randomUUID(),
+  });
+  return reply.data.key_id;
+}
+
+describe('tenancy', () => {
+  for (const id of PAGES) describe(id, () => definePageCases(id));
+
+  it('pages_tenancy::keys_page_shows_the_secret_once_and_never_after_reload', async () => {
+    const { gateway } = await openAs('admin', 'api-keys');
+    const section = await sectionOf('api-keys', 'create_incl_service_account_and_agent_key');
+    const user = userEvent.setup();
+    await user.type(within(section).getByLabelText(say('fields.name')), 'console-secret-once');
+    await user.type(within(section).getByLabelText(say('fields.team_id')), gateway.member.team_id);
+    await user.type(within(section).getByLabelText(say('fields.scopes')), 'inference');
+    await user.click(within(section).getByRole('button', { name: say('actions.create') }));
+    const notice = await within(section).findByRole('status', { name: say('kit.secretTitle') });
+    const secret = within(notice).getByText(/\S+/, { selector: 'code' }).textContent ?? '';
+    expect(secret.length).toBeGreaterThan(8);
+    await user.click(within(notice).getByRole('button', { name: say('kit.secretDone') }));
+    expect(document.body.textContent).not.toContain(secret);
+    // After a reload of the page the secret is nowhere, in the list or in a key read by id.
+    cleanup();
+    await openAs('admin', 'api-keys');
+    await sectionOf('api-keys', 'list_filter_search');
+    await waitFor(() => expect(screen.queryAllByText('console-secret-once').length).toBeGreaterThan(0));
+    expect(document.body.textContent).not.toContain(secret);
+    const listed = await request<{ items: { id: string; name: string | null }[] }>('GET', '/admin/v1/keys?q=console-secret-once');
+    const key = listed.data.items.find((item) => item.name === 'console-secret-once');
+    const read = await request<Record<string, unknown>>('GET', `/admin/v1/keys/${key?.id ?? ''}`);
+    expect(JSON.stringify(read.data)).not.toContain(secret);
+  });
+
+  it('pages_tenancy::rotate_shows_the_new_secret_once', async () => {
+    const { gateway } = await openAs('admin', 'api-keys');
+    const keyId = await createKey(gateway.member.team_id, 'console-rotate');
+    cleanup();
+    await openAs('admin', 'api-keys');
+    const section = await sectionOf('api-keys', 'rotate_claim_block_unblock_revoke');
+    const user = userEvent.setup();
+    await user.click(await within(section).findByRole('button', { name: `${say('actions.rotate')} ${keyId}` }));
+    await user.click(screen.getByRole('button', { name: say('dialog.confirm') }));
+    const notice = await within(section).findByRole('status', { name: say('kit.secretTitle') });
+    const secret = within(notice).getByText(/\S+/, { selector: 'code' }).textContent ?? '';
+    expect(secret.length).toBeGreaterThan(8);
+    await user.click(within(notice).getByRole('button', { name: say('kit.secretDone') }));
+    expect(document.body.textContent).not.toContain(secret);
+  });
+
+  it('pages_tenancy::org_admin_does_not_see_other_orgs_in_any_selector', async () => {
+    const { gateway } = await openAs('org_admin', 'teams');
+    const section = await sectionOf('teams', 'crud');
+    await waitFor(() => expect(within(section).queryAllByRole('table').length).toBeGreaterThan(0));
+    const table = within(section).getByRole('table');
+    const columns = within(table).getAllByRole('columnheader').map((header) => header.textContent);
+    const at = columns.indexOf('org_id');
+    expect(at).toBeGreaterThanOrEqual(0);
+    const cells = within(table)
+      .getAllByRole('row')
+      .slice(1)
+      .map((row) => within(row).getAllByRole('cell')[at]?.textContent);
+    for (const cell of cells) {
+      if (cell !== say('table.empty')) expect(cell).toBe(gateway.org_admin.org_id);
+    }
+  });
+
+  it('pages_tenancy::stale_version_conflict_prompts_reload_on_every_edit_form', async () => {
+    const { gateway } = await openAs('admin', 'api-keys');
+    const keyId = await createKey(gateway.member.team_id, 'console-stale');
+    cleanup();
+    // Every edit form of this batch: a write under If-Match, whose server answer is 409.
+    const edits = Object.entries(specs)
+      .filter(([page]) => (PAGES as readonly string[]).includes(page))
+      .flatMap(([page, spec]) =>
+        Object.entries(spec).flatMap(([fn, entry]) =>
+          panelsOf(entry).flatMap((panel) =>
+            panel.kind === 'form' && panel.submit.etagFrom !== undefined ? [{ page, fn, panel }] : [],
+          ),
+        ),
+      );
+    expect(edits.length).toBeGreaterThan(0);
+    for (const edit of edits) {
+      await openAs('admin', edit.page);
+      const live = runtime.fetch;
+      runtime.fetch = async (input, init) => {
+        if (init?.method === 'PATCH' || init?.method === 'PUT') {
+          return new Response(
+            JSON.stringify({ error: { code: 'version_conflict', message: 'stale', details: null } }),
+            { status: 409, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return live(input, init);
+      };
+      const section = await sectionOf(edit.page, edit.fn);
+      const user = userEvent.setup();
+      await user.type(within(section).getByLabelText(say('fields.id')), keyId);
+      await user.click(within(section).getByRole('button', { name: say(`actions.${edit.panel.action}`) }));
+      await within(section).findByText(say('shell.conflict'));
+      runtime.fetch = live;
+      cleanup();
+    }
+  });
+});

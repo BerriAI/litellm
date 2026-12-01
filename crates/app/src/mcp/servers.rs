@@ -1,0 +1,349 @@
+//! Management of MCP servers (design §8.10.15, plan P7 Task 30): creation, listing, update,
+//! deletion and the submission workflow. A global server is written by a platform administrator;
+//! an organization server by that organization's administrators. A member submits an
+//! organization server for review: it is stored `pending_review`, which no principal can see or
+//! reach, until an administrator of the organization approves it.
+
+use std::future::Future;
+
+use litellm_domain::authz::{Action, AdminResource, Decision, Role, RoleScope, Target, authorize};
+use litellm_domain::ids::{EventId, McpServerId, OrgId, UserId};
+use litellm_domain::mcp::server::{
+    ApprovalStatus, McpServerDef, ServerInvalid, ServerWriteContext, validate_server,
+};
+use litellm_ports::clock::IdGen;
+pub use litellm_ports::config::McpServerRow;
+use litellm_ports::idempotency::{IdempotencyKey, principal_id};
+use litellm_ports::mcp::{McpServerRepo, ServerRepoError};
+use litellm_ports::tenancy::Actor;
+
+use crate::admin::tenancy::audit_entry;
+pub use crate::agents::service::IdempotencyRequest;
+use crate::platform::{acting_user, allowed};
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ServerAdminError {
+    #[error("not permitted")]
+    Forbidden,
+    #[error("not found")]
+    NotFound,
+    #[error(transparent)]
+    Invalid(ServerInvalid),
+    #[error("a server with this name already exists")]
+    NameTaken,
+    #[error("another server already uses this short prefix")]
+    PrefixTaken,
+    #[error("the server changed since it was read")]
+    VersionConflict,
+    #[error("the server is not waiting for a decision")]
+    NotReviewable,
+    #[error("a stdio server cannot be submitted")]
+    StdioSubmission,
+    #[error("the idempotency key was used with a different request")]
+    IdempotencyMismatch,
+    #[error("a stdio server is not probed")]
+    NotTestable,
+    #[error("the server has no credential the administrator can use")]
+    PinRequiresCredential,
+    #[error("the request is too large")]
+    TooLarge,
+    #[error("the upstream check failed: {0}")]
+    ProbeFailed(&'static str),
+    #[error("the service is unavailable")]
+    Unavailable,
+}
+
+impl From<ServerRepoError> for ServerAdminError {
+    fn from(error: ServerRepoError) -> ServerAdminError {
+        match error {
+            ServerRepoError::NotFound => ServerAdminError::NotFound,
+            ServerRepoError::NameTaken => ServerAdminError::NameTaken,
+            ServerRepoError::PrefixTaken => ServerAdminError::PrefixTaken,
+            ServerRepoError::VersionConflict => ServerAdminError::VersionConflict,
+            ServerRepoError::NotReviewable => ServerAdminError::NotReviewable,
+            ServerRepoError::IdempotencyMismatch => ServerAdminError::IdempotencyMismatch,
+            ServerRepoError::Db(detail) => {
+                tracing::error!(event = "mcp_server_store_failed", %detail);
+                ServerAdminError::Unavailable
+            }
+        }
+    }
+}
+
+/// The idempotency key of `actor` for a request digest.
+pub(crate) fn idempotency_key(
+    actor: &Actor,
+    request: Option<IdempotencyRequest>,
+) -> Option<IdempotencyKey> {
+    request.map(|request| IdempotencyKey {
+        principal_id: principal_id(actor),
+        key: request.key,
+        request_sha256: request.request_sha256,
+    })
+}
+
+pub trait ServerFlows: Send + Sync + 'static {
+    /// The servers of one owner scope (`None` is the global scope).
+    fn list(
+        &self,
+        actor: &Actor,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<McpServerRow>, ServerAdminError>> + Send;
+
+    fn get(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+    ) -> impl Future<Output = Result<McpServerRow, ServerAdminError>> + Send;
+
+    /// Creates a server; a key that made a server before answers with that server's id.
+    fn create(
+        &self,
+        actor: &Actor,
+        def: McpServerDef,
+        idempotency: Option<IdempotencyRequest>,
+    ) -> impl Future<Output = Result<McpServerId, ServerAdminError>> + Send;
+
+    /// A member's proposal of an organization server; the result is `pending_review`.
+    fn submit(
+        &self,
+        actor: &Actor,
+        def: McpServerDef,
+        idempotency: Option<IdempotencyRequest>,
+    ) -> impl Future<Output = Result<McpServerId, ServerAdminError>> + Send;
+
+    /// Writes the mutable part of `def`; the owner, name, transport and specs of a server never
+    /// change.
+    fn update(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+        def: McpServerDef,
+        expected_version: u64,
+    ) -> impl Future<Output = Result<McpServerRow, ServerAdminError>> + Send;
+
+    fn delete(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+    ) -> impl Future<Output = Result<(), ServerAdminError>> + Send;
+
+    fn review(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+        approve: bool,
+        notes: Option<String>,
+    ) -> impl Future<Output = Result<McpServerRow, ServerAdminError>> + Send;
+}
+
+pub struct ServerService<R, G> {
+    repo: R,
+    ids: G,
+}
+
+impl<R: McpServerRepo, G: IdGen> ServerService<R, G> {
+    /// Whether `actor` may submit a server into `org` on their own behalf. A platform or organization
+    /// administrator is judged at the organization; a member (or team administrator) acts through a
+    /// team they hold a role in, and that team must belong to `org`: a team role says nothing about
+    /// another organization.
+    async fn may_submit(
+        &self,
+        actor: &Actor,
+        org: OrgId,
+        by: UserId,
+    ) -> Result<(), ServerAdminError> {
+        let judged = |team| {
+            let target = Target {
+                org: Some(org),
+                team,
+                owner_user: Some(by),
+                ..Target::default()
+            };
+            matches!(
+                authorize(&actor.subject, &Action::McpSubmit, &target),
+                Decision::Allow
+            )
+        };
+        if judged(None) {
+            return Ok(());
+        }
+        for grant in &actor.subject.grants {
+            let (Role::Member | Role::TeamAdmin, RoleScope::Team(team)) = (grant.role, grant.scope)
+            else {
+                continue;
+            };
+            if self.repo.team_org(team).await? == Some(org) && judged(Some(team)) {
+                return Ok(());
+            }
+        }
+        Err(ServerAdminError::Forbidden)
+    }
+
+    pub fn new(repo: R, ids: G) -> ServerService<R, G> {
+        ServerService { repo, ids }
+    }
+}
+
+pub(crate) fn check(
+    actor: &Actor,
+    action: Action,
+    owner: Option<OrgId>,
+) -> Result<(), ServerAdminError> {
+    if allowed(actor, action, owner) {
+        Ok(())
+    } else {
+        Err(ServerAdminError::Forbidden)
+    }
+}
+
+/// The write rules of a server definition as the actor's role sees them.
+pub(crate) fn validate(actor: &Actor, def: &McpServerDef) -> Result<(), ServerAdminError> {
+    let ctx = ServerWriteContext {
+        platform_admin: allowed(actor, Action::Write(AdminResource::McpServers), None),
+        credential: None,
+        login_idp_saml: false,
+    };
+    validate_server(def, &ctx).map_err(ServerAdminError::Invalid)
+}
+
+/// A row the actor may not read is as absent as one that does not exist.
+pub(crate) async fn visible<R: McpServerRepo>(
+    repo: &R,
+    actor: &Actor,
+    id: McpServerId,
+) -> Result<McpServerRow, ServerAdminError> {
+    let row = repo.get(id).await?.ok_or(ServerAdminError::NotFound)?;
+    allowed(
+        actor,
+        Action::Read(AdminResource::McpServers),
+        row.def.owner_org,
+    )
+    .then_some(row)
+    .ok_or(ServerAdminError::NotFound)
+}
+
+impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerService<R, G> {
+    async fn list(
+        &self,
+        actor: &Actor,
+        owner: Option<OrgId>,
+    ) -> Result<Vec<McpServerRow>, ServerAdminError> {
+        check(actor, Action::Read(AdminResource::McpServers), owner)?;
+        Ok(self.repo.list(owner).await?)
+    }
+
+    async fn get(&self, actor: &Actor, id: McpServerId) -> Result<McpServerRow, ServerAdminError> {
+        visible(&self.repo, actor, id).await
+    }
+
+    async fn create(
+        &self,
+        actor: &Actor,
+        mut def: McpServerDef,
+        idempotency: Option<IdempotencyRequest>,
+    ) -> Result<McpServerId, ServerAdminError> {
+        check(
+            actor,
+            Action::Write(AdminResource::McpServers),
+            def.owner_org,
+        )?;
+        let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
+        def.approval_status = ApprovalStatus::Active;
+        validate(actor, &def)?;
+        let id = McpServerId::new(self.ids.ulid());
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        let key = idempotency_key(actor, idempotency);
+        Ok(self
+            .repo
+            .create(&audit, id, &def, by, None, key.as_ref())
+            .await?)
+    }
+
+    async fn submit(
+        &self,
+        actor: &Actor,
+        mut def: McpServerDef,
+        idempotency: Option<IdempotencyRequest>,
+    ) -> Result<McpServerId, ServerAdminError> {
+        let Some(org) = def.owner_org else {
+            return Err(ServerAdminError::Forbidden);
+        };
+        let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
+        self.may_submit(actor, org, by).await?;
+        if def.transport == litellm_domain::mcp::server::UpstreamTransport::Stdio {
+            return Err(ServerAdminError::StdioSubmission);
+        }
+        def.approval_status = ApprovalStatus::PendingReview;
+        validate(actor, &def)?;
+        let id = McpServerId::new(self.ids.ulid());
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        let key = idempotency_key(actor, idempotency);
+        Ok(self
+            .repo
+            .create(&audit, id, &def, by, None, key.as_ref())
+            .await?)
+    }
+
+    async fn update(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+        def: McpServerDef,
+        expected_version: u64,
+    ) -> Result<McpServerRow, ServerAdminError> {
+        let current = visible(&self.repo, actor, id).await?;
+        check(
+            actor,
+            Action::Write(AdminResource::McpServers),
+            current.def.owner_org,
+        )?;
+        let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
+        let merged = McpServerDef {
+            alias: def.alias,
+            short_prefix: def.short_prefix,
+            url: def.url,
+            protocol: def.protocol,
+            auth: def.auth,
+            static_headers: def.static_headers,
+            forward_headers: def.forward_headers,
+            visibility: def.visibility,
+            network_exposure: def.network_exposure,
+            ..current.def
+        };
+        validate(actor, &merged)?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        Ok(self
+            .repo
+            .update(&audit, id, &merged, expected_version, by)
+            .await?)
+    }
+
+    async fn delete(&self, actor: &Actor, id: McpServerId) -> Result<(), ServerAdminError> {
+        let current = visible(&self.repo, actor, id).await?;
+        check(
+            actor,
+            Action::Write(AdminResource::McpServers),
+            current.def.owner_org,
+        )?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        Ok(self.repo.delete(&audit, id).await?)
+    }
+
+    async fn review(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+        approve: bool,
+        notes: Option<String>,
+    ) -> Result<McpServerRow, ServerAdminError> {
+        let current = visible(&self.repo, actor, id).await?;
+        check(actor, Action::McpReviewSubmission, current.def.owner_org)?;
+        let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        Ok(self
+            .repo
+            .review(&audit, id, by, approve, notes.as_deref())
+            .await?)
+    }
+}

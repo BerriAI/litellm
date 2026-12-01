@@ -78,6 +78,10 @@ pub struct UsageEvent {
     /// nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controls: Option<EventControls>,
+    /// The event was written by a ledger import after a point-in-time restore. Its `event_id` is
+    /// the original one, so a destination that deduplicates by event id drops the repeat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
 }
 
 /// The request-level logging controls that survive the policy and licence checks (§8.19.5,

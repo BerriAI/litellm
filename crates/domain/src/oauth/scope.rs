@@ -38,7 +38,7 @@ impl OAuthScope {
         }
     }
 
-    fn is_admin(&self) -> bool {
+    pub fn is_admin(&self) -> bool {
         matches!(self, OAuthScope::AdminRead | OAuthScope::AdminWrite)
     }
 }
@@ -87,6 +87,24 @@ pub fn minimize(
             ClientKind::Public => scope.is_admin(),
         };
         if !barred && user_allowed.contains(scope) && !granted.contains(scope) {
+            granted.push(scope.clone());
+        }
+    }
+    granted
+}
+
+/// What a command line client may hold: `mcp` and the two admin scopes, nothing else. Like
+/// [`minimize`] it only keeps requested scopes the user may hold, in request order and without
+/// repeats, and it never adds one. A token of this kind cannot reach inference: `litellm:llm` and
+/// the upstream scopes are not on the list.
+pub fn minimize_cli(requested: &[OAuthScope], user_allowed: &[OAuthScope]) -> Vec<OAuthScope> {
+    let mut granted: Vec<OAuthScope> = Vec::new();
+    for scope in requested {
+        let cli_scope = matches!(
+            scope,
+            OAuthScope::Mcp | OAuthScope::AdminRead | OAuthScope::AdminWrite
+        );
+        if cli_scope && user_allowed.contains(scope) && !granted.contains(scope) {
             granted.push(scope.clone());
         }
     }

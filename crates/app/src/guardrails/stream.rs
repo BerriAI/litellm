@@ -32,6 +32,7 @@ use super::view::{
     AssembledToolCall, ChunkText, GuardrailProtocolUnsupported, GuardrailView, require_view,
     tool_calls_input,
 };
+use crate::policy::pipeline::PipelinePlugin;
 
 /// The most choices, candidates or outputs one stream may carry text for.
 pub const MAX_LANES: usize = 64;
@@ -40,6 +41,10 @@ pub const UNKNOWN_CHUNK_REASON: &str =
     "the response stream carries content this guardrail cannot scan";
 const CANNOT_CARRY_REASON: &str = "a stream chunk could not carry the checked text";
 const LANES_REASON: &str = "the response stream carries more choices than a guardrail can follow";
+/// Why a stream that carries a tool call ends under a `post_call` pipeline: the pipeline reads text
+/// only, so it cannot check the call and the call must not pass unchecked.
+pub const PIPELINE_TOOL_REASON: &str =
+    "the response stream carries a tool call, which a post_call policy pipeline cannot inspect";
 
 /// One strategy for a group of guardrails mounted on the stream.
 pub enum StageSpec {
@@ -56,6 +61,9 @@ pub enum StageSpec {
         holdback_chars: u32,
         vault: PiiVault,
     },
+    /// Holds the whole message, up to the buffer limit, and runs a policy's `post_call` pipeline
+    /// over it before any of it is sent.
+    Pipeline { plugin: Arc<PipelinePlugin> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +192,7 @@ pub struct StreamGuard {
     plans: Vec<Plan>,
     checkers: Vec<Checker>,
     lanes: BTreeMap<u32, Lane>,
+    pipeline: bool,
     hold: Option<Hold>,
     degraded: BTreeSet<String>,
     results: Results,
@@ -265,6 +274,10 @@ impl Env {
                 }
                 Ok(Plan::Restore { keep, vault })
             }
+            StageSpec::Pipeline { plugin } => Ok(Plan::Pipeline {
+                plugin,
+                cap: self.limits.max_buffer,
+            }),
             StageSpec::Checked {
                 set,
                 policy,
@@ -317,6 +330,9 @@ impl StreamGuard {
             .into_iter()
             .map(|spec| env.plan(spec))
             .collect::<Result<Vec<Plan>, StreamGuardError>>()?;
+        let pipeline = plans
+            .iter()
+            .any(|plan| matches!(plan, Plan::Pipeline { .. }));
         let checkers: Vec<Checker> = plans.iter().filter_map(Plan::checker).cloned().collect();
         let overflow = checkers
             .iter()
@@ -336,6 +352,7 @@ impl StreamGuard {
             plans,
             checkers,
             lanes: BTreeMap::new(),
+            pipeline,
             hold: None,
             degraded: BTreeSet::new(),
             results: Results::default(),
@@ -425,6 +442,9 @@ impl StreamGuard {
 
     async fn step(&mut self, chunk: Bytes) -> Result<Vec<Bytes>, AbortCause> {
         let class = classify_chunk(self.protocol, &chunk);
+        if self.pipeline && matches!(class, ChunkClass::Tool { .. }) {
+            return Err(refused(PIPELINE_TOOL_REASON));
+        }
         let starts_hold = !self.checkers.is_empty()
             && matches!(&class, ChunkClass::Tool { fragments, .. }
                 if fragments.iter().any(|f| f.whole || !self.degraded.contains(&f.key)));
@@ -672,6 +692,17 @@ impl StreamGuard {
             return Ok(chunk);
         };
         let original = body.clone();
+        if self.pipeline {
+            let input = self.view.extract(
+                &body,
+                Direction::Response,
+                &ScanScope::default(),
+                self.model,
+            );
+            if !input.tool_calls.is_empty() {
+                return Err(refused(PIPELINE_TOOL_REASON));
+            }
+        }
         for checker in self.checkers.clone() {
             let input = self.view.extract(
                 &body,

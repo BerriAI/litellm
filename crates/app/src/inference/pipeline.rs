@@ -216,6 +216,15 @@ fn invalid(reason: &str) -> AppError {
     }
 }
 
+/// Whether a request offers the model tools or functions to call.
+fn offers_tools(request: &Value) -> bool {
+    ["tools", "functions"].iter().any(|key| {
+        request.get(key).is_some_and(|offered| {
+            !offered.is_null() && offered.as_array().is_none_or(|list| !list.is_empty())
+        })
+    })
+}
+
 pub(super) fn plugin_error(error: crate::plugins::PluginRejection) -> AppError {
     match error {
         crate::plugins::PluginRejection::Rejected { ref code, .. } if code == "plugin_aborted" => {
@@ -618,7 +627,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let input = self.estimate_input(&req).await;
         let value =
             serde_json::to_value(&req).map_err(|_| AppError::Internal("request encoding"))?;
-        let frozen = frozen_request::<E>(&req, &value, input);
+        // One instant per call: the bound resolves the cost adjustment there, the operation keeps
+        // it, and the settlement reads it back (§8.8).
+        let priced_at = svc.clock.now();
+        let frozen = frozen_request::<E>(&req, &value, input, priced_at);
         let Bound { bound, unboundable } = self.bound_over(
             &snapshot,
             &frozen,
@@ -635,7 +647,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 requested.group,
                 &value,
                 &guardrails,
-                (&snapshot, price, max_output),
+                (&snapshot, price, max_output, priced_at),
             )
             .await?;
         let frozen = Frozen {
@@ -784,9 +796,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .cloned()
             .collect();
         if E::stream(req)
-            && bindings
-                .iter()
-                .any(|binding| binding.requires_full_response)
+            && bindings.iter().any(|binding| {
+                binding.requires_full_response && !bound.buffers_response_for(binding.plugin.id())
+            })
         {
             return Err(invalid(
                 "a configured plugin needs the complete response, which a stream does not have",
@@ -808,6 +820,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             request: serde_json::to_value(&*req)
                 .map_err(|_| AppError::Internal("request encoding"))?,
         };
+        if E::stream(req) && bound.buffers_any_response() && offers_tools(&view.request) {
+            return Err(invalid(
+                "a streamed request cannot offer tools while a post_call policy pipeline checks the response, because the pipeline cannot inspect tool calls",
+            ));
+        }
         let before = view.request.clone();
         chain.pre_call(&mut view).await.map_err(plugin_error)?;
         if view.request != before {
@@ -826,6 +843,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }
             *req = changed;
         }
+        log_body(|log, body| log.set_bodies(Some(body), None), &view.request);
         Ok((chain, view))
     }
 
@@ -893,7 +911,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         row: &DeploymentRow,
         captured: Option<&str>,
     ) -> Result<UpperBound, Unboundable> {
-        if let Some(own) = E::own_bound(snapshot, frozen, row, price, self.svc.clock.now()) {
+        if let Some(own) = E::own_bound(snapshot, frozen, row, price, frozen.priced_at) {
             return own;
         }
         let unregistered = Unboundable {
@@ -1006,7 +1024,13 @@ pub(crate) fn check_wildcard(
     }
     let priced = group_deployments(snapshot, p, row.id)
         .iter()
-        .any(|deployment| prices_capture(snapshot.catalog.as_deref(), deployment, captured));
+        .any(|deployment| {
+            prices_capture(
+                snapshot.catalog_for(deployment.owner_org),
+                deployment,
+                captured,
+            )
+        });
     if priced {
         Ok(())
     } else {
@@ -1070,6 +1094,7 @@ pub(super) fn frozen_request<E: CallEndpoint>(
     req: &E::Req,
     value: &Value,
     input: u64,
+    priced_at: jiff::Timestamp,
 ) -> FrozenRequest {
     let images = count_images(value);
     FrozenRequest {
@@ -1084,6 +1109,7 @@ pub(super) fn frozen_request<E: CallEndpoint>(
             .and_then(|tools| serde_json::to_vec(tools).ok())
             .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
         streaming: E::stream(req),
+        priced_at,
     }
 }
 
@@ -1209,6 +1235,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
                 bound,
+                priced_at: f.frozen.priced_at,
             }],
         }
     }
@@ -1478,11 +1505,17 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         ticket: &mut Ticket,
         attempt: u16,
     ) -> Result<E::Resp, AppError> {
-        if f.chain.is_empty() {
-            return Ok(response);
+        let checked = if f.chain.is_empty() {
+            Ok(response)
+        } else {
+            let checked = self.check_response(f, response).await;
+            self.record_plugin_settlements(f, ticket, attempt);
+            checked
+        };
+        // What a guardrail let through is what the log may keep; a refused response is never kept.
+        if let Ok(response) = &checked {
+            log_body(|log, body| log.set_bodies(None, Some(body)), response);
         }
-        let checked = self.check_response(f, response).await;
-        self.record_plugin_settlements(f, ticket, attempt);
         checked
     }
 
@@ -1751,4 +1784,21 @@ fn failed_close(error: &AppError) -> Close {
         code: code.to_owned(),
         message: error.client_message(),
     }
+}
+
+/// Hands the request log the body as the guardrail stage left it (masked when a guardrail masked
+/// it), only when the request's retention policy keeps bodies: nothing is serialized otherwise.
+fn log_body(
+    set: impl FnOnce(&crate::request_log::RequestLogContext, bytes::Bytes),
+    body: &impl serde::Serialize,
+) {
+    crate::request_log::RequestLogContext::with_current(|log| {
+        if !log.wants_bodies() {
+            return;
+        }
+        match serde_json::to_vec(body) {
+            Ok(bytes) => set(log, bytes::Bytes::from(bytes)),
+            Err(error) => tracing::warn!(event = "request_log_body_not_encoded", %error),
+        }
+    });
 }

@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use ::xtask::gen_integrations::{GUARDRAIL_MANIFEST, Owner, parse_manifest};
+use litellm_domain::guardrails::{RETIRED_DRIVERS, retired_driver};
 use litellm_test_suite::workspace_root;
 use serde::Deserialize;
 
@@ -85,6 +86,8 @@ const REPLACED: [(&str, &str); 1] = [("custom_code", "cel_rule")];
 #[derive(Debug, Deserialize)]
 struct Entry {
     id: String,
+    disposition: String,
+    replacement: Option<String>,
     reason: String,
     source: String,
     date: String,
@@ -185,5 +188,74 @@ fn the_entries_the_mcp_pipeline_owns_are_registered_without_a_p8_driver() {
             .unwrap_or_else(|| panic!("{id} is not in the manifest"));
         assert_eq!(entry.owner, Owner::P7, "{id}");
         assert!(entry.crate_name.is_none() && entry.driver.is_none(), "{id}");
+    }
+}
+
+#[test]
+fn a_retired_name_is_refused_with_the_code_that_names_its_replacement() {
+    let retired: Vec<_> = not_implemented()
+        .not_implemented
+        .into_iter()
+        .filter(|e| e.disposition == "retired")
+        .collect();
+    assert_eq!(retired.len(), RETIRED_DRIVERS.len());
+    let registered = manifest_names();
+    for entry in &retired {
+        let known = retired_driver(&entry.id)
+            .unwrap_or_else(|| panic!("{} is retired in the file but not in the domain", entry.id));
+        assert_eq!(
+            known.replacement,
+            entry.replacement.as_deref(),
+            "{}",
+            entry.id
+        );
+        let replacement = known.replacement.expect("a retired name has a replacement");
+        assert!(registered.contains(replacement), "{replacement}");
+        assert_eq!(known.code, format!("driver_retired_use_{replacement}"));
+        assert!(
+            !registered.contains(&entry.id),
+            "{} is still registered",
+            entry.id
+        );
+    }
+    assert!(retired_driver("aim").is_none());
+}
+
+#[test]
+fn every_name_without_a_driver_is_retired_or_blocked() {
+    for entry in not_implemented().not_implemented {
+        assert!(
+            ["retired", "blocked"].contains(&entry.disposition.as_str()),
+            "{}: {}",
+            entry.id,
+            entry.disposition
+        );
+        assert_eq!(
+            entry.replacement.is_some(),
+            entry.disposition == "retired",
+            "a retired name names its replacement: {}",
+            entry.id
+        );
+    }
+}
+
+#[test]
+fn the_names_that_gained_a_driver_are_registered_and_no_longer_listed() {
+    let registered = manifest_names();
+    let listed: BTreeSet<String> = not_implemented()
+        .not_implemented
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    for name in [
+        "javelin",
+        "aim",
+        "cato_networks",
+        "llm_shield_proxy",
+        "pangea",
+        "crowdstrike_aidr",
+    ] {
+        assert!(registered.contains(name), "{name}");
+        assert!(!listed.contains(name), "{name}");
     }
 }

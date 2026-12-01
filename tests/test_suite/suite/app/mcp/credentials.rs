@@ -5,10 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use litellm_app::mcp::credentials::{
-    CredError, CredentialConfig, ServerCredentials, SetupLinks, TokenOutcome,
-    UserCredentialService,
+    CredError, CredentialConfig, ServerCredentials, SetupLinks, TokenOutcome, UserCredentialService,
 };
-use litellm_domain::ids::{McpServerId, OrgId, UserId};
+use litellm_domain::ids::{EventId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::auth::{DcrMode, DiscoveryMode, StaticScheme, UpstreamAuth};
 use litellm_domain::mcp::variable::{McpVariable, Resolved, VarScope};
 use litellm_ports::mcp::{
@@ -17,6 +16,7 @@ use litellm_ports::mcp::{
     UserCredentialError, UserCredentialKind, UserCredentialMeta, UserOAuth, UserOAuthError,
     UserVariableStore,
 };
+use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_test_suite::spans::set_thread_default;
 use litellm_util::secret::SecretValue;
 use tokio::sync::Notify;
@@ -46,10 +46,19 @@ impl UpstreamCredentialStore for MemCreds {
         server: McpServerId,
         kind: UserCredentialKind,
     ) -> Result<Option<StoredUserCredential>, UserCredentialError> {
-        Ok(self.0.lock().unwrap().get(&(user, server, kind.name())).cloned())
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .get(&(user, server, kind.name()))
+            .cloned())
     }
 
-    async fn put(&self, credential: &NewUserCredential) -> Result<u64, UserCredentialError> {
+    async fn put(
+        &self,
+        credential: &NewUserCredential,
+        _: &AuditEntry,
+    ) -> Result<u64, UserCredentialError> {
         let key = (credential.user, credential.server, credential.kind.name());
         let mut rows = self.0.lock().unwrap();
         let version = rows.get(&key).map_or(1, |row| row.version + 1);
@@ -85,6 +94,7 @@ impl UpstreamCredentialStore for MemCreds {
         user: UserId,
         server: McpServerId,
         kind: UserCredentialKind,
+        _: &AuditEntry,
     ) -> Result<bool, UserCredentialError> {
         Ok(self
             .0
@@ -161,6 +171,7 @@ impl UserVariableStore for MemVars {
         _: OrgId,
         server: McpServerId,
         values: &Resolved,
+        _: &AuditEntry,
     ) -> Result<u64, UserCredentialError> {
         let mut rows = self.rows.lock().unwrap();
         let version = rows.get(&(user, server)).map_or(1, |row| row.version + 1);
@@ -174,7 +185,12 @@ impl UserVariableStore for MemVars {
         Ok(version)
     }
 
-    async fn delete(&self, user: UserId, server: McpServerId) -> Result<bool, UserCredentialError> {
+    async fn delete(
+        &self,
+        user: UserId,
+        server: McpServerId,
+        _: &AuditEntry,
+    ) -> Result<bool, UserCredentialError> {
         Ok(self.rows.lock().unwrap().remove(&(user, server)).is_some())
     }
 }
@@ -300,7 +316,11 @@ impl Rig {
             &self.oauth,
             &self.bus,
         ));
-        self.bus.subscribers.lock().unwrap().push(Arc::clone(&other));
+        self.bus
+            .subscribers
+            .lock()
+            .unwrap()
+            .push(Arc::clone(&other));
         other
     }
 }
@@ -322,6 +342,14 @@ fn resolved(values: &[(&str, &str)]) -> Resolved {
         .iter()
         .map(|(name, value)| ((*name).to_owned(), SecretValue::new((*value).to_owned())))
         .collect()
+}
+
+fn audit() -> AuditEntry {
+    AuditEntry {
+        id: EventId::new(Ulid::new()),
+        actor_kind: AuditActorKind::User,
+        actor_id: "credential-test".to_owned(),
+    }
 }
 
 fn var(name: &str, scope: VarScope) -> McpVariable {
@@ -384,7 +412,12 @@ async fn byok_missing_returns_setup_required_without_dispatch() {
     assert_eq!(rig.oauth.calls.load(Ordering::SeqCst), 0);
 
     rig.service
-        .store_byok(&alice, &server, SecretValue::new("key-1".to_owned()))
+        .store_byok(
+            &alice,
+            &server,
+            SecretValue::new("key-1".to_owned()),
+            &audit(),
+        )
         .await
         .unwrap();
     let TokenOutcome::Token(token) = rig.service.get_token(&alice, &server).await.unwrap() else {
@@ -404,7 +437,12 @@ async fn unreadable_byok_row_asks_for_setup_again() {
     let (alice, id, auth, global) = (user(), server_id(), byok(), Resolved::new());
     let server = spec(id, &auth, &[], &global);
     rig.service
-        .store_byok(&alice, &server, SecretValue::new("key".to_owned()))
+        .store_byok(
+            &alice,
+            &server,
+            SecretValue::new("key".to_owned()),
+            &audit(),
+        )
         .await
         .unwrap();
     rig.creds.corrupt();
@@ -422,14 +460,21 @@ async fn byok_is_only_accepted_for_byok_servers_and_sane_keys() {
     let key = |text: &str| SecretValue::new(text.to_owned());
     assert_eq!(
         rig.service
-            .store_byok(&alice, &spec(server_id(), &static_auth, &[], &global), key("k"))
+            .store_byok(
+                &alice,
+                &spec(server_id(), &static_auth, &[], &global),
+                key("k"),
+                &audit()
+            )
             .await,
         Err(CredError::NotByok)
     );
     let server = spec(server_id(), &byok_auth, &[], &global);
     for bad in ["", "line\nbreak", &"k".repeat(9000)] {
         assert_eq!(
-            rig.service.store_byok(&alice, &server, key(bad)).await,
+            rig.service
+                .store_byok(&alice, &server, key(bad), &audit())
+                .await,
             Err(CredError::InvalidKey)
         );
     }
@@ -456,8 +501,14 @@ async fn oauth_server_outcomes_map_to_challenge_token_or_error() {
     assert_eq!(token.expose(), "upstream-token");
 
     for (failure, expected) in [
-        (UserOAuthError::PrincipalMismatch, CredError::PrincipalMismatch),
-        (UserOAuthError::IdentityUnverified, CredError::IdentityUnverified),
+        (
+            UserOAuthError::PrincipalMismatch,
+            CredError::PrincipalMismatch,
+        ),
+        (
+            UserOAuthError::IdentityUnverified,
+            CredError::IdentityUnverified,
+        ),
         (UserOAuthError::Unavailable, CredError::Unavailable),
     ] {
         rig.oauth.answer(Err(failure));
@@ -502,19 +553,37 @@ async fn user_variable_missing_lists_names_and_setup_url() {
     assert_eq!(query(&setup_url)["server"], id.to_string());
     assert_eq!(setup_url.path(), "/base/connect");
 
-    let status = rig.service.variable_status(&alice, &[server]).await.unwrap();
+    let status = rig
+        .service
+        .variable_status(&alice, &[server])
+        .await
+        .unwrap();
     assert_eq!(status.len(), 1);
-    assert_eq!((status[0].server, status[0].names.clone()), (id, vec!["TENANT".to_owned()]));
+    assert_eq!(
+        (status[0].server, status[0].names.clone()),
+        (id, vec!["TENANT".to_owned()])
+    );
 
     rig.service
-        .store_variables(&alice, &server, resolved(&[("TEAM", "red"), ("TENANT", "t1")]))
+        .store_variables(
+            &alice,
+            &server,
+            resolved(&[("TEAM", "red"), ("TENANT", "t1")]),
+            &audit(),
+        )
         .await
         .unwrap();
     assert!(matches!(
         rig.service.get_token(&alice, &server).await.unwrap(),
         TokenOutcome::NoUserCredential
     ));
-    assert!(rig.service.variable_status(&alice, &[server]).await.unwrap().is_empty());
+    assert!(
+        rig.service
+            .variable_status(&alice, &[server])
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -540,7 +609,11 @@ async fn global_variable_overrides_user_value() {
     let server = spec(id, &auth, &declared, &global);
     rig.vars
         .seed(alice.id, id, &[("TEAM", "mine"), ("REGION", "eu")]);
-    let values = rig.service.resolve_variables(&alice, &server).await.unwrap();
+    let values = rig
+        .service
+        .resolve_variables(&alice, &server)
+        .await
+        .unwrap();
     assert_eq!(values["TEAM"].expose(), "admin");
     assert_eq!(values["REGION"].expose(), "eu");
 }
@@ -556,7 +629,11 @@ async fn only_currently_declared_user_variables_are_used() {
         id,
         &[("TEAM", "red"), ("REGION", "mine"), ("RETIRED", "x")],
     );
-    let values = rig.service.resolve_variables(&alice, &server).await.unwrap();
+    let values = rig
+        .service
+        .resolve_variables(&alice, &server)
+        .await
+        .unwrap();
     assert_eq!(values.keys().collect::<Vec<_>>(), ["TEAM"]);
 }
 
@@ -569,7 +646,12 @@ async fn variables_are_replaced_whole_and_undeclared_names_are_refused() {
     for undeclared in ["REGION", "OTHER"] {
         assert_eq!(
             rig.service
-                .store_variables(&alice, &server, resolved(&[("TEAM", "a"), (undeclared, "b")]))
+                .store_variables(
+                    &alice,
+                    &server,
+                    resolved(&[("TEAM", "a"), (undeclared, "b")]),
+                    &audit()
+                )
                 .await,
             Err(CredError::UndeclaredVariable(undeclared.to_owned()))
         );
@@ -577,15 +659,21 @@ async fn variables_are_replaced_whole_and_undeclared_names_are_refused() {
     assert!(rig.vars.rows.lock().unwrap().is_empty());
 
     rig.service
-        .store_variables(&alice, &server, resolved(&[("TEAM", "a")]))
+        .store_variables(&alice, &server, resolved(&[("TEAM", "a")]), &audit())
         .await
         .unwrap();
     rig.service
-        .store_variables(&alice, &server, resolved(&[("TEAM", "")]))
+        .store_variables(&alice, &server, resolved(&[("TEAM", "")]), &audit())
         .await
         .unwrap();
     assert!(rig.vars.rows.lock().unwrap().is_empty());
-    assert!(rig.service.resolve_variables(&alice, &server).await.unwrap().is_empty());
+    assert!(
+        rig.service
+            .resolve_variables(&alice, &server)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -596,16 +684,22 @@ async fn user_variable_cache_is_evicted_on_write_via_revision() {
     let declared = [var("TEAM", VarScope::User)];
     let server = spec(id, &auth, &declared, &global);
     rig.vars.seed(alice.id, id, &[("TEAM", "red")]);
-    assert_eq!(other.resolve_variables(&alice, &server).await.unwrap()["TEAM"].expose(), "red");
+    assert_eq!(
+        other.resolve_variables(&alice, &server).await.unwrap()["TEAM"].expose(),
+        "red"
+    );
     let reads = rig.vars.reads.load(Ordering::SeqCst);
     other.resolve_variables(&alice, &server).await.unwrap();
     assert_eq!(rig.vars.reads.load(Ordering::SeqCst), reads);
 
     rig.service
-        .store_variables(&alice, &server, resolved(&[("TEAM", "blue")]))
+        .store_variables(&alice, &server, resolved(&[("TEAM", "blue")]), &audit())
         .await
         .unwrap();
-    assert_eq!(other.resolve_variables(&alice, &server).await.unwrap()["TEAM"].expose(), "blue");
+    assert_eq!(
+        other.resolve_variables(&alice, &server).await.unwrap()["TEAM"].expose(),
+        "blue"
+    );
 }
 
 #[tokio::test]
@@ -628,12 +722,15 @@ async fn a_read_overtaken_by_a_write_does_not_leave_the_old_value_cached() {
     };
     gate.reached.notified().await;
     rig.service
-        .store_variables(&alice, &server, resolved(&[("TEAM", "blue")]))
+        .store_variables(&alice, &server, resolved(&[("TEAM", "blue")]), &audit())
         .await
         .unwrap();
     gate.release.notify_one();
     reader.await.unwrap();
-    assert_eq!(other.resolve_variables(&alice, &server).await.unwrap()["TEAM"].expose(), "blue");
+    assert_eq!(
+        other.resolve_variables(&alice, &server).await.unwrap()["TEAM"].expose(),
+        "blue"
+    );
 }
 
 #[tokio::test]
@@ -645,15 +742,23 @@ async fn credential_write_revokes_redis_token_cache() {
     let byok_server = spec(id, &byok_auth, &[], &global);
     let var_server = spec(id, &none, &declared, &global);
     rig.service
-        .store_byok(&alice, &byok_server, SecretValue::new("k".to_owned()))
+        .store_byok(
+            &alice,
+            &byok_server,
+            SecretValue::new("k".to_owned()),
+            &audit(),
+        )
         .await
         .unwrap();
     rig.service
-        .store_variables(&alice, &var_server, resolved(&[("TEAM", "a")]))
+        .store_variables(&alice, &var_server, resolved(&[("TEAM", "a")]), &audit())
         .await
         .unwrap();
-    rig.service.clear_variables(&alice, id).await.unwrap();
-    rig.service.revoke(&alice, id).await.unwrap();
+    rig.service
+        .clear_variables(&alice, id, &audit())
+        .await
+        .unwrap();
+    rig.service.revoke(&alice, id, &audit).await.unwrap();
     assert_eq!(rig.bus.published(), vec![(alice.id, id); 4]);
     assert_eq!(rig.creds.rows(), 0);
 }
@@ -664,15 +769,18 @@ async fn failed_invalidation_is_reported_even_though_the_row_is_gone() {
     let (alice, id, auth, global) = (user(), server_id(), byok(), Resolved::new());
     let server = spec(id, &auth, &[], &global);
     rig.service
-        .store_byok(&alice, &server, SecretValue::new("k".to_owned()))
+        .store_byok(&alice, &server, SecretValue::new("k".to_owned()), &audit())
         .await
         .unwrap();
     rig.bus.break_channel();
-    assert_eq!(rig.service.revoke(&alice, id).await, Err(CredError::Unavailable));
+    assert_eq!(
+        rig.service.revoke(&alice, id, &audit).await,
+        Err(CredError::Unavailable)
+    );
     assert_eq!(rig.creds.rows(), 0);
     assert_eq!(
         rig.service
-            .store_byok(&alice, &server, SecretValue::new("k2".to_owned()))
+            .store_byok(&alice, &server, SecretValue::new("k2".to_owned()), &audit())
             .await,
         Err(CredError::Unavailable)
     );
@@ -717,19 +825,28 @@ async fn byok_key_is_never_returned_logged_or_in_debug() {
     let (key, value) = ("byok-secret-7f3a", "variable-secret-91cd");
     rig.vars.seed(alice.id, id, &[("TEAM", value)]);
     rig.service
-        .store_byok(&alice, &server, SecretValue::new(key.to_owned()))
+        .store_byok(&alice, &server, SecretValue::new(key.to_owned()), &audit())
         .await
         .unwrap();
     let outcome = rig.service.get_token(&alice, &server).await.unwrap();
-    let values = rig.service.resolve_variables(&alice, &server).await.unwrap();
+    let values = rig
+        .service
+        .resolve_variables(&alice, &server)
+        .await
+        .unwrap();
     let invalid = rig
         .service
-        .store_byok(&alice, &server, SecretValue::new(format!("{key}\n")))
+        .store_byok(
+            &alice,
+            &server,
+            SecretValue::new(format!("{key}\n")),
+            &audit(),
+        )
         .await
         .unwrap_err();
     let undeclared = rig
         .service
-        .store_variables(&alice, &server, resolved(&[("OTHER", value)]))
+        .store_variables(&alice, &server, resolved(&[("OTHER", value)]), &audit())
         .await
         .unwrap_err();
     let rendered = [
@@ -771,8 +888,9 @@ mod sso {
     use litellm_ports::identity::IdpTokens;
     use litellm_ports::mcp::{
         AssertionRenewer, CredentialUser, CredentialUsers, IdJagDirectory, LockHolder,
-        LoginCapture, LoginCaptureSink, LoginIdpKinds, RenewError, SsoAssertion, SsoAssertionStore, StoredSsoAssertion, TOKEN_TYPE_ID_TOKEN, TOKEN_TYPE_REFRESH_TOKEN,
-        TokenLock, TokenLockError, UserCredentialError,
+        LoginCapture, LoginCaptureSink, LoginIdpKinds, RenewError, SsoAssertion, SsoAssertionStore,
+        StoredSsoAssertion, TOKEN_TYPE_ID_TOKEN, TOKEN_TYPE_REFRESH_TOKEN, TokenLock,
+        TokenLockError, UserCredentialError,
     };
     use litellm_util::secret::SecretValue;
     use ulid::Ulid;
@@ -871,7 +989,10 @@ mod sso {
             tokio::time::sleep(Duration::from_millis(60)).await;
             match *self.mode.lock().unwrap() {
                 Renewal::Renews { rotates } => Ok(SsoAssertion {
-                    subject_token: SecretValue::new(format!("renewed-{call}-{}", refresh_token.expose())),
+                    subject_token: SecretValue::new(format!(
+                        "renewed-{call}-{}",
+                        refresh_token.expose()
+                    )),
                     refresh_token: rotates.then(|| SecretValue::new(format!("refresh-{call}"))),
                     expires_at: self.clock.now() + Duration::from_secs(3600),
                 }),
@@ -976,7 +1097,12 @@ mod sso {
     }
 
     impl Env {
-        fn assertion(&self, token: &str, refresh: Option<&str>, lifetime: Duration) -> SsoAssertion {
+        fn assertion(
+            &self,
+            token: &str,
+            refresh: Option<&str>,
+            lifetime: Duration,
+        ) -> SsoAssertion {
             SsoAssertion {
                 subject_token: SecretValue::new(token),
                 refresh_token: refresh.map(SecretValue::new),
@@ -987,7 +1113,11 @@ mod sso {
         async fn keep(&self, token: &str, refresh: Option<&str>, lifetime: Duration) {
             let stored = self
                 .assertions
-                .store(&self.user, self.idp, self.assertion(token, refresh, lifetime))
+                .store(
+                    &self.user,
+                    self.idp,
+                    self.assertion(token, refresh, lifetime),
+                )
                 .await
                 .unwrap();
             assert_eq!(stored, StoreOutcome::Stored);
@@ -1081,11 +1211,7 @@ mod sso {
         let gate = gate(decision);
         (
             gate.clone(),
-            SubjectService::new(
-                gate,
-                Arc::clone(&env.assertions),
-                Arc::new(SamlIdps(saml)),
-            ),
+            SubjectService::new(gate, Arc::clone(&env.assertions), Arc::new(SamlIdps(saml))),
         )
     }
 
@@ -1115,7 +1241,8 @@ mod sso {
     #[tokio::test]
     async fn sso_assertion_belongs_to_the_logged_in_user_only() {
         let env = env(true);
-        env.keep("alice-token", None, Duration::from_secs(600)).await;
+        env.keep("alice-token", None, Duration::from_secs(600))
+            .await;
         let stranger = UserId::new(Ulid::new());
         assert_eq!(
             env.assertions.get(stranger, env.idp).await.unwrap_err(),
@@ -1123,7 +1250,10 @@ mod sso {
         );
         let other_idp = IdentityProviderId::new(Ulid::new());
         assert_eq!(
-            env.assertions.get(env.user.id, other_idp).await.unwrap_err(),
+            env.assertions
+                .get(env.user.id, other_idp)
+                .await
+                .unwrap_err(),
             AssertionError::Missing
         );
         assert!(env.assertions.get(env.user.id, env.idp).await.is_ok());
@@ -1132,20 +1262,33 @@ mod sso {
     #[tokio::test]
     async fn expired_assertion_is_renewed_lazily_with_single_flight() {
         let env = env(true);
-        env.keep("old", Some("refresh-0"), Duration::from_secs(30)).await;
+        env.keep("old", Some("refresh-0"), Duration::from_secs(30))
+            .await;
 
         let reads = join_all((0..8).map(|_| env.assertions.get(env.user.id, env.idp))).await;
-        assert_eq!(env.renewer.calls.load(Ordering::SeqCst), 1, "one renewal for eight callers");
+        assert_eq!(
+            env.renewer.calls.load(Ordering::SeqCst),
+            1,
+            "one renewal for eight callers"
+        );
         for read in reads {
             assert_eq!(read.unwrap().subject_token.expose(), "renewed-1-refresh-0");
         }
         env.assertions.get(env.user.id, env.idp).await.unwrap();
-        assert_eq!(env.renewer.calls.load(Ordering::SeqCst), 1, "a fresh assertion is not renewed");
+        assert_eq!(
+            env.renewer.calls.load(Ordering::SeqCst),
+            1,
+            "a fresh assertion is not renewed"
+        );
 
         *env.renewer.mode.lock().unwrap() = Renewal::Renews { rotates: false };
         env.clock.advance(Duration::from_secs(3600));
         let kept = env.assertions.get(env.user.id, env.idp).await.unwrap();
-        assert_eq!(kept.refresh_token.unwrap().expose(), "refresh-1", "the old refresh token is kept when none is returned");
+        assert_eq!(
+            kept.refresh_token.unwrap().expose(),
+            "refresh-1",
+            "the old refresh token is kept when none is returned"
+        );
     }
 
     #[tokio::test]
@@ -1163,7 +1306,8 @@ mod sso {
         );
         assert_eq!(env.renewer.calls.load(Ordering::SeqCst), 0);
 
-        env.keep("with-refresh", Some("r"), Duration::from_secs(30)).await;
+        env.keep("with-refresh", Some("r"), Duration::from_secs(30))
+            .await;
         *env.renewer.mode.lock().unwrap() = Renewal::Unavailable;
         assert!(
             env.assertions.get(env.user.id, env.idp).await.is_ok(),
@@ -1181,7 +1325,11 @@ mod sso {
             env.assertions.get(env.user.id, env.idp).await.unwrap_err(),
             AssertionError::Missing
         );
-        assert_eq!(env.store.rows(), 0, "a refused refresh token deletes the row");
+        assert_eq!(
+            env.store.rows(),
+            0,
+            "a refused refresh token deletes the row"
+        );
     }
 
     #[tokio::test]
@@ -1190,35 +1338,53 @@ mod sso {
         let (_, service) = service(&env, RuntimeDecision::Allowed);
         let exchange = server(exchange_auth());
         assert_eq!(
-            service.subject(&req(env.user.id, &exchange, Some(env.idp), None)).await.unwrap_err(),
+            service
+                .subject(&req(env.user.id, &exchange, Some(env.idp), None))
+                .await
+                .unwrap_err(),
             SubjectError::MissingSubject
         );
         let idjag_downstream = server(idjag_auth(SubjectSource::DownstreamToken));
         assert_eq!(
-            service.subject(&req(env.user.id, &idjag_downstream, Some(env.idp), None)).await.unwrap_err(),
+            service
+                .subject(&req(env.user.id, &idjag_downstream, Some(env.idp), None))
+                .await
+                .unwrap_err(),
             SubjectError::MissingSubject
         );
         let idjag_stored = server(idjag_auth(SubjectSource::StoredAssertion));
         assert_eq!(
-            service.subject(&req(env.user.id, &idjag_stored, None, None)).await.unwrap_err(),
+            service
+                .subject(&req(env.user.id, &idjag_stored, None, None))
+                .await
+                .unwrap_err(),
             SubjectError::NoLoginProvider,
             "no identity provider, no stored assertion to look for"
         );
         env.keep("login", None, Duration::from_secs(600)).await;
         let idjag_refresh = server(idjag_auth(SubjectSource::RefreshToken));
         assert_eq!(
-            service.subject(&req(env.user.id, &idjag_refresh, Some(env.idp), None)).await.unwrap_err(),
+            service
+                .subject(&req(env.user.id, &idjag_refresh, Some(env.idp), None))
+                .await
+                .unwrap_err(),
             SubjectError::MissingSubject,
             "the stored assertion has no refresh token to present"
         );
 
         env.store.down.store(true, Ordering::SeqCst);
         assert_eq!(
-            service.subject(&req(env.user.id, &idjag_stored, Some(env.idp), None)).await.unwrap_err(),
+            service
+                .subject(&req(env.user.id, &idjag_stored, Some(env.idp), None))
+                .await
+                .unwrap_err(),
             SubjectError::Unavailable
         );
         assert_eq!(
-            service.subject(&req(env.user.id, &exchange, Some(env.idp), None)).await.unwrap_err(),
+            service
+                .subject(&req(env.user.id, &exchange, Some(env.idp), None))
+                .await
+                .unwrap_err(),
             SubjectError::Unavailable
         );
         let token = SecretValue::new("downstream-idp-token");
@@ -1226,14 +1392,22 @@ mod sso {
             .subject(&req(env.user.id, &exchange, Some(env.idp), Some(&token)))
             .await
             .unwrap();
-        assert_eq!(given.value.expose(), "downstream-idp-token", "a presented token needs no store");
+        assert_eq!(
+            given.value.expose(),
+            "downstream-idp-token",
+            "a presented token needs no store"
+        );
     }
 
     #[tokio::test]
     async fn subject_source_decides_the_token_and_its_type() {
         let env = env(true);
-        env.keep("login-id-token", Some("login-refresh"), Duration::from_secs(600))
-            .await;
+        env.keep(
+            "login-id-token",
+            Some("login-refresh"),
+            Duration::from_secs(600),
+        )
+        .await;
         let (_, service) = service(&env, RuntimeDecision::Allowed);
         let downstream = SecretValue::new("presented");
         let ask = |auth: UpstreamAuth, downstream: Option<&SecretValue>| {
@@ -1261,25 +1435,47 @@ mod sso {
         );
         let stored_exchange = ask(exchange_auth(), None).await;
         assert_eq!(
-            (stored_exchange.value.expose(), stored_exchange.token_type.as_str()),
+            (
+                stored_exchange.value.expose(),
+                stored_exchange.token_type.as_str()
+            ),
             ("login-id-token", TOKEN_TYPE_ID_TOKEN)
         );
         let by_source = [
-            (SubjectSource::DownstreamToken, "presented", TOKEN_TYPE_ID_TOKEN),
-            (SubjectSource::StoredAssertion, "login-id-token", TOKEN_TYPE_ID_TOKEN),
-            (SubjectSource::RefreshToken, "login-refresh", TOKEN_TYPE_REFRESH_TOKEN),
+            (
+                SubjectSource::DownstreamToken,
+                "presented",
+                TOKEN_TYPE_ID_TOKEN,
+            ),
+            (
+                SubjectSource::StoredAssertion,
+                "login-id-token",
+                TOKEN_TYPE_ID_TOKEN,
+            ),
+            (
+                SubjectSource::RefreshToken,
+                "login-refresh",
+                TOKEN_TYPE_REFRESH_TOKEN,
+            ),
         ];
         for (source, value, token_type) in by_source {
             let subject = ask(idjag_auth(source), Some(&downstream)).await;
-            assert_eq!((subject.value.expose(), subject.token_type.as_str()), (value, token_type));
+            assert_eq!(
+                (subject.value.expose(), subject.token_type.as_str()),
+                (value, token_type)
+            );
         }
     }
 
     #[tokio::test]
     async fn a_saml_login_never_presents_a_refresh_token_and_the_store_is_not_asked() {
         let env = env(true);
-        env.keep("login-id-token", Some("login-refresh"), Duration::from_secs(600))
-            .await;
+        env.keep(
+            "login-id-token",
+            Some("login-refresh"),
+            Duration::from_secs(600),
+        )
+        .await;
         let (_, saml_service) = service_with_saml(&env, RuntimeDecision::Allowed, vec![env.idp]);
         let ask = |source: SubjectSource| {
             let server = server(idjag_auth(source));
@@ -1340,9 +1536,16 @@ mod sso {
                     })
                     .await;
                 assert_eq!(outcome.unwrap_err(), SubjectError::LicenseRequired);
-                assert_eq!(service.ensure_licensed(id, &server), Err(SubjectError::LicenseRequired));
+                assert_eq!(
+                    service.ensure_licensed(id, &server),
+                    Err(SubjectError::LicenseRequired)
+                );
             }
-            assert_eq!(env.store.reads.load(Ordering::SeqCst), reads, "no credential is looked up");
+            assert_eq!(
+                env.store.reads.load(Ordering::SeqCst),
+                reads,
+                "no credential is looked up"
+            );
             let asked = gate.asked.lock().unwrap().clone();
             assert!(asked.iter().all(|(feature, scope)| {
                 *feature == FeatureId::McpIdpTokenExchange && scope.starts_with("mcp_server:")
@@ -1361,9 +1564,15 @@ mod sso {
         ] {
             assert_eq!(service.ensure_licensed(id, &server(auth)), Ok(()));
         }
-        assert!(gate.asked.lock().unwrap().is_empty(), "other servers never consult the gate");
+        assert!(
+            gate.asked.lock().unwrap().is_empty(),
+            "other servers never consult the gate"
+        );
         let (_, allowed) = service_with_allowed(&env);
-        assert_eq!(allowed.ensure_licensed(id, &server(exchange_auth())), Ok(()));
+        assert_eq!(
+            allowed.ensure_licensed(id, &server(exchange_auth())),
+            Ok(())
+        );
     }
 
     #[derive(Clone)]
@@ -1390,7 +1599,8 @@ mod sso {
     #[tokio::test]
     async fn login_capture_keeps_the_tokens_of_the_user_who_logged_in_and_never_fails_the_login() {
         let env = env(true);
-        let known = LoginAssertionCapture::new(Arc::clone(&env.assertions), Users(Some(env.user.clone())));
+        let known =
+            LoginAssertionCapture::new(Arc::clone(&env.assertions), Users(Some(env.user.clone())));
         known
             .capture(login(env.user.id, env.idp, Duration::from_secs(600)))
             .await;
@@ -1400,9 +1610,17 @@ mod sso {
 
         let strangers = env_with_store(&env, Users(None));
         strangers
-            .capture(login(UserId::new(Ulid::new()), env.idp, Duration::from_secs(600)))
+            .capture(login(
+                UserId::new(Ulid::new()),
+                env.idp,
+                Duration::from_secs(600),
+            ))
             .await;
-        assert_eq!(env.store.rows(), 1, "a user the gateway cannot resolve keeps nothing");
+        assert_eq!(
+            env.store.rows(),
+            1,
+            "a user the gateway cannot resolve keeps nothing"
+        );
 
         env.store.down.store(true, Ordering::SeqCst);
         known
@@ -1413,7 +1631,8 @@ mod sso {
     #[tokio::test]
     async fn login_capture_keeps_nothing_without_an_idjag_server() {
         let env = env(false);
-        let capture = LoginAssertionCapture::new(Arc::clone(&env.assertions), Users(Some(env.user.clone())));
+        let capture =
+            LoginAssertionCapture::new(Arc::clone(&env.assertions), Users(Some(env.user.clone())));
         capture
             .capture(login(env.user.id, env.idp, Duration::from_secs(600)))
             .await;

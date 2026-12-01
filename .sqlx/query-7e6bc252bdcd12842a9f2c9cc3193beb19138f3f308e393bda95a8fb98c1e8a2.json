@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tools (id, name, kind, mcp_tool_id, org_id)\n         SELECT gen_random_uuid(), t.tool_name, 'mcp', t.id, s.owner_org\n           FROM mcp_tools t JOIN mcp_servers s ON s.id = t.server_id AND s.deleted_at IS NULL\n          WHERE NOT EXISTS (SELECT 1 FROM tools x WHERE x.mcp_tool_id = t.id)\n         ON CONFLICT (mcp_tool_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "7e6bc252bdcd12842a9f2c9cc3193beb19138f3f308e393bda95a8fb98c1e8a2"
+}

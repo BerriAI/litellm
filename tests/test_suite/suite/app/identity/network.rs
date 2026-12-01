@@ -300,7 +300,7 @@ impl Rig {
         let (mut settings, version) = self.identity.get_auth_settings().await.unwrap();
         change(&mut settings);
         self.identity
-            .update_auth_settings(&audit(), version, &settings)
+            .update_auth_settings(&audit(), version, &settings, false)
             .await
             .unwrap();
         self.directory.reload().await.unwrap();
@@ -1075,7 +1075,7 @@ async fn login_endpoint_allowlist() {
         let (mut settings, version) = identity.get_auth_settings().await.unwrap();
         settings.login_ip_allowlist = Some(nets(&["198.51.100.0/24"]));
         identity
-            .update_auth_settings(&audit(), version, &settings)
+            .update_auth_settings(&audit(), version, &settings, false)
             .await
             .unwrap();
         directory.reload().await.unwrap();
@@ -1119,7 +1119,7 @@ async fn login_endpoint_allowlist() {
         let (mut settings, version) = identity.get_auth_settings().await.unwrap();
         settings.ip_allowlist = Some(nets(&["192.0.2.0/24"]));
         identity
-            .update_auth_settings(&audit(), version, &settings)
+            .update_auth_settings(&audit(), version, &settings, false)
             .await
             .unwrap();
         directory.reload().await.unwrap();
@@ -1136,7 +1136,7 @@ async fn login_endpoint_allowlist() {
         let (mut settings, version) = identity.get_auth_settings().await.unwrap();
         settings.login_ip_allowlist = None;
         identity
-            .update_auth_settings(&audit(), version, &settings)
+            .update_auth_settings(&audit(), version, &settings, false)
             .await
             .unwrap();
         directory.reload().await.unwrap();

@@ -9,9 +9,16 @@ mod console_assets;
 mod guardrail_registry_gen;
 mod hot_reload;
 mod identity_wiring;
+mod mcp_adapters;
+mod mcp_gateway;
+mod mcp_wiring;
+mod models_wiring;
+mod ops_wiring;
 mod p4_wiring;
 mod p8_wiring;
 mod p9_wiring;
+mod passthrough_wiring;
+mod pricing_wiring;
 mod providers;
 mod registry_gen;
 mod signals;
@@ -45,6 +52,20 @@ fn main() -> ExitCode {
                 }
                 Err(error) => {
                     eprintln!("cannot render the OpenAPI document: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(Command::BillingImport { file, actor }) => {
+            match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => {
+                    runtime.block_on(startup::billing_import(&cli.config, &file, &actor))
+                }
+                Err(error) => {
+                    eprintln!("cannot start the async runtime: {error}");
                     ExitCode::FAILURE
                 }
             }

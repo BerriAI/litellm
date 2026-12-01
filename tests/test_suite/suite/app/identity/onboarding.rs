@@ -446,7 +446,7 @@ impl Rig {
         let (mut settings, version) = self.identity.get_auth_settings().await.unwrap();
         change(&mut settings);
         self.identity
-            .update_auth_settings(&audit(), version, &settings)
+            .update_auth_settings(&audit(), version, &settings, false)
             .await
             .unwrap();
         self.directory.reload().await.unwrap();
@@ -2361,4 +2361,90 @@ async fn a_full_hard_user_limit_refuses_the_claim_through_the_application() {
         );
     })
     .await;
+}
+
+/// What the invitation acceptance and re-send tests (`app::admin::invitation_accept`) need of the
+/// rig.
+impl Rig {
+    pub(in crate::app) fn request_context() -> RequestContext {
+        here()
+    }
+
+    pub(in crate::app) fn onboarding(&self) -> &Onb {
+        &self.onboarding
+    }
+
+    pub(in crate::app) fn delivered(&self) -> Vec<(String, SecretValue)> {
+        self.delivery.sent()
+    }
+
+    pub(in crate::app) fn delivery_fails(&self, fail: bool) {
+        self.delivery.failing(fail);
+    }
+
+    pub(in crate::app) fn delivered_token(&self, email: &str) -> SecretValue {
+        query_of(&self.delivery.link_to(email), "invite")
+    }
+
+    pub(in crate::app) async fn invite_member(
+        &self,
+        actor: &Actor,
+        team: Option<TeamId>,
+        email: &str,
+        role: Role,
+    ) -> Result<InvitationCreated, OnboardingError> {
+        self.invite(actor, team, email, role).await
+    }
+
+    pub(in crate::app) async fn org_admin_actor(&self, email: &str) -> Actor {
+        self.org_admin(email, self.org()).await
+    }
+
+    pub(in crate::app) async fn was_accepted(&self, invitation: InvitationId) -> bool {
+        self.accepted(invitation).await
+    }
+
+    pub(in crate::app) async fn membership_rows(
+        &self,
+        user: UserId,
+    ) -> Vec<(String, Option<Ulid>)> {
+        self.memberships(user).await
+    }
+
+    pub(in crate::app) async fn password_of(&self, user: UserId) -> Option<String> {
+        self.password_hash(user).await
+    }
+
+    pub(in crate::app) async fn count_of(&self, table: &str) -> i64 {
+        self.count(table).await
+    }
+
+    pub(in crate::app) async fn set_sso_enforced(&self, enforced: bool) {
+        self.policy(enforced).await;
+    }
+
+    pub(in crate::app) async fn recorded(&self) -> String {
+        self.recorded_text().await
+    }
+
+    pub(in crate::app) fn advance_clock(&self, by: SignedDuration) {
+        self.advance(by);
+    }
+
+    pub(in crate::app) async fn issue_session(
+        &self,
+        user: UserId,
+        verified_email: Option<&str>,
+    ) -> SecretValue {
+        self.sessions
+            .issue_asserting(
+                user,
+                verified_email.map(|_| IdentityProviderId::new(Ulid::new())),
+                verified_email.map(str::to_owned),
+                &here(),
+            )
+            .await
+            .unwrap()
+            .session_id
+    }
 }

@@ -964,6 +964,7 @@ impl IdentityRepo for PgIdentityRepo {
         audit: &AuditEntry,
         expected_version: u64,
         settings: &AuthSettings,
+        confirmed_lockout: bool,
     ) -> Result<u64, IdentityRepoError> {
         let expected = i64::try_from(expected_version).map_err(persistence)?;
         let stored = serde_json::to_value(settings).map_err(persistence)?;
@@ -986,7 +987,11 @@ impl IdentityRepo for PgIdentityRepo {
             "platform_settings",
             "1".to_owned(),
             None,
-            &json!({}),
+            &if confirmed_lockout {
+                json!({"confirmed_lockout": true})
+            } else {
+                json!({})
+            },
         )
         .await?;
         commit(tx).await?;
@@ -1096,8 +1101,10 @@ impl IdentityRepo for PgIdentityRepo {
     async fn mapped_key(&self, key: ApiKeyId) -> Result<MappedKey, IdentityRepoError> {
         let mut conn = self.pool.acquire().await.map_err(persistence)?;
         let k = sqlx::query!(
-            "SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id
-               FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
+            r#"SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id,
+                      (state IN ('active', 'rotating')
+                       AND (expires_at IS NULL OR expires_at > now())) AS "active!"
+               FROM api_keys WHERE id = $1 AND deleted_at IS NULL"#,
             to_uuid(key.ulid())
         )
         .fetch_optional(&mut *conn)
@@ -1114,6 +1121,8 @@ impl IdentityRepo for PgIdentityRepo {
         };
         Ok(MappedKey {
             org,
+            team: TeamId::new(from_uuid(k.team_id)),
+            active: k.active,
             owner_user: k.owner_user_id.map(|u| UserId::new(from_uuid(u))),
             held,
         })
@@ -1121,7 +1130,7 @@ impl IdentityRepo for PgIdentityRepo {
 }
 
 /// Every role row of `user`: the platform role and each membership with its organization.
-async fn user_grants(
+pub(crate) async fn user_grants(
     conn: &mut PgConnection,
     user: Uuid,
 ) -> Result<Vec<(RoleGrant, Option<OrgId>)>, IdentityRepoError> {

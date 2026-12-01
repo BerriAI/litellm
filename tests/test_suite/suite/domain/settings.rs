@@ -139,7 +139,7 @@ fn routing_request_logging_and_websearch_shapes_refuse_unknown_keys_and_bad_boun
         (defaults.body_retention_days, defaults.max_body_bytes),
         (7, 65_536)
     );
-    assert!(defaults.validate(30).is_ok());
+    assert!(defaults.validate(30, &Default::default()).is_ok());
     assert!(
         serde_json::from_value::<RequestLoggingSettings>(json!({"body_mode": "everything"}))
             .is_err()
@@ -148,7 +148,7 @@ fn routing_request_logging_and_websearch_shapes_refuse_unknown_keys_and_bad_boun
     let with = |f: fn(&mut RequestLoggingSettings)| {
         let mut s = RequestLoggingSettings::default();
         f(&mut s);
-        s.validate(30)
+        s.validate(30, &Default::default())
     };
     assert!(with(|s| s.body_retention_days = 0).is_err());
     assert!(with(|s| s.body_retention_days = 31).is_err());
@@ -174,4 +174,79 @@ fn routing_request_logging_and_websearch_shapes_refuse_unknown_keys_and_bad_boun
         search_tool_name: Some("web".into()),
     };
     assert!(ok.validate().is_ok());
+}
+
+#[test]
+fn team_defaults_stay_inside_the_organization_and_user_defaults_are_never_administrators() {
+    use litellm_domain::admin::settings::{
+        OrgBounds, TenantDefaultsTeam, TenantDefaultsUser, check_within_org,
+    };
+    use litellm_domain::authz::Role;
+    use litellm_domain::limits::{Budget, BudgetPeriod, LimitPolicy};
+    use litellm_domain::money::Money;
+    use rust_decimal::Decimal;
+
+    let hard = |limit: &str| LimitPolicy {
+        budget: Some(Budget {
+            hard_limit: Some(Money::new(Decimal::from_str_exact(limit).unwrap())),
+            soft_limit: None,
+            period: BudgetPeriod::Month,
+        }),
+        ..LimitPolicy::default()
+    };
+    let bounds = OrgBounds {
+        limit_policy: Some(hard("100")),
+        allowed_models: vec!["m1".to_owned()],
+    };
+    let models = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    assert!(check_within_org(Some(&hard("100")), &models(&["m1"]), &bounds).is_ok());
+    assert!(
+        check_within_org(None, &[], &bounds).is_ok(),
+        "nothing stated inherits"
+    );
+    assert_eq!(
+        check_within_org(Some(&hard("101")), &[], &bounds)
+            .unwrap_err()
+            .path,
+        "limit_policy"
+    );
+    assert_eq!(
+        check_within_org(None, &models(&["m1", "m2"]), &bounds)
+            .unwrap_err()
+            .path,
+        "allowed_models"
+    );
+    // An organization without ceilings bounds nothing.
+    assert!(check_within_org(Some(&hard("1000")), &models(&["x"]), &OrgBounds::default()).is_ok());
+
+    assert!(
+        serde_json::from_value::<TenantDefaultsTeam>(json!({"allowed_models": [], "x": 1}))
+            .is_err()
+    );
+    assert!(
+        TenantDefaultsTeam {
+            limit_policy: None,
+            allowed_models: vec![String::new()],
+        }
+        .validate()
+        .is_err()
+    );
+    let role = |name: &str| {
+        TenantDefaultsUser {
+            platform_role: Some(name.to_owned()),
+        }
+        .role()
+    };
+    assert_eq!(role("platform_viewer"), Ok(Some(Role::PlatformViewer)));
+    for refused in [
+        "platform_admin",
+        "billing_admin",
+        "org_admin",
+        "member",
+        "root",
+        "",
+    ] {
+        assert!(role(refused).is_err(), "{refused}");
+    }
+    assert_eq!(TenantDefaultsUser::default().role(), Ok(None));
 }

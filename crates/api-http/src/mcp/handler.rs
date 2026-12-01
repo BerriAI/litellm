@@ -1,0 +1,288 @@
+//! The rmcp `ServerHandler` of the gateway (design §8.10.5, §8.10.8): every method reads the
+//! caller the routes authenticated for *this* request, so authorization is recomputed per request
+//! and a change of grants applies to an open session at once.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use litellm_app::mcp::call::{CallSource, McpCallError, RequestMeta, ToolCallRequest, ToolResume};
+use litellm_app::mcp::catalog::CatalogError;
+use litellm_app::mcp::session::{McpFlowError, McpFlows, ToolReply};
+use litellm_domain::admission::end_user::RequestIdentities;
+use rmcp::ErrorData;
+use rmcp::handler::server::ServerHandler;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
+    ErrorCode, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use serde_json::{Map, Value, json};
+
+use super::Authenticated;
+use super::policy::{Capability, ProtocolPolicy};
+
+pub struct GatewayHandler<F> {
+    flows: Arc<F>,
+    protocol: ProtocolPolicy,
+}
+
+impl<F> GatewayHandler<F> {
+    pub fn new(flows: Arc<F>, protocol: ProtocolPolicy) -> GatewayHandler<F> {
+        GatewayHandler { flows, protocol }
+    }
+}
+
+fn error(code: i64, message: impl Into<Cow<'static, str>>) -> ErrorData {
+    let code = i32::try_from(code).unwrap_or(ErrorCode::INTERNAL_ERROR.0);
+    ErrorData::new(ErrorCode(code), message, None)
+}
+
+fn invalid_params(message: &'static str) -> ErrorData {
+    ErrorData::new(ErrorCode::INVALID_PARAMS, message, None)
+}
+
+fn internal(message: &'static str) -> ErrorData {
+    ErrorData::new(ErrorCode::INTERNAL_ERROR, message, None)
+}
+
+fn method_not_found() -> ErrorData {
+    ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "method not found", None)
+}
+
+/// The caller of the request behind `context`. A request that reaches the handler without one did
+/// not pass the routes, so it is refused rather than served as anyone.
+fn caller(context: &RequestContext<RoleServer>) -> Result<Authenticated, ErrorData> {
+    context
+        .extensions
+        .get::<http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<Authenticated>())
+        .cloned()
+        .ok_or_else(|| {
+            tracing::error!("mcp_request_without_caller");
+            internal("request is not authenticated")
+        })
+}
+
+fn flow_error(error: &McpFlowError) -> ErrorData {
+    match error {
+        McpFlowError::Catalog(
+            CatalogError::InvalidCursor | CatalogError::Cursor(_) | CatalogError::CatalogChanged,
+        ) => invalid_params("the cursor is not valid"),
+        McpFlowError::Catalog(CatalogError::UnknownScope) => invalid_params("unknown scope"),
+        McpFlowError::Catalog(CatalogError::AllServersFailed { .. }) => {
+            internal("every server of the scope failed")
+        }
+        McpFlowError::Catalog(CatalogError::KeyUnavailable)
+        | McpFlowError::Catalog(CatalogError::PolicyUnavailable)
+        | McpFlowError::Features => internal("the catalog is unavailable"),
+    }
+}
+
+/// The resume fields of a `tools/call`; the token stays opaque here and is opened by the gateway.
+fn resume_of(request: &CallToolRequestParams) -> Result<Option<ToolResume>, ErrorData> {
+    if request.request_state.is_none() && request.input_responses.is_none() {
+        return Ok(None);
+    }
+    let input_responses = request
+        .input_responses
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| invalid_params("the input responses are not valid"))?;
+    Ok(Some(ToolResume {
+        request_state: request.request_state.clone(),
+        input_responses,
+    }))
+}
+
+fn call_error(error: &McpCallError) -> ErrorData {
+    let mapping = error.mapping();
+    self::error(mapping.rpc_code, mapping.kind)
+}
+
+fn from_value<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ErrorData> {
+    serde_json::from_value(value).map_err(|_| internal("the result could not be formed"))
+}
+
+fn page_result(
+    key: &str,
+    items: Vec<Value>,
+    next_cursor: Option<String>,
+    meta: Option<Value>,
+) -> Value {
+    let mut map = Map::new();
+    map.insert(key.to_owned(), Value::Array(items));
+    if let Some(cursor) = next_cursor {
+        map.insert("nextCursor".to_owned(), Value::String(cursor));
+    }
+    if let Some(meta) = meta {
+        map.insert("_meta".to_owned(), meta);
+    }
+    Value::Object(map)
+}
+
+impl<F: McpFlows> GatewayHandler<F> {
+    fn require(&self, capability: Capability) -> Result<(), ErrorData> {
+        if self.protocol.enabled(capability) {
+            Ok(())
+        } else {
+            Err(method_not_found())
+        }
+    }
+}
+
+impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
+    fn get_info(&self) -> ServerConfig {
+        let mut capabilities = Map::new();
+        if self.protocol.enabled(Capability::Tools) {
+            capabilities.insert("tools".to_owned(), json!({ "listChanged": true }));
+        }
+        for (capability, name) in [
+            (Capability::Prompts, "prompts"),
+            (Capability::Resources, "resources"),
+            (Capability::Completions, "completions"),
+        ] {
+            if self.protocol.enabled(capability) {
+                capabilities.insert(name.to_owned(), json!({}));
+            }
+        }
+        let capabilities: ServerCapabilities =
+            serde_json::from_value(Value::Object(capabilities)).unwrap_or_default();
+        ServerConfig::new(capabilities)
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Owned(
+            ProtocolVersion::KNOWN_VERSIONS
+                .iter()
+                .filter(|version| self.protocol.serves(version.as_str()))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        self.require(Capability::Tools)?;
+        let caller = caller(&context)?;
+        let cursor = request.and_then(|params| params.cursor);
+        let listed = self
+            .flows
+            .list_tools(&caller.principal, &caller.scope, cursor.as_deref())
+            .await
+            .map_err(|e| flow_error(&e))?;
+        from_value(page_result(
+            "tools",
+            listed.tools,
+            listed.next_cursor,
+            listed.meta,
+        ))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.require(Capability::Tools)?;
+        let caller = caller(&context)?;
+        let resume = resume_of(&request)?;
+        let call = ToolCallRequest {
+            name: request.name.into_owned(),
+            arguments: request.arguments.unwrap_or_default(),
+            meta: None::<RequestMeta>,
+            source: CallSource::JsonRpc,
+            tags: Vec::new(),
+            resume,
+            end_user: RequestIdentities {
+                header: None,
+                body_user: None,
+                anthropic_user_id: None,
+                safety_identifier: None,
+            },
+        };
+        let reply = self
+            .flows
+            .call_tool(&caller.principal, &caller.scope, call, context.ct.clone())
+            .await
+            .map_err(|e| flow_error(&e))?;
+        match reply {
+            ToolReply::Result(result) => {
+                let result: CallToolResult = from_value(result)?;
+                Ok(result.into())
+            }
+            ToolReply::Failed(failure) => Err(call_error(&failure)),
+            ToolReply::InvalidArguments => {
+                Err(invalid_params("the arguments do not match the schema"))
+            }
+            ToolReply::UnknownTool => Err(invalid_params("unknown tool")),
+            ToolReply::InvalidContinuation => Err(invalid_params("the continuation is not valid")),
+        }
+    }
+
+    async fn list_prompts(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        self.require(Capability::Prompts)?;
+        let caller = caller(&context)?;
+        let cursor = request.and_then(|params| params.cursor);
+        let page = self
+            .flows
+            .list_prompts(&caller.principal, &caller.scope, cursor.as_deref())
+            .await
+            .map_err(|e| flow_error(&e))?;
+        from_value(page_result("prompts", page.items, page.next_cursor, None))
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        self.require(Capability::Resources)?;
+        let caller = caller(&context)?;
+        let cursor = request.and_then(|params| params.cursor);
+        let page = self
+            .flows
+            .list_resources(&caller.principal, &caller.scope, cursor.as_deref())
+            .await
+            .map_err(|e| flow_error(&e))?;
+        from_value(page_result("resources", page.items, page.next_cursor, None))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        self.require(Capability::Resources)?;
+        let caller = caller(&context)?;
+        let cursor = request.and_then(|params| params.cursor);
+        let page = self
+            .flows
+            .list_resource_templates(&caller.principal, &caller.scope, cursor.as_deref())
+            .await
+            .map_err(|e| flow_error(&e))?;
+        from_value(page_result(
+            "resourceTemplates",
+            page.items,
+            page.next_cursor,
+            None,
+        ))
+    }
+
+    async fn complete(
+        &self,
+        _request: CompleteRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, ErrorData> {
+        self.require(Capability::Completions)?;
+        Ok(CompleteResult::default())
+    }
+}

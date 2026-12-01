@@ -23,12 +23,12 @@ use litellm_infra_identity::{OidcSettings, OpenIdClient};
 use litellm_infra_postgres::identity::PgIdentityRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::logins::PgLoginRepo;
-use litellm_ports::mcp::{LoginCapture, LoginCaptureSink};
 use litellm_infra_redis::{KeySpace, RedisClient, RedisFlowStore, RedisSessionStore};
 use litellm_ports::identity::{
     IdentityRepo, IdpError, OidcBegin, OidcClient, OidcCompleted, OidcCredentials, OidcExchange,
     ProviderRow, SamlCredentials, SamlRejection, SpKeypair, SpKeys,
 };
+use litellm_ports::mcp::{LoginCapture, LoginCaptureSink};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use url::Url;
@@ -753,7 +753,7 @@ async fn the_login_allowlist_covers_single_sign_on() {
         settings.login_ip_allowlist = Some(vec!["198.51.100.0/24".parse().unwrap()]);
         s.rig
             .repo
-            .update_auth_settings(&super::login::audit(), version, &settings)
+            .update_auth_settings(&super::login::audit(), version, &settings, false)
             .await
             .unwrap();
         s.rig.directory.reload().await.unwrap();

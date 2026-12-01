@@ -18,6 +18,7 @@ use litellm_domain::identity::login::OrgAuthPolicy;
 use litellm_domain::identity::mapping::{
     MappingError, MappingMatch, MappingTarget, idp_gate, mapping_write_allowed, max_role_allowed,
 };
+use litellm_domain::identity::network::CidrLayers;
 use litellm_domain::identity::provider::{
     ConfigError, ProviderConfig, ProviderKind, ProviderScope, check_team_refs, credential_slots,
     required_features, validate_config,
@@ -42,6 +43,7 @@ use litellm_ports::tenancy::{Actor, AuditEntry};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::admin::lockout::{LockoutCheck, guard as guard_lockout};
 use crate::admin::tenancy::audit_entry;
 use crate::license::{
     Gate, GatedConfigEntry, GatedConfigSource, GatedObject, LicenseError, LicenseHandle,
@@ -73,6 +75,12 @@ pub enum IdentityError {
     Duplicate(String),
     #[error("idempotency key reused with a different request")]
     IdempotencyMismatch,
+    /// The write would take the caller's own address out of an allowlist that holds it.
+    #[error("the change would lock the caller out")]
+    Lockout {
+        client_ip: String,
+        allowlist: Vec<String>,
+    },
     #[error("feature `{}` requires a license", feature.id())]
     LicenseRequired { feature: FeatureId },
     #[error(transparent)]
@@ -623,12 +631,15 @@ where
     }
 
     /// Applies a JSON merge patch (RFC 7386) to the platform authentication settings and returns
-    /// the new version; the merged result is validated as a whole.
+    /// the new version; the merged result is validated as a whole. With `lockout` (the calling
+    /// client), a change that would take its address out of the admin or login allowlist needs the
+    /// caller's confirmation (`Lockout`).
     pub async fn patch_auth_settings(
         &self,
         actor: &Actor,
         expected_version: u64,
         patch: &Value,
+        lockout: Option<LockoutCheck>,
     ) -> Result<u64, IdentityError> {
         permit(
             actor,
@@ -639,12 +650,30 @@ where
         if version != expected_version {
             return Err(IdentityError::VersionConflict);
         }
-        let current = serde_json::to_value(&current)
+        let encoded = serde_json::to_value(&current)
             .map_err(|_| IdentityError::Persistence("auth settings do not encode".to_owned()))?;
-        let merged = validate_auth_settings(&merge_patch(current, patch))?;
+        let merged = validate_auth_settings(&merge_patch(encoded, patch))?;
+        // A change that locks the caller out and went through on its confirmation is audited as such.
+        let mut confirmed_lockout = false;
+        if let Some(check) = lockout {
+            let unconfirmed = LockoutCheck {
+                confirmed: false,
+                ..check
+            };
+            match guard_allowlists(&current, &merged, unconfirmed) {
+                Ok(()) => {}
+                Err(_) if check.confirmed => confirmed_lockout = true,
+                Err(refused) => return Err(refused),
+            }
+        }
         Ok(self
             .repo
-            .update_auth_settings(&self.audit(actor), expected_version, &merged)
+            .update_auth_settings(
+                &self.audit(actor),
+                expected_version,
+                &merged,
+                confirmed_lockout,
+            )
             .await?)
     }
 
@@ -1212,6 +1241,7 @@ pub trait ProviderFlows: Send + Sync + 'static {
         actor: &Actor,
         expected_version: u64,
         patch: &Value,
+        lockout: Option<LockoutCheck>,
     ) -> impl Future<Output = Result<u64, IdentityError>> + Send;
 
     fn auth_policy(
@@ -1353,8 +1383,9 @@ where
         actor: &Actor,
         expected_version: u64,
         patch: &Value,
+        lockout: Option<LockoutCheck>,
     ) -> impl Future<Output = Result<u64, IdentityError>> + Send {
-        ProviderAdmin::patch_auth_settings(self, actor, expected_version, patch)
+        ProviderAdmin::patch_auth_settings(self, actor, expected_version, patch, lockout)
     }
 
     fn auth_policy(
@@ -1373,4 +1404,33 @@ where
     ) -> impl Future<Output = Result<(), IdentityError>> + Send {
         ProviderAdmin::put_auth_policy(self, actor, org, policy)
     }
+}
+
+/// Both allowlists of the platform settings, the admin plane's and the login's, must keep the
+/// calling client unless it confirmed the change.
+fn guard_allowlists(
+    before: &AuthSettings,
+    after: &AuthSettings,
+    check: LockoutCheck,
+) -> Result<(), IdentityError> {
+    let layers = |list: &Option<Vec<ipnet::IpNet>>| CidrLayers {
+        platform: list.clone(),
+        ..CidrLayers::default()
+    };
+    for (was, will_be) in [
+        (&before.ip_allowlist, &after.ip_allowlist),
+        (&before.login_ip_allowlist, &after.login_ip_allowlist),
+    ] {
+        guard_lockout(
+            check.client_ip,
+            &layers(was),
+            &layers(will_be),
+            check.confirmed,
+        )
+        .map_err(|risk| IdentityError::Lockout {
+            client_ip: risk.client_ip,
+            allowlist: risk.allowlist,
+        })?;
+    }
+    Ok(())
 }

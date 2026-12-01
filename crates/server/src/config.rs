@@ -241,6 +241,10 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) retention: PlatformRetentionSection,
     #[serde(default)]
+    pub(crate) admin: AdminSection,
+    #[serde(default)]
+    pub(crate) request_log: RequestLogSection,
+    #[serde(default)]
     pub(crate) rag: RagSection,
     #[serde(default)]
     pub(crate) prompts: PromptsSection,
@@ -248,6 +252,8 @@ pub(crate) struct BootstrapConfig {
     pub(crate) a2a: A2aSection,
     #[serde(default)]
     pub(crate) harness: HarnessSection,
+    #[serde(default)]
+    pub(crate) sandbox_client: SandboxClientSection,
     #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
     #[serde(default)]
@@ -285,9 +291,15 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) bridge: BridgeSection,
     #[serde(default)]
+    pub(crate) mcp: McpSection,
+    #[serde(default)]
     pub(crate) tokenizers: TokenizersSection,
     #[serde(default)]
     pub(crate) console: ConsoleSection,
+    #[serde(default)]
+    pub(crate) admin: AdminSection,
+    #[serde(default)]
+    pub(crate) system: SystemSection,
 }
 
 impl BootstrapConfig {
@@ -366,18 +378,24 @@ impl BootstrapConfig {
         self.billing.check()?;
         self.session.check(self.server.public_base_url())?;
         self.console.check()?;
+        self.admin.check()?;
+        self.system.check()?;
         if self.retention.body_retention_cap_days == 0 {
             return Err(invalid(
                 "retention.body_retention_cap_days",
                 "must be at least 1",
             ));
         }
+        self.request_log.check()?;
         self.license.check()?;
         self.uploads.body_limits()?;
         self.rag.check()?;
         self.prompts.check()?;
         self.a2a.check()?;
         self.harness.check(self.server.public_base_url())?;
+        self.sandbox_client.check()?;
+        self.mcp.check()?;
+        self.oauth.check()?;
         if self.http.record.is_some() {
             return Err(invalid(
                 "http.record",
@@ -809,6 +827,7 @@ impl PostgresSection {
                 admin: pools.admin.get(),
                 jobs: pools.jobs.get(),
                 analytics: pools.analytics.get(),
+                logging: pools.logging.get(),
             },
             acquire_timeout: pools.acquire_timeout,
             analytics_statement_timeout: pools.analytics_statement_timeout,
@@ -827,6 +846,7 @@ struct PoolsSection {
     admin: NonZeroU32,
     jobs: NonZeroU32,
     analytics: NonZeroU32,
+    logging: NonZeroU32,
     #[serde(deserialize_with = "de_duration")]
     acquire_timeout: Duration,
     #[serde(deserialize_with = "de_duration")]
@@ -845,6 +865,7 @@ impl Default for PoolsSection {
             admin: size(sizes.admin),
             jobs: size(sizes.jobs),
             analytics: size(sizes.analytics),
+            logging: size(sizes.logging),
             acquire_timeout: Duration::from_secs(5),
             analytics_statement_timeout: Duration::from_secs(30),
             close_timeout: Duration::from_secs(30),
@@ -1189,6 +1210,11 @@ impl Default for AuthSection {
 }
 
 impl AuthSection {
+    /// Whether break-glass administration with the master key is on (`system/warnings`).
+    pub(crate) fn break_glass_enabled(&self) -> bool {
+        self.break_glass
+    }
+
     /// The authenticator's configuration with the resolved master key; `config_deadline` is
     /// the reloader's (`config_sync.deadline`).
     pub(crate) fn auth_config(
@@ -1234,6 +1260,10 @@ pub(crate) struct BillingSection {
     #[serde(deserialize_with = "de_duration")]
     recovery_interval: Duration,
     recovery_batch: NonZeroU32,
+    /// Maintenance mode (design §8.7, §13.1): new billable calls are refused with 503 `maintenance`,
+    /// billing recovery is paused and readiness reports `maintenance`, while the management plane
+    /// keeps serving and in-flight settlements finish. Set out of band for a point-in-time restore.
+    pub(crate) maintenance: bool,
     /// UTC days a fixed-cost accrual may reach back: the PTU job's lookback and the ledger's
     /// accrual window are this one value (E-T22-1).
     pub(crate) accrual_lookback_days: u32,
@@ -1252,6 +1282,7 @@ impl Default for BillingSection {
             pg_failover_rto: Duration::from_secs(120),
             recovery_interval: Duration::from_secs(60),
             recovery_batch: NonZeroU32::new(100).unwrap_or(NonZeroU32::MIN),
+            maintenance: false,
             accrual_lookback_days: DEFAULT_PTU_LOOKBACK_DAYS,
             partition_lock_timeout: DEFAULT_LOCK_TIMEOUT,
             backlog: BacklogSection::default(),
@@ -1313,6 +1344,7 @@ impl BillingSection {
             interval: self.recovery_interval,
             batch: self.recovery_batch.get(),
             lease_ttl: self.lease_ttl,
+            paused: self.maintenance,
         }
     }
 
@@ -1888,6 +1920,29 @@ impl ConsoleSection {
     }
 }
 
+/// `[system]` (plan P10 Task 22, OD-21): facts about the deployment the console shows.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SystemSection {
+    /// The addresses this deployment's outbound traffic leaves from, for customers who allow-list
+    /// them (`GET /admin/v1/system/egress-ips`).
+    pub(crate) egress_ips: Vec<String>,
+}
+
+impl SystemSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        for ip in &self.egress_ips {
+            if ip.parse::<std::net::IpAddr>().is_err() {
+                return Err(invalid(
+                    "system.egress_ips",
+                    "every entry must be an IP address",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `[license]` (plan Task 31, §8.17.6): the one-time import of a license file, given by path or by
 /// a secret reference to its content. The database stays the source of truth afterwards.
 #[derive(Debug, Default, Deserialize)]
@@ -2092,7 +2147,10 @@ impl Default for ProvidersSection {
     }
 }
 
-/// `[oauth]` (plan P5 Task 16): the leader-elected refresh of provider OAuth access tokens.
+/// `[oauth]`: the leader-elected refresh of provider OAuth access tokens (plan P5 Task 16) and the
+/// gateway as OAuth authorization server (design §8.10.12, plan P7 Tasks 25 to 28b). The
+/// authorization server is served when `server.public_base_url` is set and `signing_keys` is not
+/// empty; without either its routes answer 503.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct OauthSection {
@@ -2100,6 +2158,31 @@ pub(crate) struct OauthSection {
     pub(crate) refresh: bool,
     /// Where a GitHub token is exchanged for a Copilot token; GitHub.com when unset.
     pub(crate) copilot_token_url: Option<Url>,
+    /// Ed25519 keys the gateway signs its tokens with, oldest first: the last signs, all verify.
+    pub(crate) signing_keys: Vec<OauthSigningKey>,
+    /// `host[:port]` or `*.suffix[:port]` of https origins a downstream client may redirect to.
+    pub(crate) trusted_redirect_origins: Vec<String>,
+    /// Custom scheme callbacks of native clients, compared byte for byte.
+    pub(crate) native_callbacks: Vec<String>,
+    /// Applications that may present ID-JAG assertions and token exchange subject tokens.
+    pub(crate) idjag_apps: Vec<OauthIdJagApp>,
+}
+
+/// One entry of `oauth.signing_keys`: the key id and the reference of the PEM private key.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OauthSigningKey {
+    pub(crate) kid: String,
+    pub(crate) secret_ref: SecretRef,
+}
+
+/// One entry of `oauth.idjag_apps`: a registered client id, and the reference of its secret when
+/// it authenticates with one.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OauthIdJagApp {
+    pub(crate) client_id: String,
+    pub(crate) secret_ref: Option<SecretRef>,
 }
 
 impl Default for OauthSection {
@@ -2107,7 +2190,57 @@ impl Default for OauthSection {
         OauthSection {
             refresh: true,
             copilot_token_url: None,
+            signing_keys: Vec::new(),
+            trusted_redirect_origins: Vec::new(),
+            native_callbacks: Vec::new(),
+            idjag_apps: Vec::new(),
         }
+    }
+}
+
+impl OauthSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        let mut kids = BTreeSet::new();
+        for key in &self.signing_keys {
+            if key.kid.trim().is_empty() || !kids.insert(key.kid.as_str()) {
+                return Err(invalid(
+                    "oauth.signing_keys",
+                    "key ids must be non-empty and unique",
+                ));
+            }
+        }
+        if self
+            .trusted_redirect_origins
+            .iter()
+            .any(|origin| litellm_domain::oauth::redirect::OriginPattern::parse(origin).is_none())
+        {
+            return Err(invalid(
+                "oauth.trusted_redirect_origins",
+                "must be `host[:port]` or `*.suffix[:port]`",
+            ));
+        }
+        if self
+            .native_callbacks
+            .iter()
+            .any(|uri| uri.trim().is_empty())
+        {
+            return Err(invalid(
+                "oauth.native_callbacks",
+                "must not hold an empty entry",
+            ));
+        }
+        let mut apps = BTreeSet::new();
+        if self
+            .idjag_apps
+            .iter()
+            .any(|app| app.client_id.trim().is_empty() || !apps.insert(app.client_id.as_str()))
+        {
+            return Err(invalid(
+                "oauth.idjag_apps",
+                "client ids must be non-empty and unique",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -2680,6 +2813,173 @@ const MAX_HARNESS_REQUEST_SECONDS: u64 = 3600;
 const MIN_HARNESS_TTL_SECONDS: u64 = 60;
 const MAX_HARNESS_TTL_SECONDS: u64 = 7 * 24 * 3600;
 
+/// `[sandbox_client]` (plan P7 Task 36, design §8.10.13): how the gateway reaches the sandbox
+/// runner for stdio MCP servers. Without `runner_url` stdio servers cannot start: their
+/// `transport_available` is false and a call answers 503 `stdio_runner_unavailable`; the gateway
+/// never runs a process itself. The connection is mTLS plus a signed request token, like the
+/// harness runner's.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SandboxClientSection {
+    #[serde(deserialize_with = "de_opt_http_url")]
+    runner_url: Option<Url>,
+    #[serde(deserialize_with = "de_empty_path")]
+    runner_ca_file: Option<PathBuf>,
+    #[serde(deserialize_with = "de_empty_path")]
+    client_cert_file: Option<PathBuf>,
+    client_key: Option<SecretField>,
+    signing_key: Option<SecretField>,
+    signing_key_id: Option<String>,
+    #[serde(deserialize_with = "de_empty_path")]
+    envelope_public_key_file: Option<PathBuf>,
+    #[serde(deserialize_with = "de_duration")]
+    request_timeout: Duration,
+    /// How many stdio instance connections the gateway keeps, and how long an unused one lives.
+    max_pooled: u64,
+    #[serde(deserialize_with = "de_duration")]
+    idle_ttl: Duration,
+    /// What a stdio spec may name: the commands it may run (none by default, so no spec is
+    /// accepted) and the ceilings of the resources it may ask for.
+    allowed_commands: Vec<String>,
+    max_cpu_millis: u32,
+    max_memory_mib: u32,
+    max_pids: u32,
+    max_tmp_disk_mib: u32,
+    #[serde(deserialize_with = "de_duration")]
+    max_lifetime: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    max_idle_ttl: Duration,
+}
+
+impl Default for SandboxClientSection {
+    fn default() -> Self {
+        SandboxClientSection {
+            runner_url: None,
+            runner_ca_file: None,
+            client_cert_file: None,
+            client_key: None,
+            signing_key: None,
+            signing_key_id: None,
+            envelope_public_key_file: None,
+            request_timeout: Duration::from_secs(30),
+            max_pooled: 256,
+            idle_ttl: Duration::from_secs(300),
+            allowed_commands: Vec::new(),
+            max_cpu_millis: 2000,
+            max_memory_mib: 1024,
+            max_pids: 256,
+            max_tmp_disk_mib: 512,
+            max_lifetime: Duration::from_secs(24 * 3600),
+            max_idle_ttl: Duration::from_secs(3600),
+        }
+    }
+}
+
+const MAX_SANDBOX_POOLED: u64 = 100_000;
+
+impl SandboxClientSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        let Some(url) = &self.runner_url else {
+            return Ok(());
+        };
+        if url.scheme() != "https" {
+            return Err(invalid(
+                "sandbox_client.runner_url",
+                "the runner is reached over mTLS, so the scheme must be https",
+            ));
+        }
+        let required = [
+            (
+                "sandbox_client.runner_ca_file",
+                self.runner_ca_file.is_some(),
+            ),
+            (
+                "sandbox_client.client_cert_file",
+                self.client_cert_file.is_some(),
+            ),
+            ("sandbox_client.client_key", self.client_key.is_some()),
+            ("sandbox_client.signing_key", self.signing_key.is_some()),
+            (
+                "sandbox_client.envelope_public_key_file",
+                self.envelope_public_key_file.is_some(),
+            ),
+        ];
+        if let Some((key, _)) = required.into_iter().find(|(_, set)| !set) {
+            return Err(invalid(key, "is required with sandbox_client.runner_url"));
+        }
+        within(
+            "sandbox_client.request_timeout",
+            self.request_timeout.as_secs(),
+            MIN_HARNESS_SECONDS,
+            MAX_HARNESS_REQUEST_SECONDS,
+        )?;
+        within(
+            "sandbox_client.max_pooled",
+            self.max_pooled,
+            1,
+            MAX_SANDBOX_POOLED,
+        )?;
+        within(
+            "sandbox_client.idle_ttl",
+            self.idle_ttl.as_secs(),
+            MIN_HARNESS_SECONDS,
+            MAX_HARNESS_TTL_SECONDS,
+        )?;
+        if self
+            .allowed_commands
+            .iter()
+            .any(|command| command.trim().is_empty())
+        {
+            return Err(invalid(
+                "sandbox_client.allowed_commands",
+                "must not hold an empty entry",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The runner connection settings; `None` without `sandbox_client.runner_url`.
+    pub(crate) fn runner(&self) -> Option<RunnerSettings<'_>> {
+        Some(RunnerSettings {
+            url: self.runner_url.as_ref()?,
+            ca_file: self.runner_ca_file.as_deref()?,
+            cert_file: self.client_cert_file.as_deref()?,
+            client_key: self.client_key.as_ref()?,
+            signing_key: self.signing_key.as_ref()?,
+            signing_key_id: self.signing_key_id.as_deref(),
+            envelope_public_key_file: self.envelope_public_key_file.as_deref()?,
+            request_timeout: self.request_timeout,
+        })
+    }
+
+    pub(crate) fn max_pooled(&self) -> u64 {
+        self.max_pooled
+    }
+
+    /// The commands and resource ceilings a stdio spec is checked against when it is created.
+    pub(crate) fn spec_limits(&self) -> litellm_app::mcp::stdio_specs::StdioSpecLimits {
+        litellm_app::mcp::stdio_specs::StdioSpecLimits {
+            allowed_commands: self.allowed_commands.clone(),
+            max_resources: litellm_domain::mcp::stdio::Resources {
+                cpu_millis: self.max_cpu_millis,
+                memory_mib: self.max_memory_mib,
+                pids: self.max_pids,
+                tmp_disk_mib: self.max_tmp_disk_mib,
+                max_lifetime: self.max_lifetime,
+                idle_ttl: self.max_idle_ttl,
+            },
+        }
+    }
+
+    pub(crate) fn idle_ttl(&self) -> Duration {
+        self.idle_ttl
+    }
+
+    pub(crate) fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+}
+
 /// `[rag]` (plan P9 Task 54, design §8.23.8): how PDF text is extracted for a RAG ingest.
 /// `pdf_worker_path` names the `litellm-pdf-worker` program; with it a parse runs in a child that
 /// is killed when the time is up, without it the parse runs in a thread of the gateway that
@@ -2949,6 +3249,13 @@ impl Default for OtlpSection {
             metrics: false,
             events: false,
         }
+    }
+}
+
+impl OtlpSection {
+    /// Whether an OTLP endpoint is configured (`GET /admin/v1/system/dependencies`).
+    pub(crate) fn configured(&self) -> bool {
+        !self.endpoint.is_empty()
     }
 }
 
@@ -3464,6 +3771,154 @@ pub(crate) struct BridgeSection {
     pub(crate) models: BTreeMap<String, EffortBudgets>,
 }
 
+/// `[mcp]` (design §8.10.5, plan P7 Task 40): the downstream MCP surface. Hosts and origins are
+/// allowlists, so an unset list admits nobody, and every limit has a floor and a ceiling so that a
+/// typo cannot switch a protection off.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct McpSection {
+    /// `Host` authorities (`host` or `host:port`) the MCP routes answer to.
+    pub(crate) allowed_hosts: Vec<String>,
+    /// Browser origins (`scheme://host[:port]`) that may call the MCP routes.
+    pub(crate) allowed_origins: Vec<String>,
+    /// The protocol versions announced; every known version when empty.
+    pub(crate) protocol_versions: Vec<String>,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) session_idle_timeout: Duration,
+    pub(crate) per_owner_session_cap: u32,
+    pub(crate) replay_window_secs: u64,
+    pub(crate) replay_max_events: u32,
+    /// Ranges whose servers are reachable only from them (`network_exposure = internal_only`).
+    pub(crate) internal_cidrs: Vec<String>,
+    /// Client applications allowed to connect; every client when empty.
+    pub(crate) allowed_clients: Vec<String>,
+    /// What a member sees of the management API: `restricted` or `view_all`.
+    pub(crate) user_management_mode: String,
+    pub(crate) public_registry: McpPublicRegistry,
+    pub(crate) tool_prefix_separator: String,
+    pub(crate) use_short_prefix: bool,
+    pub(crate) max_message_bytes: usize,
+    pub(crate) max_sse_event_bytes: usize,
+    pub(crate) page_cap: u32,
+    pub(crate) bridge_max_rounds: u32,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct McpPublicRegistry {
+    pub(crate) enabled: bool,
+}
+
+impl Default for McpSection {
+    fn default() -> Self {
+        McpSection {
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            protocol_versions: Vec::new(),
+            session_idle_timeout: Duration::from_secs(30 * 60),
+            per_owner_session_cap: 100,
+            replay_window_secs: 300,
+            replay_max_events: 1000,
+            internal_cidrs: Vec::new(),
+            allowed_clients: Vec::new(),
+            user_management_mode: "restricted".to_owned(),
+            public_registry: McpPublicRegistry::default(),
+            tool_prefix_separator: "-".to_owned(),
+            use_short_prefix: false,
+            max_message_bytes: 4 << 20,
+            max_sse_event_bytes: 4 << 20,
+            page_cap: 100,
+            bridge_max_rounds: 10,
+        }
+    }
+}
+
+const MCP_PROTOCOL_VERSIONS: [&str; 5] = [
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+    "2026-07-28",
+];
+
+impl McpSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "mcp.per_owner_session_cap",
+            self.per_owner_session_cap,
+            1,
+            100_000,
+        )?;
+        within("mcp.replay_window_secs", self.replay_window_secs, 1, 86_400)?;
+        within(
+            "mcp.replay_max_events",
+            self.replay_max_events,
+            1,
+            1_000_000,
+        )?;
+        within(
+            "mcp.max_message_bytes",
+            self.max_message_bytes,
+            1024,
+            1 << 30,
+        )?;
+        within(
+            "mcp.max_sse_event_bytes",
+            self.max_sse_event_bytes,
+            1024,
+            1 << 30,
+        )?;
+        within("mcp.page_cap", self.page_cap, 1, 10_000)?;
+        within("mcp.bridge_max_rounds", self.bridge_max_rounds, 1, 100)?;
+        for (key, list) in [
+            ("mcp.allowed_hosts", &self.allowed_hosts),
+            ("mcp.allowed_origins", &self.allowed_origins),
+            ("mcp.allowed_clients", &self.allowed_clients),
+        ] {
+            if list.iter().any(|entry| entry.trim().is_empty()) {
+                return Err(invalid(key, "must not hold an empty entry"));
+            }
+        }
+        if self
+            .protocol_versions
+            .iter()
+            .any(|version| !MCP_PROTOCOL_VERSIONS.contains(&version.as_str()))
+        {
+            return Err(invalid(
+                "mcp.protocol_versions",
+                "names a protocol version that is not known",
+            ));
+        }
+        if self
+            .internal_cidrs
+            .iter()
+            .any(|cidr| cidr.parse::<ipnet::IpNet>().is_err())
+        {
+            return Err(invalid("mcp.internal_cidrs", "must hold CIDR ranges"));
+        }
+        if !matches!(
+            self.user_management_mode.as_str(),
+            "restricted" | "view_all"
+        ) {
+            return Err(invalid(
+                "mcp.user_management_mode",
+                "must be `restricted` or `view_all`",
+            ));
+        }
+        let mut separator = self.tool_prefix_separator.chars();
+        match (separator.next(), separator.next()) {
+            (Some(c), None) if litellm_domain::mcp::name::PrefixSep::new(c).is_some() => {}
+            _ => {
+                return Err(invalid(
+                    "mcp.tool_prefix_separator",
+                    "must be one ASCII punctuation character",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `[tokenizers]` (plan P5 Task 6): where the pinned Hugging Face `tokenizer.json` files are read from.
 /// A pinned tokenizer whose file is missing or does not match its SHA-256 is not served.
 #[derive(Debug, Default, Deserialize)]
@@ -3495,4 +3950,208 @@ fn de_model_budgets<'de, D: Deserializer<'de>>(
         .into_iter()
         .map(|(model, raw)| Ok((model, budgets_of(raw)?)))
         .collect()
+}
+
+/// `[admin]` (plan P10 Tasks 6 and 9, design §8.11): the management API's per-principal rate
+/// limits and the size bound of its bulk requests.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AdminSection {
+    pub(crate) rate_limit: AdminRateLimitSection,
+    pub(crate) limits: AdminLimitsSection,
+}
+
+impl AdminSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        for (key, value) in [
+            (
+                "admin.rate_limit.read_per_min",
+                self.rate_limit.read_per_min,
+            ),
+            (
+                "admin.rate_limit.write_per_min",
+                self.rate_limit.write_per_min,
+            ),
+            (
+                "admin.rate_limit.expensive_per_min",
+                self.rate_limit.expensive_per_min,
+            ),
+        ] {
+            if value == 0 {
+                return Err(invalid(key, "must be at least 1"));
+            }
+        }
+        if self.limits.bulk_max_items == 0 {
+            return Err(invalid("admin.limits.bulk_max_items", "must be at least 1"));
+        }
+        if self.limits.export_max_rows == 0 {
+            return Err(invalid(
+                "admin.limits.export_max_rows",
+                "must be at least 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `[admin.rate_limit]`: management calls per minute per principal, by class.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AdminRateLimitSection {
+    pub(crate) read_per_min: u64,
+    pub(crate) write_per_min: u64,
+    pub(crate) expensive_per_min: u64,
+}
+
+impl Default for AdminRateLimitSection {
+    fn default() -> Self {
+        AdminRateLimitSection {
+            read_per_min: 600,
+            write_per_min: 120,
+            expensive_per_min: 10,
+        }
+    }
+}
+
+/// `[admin.limits]`: the most items one bulk request may carry, and `export_max_rows`, the most
+/// rollup rows one spend export may hold; more ends the export as `failed` with
+/// `row_cap_exceeded` (design §8.11 exports, OD-7).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AdminLimitsSection {
+    pub(crate) bulk_max_items: usize,
+    pub(crate) export_max_rows: u64,
+}
+
+impl Default for AdminLimitsSection {
+    fn default() -> Self {
+        AdminLimitsSection {
+            bulk_max_items: 100,
+            export_max_rows: 5_000_000,
+        }
+    }
+}
+
+/// `[request_log]` (design §8.26.3, §8.26.4, §8.16): the queue and writer of the request log, the
+/// limit of failed-authentication details, the redaction pattern limits, and the retention of the
+/// log tables that no setting overrides.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RequestLogSection {
+    /// Master switch; off, no request is logged and no log job runs.
+    pub(crate) enabled: bool,
+    pub(crate) queue_capacity: usize,
+    pub(crate) batch_rows: usize,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) batch_interval: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) rollup_interval: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) statement_timeout: Duration,
+    pub(crate) write_retries: u32,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) retry_backoff: Duration,
+    /// Writes failing for this long raise `request_log_write_failing`.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) alert_after: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) shutdown_grace: Duration,
+    /// Failed-authentication detail rows per instance per second.
+    pub(crate) auth_failure_per_second: u32,
+    /// Failed-authentication detail rows per client IP per minute.
+    pub(crate) auth_failure_per_ip_per_minute: u32,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) policy_refresh: Duration,
+    /// Most extra redaction patterns a policy may carry, and the longest one in characters.
+    pub(crate) max_redaction_patterns: usize,
+    pub(crate) max_redaction_pattern_chars: usize,
+    /// `statement_timeout` of the management reads (list, detail, analytics).
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) query_statement_timeout: Duration,
+    /// Days the rollup tables and the health checks are kept.
+    pub(crate) rollup_days: u32,
+    pub(crate) health_check_days: u32,
+}
+
+impl Default for RequestLogSection {
+    fn default() -> Self {
+        RequestLogSection {
+            enabled: true,
+            queue_capacity: 50_000,
+            batch_rows: 2_000,
+            batch_interval: Duration::from_millis(500),
+            rollup_interval: Duration::from_secs(10),
+            statement_timeout: Duration::from_secs(5),
+            write_retries: 3,
+            retry_backoff: Duration::from_millis(200),
+            alert_after: Duration::from_secs(60),
+            shutdown_grace: Duration::from_secs(10),
+            auth_failure_per_second: 50,
+            auth_failure_per_ip_per_minute: 20,
+            policy_refresh: Duration::from_secs(30),
+            max_redaction_patterns: 50,
+            max_redaction_pattern_chars: 500,
+            query_statement_timeout: Duration::from_secs(10),
+            rollup_days: 400,
+            health_check_days: 90,
+        }
+    }
+}
+
+impl RequestLogSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        for (key, value) in [
+            ("request_log.queue_capacity", self.queue_capacity),
+            ("request_log.batch_rows", self.batch_rows),
+            (
+                "request_log.max_redaction_patterns",
+                self.max_redaction_patterns,
+            ),
+            (
+                "request_log.max_redaction_pattern_chars",
+                self.max_redaction_pattern_chars,
+            ),
+        ] {
+            if value == 0 {
+                return Err(invalid(key, "must be at least 1"));
+            }
+        }
+        for (key, value) in [
+            (
+                "request_log.auth_failure_per_second",
+                self.auth_failure_per_second,
+            ),
+            (
+                "request_log.auth_failure_per_ip_per_minute",
+                self.auth_failure_per_ip_per_minute,
+            ),
+            ("request_log.rollup_days", self.rollup_days),
+            ("request_log.health_check_days", self.health_check_days),
+        ] {
+            if value == 0 {
+                return Err(invalid(key, "must be at least 1"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pattern_limits(&self) -> litellm_domain::request_log::PatternLimits {
+        litellm_domain::request_log::PatternLimits {
+            max_patterns: self.max_redaction_patterns,
+            max_pattern_chars: self.max_redaction_pattern_chars,
+        }
+    }
+
+    pub(crate) fn writer(&self) -> litellm_infra_postgres::request_log::WriterConfig {
+        litellm_infra_postgres::request_log::WriterConfig {
+            batch_interval: self.batch_interval,
+            batch_rows: self.batch_rows,
+            rollup_interval: self.rollup_interval,
+            statement_timeout: self.statement_timeout,
+            retries: self.write_retries,
+            backoff_base: self.retry_backoff,
+            alert_after: self.alert_after,
+            shutdown_grace: self.shutdown_grace,
+        }
+    }
 }

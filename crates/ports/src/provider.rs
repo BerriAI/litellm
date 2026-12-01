@@ -343,6 +343,9 @@ pub struct FrozenRequest {
     pub image_count: u32,
     pub tool_schema_bytes: u64,
     pub streaming: bool,
+    /// The instant the call is priced at: its cost adjustment is resolved there for the bound and
+    /// for the settlement alike (persisted on the operation at admission, §8.8).
+    pub priced_at: jiff::Timestamp,
 }
 
 impl FrozenRequest {
@@ -363,6 +366,7 @@ impl fmt::Debug for FrozenRequest {
             .field("image_count", &self.image_count)
             .field("tool_schema_bytes", &self.tool_schema_bytes)
             .field("streaming", &self.streaming)
+            .field("priced_at", &self.priced_at)
             .finish_non_exhaustive()
     }
 }
@@ -579,6 +583,35 @@ pub trait PriceLookup: Send + Sync {
         provider: &ProviderId,
         model: &str,
     ) -> Option<Arc<CatalogEntry>>;
+
+    /// [`model`](PriceLookup::model) with the cost adjustment that applies at the provider's level
+    /// at `at` laid over its rates (§8.8). `at` is the instant the call is priced at, persisted on
+    /// its operation, so the bound and the settlement carry one adjustment. The default knows no
+    /// adjustment, which only a lookup without adjustment data may keep.
+    fn model_at(
+        &self,
+        version: &PriceVersion,
+        provider: &ProviderId,
+        model: &str,
+        _at: jiff::Timestamp,
+    ) -> Option<Arc<CatalogEntry>> {
+        self.model(version, provider, model)
+    }
+
+    /// [`model_at`](PriceLookup::model_at) for a call of the deployment `row`: an organization's
+    /// private deployment is priced under that organization's own price overrides and every
+    /// deployment under the cost adjustment that applies to it (§8.8). The default knows neither,
+    /// which only a lookup without organization or adjustment data may keep.
+    fn model_for(
+        &self,
+        version: &PriceVersion,
+        _row: &DeploymentRow,
+        provider: &ProviderId,
+        model: &str,
+        at: jiff::Timestamp,
+    ) -> Option<Arc<CatalogEntry>> {
+        self.model_at(version, provider, model, at)
+    }
 }
 
 pub type ProviderFuture<'a, T> = BoxFuture<'a, Result<T, UpstreamError>>;

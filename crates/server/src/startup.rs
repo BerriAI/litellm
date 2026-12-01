@@ -23,6 +23,8 @@ use litellm_api_http::inbound::{self, Plane};
 use litellm_api_http::inference::{self as inference_http, AuthHeaderNames, Edge};
 use litellm_api_http::metrics as metrics_http;
 use litellm_api_http::ops::{self, DrainState};
+use litellm_app::admin::billing_import::{BillingImport, ImportItemStatus, ImportedOperation};
+use litellm_app::admin::exports::{SpendExportCleanup, SpendExportJob};
 use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
@@ -85,6 +87,7 @@ use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::k8s::K8sObserver;
 use litellm_infra_http::ws::HttpSocketDialer;
 use litellm_infra_http::{Egress, HttpClients, SystemResolver};
+use litellm_infra_integrations_finops::spend_export::SpendExportEncoders;
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
@@ -94,6 +97,7 @@ use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::error::PoolError;
 use litellm_infra_postgres::event_log::PgEventPayloads;
+use litellm_infra_postgres::health_checks::PgHealthChecks;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo};
@@ -109,6 +113,7 @@ use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
+use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_providers_anthropic::SkillsDeps;
 use litellm_infra_providers_compat::adapter::CompatDeps;
@@ -135,18 +140,19 @@ use litellm_infra_telemetry::sentry::{SentryClient, SentryConfig, install_panic_
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_infra_tokenizer::{builtin_names, load_builtin};
 use litellm_ports::alerting::{DbFailureClass, OpsAlertWriter};
+use litellm_ports::billing_import::BillingImportRepo;
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
 use litellm_ports::clock::Clock;
 use litellm_ports::clock::{IdGen, RandomDraw};
 use litellm_ports::config::{SeedRepoError, SnapshotError};
 use litellm_ports::health::HealthStore;
+use litellm_ports::idempotency::IdempotencyLedger;
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
 use litellm_ports::passthrough::PassthroughCredentials;
 use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
 use litellm_ports::session::SocketDialer;
-use litellm_ports::session_summary::NoSessionFallback;
 use litellm_ports::telemetry::{PlatformMetrics, PlatformStats, ServiceMetrics};
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
@@ -165,6 +171,10 @@ use crate::config::{
 use crate::console_assets;
 use crate::hot_reload::ConfigWatcher;
 use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
+use crate::mcp_gateway;
+use crate::mcp_wiring;
+use crate::models_wiring;
+use crate::ops_wiring::{self, OpsParts};
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
 use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
 use crate::p9_wiring;
@@ -179,7 +189,7 @@ const LISTEN: &str = "listen";
 const SNAPSHOT_LOAD: &str = "snapshot_load";
 const BACKLOG_DRAIN: &str = "backlog_drain";
 pub(crate) const LICENSE_EVALUATION: &str = "license_evaluation";
-const SCHEDULER: &str = "scheduler";
+pub(crate) const SCHEDULER: &str = "scheduler";
 const HTTP_LISTEN: &str = "http_listen";
 const READY: &str = "ready";
 const PLATFORM_EXPORT: &str = "platform_export";
@@ -280,6 +290,144 @@ pub(crate) fn check_config(path: &Path, seed: Option<&Path>) -> ExitCode {
     }
 }
 
+/// `billing-import --file <jsonl> --actor <email>`: the use case of `POST /admin/v1/billing-imports`
+/// over a file of ledger records (one JSON object per line). Only with `billing.maintenance = true`;
+/// the actor must be an active `platform_admin` of the database. One result line per record goes to
+/// stdout; the exit code is 0 only when every record was imported or already imported.
+pub(crate) async fn billing_import(path: &Path, file: &Path, actor_email: &str) -> ExitCode {
+    let log = match init_global(&LogConfig::default()) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("cannot initialize logging: {error}");
+            return Exit::Other.code();
+        }
+    };
+    match run_billing_import(path, file, actor_email, &log).await {
+        Ok(code) => code,
+        Err(error) => error.report(),
+    }
+}
+
+async fn run_billing_import(
+    path: &Path,
+    file: &Path,
+    actor_email: &str,
+    log: &LogHandle,
+) -> Result<ExitCode, StartupError> {
+    let boot = bootstrap(path, log)?;
+    let cfg = &boot.loaded.config;
+    if !cfg.billing.maintenance {
+        return Err(
+            fail(BOOTSTRAP_CONFIG, Exit::Config, "maintenance_required")(
+                "billing imports run only with billing.maintenance = true",
+            ),
+        );
+    }
+    let batch = read_import_file(file)?;
+    let secrets = secrets_kek(cfg, &boot.http).await?;
+    let pools = PgPools::connect(&cfg.postgres.pools_config(
+        secrets.pg_url.clone(),
+        secrets.read_replica_url.clone(),
+        "litellm_billing_import".to_owned(),
+    ))
+    .await
+    .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
+    verify_schema(pools.admin()).await.map_err(|error| {
+        let (exit, kind) = match &error {
+            SchemaError::Mismatch { .. } => (Exit::Schema, "schema_mismatch"),
+            SchemaError::Missing => (Exit::Schema, "schema_missing"),
+            SchemaError::Db(_) => (Exit::Dependency, "postgres_error"),
+        };
+        fail(POSTGRES, exit, kind)(error)
+    })?;
+    // The partitions of this month and the coming ones, so no record lands in the DEFAULT
+    // partition; a record of an earlier month needs the partition the restored database has.
+    ensure_partitions(&pools, cfg.billing.partition_lock_timeout).await?;
+    let import = BillingImport::new(
+        PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
+        PgIdempotencyRepo::new(&pools),
+        UlidGen,
+        true,
+        cfg.admin.limits.bulk_max_items,
+    );
+    let outcome = import_in_chunks(
+        &import,
+        actor_email,
+        &batch,
+        cfg.admin.limits.bulk_max_items,
+    )
+    .await;
+    if let Err(error) = pools.close().await {
+        tracing::warn!(%error, "postgres_pools_close_failed");
+    }
+    outcome
+}
+
+/// The records of `file`, one JSON object per non-empty line.
+fn read_import_file(file: &Path) -> Result<Vec<ImportedOperation>, StartupError> {
+    let invalid = fail(BOOTSTRAP_CONFIG, Exit::Config, "import_file_invalid");
+    let text = std::fs::read_to_string(file)
+        .map_err(|error| invalid(format!("{}: {error}", file.display())))?;
+    let mut batch = Vec::new();
+    for (number, line) in text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+    {
+        let item = serde_json::from_str(line).map_err(|error| {
+            fail(BOOTSTRAP_CONFIG, Exit::Config, "import_file_invalid")(format!(
+                "line {}: {error}",
+                number + 1
+            ))
+        })?;
+        batch.push(item);
+    }
+    if batch.is_empty() {
+        return Err(fail(BOOTSTRAP_CONFIG, Exit::Config, "import_file_invalid")(
+            format!("{}: no records", file.display()),
+        ));
+    }
+    Ok(batch)
+}
+
+/// Imports `batch` in chunks of at most `max_items`, printing one result line per record.
+async fn import_in_chunks<R, I, G>(
+    import: &BillingImport<R, I, G>,
+    actor_email: &str,
+    batch: &[ImportedOperation],
+    max_items: usize,
+) -> Result<ExitCode, StartupError>
+where
+    R: BillingImportRepo,
+    I: IdempotencyLedger,
+    G: IdGen,
+{
+    let actor = import
+        .platform_admin_actor(actor_email)
+        .await
+        .map_err(fail(POSTGRES, Exit::Other, "import_refused"))?;
+    let mut clean = true;
+    for chunk in batch.chunks(max_items) {
+        let results = import.import(&actor, chunk).await.map_err(fail(
+            POSTGRES,
+            Exit::Other,
+            "import_refused",
+        ))?;
+        for result in &results {
+            clean &= matches!(
+                result.status,
+                ImportItemStatus::Imported | ImportItemStatus::AlreadyImported
+            );
+            println!("{}", result.to_json());
+        }
+    }
+    Ok(if clean {
+        ExitCode::SUCCESS
+    } else {
+        Exit::Other.code()
+    })
+}
+
 /// Starts the gateway, serves until SIGTERM/SIGINT and shuts down gracefully.
 pub(crate) async fn run(path: &Path, role: Role) -> ExitCode {
     // The default level until the file is read; it then sets the configured one.
@@ -340,6 +488,8 @@ struct Lifecycle {
     grace: Duration,
     readiness: Option<Arc<ReadinessWriter>>,
     http: Option<(CancellationToken, JoinHandle<()>)>,
+    /// Cancelled first at shutdown: the MCP streams this instance holds end and new ones are refused.
+    mcp_drain: Option<CancellationToken>,
     metrics: Option<(CancellationToken, JoinHandle<()>)>,
     exports: Option<PlatformExport>,
     inference: Option<InferenceHandles>,
@@ -357,6 +507,7 @@ impl Lifecycle {
             grace: Duration::ZERO,
             readiness: None,
             http: None,
+            mcp_drain: None,
             metrics: None,
             exports: None,
             inference: None,
@@ -449,6 +600,26 @@ async fn start(
         pdf_worker_cpu_seconds = cfg.rag.pdf_worker_cpu_seconds,
         "pdf_extraction_configured"
     );
+    tracing::info!(
+        allowed_hosts = cfg.mcp.allowed_hosts.len(),
+        allowed_origins = cfg.mcp.allowed_origins.len(),
+        protocol_versions = cfg.mcp.protocol_versions.len(),
+        session_idle_timeout_secs = cfg.mcp.session_idle_timeout.as_secs(),
+        per_owner_session_cap = cfg.mcp.per_owner_session_cap,
+        replay_window_secs = cfg.mcp.replay_window_secs,
+        replay_max_events = cfg.mcp.replay_max_events,
+        internal_cidrs = cfg.mcp.internal_cidrs.len(),
+        allowed_clients = cfg.mcp.allowed_clients.len(),
+        user_management_mode = cfg.mcp.user_management_mode,
+        public_registry = cfg.mcp.public_registry.enabled,
+        tool_prefix_separator = cfg.mcp.tool_prefix_separator,
+        use_short_prefix = cfg.mcp.use_short_prefix,
+        max_message_bytes = cfg.mcp.max_message_bytes,
+        max_sse_event_bytes = cfg.mcp.max_sse_event_bytes,
+        page_cap = cfg.mcp.page_cap,
+        bridge_max_rounds = cfg.mcp.bridge_max_rounds,
+        "mcp_configured"
+    );
     report_legacy_otel_variables();
     life.completed(BOOTSTRAP_CONFIG);
     let secrets = secrets_kek(cfg, &boot.http).await?;
@@ -472,6 +643,8 @@ async fn start(
     let redis_config = cfg.redis.redis_config(secrets.redis.clone());
     let keys = KeySpace::new(&redis_config.key_prefix);
     let redis = RedisClient::connect_lazy(redis_config);
+    let mcp_redis = redis.clone();
+    let mcp_keys = keys.clone();
     life.completed(REDIS);
     let metrics = metrics_registry(cfg)?;
     if let Some(exports) = &life.exports {
@@ -498,6 +671,17 @@ async fn start(
         resolver: &secrets.resolver,
         snapshot: &snapshot,
     });
+    let mcp_credentials = mcp_gateway::credentials(mcp_gateway::CredentialParts {
+        cfg,
+        http: &boot.http,
+        pools: &pools,
+        keyring: &secrets.keyring,
+        resolver: &secrets.resolver,
+        snapshot: &snapshot,
+        redis: &redis,
+        keys: &keys,
+        credentials: &credential_service,
+    });
     let identity = identity_wiring::build(
         IdentityParts {
             cfg,
@@ -512,11 +696,15 @@ async fn start(
             authenticator: &auth,
             license,
             counters: Arc::new(GateCounters::default()),
+            login_capture: Some(mcp_credentials.capture()),
+            instance,
+            logout_hook: mcp_credentials.logout_hook(),
         },
         license_writer,
         p8_core.invitation_delivery(),
     )
     .await?;
+    mcp_credentials.attach(&identity);
     let end_users = Arc::new(EndUserCache::new(
         PgEndUserRepo::new(&pools, Arc::new(UlidGen)),
         END_USER_CACHE_TTL,
@@ -584,6 +772,19 @@ async fn start(
     for job in identity.jobs(&pools)? {
         jobs.register(job);
     }
+    let request_log = request_log_services(
+        cfg,
+        &pools,
+        &team_sealer,
+        Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
+        p8_core.ops(),
+        instance,
+        role,
+        &mut jobs,
+        life.tasks(),
+    )
+    .await;
+    let request_log_routes = request_log_routes(cfg, &pools, &identity, &team_sealer);
     let harness = p9_wiring::harness_service(p9_wiring::HarnessParts {
         cfg,
         pools: &pools,
@@ -637,10 +838,14 @@ async fn start(
     );
     let probe_providers = Arc::clone(&providers.registry);
     let probe_credentials = Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>;
+    let ops_providers = Arc::clone(&probe_providers);
+    let ops_credentials = Arc::clone(&probe_credentials);
+    let ops_health = Arc::clone(&health_store) as Arc<dyn HealthStore>;
+    let ops_billing = billing.clone();
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
-            let inference = inference(InferenceParts {
+            let mut inference = inference(InferenceParts {
                 boot: &boot,
                 pools: &pools,
                 secrets: &secrets,
@@ -664,6 +869,7 @@ async fn start(
                 metrics: Arc::clone(&metrics),
                 harness,
                 p8: &p8,
+                request_log: request_log.clone(),
             })?;
             life.inference = Some(inference.shutdown_handles());
             inference.surface.load_routes().await.map_err(fail(
@@ -673,6 +879,31 @@ async fn start(
             ))?;
             let Tasks { stop, set } = life.tasks();
             inference.surface.spawn(stop, set);
+            let mcp = mcp_gateway::gateway(
+                mcp_gateway::GatewayParts {
+                    cfg,
+                    http: &boot.http,
+                    pools: &pools,
+                    snapshot: &snapshot,
+                    redis: &mcp_redis,
+                    keys: &mcp_keys,
+                    instance,
+                    identity: &identity,
+                    credentials: mcp_credentials.clone(),
+                    credential_service: &credential_service,
+                    resolver: &secrets.resolver,
+                    admission: Arc::clone(&inference.mcp_admission),
+                    guardrails: litellm_app::guardrails::mcp_hooks::GuardrailMcpHooks::new(
+                        p8.guardrails(),
+                        snapshot.clone(),
+                    ),
+                    auth_headers: identity.auth_headers(),
+                },
+                life.tasks(),
+            )
+            .await?;
+            life.mcp_drain = Some(mcp.drain);
+            inference.mcp = Some(mcp.router);
             tracing::info!(
                 recovery_hooks = recovery_hooks_registered,
                 max_background_executions = cfg.responses.responses_config().background.max_executions,
@@ -695,6 +926,51 @@ async fn start(
         search_providers: search_providers.clone(),
         providers: probe_providers,
         provider_credentials: probe_credentials,
+    });
+    let mcp_admin = mcp_gateway::admin(
+        mcp_gateway::AdminParts {
+            cfg,
+            http: &boot.http,
+            pools: &pools,
+            snapshot: &snapshot,
+            redis: &mcp_redis,
+            keys: &mcp_keys,
+            instance,
+            identity: &identity,
+            credentials: mcp_credentials,
+            credential_service: &credential_service,
+            resolver: &secrets.resolver,
+        },
+        life.tasks(),
+    )
+    .await?;
+    let ops_routes = ops_wiring::routes(OpsParts {
+        identity: &identity,
+        cfg,
+        pools: &pools,
+        http: boot.http.clone(),
+        redis: redis.clone(),
+        keys: keys.clone(),
+        readiness: readiness.handle.clone(),
+        health: ops_health,
+        billing: ops_billing,
+        instance,
+        snapshot: snapshot.clone(),
+        providers: ops_providers,
+        credentials: ops_credentials,
+        kek_ids: secrets.keyring.kek_ids(),
+        credential_service: Arc::clone(&credential_service),
+        team_sealer: Arc::clone(&team_sealer),
+    })?;
+    let model_routes = models_wiring::routes(models_wiring::ModelsParts {
+        cfg,
+        identity: &identity,
+        pools: &pools,
+        http: &boot.http,
+        credentials: &credential_service,
+        snapshot: &snapshot,
+        registry: &providers.registry,
+        aliases: &boot.aliases,
     });
     let search_routes = serving.as_ref().map(|inference| {
         p9_wiring::search_routes(
@@ -723,7 +999,21 @@ async fn start(
             readiness.handle.clone(),
             serving,
             search_routes,
-            identity.surfaces().merge(p8.surfaces()).merge(admin_routes),
+            identity
+                .surfaces()
+                .merge(p8.surfaces())
+                .merge(admin_routes)
+                .merge(mcp_admin)
+                .merge(mcp_wiring::admin_routes(mcp_wiring::McpAdminParts {
+                    cfg: &cfg.mcp,
+                    identity: &identity,
+                    pools: &pools,
+                    redis: &mcp_redis,
+                    keys: &mcp_keys,
+                }))
+                .merge(ops_routes)
+                .merge(request_log_routes)
+                .merge(model_routes),
         )
         .await?,
     );
@@ -755,6 +1045,10 @@ const CANCELLED_CALLS_SETTLE: Duration = Duration::from_secs(5);
 /// The services and edge of the inference routes.
 struct Inference {
     services: Arc<PipelineServices<PgApi>>,
+    /// The admission service the MCP tool calls share with the inference pipeline.
+    mcp_admission: Arc<mcp_gateway::PgAdmission>,
+    /// The MCP routes of the data plane, set once the inference side exists.
+    mcp: Option<Router>,
     edge: Edge,
     drain: Arc<DrainState>,
     surface: Surface,
@@ -808,6 +1102,7 @@ struct InferenceParts<'a> {
     metrics: Arc<MetricsRegistry>,
     harness: Option<Arc<p9_wiring::PgSessionService>>,
     p8: &'a P8,
+    request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
 }
 
 /// The sealer of team data keys over the PostgreSQL key store.
@@ -1056,6 +1351,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         metrics,
         harness,
         p8,
+        request_log,
     } = parts;
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -1066,7 +1362,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let health_view = HealthView::new(store.clone(), Arc::clone(&clock))
         .with_cooldown_metrics(snapshot.clone(), Arc::clone(&service_metrics))
         .with_cooldown_alerts(p8.ops())
-        .with_alert_windows(p8.windows(), snapshot.clone(), p8.slow_after());
+        .with_alert_windows(p8.windows(), snapshot.clone(), p8.slow_after())
+        .with_health_history(Arc::new(PgHealthChecks::new(pools)), instance);
     let health = Arc::new(if cfg.alerting.notify_recovery {
         health_view.with_recovery_alerts()
     } else {
@@ -1140,6 +1437,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             config_deadline: cfg.config_sync.deadline,
             fail_open: cfg.ratelimit.fail_open,
             per_scope_headers: cfg.ratelimit.per_scope_headers,
+            maintenance: cfg.billing.maintenance,
         },
     )
     .with_settlement_observer(p8.settlements());
@@ -1174,11 +1472,14 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let tasks = TaskTracker::new();
     let sessions = Arc::new(SessionSummaries::new(
         Arc::new(RedisSessionSummaries::new(redis.clone(), keys.clone())),
-        Arc::new(NoSessionFallback),
+        Arc::new(litellm_infra_postgres::request_log::PgSessionFallback::new(
+            pools,
+        )),
         Arc::clone(&service_metrics),
         tasks.clone(),
     ));
-    let admission: Arc<dyn litellm_app::inference::CallAdmission> = Arc::new(admission);
+    let mcp_admission = Arc::new(admission);
+    let admission: Arc<dyn litellm_app::inference::CallAdmission> = mcp_admission.clone();
     let jobs = Arc::new(litellm_app::jobs::async_jobs::AsyncJobService::new(
         litellm_app::jobs::async_jobs::JobServices {
             repo: Arc::new(litellm_infra_postgres::async_jobs::PgAsyncJobRepo::new(
@@ -1277,6 +1578,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             Arc::new(GuardrailTranscriptionCheck::new(p8.guardrails())),
         ),
         agents: None,
+        request_log,
     };
     let a2a = p9_wiring::a2a_routes(p9_wiring::A2aParts {
         cfg,
@@ -1312,6 +1614,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     .map_err(fail(SCHEDULER, Exit::Other, "p4_wiring_invalid"))?;
     Ok(Inference {
         services,
+        mcp_admission,
+        mcp: None,
         edge,
         drain,
         surface,
@@ -1392,6 +1696,10 @@ fn readiness(
         Arc::new(SystemClock),
         snapshot.clone(),
     );
+    writer.set_maintenance(cfg.billing.maintenance);
+    if cfg.billing.maintenance {
+        tracing::warn!(event = "maintenance_mode_on");
+    }
     ReadinessPair {
         writer: Arc::new(writer),
         handle,
@@ -1700,6 +2008,15 @@ async fn ensure_partitions(pools: &PgPools, lock_timeout: Duration) -> Result<()
             .map_err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed"))?;
         tracing::info!(event = "partitions_ensured", table = t.name(), created);
     }
+    // The request log tables too: a row written before the first daily job run would sit in a DEFAULT
+    // partition and make the creation of its day fail.
+    for t in PartitionedTable::REQUEST_LOG {
+        let created = partitions
+            .ensure_unfenced(t, litellm_app::request_log::jobs::partitions_ahead(t))
+            .await
+            .map_err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed"))?;
+        tracing::info!(event = "partitions_ensured", table = t.name(), created);
+    }
     Ok(())
 }
 
@@ -1943,6 +2260,14 @@ fn scheduler(
         retention: MONTH_BOUND.saturating_mul(retention.spend_events.saturating_add(1)),
         batch: PRICE_BACKFILL_BATCH,
     }));
+    jobs.register(Box::new(SpendExportJob {
+        repo: PgSpendExports::new(pools),
+        encoders: SpendExportEncoders,
+        max_rows: cfg.admin.limits.export_max_rows,
+    }));
+    jobs.register(Box::new(SpendExportCleanup {
+        repo: PgSpendExports::new(pools),
+    }));
     for job in p4_wiring::leader_jobs(cfg, pools, billing, &upstream.snapshot) {
         jobs.register(job);
     }
@@ -1964,17 +2289,20 @@ fn scheduler(
         credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
         repo: PgDiscoveryRepo::new(pools),
     }));
-    jobs.register(Box::new(ActiveProbe::new(ProbeServices {
-        snapshot,
-        providers: Arc::clone(&providers.registry),
-        credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
-        health,
-        billing: billing.clone(),
-        teams: billing.clone(),
-        clock: Arc::new(SystemClock),
-        ids: Arc::new(UlidGen),
-        instance,
-    })));
+    jobs.register(Box::new(
+        ActiveProbe::new(ProbeServices {
+            snapshot,
+            providers: Arc::clone(&providers.registry),
+            credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
+            health,
+            billing: billing.clone(),
+            teams: billing.clone(),
+            clock: Arc::new(SystemClock),
+            ids: Arc::new(UlidGen),
+            instance,
+        })
+        .with_health_log(Arc::new(PgHealthChecks::new(pools))),
+    ));
     Ok(jobs)
 }
 
@@ -2263,6 +2591,7 @@ async fn http_listen(
             a2a,
             harness,
             apply,
+            mcp,
             ..
         }) => {
             inbound_config.body_limit_exemption = surface.exemption();
@@ -2273,6 +2602,10 @@ async fn http_listen(
             };
             let inference = match harness {
                 Some(harness) => harness.merge(inference),
+                None => inference,
+            };
+            let inference = match mcp {
+                Some(mcp) => mcp.merge(inference),
                 None => inference,
             };
             apply.merge(surface.attach(match search {
@@ -2444,6 +2777,10 @@ impl Lifecycle {
     async fn shutdown(mut self) -> ExitCode {
         if let Some(readiness) = &self.readiness {
             readiness.set_shutting_down();
+        }
+        if let Some(drain) = &self.mcp_drain {
+            tracing::info!("mcp_drain_started");
+            drain.cancel();
         }
         if let Some(inference) = &self.inference {
             inference.drain.begin();
@@ -2687,4 +3024,155 @@ impl PlatformExport {
             sentry.shutdown().await;
         }
     }
+}
+
+/// The request log (design §8.26.3): on the roles that admit requests the queue and its single
+/// writer task, the policy refresh and the hook the edge opens a context with; on every role the
+/// four leader-elected jobs. `None` when `[request_log] enabled` is false or the role admits no
+/// request. A policy that cannot be read at start is logged and the platform default (no body
+/// kept) applies until a refresh succeeds.
+#[allow(clippy::too_many_arguments)] // the pieces the log is wired from
+async fn request_log_services(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    sealer: &Arc<PgTeamSealer>,
+    metrics: Arc<dyn ServiceMetrics>,
+    ops: Arc<dyn OpsAlertWriter>,
+    instance: InstanceId,
+    role: Role,
+    jobs: &mut JobScheduler<PgJobLock, PgJobRunRepo, SystemClock>,
+    tasks: Tasks<'_>,
+) -> Option<Arc<litellm_app::request_log::RequestLogHook>> {
+    use litellm_app::request_log::jobs::{
+        RequestLogErasure, RequestLogPartitions, RequestLogRetention, RequestLogRetentionJob,
+        RequestLogShortRetention,
+    };
+    use litellm_infra_postgres::request_log::PgRequestLogMaintenance;
+    let section = &cfg.request_log;
+    if !section.enabled {
+        tracing::info!(event = "request_log_disabled");
+        return None;
+    }
+    let retention = RequestLogRetention {
+        details_days: cfg.retention.request_log_days,
+        bodies_days: cfg.retention.body_retention_cap_days,
+        rollup_days: section.rollup_days,
+        health_days: section.health_check_days,
+    };
+    let lock_timeout = cfg.billing.partition_lock_timeout;
+    jobs.register(Box::new(RequestLogPartitions {
+        repo: PgPartitionMaintenance::new(pools, lock_timeout, Arc::new(UlidGen)),
+    }));
+    jobs.register(Box::new(RequestLogRetentionJob {
+        repo: PgPartitionMaintenance::new(pools, lock_timeout, Arc::new(UlidGen)),
+        clock: SystemClock,
+        retention,
+    }));
+    jobs.register(Box::new(RequestLogShortRetention {
+        repo: PgRequestLogMaintenance::new(pools),
+        clock: SystemClock,
+        retention,
+    }));
+    jobs.register(Box::new(RequestLogErasure {
+        repo: PgRequestLogMaintenance::new(pools),
+        ids: UlidGen,
+    }));
+    if !matches!(role, Role::All | Role::DataPlane) {
+        return None;
+    }
+    request_log_hook(cfg, pools, sealer, metrics, ops, instance, tasks).await
+}
+
+/// The queue, the writer task, the policy refresh and the hook of an instance that admits
+/// requests; `None` when the redaction of the log cannot be built.
+async fn request_log_hook(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    sealer: &Arc<PgTeamSealer>,
+    metrics: Arc<dyn ServiceMetrics>,
+    ops: Arc<dyn OpsAlertWriter>,
+    instance: InstanceId,
+    tasks: Tasks<'_>,
+) -> Option<Arc<litellm_app::request_log::RequestLogHook>> {
+    use litellm_app::request_log::{
+        PolicyCache, RequestLogHook, RequestLogQueue, ServiceLogMetrics,
+    };
+    use litellm_infra_postgres::request_log::{PgRequestLogPolicyRepo, RequestLogWriter};
+    let section = &cfg.request_log;
+    let log_metrics: Arc<dyn litellm_ports::request_log::RequestLogMetrics> =
+        Arc::new(ServiceLogMetrics(metrics));
+    let rollups = Arc::new(litellm_domain::request_log::RollupAccumulator::new());
+    let (sink, receiver) = RequestLogQueue::new(
+        section.queue_capacity,
+        Arc::clone(&log_metrics),
+        Arc::clone(&rollups),
+    );
+    let writer = RequestLogWriter::new(
+        pools.logging().clone(),
+        Arc::clone(sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+        log_metrics,
+        rollups,
+        ops,
+    );
+    let Tasks { stop, set } = tasks;
+    set.spawn(writer.run(receiver, section.writer(), stop.clone()));
+    tracing::info!(event = "request_log_writer_started");
+    let policy = PolicyCache::new();
+    let policy_repo = PgRequestLogPolicyRepo::new(pools);
+    if let Err(error) = policy.refresh(&policy_repo).await {
+        tracing::warn!(event = "request_log_policy_load_failed", %error);
+    }
+    set.spawn(
+        policy
+            .clone()
+            .run(policy_repo, section.policy_refresh, stop.clone()),
+    );
+    let redactor = match litellm_util::redaction::SecretRedactor::new(
+        litellm_util::redaction::DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH,
+    ) {
+        Ok(redactor) => redactor,
+        Err(error) => {
+            tracing::error!(event = "request_log_redactor_failed", %error);
+            return None;
+        }
+    };
+    Some(RequestLogHook::new(
+        Arc::new(sink),
+        Arc::new(policy),
+        redactor,
+        litellm_domain::request_log::AuthFailureDetailLimiter::new(
+            section.auth_failure_per_second,
+            section.auth_failure_per_ip_per_minute,
+        ),
+        Arc::new(OsRandom),
+        Arc::new(SystemClock),
+        litellm_infra_postgres::ids::to_uuid(instance.ulid()),
+    ))
+}
+
+/// The management routes of the request log and the analytics (design §8.26.5): behind the same
+/// authentication as every `/admin/v1` route, over the replica when one is configured.
+fn request_log_routes(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    identity: &crate::identity_wiring::Identity,
+    sealer: &Arc<PgTeamSealer>,
+) -> Router {
+    use litellm_app::admin::analytics::AnalyticsAdmin;
+    use litellm_app::admin::request_logs::RequestLogAdmin;
+    use litellm_infra_postgres::request_log::{PgAnalytics, PgRequestLogQuery};
+    let timeout = cfg.request_log.query_statement_timeout;
+    let admin = Arc::new(RequestLogAdmin::new(
+        PgRequestLogQuery::new(pools, timeout),
+        Arc::clone(sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+        UlidGen,
+        SystemClock,
+    ));
+    let analytics = Arc::new(AnalyticsAdmin::new(PgAnalytics::new(pools, timeout)));
+    litellm_api_http::admin::request_logs::router(identity.admin_auth(), admin, identity.edge())
+        .merge(litellm_api_http::admin::analytics::router(
+            identity.admin_auth(),
+            analytics,
+            identity.edge(),
+        ))
 }

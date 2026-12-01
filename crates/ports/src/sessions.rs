@@ -51,6 +51,10 @@ pub struct SessionRecord {
     pub absolute_expires_at: Timestamp,
     pub csrf_sha256: [u8; 32],
     pub client_ip: IpAddr,
+    /// The normalized address a trusted single sign-on provider asserted as verified at this
+    /// login (`email_verified = true`); `None` for a password session and for a provider that
+    /// does not vouch for the address. Invitation acceptance by an existing account reads it.
+    pub sso_verified_email: Option<String>,
 }
 
 impl fmt::Debug for SessionRecord {
