@@ -208,6 +208,7 @@ def test_usage_detail_serves_the_stored_runs_of_a_guardrail_removed_from_config(
         pytest.param(True, None, "annotated-outcome", id="enable-error-logs-with-annotated-outcome"),
         pytest.param(True, None, "drop-rebuilt-pass", id="enable-error-logs-with-dropped-pass"),
         pytest.param(True, None, "shared-id", id="enable-error-logs-with-shared-id"),
+        pytest.param(True, None, "record-callback-block", id="record-callback-block-with-error-logs-disabled"),
         pytest.param(True, None, "pulse", id="disable-error-logs-again-before-flush"),
     ],
 )
@@ -238,7 +239,8 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
         ).encode()
     )
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
-    if error_log_reload is None:
+    callback_block: Final = error_log_reload == "record-callback-block"
+    if error_log_reload is None or callback_block:
         config["general_settings"]["disable_error_logs"] = disable_error_logs
     config["general_settings"]["use_spend_logs_ledger"] = use_spend_logs_ledger
     config["litellm_settings"]["cache"] = False
@@ -295,6 +297,15 @@ class InputFilter(CustomGuardrail):
 
 class EnableErrorLogs(CustomLogger):
     async def async_post_call_failure_hook(self, request_data, original_exception, **kwargs):
+        if RELOAD_MODE == "record-callback-block":
+            if "input-filter" in str(original_exception):
+                CustomGuardrail(guardrail_name="callback-filter").add_standard_logging_guardrail_information_to_request_data(
+                    guardrail_json_response={"blocked": True},
+                    request_data=request_data,
+                    guardrail_status="guardrail_intervened",
+                    tracing_detail={"guardrail_id": "callback-filter"},
+                )
+            return
         if "input-filter" in str(original_exception):
             evaluations = request_data["metadata"]["standard_logging_guardrail_information"]
             if not PULSE:
@@ -328,7 +339,7 @@ logger = EnableErrorLogs()
             "litellm_params": {
                 "guardrail": (
                     "reload_logging.InputFilter"
-                    if mode == "pre_call" and error_log_reload is not None
+                    if mode == "pre_call" and error_log_reload is not None and not callback_block
                     else "litellm_content_filter"
                 ),
                 "mode": mode,
@@ -390,7 +401,13 @@ logger = EnableErrorLogs()
                     )
 
             expected: Final = (
-                (4, 1, 75.0) if overlapping_responses else (3, 1, 66.7) if rebuild_outcome else (3, 2, 33.3)
+                (4, 3, 25.0)
+                if callback_block
+                else (4, 1, 75.0)
+                if overlapping_responses
+                else (3, 1, 66.7)
+                if rebuild_outcome
+                else (3, 2, 33.3)
             )
             overview: Final = eventually(
                 lambda: proxy.get("/guardrails/usage/overview", window),
@@ -402,7 +419,7 @@ logger = EnableErrorLogs()
             if error_log_reload is not None:
                 canonical: Final = read_rows(
                     'SELECT blocked_count AS blocked FROM "LiteLLM_DailyGuardrailMetrics" WHERE guardrail_id = %s',
-                    ("canonical-input-filter",),
+                    ("callback-filter" if callback_block else "canonical-input-filter",),
                     database_url=database_url,
                 )
                 assert canonical == [{"blocked": 0 if rebuild_outcome else 1}]

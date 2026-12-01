@@ -2149,7 +2149,7 @@ def note_kept_failure_spend_log(request: Mapping[str, object], payload: Mapping[
 
         try:
             kept.actions += covered_guardrail_actions(
-                payload, kept.before, recorded_guardrail_information(request, include_tuples=True), kept.observed
+                payload, (*kept.before, *kept.observed), recorded_guardrail_information(request, include_tuples=True)
             )
         except (AttributeError, TypeError, ValueError):
             verbose_proxy_logger.warning("Skipped malformed spend-log evaluations for the Guardrails Monitor")
@@ -2204,11 +2204,13 @@ async def record_suppressed_failure_guardrail_metrics(
     kept: Final = _KeptFailureGuardrailEvaluations(call_id if isinstance(call_id, str) else "", before)
     token: Final = _kept_failure_spend_log.set(kept if kept.call_id else None)
     try:
-        with observe_guardrail_evaluations(kept.observe):
+        with observe_guardrail_evaluations(kept.observe, request=request):
             yield
     finally:
         _kept_failure_spend_log.reset(token)
-        await queue_guardrail_metric_actions(actions, start_time, kept_row_evaluations=kept.actions)
+        await queue_guardrail_metric_actions(
+            (*actions, *(snapshot.action for snapshot in kept.observed)), start_time, kept_row_evaluations=kept.actions
+        )
         await queue_guardrail_metric_actions(raw_actions, start_time)
 
 

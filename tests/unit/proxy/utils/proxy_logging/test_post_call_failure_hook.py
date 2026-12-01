@@ -1276,6 +1276,13 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
             id="rebuild-independent-pass",
         ),
         pytest.param(
+            False,
+            "old-id",
+            "rebuild-independent-pass",
+            [("canonical-pass", 1, 0), ("old-id", 2, 2)],
+            id="rebuild-independent-pass-with-error-logs-disabled",
+        ),
+        pytest.param(
             True,
             "old-id",
             "changed-outcome-then-annotated-pass",
@@ -1386,11 +1393,18 @@ async def test_failure_callback_preserves_monitor_blocks(
                 evaluations[:] = json.loads(json.dumps(evaluations[:1]))
                 evaluations[0]["guardrail_response"]["detail"] = "second verdict"
             elif callback == "rebuild-independent-pass":
-                CustomGuardrail(guardrail_name="local-block").add_standard_logging_guardrail_information_to_request_data(
+                callback_guardrail = CustomGuardrail(guardrail_name="local-block")
+                callback_guardrail.add_standard_logging_guardrail_information_to_request_data(
                     guardrail_json_response={"source": "guardrail", "annotation": "new result"},
                     request_data=request_data,
                     guardrail_status="success",
                     tracing_detail={"guardrail_id": "canonical-pass"},
+                )
+                callback_guardrail.add_standard_logging_guardrail_information_to_request_data(
+                    guardrail_json_response={"source": "other request"},
+                    request_data={"litellm_call_id": "unrelated-request", "metadata": {}},
+                    guardrail_status="guardrail_intervened",
+                    tracing_detail={"guardrail_id": "unrelated-block"},
                 )
                 evaluations[:] = json.loads(json.dumps(evaluations[-1:]))
             elif mixed_outcome_rebuild:

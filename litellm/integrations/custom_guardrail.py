@@ -95,7 +95,7 @@ _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.Cont
     "litellm_guardrail_self_recorded", default=False
 )
 _guardrail_evaluation_observer: Final[
-    contextvars.ContextVar[Callable[[StandardLoggingGuardrailInformation], None] | None]
+    contextvars.ContextVar[Callable[[StandardLoggingGuardrailInformation, Mapping[str, object]], None] | None]
 ] = contextvars.ContextVar("litellm_guardrail_evaluation_observer", default=None)
 
 
@@ -158,8 +158,23 @@ class GuardrailEvaluationMatches:
 
 
 @contextlib.contextmanager
-def observe_guardrail_evaluations(observer: Callable[[StandardLoggingGuardrailInformation], None]) -> Generator[None]:
-    token: Final = _guardrail_evaluation_observer.set(observer)
+def observe_guardrail_evaluations(
+    observer: Callable[[StandardLoggingGuardrailInformation], None],
+    *,
+    request: Mapping[str, object] | None = None,
+) -> Generator[None]:
+    request_identity: Final = id(request) if request is not None else None
+    call_id: Final = request.get("litellm_call_id") if request is not None else None
+
+    def notify(entry: StandardLoggingGuardrailInformation, source: Mapping[str, object]) -> None:
+        if (
+            request_identity is None
+            or id(source) == request_identity
+            or (call_id and call_id in (source.get("litellm_call_id"), source.get("parent_request_id")))
+        ):
+            observer(entry)
+
+    token: Final = _guardrail_evaluation_observer.set(notify)
     try:
         yield
     finally:
@@ -1819,7 +1834,7 @@ class CustomGuardrail(CustomLogger):
         _append_guardrail_info(metadata_bucket)
         observer: Final = _guardrail_evaluation_observer.get()
         if observer is not None:
-            observer(evaluation)
+            observer(evaluation, request_data)
         _sync_guardrail_info_to_logging_obj(request_data, request_data.get("litellm_logging_obj"))
 
         _guardrail_self_recorded.set(True)

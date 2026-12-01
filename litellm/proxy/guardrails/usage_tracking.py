@@ -622,12 +622,11 @@ def guardrail_metric_snapshots(
 
 def covered_guardrail_actions(
     payload: Mapping[str, object],
-    before: Sequence[GuardrailMetricSnapshot],
+    recorded: Sequence[GuardrailMetricSnapshot],
     current: Sequence[Mapping[str, object]],
-    observed: Sequence[GuardrailMetricSnapshot] = (),
 ) -> tuple[tuple[str, str], ...]:
     kept: Final = Counter(spend_log_guardrail_actions(payload))
-    originals: Final = dict(enumerate((*before, *observed)))
+    originals: Final = dict(enumerate(recorded))
     current_snapshots: Final = guardrail_metric_snapshots(current)
     replaced: Final[list[tuple[str, str]]] = []  # mutable-ok: collect matched occurrences in one pass
     rebuilt: Final[list[GuardrailMetricSnapshot]] = []  # mutable-ok: match stable identities first
@@ -640,9 +639,7 @@ def covered_guardrail_actions(
         )
         if index is not None:
             kept[snapshot.action] -= 1
-            original = originals.pop(index)
-            if index < len(before):
-                replaced.append(original.action)
+            replaced.append(originals.pop(index).action)
         elif isinstance(identity, int):
             rebuilt.append(snapshot)
     if not rebuilt or not originals:
@@ -654,7 +651,7 @@ def covered_guardrail_actions(
         for position, snapshot in enumerate(rebuilt):
             if kept[snapshot.action] > 0 and matches.match(position, candidates):
                 kept[snapshot.action] -= 1
-    replaced.extend(originals[i].action for i in matches.matched_originals if i < len(before))
+    replaced.extend(originals[i].action for i in matches.matched_originals)
     return (*kept.elements(), *replaced)
 
 
