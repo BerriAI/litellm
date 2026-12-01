@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, Page};
+use super::paging::{decode_cursor, encode_cursor, paged};
 use super::{created, ok, parsed, path_id, query_param};
 use crate::session::PublicEdge;
 
@@ -57,18 +58,16 @@ async fn list<Au: AdminAuthority, T: TeamFlows>(
         Some("deleted") => true,
         Some(_) => return Err(AdminError::bad_request("`state` is `deleted` or absent")),
     };
-    // A cursor names the last team of the previous page as `<name>|<id>`.
+    // A cursor names the last team of the previous page by its name and id.
     let after = match page.cursor.as_deref() {
         None => None,
         Some(cursor) => {
-            let (name, id) = cursor
-                .rsplit_once('|')
-                .ok_or_else(|| AdminError::bad_request("`cursor` is not valid"))?;
-            Some((name.to_owned(), parsed::<TeamId>(id, "cursor")?))
+            let (name, id): (String, String) = decode_cursor(cursor)?;
+            Some((name, parsed::<TeamId>(&id, "cursor")?))
         }
     };
     let limit = u32::try_from(page.limit + 1).unwrap_or(u32::MAX);
-    let mut rows = match joinable.as_deref() {
+    let rows = match joinable.as_deref() {
         None => {
             st.service
                 .list_teams(&caller.actor, deleted, after, limit)
@@ -86,13 +85,9 @@ async fn list<Au: AdminAuthority, T: TeamFlows>(
         }
     }
     .map_err(|e| AdminError::from(to_failure(e)))?;
-    let more = rows.len() > page.limit;
-    rows.truncate(page.limit);
-    let next_cursor = if more {
-        rows.last().map(|t| format!("{}|{}", t.name, t.id))
-    } else {
-        None
-    };
+    let (rows, next_cursor) = paged(rows, page.limit, |t| {
+        encode_cursor(&t.name, &t.id.to_string())
+    });
     Ok(ok(&json!({
         "items": rows.iter().map(team_json).collect::<Vec<_>>(),
         "next_cursor": next_cursor,

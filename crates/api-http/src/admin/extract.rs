@@ -241,8 +241,8 @@ fn if_match(headers: &HeaderMap) -> Result<IfMatch, AdminError> {
             false => Ok(IfMatch(None)),
         };
     };
+    // A version is compared exactly: a weak tag (`W/"3"`) or `*` names no version (D4).
     let text = value.to_str().unwrap_or("").trim();
-    let text = text.strip_prefix("W/").unwrap_or(text);
     text.trim_matches('"')
         .parse::<u64>()
         .map(|version| IfMatch(Some(version)))
