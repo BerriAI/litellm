@@ -29,7 +29,7 @@ impl ProjectRepository {
     ) -> Result<Option<Project>, litellm_db::Error> {
         self.database
             .run(FIND_PROJECT, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_project(session.executor(), project_id).await
             })
             .await

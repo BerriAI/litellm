@@ -38,7 +38,7 @@ pub trait CatalogView {
     fn registered_fields(&self, key: &str) -> BTreeSet<String>;
 
     /// The row under `key` lowered for billing as `provider`. A host that keeps lowerings overrides it
-    fn lowered(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
+    fn lower_row(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
         Some(Arc::new(LoweredRow::lower(self.fields(key)?, provider)))
     }
 }
@@ -117,7 +117,7 @@ impl<'a, V: CatalogView + ?Sized> CostLookup<'a, V> {
     /// The row under `row_ref`, lowered for its provider. `None` when the table no longer has the key
     pub fn row(&self, row_ref: &RowRef) -> Option<CatalogRow> {
         Some(CatalogRow {
-            lowered: self.table.lowered(&row_ref.key, &row_ref.provider)?,
+            lowered: self.table.lower_row(&row_ref.key, &row_ref.provider)?,
             row_ref: row_ref.clone(),
         })
     }

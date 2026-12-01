@@ -31,6 +31,7 @@ from litellm.proxy.common_utils.callback_utils import (
     strip_callback_config,
 )
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CredentialItem
@@ -208,6 +209,7 @@ def test_sanitize_openai_provider_metadata_strips_internal_tracking_fields():
         "customer_id": "cust-123",
         "applied_policies": ["global-baseline"],
         "applied_guardrails": ["pii_blocker"],
+        "_session_deployment_affinity_declined": "deployment-A",
         "note": 42,
     }
 
@@ -809,6 +811,97 @@ def test_initialize_callbacks_on_proxy_loads_a_non_str_path_that_supports_str_me
 
     assert len(litellm.callbacks) == 1
     assert isinstance(litellm.callbacks[0], CustomLogger)
+
+
+@pytest.mark.parametrize("as_list", [False, True], ids=["string_value", "list_value"])
+def test_initialize_callbacks_on_proxy_keeps_previously_registered_callbacks(probe_config_path: str, as_list: bool):
+    entry: Final = f"{_PROBE_MODULE_NAME}.proxy_handler_instance"
+    internal_callback: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    litellm.callbacks.append(internal_callback)
+
+    _load_callbacks([entry] if as_list else entry, probe_config_path)
+
+    assert litellm.callbacks[0] is internal_callback
+    assert [type(cb).__name__ for cb in litellm.callbacks[1:]] == ["FloorMaxTokens"]
+
+
+def _loaded_callback_names() -> tuple[str, ...]:
+    return tuple(cb if isinstance(cb, str) else type(cb).__name__ for cb in litellm.callbacks)
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [("langsmith", ("langsmith",)), (f"{_PROBE_MODULE_NAME}.proxy_handler_instance", ("FloorMaxTokens",))],
+    ids=["built_in_name", "custom_module_path"],
+)
+@pytest.mark.parametrize("as_list", [False, True], ids=["string_value", "list_value"])
+def test_initialize_callbacks_on_proxy_loads_a_single_string_like_a_one_item_list(
+    probe_config_path: str, entry: str, expected: tuple[str, ...], as_list: bool
+):
+    _load_callbacks([entry] if as_list else entry, probe_config_path)
+
+    assert _loaded_callback_names() == expected
+
+
+def _metrics_mounts() -> int:
+    from starlette.routing import Mount
+
+    from litellm.proxy.proxy_server import app
+
+    return sum(1 for route in app.routes if isinstance(route, Mount) and route.path == "/metrics")
+
+
+@pytest.mark.parametrize("value", ["prometheus", ["prometheus"]], ids=["string_value", "list_value"])
+def test_initialize_callbacks_on_proxy_mounts_the_metrics_endpoint_for_prometheus(
+    probe_config_path: str, monkeypatch: pytest.MonkeyPatch, value: str | list[str]
+):
+    from litellm.proxy.proxy_server import app
+
+    monkeypatch.setattr(app.router, "routes", list(app.routes))
+    mounts_before: Final = _metrics_mounts()
+
+    _load_callbacks(value, probe_config_path)
+
+    assert _metrics_mounts() == mounts_before + 1
+
+
+@pytest.mark.parametrize("as_list", [False, True], ids=["string_value", "list_value"])
+def test_initialize_callbacks_on_proxy_applies_its_settings_to_a_single_string_entry(
+    probe_config_path: str, as_list: bool
+):
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import OPTIONAL_PresidioPIIMasking
+
+    initialize_callbacks_on_proxy(
+        value=["presidio"] if as_list else "presidio",
+        premium_user=False,
+        config_file_path=probe_config_path,
+        litellm_settings={"presidio_logging_only": True},
+        callback_specific_params={
+            "presidio": {
+                "presidio_analyzer_api_base": "http://analyzer.test",
+                "presidio_anonymizer_api_base": "http://anonymizer.test",
+            }
+        },
+    )
+
+    (presidio,) = litellm.callbacks
+    assert isinstance(presidio, OPTIONAL_PresidioPIIMasking)
+    assert presidio.event_hook == GuardrailEventHooks.logging_only
+    assert presidio.presidio_analyzer_api_base == "http://analyzer.test/"
+
+
+@pytest.mark.parametrize("as_list", [False, True], ids=["string_value", "list_value"])
+def test_initialize_callbacks_on_proxy_loads_a_premium_only_single_string_entry_for_a_premium_user(
+    probe_config_path: str, as_list: bool
+):
+    initialize_callbacks_on_proxy(
+        value=["openai_moderations"] if as_list else "openai_moderations",
+        premium_user=True,
+        config_file_path=probe_config_path,
+        litellm_settings={},
+    )
+
+    assert _loaded_callback_names() == ("ENTERPRISE_OpenAI_Moderation",)
 
 
 def _credential(name: str, values: dict[str, object]) -> CredentialItem:
