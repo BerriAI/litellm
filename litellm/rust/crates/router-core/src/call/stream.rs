@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::{
     Failed, FallbackChain, FallbackHop, Level, Lists, Target, Tried, context_window_refusal,
-    counted, counting, ends_call, group_members, refused_by_provider,
+    counting, ends_call, group_members, refused_by_provider, retry_deployment_count,
 };
 use crate::{
     Call, Router, RouterStateSnapshot,
@@ -122,7 +122,7 @@ struct Spent {
 /// take-over ended on with the deployment that attempt ran on, `None` when it ends on the
 /// stream's own failure.
 #[derive(Debug, PartialEq)]
-pub struct Unanswered<F> {
+pub struct NoResponse<F> {
     pub raised: Option<Raised<F>>,
 }
 
@@ -155,7 +155,7 @@ impl StreamOrigin {
     }
 
     /// The stream's failure as its level's, on the deployment the stream ran on.
-    fn failed(&self, failure: AttemptError) -> Failed {
+    fn to_failed(&self, failure: AttemptError) -> Failed {
         Failed {
             error: Box::new(failure.into()),
             deployment_id: self.deployment_id.clone(),
@@ -286,10 +286,10 @@ impl Router {
         self.live()?;
         let call = Call::new(&self.core, host);
         let snapshot = self.core.snapshot.load_full();
-        let failed = origin.failed(failure);
+        let failed = origin.to_failed(failure);
         call.fall_back_from(&snapshot, &op, &Arc::new(request), origin, failed, false)
             .await
-            .map_err(|error| call.ended(error))
+            .map_err(|error| call.take_call_error(error))
     }
 
     /// `_astream_retry_same_group`: re-run the attempt in the stream's own group until a retry
@@ -307,7 +307,7 @@ impl Router {
         let snapshot = self.core.snapshot.load_full();
         call.retry_in_group(&snapshot, &op, &Arc::new(request), &origin, failure)
             .await
-            .map_err(|spent| call.ended(*spent.failed.error))
+            .map_err(|spent| call.take_call_error(*spent.failed.error))
     }
 
     /// The take-over of a stream from `origin` that failed with `failure` before content
@@ -398,10 +398,13 @@ impl<H: RouterHost> Call<'_, H> {
         };
         let target = &level.target;
         let (healthy_deployments, all) = self
-            .candidates(snapshot, op, request, &target.group, &counting())
+            .select_candidates(snapshot, op, request, &target.group, &counting())
             .await
             .map(|c| {
-                let (healthy, all) = (counted(&c, c.healthy.len()), counted(&c, c.routable()));
+                let (healthy, all) = (
+                    retry_deployment_count(&c, c.healthy.len()),
+                    retry_deployment_count(&c, c.routable()),
+                );
                 (c.healthy.into_iter().take(healthy).collect::<Vec<_>>(), all)
             })
             .unwrap_or_default();
@@ -419,7 +422,7 @@ impl<H: RouterHost> Call<'_, H> {
         let (budget, policy_applies) = stream_retry_budget(snapshot, request, origin, failure.kind);
         let refuses =
             |failure: &AttemptError| !policy_applies && failure.is_a("ContextWindowExceededError");
-        let mut refusal = refuses(&failure).then(|| origin.failed(failure.clone()));
+        let mut refusal = refuses(&failure).then(|| origin.to_failed(failure.clone()));
         let group = target.routed.as_deref().unwrap_or(target.group.as_str());
         let refused_by = failure
             .failed_deployment_id
@@ -432,7 +435,7 @@ impl<H: RouterHost> Call<'_, H> {
             _ => 0,
         };
         let lookup = origin.lookup(request);
-        let mut newest = origin.failed(failure);
+        let mut newest = origin.to_failed(failure);
         let mut committed_budget = origin.committed_budget;
         for attempt in origin.attempted_retries.. {
             let Some(last) = newest.error.attempt() else {
@@ -524,14 +527,14 @@ impl TakeOver<'_> {
         self,
         host: &H,
         op: Op,
-    ) -> Result<super::RouterResponse<H::Response>, Unanswered<H::Failure>> {
+    ) -> Result<super::RouterResponse<H::Response>, NoResponse<H::Failure>> {
         let Self {
             router,
             request,
             origin,
             failure,
         } = self;
-        router.live().map_err(|_| Unanswered { raised: None })?;
+        router.live().map_err(|_| NoResponse { raised: None })?;
         let call = Call::new(&router.core, host);
         let snapshot = router.core.snapshot.load_full();
         let request = Arc::new(request);
@@ -543,7 +546,7 @@ impl TakeOver<'_> {
             .retry_in_group(&snapshot, &op, &request, &origin, failure)
             .await
         {
-            Ok(answer) => return Ok(answer),
+            Ok(response) => return Ok(response),
             Err(spent) => spent,
         };
         call.fall_back_from(
@@ -555,12 +558,12 @@ impl TakeOver<'_> {
             provider_refused_window,
         )
         .await
-        .map(|answer| super::RouterResponse {
-            max_retries: answer.max_retries.or(committed_budget),
-            ..answer
+        .map(|response| super::RouterResponse {
+            max_retries: response.max_retries.or(committed_budget),
+            ..response
         })
-        .map_err(|error| Unanswered {
-            raised: call.ended(error).raised,
+        .map_err(|error| NoResponse {
+            raised: call.take_call_error(error).raised,
         })
     }
 }

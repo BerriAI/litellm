@@ -12,7 +12,7 @@ from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
 from litellm.proxy.auth.host import identity as auth_identity
 from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.proxy.auth.host.python import PythonAuthHost
-from litellm.rust_bridge._native import RustDenial, RustIdentity, RustKeyContext, RustTeamGrant
+from litellm.rust_bridge._rust import RustDenial, RustIdentity, RustKeyContext, RustTeamGrant
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 

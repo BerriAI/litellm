@@ -83,7 +83,7 @@ fn lost_connection() -> AttemptError {
 pub(crate) fn broke(error: &litellm_host_http::Error<InferenceError>) -> AttemptError {
     match error {
         litellm_host_http::Error::Call(route) => {
-            routing::route_failure(route, lost_connection).unwrap_or_else(lost_connection)
+            routing::route_failure(route, lost_connection()).unwrap_or_else(lost_connection)
         }
         litellm_host_http::Error::Protocol => lost_connection(),
     }
@@ -91,7 +91,7 @@ pub(crate) fn broke(error: &litellm_host_http::Error<InferenceError>) -> Attempt
 
 /// What a stream failed on: the provider's error event, or the error it broke with.
 pub(crate) enum StreamFailure<'a, E> {
-    Event { status: u16, answer: &'a str },
+    Event { status: u16, data: &'a str },
     Broke(&'a E),
 }
 
@@ -135,7 +135,7 @@ where
 }
 
 impl<E, Cause> StreamReporter<E, Cause> {
-    fn told(
+    fn report_outcome(
         &mut self,
         outcome: impl FnOnce(&mut Self, Counts) -> Outcome<Cause>,
     ) -> Option<Report> {
@@ -159,14 +159,14 @@ where
         self.read = true;
         match reading {
             Some(Reading {
-                kind: Kind::Failed { status, answer },
+                kind: Kind::Failed { status, data },
                 ..
-            }) => self.told(|reporter, counted| Outcome::Failed {
+            }) => self.report_outcome(|reporter, counted| Outcome::Failed {
                 counted,
-                error: AttemptError::from_provider(*status, answer, None),
+                error: AttemptError::from_provider(*status, data, None),
                 cause: (reporter.cause)(StreamFailure::Event {
                     status: *status,
-                    answer,
+                    data,
                 }),
             }),
             Some(Reading {
@@ -180,21 +180,21 @@ where
     }
 
     fn broke(&mut self, error: &E) -> Option<Report> {
-        self.told(|reporter, counted| Outcome::Failed {
+        self.report_outcome(|reporter, counted| Outcome::Failed {
             counted,
             error: (reporter.broke)(error),
             cause: (reporter.cause)(StreamFailure::Broke(error)),
         })
     }
 
-    fn ended(&mut self) -> Option<Report> {
-        self.told(|_, counted| Outcome::Ended(counted))
+    fn on_end(&mut self) -> Option<Report> {
+        self.report_outcome(|_, counted| Outcome::Ended(counted))
     }
 
     /// A stream dropped before its outcome was known reports that it was dropped, with what it
     /// counted once any of it was read.
-    fn dropped(&mut self) -> Option<Report> {
-        self.told(|reporter, counted| {
+    fn on_drop(&mut self) -> Option<Report> {
+        self.report_outcome(|reporter, counted| {
             if reporter.read {
                 Outcome::Dropped(counted)
             } else {
@@ -250,7 +250,7 @@ pub(crate) fn reporting_outcome<H: routing::Host>(
             async move {
                 let total_tokens = match outcome {
                     Outcome::Ended(counted) | Outcome::Dropped(counted) => {
-                        counted.recounted(cost.as_ref()).total()
+                        counted.with_priced_output(cost.as_ref()).total()
                     }
                     Outcome::Failed { error, .. } => {
                         return record_failure(&router, &*routing, &deployment, &error).await;

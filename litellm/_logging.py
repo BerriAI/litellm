@@ -929,7 +929,7 @@ RUST_LOG_DRAIN_TIMEOUT_SECONDS: Final = 5.0
 
 
 def _rust_log_lines_delivered() -> Awaitable[None]:
-    from litellm.rust_bridge._native import rust_log_lines_delivered
+    from litellm.rust_bridge._rust import rust_log_lines_delivered
 
     return rust_log_lines_delivered()
 

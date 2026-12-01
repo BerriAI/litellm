@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use litellm_repositories::{SpendLogOwner, SpendLogRepository};
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The spend log repository. Each window sum answers the spend one key, team or user logged since a UTC
 /// `datetime`, as a float.
@@ -24,7 +24,7 @@ impl RustSpendLogRepository {
             py,
             crate::db::for_caller(py, async move {
                 repository
-                    .window_spend(owner, &owner_id, since)
+                    .find_window_spend(owner, &owner_id, since)
                     .await
                     .map_err(map_error)
             })?,
@@ -35,7 +35,7 @@ impl RustSpendLogRepository {
 #[pymethods]
 impl RustSpendLogRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(SpendLogRepository::new(
             database.repository_database()?,
         ))))

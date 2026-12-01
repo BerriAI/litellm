@@ -1,4 +1,4 @@
-# Forwarding client headers is served natively, which sends a provider the headers Python sends it.
+# Forwarding client headers is served by Rust, which sends a provider the headers Python sends it.
 config:
   model_list:
     - model_name: claude

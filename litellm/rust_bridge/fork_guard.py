@@ -1,7 +1,7 @@
 """Fork safety of the Rust extension.
 
 Its runtime threads do not survive ``fork``, so a child forked after the first native call
-cannot run native routes: it raises ``ForkedAfterNativeRuntimeStarted`` instead of hanging.
+cannot run native routes: it raises ``ForkedAfterRustRuntimeStarted`` instead of hanging.
 Fork before the first native call, or start workers with ``spawn`` / ``forkserver``.
 
 A process whose job is to fork workers (the gunicorn master under ``preload``) reserves itself:
@@ -14,18 +14,18 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Final
 
-from litellm.rust_bridge import _native
+from litellm.rust_bridge import _rust
 
 
 class NativeStateStartedBeforeFork(RuntimeError):
     pass
 
 
-ForkedAfterNativeRuntimeStarted: Final = _native.ForkedAfterNativeRuntimeStarted
-ProcessReservedForForking: Final = _native.ProcessReservedForForking
+ForkedAfterRustRuntimeStarted: Final = _rust.ForkedAfterRustRuntimeStarted
+ProcessReservedForForking: Final = _rust.ProcessReservedForForking
 
 
-def reserve_process_for_forking(where: str, reserve: Callable[[], None] = _native.reserve_process_for_forking) -> None:
+def reserve_process_for_forking(where: str, reserve: Callable[[], None] = _rust.reserve_process_for_forking) -> None:
     """Forbid native routes in this process. Raises if one already ran here."""
     try:
         reserve()

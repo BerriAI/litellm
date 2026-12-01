@@ -84,7 +84,7 @@ impl Admission {
 
     /// A free slot admits at once. Otherwise the request waits in the queue while it has room,
     /// for at most the queue timeout.
-    async fn slot(&self) -> Option<OwnedSemaphorePermit> {
+    async fn acquire_slot(&self) -> Option<OwnedSemaphorePermit> {
         if let Ok(slot) = self.in_flight.clone().try_acquire_owned() {
             return Some(slot);
         }
@@ -108,7 +108,7 @@ impl Admission {
     }
 
     /// `_overloaded_response`.
-    fn overloaded(&self) -> Response {
+    fn overloaded_response(&self) -> Response {
         let admitted = self.settings.max_in_flight - self.in_flight.available_permits();
         let queued = self.queued.load(Ordering::Acquire);
         let message = format!(
@@ -125,7 +125,7 @@ impl Admission {
 
 /// `AdmissionControlMiddleware`: a request holds its slot until its response body is dropped,
 /// as Python holds it until the response is sent. Of Python's `_EXEMPT_PATHS` only
-/// `/health/readiness` is exempt here, because it is the only one with a native route.
+/// `/health/readiness` is exempt here, because it is the only one with a Rust route.
 pub(super) async fn admit(
     State(admission): State<Arc<Admission>>,
     request: Request,
@@ -134,8 +134,8 @@ pub(super) async fn admit(
     if request.uri().path() == "/health/readiness" {
         return next.run(request).await;
     }
-    let Some(slot) = admission.slot().await else {
-        return admission.overloaded();
+    let Some(slot) = admission.acquire_slot().await else {
+        return admission.overloaded_response();
     };
     next.run(request).await.map(|body| {
         Body::new(body.map_frame(move |frame| {

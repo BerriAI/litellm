@@ -45,11 +45,11 @@ impl Location {
             Some(Host::Ipv6(address)) => address.to_string(),
             None => String::new(),
         };
-        let username = decoded(url.username());
+        let username = percent_decode(url.username());
         if ((hostless || host.is_empty()) && params.host.is_none()) || username.is_empty() {
             return Err(Error::Incomplete { setting: source });
         }
-        let database = decoded(url.path().trim_start_matches('/'));
+        let database = percent_decode(url.path().trim_start_matches('/'));
         Ok(Self {
             source,
             host: if host.is_empty() {
@@ -61,7 +61,7 @@ impl Location {
             username,
             password: url
                 .password()
-                .map(decoded)
+                .map(percent_decode)
                 .filter(|password| !password.is_empty())
                 .map(SecretValue::new),
             database: if database.is_empty() {
@@ -89,7 +89,7 @@ fn with_a_host(text: &str) -> (Cow<'_, str>, bool) {
     }
 }
 
-fn decoded(text: &str) -> String {
+fn percent_decode(text: &str) -> String {
     percent_decode_str(text).decode_utf8_lossy().into_owned()
 }
 

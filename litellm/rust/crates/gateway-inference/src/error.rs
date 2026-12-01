@@ -218,7 +218,7 @@ impl Error {
             Self::Ocr(error) => error
                 .upstream_response()
                 .into_iter()
-                .flat_map(|(_, _, headers)| headers.iter())
+                .flat_map(|response| response.headers.iter())
                 .filter_map(|(name, value)| {
                     Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
                 })
@@ -246,7 +246,7 @@ impl Error {
         let Self::Routing(error) = self else {
             return None;
         };
-        let after = error.refused()?.resets_in;
+        let after = error.as_refused()?.resets_in;
         let seconds = after.as_secs() + u64::from(after.subsec_nanos() > 0);
         Some((RETRY_AFTER, HeaderValue::from(seconds)))
     }
@@ -320,14 +320,14 @@ impl Error {
 
 /// The message Python's proxy answers a pre-call check's `RateLimitError` with.
 fn rate_limit_refusal(error: &litellm_router_core::Error) -> Option<String> {
-    error.refused()?;
+    error.as_refused()?;
     let failure = error.attempt()?;
     let detail = failure.detail.as_deref()?;
     (failure.kind == FailureKind::RateLimit).then(|| format!("litellm.{}: {detail}", failure.kind))
 }
 
 fn route_status(error: &InferenceError) -> StatusCode {
-    if error.declined().is_some() {
+    if error.as_declined().is_some() {
         return StatusCode::NOT_IMPLEMENTED;
     }
     if let Some((status, _)) = error.upstream_response() {
@@ -357,8 +357,8 @@ fn routing_status(error: &litellm_router_core::Error) -> StatusCode {
 }
 
 fn ocr_status(error: &OcrError) -> StatusCode {
-    if let Some((status, ..)) = error.upstream_response() {
-        return StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if let Some(response) = error.upstream_response() {
+        return StatusCode::from_u16(response.status).unwrap_or(StatusCode::BAD_GATEWAY);
     }
     if error.is_missing_credential() {
         return StatusCode::UNAUTHORIZED;

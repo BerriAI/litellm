@@ -83,10 +83,10 @@ if TYPE_CHECKING:
     )
     from litellm.proxy.utils import InternalUsageCache
     from litellm.redis.stores.rate_limits import RateLimitStore
-    from litellm.rust_bridge._native import (
-        NativeParallelRequestLimiter,
-        NativeParallelRequestLimiterState,
-        NativeRequestRedis,
+    from litellm.rust_bridge._rust import (
+        ParallelRequestLimiter,
+        ParallelRequestLimiterState,
+        RequestRedis,
     )
 
 RATE_LIMITED_KIND: Final = "proxy_rate_limit"
@@ -227,12 +227,12 @@ def raise_wire_abort(returned: object) -> None:
         raise outcome.exception
 
 
-def pre_call_request() -> "NativeRequestRedis | None":
+def pre_call_request() -> "RequestRedis | None":
     batches: Final = active_request_redis_batches()
     return None if batches is None else batches.native()
 
 
-def post_call_request() -> "NativeRequestRedis | None":
+def post_call_request() -> "RequestRedis | None":
     batches: Final = active_request_redis_batches()
     return None if batches is None else batches.native()
 
@@ -250,10 +250,10 @@ def _auth(data: Mapping[str, object]) -> UserAPIKeyAuth | None:
     return None
 
 
-def limiter_state(value: object) -> "NativeParallelRequestLimiterState | None":
-    from litellm.rust_bridge._native import NativeParallelRequestLimiterState
+def limiter_state(value: object) -> "ParallelRequestLimiterState | None":
+    from litellm.rust_bridge._rust import ParallelRequestLimiterState
 
-    return value if isinstance(value, NativeParallelRequestLimiterState) else None
+    return value if isinstance(value, ParallelRequestLimiterState) else None
 
 
 _PROBED_IDENTITY: Final = (
@@ -328,12 +328,12 @@ def _request_data(value: object) -> dict[str, object]:  # mutable-ok: the reques
 class ParallelRequestLimiterNativeLogger(RustLogger):
     limiter: "ParallelRequestLimiterHook"
 
-    def __init__(self, native: "NativeParallelRequestLimiter", limiter: "ParallelRequestLimiterHook") -> None:
+    def __init__(self, native: "ParallelRequestLimiter", limiter: "ParallelRequestLimiterHook") -> None:
         super().__init__(native)  # pyright: ignore[reportArgumentType]  # the bridge takes its own state type
         self.limiter = limiter
         self.bridge: Final = native
 
-    def _state(self, ctx: CallContext[object]) -> "NativeParallelRequestLimiterState | None":
+    def _state(self, ctx: CallContext[object]) -> "ParallelRequestLimiterState | None":
         from litellm.proxy.hooks.parallel_request_limiter_v3 import get_request_stash
 
         stash: Final = get_request_stash()
@@ -380,8 +380,8 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         view: object,
         ctx: CallContext[object],
         inputs: Mapping[str, object],
-        state: "NativeParallelRequestLimiterState | None" = None,
-        request: "NativeRequestRedis | None" = None,
+        state: "ParallelRequestLimiterState | None" = None,
+        request: "RequestRedis | None" = None,
     ) -> Patch | Abort | None:
         handle: Final = state if state is not None else self._state(ctx)
         if handle is None:
@@ -486,7 +486,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         view: object,
         ctx: CallContext[object],
         inputs: Mapping[str, object],
-        state: "NativeParallelRequestLimiterState",
+        state: "ParallelRequestLimiterState",
         host: "_PreCallHost",
     ) -> Patch | Abort | None:
         call: Final = None if ctx.call is None else dataclasses.asdict(ctx.call)
@@ -505,7 +505,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
     def _stash_descriptors(
         self,
         stash: "RequestRateLimiterStash",
-        state: "NativeParallelRequestLimiterState",
+        state: "ParallelRequestLimiterState",
         ceiling: PTUTeamCeiling | None,
     ) -> None:
         descriptors: Final = _descriptors().validate_python(self.bridge.descriptors(state))
@@ -947,7 +947,7 @@ def _batch_response(response: object) -> Mapping[str, object] | None:
 
 
 class NativeBatchEnqueuedTokenStore(BatchEnqueuedTokenStore):
-    def __init__(self, internal_usage_cache: "InternalUsageCache", native: "NativeParallelRequestLimiter") -> None:
+    def __init__(self, internal_usage_cache: "InternalUsageCache", native: "ParallelRequestLimiter") -> None:
         super().__init__(internal_usage_cache=internal_usage_cache)
         self.native: Final = native
 
@@ -984,9 +984,7 @@ class NativeBatchEnqueuedTokenStore(BatchEnqueuedTokenStore):
         return None if popped is None else _RESERVATION.validate_python(popped)
 
 
-def mirror_rate_limit_response(
-    bridge: "NativeParallelRequestLimiter", state: "NativeParallelRequestLimiterState"
-) -> None:
+def mirror_rate_limit_response(bridge: "ParallelRequestLimiter", state: "ParallelRequestLimiterState") -> None:
     from litellm.proxy.hooks.parallel_request_limiter_v3 import get_request_stash
 
     stash: Final = get_request_stash()
@@ -1034,15 +1032,15 @@ def native_engine(
     window_size: int,
     tpm_reservation_enabled: bool,
     clock: Callable[[], datetime] = datetime.now,
-) -> "NativeParallelRequestLimiter":
+) -> "ParallelRequestLimiter":
     from litellm.proxy.hooks.parallel_request_limiter_v3 import (
         DEFAULT_MAX_TOKENS_ESTIMATE,
         NO_MAX_TOKENS_TPM_RESERVATION_FRACTION,
         RESPONSES_API_MIN_OUTPUT_TOKENS,
     )
-    from litellm.rust_bridge._native import NativeParallelRequestLimiter
+    from litellm.rust_bridge._rust import ParallelRequestLimiter
 
-    return NativeParallelRequestLimiter(
+    return ParallelRequestLimiter(
         rate_limits._handle,  # pyright: ignore[reportPrivateUsage, reportArgumentType]  # both limiters share one store and memory tier
         window_size,
         tpm_reservation_enabled,
@@ -1056,7 +1054,7 @@ def native_engine(
     )
 
 
-def limiter_engine(limiter: "ParallelRequestLimiterHook") -> "NativeParallelRequestLimiter":
+def limiter_engine(limiter: "ParallelRequestLimiterHook") -> "ParallelRequestLimiter":
     return native_engine(
         limiter.rate_limits,
         limiter.window_size,

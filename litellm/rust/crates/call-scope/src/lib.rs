@@ -114,7 +114,7 @@ impl Drop for InFlight {
 
 /// Waits until no task spawned for a call is running, so what a call does after its answer went
 /// out, as its success log, is done. A shutdown waits on this before it flushes what calls queue.
-pub async fn settled() {
+pub async fn wait_until_settled() {
     loop {
         let settled = SETTLED.notified();
         tokio::pin!(settled);
@@ -213,7 +213,7 @@ mod tests {
             }
         });
 
-        settled().await;
+        wait_until_settled().await;
 
         assert_eq!(done.load(Ordering::SeqCst), 1);
         task.await.unwrap();

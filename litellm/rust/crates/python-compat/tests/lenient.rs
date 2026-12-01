@@ -1,4 +1,4 @@
-use litellm_python_compat::lenient::{IsTrue, LaxBool, LaxBoolOr, Lenient, StrBool, Truthy};
+use litellm_python_compat::lenient::{IsTrue, LaxBool, Lenient, StrBool, Truthy, ValidatedBoolOr};
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -73,7 +73,7 @@ fn items_of_a_malformed_list_are_none(
 
 #[serde_as]
 #[derive(Deserialize)]
-struct Enforced(#[serde_as(as = "LaxBoolOr<true>")] bool);
+struct Enforced(#[serde_as(as = "ValidatedBoolOr<true>")] bool);
 
 /// Expected values from pydantic 2.13.4: `TypeAdapter(bool).validate_python(value)`, or `True` where
 /// it raises, for the JSON value loaded with `json.loads`.

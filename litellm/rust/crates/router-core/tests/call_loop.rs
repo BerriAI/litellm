@@ -13,7 +13,7 @@ use litellm_router_core::{
     Outcomes, PreRoute, PreRouted, RaisedBy, Router, RouterCache, RouterConfig,
     RouterDynamicConfig, RouterEvent, RouterHost, RouterRequest, RouterResponse, RoutingContext,
     SeededRandomness, SelectStage, Served, SuccessReport, UsageCounts, UsageWindow,
-    call::{StreamOrigin, Unanswered},
+    call::{NoResponse, StreamOrigin},
     fallback::Fallbacks,
     health::CooldownValue,
     health::current_minute,
@@ -138,12 +138,12 @@ impl std::ops::Deref for RecordingCache {
 }
 
 impl RouterCache for RecordingCache {
-    async fn cooldowns(
+    async fn get_cooldowns(
         &self,
         ids: &[String],
     ) -> Result<Vec<Option<CooldownValue>>, litellm_cache::Error> {
         self.cooldown_reads.lock().push(ids.to_vec());
-        let stored = self.inner.cooldowns(ids).await?;
+        let stored = self.inner.get_cooldowns(ids).await?;
         let held = self.held.lock();
         Ok(ids
             .iter()
@@ -183,8 +183,8 @@ impl RouterCache for RecordingCache {
         self.inner.add_request(window).await
     }
 
-    async fn usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
-        self.inner.usage(window).await
+    async fn get_usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
+        self.inner.get_usage(window).await
     }
 
     async fn health_states(&self) -> Result<HashMap<String, HealthState>, litellm_cache::Error> {
@@ -192,8 +192,8 @@ impl RouterCache for RecordingCache {
         self.inner.health_states().await
     }
 
-    async fn outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
-        self.inner.outcomes(id).await
+    async fn get_outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
+        self.inner.get_outcomes(id).await
     }
 
     async fn count_success(&self, id: &str) -> Result<(), litellm_cache::Error> {
@@ -274,11 +274,11 @@ impl RouterHost for ScriptedHost {
         }
     }
 
-    async fn pre_route(&self, ask: &PreRoute<'_>) -> Result<Option<PreRouted>, Error> {
+    async fn pre_route(&self, pre_route: &PreRoute<'_>) -> Result<Option<PreRouted>, Error> {
         Ok(self
             .pre_routes
             .as_ref()
-            .filter(|(name, _)| *name == ask.name)
+            .filter(|(name, _)| *name == pre_route.name)
             .map(|(_, routed)| routed.clone()))
     }
 
@@ -300,7 +300,7 @@ impl RouterHost for ScriptedHost {
         }
     }
 
-    async fn pre_call_facts(
+    async fn find_pre_call_facts(
         &self,
         _ctx: &RoutingContext<'_>,
         _candidates: &[Arc<Deployment>],
@@ -308,7 +308,7 @@ impl RouterHost for ScriptedHost {
         Ok(self.pre_call_facts.clone())
     }
 
-    async fn callback_filters(
+    async fn filter_deployments_by_callbacks(
         &self,
         ctx: &RoutingContext<'_>,
         candidates: Vec<Arc<Deployment>>,
@@ -429,7 +429,7 @@ impl Hosted {
         request: RouterRequest,
         origin: StreamOrigin,
         failure: AttemptError,
-    ) -> Option<Result<RouterResponse<String>, Unanswered<Raised>>> {
+    ) -> Option<Result<RouterResponse<String>, NoResponse<Raised>>> {
         let take_over = self.router.take_over_stream(&request, &origin, &failure)?;
         Some(take_over.run(&*self.host, Op::from("acompletion")).await)
     }
@@ -979,7 +979,7 @@ impl RouterHost for SteppedHost {
         Ok(candidates)
     }
 
-    async fn pre_call_facts(
+    async fn find_pre_call_facts(
         &self,
         _ctx: &RoutingContext<'_>,
         _candidates: &[Arc<Deployment>],
@@ -1358,8 +1358,12 @@ async fn a_deferred_attempt_counts_its_request_and_tokens_but_no_success(
         .await
         .unwrap();
     let deployment = router.registry().deployment("a1").unwrap();
-    let successes = host.cache.outcomes("a1").await.unwrap().successes;
-    let usage = router.health().usage(&deployment).await.unwrap();
+    let successes = host.cache.get_outcomes("a1").await.unwrap().successes;
+    let usage = router
+        .health()
+        .read_minute_usage(&deployment)
+        .await
+        .unwrap();
     assert_eq!((successes, usage), expected);
 }
 
@@ -1407,7 +1411,14 @@ async fn usage_counts_for_a_deployment_that_tracks_it(
         .await
         .unwrap();
     let deployment = router.registry().deployment("a1").unwrap();
-    assert_eq!(router.health().usage(&deployment).await.unwrap(), expected);
+    assert_eq!(
+        router
+            .health()
+            .read_minute_usage(&deployment)
+            .await
+            .unwrap(),
+        expected
+    );
 }
 
 /// A stream end's report of a wildcard deployment counts under the model the route filled, the
@@ -1431,7 +1442,7 @@ async fn a_reported_success_keeps_the_filled_wildcard_model() {
     let minute = current_minute(std::time::SystemTime::now());
     let tokens = |model: &str| {
         host.cache
-            .counted(&UsageWindow {
+            .usage_counts(&UsageWindow {
                 deployment_id: "w1".to_owned(),
                 model: model.to_owned(),
                 minute: minute.clone(),
@@ -1470,8 +1481,12 @@ async fn a_failed_attempt_counts_its_request_only_when_its_callback_ran(
     let router = router(config, json!({"num_retries": 0}), host.clone());
     let _ = router.call(Op::from("acompletion"), request()).await;
     let deployment = router.registry().deployment("a1").unwrap();
-    let usage = router.health().usage(&deployment).await.unwrap();
-    let counted = host.cache.outcomes("a1").await.unwrap().fails;
+    let usage = router
+        .health()
+        .read_minute_usage(&deployment)
+        .await
+        .unwrap();
+    let counted = host.cache.get_outcomes("a1").await.unwrap().fails;
     assert_eq!((usage.1, counted), (requests, fails));
 }
 
@@ -1490,12 +1505,19 @@ async fn a_failed_attempt_on_a_billed_answer_counts_its_tokens_with_its_request(
     .unwrap();
     let mut failure = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
     failure.uncounted_request = uncounted_request;
-    failure.answered_tokens = 1110;
+    failure.billed_response_tokens = 1110;
     let host = Arc::new(ScriptedHost::failing("primary", vec![failure]));
     let router = router(config, json!({"num_retries": 0}), host.clone());
     let _ = router.call(Op::from("aimage_generation"), request()).await;
     let deployment = router.registry().deployment("a1").unwrap();
-    assert_eq!(router.health().usage(&deployment).await.unwrap(), (1110, 1));
+    assert_eq!(
+        router
+            .health()
+            .read_minute_usage(&deployment)
+            .await
+            .unwrap(),
+        (1110, 1)
+    );
 }
 
 #[rstest]
@@ -1534,8 +1556,12 @@ async fn a_reported_failure_counts_its_request_when_asked(
         .await
         .unwrap();
     let deployment = router.registry().deployment("a1").unwrap();
-    let fails = host.cache.outcomes("a1").await.unwrap().fails;
-    let usage = router.health().usage(&deployment).await.unwrap();
+    let fails = host.cache.get_outcomes("a1").await.unwrap().fails;
+    let usage = router
+        .health()
+        .read_minute_usage(&deployment)
+        .await
+        .unwrap();
     assert_eq!((fails, usage.1), (1, requests));
 }
 
@@ -1876,10 +1902,10 @@ async fn a_prompt_no_deployment_of_its_group_fits_falls_back_as_a_context_window
     };
     let router = router(config, dynamic, host.clone());
 
-    let answered = router.call(Op::from("acompletion"), request()).await;
+    let outcome = router.call(Op::from("acompletion"), request()).await;
 
     assert_eq!(
-        answered
+        outcome
             .as_ref()
             .map(|response| response.deployment_id.as_str())
             .map_err(|error| matches!(error, Error::ContextWindowExceeded { .. })),
@@ -3505,11 +3531,11 @@ fn origin_on(deployment: &str) -> StreamOrigin {
     origin(json!({"deployment_id": deployment}))
 }
 
-fn answer(
-    taken: Option<Result<RouterResponse<String>, Unanswered<Raised>>>,
+fn taken_response(
+    taken: Option<Result<RouterResponse<String>, NoResponse<Raised>>>,
 ) -> RouterResponse<String> {
     match taken {
-        Some(Ok(answer)) => answer,
+        Some(Ok(response)) => response,
         other => panic!("no attempt answered: {other:?}"),
     }
 }
@@ -3576,7 +3602,7 @@ async fn a_failed_stream_is_answered_by_a_retry_in_its_group_under_the_budget_th
     let host = Arc::new(ScriptedHost::default());
     let router = router(config, dynamic, host.clone());
 
-    let retried = answer(router.take_over(request(), origin_on("p1"), failed).await);
+    let retried = taken_response(router.take_over(request(), origin_on("p1"), failed).await);
 
     assert_eq!(
         (
@@ -3603,21 +3629,21 @@ async fn a_failed_stream_is_answered_by_a_retry_in_its_group_under_the_budget_th
 /// Take over a stream of `primary`, then the stream of every answer `primary` gives in turn,
 /// each failing with a server error before content: the deployments that answered, and how the
 /// take-over `primary` did not answer went.
-async fn taken_over_while_primary_answers(
+async fn taken_over_while_primary_responds(
     router: &Hosted,
 ) -> (
     Vec<String>,
-    Option<Result<RouterResponse<String>, Unanswered<Raised>>>,
+    Option<Result<RouterResponse<String>, NoResponse<Raised>>>,
 ) {
     let mut origin = origin_on("p1");
-    let mut answered = Vec::new();
+    let mut served_ids = Vec::new();
     loop {
         match router.take_over(request(), origin, server_error()).await {
-            Some(Ok(answer)) if answer.origin.group() == "primary" => {
-                answered.push(answer.output.response);
-                origin = answer.origin;
+            Some(Ok(response)) if response.origin.group() == "primary" => {
+                served_ids.push(response.output.response);
+                origin = response.origin;
             }
-            ended => return (answered, ended),
+            ended => return (served_ids, ended),
         }
     }
 }
@@ -3627,10 +3653,10 @@ async fn stream_retries_whose_streams_fail_too_stop_at_the_budget() {
     let host = Arc::new(ScriptedHost::default());
     let router = router(lone(plain()), json!({"num_retries": 2}), host.clone());
 
-    let (answered, ended) = taken_over_while_primary_answers(&router).await;
+    let (served_ids, ended) = taken_over_while_primary_responds(&router).await;
 
     assert!(ended.is_none(), "{ended:?}");
-    assert_eq!(answered, ["p1", "p1"]);
+    assert_eq!(served_ids, ["p1", "p1"]);
     assert_eq!(host.retries(), 2);
 }
 
@@ -3639,10 +3665,10 @@ async fn spent_stream_retries_hand_the_stream_over_to_the_fallbacks() {
     let host = Arc::new(ScriptedHost::default());
     let router = router(lone(plain()), falling_back(1), host.clone());
 
-    let (answered, ended) = taken_over_while_primary_answers(&router).await;
+    let (served_ids, ended) = taken_over_while_primary_responds(&router).await;
 
-    let fallback = answer(ended);
-    assert_eq!(answered, ["p1"]);
+    let fallback = taken_response(ended);
+    assert_eq!(served_ids, ["p1"]);
     assert_eq!(
         (
             fallback.output.response.as_str(),
@@ -3668,10 +3694,10 @@ async fn spent_stream_retries_hand_the_stream_over_to_the_fallbacks() {
 #[tokio::test]
 async fn a_fallback_that_takes_over_a_stream_reports_the_retry_budget_its_group_spent(
     #[case] num_retries: u32,
-    #[case] retry_answers: bool,
+    #[case] retry_responds: bool,
     #[case] max_retries: Option<u32>,
 ) {
-    let failures = if retry_answers {
+    let failures = if retry_responds {
         vec![]
     } else {
         vec![server_error()]
@@ -3679,9 +3705,9 @@ async fn a_fallback_that_takes_over_a_stream_reports_the_retry_budget_its_group_
     let host = Arc::new(ScriptedHost::failing("primary", failures));
     let router = router(lone(plain()), falling_back(num_retries), host.clone());
 
-    let (_, ended) = taken_over_while_primary_answers(&router).await;
+    let (_, ended) = taken_over_while_primary_responds(&router).await;
 
-    let fallback = answer(ended);
+    let fallback = taken_response(ended);
     assert_eq!(
         (
             fallback.output.response.as_str(),
@@ -3698,7 +3724,7 @@ async fn a_stream_retry_that_fails_spends_a_retry_and_the_next_one_answers() {
     let host = Arc::new(ScriptedHost::failing("primary", vec![server_error()]));
     let router = router(lone(plain()), json!({"num_retries": 2}), host.clone());
 
-    let retried = answer(
+    let retried = taken_response(
         router
             .take_over(request(), origin_on("p1"), server_error())
             .await,
@@ -3716,7 +3742,7 @@ async fn a_stream_that_failed_its_agentic_followup_skips_the_retries_for_the_fal
     let host = Arc::new(ScriptedHost::default());
     let router = router(lone(plain()), falling_back(2), host.clone());
 
-    let fallback = answer(
+    let fallback = taken_response(
         router
             .take_over(request(), origin_on("p1"), agentic_followup())
             .await,
@@ -3754,7 +3780,7 @@ async fn a_take_over_that_serves_nothing_says_which_error_it_ends_on(
         .await;
 
     let raised = match taken {
-        Some(Err(Unanswered { raised })) => raised.map(|raised| {
+        Some(Err(NoResponse { raised })) => raised.map(|raised| {
             assert_eq!(raised.deployment_id.as_ref(), Some(&raised.failure.0));
             raised.failure.0
         }),
@@ -3766,7 +3792,7 @@ async fn a_take_over_that_serves_nothing_says_which_error_it_ends_on(
 
 /// The response of a call `primary` failed and `backup` answered, each group retrying
 /// `num_retries` times.
-async fn answered_by_the_fallback(num_retries: u32) -> (Hosted, RouterResponse<String>) {
+async fn served_by_the_fallback(num_retries: u32) -> (Hosted, RouterResponse<String>) {
     let failures = (0..=num_retries).map(|_| server_error()).collect();
     let host = Arc::new(ScriptedHost::failing("primary", failures));
     let router = router(lone(plain()), falling_back(num_retries), host);
@@ -3779,7 +3805,7 @@ async fn answered_by_the_fallback(num_retries: u32) -> (Hosted, RouterResponse<S
 
 #[tokio::test]
 async fn a_response_says_where_its_stream_came_from() {
-    let (_, response) = answered_by_the_fallback(1).await;
+    let (_, response) = served_by_the_fallback(1).await;
 
     assert_eq!(
         response.origin,
@@ -3809,16 +3835,16 @@ async fn a_retried_response_says_how_many_retries_its_stream_came_after() {
 #[tokio::test]
 async fn a_fallbacks_stream_that_fails_too_falls_back_no_further(
     #[case] num_retries: u32,
-    #[case] answered_by: Option<&str>,
+    #[case] served_by: Option<&str>,
 ) {
-    let (router, fallback) = answered_by_the_fallback(num_retries).await;
+    let (router, fallback) = served_by_the_fallback(num_retries).await;
 
     let taken = router
         .take_over(request(), fallback.origin, server_error())
         .await;
 
-    let answered = taken.map(|taken| taken.map(|answer| answer.output.response));
-    assert_eq!(answered, answered_by.map(|id| Ok(id.to_owned())));
+    let served_ids = taken.map(|taken| taken.map(|response| response.output.response));
+    assert_eq!(served_ids, served_by.map(|id| Ok(id.to_owned())));
 }
 
 /// Python wraps a fallback's stream over the fallback's own kwargs, so the retry that takes the
@@ -3842,7 +3868,7 @@ async fn a_dict_fallbacks_stream_is_retried_with_the_params_the_fallback_merged(
         .await
         .unwrap();
 
-    let retried = answer(
+    let retried = taken_response(
         router
             .take_over(request(), fallback.origin, server_error())
             .await,
@@ -3872,8 +3898,8 @@ async fn a_retry_the_host_refuses_ends_the_take_over_before_any_fallback() {
         .take_over(request(), origin_on("p1"), server_error())
         .await;
 
-    let ended = taken.map(|taken| taken.map(|answer| answer.output.response));
-    let refused = Unanswered {
+    let ended = taken.map(|taken| taken.map(|response| response.output.response));
+    let refused = NoResponse {
         raised: Some(litellm_router_core::Raised {
             failure: Raised("p1".to_owned()),
             deployment_id: Some("p1".to_owned()),
@@ -3895,7 +3921,7 @@ async fn a_failed_stream_fails_over_to_another_deployment_of_its_group() {
         .take_over(request(), origin_on("a1"), server_error())
         .await;
 
-    let served = answer(taken);
+    let served = taken_response(taken);
 
     assert_eq!(served.output.response, "a2");
 }
@@ -5681,7 +5707,7 @@ async fn a_deployment_past_a_declared_limit_is_refused_without_an_attempt_or_a_r
             format!("Model rate limit exceeded. {over}"),
         )
     );
-    assert_eq!(host.cache.outcomes("p1").await.unwrap().successes, 1);
+    assert_eq!(host.cache.get_outcomes("p1").await.unwrap().successes, 1);
     assert_eq!(host.retries(), 0);
 }
 
@@ -5731,7 +5757,14 @@ async fn a_refused_request_counts_against_no_usage_window() {
         .unwrap_err();
 
     let deployment = router.registry().deployment("p1").unwrap();
-    assert_eq!(router.health().usage(&deployment).await.unwrap(), (10, 1));
+    assert_eq!(
+        router
+            .health()
+            .read_minute_usage(&deployment)
+            .await
+            .unwrap(),
+        (10, 1)
+    );
 }
 
 /// `async_routing_strategy_pre_call_checks` cools a refused deployment down with
@@ -5763,8 +5796,8 @@ async fn a_refused_deployment_cools_down_for_the_routers_cooldown_time_and_count
         .active_cooldowns(&ids.map(str::to_owned))
         .await
         .unwrap();
-    let fails = host.cache.outcomes("p1").await.unwrap().fails
-        + host.cache.outcomes("p2").await.unwrap().fails;
+    let fails = host.cache.get_outcomes("p1").await.unwrap().fails
+        + host.cache.get_outcomes("p2").await.unwrap().fails;
     assert_eq!(
         (
             cooled
@@ -5815,7 +5848,7 @@ async fn a_refused_deployment_with_a_sibling_is_retried_on_the_sibling() {
     assert_eq!(
         (
             served.is_ok(),
-            host.cache.outcomes("p2").await.unwrap().successes,
+            host.cache.get_outcomes("p2").await.unwrap().successes,
             cooled.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
             host.retries(),
         ),
@@ -5846,7 +5879,7 @@ async fn a_group_past_every_limit_is_refused_once_per_deployment() {
         .await
         .unwrap();
     let refused_with = match ended {
-        Err(error) if error.refused().is_some() => {
+        Err(error) if error.as_refused().is_some() => {
             error.attempt().and_then(|failure| failure.status)
         }
         _ => None,

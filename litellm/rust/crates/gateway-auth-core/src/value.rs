@@ -36,21 +36,21 @@ pub(crate) fn display(value: &Value) -> String {
 /// JSON with object keys sorted at every depth, so a message reads the same whether or not another
 /// crate in the build turns on `serde_json`'s `preserve_order`.
 pub(crate) fn json(value: &Value) -> String {
-    sorted(value).to_string()
+    sort_keys(value).to_string()
 }
 
-fn sorted(value: &Value) -> Value {
+fn sort_keys(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
             let entries: BTreeMap<&String, &Value> = map.iter().collect();
             Value::Object(
                 entries
                     .into_iter()
-                    .map(|(key, value)| (key.clone(), sorted(value)))
+                    .map(|(key, value)| (key.clone(), sort_keys(value)))
                     .collect(),
             )
         }
-        Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+        Value::Array(items) => Value::Array(items.iter().map(sort_keys).collect()),
         other => other.clone(),
     }
 }
