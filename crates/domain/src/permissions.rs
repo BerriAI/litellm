@@ -155,6 +155,7 @@ pub fn permission_name(action: &Action) -> &'static str {
         Action::AdjustBudget => "billing:adjust",
         Action::EraseRequestLogs => "request_logs:erase",
         Action::RunHealthCheck => "health:run",
+        Action::UpdateOrgProfile => "organizations:update_profile",
     }
 }
 
@@ -182,6 +183,7 @@ const PRIVILEGED: &[Action] = &[
     Action::AdjustBudget,
     Action::EraseRequestLogs,
     Action::RunHealthCheck,
+    Action::UpdateOrgProfile,
 ];
 
 /// Every permission name `subject` holds at `at`: each resource read and write and each

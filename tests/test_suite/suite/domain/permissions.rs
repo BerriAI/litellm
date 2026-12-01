@@ -49,6 +49,7 @@ fn privileged_actions() -> Vec<Action> {
         Action::AdjustBudget,
         Action::EraseRequestLogs,
         Action::RunHealthCheck,
+        Action::UpdateOrgProfile,
     ]
 }
 

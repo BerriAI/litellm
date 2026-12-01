@@ -21,13 +21,13 @@ use litellm_domain::limits::LimitPolicy;
 use litellm_ports::clock::IdGen;
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::license::LimitContext;
+pub use litellm_ports::tenancy::TeamRow as ListedTeam;
 use litellm_ports::tenancy::{
     Actor, AuditActorKind, AuditEntry, LimitTarget, MemberRow, NewGrant, NewMembership, NewOrg,
     NewProject, NewServiceAccount, NewTag, NewTeam, NewUser, OrgPatch, OrgRow, ProjectPatch,
     ProjectRow, TeamDetail, TeamJoinRepo, TeamPatch, TeamRow, TenancyAdminRepo, TenancyError,
     TenancyReadRepo, TenancyRepo,
 };
-pub use litellm_ports::tenancy::TeamRow as ListedTeam;
 
 use crate::license::{Gate, GatedObject, LicenseError};
 
@@ -558,7 +558,8 @@ where
         Ok(())
     }
 
-    /// Changes an organization (`organizations:write` in that organization).
+    /// Changes an organization: its name by `organizations:update_profile` in that organization, any
+    /// other field by `organizations:write` (platform).
     pub async fn update_org(
         &self,
         actor: &Actor,
@@ -577,9 +578,26 @@ where
                 "end_user_cap must not be negative".to_owned(),
             ));
         }
-        self.tenancy
-            .authorized_target(actor, AdminResource::Organizations, LimitTarget::Org(id))
-            .await?;
+        // The name is the one profile field an organization administrator edits (design §8.11.2);
+        // the model allowlist and the end-user switches and limits stay platform settings.
+        let profile_only = patch.allowed_models.is_none()
+            && patch.end_user_auto_create.is_none()
+            && patch.end_user_cap.is_none()
+            && patch.end_user_default_policy.is_none();
+        let action = if profile_only {
+            Action::UpdateOrgProfile
+        } else {
+            Action::Write(AdminResource::Organizations)
+        };
+        let target = self
+            .tenancy
+            .repo
+            .load_target(LimitTarget::Org(id))
+            .await
+            .map_err(|e| hide_missing(actor, AdminResource::Organizations, e))?;
+        if authorize(&actor.subject, &action, &target) != Decision::Allow {
+            return Err(TenancyError::Forbidden);
+        }
         self.admin
             .update_org(&self.tenancy.audit(actor), id, expected_version, &patch)
             .await
