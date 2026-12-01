@@ -10,12 +10,13 @@ use serde_json::{Value, json};
 
 use super::admin_identity::{AdminRig, Browser, code};
 use super::body_json;
-use crate::app::admin::billing_import::contract_record;
+use crate::app::admin::billing_import::{contract_record, ensure_current_partition};
 use crate::infra_postgres::billing::activate_embedded_catalog;
 
 /// A settled price-contract operation of the fixture team under the real embedded catalog.
 async fn record(rig: &AdminRig) -> Value {
     let catalog = activate_embedded_catalog(&rig.base._db).await;
+    ensure_current_partition(&rig.base.pool).await;
     let price = PriceVersion {
         catalog: CatalogVersionId::new(from_uuid(catalog)),
         overrides: OverridesRevision(0),

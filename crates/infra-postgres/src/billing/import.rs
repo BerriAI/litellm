@@ -9,8 +9,11 @@
 
 use std::collections::BTreeMap;
 
-use litellm_domain::billing::{ChargePolicy, UsageOrigin};
+use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementBasis, Slot, UsageOrigin};
+use litellm_domain::ids::{EventId, OperationId, RequestId};
 use litellm_domain::limits::{BudgetPeriod, period_start};
+use litellm_domain::resource::{ResourceKind, ResourceRef};
+use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
 use litellm_ports::billing_import::{
     BillingImportRepo, ImportConflict, ImportError, ImportOutcome, ImportedOperation,
 };
@@ -285,6 +288,7 @@ async fn write(
     if let Some(outcome) = decided_by_existing(tx, item).await? {
         return Ok(outcome);
     }
+    require_partition(tx, item).await?;
     insert_operation(tx, item).await?;
     insert_spend_event(tx, item).await?;
     let charge = item
@@ -299,6 +303,7 @@ async fn write(
     if charge.counts_toward_budget() {
         add_to_accounts(tx, item).await?;
     }
+    insert_usage_event(tx, item, charge, origin).await?;
     Ok(ImportOutcome::Imported)
 }
 
@@ -632,6 +637,125 @@ async fn add_to_accounts(
           WHERE id = ANY($2)",
         amount,
         &held
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(write_failure)?;
+    Ok(())
+}
+
+/// A record is never written into the DEFAULT partition of `spend_events`: that would make the
+/// later creation of its month's partition fail for good. The month's partition must exist
+/// (the restored database has the past ones; startup and the command line ensure the current
+/// and coming ones).
+async fn require_partition(
+    tx: &mut Transaction<'static, Postgres>,
+    item: &ImportedOperation,
+) -> Result<(), ImportError> {
+    let exists = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+             SELECT 1 FROM pg_inherits inh JOIN pg_class c ON c.oid = inh.inhrelid
+              WHERE inh.inhparent = 'spend_events'::regclass
+                AND c.relname = 'spend_events_p'
+                    || to_char(timestamptz 'epoch' + $1::bigint * interval '1 microsecond'
+                               AT TIME ZONE 'UTC', 'YYYYMM')) AS "exists!""#,
+        ts_to_micros(item.event_at)
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(failure)?;
+    if exists {
+        Ok(())
+    } else {
+        Err(ImportError::Rejected(
+            "no spend_events partition covers the month of event_at",
+        ))
+    }
+}
+
+/// The `usage` outbox event of the settlement path (same shape: `UsageEvent` as metadata), so
+/// the destinations and rollup readers see an imported operation like a settled one. A repeat
+/// never reaches here, and the unique `event_id` of the outbox backs that up.
+async fn insert_usage_event(
+    tx: &mut Transaction<'static, Postgres>,
+    item: &ImportedOperation,
+    charge: ChargePolicy,
+    origin: UsageOrigin,
+) -> Result<(), ImportError> {
+    let role = OperationRole::from_parts(&item.role, item.attached_role.as_deref())
+        .map_err(|_| ImportError::Rejected("role is not an operation role"))?;
+    let kind = item
+        .resource_kind
+        .parse::<ResourceKind>()
+        .map_err(|_| ImportError::Rejected("resource_kind is not a resource kind"))?;
+    let basis = item
+        .settlement_basis
+        .as_deref()
+        .map(str::parse::<SettlementBasis>)
+        .transpose()
+        .map_err(|_| ImportError::Rejected("settlement_basis is not a settlement basis"))?;
+    let status = if item.status == "resolved" {
+        UsageEventStatus::Resolved
+    } else {
+        UsageEventStatus::Settled
+    };
+    let parent_request_id = match item.parent_operation_id {
+        Some(parent) => sqlx::query_scalar!(
+            "SELECT request_id FROM billing_operations WHERE id = $1",
+            to_uuid(parent.ulid())
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(failure)?
+        .map(|id| RequestId::from_ulid(crate::ids::from_uuid(id))),
+        None => None,
+    };
+    let event = UsageEvent {
+        event_id: EventId::new(item.event_id.ulid()),
+        operation_id: OperationId::new(item.operation_id.ulid()),
+        request_id: item.request_id,
+        attempt_index: item.attempt_index,
+        part_index: item.part_index,
+        slot: Slot(item.slot),
+        role,
+        origin,
+        parent_operation_id: item.parent_operation_id,
+        parent_request_id,
+        org: item.org,
+        team: item.team,
+        project: item.project,
+        key: item.key,
+        user: item.user,
+        end_user: item.end_user,
+        tags: item.tags.iter().map(|t| t.name.clone()).collect(),
+        resource: ResourceRef::from_parts(kind, item.resource_id),
+        charge,
+        settlement_basis: basis,
+        price_version: item.price_version,
+        cost: item.amount,
+        price_missing: !item.cost.is_complete(),
+        status,
+        detail: item.detail.clone(),
+        session_id: None,
+        credential_source: None,
+        event_at: item.event_at,
+        trace: None,
+        timeline: None,
+        error: None,
+        adjusts_event_id: None,
+        agent_actor_id: None,
+        agent_target_id: None,
+        agent_billing_id: None,
+        controls: None,
+    };
+    let metadata = serde_json::to_value(&event).map_err(failure)?;
+    sqlx::query!(
+        "INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata)
+         VALUES ($1, 'usage', $2, $3, $4)",
+        to_uuid(item.event_id.ulid()),
+        to_uuid(item.org.ulid()),
+        to_uuid(item.team.ulid()),
+        metadata
     )
     .execute(&mut **tx)
     .await

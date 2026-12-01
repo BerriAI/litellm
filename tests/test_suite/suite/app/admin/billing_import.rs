@@ -64,6 +64,7 @@ struct Rig {
 impl Rig {
     async fn open(case: &str, maintenance: bool) -> Rig {
         let l = Ledger::open(case, 2).await;
+        ensure_current_partition(&l.pool).await;
         let import = BillingImport::new(
             l.repo.clone(),
             PgIdempotencyRepo::new(&l.pools),
@@ -156,6 +157,19 @@ fn record(l: &Ledger, at: Timestamp, input: u64) -> ImportedOperation {
         cost,
         evidence: None,
     }
+}
+
+/// The test database has no `spend_events` partition: the import refuses to write into the
+/// DEFAULT one, so the current month gets its own, as startup does.
+pub(crate) async fn ensure_current_partition(pool: &sqlx::PgPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    litellm_infra_postgres::partitions::ensure(
+        &mut conn,
+        litellm_ports::partitions::PartitionedTable::SpendEvents,
+        0,
+    )
+    .await
+    .unwrap();
 }
 
 async fn operations(l: &Ledger) -> i64 {
@@ -680,4 +694,50 @@ pub(crate) fn contract_record(org: OrgId, team: TeamId, price: PriceVersion) -> 
         },
         evidence: None,
     }
+}
+
+#[tokio::test]
+async fn a_month_without_a_partition_is_refused_not_written_to_default() {
+    bounded(async {
+        let rig = Rig::open("billing_import_no_partition", true).await;
+        let l = &rig.l;
+        let old = Timestamp::now()
+            .checked_sub(SignedDuration::from_hours(24 * 400))
+            .unwrap();
+        let statuses = rig.statuses(&[record(l, old, 1000)]).await;
+        assert_eq!(
+            statuses,
+            vec![ImportItemStatus::Refused(
+                "no spend_events partition covers the month of event_at".to_owned()
+            )]
+        );
+        assert_eq!(operations(l).await, 0);
+        assert_eq!(l.count(Table::SpendEvents).await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_imported_record_writes_its_usage_outbox_event_once() {
+    bounded(async {
+        let rig = Rig::open("billing_import_usage_event", true).await;
+        let l = &rig.l;
+        let item = record(l, Timestamp::now(), 1000);
+        rig.statuses(&[item.clone(), item.clone()]).await;
+        let rows = sqlx::query!(
+            r#"SELECT event_id, metadata->>'operation_id' AS "operation_id!",
+                      metadata->>'status' AS "status!"
+                 FROM event_outbox WHERE kind = 'usage'"#
+        )
+        .fetch_all(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_id, to_uuid(item.event_id.ulid()));
+        assert_eq!(rows[0].operation_id, item.operation_id.to_string());
+        assert_eq!(rows[0].status, "settled");
+        rig.close().await;
+    })
+    .await;
 }
