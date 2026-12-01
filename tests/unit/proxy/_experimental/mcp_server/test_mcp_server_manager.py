@@ -11719,7 +11719,11 @@ class TestMCPToolsListAuthSurfacing:
             await manager.get_tools_page(
                 server,
                 user_api_key_auth=UserAPIKeyAuth(user_id="alice"),
-                oauth2_headers={"Authorization": "Bearer caller-token"} if delegated else None,
+                raw_headers=(
+                    {"x-litellm-api-key": "sk-" + "litellm-admission", "Authorization": "Bearer caller-token"}
+                    if delegated
+                    else None
+                ),
                 params=PaginatedRequestParams() if paginated else None,
             )
 
