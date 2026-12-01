@@ -1675,16 +1675,12 @@ mod draft_oauth {
         let authorize = format!("/admin/v1/mcp-server-drafts/{id}/oauth/authorize");
 
         // Another administrator, even of the same organization, finds no draft to relay.
-        for path in [&register, &authorize] {
+        for (path, body) in [
+            (&register, json!({})),
+            (&authorize, json!({"return_to": "/ui/servers"})),
+        ] {
             let (status, _) = w
-                .call_as(
-                    "POST",
-                    path,
-                    &admin,
-                    w.other,
-                    &[],
-                    Some(json!({"return_to": "/ui/servers"})),
-                )
+                .call_as("POST", path, &admin, w.other, &[], Some(body))
                 .await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
         }

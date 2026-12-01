@@ -6,7 +6,7 @@ use litellm_domain::authz::Role;
 use serde_json::{Value, json};
 
 use super::admin_identity::{AdminRig, Browser, code};
-use super::body_json;
+use super::{body_json, body_json_or_null};
 
 async fn call(
     rig: &AdminRig,
@@ -21,7 +21,7 @@ async fn call(
         req = req.header("if-match", &version.to_string());
     }
     let resp = req.json(&body).send(&rig.app).await;
-    (resp.status(), body_json(resp).await)
+    (resp.status(), body_json_or_null(resp).await)
 }
 
 async fn get(rig: &AdminRig, who: &Browser, uri: &str) -> (StatusCode, Value) {
@@ -88,6 +88,12 @@ async fn bulk_create_is_atomic_with_the_failing_item_named_and_a_cap_of_three() 
 async fn org_admin_cannot_write_platform_users_and_the_last_platform_admin_stays() {
     let rig = AdminRig::new("tenancy_http_users").await;
     let root = platform(&rig).await;
+    // The rig's own root user is a platform administrator too: take it out, so that the user of
+    // the browser is the only one.
+    sqlx::query!("UPDATE users SET status = 'disabled' WHERE email = 'root@example.test'")
+        .execute(&rig.base.pool)
+        .await
+        .unwrap();
     let (_, me) = get(&rig, &root, "/admin/v1/me").await;
     let own = me["user_id"].as_str().unwrap().to_owned();
     // The only platform administrator cannot be blocked or deleted.
@@ -264,13 +270,49 @@ async fn grants_access_groups_and_meta_roles() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = call(&rig, &root, Method::PUT, &format!("/admin/v1/access-groups/{group}/members"), Some(2), json!({})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "a write names at least one kind of member");
-    let (status, _) = call(&rig, &root, Method::PUT, &format!("/admin/v1/access-groups/{group}/members"), Some(2), json!({"mcp_server_ids": ["not-an-id"]})).await;
+    let (status, _) = call(
+        &rig,
+        &root,
+        Method::PUT,
+        &format!("/admin/v1/access-groups/{group}/members"),
+        Some(2),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a write names at least one kind of member"
+    );
+    let (status, _) = call(
+        &rig,
+        &root,
+        Method::PUT,
+        &format!("/admin/v1/access-groups/{group}/members"),
+        Some(2),
+        json!({"mcp_server_ids": ["not-an-id"]}),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = call(&rig, &root, Method::PUT, &format!("/admin/v1/access-groups/{group}/members"), Some(2), json!({"mcp_server_ids": []})).await;
+    let (status, _) = call(
+        &rig,
+        &root,
+        Method::PUT,
+        &format!("/admin/v1/access-groups/{group}/members"),
+        Some(2),
+        json!({"mcp_server_ids": []}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = call(&rig, &root, Method::POST, "/admin/v1/grants", None, json!({"model_group_id": "x", "grantee_kind": "team", "grantee_id": "y"})).await;
+    let (status, _) = call(
+        &rig,
+        &root,
+        Method::POST,
+        "/admin/v1/grants",
+        None,
+        json!({"model_group_id": "x", "grantee_kind": "team", "grantee_id": "y"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, roles) = get(&rig, &root, "/admin/v1/meta/roles").await;
     assert_eq!(status, StatusCode::OK);
