@@ -9024,7 +9024,7 @@ def speech(
             client=client,
             _is_async=aspeech or False,
         )
-    elif custom_llm_provider == "gradium" and text_to_speech_provider_config is not None:
+    elif custom_llm_provider in ("gnani", "gradium") and text_to_speech_provider_config is not None:
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:

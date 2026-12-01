@@ -10825,6 +10825,21 @@ class ProviderConfigManager:
         return None
 
     @staticmethod
+    def _get_vertex_ai_text_to_speech_config(model: str) -> BaseTextToSpeechConfig | None:
+        if "gemini" in model:
+            # Gemini TTS uses the speech_to_completion bridge, and Google Cloud TTS param
+            # mapping would drop response_format before the bridge sees it (LIT-6501)
+            return None
+        from litellm.llms.vertex_ai.text_to_speech.transformation import (
+            VertexAILyriaTextToSpeechConfig,
+            VertexAITextToSpeechConfig,
+        )
+
+        if VertexAILyriaTextToSpeechConfig.is_lyria_model(model):
+            return VertexAILyriaTextToSpeechConfig()
+        return VertexAITextToSpeechConfig()
+
+    @staticmethod
     def get_provider_text_to_speech_config(
         model: str,
         provider: LlmProviders,
@@ -10851,6 +10866,10 @@ class ProviderConfigManager:
             )
 
             return ElevenLabsTextToSpeechConfig()
+        elif litellm.LlmProviders.GNANI == provider:
+            from litellm.llms.gnani.text_to_speech.transformation import GnaniTextToSpeechConfig
+
+            return GnaniTextToSpeechConfig()
         elif litellm.LlmProviders.GRADIUM == provider:
             from litellm.llms.gradium.text_to_speech.transformation import (
                 GradiumTextToSpeechConfig,
@@ -10864,18 +10883,7 @@ class ProviderConfigManager:
 
             return RunwayMLTextToSpeechConfig()
         elif litellm.LlmProviders.VERTEX_AI == provider:
-            if "gemini" in model:
-                # Gemini TTS uses the speech_to_completion bridge, and Google Cloud TTS param
-                # mapping would drop response_format before the bridge sees it (LIT-6501)
-                return None
-            from litellm.llms.vertex_ai.text_to_speech.transformation import (
-                VertexAILyriaTextToSpeechConfig,
-                VertexAITextToSpeechConfig,
-            )
-
-            if VertexAILyriaTextToSpeechConfig.is_lyria_model(model):
-                return VertexAILyriaTextToSpeechConfig()
-            return VertexAITextToSpeechConfig()
+            return ProviderConfigManager._get_vertex_ai_text_to_speech_config(model)
         elif litellm.LlmProviders.MINIMAX == provider:
             from litellm.llms.minimax.text_to_speech.transformation import (
                 MinimaxTextToSpeechConfig,

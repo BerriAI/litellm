@@ -1,0 +1,196 @@
+from typing import Final
+
+import httpx
+import pytest
+import respx
+from pydantic import TypeAdapter
+
+import litellm
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
+
+_URL: Final = "https://api.vachana.ai/api/v1/tts/inference"
+_API_KEY: Final = "gnani-test-key"
+_AUDIO: Final = b"ID3gnani-audio"
+_JSON_BODY: Final = TypeAdapter(dict[str, object])
+
+
+@pytest.fixture(autouse=True)
+def gnani_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("GNANI_API_KEY", raising=False)
+    monkeypatch.delenv("GNANI_API_BASE", raising=False)
+
+
+def _sent_body(route: respx.Route) -> dict[str, object]:
+    return _JSON_BODY.validate_json(route.calls[-1].request.content)
+
+
+def _speak(**kwargs: object) -> litellm.types.llms.openai.HttpxBinaryResponseContent:
+    return litellm.speech(
+        **{"model": "gnani/timbre-v3.0", "input": "Namaste", "voice": "Shivani", "api_key": _API_KEY, **kwargs}
+    )
+
+
+@respx.mock
+def test_speech_posts_an_openai_request_to_the_gnani_tts_endpoint():
+    route: Final = respx.post(_URL).mock(
+        return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "audio/mpeg"})
+    )
+
+    response: Final = _speak()
+
+    assert response.content == _AUDIO
+    assert route.calls[-1].request.headers["X-API-Key-ID"] == _API_KEY
+    assert _sent_body(route) == {
+        "text": "Namaste",
+        "model": "timbre-v3.0",
+        "voice": "Shivani",
+        "audio_config": {"container": "mp3"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("response_format", "audio_config"),
+    [
+        ("mp3", {"container": "mp3"}),
+        ("wav", {"container": "wav"}),
+        ("opus", {"container": "ogg"}),
+        ("pcm", {"container": "raw", "encoding": "linear_pcm", "sample_rate": 24000}),
+    ],
+)
+@respx.mock
+def test_speech_maps_openai_response_formats_to_gnani_audio_config(
+    response_format: str, audio_config: dict[str, object]
+):
+    route: Final = respx.post(_URL).mock(
+        return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "audio/wav"})
+    )
+
+    _speak(response_format=response_format)
+
+    assert _sent_body(route)["audio_config"] == audio_config
+
+
+@pytest.mark.parametrize("speed", [0.8, 1.2])
+@respx.mock
+def test_speech_forwards_speed_unchanged(speed: float):
+    route: Final = respx.post(_URL).mock(
+        return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "audio/mpeg"})
+    )
+
+    _speak(model="gnani/timbre-v2.5", speed=speed)
+
+    assert _sent_body(route)["speed"] == speed
+
+
+@respx.mock
+def test_speech_forwards_language_and_merges_native_audio_config_over_the_mapped_format():
+    route: Final = respx.post(_URL).mock(
+        return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "audio/wav"})
+    )
+
+    _speak(response_format="wav", language="hi-IN", audio_config={"sample_rate": 8000})
+
+    assert _sent_body(route)["language"] == "hi-IN"
+    assert _sent_body(route)["audio_config"] == {"container": "wav", "sample_rate": 8000}
+
+
+@respx.mock
+def test_speech_prefers_extra_body_fields_over_top_level_ones():
+    route: Final = respx.post(_URL).mock(
+        return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "audio/basic"})
+    )
+
+    _speak(
+        language="en-IN",
+        extra_body={"language": "ta-IN", "audio_config": {"container": "mulaw"}},
+    )
+
+    assert _sent_body(route)["language"] == "ta-IN"
+    assert _sent_body(route)["audio_config"] == {"container": "mulaw"}
+
+
+def test_speech_rejects_an_audio_config_that_is_not_an_object():
+    with pytest.raises(litellm.BadRequestError, match="audio_config"):
+        _speak(audio_config="wav")
+
+
+@pytest.mark.parametrize("response_format", ["flac", "aac"])
+def test_speech_rejects_formats_gnani_cannot_encode(response_format: str):
+    with pytest.raises(litellm.UnsupportedParamsError, match=response_format):
+        _speak(response_format=response_format)
+
+
+def test_speech_rejects_instructions_gnani_cannot_honor():
+    with pytest.raises(litellm.UnsupportedParamsError, match="instructions"):
+        _speak(instructions="Speak warmly")
+
+
+@respx.mock
+def test_speech_drops_unsupported_params_when_drop_params_is_set():
+    route: Final = respx.post(_URL).mock(
+        return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "audio/mpeg"})
+    )
+
+    _speak(response_format="flac", instructions="Speak warmly", drop_params=True)
+
+    assert _sent_body(route)["audio_config"] == {"container": "mp3"}
+    assert "instructions" not in _sent_body(route)
+
+
+@pytest.mark.parametrize("voice", [None, "", "  "])
+def test_speech_requires_a_voice(voice: str | None):
+    with pytest.raises(litellm.BadRequestError, match="voice"):
+        _speak(voice=voice)
+
+
+def test_speech_requires_an_api_key():
+    with pytest.raises(litellm.AuthenticationError, match="GNANI_API_KEY"):
+        _speak(api_key=None)
+
+
+@respx.mock
+def test_speech_reads_the_key_and_host_from_gnani_environment_variables(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("GNANI_API_KEY", "env-key")
+    monkeypatch.setenv("GNANI_API_BASE", "https://gnani.internal/")
+    route: Final = respx.post("https://gnani.internal/api/v1/tts/inference").mock(
+        return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "audio/mpeg"})
+    )
+
+    _speak(api_key=None)
+
+    assert route.calls[-1].request.headers["X-API-Key-ID"] == "env-key"
+
+
+@respx.mock
+def test_speech_labels_raw_pcm_as_audio():
+    respx.post(_URL).mock(
+        return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "application/octet-stream"})
+    )
+
+    response: Final = _speak(response_format="pcm")
+
+    assert response.response.headers["content-type"] == "audio/pcm"
+
+
+@respx.mock
+def test_speech_rejects_a_success_status_without_audio():
+    respx.post(_URL).mock(return_value=httpx.Response(200, json={"success": False, "message": "busy"}))
+
+    with pytest.raises(BaseLLMException, match="instead of audio") as error:
+        _speak()
+
+    assert error.value.status_code == 502
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_aspeech_surfaces_gnani_rejections_with_their_status_and_message():
+    respx.post(_URL).mock(
+        return_value=httpx.Response(
+            400, json={"success": False, "message": "Voice 'alloy' not found for model timbre-v3.0", "status_code": 400}
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="Voice 'alloy' not found"):
+        await litellm.aspeech(model="gnani/timbre-v3.0", input="Namaste", voice="alloy", api_key=_API_KEY)
