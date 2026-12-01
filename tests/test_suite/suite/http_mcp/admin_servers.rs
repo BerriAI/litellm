@@ -1571,3 +1571,239 @@ async fn legacy_server_capabilities_are_served_by_the_new_resources() {
     assert_eq!(status, StatusCode::OK);
     w.close().await;
 }
+
+mod draft_oauth {
+    use litellm_app::mcp::draft_oauth::{DraftCallbacks, DraftOAuth, DraftOAuthConfig, OpsDrafts};
+    use litellm_app::oauth::OAuthConfig;
+    use litellm_app::oauth::authorize::UpstreamResult;
+    use litellm_domain::oauth::redirect::RedirectPolicy;
+
+    use super::*;
+    use crate::app::mcp::draft_oauth::{Actors, Lock, Upstream, Users};
+    use crate::app::oauth::support::{MemFlows, TestClock, shared_keys};
+
+    type Relay = DraftOAuth<
+        OpsDrafts<Ops>,
+        Upstream,
+        MemFlows,
+        Lock,
+        Users,
+        Actors,
+        litellm_app::oauth::SharedKeys,
+    >;
+
+    fn with_relay(w: &mut World) -> (Arc<Relay>, Upstream) {
+        let upstream = Upstream::default();
+        let base = Url::parse("https://gw.example.com").unwrap();
+        let relay = Arc::new(DraftOAuth::new(
+            OpsDrafts(w.ops.clone()),
+            upstream.clone(),
+            MemFlows::default(),
+            Lock::default(),
+            Users { org: w.org_a },
+            Actors,
+            shared_keys(),
+            Arc::new(litellm_api_http::admin::mcp_servers::draft_definition),
+            Arc::new(TestClock::new()),
+            Arc::new(OAuthConfig::new(
+                base.clone(),
+                RedirectPolicy {
+                    gateway_origin: base,
+                    trusted_https: Vec::new(),
+                    native_callbacks: Vec::new(),
+                },
+            )),
+            DraftOAuthConfig {
+                ephemeral_ttl: Duration::from_secs(600),
+                state_ttl: Duration::from_secs(600),
+                lock_ttl: Duration::from_secs(5),
+                lock_poll: Duration::from_millis(10),
+            },
+        ));
+        let proxies = TrustedProxies {
+            cidrs: Vec::new(),
+            xff_hops: 1,
+        };
+        let edge = PublicEdge {
+            trusted_proxies: proxies.clone(),
+            cookies: CookieConfig {
+                secure: false,
+                domain: None,
+            },
+        };
+        let routes = litellm_api_http::admin::mcp_server_ops::draft_oauth_router(
+            MasterOnly(proxies),
+            w.ops.clone(),
+            relay.clone(),
+            edge,
+        );
+        w.app = w.app.clone().merge(routes);
+        (relay, upstream)
+    }
+
+    async fn server_count(w: &World) -> i64 {
+        sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM mcp_servers"#)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    }
+
+    fn relayed(org: OrgId) -> Value {
+        let mut body = server("relayed", Some(org), "https://mcp.example.org/mcp");
+        body["auth"] = json!({"kind": "oauth_delegate", "dcr_bridge": false});
+        body
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drafts_oauth_relay_serves_its_creator_and_creates_nothing_until_the_draft_is_saved()
+    {
+        let mut w = world("http_mcp_ops_draft_oauth").await;
+        let (relay, upstream) = with_relay(&mut w);
+        let org = w.org_a;
+        let admin = w.org_admin(org);
+        let (status, reply) = w
+            .call(
+                "POST",
+                "/admin/v1/mcp-server-drafts",
+                &admin,
+                Some(relayed(org)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        let id = reply["id"].as_str().unwrap().to_owned();
+        let register = format!("/admin/v1/mcp-server-drafts/{id}/oauth/register");
+        let authorize = format!("/admin/v1/mcp-server-drafts/{id}/oauth/authorize");
+
+        // Another administrator, even of the same organization, finds no draft to relay.
+        for path in [&register, &authorize] {
+            let (status, _) = w
+                .call_as(
+                    "POST",
+                    path,
+                    &admin,
+                    w.other,
+                    &[],
+                    Some(json!({"return_to": "/ui/servers"})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+        assert!(lock(&upstream.0.registrations).is_empty());
+        assert!(lock(&upstream.0.authorizations).is_empty());
+
+        // The creator registers a client and authorizes with it.
+        let (status, client) = w.call("POST", &register, &admin, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CREATED, "{client}");
+        assert_eq!(client["client_id"], "minted-1");
+        assert_eq!(client["has_client_secret"], false);
+        let (status, started) = w
+            .call(
+                "POST",
+                &authorize,
+                &admin,
+                Some(json!({"return_to": "/ui/servers", "scopes": ["mcp.read"]})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let url = Url::parse(started["authorization_url"].as_str().unwrap()).unwrap();
+        let state = url
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        let (status, refused) = w
+            .call(
+                "POST",
+                &authorize,
+                &admin,
+                Some(json!({"return_to": "https://evil.example/"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+        // The callback of another user continues nothing; the creator's attaches the token.
+        let code = || UpstreamResult::Code {
+            code: "upstream-code",
+            state: &state,
+            issuer: Some("https://idp.example/"),
+        };
+        assert!(relay.callback(w.other, code()).await.is_err());
+        let state_after_theft = relay.callback(w.admin, code()).await.unwrap();
+        assert!(
+            state_after_theft.is_none(),
+            "the refused attempt consumed the state"
+        );
+        let (status, started) = w
+            .call(
+                "POST",
+                &authorize,
+                &admin,
+                Some(json!({"return_to": "/ui/servers"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let url = Url::parse(started["authorization_url"].as_str().unwrap()).unwrap();
+        let state = url
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        let to = relay
+            .callback(
+                w.admin,
+                UpstreamResult::Code {
+                    code: "upstream-code",
+                    state: &state,
+                    issuer: Some("https://idp.example/"),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(to, "/ui/servers?mcp_draft_oauth=connected");
+        let path = format!("/admin/v1/mcp-server-drafts/{id}");
+        let (_, shown) = w.call("GET", &path, &admin, None).await;
+        assert_eq!(shown["has_oauth_token"], true);
+        assert_eq!(shown["oauth_client"]["client_id"], "minted-1");
+        assert!(!shown.to_string().contains("draft-access-token"));
+
+        // Nothing of it is a server (a stored client needs one) or a credential yet.
+        assert_eq!(server_count(&w).await, 0);
+        assert!(lock(&w.tokens.0).is_empty());
+
+        // A member cannot open a draft at all; saving is the ordinary, checked route.
+        let (status, _) = w
+            .call_as(
+                "POST",
+                "/admin/v1/mcp-server-drafts",
+                &format!("member:{org}"),
+                w.other,
+                &[],
+                Some(relayed(org)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, saved) = w
+            .call("POST", &format!("{path}/save"), &admin, Some(relayed(org)))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        assert_eq!(server_count(&w).await, 1);
+        let server_id: McpServerId = saved["id"].as_str().unwrap().parse().unwrap();
+        let linked = sqlx::query!(
+            r#"SELECT c.client_id AS "client_id!", c.issuer AS "issuer!",
+                  (s.oauth_client_id = c.id) AS "linked!"
+             FROM mcp_oauth_clients c JOIN mcp_servers s ON s.id = c.server_id
+            WHERE c.server_id = $1"#,
+            litellm_infra_postgres::ids::to_uuid(server_id.ulid())
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert_eq!(linked.client_id, "minted-1");
+        assert!(linked.linked);
+        let migrated = lock(&w.tokens.0).clone();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].3, "draft-access-token");
+        w.close().await;
+    }
+}

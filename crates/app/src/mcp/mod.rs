@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod continuation;
 pub mod credentials;
 pub mod discovery;
+pub mod draft_oauth;
 pub mod embedded_catalog;
 pub mod features;
 pub mod me;

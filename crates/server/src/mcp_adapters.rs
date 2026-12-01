@@ -806,6 +806,16 @@ impl<R: litellm_ports::mcp::UserRoles> UserActors<R> {
     }
 }
 
+/// The actor a server draft's callback acts as: the creator, with the roles held now.
+impl<R: litellm_ports::mcp::UserRoles> litellm_app::mcp::draft_oauth::UserActor for UserActors<R> {
+    async fn actor(
+        &self,
+        user: litellm_domain::ids::UserId,
+    ) -> Option<litellm_ports::tenancy::Actor> {
+        UserActors::actor(self, user).await.ok()
+    }
+}
+
 fn credential_failure(
     error: &litellm_app::mcp::me::CredentialAdminError,
 ) -> litellm_app::oauth::OAuthError {

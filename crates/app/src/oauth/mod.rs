@@ -203,6 +203,8 @@ pub fn reads_all_grants(actor: &Actor) -> bool {
         Decision::Allow
     )
 }
+use crate::mcp::draft_oauth::DraftCallbacks;
+
 use self::bridge::{BridgeService, BridgedTokens};
 use self::byok::{ByokRequest, ByokServers, ByokService, ByokTarget};
 use self::device::{DevicePrompt, DeviceService, DeviceStart};
@@ -378,6 +380,17 @@ pub trait OAuthFlows: Send + Sync + 'static {
         refresh: &Secret,
     ) -> impl Future<Output = Result<BridgedTokens, OAuthError>> + Send;
 
+    /// The upstream redirect back to `/callback` of an authorization a server draft started: where
+    /// to send the browser next, or `None` when `state` is no draft's (the callback is then another
+    /// flow's). A gateway without draft authorizations answers `None`.
+    fn draft_callback(
+        &self,
+        _user: UserId,
+        _result: UpstreamResult<'_>,
+    ) -> impl Future<Output = Result<Option<String>, OAuthError>> + Send {
+        async { Ok(None) }
+    }
+
     /// The public keys the gateway signs its tokens with, as a JWK Set.
     fn jwks(&self) -> serde_json::Value;
 
@@ -402,6 +415,7 @@ pub struct OAuthServer<R, F, G, T, U, D, S> {
     resources: Arc<dyn ResourceDirectory>,
     fetcher: Arc<dyn DocumentFetcher>,
     jwks: serde_json::Value,
+    drafts: Option<Arc<dyn DraftCallbacks>>,
 }
 
 impl<R, F, G, T, U, D, S> OAuthServer<R, F, G, T, U, D, S>
@@ -496,7 +510,14 @@ where
             resources: directory,
             fetcher,
             jwks,
+            drafts: None,
         }
+    }
+
+    /// Serves the callbacks of the authorizations server drafts start.
+    pub fn with_draft_callbacks(mut self, drafts: Arc<dyn DraftCallbacks>) -> Self {
+        self.drafts = Some(drafts);
+        self
     }
 }
 
@@ -689,6 +710,19 @@ where
 
     fn jwks(&self) -> serde_json::Value {
         self.jwks.clone()
+    }
+
+    fn draft_callback(
+        &self,
+        user: UserId,
+        result: UpstreamResult<'_>,
+    ) -> impl Future<Output = Result<Option<String>, OAuthError>> + Send {
+        async move {
+            match &self.drafts {
+                Some(drafts) => drafts.callback(user, result).await,
+                None => Ok(None),
+            }
+        }
     }
 
     fn jwt_bearer(
