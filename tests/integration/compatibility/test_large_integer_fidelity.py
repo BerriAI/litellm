@@ -1,5 +1,5 @@
-"""A JSON integer too large for 64 bits reaches the provider with the digits the caller sent, on every endpoint that
-reads a JSON body, instead of being rewritten as a rounded float."""
+"""A JSON integer too large for 64 bits reaches the provider with the digits the caller sent, on chat completions,
+completions, responses and messages, instead of being rewritten as a rounded float."""
 
 from __future__ import annotations
 

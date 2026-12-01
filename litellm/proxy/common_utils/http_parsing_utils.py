@@ -207,18 +207,31 @@ def coerce_numeric_form_fields(
     }
 
 
-_DIGITS_AND_MINUS_MASK: Final = bytes(1 if 48 <= byte <= 57 else 2 if byte == 45 else 0 for byte in range(256))
-_INTEGER_ABOVE_ORJSON_RANGE: Final = b"\x01" * 20
-_INTEGER_BELOW_ORJSON_RANGE: Final = b"\x02" + b"\x01" * 19
+_DIGIT: Final = 1
+_MINUS: Final = 2
+_BEFORE_A_VALUE: Final = 3
+_NUMBER_MASK: Final = bytes(
+    _DIGIT if 48 <= byte <= 57 else _MINUS if byte == 45 else _BEFORE_A_VALUE if byte in b"[,: \t\n\r" else 0
+    for byte in range(256)
+)
+_SHORTEST_DIGIT_RUN_ORJSON_ROUNDS: Final = bytes((_DIGIT,)) * 19
+_INTEGER_ABOVE_ORJSON_RANGE: Final = bytes((_BEFORE_A_VALUE,)) + bytes((_DIGIT,)) * 20
+_INTEGER_BELOW_ORJSON_RANGE: Final = bytes((_MINUS,)) + _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS
+
+
+def _may_hold_an_integer_orjson_rounds(body: bytes) -> bool:
+    """``orjson`` reads an integer above 2**64-1 or below -2**63 as a float. The first is at least 20 digits right
+    after ``[``, ``,``, ``:`` or whitespace, the second a minus sign then at least 19."""
+    mask: Final = body.translate(_NUMBER_MASK)
+    if _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS not in mask:
+        return False
+    return _INTEGER_ABOVE_ORJSON_RANGE in mask or _INTEGER_BELOW_ORJSON_RANGE in mask
 
 
 def _decode_json(body: bytes) -> object:
-    """``orjson`` reads an integer above 2**64-1 or below -2**63 as a float. The first has at least 20 digits in a
-    row and the second a minus sign then at least 19, so only a body holding such a run is decoded a second time,
-    by the exact stdlib parser."""
+    """Only a body that may hold an integer ``orjson`` rounds is decoded a second time, by the exact stdlib parser."""
     decoded: Final[object] = orjson.loads(body)
-    mask: Final = body.translate(_DIGITS_AND_MINUS_MASK)
-    if _INTEGER_ABOVE_ORJSON_RANGE not in mask and _INTEGER_BELOW_ORJSON_RANGE not in mask:
+    if not _may_hold_an_integer_orjson_rounds(body):
         return decoded
     try:
         exact: Final[object] = json.loads(body)
