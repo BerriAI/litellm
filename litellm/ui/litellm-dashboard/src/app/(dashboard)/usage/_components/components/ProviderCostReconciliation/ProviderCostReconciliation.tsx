@@ -27,6 +27,7 @@ import {
   CAPTURE_RATE_PROVIDER_NAMES,
   DEFAULT_SETTLE_DAYS,
   DEFAULT_THRESHOLD,
+  DEFAULT_UPPER_THRESHOLD,
   WINDOW_PRESETS,
   dailyChartRows,
   dayStatus,
@@ -53,7 +54,7 @@ const FILTERS = {
   start: parseAsString,
   end: parseAsString,
   threshold: parseAsFloat.withDefault(DEFAULT_THRESHOLD),
-  upper: parseAsFloat,
+  upper: parseAsFloat.withDefault(DEFAULT_UPPER_THRESHOLD),
   settle: parseAsInteger.withDefault(DEFAULT_SETTLE_DAYS),
 };
 
@@ -328,8 +329,7 @@ export default function ProviderCostReconciliation() {
             min={1.01}
             step={0.01}
             className="w-28"
-            placeholder={t("spendCaptureRate.filters.upperPlaceholder")}
-            value={filters.upper ?? ""}
+            value={filters.upper}
             onChange={(event) => void setFilters({ upper: numberOrNull(event.target.value) })}
           />
         </div>

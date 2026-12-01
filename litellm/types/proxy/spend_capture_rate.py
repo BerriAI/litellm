@@ -29,7 +29,7 @@ class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
     providers: tuple[SpendCaptureProvider, ...] = Field(("openai",), min_length=1)
     threshold: float = Field(0.9, gt=0, le=1)
     upper_threshold: float | None = Field(
-        None, gt=1, description="Also alert when the rate is over this; unset never alerts on a rate above 1.0"
+        1.1, gt=1, description="Also alert when the rate is over this; null never alerts on a rate above 1.0"
     )
     lookback_days: int = Field(7, ge=1, le=SPEND_CAPTURE_RATE_MAX_RANGE_DAYS)
     settle_days: int = Field(
