@@ -4,6 +4,25 @@ This is a runbook for creating and running database migrations for the LiteLLM p
 
 > **AI AGENTS / ASSISTANTS:** If the script refuses with either a "STALE BRANCH" or "DESTRUCTIVE MIGRATION DETECTED" error, **do NOT** bypass it on your own (no `git rebase`, no `--skip-freshness-check`, no `--allow-destructive`). Surface the error to the human operator and wait for their explicit confirmation. See the [Branch freshness](#branch-freshness-check) and [Destructive migrations](#destructive-migrations-drop-column--drop-table) sections below.
 
+The proxy and migration job apply the packaged `migrations/*/migration.sql` files in directory-name order through the shared Rust migration engine. Python calls `deploy` through the PyO3 extension shipped in `litellm-proxy-extras`. A Rust host can call `litellm_db_migrate::deploy` directly with the same resolved PostgreSQL URL, schema, migration directory, and timeouts. They share the PostgreSQL advisory lock and `_prisma_migrations` ledger with Prisma, so an upgrade continues from existing history. Set `DIRECT_URL` to the writer when using a transaction pooler. The `schema` parameter on `DATABASE_URL` selects the target schema.
+
+The shared [migration policy](../rust/crates/db-migrate/src/policy.rs) reads the [released checksums and concurrent index definitions](../rust/crates/db-migrate/data). A migration's identity is its full directory name.
+
+| What the runner finds | What happens |
+| --- | --- |
+| A bundled name is missing from finished history | Apply it, even if it sorts before a finished migration or shares its timestamp. |
+| A finished name has a different checksum | Accept line-ending differences and published variants of the same file. Otherwise stop before applying pending SQL and preserve the ledger for investigation. |
+| An older binary sees an active name it does not ship | Skip legacy schema reconciliation so a backport cannot drop newer objects. The historical `0_init` baseline is recognized. |
+| A declared concurrent index migration was interrupted | The retry checks the expected table and index and repairs an invalid index before recording completion. Custom SQL with an uncertain commit requires operator verification. |
+
+[released_migration_checksums.txt](../rust/crates/db-migrate/data/released_migration_checksums.txt) lists names with multiple SQL variants in the published `litellm-proxy-extras` packages through 0.4.123. Each tab-separated line contains a full name followed by the SHA-256 digests of the released files. New changes should ship in a new migration directory.
+
+With Prisma-style TLS URLs, `sslaccept=strict` verifies the server certificate and hostname. For mutual TLS, `sslidentity` selects the PKCS#12 client identity and `sslpassword` unlocks it. A relative identity path resolves beside `schema.prisma`. An image with a read-only root needs a writable temporary directory for the operation's certificate and encrypted private key.
+
+Both hosts use PostgreSQL’s libpq for authentication, host selection, and encryption. `channel_binding=require` requires TLS and SCRAM-SHA-256-PLUS. `gssencmode=require` requires a GSS-enabled libpq, Kerberos credentials, and a server configured for GSS encryption. An unmet requirement stops the migration before it writes history.
+
+Prisma still provides schema diffs for migration authoring, verified baselines, and the legacy resolver. The explicit `--use_prisma_db_push` option also uses Prisma.
+
 ## Step 0: Sync All `schema.prisma` Files
 
 Before doing anything else, make sure all `schema.prisma` files in the repo are in sync. There are multiple copies that must match:

@@ -1,7 +1,5 @@
 import argparse
-import os
 import re
-import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -13,14 +11,10 @@ DESTRUCTIVE_PATTERN = re.compile(r"\bDROP\s+(COLUMN|TABLE|INDEX)\b", re.IGNORECA
 
 def _find_destructive_statements(sql: str) -> list:
     """Return SQL lines containing DROP COLUMN, DROP TABLE, or DROP INDEX."""
-    return [
-        line.strip() for line in sql.splitlines() if DESTRUCTIVE_PATTERN.search(line)
-    ]
+    return [line.strip() for line in sql.splitlines() if DESTRUCTIVE_PATTERN.search(line)]
 
 
-def _print_freshness_failure(
-    base_branch: str, reason: str, stderr_text: str = ""
-) -> None:
+def _print_freshness_failure(base_branch: str, reason: str, stderr_text: str = "") -> None:
     """Loudly refuse to run when the freshness check can't be completed."""
     banner = "=" * 72
     out = sys.stderr
@@ -41,9 +35,7 @@ def _print_freshness_failure(
     print("  - Not a git repository", file=out)
     print("", file=out)
     print("Options:", file=out)
-    print(
-        f"  - Fix the above and re-run, OR pass --base-branch <name> if your", file=out
-    )
+    print(f"  - Fix the above and re-run, OR pass --base-branch <name> if your", file=out)
     print(
         f"    base branch is not '{base_branch}', OR pass --skip-freshness-check",
         file=out,
@@ -174,9 +166,7 @@ def _print_destructive_refusal(destructive_lines: list) -> None:
     banner = "=" * 72
     out = sys.stderr
     print(banner, file=out)
-    print(
-        "  DESTRUCTIVE MIGRATION DETECTED — REFUSING TO WRITE MIGRATION FILE", file=out
-    )
+    print("  DESTRUCTIVE MIGRATION DETECTED — REFUSING TO WRITE MIGRATION FILE", file=out)
     print(banner, file=out)
     print("", file=out)
     print(
@@ -196,12 +186,8 @@ def _print_destructive_refusal(destructive_lines: list) -> None:
     )
     print("", file=out)
     print("Before re-running:", file=out)
-    print(
-        "  1. git fetch origin && git status   # confirm branch is up to date", file=out
-    )
-    print(
-        "  2. Re-check all schema.prisma files are in sync (runbook Step 0)", file=out
-    )
+    print("  1. git fetch origin && git status   # confirm branch is up to date", file=out)
+    print("  2. Re-check all schema.prisma files are in sync (runbook Step 0)", file=out)
     print("  3. Review EACH DROP above — is it actually intended?", file=out)
     print("  4. If (and only if) the drops are intentional, re-run with:", file=out)
     print("         --allow-destructive", file=out)
@@ -249,110 +235,83 @@ def create_migration(
         _check_branch_freshness(root_dir, base_branch)
 
     import testing.postgresql
+    from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout
+    from litellm_proxy_extras.sql_migrations import deploy
 
     try:
-        migrations_dir = (
-            root_dir / "litellm" / "proxy-extras" / "litellm_proxy_extras" / "migrations"
-        )
+        migrations_dir = root_dir / "litellm" / "proxy-extras" / "litellm_proxy_extras" / "migrations"
         schema_path = root_dir / "litellm/schema.prisma"
 
         # Create temporary PostgreSQL database
         with testing.postgresql.Postgresql() as postgresql:
             db_url = postgresql.url()
 
-            # Create temporary migrations directory next to schema.prisma
-            temp_migrations_dir = schema_path.parent / "migrations"
+            deploy(db_url, migrations_dir, prisma_migrate_deploy_timeout())
 
-            try:
-                # Copy existing migrations to temp directory
-                if temp_migrations_dir.exists():
-                    shutil.rmtree(temp_migrations_dir)
-                shutil.copytree(migrations_dir, temp_migrations_dir)
+            # Generate diff between current database and schema
+            result = subprocess.run(
+                [
+                    "prisma",
+                    "migrate",
+                    "diff",
+                    "--from-url",
+                    db_url,
+                    "--to-schema-datamodel",
+                    str(schema_path),
+                    "--script",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
 
-                # Apply existing migrations to temp database
-                os.environ["DATABASE_URL"] = db_url
-                subprocess.run(
-                    ["prisma", "migrate", "deploy", "--schema", str(schema_path)],
-                    check=True,
+            # Prisma emits the literal "-- This is an empty migration." when
+            # there's no real drift. Treat that as "no changes".
+            diff_sql = result.stdout
+            stripped = diff_sql.strip()
+            is_empty_diff = not stripped or stripped == "-- This is an empty migration."
+
+            if not is_empty_diff:
+                destructive_lines = _find_destructive_statements(diff_sql)
+                if destructive_lines and not allow_destructive:
+                    _print_destructive_refusal(destructive_lines)
+                    sys.exit(2)
+                if destructive_lines and allow_destructive:
+                    print("WARNING: writing destructive migration (--allow-destructive passed). Statements:")
+                    for line in destructive_lines:
+                        print(f"    {line}")
+
+                # Generate timestamp and create migration directory
+                timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+                migration_name = migration_name or "unnamed_migration"
+                migration_dir = migrations_dir / f"{timestamp}_{migration_name}"
+                migration_dir.mkdir(parents=True, exist_ok=True)
+
+                # Write the SQL to migration.sql
+                migration_file = migration_dir / "migration.sql"
+                migration_sql: Final = (
+                    diff_sql if "CONCURRENTLY" in diff_sql.upper() else "SET LOCAL lock_timeout = '10s';\n\n" + diff_sql
                 )
+                migration_file.write_text(migration_sql)
 
-                # Generate diff between current database and schema
-                result = subprocess.run(
-                    [
-                        "prisma",
-                        "migrate",
-                        "diff",
-                        "--from-url",
-                        db_url,
-                        "--to-schema-datamodel",
-                        str(schema_path),
-                        "--script",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-
-                # Prisma emits the literal "-- This is an empty migration." when
-                # there's no real drift. Treat that as "no changes".
-                diff_sql = result.stdout
-                stripped = diff_sql.strip()
-                is_empty_diff = (
-                    not stripped or stripped == "-- This is an empty migration."
-                )
-
-                if not is_empty_diff:
-                    destructive_lines = _find_destructive_statements(diff_sql)
-                    if destructive_lines and not allow_destructive:
-                        _print_destructive_refusal(destructive_lines)
-                        sys.exit(2)
-                    if destructive_lines and allow_destructive:
-                        print(
-                            "WARNING: writing destructive migration "
-                            "(--allow-destructive passed). Statements:"
-                        )
-                        for line in destructive_lines:
-                            print(f"    {line}")
-
-                    # Generate timestamp and create migration directory
-                    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-                    migration_name = migration_name or "unnamed_migration"
-                    migration_dir = migrations_dir / f"{timestamp}_{migration_name}"
-                    migration_dir.mkdir(parents=True, exist_ok=True)
-
-                    # Write the SQL to migration.sql
-                    migration_file = migration_dir / "migration.sql"
-                    migration_sql: Final = (
-                        diff_sql
-                        if "CONCURRENTLY" in diff_sql.upper()
-                        else "SET LOCAL lock_timeout = '10s';\n\n" + diff_sql
-                    )
-                    migration_file.write_text(migration_sql)
-
-                    print(f"Created migration in {migration_dir}")
-                    return True
-                else:
-                    print("No schema changes detected. Migration not needed.")
-                    return False
-
-            finally:
-                # Clean up: remove temporary migrations directory
-                if temp_migrations_dir.exists():
-                    shutil.rmtree(temp_migrations_dir)
+                print(f"Created migration in {migration_dir}")
+                return True
+            else:
+                print("No schema changes detected. Migration not needed.")
+                return False
 
     except subprocess.CalledProcessError as e:
         print(f"Error generating migration: {e.stderr}")
         return False
     except Exception as e:
-        print(f"Error creating migration: {str(e)}")
+        print(f"Error creating migration: {e!s}")
         return False
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description=(
-            "Generate a Prisma migration by diffing the temp DB "
-            "(existing migrations applied) against schema.prisma."
+            "Generate a Prisma migration by diffing the temp DB (existing migrations applied) against schema.prisma."
         )
     )
     parser.add_argument(

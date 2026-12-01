@@ -502,14 +502,9 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 {{- end }}
 {{- end }}
 {{/*
-The migrations Job (helm.sh/hook: pre-upgrade) is the single owner of
-`prisma migrate deploy`. Without this, every gateway/backend pod also runs
-Prisma schema-update on startup and contends with the Job — and with each
-other — for Prisma's Postgres advisory lock on the writer, which makes the
-Job's `migrate deploy` intermittently block until its per-attempt timeout
-and retry-exhaust. The Job's entrypoint (litellm/runtime/migrations/run.py) does not import
-proxy_server and never reads DISABLE_SCHEMA_UPDATE, so emitting it here is a
-harmless no-op for the Job and authoritative for the app pods.
+The pre-upgrade Job owns schema updates. Disable them on serving pods so they
+do not compete with the Job for the database migration lock. The Job ignores
+DISABLE_SCHEMA_UPDATE.
 */}}
 - name: DISABLE_SCHEMA_UPDATE
   value: "true"

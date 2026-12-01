@@ -105,17 +105,6 @@ def test_is_idempotent_across_runs(scratch_schema, monkeypatch):
 def test_reports_failure_without_raising(scratch_schema, monkeypatch):
     """A run that cannot execute the statement must not take the migration down."""
     monkeypatch.setenv(REPLICA_IDENTITY_FULL_ENV_VAR, "true")
-    monkeypatch.setattr(
-        ProxyExtrasDBManager,
-        "_get_prisma_dir",
-        staticmethod(lambda: "/nonexistent/prisma/dir"),
-    )
-
+    monkeypatch.setenv("DIRECT_URL", "postgresql://127.0.0.1:0/unreachable")
     assert ProxyExtrasDBManager.apply_replica_identity_full_if_requested() is False
     assert _replica_identities(scratch_schema)["LiteLLM_ScratchTable"] == "d"
-
-
-
-
-
-

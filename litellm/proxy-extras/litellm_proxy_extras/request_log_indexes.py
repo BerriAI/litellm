@@ -1,4 +1,4 @@
-"""The request-log indexes built after `prisma migrate deploy` instead of by a migration:
+"""The request-log indexes built after the SQL migrations instead of by a migration:
 by the migration job, or by a serving proxy that ran the migrations itself (in the
 background, once it serves).
 

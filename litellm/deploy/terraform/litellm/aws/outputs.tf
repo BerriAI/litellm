@@ -72,7 +72,7 @@ output "db_bootstrap_sql" {
 # Pre-baked command for running the one-off migration task. ECS run-task
 # needs the subnet + SG IDs at call time, so we render the full command.
 output "migration_run_command" {
-  description = "Shell command that runs the one-off prisma migration task against the database. Run this once, after the bootstrap SQL above, before sending traffic. Empty when the stack has no database."
+  description = "Shell command that runs the one-off migration task against the database. Run this once, after the bootstrap SQL above, before sending traffic. Empty when the stack has no database."
   value = !local.database_enabled ? "" : format(
     "aws ecs run-task --cluster %s --launch-type FARGATE --task-definition %s --network-configuration 'awsvpcConfiguration={subnets=[%s],securityGroups=[%s],assignPublicIp=DISABLED}' --region %s",
     aws_ecs_cluster.this.name,
