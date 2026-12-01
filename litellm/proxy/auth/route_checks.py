@@ -17,7 +17,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
     auth_jwt_team_routes_grant,
@@ -71,6 +71,7 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
         KeyManagementRoutes.KEY_UNBLOCK.value,
         KeyManagementRoutes.KEY_BULK_UPDATE.value,
         KeyManagementRoutes.TEAM_KEY_BULK_UPDATE.value,
+        KeyManagementRoutes.TEAM_KEY_BULK_GENERATE.value,
     ]
 )
 
@@ -116,6 +117,13 @@ _UNBILLED_ROUTES: Final[frozenset[str]] = frozenset(
 )
 _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "count-tokens"})
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
+
+
+_PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse")
+
+
+def is_proxy_credential_pass_through_route(route: str) -> bool:
+    return any(route == prefix or route.startswith(prefix + "/") for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES)
 
 
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
@@ -786,6 +794,8 @@ class RouteChecks:
             InitPassThroughEndpointHelpers,
         )
 
+        if is_proxy_credential_pass_through_route(route):
+            return True
         route_info: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route, method=method)
         if route_info is None:
             return False
@@ -961,6 +971,7 @@ class RouteChecks:
             "/key/block",
             "/key/unblock",
             "/team/key/bulk_update",
+            "/team/key/bulk_generate",
         ]
     )
 

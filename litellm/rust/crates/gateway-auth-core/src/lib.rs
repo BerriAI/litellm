@@ -25,19 +25,19 @@ mod token;
 mod value;
 
 pub use affiliation::{Affiliation, Holder, Named, Team, TeamCopy};
-pub use caller::{Caller, Credential, NotACaller, StoredKey};
+pub use caller::{Caller, Credential, JwtActor, JwtStamp, NotACaller, StoredKey, Via};
 pub use error::{
     AddressNotAllowed, AgentIdentityFailure, AssertionRejection, AuthzDenial, BudgetExceeded,
     ClaimDenial, DeniedList, Error, JwtDenial, KeyDenial, KeyError, KeyFailure, ModelAccessDenied,
     PremiumRequired, RbacDenial, RequestDenial, Searched, TeamDenial, TokenError, VerifyDenial,
 };
 pub use host::{
-    AgentRow, AuthHost, EndUserRow, KeyRow, MembershipRow, ObjectPermissionRow, OperatorHooks,
-    OrgRow, ProjectRow, Refreshed, Row, Rows, TeamRow, UserRow,
+    AffiliationRead, AgentRow, AuthHost, EndUserRow, KeyRow, MembershipRow, ObjectPermissionRow,
+    OperatorHooks, OrgRow, ProjectRow, Refreshed, Row, Rows, TeamRow, UserRow,
 };
 pub use outcome::{Identity, KeyOutcome, Outcome, Refused};
 pub use public::{ErrorType, PublicDenial};
-pub use request::Request;
+pub use request::{Model, Request};
 pub use routes::{
     ExposedRoutes, ManagedRoute, MissingRouteGroup, RouteAllowlist, RouteGroup, RouteGroups,
     RouteNotExposed, matches_wildcard,
@@ -111,13 +111,13 @@ pub async fn authenticate_jwt<H: AuthHost>(
             Err(error) => return denied(error, None),
         };
     match outcome {
-        JwtOutcome::Admin(identity) => Ok(Outcome::Authenticated(Identity::AdminJwt(Box::new(
-            identity,
-        )))),
-        JwtOutcome::Finished(token) => Ok(Outcome::Authenticated(Identity::FinishedJwt(token))),
+        JwtOutcome::Jwt(identity) => Ok(Outcome::Authenticated(Identity::Jwt(Box::new(identity)))),
+        JwtOutcome::AutoRegistered(registered) => Ok(Outcome::Authenticated(
+            Identity::AutoRegisteredJwt(Box::new(registered)),
+        )),
         JwtOutcome::MappedKey(key, jwt) => {
             let credential = KeySource::Resolved {
-                key,
+                key: Box::new(key),
                 end_user_id: jwt.end_user_id.as_deref(),
             };
             let outcome = pipeline::key::authenticate(

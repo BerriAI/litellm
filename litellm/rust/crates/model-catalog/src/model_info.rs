@@ -1,7 +1,7 @@
 use indexmap::IndexMap;
 use serde_json::Value;
 
-/// The fields main's `ModelInfoBase(...)` copies (`litellm/utils.py` at c7c895db45), one typed field each,
+/// The fields Python's `ModelInfoBase(...)` copies (`litellm/utils.py` at c7c895db45), one typed field each,
 /// read from the raw row without lowering it, so building one never fails
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelInfoFields {

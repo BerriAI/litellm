@@ -46,6 +46,7 @@ from litellm.proxy.control_plane.settings import ControlPlaneSettings
 from litellm.proxy.db.connection_budget import RUST_READER_CONNECTIONS_ENV_VAR, RUST_WRITER_CONNECTIONS_ENV_VAR
 from litellm.proxy.db.db_url_settings import PRISMA_APPLICATION_NAME
 from litellm.proxy.proxy_cli import CliDependencies, ProxyInitializationHelpers, run_server
+from litellm.proxy.rust_forward.mode import Supervised, supervised_environment
 from litellm.proxy.rust_forward.server import Listener, Server
 from litellm.proxy.server_listener import AssignedPort, InheritedFd
 from litellm.proxy.shutdown.graceful_shutdown_manager import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, GracefulShutdownManager
@@ -202,9 +203,7 @@ def _mock_cli_test_completions(proxy: str = _CLI_TEST_PROXY) -> Sequence[respx.m
 
 
 def _mock_cli_test_model_list(models_response: httpx.Response, proxy: str = _CLI_TEST_PROXY) -> respx.Route:
-    return respx.get(f"{proxy}/v1/models", params={"return_wildcard_routes": "true"}).mock(
-        return_value=models_response
-    )
+    return respx.get(f"{proxy}/v1/models", params={"return_wildcard_routes": "true"}).mock(return_value=models_response)
 
 
 def _rejecting_proxy(request_lines: "queue.SimpleQueue[tuple[str, str]]") -> ThreadingHTTPServer:
@@ -5167,6 +5166,76 @@ class TestRustForwardServer:
             server.graceful_timeout_seconds,
             server.trusted_proxies,
         ) == self._served_by_python(params)
+
+    @patch("uvicorn.run")
+    @patch("atexit.register")
+    @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")
+    @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema", return_value=False)
+    @pytest.mark.parametrize(
+        ("supervised", "keeps_samples"),
+        [
+            (None, False),
+            (Supervised(AssignedPort(45999), "127.0.0.1"), False),
+            (Supervised(AssignedPort(45999), "127.0.0.1", "prepared"), True),
+        ],
+    )
+    def test_a_single_worker_keeps_the_multiproc_dir_only_the_supervisor_prepared(
+        self,
+        mock_should_update,
+        mock_setup_db,
+        mock_atexit_register,
+        mock_uvicorn_run,
+        supervised: Supervised | None,
+        keeps_samples: bool,
+        tmp_path: Path,
+    ) -> None:
+        multiproc_dir: Final = tmp_path / "prepared"
+        multiproc_dir.mkdir()
+        samples: Final = multiproc_dir / "counter_123.db"
+        samples.write_bytes(b"samples Rust already wrote")
+        proxy_module: Final = MagicMock(
+            app=MagicMock(),
+            ProxyConfig=MagicMock(),
+            KeyManagementSettings=MagicMock(),
+            save_worker_config=MagicMock(),
+        )
+        handed: Final = (
+            {}
+            if supervised is None
+            else supervised_environment(
+                Supervised(
+                    supervised.listener,
+                    supervised.trusted_proxies,
+                    None if supervised.prometheus_multiproc_dir is None else str(multiproc_dir),
+                )
+            )
+        )
+        environ: Final = {
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in (
+                    "DATABASE_URL",
+                    "DIRECT_URL",
+                    "LITELLM_RUST_FIRST",
+                    "_LITELLM_GATEWAY_SUPERVISED",
+                    "prometheus_multiproc_dir",
+                )
+            },
+            "PROMETHEUS_MULTIPROC_DIR": str(multiproc_dir),
+            **handed,
+        }
+        with (
+            patch.dict(os.environ, environ, clear=True),
+            patch.dict("sys.modules", {"proxy_server": proxy_module, "litellm.proxy.proxy_server": proxy_module}),
+            patch("litellm.proxy.rust_forward.mode.stop_with_supervisor"),
+        ):
+            result: Final = CliRunner().invoke(run_server, ["--port", "45999", "--num_workers", "1"])
+            served_with: Final = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+        assert result.exit_code == 0, result.output
+        mock_uvicorn_run.assert_called_once()
+        assert (samples.exists(), served_with) == (keeps_samples, str(multiproc_dir))
 
 
 def test_control_plane_rejects_multiple_workers() -> None:

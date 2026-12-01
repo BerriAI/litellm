@@ -32,7 +32,9 @@ use litellm_callbacks_parallel_request_limiter::{
 };
 use litellm_config::{Config, Environment};
 use litellm_gateway_auth::Authenticated;
-use litellm_gateway_auth_core as auth_core;
+use litellm_gateway_auth_core::{
+    self as auth_core, Affiliation, Named, Team, record::MinuteLimits,
+};
 use litellm_gateway_inference::{RateLimited, call_type};
 use litellm_redis_client::RedisClient;
 use litellm_redis_store::{Remote, rate_limits::RateLimits};
@@ -41,7 +43,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
 use super::Registered;
-use crate::host::NativeRows;
+use crate::host::RustRows;
 
 /// The name Python registers the hook under.
 pub(crate) const NAME: &str = "parallel_request_limiter";
@@ -124,7 +126,7 @@ impl Settings {
 
 /// The tokens a call asks for, input and output, as the proxy estimates them before it runs. `Err`
 /// for a body only Python's estimator reads, one that carries media.
-fn estimated(
+fn estimate_tokens(
     body: &Value,
     call_type: &str,
     min_tpm_limit: Option<i64>,
@@ -146,7 +148,7 @@ fn estimated(
 /// Whether only Python's estimator tells the tokens the body sent to `path` asks for.
 pub(crate) fn python_estimates(body: &mut Map<String, Value>, path: &str) -> bool {
     let mut sent = Value::Object(std::mem::take(body));
-    let python = estimated(
+    let python = estimate_tokens(
         &sent,
         call_type(path).map_or("", <&str>::from),
         None,
@@ -161,7 +163,7 @@ pub(crate) fn python_estimates(body: &mut Map<String, Value>, path: &str) -> boo
 
 /// What a call reserves from a token limit, after the output cap the proxy writes into a body
 /// that sets none, so one unbounded answer cannot overshoot the smallest limit.
-fn reserved(
+fn cap_and_estimate_tokens(
     body: &mut Value,
     call_type: &str,
     min_tpm_limit: i64,
@@ -183,7 +185,7 @@ fn reserved(
     if let Some(implicit) = implicit {
         write_output_cap(body, call_type, implicit);
     }
-    estimated(body, call_type, Some(min_tpm_limit), cap)
+    estimate_tokens(body, call_type, Some(min_tpm_limit), cap)
 }
 
 fn unix_now() -> f64 {
@@ -196,7 +198,7 @@ fn unix_now() -> f64 {
 pub type ModelLimits = Arc<BTreeMap<String, i64>>;
 
 /// The limits a virtual key holds, which the limiter enforces after authentication. The key's
-/// row carries them, read once where the native host reads the key.
+/// row carries them, read once where the Rust host reads the key.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct KeyLimits {
     pub rpm: Option<i64>,
@@ -218,35 +220,142 @@ impl KeyLimits {
     }
 }
 
-/// Who Python says the caller is: its `api_key` and its `user_id`.
+/// Who Python's auth object says the caller is, with the limits of each thing it belongs to.
 pub(crate) struct Caller {
     pub(crate) api_key: Option<String>,
-    user_id: Option<&'static str>,
+    user_id: Option<String>,
+    team_id: Option<String>,
+    org_id: Option<String>,
+    project_id: Option<String>,
+    end_user_id: Option<String>,
     pub(crate) limits: KeyLimits,
+    user: MinuteLimits,
+    team: MinuteLimits,
+    team_member: MinuteLimits,
+    end_user: MinuteLimits,
+    org: MinuteLimits,
 }
 
 impl Caller {
     /// A key is named by the hash its row is stored under, as Python's `api_key` is, and the
-    /// master key by Python's alias for it. The master key holds no limit.
-    pub(crate) fn of(identity: &Authenticated<NativeRows>) -> Self {
-        match &identity.credential {
-            auth_core::Credential::MasterKey => Self {
-                api_key: Some(MASTER_KEY_ALIAS.to_owned()),
-                user_id: Some(PROXY_ADMIN_NAME),
-                limits: KeyLimits::default(),
+    /// master key by Python's alias for it. The master key holds no limit. A limit is only read
+    /// from a stored row: a key copy of a team holds none here.
+    pub(crate) fn of(identity: &Authenticated<RustRows>) -> Self {
+        let auth_core::Caller {
+            credential,
+            affiliation:
+                Affiliation {
+                    holder,
+                    org,
+                    project,
+                },
+            end_user,
+        } = &**identity;
+        let user = holder.user();
+        let team = holder.team();
+        let (api_key, user_id, limits) = match credential {
+            auth_core::Credential::MasterKey => (
+                Some(MASTER_KEY_ALIAS.to_owned()),
+                Some(PROXY_ADMIN_NAME.to_owned()),
+                KeyLimits::default(),
+            ),
+            auth_core::Credential::Key { key, .. } => (
+                identity.hash().map(ToString::to_string),
+                user.map(|user| user.id().to_owned()),
+                key.limits().clone(),
+            ),
+            auth_core::Credential::Jwt { .. } => (None, None, KeyLimits::default()),
+        };
+        Self {
+            api_key,
+            user_id,
+            team_id: team.map(|team| team.id().to_owned()),
+            org_id: org.as_ref().map(|org| org.id().to_owned()),
+            project_id: project.as_ref().map(|project| project.id().to_owned()),
+            end_user_id: end_user
+                .as_ref()
+                .and_then(|end_user| end_user.end_user_id.clone()),
+            limits,
+            user: user
+                .and_then(Named::as_stored)
+                .map(|user| user.record.limits)
+                .unwrap_or_default(),
+            team: match team {
+                Some(Team::Row(team)) => team.limits,
+                Some(Team::Unstored(_) | Team::KeyCopy(_)) | None => MinuteLimits::default(),
             },
-            auth_core::Credential::Key { key } => Self {
-                api_key: identity.hash().map(ToString::to_string),
-                user_id: None,
-                limits: key.limits().clone(),
-            },
+            team_member: holder
+                .membership()
+                .map(|member| member.limits)
+                .unwrap_or_default(),
+            end_user: end_user
+                .as_ref()
+                .map(|end_user| end_user.limits)
+                .unwrap_or_default(),
+            org: org
+                .as_ref()
+                .and_then(Named::as_stored)
+                .map(|org| org.limits)
+                .unwrap_or_default(),
         }
+    }
+
+    /// Whether any limit counts tokens, which a call reserves from its body before it runs.
+    pub(crate) fn counts_tokens(&self) -> bool {
+        self.limits.counts_tokens()
+            || [
+                self.user,
+                self.team,
+                self.team_member,
+                self.end_user,
+                self.org,
+            ]
+            .into_iter()
+            .any(MinuteLimits::counts_tokens)
+    }
+
+    /// The members of Python's auth object the limiter's descriptors read.
+    fn auth(&self) -> Map<String, Value> {
+        let KeyLimits {
+            rpm,
+            tpm,
+            max_parallel_requests,
+            ..
+        } = &self.limits;
+        Map::from_iter(
+            [
+                ("api_key", json!(self.api_key)),
+                ("rpm_limit", json!(rpm)),
+                ("tpm_limit", json!(tpm)),
+                ("max_parallel_requests", json!(max_parallel_requests)),
+                ("user_id", json!(self.user_id)),
+                ("user_rpm_limit", json!(self.user.rpm)),
+                ("user_tpm_limit", json!(self.user.tpm)),
+                ("team_id", json!(self.team_id)),
+                ("team_rpm_limit", json!(self.team.rpm)),
+                ("team_tpm_limit", json!(self.team.tpm)),
+                ("team_member_rpm_limit", json!(self.team_member.rpm)),
+                ("team_member_tpm_limit", json!(self.team_member.tpm)),
+                ("end_user_id", json!(self.end_user_id)),
+                ("end_user_rpm_limit", json!(self.end_user.rpm)),
+                ("end_user_tpm_limit", json!(self.end_user.tpm)),
+                ("org_id", json!(self.org_id)),
+                ("organization_rpm_limit", json!(self.org.rpm)),
+                ("organization_tpm_limit", json!(self.org.tpm)),
+                ("project_id", json!(self.project_id)),
+            ]
+            .map(|(name, value)| (name.to_owned(), value)),
+        )
     }
 
     fn targets(&self) -> TargetFacts {
         TargetFacts {
             user_api_key_hash: self.api_key.clone(),
-            user_api_key_user_id: self.user_id.map(str::to_owned),
+            user_api_key_user_id: self.user_id.clone(),
+            user_api_key_team_id: self.team_id.clone(),
+            user_api_key_org_id: self.org_id.clone(),
+            user_api_key_project_id: self.project_id.clone(),
+            end_user_id: self.end_user_id.clone(),
             ..TargetFacts::default()
         }
     }
@@ -254,7 +363,7 @@ impl Caller {
 
 /// The tokens Python charges a served call: those `token_type` counts, less the prompt tokens read
 /// from cache.
-fn charged(used: &UsageRecord, token_type: TokenRateLimitType) -> i64 {
+fn tokens_to_charge(used: &UsageRecord, token_type: TokenRateLimitType) -> i64 {
     let count = |tokens: &Option<Scalar>| match tokens {
         Some(Scalar::Int(tokens)) => Value::from(i64::try_from(*tokens).unwrap_or(i64::MAX)),
         _ => Value::from(0),
@@ -306,7 +415,7 @@ fn manifest() -> Manifest {
     Manifest {
         selection: Selection {
             activation: Activation::Required,
-            ..Selection::named(NAME)
+            ..Selection::with_name(NAME)
         },
         subscriptions: vec![
             Subscription {
@@ -337,7 +446,7 @@ fn manifest() -> Manifest {
 
 /// The members of `capped` that `sent` does not hold the same, which is the output cap the
 /// limiter wrote.
-fn written(sent: &Map<String, Value>, capped: Map<String, Value>) -> Map<String, Value> {
+fn written_output_cap(sent: &Map<String, Value>, capped: Map<String, Value>) -> Map<String, Value> {
     capped
         .into_iter()
         .filter(|(name, value)| sent.get(name) != Some(value))
@@ -360,19 +469,19 @@ impl KeyLimiter {
     }
 
     /// The limiter as the stage registers it, with each request's admission made from its caller.
-    pub(crate) fn registered(self: &Arc<Self>) -> Registered {
+    pub(crate) fn to_registered(self: &Arc<Self>) -> Registered {
         let limiter = self.clone();
         Registered::for_caller(self.clone(), move |identity| Admission {
             limiter: limiter.clone(),
             caller: Caller::of(identity),
             state: LimiterState::default(),
-            phase: Mutex::new(Phase::Asked),
+            phase: Mutex::new(Phase::Pending),
         })
     }
 
     /// `requested` with the group `model_group_alias` gives it, so a limit keyed by either is
     /// found.
-    fn asked(&self, requested: String) -> RateLimitedModel {
+    fn rate_limited_model(&self, requested: String) -> RateLimitedModel {
         let registry = self.router.registry();
         let group = registry
             .alias_of(&requested)
@@ -382,28 +491,14 @@ impl KeyLimiter {
         RateLimitedModel { requested, group }
     }
 
-    /// The limits the caller's key holds, as the proxy describes them: its `api_key`, and its
-    /// `model_per_key` for the model asked for.
+    /// The limits the caller holds, as the proxy describes them: its key's, its user's, team's,
+    /// membership's, end user's and organization's, and its key's `model_per_key` for the model
+    /// asked for.
     fn descriptors(&self, caller: &Caller, model: Option<&RateLimitedModel>) -> Vec<Descriptor> {
-        let KeyLimits {
-            rpm,
-            tpm,
-            max_parallel_requests,
-            model_rpm,
-            model_tpm,
-        } = &caller.limits;
-        let auth = Map::from_iter([
-            ("api_key".to_owned(), json!(caller.api_key)),
-            ("rpm_limit".to_owned(), json!(rpm)),
-            ("tpm_limit".to_owned(), json!(tpm)),
-            (
-                "max_parallel_requests".to_owned(),
-                json!(max_parallel_requests),
-            ),
-        ]);
+        let auth = caller.auth();
         let metadata = AuthMetadata {
-            key_model_rpm_limit: json!(**model_rpm),
-            key_model_tpm_limit: json!(**model_tpm),
+            key_model_rpm_limit: json!(*caller.limits.model_rpm),
+            key_model_tpm_limit: json!(*caller.limits.model_tpm),
             ..AuthMetadata::default()
         };
         let lookups = Lookups {
@@ -452,9 +547,13 @@ impl KeyLimiter {
             .min();
         let reserves = self.limiter.engine().settings().tpm_reservation_enabled;
         let estimated_tokens = match (min_tpm_limit, body) {
-            (Some(min_tpm_limit), Some(body)) if reserves => {
-                reserved(body, call_type, min_tpm_limit, &self.limiter.cap_settings()).ok()
-            }
+            (Some(min_tpm_limit), Some(body)) if reserves => cap_and_estimate_tokens(
+                body,
+                call_type,
+                min_tpm_limit,
+                &self.limiter.cap_settings(),
+            )
+            .ok(),
             _ => None,
         };
         PreCallFacts {
@@ -483,13 +582,13 @@ impl KeyLimiter {
             .fields
             .get::<typed::Model>()?
             .filter(|model| !model.is_empty())
-            .map(|model| self.asked(model));
+            .map(|model| self.rate_limited_model(model));
         let call_type = input
             .call
             .as_ref()
             .map_or("", |call| call.kind.call_type.as_str());
         let sent = match input.fields.raw(Field::RequestBody)? {
-            Some(Value::Object(sent)) if admission.caller.limits.counts_tokens() => Some(sent),
+            Some(Value::Object(sent)) if admission.caller.counts_tokens() => Some(sent),
             _ => None,
         };
         let mut capped = sent.cloned().map(Value::Object);
@@ -502,7 +601,7 @@ impl KeyLimiter {
         }
         *admission.phase.lock() = Phase::Admitted;
         let cap = match (sent, capped) {
-            (Some(sent), Some(Value::Object(capped))) => written(sent, capped),
+            (Some(sent), Some(Value::Object(capped))) => written_output_cap(sent, capped),
             _ => Map::new(),
         };
         Ok((!cap.is_empty())
@@ -534,7 +633,7 @@ impl KeyLimiter {
             .zip(group)
             .map(|(requested, group)| RateLimitedModel { requested, group });
         let facts = SuccessFacts {
-            total_tokens: charged(&used, self.token_type),
+            total_tokens: tokens_to_charge(&used, self.token_type),
             targets: admission.caller.targets(),
             served_model,
             ..SuccessFacts::default()
@@ -549,7 +648,7 @@ impl KeyLimiter {
 #[cfg(feature = "test-support")]
 impl KeyLimiter {
     /// What this process's memory holds of a counter, for a test to read what was counted.
-    pub fn counted(&self, kind: &str, descriptor: &str, value: &str) -> Option<f64> {
+    pub fn local_counter_value(&self, kind: &str, descriptor: &str, value: &str) -> Option<f64> {
         use litellm_redis_store::{
             Number,
             rate_limits::{Entry, Local, Scope},
@@ -573,7 +672,7 @@ impl KeyLimiter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// Not admitted, so the limiter holds nothing for it.
-    Asked,
+    Pending,
     Admitted,
     /// A complete answer gave its slot back, so its limits are known to name in its headers.
     Succeeded,
@@ -623,7 +722,7 @@ impl Callback for KeyLimiter {
             };
             let phase = *admission.phase.lock();
             match (input.hook, phase) {
-                (Hook::PreCall, Phase::Asked) => self.pre_call(input, admission).await,
+                (Hook::PreCall, Phase::Pending) => self.pre_call(input, admission).await,
                 (Hook::PostCallSuccess, Phase::Admitted) => {
                     self.limiter
                         .post_call_success(&admission.state, PostCallSuccessFacts::default())
@@ -664,9 +763,220 @@ impl Callback for KeyLimiter {
 
 #[cfg(test)]
 mod tests {
+    use litellm_gateway_auth_core::{
+        Holder, TeamCopy,
+        record::{EndUserRecord, MembershipRecord, OrgRecord, TeamRecord, UserRecord},
+    };
     use rstest::rstest;
 
     use super::*;
+    use crate::host::auth::UserRow;
+    use crate::test_support::{key, master};
+
+    fn limiter() -> Arc<KeyLimiter> {
+        KeyLimiter::new(
+            Settings::default(),
+            counters(None),
+            crate::boot::router_without_host(&Config::default()),
+        )
+    }
+
+    /// Each descriptor's kind, the value it counts under and its request and token limits.
+    fn described(
+        identity: &Authenticated<RustRows>,
+    ) -> Vec<(String, String, Option<i64>, Option<i64>)> {
+        limiter()
+            .descriptors(&Caller::of(identity), None)
+            .into_iter()
+            .map(|descriptor| {
+                let limits = descriptor.limits();
+                (
+                    descriptor.key,
+                    descriptor.value,
+                    limits.requests_per_unit,
+                    limits.tokens_per_unit,
+                )
+            })
+            .collect()
+    }
+
+    /// A user in a team in an organization, each with its own limits, called for an end user
+    /// with its own.
+    fn member() -> Authenticated<RustRows> {
+        key(
+            "stored",
+            None,
+            Affiliation {
+                holder: Holder::Member {
+                    user: Named::Stored(UserRow::from(UserRecord {
+                        user_id: "u1".to_owned(),
+                        limits: MinuteLimits {
+                            rpm: Some(1),
+                            tpm: Some(10),
+                        },
+                        ..UserRecord::default()
+                    })),
+                    team: Team::Row(TeamRecord {
+                        team_id: "t1".to_owned(),
+                        limits: MinuteLimits {
+                            rpm: Some(2),
+                            tpm: Some(20),
+                        },
+                        ..TeamRecord::default()
+                    }),
+                    membership: Some(MembershipRecord {
+                        user_id: "u1".to_owned(),
+                        team_id: "t1".to_owned(),
+                        limits: MinuteLimits {
+                            rpm: Some(3),
+                            tpm: Some(30),
+                        },
+                        ..MembershipRecord::default()
+                    }),
+                },
+                org: Some(Named::Stored(OrgRecord {
+                    organization_id: "o1".to_owned(),
+                    limits: MinuteLimits {
+                        rpm: Some(5),
+                        tpm: Some(50),
+                    },
+                    ..OrgRecord::default()
+                })),
+                project: Some(Named::Unstored("p1".to_owned())),
+            },
+            EndUserRecord {
+                end_user_id: Some("e1".to_owned()),
+                found: true,
+                limits: MinuteLimits {
+                    rpm: Some(4),
+                    tpm: Some(40),
+                },
+                ..EndUserRecord::default()
+            },
+        )
+    }
+
+    /// The same names with no row stored behind any of them.
+    fn unstored() -> Authenticated<RustRows> {
+        key(
+            "stored",
+            None,
+            Affiliation {
+                holder: Holder::Member {
+                    user: Named::Unstored("u1".to_owned()),
+                    team: Team::KeyCopy(TeamCopy {
+                        team_id: "t1".to_owned(),
+                        object_permission: None,
+                    }),
+                    membership: None,
+                },
+                org: Some(Named::Unstored("o1".to_owned())),
+                project: Some(Named::Unstored("p1".to_owned())),
+            },
+            EndUserRecord::default(),
+        )
+    }
+
+    fn described_as(
+        kind: &str,
+        value: &str,
+        rpm: i64,
+        tpm: i64,
+    ) -> (String, String, Option<i64>, Option<i64>) {
+        (kind.to_owned(), value.to_owned(), Some(rpm), Some(tpm))
+    }
+
+    #[rstest]
+    fn each_thing_a_caller_belongs_to_is_limited_under_its_own_name() {
+        assert_eq!(
+            described(&member()),
+            [
+                described_as("user", "u1", 1, 10),
+                described_as("team", "t1", 2, 20),
+                described_as("team_member", "t1:u1", 3, 30),
+                described_as("end_user", "e1", 4, 40),
+                described_as("organization", "o1", 5, 50),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn the_master_key_is_limited_under_the_end_user_its_request_names() {
+        let master = Authenticated::from(auth_core::Caller::master_key(Some(EndUserRecord {
+            end_user_id: Some("e1".to_owned()),
+            found: true,
+            limits: MinuteLimits {
+                rpm: Some(4),
+                tpm: Some(40),
+            },
+            ..EndUserRecord::default()
+        })));
+
+        assert_eq!(described(&master), [described_as("end_user", "e1", 4, 40)]);
+    }
+
+    #[rstest]
+    #[case::named_with_no_row(unstored())]
+    #[case::the_master_key(master())]
+    fn a_caller_with_no_stored_row_holds_no_limit_beyond_its_keys(
+        #[case] identity: Authenticated<RustRows>,
+    ) {
+        assert_eq!(described(&identity), []);
+    }
+
+    #[rstest]
+    #[case::stored(member(), Some("e1"))]
+    #[case::unstored(unstored(), None)]
+    fn a_settled_call_is_charged_to_every_name_the_caller_has(
+        #[case] identity: Authenticated<RustRows>,
+        #[case] end_user_id: Option<&str>,
+    ) {
+        assert_eq!(
+            Caller::of(&identity).targets(),
+            TargetFacts {
+                user_api_key_hash: Some("stored".to_owned()),
+                user_api_key_user_id: Some("u1".to_owned()),
+                user_api_key_team_id: Some("t1".to_owned()),
+                user_api_key_org_id: Some("o1".to_owned()),
+                user_api_key_project_id: Some("p1".to_owned()),
+                end_user_id: end_user_id.map(str::to_owned),
+                ..TargetFacts::default()
+            }
+        );
+    }
+
+    #[rstest]
+    fn the_master_key_is_charged_as_the_proxy_admin() {
+        assert_eq!(
+            Caller::of(&master()).targets(),
+            TargetFacts {
+                user_api_key_hash: Some(MASTER_KEY_ALIAS.to_owned()),
+                user_api_key_user_id: Some(PROXY_ADMIN_NAME.to_owned()),
+                ..TargetFacts::default()
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::a_team_token_limit(TeamRecord { limits: MinuteLimits { tpm: Some(1), rpm: None }, ..TeamRecord::default() }, true)]
+    #[case::a_team_request_limit(TeamRecord { limits: MinuteLimits { rpm: Some(1), tpm: None }, ..TeamRecord::default() }, false)]
+    fn a_token_limit_anywhere_the_caller_belongs_counts_tokens(
+        #[case] team: TeamRecord,
+        #[case] counts_tokens: bool,
+    ) {
+        let identity = key(
+            "stored",
+            None,
+            Affiliation {
+                holder: Holder::Team(Team::Row(team)),
+                org: None,
+                project: None,
+            },
+            EndUserRecord::default(),
+        );
+
+        assert_eq!(Caller::of(&identity).counts_tokens(), counts_tokens);
+    }
 
     #[rstest]
     fn the_window_and_the_reservation_come_from_the_environment() {

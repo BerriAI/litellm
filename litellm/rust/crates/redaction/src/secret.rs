@@ -1,3 +1,6 @@
+use std::{borrow::Cow, fmt, ops::Range};
+
+use aho_corasick::AhoCorasick;
 use fancy_regex::{NoExpand, Regex};
 
 pub const REDACTED: &str = "REDACTED";
@@ -5,28 +8,93 @@ pub const REDACTED: &str = "REDACTED";
 #[cfg(test)]
 const DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH: usize = 16;
 
-fn secret_patterns(minimum_custom_key_length: usize) -> String {
+/// How a secret pattern is searched for.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// No lookaround, so it runs on the regex crate's automata in one set with every other plain pattern.
+    Plain,
+    /// Written with lookaround, and searched on the regex crate's automata as `pattern`: the same matches with each
+    /// lookaround matched as `before` bytes ahead of the match or `after` bytes behind it, which are then left out.
+    /// With a gate it is only searched in text holding one of the gate's literals.
+    Rewritten {
+        pattern: &'static str,
+        before: usize,
+        after: usize,
+        gate: Option<Gate>,
+    },
+    /// Written with lookaround the automata cannot run, so it runs on `fancy_regex`'s backtracking matcher, and only
+    /// in text holding one of the gate's literals.
+    Around(Gate),
+}
+
+/// Literals of which every match of a pattern holds one, whatever the letters' case.
+type Gate = &'static [&'static str];
+
+/// A pattern written after `(?<=[?&])`, which matches the `?` or `&` instead.
+const fn after_query(pattern: &'static str) -> Shape {
+    Shape::Rewritten {
+        pattern,
+        before: 1,
+        after: 0,
+        gate: None,
+    }
+}
+
+/// The secret patterns in the order they take precedence: where two match at the same place the first one wins.
+fn secret_patterns(minimum_custom_key_length: usize) -> Vec<(Cow<'static, str>, Shape)> {
     let sk_suffix_length = minimum_custom_key_length.saturating_sub("sk-".len());
-    [
-        r"-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----",
-        r"\bya29\.[A-Za-z0-9_.~+/-]+",
-        r#"(?:client_secret|azure_password|azure_username)\s+[^\s,'"})\]{}>]+"#,
-        r"(?:AKIA|ASIA)[0-9A-Z]{16}",
-        r"Bearer\s+[A-Za-z0-9\-._~+/]{10,}=*",
-        r"Basic\s+[A-Za-z0-9+/]{10,}={0,2}",
-        &format!(r"sk-[A-Za-z0-9\-_]{{{sk_suffix_length},}}"),
-        r#"(?<=[?&])(?:api[_-]?key|\w*(?:token|password|passwd|client_secret|secret_key|_secret))=[^\s&'"]+"#,
-        r#"(?:api[_-]?key)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]{8,}"#,
-        r#"(?:x-api-key|api-key)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#,
-        r"x-ak-[A-Za-z0-9\-_]{20,}",
-        r"AIza[0-9A-Za-z\-_]{35}",
-        r#"(?<=[?&])key=[^\s&'"]{8,}"#,
-        r#"(?:^|(?<=\W))\w*(?:password|passwd|client_secret|secret_key|_secret)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#,
-        r#"(?<=://)[^\s'":]{0,4096}:[^\s'"]{1,4096}(?=@)"#,
-        r"dapi[0-9a-f]{32}",
-        r#"litellm\.[A-Za-z0-9_]*_key['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#,
-        r#"private_key['"]?\s*[:=]\s*['"]?(?:-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----|[^\s,'"})\]{}>]+)"#,
-        concat!(
+    let plain = |pattern: &'static str| (Cow::Borrowed(pattern), Shape::Plain);
+    vec![
+        plain(r"-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----"),
+        plain(r"\bya29\.[A-Za-z0-9_.~+/-]+"),
+        plain(r#"(?:client_secret|azure_password|azure_username)\s+[^\s,'"})\]{}>]+"#),
+        plain(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+        plain(r"Bearer\s+[A-Za-z0-9\-._~+/]{10,}=*"),
+        plain(r"Basic\s+[A-Za-z0-9+/]{10,}={0,2}"),
+        (
+            Cow::Owned(format!(r"sk-[A-Za-z0-9\-_]{{{sk_suffix_length},}}")),
+            Shape::Plain,
+        ),
+        (
+            Cow::Borrowed(
+                r#"(?<=[?&])(?:api[_-]?key|\w*(?:token|password|passwd|client_secret|secret_key|_secret))=[^\s&'"]+"#,
+            ),
+            after_query(
+                r#"[?&](?:api[_-]?key|\w*(?:token|password|passwd|client_secret|secret_key|_secret))=[^\s&'"]+"#,
+            ),
+        ),
+        plain(r#"(?:api[_-]?key)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]{8,}"#),
+        plain(r#"(?:x-api-key|api-key)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#),
+        plain(r"x-ak-[A-Za-z0-9\-_]{20,}"),
+        plain(r"AIza[0-9A-Za-z\-_]{35}"),
+        (
+            Cow::Borrowed(r#"(?<=[?&])key=[^\s&'"]{8,}"#),
+            after_query(r#"[?&]key=[^\s&'"]{8,}"#),
+        ),
+        (
+            Cow::Borrowed(
+                r#"(?:^|(?<=\W))\w*(?:password|passwd|client_secret|secret_key|_secret)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#,
+            ),
+            // Every match starts with a word character, so "at the start or after a non-word character" is a word
+            // boundary.
+            Shape::Rewritten {
+                pattern: r#"\b\w*(?:password|passwd|client_secret|secret_key|_secret)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#,
+                before: 0,
+                after: 0,
+                gate: Some(&["passw", "client_secret", "secret_key", "_secret"]),
+            },
+        ),
+        (
+            Cow::Borrowed(r#"(?<=://)[^\s'":]{0,4096}:[^\s'"]{1,4096}(?=@)"#),
+            // Its bounded repeats make an automaton past the regex crate's size limit.
+            Shape::Around(&["://"]),
+        ),
+        plain(r"dapi[0-9a-f]{32}"),
+        plain(r#"litellm\.[A-Za-z0-9_]*_key['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#),
+        plain(
+            r#"private_key['"]?\s*[:=]\s*['"]?(?:-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----|[^\s,'"})\]{}>]+)"#,
+        ),
+        plain(concat!(
             r"(?:master_key|xai_key|database_url|db_url|connection_string|",
             r"aws_secret_access_key|aws_session_token|aws_access_key_id|s3_secret_access_key|s3_access_key_id|",
             r"signing_key|encryption_key|",
@@ -35,32 +103,341 @@ fn secret_patterns(minimum_custom_key_length: usize) -> String {
             r"database_connection_string|",
             r"huggingface_token|jwt_secret)",
             r#"['"]?\s*[:=]\s*['"]?(?:(?:Bearer|Basic)\s+)?[^\s,'"})\]{}>]+"#,
+        )),
+        (
+            Cow::Borrowed(concat!(
+                r#"\bauthorization['"]\s*[:=]\s*['"]?"#,
+                r#"(?!(?:null|None|true|false)(?![^\s,'"})\]{}>])|(?:(?:Bearer|Basic)\s+)?[^\s,'"})\]{}>]*\*{3})"#,
+                r#"(?:(?:Bearer|Basic)\s+)?[^\s,'"})\]{}>]+"#,
+            )),
+            Shape::Around(&["authorization"]),
         ),
-        concat!(
-            r#"\bauthorization['"]\s*[:=]\s*['"]?"#,
-            r#"(?!(?:null|None|true|false)(?![^\s,'"})\]{}>])|(?:(?:Bearer|Basic)\s+)?[^\s,'"})\]{}>]*\*{3})"#,
-            r#"(?:(?:Bearer|Basic)\s+)?[^\s,'"})\]{}>]+"#,
+        plain(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"),
+        (
+            Cow::Borrowed(r"(?<=[?&])sig=[A-Za-z0-9%+/=]+"),
+            after_query(r"[?&]sig=[A-Za-z0-9%+/=]+"),
         ),
-        r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*",
-        r"(?<=[?&])sig=[A-Za-z0-9%+/=]+",
-        r#"\{[^{}]*"type"\s*:\s*"service_account"[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"#,
+        plain(r#"\{[^{}]*"type"\s*:\s*"service_account"[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"#),
     ]
-    .join("|")
+}
+
+/// Letters outside ASCII that match an ASCII letter of a gate's literal when case is ignored: KELVIN SIGN for `k`
+/// and LATIN SMALL LETTER LONG S for `s`. Text holding one opens every gate, since the literal search reads ASCII.
+const FOLDS_TO_ASCII: [char; 2] = ['\u{212A}', '\u{017F}'];
+
+/// The secret patterns, searched in units on two engines with the match order of one alternation of them all.
+#[derive(Clone, Debug)]
+struct Patterns {
+    units: Vec<Engine>,
+    /// The units every text is searched with, as a bit per unit.
+    ungated: u64,
+    /// Every gate's literals, ASCII case ignored. A literal's pattern id indexes `opens`.
+    gates: AhoCorasick,
+    /// The units a gate literal opens.
+    opens: Vec<u64>,
+}
+
+#[derive(Clone, Debug)]
+enum Engine {
+    /// Patterns searched at once, each matching `before` bytes ahead of what it finds and `after` bytes behind it. A
+    /// match's pattern id indexes `precedence`.
+    Automata {
+        regex: regex_automata::meta::Regex,
+        precedence: Vec<usize>,
+        before: usize,
+        after: usize,
+    },
+    Backtracking {
+        regex: Regex,
+        precedence: usize,
+    },
+}
+
+/// The next match of a unit at or after some offset: its range and the precedence of its pattern, or that there is
+/// none.
+type Next = Option<(Range<usize>, usize)>;
+
+impl Engine {
+    fn next(&self, text: &str, from: usize) -> fancy_regex::Result<Next> {
+        Ok(match self {
+            Self::Automata {
+                regex,
+                precedence,
+                before,
+                after,
+            } => regex
+                .search(&regex_automata::Input::new(text).range(from.saturating_sub(*before)..))
+                .map(|found| {
+                    (
+                        found.start() + before..found.end() - after,
+                        precedence[found.pattern().as_usize()],
+                    )
+                }),
+            Self::Backtracking { regex, precedence } => regex
+                .find_from_pos(text, from)?
+                .map(|found| (found.range(), *precedence)),
+        })
+    }
+}
+
+/// Patterns that share an automaton: their trim and gate, and each one with its precedence.
+struct Group {
+    trim: (usize, usize),
+    gate: Option<Gate>,
+    patterns: Vec<(Cow<'static, str>, usize)>,
+}
+
+impl Patterns {
+    fn new(patterns: Vec<(Cow<'static, str>, Shape)>) -> Self {
+        let mut groups: Vec<Group> = Vec::new();
+        let mut around = Vec::new();
+        for (precedence, (pattern, shape)) in patterns.into_iter().enumerate() {
+            let (searched, trim, gate) = match shape {
+                Shape::Plain => (pattern, (0, 0), None),
+                Shape::Rewritten {
+                    pattern,
+                    before,
+                    after,
+                    gate,
+                } => (Cow::Borrowed(pattern), (before, after), gate),
+                Shape::Around(gate) => {
+                    around.push((pattern, precedence, gate));
+                    continue;
+                }
+            };
+            // A Unicode word boundary keeps a set of patterns off the DFA, so a pattern holding one is searched
+            // alone, where a literal in it is found first. A gated pattern is searched alone so that its gate closes
+            // only it.
+            let shares = gate.is_none() && !searched.contains(r"\b");
+            match groups
+                .iter_mut()
+                .find(|group| shares && group.gate.is_none() && group.trim == trim)
+            {
+                Some(group) => group.patterns.push((searched, precedence)),
+                None => groups.push(Group {
+                    trim,
+                    gate,
+                    patterns: vec![(searched, precedence)],
+                }),
+            }
+        }
+
+        let mut units = Vec::new();
+        let mut gated = Vec::new();
+        for group in groups {
+            if let Some(gate) = group.gate {
+                gated.push((units.len(), gate));
+            }
+            let (searched, precedence): (Vec<_>, Vec<_>) = group.patterns.into_iter().unzip();
+            units.push(Engine::Automata {
+                regex: regex_automata::meta::Regex::builder()
+                    .syntax(regex_automata::util::syntax::Config::new().case_insensitive(true))
+                    .build_many(&searched)
+                    .expect("secret redaction patterns compile"),
+                precedence,
+                before: group.trim.0,
+                after: group.trim.1,
+            });
+        }
+        for (pattern, precedence, gate) in around {
+            gated.push((units.len(), gate));
+            units.push(Engine::Backtracking {
+                regex: Regex::new(&format!("(?i){pattern}"))
+                    .expect("secret redaction patterns compile"),
+                precedence,
+            });
+        }
+        assert!(units.len() <= 64, "a gate opens at most 64 units");
+
+        let mut literals: Vec<&str> = Vec::new();
+        let mut opens = Vec::new();
+        let mut ungated = u64::MAX >> (64 - units.len());
+        for (unit, gate) in gated {
+            ungated &= !(1 << unit);
+            for literal in gate {
+                match literals.iter().position(|known| known == literal) {
+                    Some(known) => opens[known] |= 1 << unit,
+                    None => {
+                        literals.push(literal);
+                        opens.push(1 << unit);
+                    }
+                }
+            }
+        }
+        Self {
+            units,
+            ungated,
+            gates: AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build(&literals)
+                .expect("gate literals build"),
+            opens,
+        }
+    }
+
+    /// The units that can match somewhere in `text`.
+    fn candidate_units(&self, text: &str) -> u64 {
+        if !text.is_ascii() && text.contains(FOLDS_TO_ASCII) {
+            return u64::MAX;
+        }
+        let all = u64::MAX >> (64 - self.units.len());
+        let mut open = self.ungated;
+        for found in self.gates.find_overlapping_iter(text) {
+            open |= self.opens[found.pattern().as_usize()];
+            if open == all {
+                break;
+            }
+        }
+        open
+    }
+
+    fn is_match(&self, text: &str) -> fancy_regex::Result<bool> {
+        let open = self.candidate_units(text);
+        for (index, unit) in self.units.iter().enumerate() {
+            if open & (1 << index) != 0 && unit.next(text, 0)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Every match in `text`, in order and apart, as one alternation of the patterns would find them: the leftmost
+    /// match, and of those starting there the one whose pattern comes first.
+    fn cuts(&self, text: &str) -> fancy_regex::Result<Vec<Range<usize>>> {
+        let open = self.candidate_units(text);
+        let mut next: Vec<Option<Next>> = (0..self.units.len())
+            .map(|unit| (open & (1 << unit) == 0).then_some(None))
+            .collect();
+        let mut cuts = Vec::new();
+        let mut from = 0;
+        while from <= text.len() {
+            for (unit, next) in self.units.iter().zip(&mut next) {
+                if stale(next, from) {
+                    *next = Some(unit.next(text, from)?);
+                }
+            }
+            let first = next
+                .iter()
+                .filter_map(|next| next.clone().flatten())
+                .min_by_key(|(range, precedence)| (range.start, *precedence));
+            let Some((range, _)) = first else {
+                break;
+            };
+            from = if range.is_empty() {
+                range.end + text[range.end..].chars().next().map_or(1, char::len_utf8)
+            } else {
+                range.end
+            };
+            cuts.push(range);
+        }
+        Ok(cuts)
+    }
+}
+
+/// Whether a unit's next match has to be searched for again from `from`. A match found from an earlier offset that
+/// starts at or after `from` is still the next one, and a unit with no match left has none later either.
+fn stale(next: &Option<Next>, from: usize) -> bool {
+    match next {
+        None => true,
+        Some(None) => false,
+        Some(Some((range, _))) => range.start < from,
+    }
+}
+
+/// Text as it reads with its secrets redacted: the text itself and the ranges of it that are written as `REDACTED`.
+/// The redacted string is only built when something asks for it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Redacted<'a> {
+    text: &'a str,
+    cuts: Vec<Range<usize>>,
+}
+
+impl<'a> Redacted<'a> {
+    /// `text` with `cuts` written as `REDACTED`. The cuts must be in order and apart, inside the text and on its
+    /// character boundaries, which debug builds check.
+    fn new(text: &'a str, cuts: Vec<Range<usize>>) -> Self {
+        debug_assert!(
+            cuts.iter().all(|cut| cut.start <= cut.end
+                && cut.end <= text.len()
+                && text.is_char_boundary(cut.start)
+                && text.is_char_boundary(cut.end)),
+            "a cut lies outside the text or splits a character: {cuts:?}"
+        );
+        debug_assert!(
+            cuts.windows(2).all(|pair| pair[0].end <= pair[1].start),
+            "cuts are out of order or overlap: {cuts:?}"
+        );
+        Self { text, cuts }
+    }
+
+    /// The text with nothing in it redacted.
+    pub fn clean(text: &'a str) -> Self {
+        Self {
+            text,
+            cuts: Vec::new(),
+        }
+    }
+
+    /// The text redacted whole, written as one `REDACTED`.
+    fn whole(text: &'a str) -> Self {
+        Self {
+            text,
+            cuts: std::iter::once(0..text.len()).collect(),
+        }
+    }
+
+    /// Whether nothing in the text was redacted.
+    pub fn is_clean(&self) -> bool {
+        self.cuts.is_empty()
+    }
+
+    /// The text as it was given.
+    pub fn original(&self) -> &'a str {
+        self.text
+    }
+
+    /// The ranges of the original text that are written as `REDACTED`, in order and apart.
+    pub fn cuts(&self) -> &[Range<usize>] {
+        &self.cuts
+    }
+
+    /// The redacted text, borrowed when nothing in it was redacted.
+    pub fn into_cow(self) -> Cow<'a, str> {
+        if self.is_clean() {
+            return Cow::Borrowed(self.text);
+        }
+        Cow::Owned(self.to_string())
+    }
+}
+
+/// Written as the redacted text, so that debugging output never shows what was hidden.
+impl fmt::Debug for Redacted<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.to_string(), formatter)
+    }
+}
+
+impl fmt::Display for Redacted<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut from = 0;
+        for cut in &self.cuts {
+            formatter.write_str(&self.text[from..cut.start])?;
+            formatter.write_str(REDACTED)?;
+            from = cut.end;
+        }
+        formatter.write_str(&self.text[from..])
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct SecretRedactor {
-    pattern: Regex,
+    patterns: Patterns,
     internal_pattern: Regex,
 }
 
 impl SecretRedactor {
     pub fn new(minimum_custom_key_length: usize) -> Self {
-        let pattern = Regex::new(&format!(
-            "(?i){}",
-            secret_patterns(minimum_custom_key_length)
-        ))
-        .expect("secret redaction patterns compile");
+        let patterns = Patterns::new(secret_patterns(minimum_custom_key_length));
         let internal_pattern = Regex::new(concat!(
             r#"(?i)/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+|"#,
             r#"[A-Za-z]:\\[^\s'"\)\]}>,]+|"#,
@@ -70,20 +447,26 @@ impl SecretRedactor {
         ))
         .expect("internal detail patterns compile");
         Self {
-            pattern,
+            patterns,
             internal_pattern,
         }
     }
 
     pub fn redact(&self, value: &str) -> String {
         self.try_redact(value)
+            .map(Cow::into_owned)
             .unwrap_or_else(|_| REDACTED.to_owned())
     }
 
-    pub fn try_redact(&self, value: &str) -> fancy_regex::Result<String> {
-        self.pattern
-            .try_replacen(value, 0, NoExpand(REDACTED))
-            .map(|value| value.into_owned())
+    /// `value` with its secrets written as `REDACTED`, borrowed when it holds none.
+    pub fn try_redact<'a>(&self, value: &'a str) -> fancy_regex::Result<Cow<'a, str>> {
+        self.find(value).map(Redacted::into_cow)
+    }
+
+    /// Where `value` holds secrets, as a view over it that writes `REDACTED` over each one. Nothing is copied, and
+    /// a value with no secret in it is written as it is.
+    pub fn find<'a>(&self, value: &'a str) -> fancy_regex::Result<Redacted<'a>> {
+        Ok(Redacted::new(value, self.patterns.cuts(value)?))
     }
 
     pub fn try_redact_structured(
@@ -91,15 +474,25 @@ impl SecretRedactor {
         key: Option<&str>,
         value: &str,
     ) -> fancy_regex::Result<String> {
-        let scrubbed = self.try_redact(value)?;
-        if scrubbed != value || key.is_none() {
-            return Ok(scrubbed);
-        }
-        let rendered = format!("'{}': '{value}'", key.unwrap_or_default());
-        Ok(if self.try_redact(&rendered)? != rendered {
-            REDACTED.to_owned()
+        self.find_structured(key, value)
+            .map(|found| found.into_cow().into_owned())
+    }
+
+    /// Where `value` holds secrets when it is logged under `key`: the secrets in it, or, when it holds none but
+    /// reads as one beside its key, such as any value under `api_key`, all of it.
+    pub fn find_structured<'a>(
+        &self,
+        key: Option<&str>,
+        value: &'a str,
+    ) -> fancy_regex::Result<Redacted<'a>> {
+        let found = self.find(value)?;
+        let Some(key) = key.filter(|_| found.is_clean()) else {
+            return Ok(found);
+        };
+        Ok(if self.patterns.is_match(&format!("'{key}': '{value}'"))? {
+            Redacted::whole(value)
         } else {
-            value.to_owned()
+            found
         })
     }
 
@@ -171,6 +564,241 @@ mod tests {
             expected
         );
     }
+
+    /// The view writes what replacing every match in place writes.
+    #[rstest::rstest]
+    #[case::clean("nothing to see here")]
+    #[case::one("key sk-abcdefghijklmnopqrstuvwxyz rejected")]
+    #[case::several("Bearer abcdefghijklmnop and AKIAABCDEFGHIJKLMNOP")]
+    #[case::at_both_ends("sk-abcdefghijklmnopqrstuvwxyz sk-zyxwvutsrqponmlkjihgfedcba")]
+    #[case::multibyte("ключ sk-abcdefghijklmnopqrstuvwxyz ✓")]
+    fn the_view_writes_what_replacing_in_place_writes(#[case] input: &str) {
+        let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH);
+
+        let found = redactor.find(input).unwrap();
+
+        assert_eq!(found.to_string(), replaced(&redactor, input));
+        assert_eq!(found.is_clean(), found.to_string() == input);
+        assert_eq!(found.original(), input);
+    }
+
+    #[rstest::rstest]
+    fn debugging_a_view_shows_only_the_redacted_text() {
+        let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH);
+
+        let found = redactor.find("key sk-abcdefghijklmnopqrstuvwxyz").unwrap();
+
+        assert_eq!(format!("{found:?}"), r#""key REDACTED""#);
+    }
+
+    #[rstest::rstest]
+    fn a_clean_view_borrows_its_text() {
+        let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH);
+
+        assert!(matches!(
+            redactor.find("plain text").unwrap().into_cow(),
+            Cow::Borrowed("plain text")
+        ));
+    }
+
+    /// The patterns as every caller got them before the split: one alternation on the backtracking matcher.
+    static JOINED: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        let joined = secret_patterns(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH)
+            .into_iter()
+            .map(|(pattern, _)| pattern)
+            .collect::<Vec<_>>()
+            .join("|");
+        Regex::new(&format!("(?i){joined}")).unwrap()
+    });
+
+    /// The redaction every caller got before the view and the split: each match of the alternation replaced in place.
+    fn replaced(_: &SecretRedactor, input: &str) -> String {
+        JOINED
+            .try_replacen(input, 0, NoExpand(REDACTED))
+            .unwrap()
+            .into_owned()
+    }
+
+    /// Pieces of text near and inside every pattern's shape, so that random joins of them reach matches, near
+    /// misses and matches that touch or overlap.
+    const PIECES: &[&str] = &[
+        "sk-",
+        "abcdefghijklmnop",
+        "ABCDEFGHIJKLMNOP",
+        "0123456789",
+        "Bearer ",
+        "Basic ",
+        "bearer\t",
+        "AKIA",
+        "ASIA",
+        "ya29.",
+        "eyJ",
+        "abc.def",
+        ".",
+        "-",
+        "_",
+        "=",
+        "==",
+        ":",
+        ": ",
+        "'",
+        "\"",
+        "{",
+        "}",
+        "[",
+        "]",
+        ",",
+        " ",
+        "\n",
+        "?",
+        "&",
+        "api_key",
+        "api-key",
+        "x-api-key",
+        "key=",
+        "token=",
+        "password",
+        "passwd",
+        "client_secret",
+        "secret_key",
+        "_secret",
+        "authorization",
+        "Authorization",
+        "null",
+        "None",
+        "true",
+        "***",
+        "://",
+        "user:pass@",
+        "postgres",
+        "https://host/a?sig=",
+        "AIza",
+        "dapi",
+        "x-ak-",
+        "litellm.api_key",
+        "private_key",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----END RSA PRIVATE KEY-----",
+        "master_key",
+        "database_url",
+        "access_token",
+        "\"type\": \"service_account\"",
+        "ключ",
+        "✓",
+        "\u{212A}",
+        "\u{017F}",
+        "pa\u{017F}\u{017F}word",
+        "secret_\u{212A}ey",
+        "x-api-\u{212A}ey: ",
+        "@",
+        "é",
+        "ß",
+        "٣",
+        "?api_key=",
+        "&key=",
+        "&sig=",
+        "db_password=",
+    ];
+
+    /// Compiling the patterns takes longer than matching, so the generated cases share one redactor.
+    static REDACTOR: std::sync::LazyLock<SecretRedactor> =
+        std::sync::LazyLock::new(|| SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH));
+
+    fn text() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        let piece = prop_oneof![
+            4 => proptest::sample::select(PIECES).prop_map(str::to_owned),
+            1 => "[ -~]{0,12}",
+        ];
+        proptest::collection::vec(piece, 0..16).prop_map(|pieces| pieces.concat())
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(2048))]
+
+        #[test]
+        fn the_structured_view_matches_redacting_beside_the_key_on_any_text(
+            key in proptest::option::of(proptest::sample::select(KEYS)),
+            value in text(),
+        ) {
+            proptest::prop_assert_eq!(
+                REDACTOR.find_structured(key, &value).unwrap().to_string(),
+                replaced_beside_key(key, &value)
+            );
+        }
+
+        #[test]
+        fn the_view_matches_replacing_in_place_on_any_text(input in text()) {
+            let redactor = &*REDACTOR;
+
+            proptest::prop_assert_eq!(redactor.find(&input).unwrap().to_string(), replaced(redactor, &input));
+        }
+    }
+
+    /// Field values and messages from the gateway's own logs, written by the perf harness against a mock provider.
+    #[rstest::rstest]
+    fn the_view_matches_replacing_in_place_on_logged_text() {
+        let corpus: Vec<String> =
+            serde_json::from_str(include_str!("../tests/data/log_corpus.json")).unwrap();
+        let redactor = &*REDACTOR;
+
+        for text in &corpus {
+            assert_eq!(
+                redactor.find(text).unwrap().to_string(),
+                replaced(redactor, text),
+                "{text}"
+            );
+        }
+    }
+
+    /// The structured view writes what redacting the value, and then the value beside its key, wrote before it.
+    #[rstest::rstest]
+    #[case::secret_value(Some("note"), "Bearer abcdefghijklmnop")]
+    #[case::secret_key_name(Some("api_key"), "abcdefghij")]
+    #[case::short_value_under_a_secret_key_name(Some("api_key"), "abc")]
+    #[case::password_key_name(Some("db_password"), "hunter2")]
+    #[case::empty_value_under_a_secret_key_name(Some("master_key"), "")]
+    #[case::plain(Some("model"), "gpt-4o")]
+    #[case::no_key(None, "plain text")]
+    fn the_structured_view_writes_what_redacting_beside_the_key_wrote(
+        #[case] key: Option<&str>,
+        #[case] value: &str,
+    ) {
+        assert_eq!(
+            REDACTOR.find_structured(key, value).unwrap().to_string(),
+            replaced_beside_key(key, value)
+        );
+    }
+
+    /// What redacting a value logged under a key wrote before the view.
+    fn replaced_beside_key(key: Option<&str>, value: &str) -> String {
+        let scrubbed = replaced(&REDACTOR, value);
+        let Some(key) = key.filter(|_| scrubbed == value) else {
+            return scrubbed;
+        };
+        let rendered = format!("'{key}': '{value}'");
+        if replaced(&REDACTOR, &rendered) != rendered {
+            REDACTED.to_owned()
+        } else {
+            value.to_owned()
+        }
+    }
+
+    const KEYS: &[&str] = &[
+        "model",
+        "api_key",
+        "x-api-key",
+        "db_password",
+        "client_secret",
+        "authorization",
+        "Authorization",
+        "access_token",
+        "litellm.openai_key",
+        "private_key",
+        "url",
+        "messages",
+        "",
+    ];
 
     #[test]
     fn sk_threshold_follows_the_minimum_custom_key_length() {

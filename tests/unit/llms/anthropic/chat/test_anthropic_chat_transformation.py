@@ -2428,7 +2428,7 @@ def test_anthropic_model_supports_effort_param_rejects_non_supporting_models(mod
     "model",
     [
         "claude-opus-4-6",
-        "claude-opus-4-8",
+        "claude-opus-5-5",
         "claude-opus-4-6-20260205",
     ],
 )
@@ -2449,6 +2449,9 @@ def test_anthropic_model_supports_speed_param_recognizes_supporting_models(model
         # (code.claude.com/docs/en/fast-mode, platform.claude.com/docs/en/build-with-claude/fast-mode, read 2026-10-28)
         "claude-opus-4-7",
         "claude-opus-4-7-20260416",
+        # Anthropic removed Opus 4.8 fast mode on 2026-11-30 and errors for `speed: "fast"` on it
+        # (platform.claude.com/docs/en/release-notes/overview, read 2026-11-30)
+        "claude-opus-4-8",
     ],
 )
 def test_anthropic_model_supports_speed_param_rejects_non_supporting_models(model):
@@ -2461,8 +2464,8 @@ def test_anthropic_model_supports_speed_param_rejects_non_anthropic_providers(
 ):
     """Fast mode is direct-Anthropic-only. Vertex/Azure/Bedrock strip their prefix
     before the shared transform runs, so the bare Opus id must still be rejected."""
-    assert AnthropicConfig._model_supports_speed_param("claude-opus-4-8", custom_llm_provider) is False
-    assert AnthropicConfig._model_supports_speed_param("claude-opus-4-8", "anthropic") is True
+    assert AnthropicConfig._model_supports_speed_param("claude-opus-5-5", custom_llm_provider) is False
+    assert AnthropicConfig._model_supports_speed_param("claude-opus-5-5", "anthropic") is True
 
 
 def test_vertex_anthropic_drops_speed_for_opus_with_drop_params(monkeypatch):
@@ -5764,7 +5767,7 @@ def test_strip_advisor_blocks_when_no_advisor_tool():
             ],
         },
     ]
-    result = strip_advisor_blocks_from_messages(messages)
+    result = strip_advisor_blocks_from_messages(messages, model="claude-opus-5-5")
     assistant_content = result[1]["content"]
     types = [b["type"] for b in assistant_content]
     assert "server_tool_use" not in types
@@ -5818,7 +5821,7 @@ def test_strip_advisor_blocks_no_op_when_no_advisor_blocks():
         },
     ]
     original_content = [dict(b) for b in messages[1]["content"]]
-    result = strip_advisor_blocks_from_messages(messages)
+    result = strip_advisor_blocks_from_messages(messages, model="claude-opus-5-5")
     assert result[1]["content"] == original_content
 
 

@@ -21,6 +21,7 @@ from litellm.integrations._types.open_inference import (
 from litellm.integrations._types.open_inference import (
     SpanAttributes as OpenInferenceSpanAttributes,
 )
+from litellm.integrations.agent_tracing import is_agent_tracing_active
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.langtrace import LANGTRACE_TRACE_PATH
 from litellm.integrations.opentelemetry_utils.gen_ai_semconv import (
@@ -403,7 +404,7 @@ def _provider_owns_exporter(exporter: "str | _SpanExporter") -> bool:
 class OpenTelemetryConfig:
     exporter: str | SpanExporter = "console"
     endpoint: str | None = None
-    headers: str | None = None
+    headers: str | None = field(default=None, repr=False)
     enable_metrics: bool = False
     enable_events: bool = False
     service_name: str | None = None
@@ -424,6 +425,7 @@ class OpenTelemetryConfig:
     # Prometheus-style include/exclude control over which attributes are stamped
     # on emitted metrics, to cap metric cardinality.
     attributes: OTELMetricAttributeFilter | None = None
+    always_create_request_span: bool = False
 
     def __post_init__(self) -> None:
         # If endpoint is specified but exporter is still the default "console",
@@ -1528,7 +1530,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         # Decide whether to create a primary span
         # Always create if no parent span exists (backward compatibility)
         # OR if USE_OTEL_LITELLM_REQUEST_SPAN is explicitly enabled
-        should_create_primary_span: Final = parent_span is None or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        should_create_primary_span: Final = (
+            parent_span is None
+            or self.config.always_create_request_span
+            or is_agent_tracing_active()
+            or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        )
 
         if should_create_primary_span:
             # Create a new litellm_request span
@@ -2328,7 +2335,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         # Decide whether to create a primary span
         # Always create if no parent span exists (backward compatibility)
         # OR if USE_OTEL_LITELLM_REQUEST_SPAN is explicitly enabled
-        should_create_primary_span: Final = parent_otel_span is None or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        should_create_primary_span: Final = (
+            parent_otel_span is None
+            or self.config.always_create_request_span
+            or is_agent_tracing_active()
+            or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        )
         failure_kwargs: Final = _JSON_OBJECT.validate_python(kwargs)
 
         span = None
