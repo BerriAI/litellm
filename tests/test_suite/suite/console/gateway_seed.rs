@@ -128,6 +128,8 @@ pub(crate) async fn seed(fx: &Fixture, server: &ServerProcess) -> String {
         .unwrap();
     let member = user(&tenancy, &logins, &root, "console-member@example.test").await;
     let org_admin = user(&tenancy, &logins, &root, "console-org-admin@example.test").await;
+    // A user with no membership and so no grant: holds no permission at all.
+    user(&tenancy, &logins, &root, "console-bare@example.test").await;
     let membership = |user: UserId, team: Option<TeamId>, role: Role| NewMembership {
         user,
         org,
@@ -153,6 +155,7 @@ pub(crate) async fn seed(fx: &Fixture, server: &ServerProcess) -> String {
             "email": "console-org-admin@example.test", "password": USER_PASSWORD,
             "team_id": team.to_string(), "org_id": org.to_string(),
         },
+        "bare": {"email": "console-bare@example.test", "password": USER_PASSWORD},
     });
     seed.to_string()
 }

@@ -1,9 +1,12 @@
-import { cleanup } from '@testing-library/react';
-import { afterEach, beforeEach, describe } from 'vitest';
+import { cleanup, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { runtime } from '../api/request';
 import { clearBrowserCookies } from '../test/gateway';
-import { strictI18n } from '../test/harness';
-import { definePageCases } from '../test/pages';
+import { renderApp, strictI18n } from '../test/harness';
+import { definePageCases, entryOf, openAs, plantSecrets, say, sectionOf, settled, watchReplies, wire } from '../test/pages';
+import { signIn } from '../test/harness';
 
 beforeEach(async () => {
   await strictI18n();
@@ -14,4 +17,63 @@ afterEach(() => {
   clearBrowserCookies();
 });
 
-describe('admin-panel', () => definePageCases('admin-panel'));
+const everyFeature = () => Object.fromEntries(entryOf('admin-panel').gated.map((feature) => [feature, true]));
+
+describe('admin-panel', () => {
+  definePageCases('admin-panel');
+
+  it('pages_admin_panel::secret_values_never_render_in_any_tab', async () => {
+    const gateway = wire(everyFeature());
+    await signIn(gateway.admin);
+    const planted = await plantSecrets(gateway);
+    const replies = watchReplies();
+    renderApp('/admin-panel');
+    for (const fn of entryOf('admin-panel').functions) await settled(await sectionOf('admin-panel', fn));
+    // The tabs read real data (IdP list, e-mail domains, settings documents), and none of it, nor
+    // any secret the gateway holds, is on the page.
+    expect(screen.getAllByRole('table').length + screen.getAllByRole('alert').length).toBeGreaterThan(0);
+    const text = document.body.textContent ?? '';
+    for (const value of [...planted, ...replies.secrets()]) expect(text).not.toContain(value);
+  });
+
+  it('pages_admin_panel::scim_token_plaintext_is_shown_once_and_not_after_reload', async () => {
+    // The gateway's one-time issue of the plaintext is covered against the real use cases by
+    // http_identity::admin_scim (the server binary trusts only production license keys, so a
+    // licensed SCIM provider cannot exist in this process); here the page's handling of such a
+    // reply is checked with that one POST answered in the gateway's own shape.
+    const token = 'scim-9f1c2b7e4a5d41c8a0b3';
+    const provider = 'idp-under-test';
+    const tokens = `/admin/v1/identity-providers/${provider}/scim-tokens`;
+    const issue = async () => {
+      await openAs('admin', 'admin-panel', everyFeature());
+      const live = runtime.fetch;
+      runtime.fetch = async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        const json = (body: unknown, status = 200) =>
+          new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+        if (path === tokens && init?.method === 'POST') {
+          return json({ id: 'tok-1', token, prefix: 'scim-9f1c', expires_at: '2027-01-01T00:00:00Z' }, 201);
+        }
+        if (path === tokens) return json({ items: [{ id: 'tok-1', prefix: 'scim-9f1c', revoked_at: null }] });
+        return live(input, init);
+      };
+      return sectionOf('admin-panel', 'scim_tokens_shown_once');
+    };
+    const section = await issue();
+    const user = userEvent.setup();
+    await user.type(within(section).getByLabelText(say('fields.idp_id')), provider);
+    await user.click(within(section).getByRole('button', { name: say('actions.load') }));
+    await user.type(await within(section).findByLabelText(say('fields.body')), '{{}');
+    await user.click(within(section).getByRole('button', { name: say('actions.create') }));
+    const notice = await within(section).findByRole('status', { name: say('kit.secretTitle') });
+    expect(within(notice).getByText(token)).toBeInTheDocument();
+    await user.click(within(notice).getByRole('button', { name: say('kit.secretDone') }));
+    expect(document.body.textContent).not.toContain(token);
+    cleanup();
+    const again = await issue();
+    await user.type(within(again).getByLabelText(say('fields.idp_id')), provider);
+    await user.click(within(again).getByRole('button', { name: say('actions.load') }));
+    await within(again).findByText('scim-9f1c');
+    expect(document.body.textContent).not.toContain(token);
+  });
+});

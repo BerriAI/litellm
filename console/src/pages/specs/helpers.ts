@@ -1,7 +1,12 @@
-import type { Field, FormPanel, ListPanel, NotePanel, RowAction, SettingPanel, Submit, UnavailablePanel, UploadPanel } from '../kit/types';
+import type { Field, FormPanel, IntegrationFormPanel, ListPanel, NotePanel, RowAction, SettingPanel, Submit, UnavailablePanel, UploadPanel } from '../kit/types';
 
 /** The function needs a management route the gateway does not have yet. */
 export const unavailable = (...routes: string[]): UnavailablePanel => ({ kind: 'unavailable', routes });
+
+export const integrationForm = (needs?: string): IntegrationFormPanel => ({
+  kind: 'integration_form',
+  ...(needs === undefined ? {} : { needs }),
+});
 
 export const note = (text: string): NotePanel => ({ kind: 'note', text });
 

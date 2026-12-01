@@ -9,6 +9,7 @@ export interface Seed {
   admin: Credentials;
   member: Credentials & { team_id: string };
   org_admin: Credentials & { team_id: string; org_id: string };
+  bare: Credentials;
 }
 
 export function seed(): Seed {

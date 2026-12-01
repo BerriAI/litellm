@@ -1,5 +1,5 @@
 import type { PageSpec } from '../kit/types';
-import { body, form, id, list, remove, row, setting, text, unavailable } from './helpers';
+import { body, form, id, integrationForm, list, remove, row, setting, text, unavailable } from './helpers';
 
 const INTEGRATIONS = '/admin/v1/integrations';
 const GUARDRAILS = '/admin/v1/guardrails';
@@ -10,15 +10,17 @@ const POLICIES = '/admin/v1/policies';
  * field the gateway did not declare. */
 export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
   'logging-and-alerts': {
-    callback_instances_crud_and_test: list(INTEGRATIONS, {
-      create: { method: 'POST', path: INTEGRATIONS, needs: 'integrations:write', widens: 'scoped_callbacks', fields: [body] },
-      rowActions: [
-        row('test', 'POST', `${INTEGRATIONS}/{id}/test`, { needs: 'integrations:write' }),
-        row('pause', 'POST', `${INTEGRATIONS}/{id}/pause`, { needs: 'integrations:write' }),
-        row('resume', 'POST', `${INTEGRATIONS}/{id}/resume`, { needs: 'integrations:write' }),
-        remove(`${INTEGRATIONS}/{id}`, 'integrations:write'),
-      ],
-    }),
+    callback_instances_crud_and_test: [
+      integrationForm('integrations:write'),
+      list(INTEGRATIONS, {
+        rowActions: [
+          row('test', 'POST', `${INTEGRATIONS}/{id}/test`, { needs: 'integrations:write' }),
+          row('pause', 'POST', `${INTEGRATIONS}/{id}/pause`, { needs: 'integrations:write' }),
+          row('resume', 'POST', `${INTEGRATIONS}/{id}/resume`, { needs: 'integrations:write' }),
+          remove(`${INTEGRATIONS}/{id}`, 'integrations:write'),
+        ],
+      }),
+    ],
     finops_exports: list('/admin/v1/exports', {
       idField: 'integration_id',
       rowActions: [row('run', 'POST', '/admin/v1/exports/{integration_id}/run', { needs: 'integrations:write' })],
@@ -28,12 +30,12 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
       rowActions: [remove('/admin/v1/alert-routes/{id}', 'alerts:write')],
     }),
     alert_settings_thresholds_dedup_silence: [
-      list('/admin/v1/alert-detectors', { idField: 'name' }),
+      list('/admin/v1/alert-detectors', { idField: 'detector' }),
       form('save', {
         method: 'PATCH',
         path: '/admin/v1/alert-detectors/{name}',
         needs: 'alerts:write',
-        fields: [text('name', true), body],
+        fields: [text('name', true), { name: 'settings', type: 'json', required: true }, text('org_id')],
       }),
       list('/admin/v1/alert-silences', {
         create: { method: 'POST', path: '/admin/v1/alert-silences', needs: 'alerts:write', fields: [body] },
@@ -41,8 +43,20 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
       }),
     ],
     email_event_settings: [
-      setting('/admin/v1/email-event-settings', { method: 'PATCH', needs: 'alerts:write', widens: 'email_branding' }),
-      form('reset', { method: 'POST', path: '/admin/v1/email-event-settings/reset', needs: 'alerts:write' }),
+      list('/admin/v1/email-event-settings', { idField: 'event', columns: ['event', 'enabled', 'template'] }),
+      form('save', {
+        method: 'PATCH',
+        path: '/admin/v1/email-event-settings',
+        needs: 'alerts:write',
+        widens: 'email_branding',
+        fields: [text('event', true), { name: 'enabled', type: 'bool' }, text('template'), text('org_id')],
+      }),
+      form('reset', {
+        method: 'POST',
+        path: '/admin/v1/email-event-settings/reset',
+        needs: 'alerts:write',
+        fields: [text('org_id')],
+      }),
     ],
     ms_teams: list('/admin/v1/alert-channels', {
       create: { method: 'POST', path: '/admin/v1/alert-channels', needs: 'alerts:write', fields: [body] },
@@ -135,6 +149,8 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
     sessions_list_terminate: unavailable('/admin/v1/mcp-sessions'),
     user_credentials_and_variables: unavailable('/admin/v1/mcp-servers/{id}/user-credentials'),
     semantic_filter_and_tool_search_settings: setting('/admin/v1/mcp-settings/semantic-filter', {
+      value: 'settings',
+      version: 'version',
       needs: 'mcp_settings:write',
     }),
     tool_test_list_call: unavailable('/admin/v1/mcp-servers/{id}/tools'),

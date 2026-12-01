@@ -4,6 +4,8 @@ export class ApiError extends Error {
   readonly code: string;
   readonly details: unknown;
   readonly retryAfterSeconds: number | undefined;
+  /** The request field a 422 names (`error.field`). */
+  readonly field: string | undefined;
 
   constructor(
     status: number,
@@ -11,6 +13,7 @@ export class ApiError extends Error {
     message: string,
     details: unknown = null,
     retryAfterSeconds?: number,
+    field?: string,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -18,6 +21,7 @@ export class ApiError extends Error {
     this.code = code;
     this.details = details;
     this.retryAfterSeconds = retryAfterSeconds;
+    this.field = field;
   }
 
   /** The licensed feature a 403 `license_required` names. */
@@ -29,7 +33,7 @@ export class ApiError extends Error {
 }
 
 interface Envelope {
-  error?: { code?: unknown; message?: unknown; details?: unknown };
+  error?: { code?: unknown; message?: unknown; details?: unknown; field?: unknown };
 }
 
 export async function toApiError(resp: Response): Promise<ApiError> {
@@ -46,5 +50,6 @@ export async function toApiError(resp: Response): Promise<ApiError> {
     typeof envelope.error?.message === 'string' ? envelope.error.message : resp.statusText,
     envelope.error?.details ?? null,
     Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined,
+    typeof envelope.error?.field === 'string' ? envelope.error.field : undefined,
   );
 }

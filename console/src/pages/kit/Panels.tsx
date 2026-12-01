@@ -9,6 +9,7 @@ import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { Text } from '../../components/Text';
 import { toApiError } from '../../api/errors';
 import { Failure } from './Failure';
+import { IntegrationForm } from './IntegrationForm';
 import { SecretOnce } from './SecretOnce';
 import { useLoad } from './useLoad';
 import type { Field, ListPanel, Panel, RowAction, SettingPanel, Submit, UploadPanel } from './types';
@@ -448,6 +449,9 @@ function SettingData({ panel, path }: { panel: SettingPanel; path: string }) {
   if (state.status === 'error') return <Failure error={state.error} />;
   const { data, etag } = state.data;
   const held = panel.value !== undefined && isRow(data) ? data[panel.value] : data;
+  const stored = panel.version !== undefined && isRow(data) ? data[panel.version] : undefined;
+  const ifMatch =
+    etag ?? (typeof stored === 'number' && stored > 0 ? `"${String(stored)}"` : undefined);
   const shown = text ?? JSON.stringify(held, null, 2);
   const writable = offered(panel);
 
@@ -465,7 +469,7 @@ function SettingData({ panel, path }: { panel: SettingPanel; path: string }) {
     try {
       await request<unknown>(panel.method ?? 'PUT', path, {
         body: parsed,
-        ...(etag === undefined ? {} : { ifMatch: etag }),
+        ...(ifMatch === undefined ? {} : { ifMatch }),
       });
       setText(undefined);
       reload();
@@ -504,7 +508,7 @@ function UploadView({ panel }: { panel: UploadPanel }) {
   const [failure, setFailure] = useState<unknown>(undefined);
   const [stored, setStored] = useState(false);
   if (!offered(panel)) {
-    return panel.widens === undefined || !offered({ needs: panel.needs }) ? null : (
+    return panel.widens === undefined || offered({ widens: panel.widens }) ? null : (
       <p data-gated={panel.widens}>{t('kit.licenseLocked', { feature: panel.widens })}</p>
     );
   }
@@ -559,11 +563,13 @@ export function PanelView({ panel }: { panel: Panel }) {
       if (offered(panel.submit)) {
         return <WriteForm actionKey={panel.action} submit={panel.submit} onDone={() => undefined} />;
       }
-      return panel.submit.widens !== undefined && offered({ needs: panel.submit.needs }) ? (
+      return panel.submit.widens !== undefined && !offered({ widens: panel.submit.widens }) ? (
         <p data-gated={panel.submit.widens}>{t('kit.licenseLocked', { feature: panel.submit.widens })}</p>
       ) : null;
     case 'upload':
       return <UploadView panel={panel} />;
+    case 'integration_form':
+      return <IntegrationForm panel={panel} />;
     case 'note':
       return <p>{t(panel.text)}</p>;
     case 'unavailable':

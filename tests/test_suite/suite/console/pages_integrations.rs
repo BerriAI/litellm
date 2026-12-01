@@ -22,6 +22,7 @@ async fn integration_pages_vitest_suite_passes_against_a_real_gateway() {
         &[
             "pages_integrations::unlicensed_sinks_offer_only_narrow_disable_delete",
             "pages_integrations::destination_and_vendor_secrets_never_render_or_reload",
+            "pages_integrations::forms_are_generated_from_the_integration_kinds_schema_and_show_field_paths_on_422",
         ],
     )
     .await;

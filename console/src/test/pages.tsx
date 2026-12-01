@@ -3,12 +3,13 @@ import axe from 'axe-core';
 import { expect, it } from 'vitest';
 
 import { request, runtime } from '../api/request';
+import { readCsrfToken } from '../auth/csrf';
 import type { Me } from '../api/client';
 import en from '../i18n/locales/en.json';
 import registry from '../../pages.json';
 import { specs } from '../pages/registry';
 import { panelsOf } from '../pages/kit/types';
-import type { Panel } from '../pages/kit/types';
+import type { PageSpec, Panel } from '../pages/kit/types';
 import { pathParams } from '../pages/kit/write';
 import { connectGateway } from './gateway';
 import type { Seed } from './gateway';
@@ -24,13 +25,50 @@ export function say(key: string): string {
   return text;
 }
 
+/** Values a real gateway holds that no page may ever show: a key secret issued now, the admin's
+ * password, and the CSRF token of the session. */
+export async function plantSecrets(gateway: Seed): Promise<string[]> {
+  const made = await request<{ secret: string }>('POST', '/admin/v1/keys', {
+    body: { team_id: gateway.member.team_id, name: 'planted-secret', scopes: ['inference'] },
+    idempotencyKey: crypto.randomUUID(),
+  });
+  return [made.data.secret, gateway.admin.password, readCsrfToken() ?? ''].filter((value) => value !== '');
+}
+
+const SECRET_KEY = /(secret|password|private_key|api_key|token)$/i;
+
+function secretValues(value: unknown, into: string[]): void {
+  if (Array.isArray(value)) {
+    for (const item of value) secretValues(item, into);
+  } else if (typeof value === 'object' && value !== null) {
+    for (const [key, item] of Object.entries(value)) {
+      if (typeof item === 'string' && SECRET_KEY.test(key) && item.length >= 8) into.push(item);
+      else secretValues(item, into);
+    }
+  }
+}
+
+/** Records every secret-looking string the gateway sends in a JSON reply from now on. */
+export function watchReplies(): { secrets: () => string[] } {
+  const seen: string[] = [];
+  const live = runtime.fetch;
+  runtime.fetch = async (input, init) => {
+    const resp = await live(input, init);
+    if ((resp.headers.get('content-type') ?? '').includes('json')) {
+      secretValues(await resp.clone().json().catch(() => null), seen);
+    }
+    return resp;
+  };
+  return { secrets: () => seen };
+}
+
 export const entryOf = (id: string): PageEntry => {
   const entry = (registry.pages as PageEntry[]).find((page) => page.id === id);
   if (entry === undefined) throw new Error(`no page ${id}`);
   return entry;
 };
 
-export type Who = 'admin' | 'member' | 'org_admin' | 'anonymous';
+export type Who = 'admin' | 'member' | 'org_admin' | 'bare' | 'anonymous';
 
 const NOBODY: Me = { caller: 'external', user_id: null, grants: [] };
 
@@ -140,6 +178,8 @@ export async function expectPanel(
       if (within(scope).queryAllByRole('alert').length === 0) expect(saved).toBe(writable);
       return;
     }
+    case 'integration_form':
+      return;
     case 'upload':
       expect(within(scope).queryAllByLabelText(say(`uploads.${panel.path.split('/').pop() ?? ''}`)).length > 0).toBe(
         offered(panel, can, licensed),
@@ -148,6 +188,56 @@ export async function expectPanel(
 }
 
 /** Registers the cases every spec page has: allowed, denied, license, one per function, axe. */
+/** A control of a spec page that widens a licensed setting, and the function it belongs to. */
+interface Widening {
+  fn: string;
+  panel: Panel;
+  feature: string;
+}
+
+export function wideningsOf(spec: PageSpec): Widening[] {
+  const found: Widening[] = [];
+  for (const [fn, entry] of Object.entries(spec)) {
+    for (const panel of panelsOf(entry)) {
+      let feature: string | undefined;
+      if (panel.kind === 'list') feature = panel.create?.widens;
+      else if (panel.kind === 'form') feature = panel.submit.widens;
+      else if (panel.kind === 'setting' || panel.kind === 'upload') feature = panel.widens;
+      else if (panel.kind === 'integration_form') feature = 'scoped_callbacks';
+      if (feature !== undefined) found.push({ fn, panel, feature });
+    }
+  }
+  return found;
+}
+
+/** The control a widening panel offers is in `scope`. */
+function controlPresent(scope: HTMLElement, panel: Panel): boolean {
+  const button = (action: string) =>
+    within(scope).queryAllByRole('button', { name: say(`actions.${action}`) }).length > 0;
+  switch (panel.kind) {
+    case 'list':
+      return button('create');
+    case 'form':
+      return button(panel.action);
+    case 'setting':
+      return button('save');
+    case 'upload':
+      return within(scope).queryAllByLabelText(say(`uploads.${panel.path.split('/').pop() ?? ''}`)).length > 0;
+    case 'integration_form':
+      return within(scope).queryAllByRole('option', { name: 'team' }).length > 0;
+    default:
+      return false;
+  }
+}
+
+/** Calls to the management API that read or change data: everything but the caller's own
+ * identity and its playground key. */
+export function dataCalls(urls: readonly string[]): string[] {
+  return urls
+    .map((url) => new URL(url).pathname)
+    .filter((path) => path.startsWith('/admin/v1/') && !path.startsWith('/admin/v1/me'));
+}
+
 /** `open` is who sees a public page (the catalog opens without a session). */
 export function definePageCases(id: string, open: 'session' | 'public' = 'session'): void {
   const reader: Who = open === 'public' ? 'anonymous' : 'admin';
@@ -174,52 +264,80 @@ export function definePageCases(id: string, open: 'session' | 'public' = 'sessio
     }
     await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/login\?return_to=/));
     cleanup();
-    await signIn(anonymous.member);
-    const me = (await request<Me>('GET', '/admin/v1/me')).data;
-    const can = holds(me);
-    const missing = entry.requires.filter((permission) => !can(permission));
-    renderApp(entry.path);
-    if (missing.length === 0) {
-      await screen.findByRole('heading', { level: 1, name: label });
+    if (entry.requires.length === 0) {
+      // Nothing to lack: every signed-in caller may open the page, so only the anonymous refusal applies.
       return;
     }
+    // A seeded user with no grant holds none of the permissions the page requires.
+    await signIn(anonymous.bare);
+    const me = (await request<Me>('GET', '/admin/v1/me')).data;
+    for (const requirement of entry.requires) expect(holds(me)(requirement)).toBe(false);
+    const urls: string[] = [];
+    const live = runtime.fetch;
+    runtime.fetch = (input, init) => {
+      urls.push(String(input));
+      return live(input, init);
+    };
+    renderApp(entry.path);
     await screen.findByRole('navigation');
     expect(screen.queryByRole('link', { name: label })).toBeNull();
     await screen.findByText(say('shell.forbidden'));
     expect(screen.queryByRole('heading', { level: 1, name: label })).toBeNull();
+    expect(dataCalls(urls)).toEqual([]);
+    // The server refuses the same read whatever the console shows.
     const probe = Object.values(spec)
       .flatMap((item) => panelsOf(item))
       .find((panel) => (panel.kind === 'list' || panel.kind === 'setting') && pathParams(panel.path).length === 0);
     if (probe !== undefined && (probe.kind === 'list' || probe.kind === 'setting')) {
+      runtime.fetch = live;
       const refused = await request('GET', probe.path.split('?')[0] ?? probe.path).catch((error: unknown) => error);
       expect((refused as { status?: number }).status).toBe(403);
     }
   });
 
+  const widenings = wideningsOf(spec);
   const gated = entry.gated;
   it(gated.length === 0 ? `${id}::no_license_controls` : `${id}::license_required`, async () => {
     if (gated.length === 0) {
+      // The page has nothing a license widens: no control names a feature, and none is hidden for one.
+      expect(widenings).toEqual([]);
       const { view } = await openAs(reader, id);
       await screen.findByRole('heading', { level: 1, name: label });
-      await waitFor(() => expect(view.container.querySelectorAll('[data-gated]')).toHaveLength(0));
+      for (const fn of entry.functions) await settled(await sectionOf(id, fn));
+      expect(view.container.querySelectorAll('[data-gated]')).toHaveLength(0);
       return;
     }
-    // Unlicensed: every control that would widen a gated setting is withheld and says why.
-    const { me } = await openAs(reader, id, {});
+    // pages.json names exactly the features the page's controls widen.
+    expect([...new Set(widenings.map((w) => w.feature))].sort()).toEqual([...gated].sort());
+    // Unlicensed: each widening control is withheld and says which feature it lacks.
+    await openAs(reader, id, {});
     await screen.findByRole('heading', { level: 1, name: label });
-    for (const fn of entry.functions) {
+    for (const { fn, panel, feature } of widenings) {
       const scope = await sectionOf(id, fn);
-      for (const panel of panelsOf(spec[fn])) await expectPanel(scope, panel, holds(me), () => false);
+      await settled(scope);
+      await waitFor(() => expect(scope.querySelector(`[data-gated="${feature}"]`)).not.toBeNull());
+      expect(controlPresent(scope, panel)).toBe(false);
     }
     cleanup();
-    // Licensed: the same controls appear for a caller who holds the permission.
+    // Licensed: the notice is gone, and the control is there for a caller who holds its permission.
     const licensed = Object.fromEntries(gated.map((feature) => [feature, true]));
     const again = await openAs(reader, id, licensed);
     await screen.findByRole('heading', { level: 1, name: label });
-    for (const fn of entry.functions) {
+    for (const { fn, panel, feature } of widenings) {
       const scope = await sectionOf(id, fn);
-      for (const panel of panelsOf(spec[fn])) {
-        await expectPanel(scope, panel, holds(again.me), (feature) => licensed[feature] === true);
+      await settled(scope);
+      expect(scope.querySelector(`[data-gated="${feature}"]`)).toBeNull();
+      const needs =
+        panel.kind === 'form'
+          ? panel.submit.needs
+          : panel.kind === 'list'
+            ? panel.create?.needs
+            : 'needs' in panel
+              ? panel.needs
+              : undefined;
+      const readable = within(scope).queryAllByRole('alert').length === 0;
+      if ((needs === undefined || holds(again.me)(needs)) && readable) {
+        await waitFor(() => expect(controlPresent(scope, panel)).toBe(true));
       }
     }
   });
@@ -239,11 +357,7 @@ export function definePageCases(id: string, open: 'session' | 'public' = 'sessio
   it(`${id}::axe_has_no_serious_or_critical_violations`, async () => {
     const { view } = await openAs(reader, id);
     await screen.findByRole('heading', { level: 1, name: label });
-    for (const fn of entry.functions) {
-      const scope = await sectionOf(id, fn);
-      if (panelsOf(spec[fn]).every((panel) => panel.kind !== 'list' && panel.kind !== 'setting')) continue;
-      await settled(scope);
-    }
+    for (const fn of entry.functions) await settled(await sectionOf(id, fn));
     const result = await axe.run(view.container, { rules: { 'color-contrast': { enabled: false } } });
     const blocking = result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical');
     expect(blocking.map((v) => v.id)).toEqual([]);
