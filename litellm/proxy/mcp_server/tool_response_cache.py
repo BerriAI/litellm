@@ -14,6 +14,7 @@ from litellm.caching.redis_cache import RedisCache
 from litellm.proxy.mcp_server.catalog import (
     _configuration_identity,  # pyright: ignore[reportPrivateUsage]  # shared MCP config identity
 )
+from litellm.proxy.mcp_server.tool_fallbacks import virtual_tool_call
 from litellm.types.mcp import MCPAuth
 
 if TYPE_CHECKING:
@@ -64,9 +65,26 @@ def _key(
     identity: Final = None if not private or auth is None else (auth.user_id or auth.api_key, auth.team_id, auth.org_id)
     if private and (identity is None or identity[0] is None):
         return None
+    virtual: Final = virtual_tool_call.get()
+    group: Final = (
+        virtual
+        if virtual is not None and virtual.server_id == server.server_id and virtual.candidate.tool == tool
+        else None
+    )
+    if group is not None and group.candidate.map_arguments(group.arguments) != arguments:
+        return None
     try:
         material: Final = json.dumps(
-            (server.server_id, _configuration_identity(server), tool, arguments, identity, credential),
+            (server.server_id, _configuration_identity(server), tool, arguments, identity, credential)
+            if group is None
+            else (
+                server.server_id,
+                (_configuration_identity(server), group.candidate.model_dump(mode="json")),
+                group.name,
+                group.arguments,
+                identity,
+                credential,
+            ),
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=False,

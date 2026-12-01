@@ -7631,16 +7631,20 @@ class ProxyConfig:
             global_agent_registry.load_agents_from_config(agent_config)
 
         mcp_servers_config: Final = config.get("mcp_servers", None)
-        if mcp_servers_config:
-            from litellm.proxy.mcp_server.mcp_server_manager import (
-                global_mcp_server_manager,
-            )
+        mcp_settings: Final = _GENERAL_SETTINGS_VIEW.validate_python(
+            config.get("litellm_settings") or {}  # pyright: ignore[reportUnknownMemberType]  # legacy config mapping
+        )
+        fallback_config: Final = mcp_settings.get("mcp_tool_fallbacks")
+        if mcp_servers_config or fallback_config is not None:
+            from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+            from litellm.proxy.mcp_server.tool_fallbacks import parse_tool_fallbacks
 
-            # Get mcp_aliases from litellm_settings if available
-            litellm_settings: Final = config.get("litellm_settings", {})
-            mcp_aliases: Final = litellm_settings.get("mcp_aliases", None)
-
-            await global_mcp_server_manager.load_servers_from_config(mcp_servers_config, mcp_aliases)
+            tool_fallbacks: Final = parse_tool_fallbacks(fallback_config)
+            if mcp_servers_config:
+                litellm_settings: Final = config.get("litellm_settings", {})
+                mcp_aliases: Final = litellm_settings.get("mcp_aliases", None)
+                await global_mcp_server_manager.load_servers_from_config(mcp_servers_config, mcp_aliases)
+            global_mcp_server_manager.tool_fallbacks = tool_fallbacks
 
         ## VECTOR STORES
         vector_store_registry_config: Final = config.get("vector_store_registry", None)

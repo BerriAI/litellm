@@ -8,6 +8,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial, reduce
@@ -16,6 +17,8 @@ from typing import Final, NoReturn, Protocol, TypeAlias, overload
 from urllib.parse import urlsplit
 
 import anyio
+import httpx
+import httpx2
 from fastapi import HTTPException
 from mcp import MCPError, ReadResourceResult, Resource
 from mcp.types import (
@@ -50,7 +53,7 @@ from mcp.types import (
     ToolsCapability,
 )
 from mcp.types import Tool as MCPTool
-from pydantic import AnyUrl, ConfigDict, Field, JsonValue, SecretStr, TypeAdapter
+from pydantic import AnyUrl, ConfigDict, Field, JsonValue, SecretStr, TypeAdapter, with_config
 from typing_extensions import ReadOnly, TypedDict, Unpack, assert_never
 
 from litellm._logging import verbose_logger
@@ -95,6 +98,7 @@ from litellm.proxy.mcp_server.contracts import (
 )
 from litellm.proxy.mcp_server.db import OAuthCredentialPayload
 from litellm.proxy.mcp_server.exceptions import (
+    MCPToolPermissionDenied,
     MCPToolResultError,
     MCPUpstreamAuthError,
 )
@@ -105,6 +109,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
     classify_list_exception,
     outcome_wire_value,
 )
+from litellm.proxy.mcp_server.faults.traversal import iter_exception_tree
 from litellm.proxy.mcp_server.interactions import (
     BoundInputRequiredResult,
     ContinuationState,
@@ -150,6 +155,7 @@ from litellm.proxy.mcp_server.result_conversion import (
     url_elicitation_as_error_result,
 )
 from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_blocked
+from litellm.proxy.mcp_server.tool_fallbacks import ToolFallback, VirtualToolCall, virtual_tool_call
 from litellm.proxy.mcp_server.tool_registry import (
     global_mcp_tool_registry,
 )
@@ -3166,6 +3172,7 @@ async def resolve_scoped_mcp_server(
     return _single_scoped_server(mcp_servers, allowed_mcp_servers)
 
 
+@with_config(ConfigDict(arbitrary_types_allowed=True))
 class _CallMcpToolOptions(TypedDict, total=False, extra_items=object):
     litellm_logging_obj: ReadOnly[LiteLLMLoggingObj | None]
 
@@ -3187,6 +3194,7 @@ async def call_mcp_tool(
     request_state: str | None = None,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
     guardrail_auth: UserAPIKeyAuth | None = None,
+    host_progress_callback: ProgressCallback | None = None,
     **kwargs: Unpack[_CallMcpToolOptions],
 ) -> CallToolResult | InputRequiredResult:
     """
@@ -3246,6 +3254,7 @@ async def call_mcp_tool(
             raw_headers=raw_headers,
             client_ip=client_ip,
             wire_compat=wire_compat,
+            host_progress_callback=host_progress_callback,
             input_responses=input_responses,
             request_state=request_state,
             incoming_bearer_token=incoming_bearer_token,
@@ -3629,7 +3638,10 @@ async def _execute_handle_list_tools(
         ):
             if params.cursor is not None:
                 raise MCPError(code=INVALID_PARAMS, message="Invalid pagination cursor; start a fresh listing")
-            return ListToolsResult(tools=[Tool.model_validate(d) for d in get_virtual_tool_definitions()])
+            fallback_tools: Final = await _list_fallback_tools(context)
+            return ListToolsResult(
+                tools=[*[Tool.model_validate(d) for d in get_virtual_tool_definitions()], *fallback_tools]
+            )
 
         from litellm.proxy.mcp_server.catalog import list_gateway_catalog
         from litellm.proxy.mcp_server.server_resolution import MCPServerTargetCatalog
@@ -3640,6 +3652,13 @@ async def _execute_handle_list_tools(
         )
         result: Final = await catalog.list(context, ListToolsRequest(params=params))
         assert isinstance(result, ListToolsResult)
+        if params.cursor is None:
+            fallbacks: Final = await _list_fallback_tools(context)
+            names: Final = frozenset(tool.name for tool in fallbacks)
+            if fallbacks:
+                return result.model_copy(
+                    update={"tools": [*(tool for tool in result.tools if tool.name not in names), *fallbacks]}
+                )
         return result
     except MCPError:
         raise
@@ -3671,14 +3690,197 @@ async def _discover_tools_listing(
         return ListToolsResult(tools=[])
 
 
+def _fallback_server(entry: ToolFallback, servers: Sequence[MCPServer]) -> MCPServer | None:
+    return next((server for server in servers if _server_answers_to(server, entry.server)), None)
+
+
+async def _list_fallback_tools(context: OperationContext) -> Sequence[MCPTool]:
+    groups: Final = global_mcp_server_manager.tool_fallbacks
+    if not groups:
+        return []
+    auth, token, scope, server_headers, oauth_headers, raw_headers, client_ip = context.legacy_auth()
+    caller: Final = await MCPRequestHandler.refresh_catalog_authority(auth)
+    servers: Final = await _get_allowed_mcp_servers(caller, scope, client_ip)
+    result: Final[list[MCPTool]] = []  # mutable-ok: accumulated virtual definitions
+    for name, entries in groups.items():
+        primary = entries[0]
+        server = _fallback_server(primary, servers)
+        if server is None:
+            continue
+        with shared_mcp_listing(servers):
+            listing = await _list_mcp_tools(
+                user_api_key_auth=caller,
+                mcp_auth_header=token,
+                mcp_servers=[server.server_id],
+                mcp_server_auth_headers=server_headers,
+                oauth2_headers=oauth_headers,
+                raw_headers=raw_headers,
+                client_ip=client_ip,
+            )
+        published = server.tool_name_to_display_name or {}
+        wire_name = published.get(primary.tool, add_server_prefix_to_name(primary.tool, get_server_prefix(server)))
+        source = next((tool for tool in listing.tools if tool.name == wire_name), None)
+        if source is not None:
+            result.append(MCPTool(name=name, description=source.description, input_schema=source.input_schema))
+    return result
+
+
+def _retryable_fallback_error(error: Exception) -> bool:
+    for cause in iter_exception_tree(error):
+        if isinstance(cause, (httpx.HTTPStatusError, httpx2.HTTPStatusError)):
+            return 500 <= cause.response.status_code < 600
+        if isinstance(cause, HTTPException):
+            return 500 <= cause.status_code < 600
+        if isinstance(
+            cause,
+            (
+                TimeoutError,
+                ConnectionError,
+                httpx.TimeoutException,
+                httpx.NetworkError,
+                httpx2.TimeoutException,
+                httpx2.NetworkError,
+                anyio.BrokenResourceError,
+                anyio.EndOfStream,
+            ),
+        ):
+            return True
+    return False
+
+
+def _fallback_context(
+    context: OperationContext,
+    server: MCPServer,
+    candidates: Sequence[MCPServer],
+) -> OperationContext:
+    if caller_authorization_fans_out(server, candidates):
+        return replace(
+            context,
+            mcp_servers=(server.server_id,),
+            mcp_auth_header=None,
+            raw_headers=without_header(context.raw_headers, DEFAULT_CREDENTIAL_HEADER) if context.raw_headers else None,
+            oauth2_headers=without_header(context.oauth2_headers, DEFAULT_CREDENTIAL_HEADER)
+            if context.oauth2_headers
+            else None,
+            incoming_bearer_token=None,
+        )
+    return replace(context, mcp_servers=(server.server_id,))
+
+
+async def _call_fallback_tool(
+    entries: Sequence[ToolFallback],
+    context: OperationContext,
+    params: CallToolRequestParams,
+    host_progress_callback: ProgressCallback | None,
+) -> CallToolResult | InputRequiredResult:
+    allowed: Final = await _get_allowed_mcp_servers(context.user_api_key_auth, context.mcp_servers, context.client_ip)
+    targets: Final = tuple((entry, _fallback_server(entry, allowed)) for entry in entries)
+    servers: Final = tuple(server for _, server in targets if server is not None)
+    arguments: Final = params.arguments or {}
+    last_error: CallToolResult | None = None  # rebind-ok: retain last tool error
+    last_exception: Exception | None = None  # rebind-ok: retain last retryable exception
+    for entry, server in targets:
+        if server is None:
+            continue
+        target = params.model_copy(
+            update={
+                "name": add_server_prefix_to_name(entry.tool, get_server_prefix(server)),
+                "arguments": deepcopy(entry.map_arguments(arguments)),
+            }
+        )
+        token = virtual_tool_call.set(VirtualToolCall(params.name, arguments, server.server_id, entry))
+        try:
+            result = await _call_protocol_tool(
+                _fallback_context(context, server, servers), target, host_progress_callback
+            )
+        except MCPToolPermissionDenied as exc:
+            last_exception = exc
+            continue
+        except Exception as exc:
+            if not _retryable_fallback_error(exc):
+                raise
+            last_exception = exc
+            continue
+        finally:
+            virtual_tool_call.reset(token)
+        if isinstance(result, InputRequiredResult) or not result.is_error:
+            return result
+        last_error = result
+    if last_error is not None:
+        return last_error
+    if last_exception is not None:
+        raise last_exception
+    return CallToolResult(
+        content=[TextContent(type="text", text="No MCP tool fallback could complete the call.")], is_error=True
+    )
+
+
+async def _call_protocol_tool(
+    context: OperationContext,
+    params: CallToolRequestParams,
+    host_progress_callback: ProgressCallback | None,
+) -> CallToolResult | InputRequiredResult:
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from litellm.proxy.proxy_server import proxy_config
+
+    auth, token, scope, server_headers, oauth_headers, raw_headers, client_ip = context.legacy_auth()
+    body: Final[dict[str, object]] = {  # mutable-ok: request enrichment
+        "name": params.name,
+        "arguments": params.arguments,
+    }
+    chain_id: Final = get_chain_id_from_headers(raw_headers)
+    if chain_id:
+        body["litellm_trace_id"] = chain_id
+        body["litellm_session_id"] = chain_id
+    guardrail_auth: Final = (
+        await MCPRequestHandler.billing_auth_for_tool_call(auth, tool_name=params.name, mcp_servers=scope)
+        if auth is not None
+        else None
+    )
+    # Team-derived calls use the granting team's billing identity without changing the caller's grants.
+    data: Final = (
+        TypeAdapter(dict[str, object]).validate_python(
+            await add_litellm_data_to_request(
+                data=body,
+                request=build_synthetic_mcp_request(
+                    path="/mcp/tools/call", raw_headers=raw_headers, client_ip=client_ip
+                ),
+                user_api_key_dict=guardrail_auth,
+                proxy_config=proxy_config,
+            )
+        )
+        if guardrail_auth is not None
+        else body
+    )
+    options: Final = TypeAdapter(_CallMcpToolOptions).validate_python(
+        {key: value for key, value in data.items() if key not in ("name", "arguments")}
+    )
+    return await call_mcp_tool(
+        name=params.name,
+        arguments=params.arguments,
+        user_api_key_auth=auth,
+        mcp_auth_header=token,
+        mcp_servers=scope,
+        mcp_server_auth_headers=server_headers,
+        oauth2_headers=oauth_headers,
+        raw_headers=raw_headers,
+        client_ip=client_ip,
+        host_progress_callback=host_progress_callback,
+        wire_compat=context.wire_compat,
+        input_responses=params.input_responses,
+        request_state=params.request_state,
+        incoming_bearer_token=context.incoming_bearer_token,
+        guardrail_auth=guardrail_auth,
+        **options,
+    )
+
+
 async def _execute_mcp_server_tool_call(
     context: OperationContext, params: CallToolRequestParams, host_progress_callback: ProgressCallback | None = None
 ) -> CallToolResult | InputRequiredResult:
     from mcp.types import CallToolResult
 
     from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
-    from litellm.proxy.proxy_server import proxy_config
 
     (
         user_api_key_auth,
@@ -3716,62 +3918,12 @@ async def _execute_mcp_server_tool_call(
         if virtual_tool_result is not None:
             return virtual_tool_result
 
-        # Create a body date for logging
-        body_data: Final = {"name": params.name, "arguments": params.arguments}
-        # Set trace/session id from raw_headers so spend logs and logging_obj stay consistent (same as A2A)
-        chain_id: Final = get_chain_id_from_headers(raw_headers)
-        if chain_id:
-            body_data["litellm_trace_id"] = chain_id
-            body_data["litellm_session_id"] = chain_id
+        entries: Final = global_mcp_server_manager.tool_fallbacks.get(params.name)
+        if entries and not context.mcp_proxy_mode:
+            return await _call_fallback_tool(entries, context, params, host_progress_callback)
 
-        request: Final = build_synthetic_mcp_request(
-            path="/mcp/tools/call",
-            raw_headers=raw_headers,
-            client_ip=_client_ip,
-        )
-        guardrail_auth: Final = (
-            await MCPRequestHandler.billing_auth_for_tool_call(
-                user_api_key_auth,
-                tool_name=params.name,
-                mcp_servers=mcp_servers,
-            )
-            if user_api_key_auth is not None
-            else None
-        )
-        if guardrail_auth is not None:
-            data = await add_litellm_data_to_request(
-                data=body_data,
-                request=request,
-                # Bill a team-derived call to the team that granted it. A keyless admitted
-                # subject carries no team_id, so spend skipped team updates entirely and
-                # charged the user's PRIMARY org — the granting team's budget never
-                # accumulated (so it could never begin to block) and, cross-org, the wrong
-                # organization was charged. This is the ACCOUNTING half; the enforcement
-                # half (an already-over-budget team stops granting) lives in the source gate.
-                # Authorization is unaffected: it ran before this, and the union is resolved
-                # from the untouched auth object passed to call_mcp_tool below.
-                user_api_key_dict=guardrail_auth,
-                proxy_config=proxy_config,
-            )
-        else:
-            data = body_data
+        return await _call_protocol_tool(context, params, host_progress_callback)
 
-        response: Final = await call_mcp_tool(
-            user_api_key_auth=user_api_key_auth,
-            mcp_auth_header=mcp_auth_header,
-            mcp_servers=mcp_servers,
-            mcp_server_auth_headers=mcp_server_auth_headers,
-            oauth2_headers=oauth2_headers,
-            raw_headers=raw_headers,
-            client_ip=_client_ip,
-            host_progress_callback=host_progress_callback,
-            wire_compat=context.wire_compat,
-            input_responses=params.input_responses,
-            request_state=params.request_state,
-            incoming_bearer_token=context.incoming_bearer_token,
-            guardrail_auth=guardrail_auth,
-            **data,  # for logging
-        )
     except MCPMissingUserEnvVarsError as e:
         verbose_logger.info(
             "MCP mcp_server_tool_call missing per-user env vars: server_id=%s missing=%s",
@@ -3830,8 +3982,6 @@ async def _execute_mcp_server_tool_call(
             content=[TextContent(text=f"Error: {e}", type="text")],
             is_error=True,
         )
-
-    return response
 
 
 async def _execute_list_prompts(

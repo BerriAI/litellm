@@ -27,6 +27,11 @@ class MCPServerURLCredentialsError(HTTPException):
         )
 
 
+class MCPToolPermissionDenied(HTTPException):
+    def __init__(self, detail: object) -> None:
+        super().__init__(status_code=403, detail=detail)
+
+
 class MCPUpstreamAuthError(Exception):
     """Raised when an upstream MCP server returns an authentication failure
     (typically HTTP 401) and the gateway should surface it transparently to

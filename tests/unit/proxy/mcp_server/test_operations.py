@@ -10,6 +10,8 @@ import httpx2
 import pytest
 from mcp.server.context import ServerRequestContext
 from mcp.types import (
+    CallToolRequestParams,
+    CallToolResult,
     GetPromptRequest,
     GetPromptRequestParams,
     GetPromptResult,
@@ -17,6 +19,7 @@ from mcp.types import (
     JSONRPCRequest,
     ListToolsResult,
     ReadResourceResult,
+    TextContent,
     TextResourceContents,
 )
 from mcp.types import Tool as MCPTool
@@ -42,12 +45,54 @@ from litellm.proxy.mcp_server.mcp_server_manager import (
     MCPServerManager,
 )
 from litellm.proxy.mcp_server.operations import GatewayOperations, prepare_context
+from litellm.proxy.mcp_server.tool_fallbacks import ToolFallback
 from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPResourceURIMatch, MCPServer
 from tests._support.clock_loops import AutojumpClockLoop
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "retryable"),
+    [
+        (MCPServerManagerHTTPException(status_code=400), False),
+        (MCPServerManagerHTTPException(status_code=403), False),
+        (MCPServerManagerHTTPException(status_code=500), True),
+        (TimeoutError(), True),
+        (ConnectionError(), True),
+    ],
+)
+async def test_fallback_advances_after_transient_errors_only(
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    retryable: bool,
+) -> None:
+    primary: Final = MCPServer(server_id="first", name="first", transport=MCPTransport.http)
+    backup: Final = MCPServer(server_id="second", name="second", transport=MCPTransport.http)
+    success: Final = CallToolResult(content=[TextContent(type="text", text="backup")])
+    attempts: Final = AsyncMock(side_effect=[error, success])
+    monkeypatch.setattr(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[primary, backup]))
+    monkeypatch.setattr(operations, "_call_protocol_tool", attempts)
+    context: Final = operations.OperationContext(None)
+    params: Final = CallToolRequestParams(name="search", arguments={"query": "MCP"})
+    entries: Final = (
+        ToolFallback(server="first", tool="search"),
+        ToolFallback(server="second", tool="find", arg_map={}),
+    )
+    if not retryable:
+        with pytest.raises(type(error)) as failure:
+            await operations._call_fallback_tool(entries, context, params, None)
+        assert failure.value is error
+        assert attempts.await_count == 1
+    else:
+        assert await operations._call_fallback_tool(entries, context, params, None) is success
+        assert [(call.args[0].mcp_servers, call.args[1].arguments) for call in attempts.await_args_list] == [
+            (("first",), {"query": "MCP"}),
+            (("second",), {}),
+        ]
 
 
 class _CatalogHookCapture(CustomLogger):

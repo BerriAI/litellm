@@ -113,6 +113,7 @@ from litellm.proxy.mcp_server.elicitation_handler import (
 )
 from litellm.proxy.mcp_server.exceptions import (
     MCPServerListError,
+    MCPToolPermissionDenied,
     MCPUpstreamAuthError,
 )
 from litellm.proxy.mcp_server.faults.list_outcomes import (
@@ -189,6 +190,7 @@ from litellm.proxy.mcp_server.tool_catalog_guard import (
 from litellm.proxy.mcp_server.tool_catalog_guard import (
     record_mcp_guardrail_evaluations as _record_mcp_guardrail_evaluations,
 )
+from litellm.proxy.mcp_server.tool_fallbacks import ToolFallback
 from litellm.proxy.mcp_server.tool_response_cache import cache_enabled, cached_tool_response
 from litellm.proxy.mcp_server.upstream import (
     passthrough_token_from_mcp_auth_header,
@@ -2215,6 +2217,7 @@ class MCPServerManager:
         discovery_clock: Callable[[], float] = time.monotonic,
         upstream_transport: httpx2.AsyncBaseTransport | None = None,
     ):
+        self.tool_fallbacks: Mapping[str, tuple[ToolFallback, ...]] = MappingProxyType({})
         self._per_user_oauth_token_store = per_user_oauth_token_store or LazyPerUserOAuthTokenStore(
             self.get_mcp_server_by_id
         )
@@ -6365,8 +6368,7 @@ class MCPServerManager:
         )
 
         if not is_allowed:
-            raise HTTPException(
-                status_code=403,
+            raise MCPToolPermissionDenied(
                 detail={
                     "error": f"Tool '{tool_name}' is not allowed for your key/team on server '{server.name}'. Contact proxy admin for access."
                 },
@@ -6521,16 +6523,14 @@ class MCPServerManager:
         """
         ## check if the tool is allowed or banned for the given server
         if not self.check_allowed_or_banned_tools(name, server):
-            raise HTTPException(
-                status_code=403,
+            raise MCPToolPermissionDenied(
                 detail={
                     "error": f"Tool {name} is not allowed for server {server.name}. Contact proxy admin to allow this tool."
                 },
             )
 
         if server.pinned_tools and match_known_tool_name(name, server, server.pinned_tools) is None:
-            raise HTTPException(
-                status_code=403,
+            raise MCPToolPermissionDenied(
                 detail={
                     "error": f"Tool {name} is not in the pinned tool list for server {server.name}. "
                     "Contact proxy admin to re-pin this server."
