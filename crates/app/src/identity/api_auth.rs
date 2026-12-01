@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -98,6 +99,22 @@ pub trait ApiAuthentication: Send + Sync {
         _ctx: &RequestContext,
     ) -> impl Future<Output = Result<McpAuthenticated, AuthError>> + Send {
         async { Err(AuthError::Unauthenticated) }
+    }
+
+    /// `Throttled` while the source IP is marked by the failure throttle. An implementation
+    /// without a failure throttle never refuses.
+    fn check_ip_refused(&self, _ip: IpAddr) -> impl Future<Output = Result<(), AuthError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Counts one refused credential against the source IP; the same counter a refused bearer
+    /// token feeds.
+    fn count_ip_failure(
+        &self,
+        _ip: IpAddr,
+        _reason: &'static str,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
     }
 }
 
@@ -529,6 +546,14 @@ impl<
             client_id: granted.client_id,
         })
     }
+
+    async fn check_ip_refused(&self, ip: IpAddr) -> Result<(), AuthError> {
+        self.keys.check_ip_refused(ip).await
+    }
+
+    async fn count_ip_failure(&self, ip: IpAddr, reason: &'static str) {
+        self.keys.count_ip_failure(ip, reason).await;
+    }
 }
 
 /// One authenticator, shared by the inference pipeline and the management API.
@@ -563,6 +588,18 @@ impl<A: ApiAuthentication> ApiAuthentication for Arc<A> {
         ctx: &RequestContext,
     ) -> impl Future<Output = Result<McpAuthenticated, AuthError>> + Send {
         (**self).authenticate_granted_mcp(granted, ctx)
+    }
+
+    fn check_ip_refused(&self, ip: IpAddr) -> impl Future<Output = Result<(), AuthError>> + Send {
+        (**self).check_ip_refused(ip)
+    }
+
+    fn count_ip_failure(
+        &self,
+        ip: IpAddr,
+        reason: &'static str,
+    ) -> impl Future<Output = ()> + Send {
+        (**self).count_ip_failure(ip, reason)
     }
 }
 
