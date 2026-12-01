@@ -599,16 +599,16 @@ def covered_guardrail_actions(
     before: Sequence[GuardrailMetricSnapshot],
     current: Sequence[Mapping[str, object]],
 ) -> tuple[tuple[str, str], ...]:
-    kept: Final = Counter(
-        spend_log_guardrail_actions(payload)
-    )  # mutable-ok: each translated occurrence consumes one row evaluation
+    kept: Final = Counter(spend_log_guardrail_actions(payload))
     original_actions: Final = {id(entry): action for entry, action in before}
-    replaced: tuple[tuple[str, str], ...] = ()
+    replaced: Final[list[tuple[str, str]]] = []  # mutable-ok: collect matched occurrences in one pass
     for entry, action in guardrail_metric_snapshots(current):
         original = original_actions.get(id(entry))
-        if original is not None and original != action and original[1] == action[1] and kept[action] > 0:
+        if original is None or original == action:
+            continue
+        if original[1] == action[1] and kept[action] > 0:
             kept[action] -= 1
-            replaced += (original,)
+            replaced.append(original)
     return (*kept.elements(), *replaced)
 
 
