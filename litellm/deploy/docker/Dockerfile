@@ -195,7 +195,7 @@ RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no
 RUN uv pip install --python /app/.venv/bin/python --no-deps /wheels/litellm_proxy-*.whl
 
 FROM builder-source AS builder-app-fips
-ENV AWS_LC_FIPS_SYS_CC=clang
+ENV AWS_LC_FIPS_SYS_CC=clang AWS_LC_FIPS_SYS_CXX=clang++
 ARG MATURIN_PEP517_ARGS="--features fips"
 RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no-editable \
     --no-install-package cryptography --no-install-package grpcio --no-install-package psycopg-binary \

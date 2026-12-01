@@ -474,9 +474,10 @@ mod tests {
 MC4CAQAwBQYDK2VwBCIEIPZi/sVwfl31RuldRWGBkxFUm0MRR4zS/AbJfSTz5gOw
 -----END PRIVATE KEY-----";
     const OPENSSL_HMAC_WITH_SHA1_KEY: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
-MIGNMEkGCSqGSIb3DQEFDTA8MBsGCSqGSIb3DQEFDDAOBAgDuXPNju0QywICCAAw
-HQYJYIZIAWUDBAEqBBA8MVTinGPVUQDLB4P3mZuRBEB/tXUkOHEL20ANYfQoI+P0
-CCHipAQfdXEEZS/iF+yOZZivchKhFk93s8NXqb1XEq6w/PboxfF3V+QKwSHajMYL
+MIGVMFEGCSqGSIb3DQEFDTBEMCMGCSqGSIb3DQEFDDAWBBCRvGF1153XINGkL/wD
+EgY4AgIIADAdBglghkgBZQMEASoEEH9vndpePllOy6PJUhCMlAUEQLdZnvnhiZuO
+sLWSue44qzZw+jyxQrpO9O8SISliRoKVOjdLkXgrHZl5wtIPiMXhoT8MRinzg6cd
+y63XfYzSYy8=
 -----END ENCRYPTED PRIVATE KEY-----";
     const OPENSSL_PBE_SHA1_3DES_KEY: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
 MFgwHAYKKoZIhvcNAQwBAzAOBAiCCdCCvCTnsAICCAAEOMVv1UPE3cHvyeVvhGCd
@@ -492,9 +493,17 @@ MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
     }
 
     fn pbkdf2(prf: pbes2::Pbkdf2Prf) -> pbes2::Kdf<'static> {
+        pbkdf2_with(SALT, 1000, prf)
+    }
+
+    fn pbkdf2_with(
+        salt: &'static [u8],
+        iteration_count: u32,
+        prf: pbes2::Pbkdf2Prf,
+    ) -> pbes2::Kdf<'static> {
         pbes2::Pbkdf2Params {
-            salt: SALT,
-            iteration_count: 1000,
+            salt,
+            iteration_count,
             key_length: None,
             prf,
         }
@@ -512,8 +521,16 @@ MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
         kdf: pbes2::Kdf<'static>,
         encryption: pbes2::EncryptionScheme<'static>,
     ) -> Vec<u8> {
+        encrypted_with(kdf, encryption, KEY_PASSWORD)
+    }
+
+    fn encrypted_with(
+        kdf: pbes2::Kdf<'static>,
+        encryption: pbes2::EncryptionScheme<'static>,
+        password: &str,
+    ) -> Vec<u8> {
         let params = pbes2::Parameters { kdf, encryption };
-        let encrypted_data = params.encrypt(KEY_PASSWORD, &key_der()).unwrap();
+        let encrypted_data = params.encrypt(password, &key_der()).unwrap();
         EncryptedPrivateKeyInfo {
             encryption_algorithm: params.into(),
             encrypted_data: &encrypted_data,
@@ -610,6 +627,54 @@ MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
         );
         #[cfg(not(feature = "fips"))]
         assert_eq!(result.unwrap().as_bytes(), key_der());
+    }
+
+    #[rstest]
+    #[case::salt_below_16_bytes(&SALT[..15], 1000, KEY_PASSWORD)]
+    #[case::iterations_below_1000(SALT, 999, KEY_PASSWORD)]
+    #[case::ssl_password_below_14_bytes(SALT, 1000, "13-byte-pass!")]
+    fn a_pbkdf2_key_below_the_fips_minimums_decrypts_only_in_the_default_build(
+        #[case] salt: &'static [u8],
+        #[case] iteration_count: u32,
+        #[case] password: &str,
+    ) {
+        let key = encrypted_with(
+            pbkdf2_with(salt, iteration_count, pbes2::Pbkdf2Prf::HmacWithSha256),
+            pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+            password,
+        );
+
+        let result = decrypt(&key, password);
+
+        #[cfg(feature = "fips")]
+        assert!(
+            matches!(&result, Err(error @ KeyError::WeakPbkdf2) if error.to_string().contains("openssl pkcs8 -topk8")),
+            "{result:?}"
+        );
+        #[cfg(not(feature = "fips"))]
+        assert_eq!(result.unwrap().as_bytes(), key_der());
+    }
+
+    #[rstest]
+    fn a_pbkdf2_key_at_the_fips_minimums_decrypts() {
+        let password = "14-byte-pass!!";
+        let key = encrypted_with(
+            pbkdf2_with(&SALT[..16], 1000, pbes2::Pbkdf2Prf::HmacWithSha256),
+            pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+            password,
+        );
+
+        assert_eq!(decrypted(&key, password), Ok(key_der()));
+    }
+
+    #[rstest]
+    fn an_ssl_password_with_a_nul_byte_is_refused() {
+        let key = encrypted(
+            pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha256),
+            pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+        );
+
+        assert!(decrypt(&key, "redis-client-key\0password").is_err());
     }
 
     #[rstest]

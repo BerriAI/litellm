@@ -47,6 +47,11 @@ pub enum KeyError {
     TripleDes,
     #[cfg(feature = "fips")]
     #[error(
+        "the key's PBKDF2 settings are below what the FIPS build allows: it needs a salt of at least 16 bytes, at least 1000 iterations and an ssl_password of at least 14 bytes. Re-encrypt it with OpenSSL 3.2 or newer, whose salt is 16 bytes: `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256`"
+    )]
+    WeakPbkdf2,
+    #[cfg(feature = "fips")]
+    #[error(
         "ssl_password does not decrypt the key, or the FIPS module does not read its encryption scheme (AWS-LC: {0}). Keys encrypted with PBKDF2-HMAC-SHA256 and AES-256-CBC are read: `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256`"
     )]
     FipsDecrypt(String),
