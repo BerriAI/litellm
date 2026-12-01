@@ -83,6 +83,7 @@ from litellm.a2a_protocol.card_resolver import (
     resolve_a2a_protocol_version,
 )
 from litellm.a2a_protocol.exception_mapping_utils import (
+    A2A_UNREADABLE_V1_REPLY,
     handle_a2a_localhost_retry,
     map_a2a_exception,
 )
@@ -295,11 +296,35 @@ def _to_core_send_message_request(request: "SendMessageRequest") -> "CoreSendMes
     return conversions.to_core_send_message_request(request)
 
 
+def _is_unreadable_as_v1(event: "CoreStreamResponse") -> bool:
+    from a2a.types import Role, TaskState
+
+    match event.WhichOneof("payload"):
+        case "task":
+            return event.task.status.state == TaskState.TASK_STATE_UNSPECIFIED
+        case "status_update":
+            return event.status_update.status.state == TaskState.TASK_STATE_UNSPECIFIED
+        case "message":
+            return event.message.role == Role.ROLE_UNSPECIFIED
+        case "artifact_update":
+            return False
+        case _:
+            return True
+
+
+def _speaks_v1(a2a_client: "A2AClientType") -> bool:
+    return not type(getattr(a2a_client, "_transport", None)).__module__.startswith("a2a.compat.")
+
+
 def _to_compat_stream_response(
-    event: "CoreStreamResponse", request_id: str | int
+    event: "CoreStreamResponse", request_id: str | int, *, speaks_v1: bool
 ) -> "SendStreamingMessageSuccessResponse":
     from a2a.compat.v0_3 import conversions
 
+    # a2a-sdk>=1.3 drops unknown v1 fields and enum values, so a 0.3-dialect reply arrives with no state or role.
+    # The 0.3 transport maps the legitimate 0.3 state "unknown" to the same value, so only v1 replies are checked.
+    if speaks_v1 and _is_unreadable_as_v1(event):
+        raise ValueError(A2A_UNREADABLE_V1_REPLY)
     return conversions.to_compat_stream_response(event, request_id=request_id)
 
 
@@ -317,7 +342,9 @@ async def _send_message(a2a_client: "A2AClientType", request: "SendMessageReques
     if last_event is None:
         raise RuntimeError("A2A send_message failed: no response received from agent.")
 
-    stream_compat: Final = _to_compat_stream_response(last_event, request_id=request.id)
+    stream_compat: Final = _to_compat_stream_response(
+        last_event, request_id=request.id, speaks_v1=_speaks_v1(a2a_client)
+    )
     result: Final = stream_compat.result
     if not isinstance(result, (Message, Task)):
         raise RuntimeError(
@@ -385,8 +412,9 @@ async def _stream_messages(
     pb_request: Final[CoreSendMessageRequest] = require_attributes(
         _a2a_conversions, _StreamingRequestConverter, "to_core_send_message_request"
     ).to_core_send_message_request(request)
+    speaks_v1: Final = _speaks_v1(a2a_client)
     async for event in a2a_client.send_message(pb_request, context=_get_a2a_call_context(a2a_client)):
-        compat_chunk = _to_compat_stream_response(event, request_id=request.id)
+        compat_chunk = _to_compat_stream_response(event, request_id=request.id, speaks_v1=speaks_v1)
         yield SendStreamingMessageResponse(root=compat_chunk)
 
 

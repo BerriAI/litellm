@@ -28,6 +28,12 @@ _A2A_KIND_DIALECT_HINT: Final = (
     " (the agent replied in the A2A 0.3 dialect while its card declares 1.0; "
     'set litellm_params.a2a_protocol_version: "0.3" on this agent)'
 )
+A2A_UNREADABLE_V1_REPLY: Final = "A2A agent reply has no task state or message role that A2A 1.0 defines"
+_A2A_KIND_DIALECT_ERRORS: Final = (
+    'has no field named "kind"',
+    "Response has neither task nor message",
+    A2A_UNREADABLE_V1_REPLY,
+)
 
 
 try:
@@ -159,7 +165,11 @@ def map_a2a_exception(
 
     # Default: wrap in generic A2AError
     raise A2AError(
-        message=error_str + _A2A_KIND_DIALECT_HINT if 'has no field named "kind"' in error_str else error_str,
+        message=(
+            error_str + _A2A_KIND_DIALECT_HINT
+            if any(marker in error_str for marker in _A2A_KIND_DIALECT_ERRORS)
+            else error_str
+        ),
         model=model,
     )
 

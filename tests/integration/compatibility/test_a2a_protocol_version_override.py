@@ -1,7 +1,7 @@
 """Per-agent ``litellm_params.a2a_protocol_version`` pins the A2A transport the proxy speaks to the agent.
 
 langgraph-api 0.15 serves cards declaring ``JSONRPC``/``1.0`` while answering in the 0.3 ``kind`` dialect, so
-a2a-sdk picks its strict v1 transport and rejects every reply. Pinning "0.3" routes the SDK onto its v0.3
+a2a-sdk picks its v1 transport, which cannot read any reply. Pinning "0.3" routes the SDK onto its v0.3
 compat transport; pinning "1.0" keeps v1 even where the mis-cased-binding fingerprint would downgrade.
 Every cell asserts the caller's response, the exact request the scripted agent received, and Postgres.
 """
@@ -19,7 +19,7 @@ from integration._support.database import read_rows
 from integration._support.ports import allocate_port
 from integration.compatibility._a2a_peers import (
     HINT,
-    KIND_ERROR,
+    DIALECT_ERROR,
     legacy_send,
     peer,
     posts,
@@ -79,11 +79,11 @@ def _send_ok(gateway: Gateway, identity: str, marker: str, path: str = "/a2a/{id
     return body
 
 
-def _send_kind_error(gateway: Gateway, identity: str, marker: str) -> str:
+def _send_dialect_error(gateway: Gateway, identity: str, marker: str) -> str:
     response: Final = gateway.request("POST", f"/a2a/{identity}", legacy_send(marker))
     assert response.status_code == 500, response.text
     message: Final = str(response.json()["error"]["message"])
-    assert KIND_ERROR in message, response.text
+    assert DIALECT_ERROR in message, response.text
     return message
 
 
@@ -225,7 +225,7 @@ def test_override_rewrites_only_canonical_interfaces(gateway: Gateway) -> None:
 def test_override_added_and_removed_by_patch_takes_effect_on_both_workers(gateway: Gateway) -> None:
     with peer("lgpatch", "langgraph") as agent, gateway.scenario() as scenario:
         identity: Final = register(gateway, scenario.cleanups.callback, agent.marker, agent.url, None)
-        assert HINT in _send_kind_error(gateway, identity, agent.marker + "-before")
+        assert HINT in _send_dialect_error(gateway, identity, agent.marker + "-before")
         before: Final = posts(agent.wire)  # type: ignore[arg-type]
         assert [item["method"] for item in before] == ["SendMessage"], before
 
@@ -253,7 +253,7 @@ def test_override_added_and_removed_by_patch_takes_effect_on_both_workers(gatewa
         assert response.status_code == 200, response.text
         _assert_legacy_wire(posts(agent.wire), agent.marker)  # type: ignore[arg-type]
         settle({}, 500)
-        assert HINT in _send_kind_error(gateway, identity, agent.marker + "-after")
+        assert HINT in _send_dialect_error(gateway, identity, agent.marker + "-after")
 
 
 def test_repeated_pinned_sends_log_one_row_each(gateway: Gateway) -> None:

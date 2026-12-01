@@ -10,7 +10,7 @@ from integration._support.client import Gateway, eventually
 from integration._support.database import read_rows
 from integration.compatibility._a2a_peers import (
     HINT,
-    KIND_ERROR,
+    DIALECT_ERROR,
     legacy_send,
     peer,
     posts,
@@ -43,7 +43,7 @@ def test_unpinned_langgraph_agent_error_names_the_setting(gateway: Gateway, meth
             assert len(frames) == 1, response.text
             error = frames[0]["error"]
         assert error["code"] == -32603, response.text  # type: ignore[index]
-        assert KIND_ERROR in error["message"] and error["message"].endswith(HINT), response.text  # type: ignore[index]
+        assert DIALECT_ERROR in error["message"] and error["message"].endswith(HINT), response.text  # type: ignore[index]
         sent: Final = posts(agent.wire)  # type: ignore[arg-type]
         expected_method: Final = "SendMessage" if method == "message/send" else "SendStreamingMessage"
         assert [item["method"] for item in sent] == [expected_method], sent
@@ -65,7 +65,7 @@ def test_invalid_protocol_version_is_ignored(gateway: Gateway, value: JsonValue)
         response: Final = gateway.request("POST", f"/a2a/{identity}", legacy_send(agent.marker))
         assert response.status_code == 500, response.text
         message: Final = response.json()["error"]["message"]
-        assert KIND_ERROR in message and message.endswith(HINT), response.text
+        assert DIALECT_ERROR in message and message.endswith(HINT), response.text
         assert [item["method"] for item in posts(agent.wire)] == ["SendMessage"]  # type: ignore[arg-type]
         _neighbour_answers(gateway, pinned, neighbour.marker)
         assert [item["method"] for item in posts(neighbour.wire)] == ["message/send"]  # type: ignore[arg-type]
@@ -110,7 +110,7 @@ def test_pinned_agent_upstream_failures_reach_caller_without_hint(
         body: Final = response.json()
         assert body["id"] == agent.marker and "result" not in body, response.text
         message: Final = str(body["error"]["message"])
-        assert HINT not in message and KIND_ERROR not in message, response.text
+        assert HINT not in message and DIALECT_ERROR not in message, response.text
         if "error" in fields:
             assert "scripted agent failure" in message, response.text
         else:
