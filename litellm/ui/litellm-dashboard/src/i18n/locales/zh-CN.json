@@ -15860,7 +15860,7 @@
         "mcpServerActivity": "MCP 服务器活动",
         "endpointActivity": "端点活动",
         "errors": "错误",
-        "providerCostReconciliation": "提供商成本对账"
+        "providerCostReconciliation": "提供商成本对账 (Beta)"
       },
       "exportData": "导出数据",
       "gatewayByEndpoint": {
