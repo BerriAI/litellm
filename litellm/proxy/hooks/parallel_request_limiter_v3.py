@@ -2370,7 +2370,7 @@ async def run_scoped(
     )
 
     inputs: Final = await scoped_inputs(limiter, user_api_key_dict, data, call_type, lookups=lookups)
-    reply: Final = await limiter.native_companion.scoped(
+    reply: Final = await limiter.native_companion.run_scoped(
         {**inputs, "selection": selection, "action": action},
         state=state,
         request=pre_call_request()

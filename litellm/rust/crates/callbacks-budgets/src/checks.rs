@@ -154,7 +154,11 @@ fn current(spend: PyNumber, max_budget: PyNumber, label: &str) -> String {
 }
 
 fn window(spend: PyNumber, max_budget: PyNumber) -> String {
-    format!("Spend=${}, Limit=${}", spend.fixed(4), max_budget.fixed(2))
+    format!(
+        "Spend=${}, Limit=${}",
+        spend.format_fixed(4),
+        max_budget.format_fixed(2)
+    )
 }
 
 fn at_or_over(spend: PyNumber, max_budget: PyNumber) -> bool {

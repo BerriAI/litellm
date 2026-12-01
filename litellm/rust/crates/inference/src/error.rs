@@ -104,7 +104,7 @@ impl Error {
     pub fn as_declined(&self) -> Option<&Decline> {
         match self {
             Self::Declined(decline) => Some(decline),
-            Self::Llm(error) => error.declined(),
+            Self::Llm(error) => error.as_declined(),
             Self::InvalidProvider(_)
             | Self::UnresolvedProvider { .. }
             | Self::Auth(_)
@@ -132,7 +132,7 @@ impl Error {
 
     pub fn may_have_reached_provider(&self) -> bool {
         match self {
-            Self::Llm(error) => error.dispatched(),
+            Self::Llm(error) => error.may_have_reached_provider(),
             Self::Http(error) => error.may_have_reached_provider(),
             Self::Host(_) | Self::Transport(_) | Self::PostCallHook(_) => true,
             Self::InvalidProvider(_)

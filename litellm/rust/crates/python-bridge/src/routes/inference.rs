@@ -40,7 +40,7 @@ impl InferenceHost {
         Self { view, module }
     }
 
-    pub fn project(
+    pub fn project_call(
         &mut self,
         py: Python<'_>,
         arguments: &Bound<'_, PyDict>,

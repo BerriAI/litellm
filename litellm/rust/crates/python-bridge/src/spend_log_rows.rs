@@ -33,7 +33,7 @@ impl RustSpendLogRowBuilder {
         token_redactor: PyRef<'_, PyTokenRedactor>,
         #[pyo3(from_py_with = from_py_argument)] config: RowConfig,
     ) -> Self {
-        Self(SpendLogRowBuilder::new(config, token_redactor.shared()))
+        Self(SpendLogRowBuilder::new(config, token_redactor.redactor()))
     }
 
     /// The row for one request, from the glue's input JSON (UTF-8 bytes), as a dict whose

@@ -364,7 +364,9 @@ async fn routed_or_ended<H: Host, O>(
             ..
         } => no_deployments(gateway, model).await.into(),
         CallError { error, .. } => {
-            let refused_on = error.refused().map(|refused| refused.deployment_id.clone());
+            let refused_on = error
+                .as_refused()
+                .map(|refused| refused.deployment_id.clone());
             Ended {
                 routing: refused_on.as_deref().map(Routing::failed_on),
                 raised_on: refused_on,

@@ -187,7 +187,10 @@ fn deployment(entries: &CallState) -> Option<&litellm_router_core::Deployment> {
 /// The provider the served deployment was called through, as Python's `custom_llm_provider`
 /// names it.
 fn provider(entries: &CallState) -> Option<String> {
-    deployment(entries)?.served().provider.map(str::to_owned)
+    deployment(entries)?
+        .served_model()
+        .provider
+        .map(str::to_owned)
 }
 
 fn id(label: Option<&Label>) -> Option<Scalar> {

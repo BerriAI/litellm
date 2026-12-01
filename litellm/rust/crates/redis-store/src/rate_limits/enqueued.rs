@@ -73,7 +73,7 @@ impl RateLimits {
 
     pub fn enqueued_refund(&self, key: &str, amount: i64) -> Option<Pending<()>> {
         Some(pending(self.batch(Send::Now)?.add(
-            commands::eval::<Value>(&REFUND, &[key], vec![amount.to_string()]).map(ignored),
+            commands::eval::<Value>(&REFUND, &[key], vec![amount.to_string()]).map(ignore_reply),
         )))
     }
 
@@ -85,7 +85,7 @@ impl RateLimits {
     ) -> Option<Pending<()>> {
         let args = vec![value.to_owned(), ttl_seconds.to_string()];
         Some(pending(self.batch(Send::Now)?.add(
-            commands::eval::<Value>(&SAVE, &[key], args).map(ignored),
+            commands::eval::<Value>(&SAVE, &[key], args).map(ignore_reply),
         )))
     }
 
@@ -116,7 +116,7 @@ impl RateLimits {
     }
 }
 
-fn ignored(_: Value) -> Result<(), litellm_redis_client::Error> {
+fn ignore_reply(_: Value) -> Result<(), litellm_redis_client::Error> {
     Ok(())
 }
 

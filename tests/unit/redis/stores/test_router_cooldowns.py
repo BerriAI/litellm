@@ -116,7 +116,7 @@ class FakeCooldowns:
         self.declared.append(tuple(model_ids))
         return fake_pending(send, lambda: self.active_sync(model_ids))
 
-    def minimum(self, model_ids: Sequence[str]) -> float | None:
+    def get_min_cooldown(self, model_ids: Sequence[str]) -> float | None:
         return self.smallest
 
     def delete_local(self, model_id: str) -> None:

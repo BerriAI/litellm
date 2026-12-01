@@ -20,7 +20,7 @@ impl RustTagRepository {
     }
 
     /// Up to `limit` tag names.
-    fn names<'py>(&self, py: Python<'py>, limit: i64) -> PyResult<Bound<'py, PyAny>> {
+    fn find_names<'py>(&self, py: Python<'py>, limit: i64) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
         crate::execution::run_async_value(
             py,

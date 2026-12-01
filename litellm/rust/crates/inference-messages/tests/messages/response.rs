@@ -527,7 +527,7 @@ fn a_system_prompt_that_does_not_parse_is_kept_as_python_keeps_it(
                 request
                     .params
                     .system
-                    .is_some_and(|system| system.known().is_none())
+                    .is_some_and(|system| system.as_known().is_none())
             );
         }
     }

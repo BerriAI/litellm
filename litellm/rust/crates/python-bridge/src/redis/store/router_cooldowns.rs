@@ -152,11 +152,15 @@ impl RustRouterCooldowns {
         active_to_py(py, active)
     }
 
-    fn minimum(&self, py: Python<'_>, model_ids: Vec<String>) -> PyResult<Option<PyNumber>> {
+    fn get_min_cooldown(
+        &self,
+        py: Python<'_>,
+        model_ids: Vec<String>,
+    ) -> PyResult<Option<PyNumber>> {
         let store = self.0.clone();
         redis_sync(py, "batch_get_cache", kind_error, async move {
             store
-                .minimum(&model_ids)
+                .get_min_cooldown(&model_ids)
                 .await
                 .map(|minimum| minimum.map(PyNumber))
         })

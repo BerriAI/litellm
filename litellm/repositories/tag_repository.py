@@ -15,7 +15,7 @@ class TagRepository(PrismaTableRepository["prisma_models.LiteLLM_TagTable"]):
 
     async def names(self, limit: int) -> tuple[str, ...]:
         """Up to ``limit`` tag names."""
-        return tuple(await rust_database.required_repository(RustTagRepository).names(limit))
+        return tuple(await rust_database.required_repository(RustTagRepository).find_names(limit))
 
     async def find_many_with_budgets(self, tag_names: Sequence[str]) -> tuple[LiteLLM_TagTable, ...]:
         """The tags among ``tag_names`` that have a row, with their budgets."""

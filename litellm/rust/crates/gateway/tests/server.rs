@@ -24,7 +24,7 @@ use wiremock::{
 struct LogSink(mpsc::Sender<Value>);
 
 impl Sink for LogSink {
-    fn enabled(&self, _: &Metadata<'_>) -> bool {
+    fn is_enabled(&self, _: &Metadata<'_>) -> bool {
         true
     }
 

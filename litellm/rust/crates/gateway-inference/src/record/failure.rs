@@ -393,7 +393,7 @@ fn routing_failure(
     report: &str,
 ) -> LoggedException {
     if let Some(failure) = routing.attempt() {
-        let refused = routing.refused().is_some() && failure.kind == FailureKind::RateLimit;
+        let refused = routing.as_refused().is_some() && failure.kind == FailureKind::RateLimit;
         let names = (failure.names_provider && !refused)
             .then_some(provider)
             .flatten();

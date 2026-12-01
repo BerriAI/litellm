@@ -31,7 +31,7 @@ impl PyRequestRedis {
         let runtime = litellm_host_python::runtime_handle()?;
         let deadline = duration(post_call_deadline_seconds)?;
         Ok(Self(crate::logger::capture(py).scope(|| {
-            RequestRedis::hosted(
+            RequestRedis::for_host(
                 runtime,
                 deadline,
                 Arc::new(deadline_flush_tag),

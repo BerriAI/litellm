@@ -333,7 +333,7 @@ async def _jwt_mapped_token(native: RustDatabase) -> object:
 
 
 async def _model_access_group_names(native: RustDatabase) -> object:
-    return await RustModelAccessGroupRepository(native).names(10)
+    return await RustModelAccessGroupRepository(native).find_names(10)
 
 
 @pytest.mark.asyncio

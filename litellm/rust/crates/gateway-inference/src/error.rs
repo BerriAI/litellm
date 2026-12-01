@@ -246,7 +246,7 @@ impl Error {
         let Self::Routing(error) = self else {
             return None;
         };
-        let after = error.refused()?.resets_in;
+        let after = error.as_refused()?.resets_in;
         let seconds = after.as_secs() + u64::from(after.subsec_nanos() > 0);
         Some((RETRY_AFTER, HeaderValue::from(seconds)))
     }
@@ -320,7 +320,7 @@ impl Error {
 
 /// The message Python's proxy answers a pre-call check's `RateLimitError` with.
 fn rate_limit_refusal(error: &litellm_router_core::Error) -> Option<String> {
-    error.refused()?;
+    error.as_refused()?;
     let failure = error.attempt()?;
     let detail = failure.detail.as_deref()?;
     (failure.kind == FailureKind::RateLimit).then(|| format!("litellm.{}: {detail}", failure.kind))

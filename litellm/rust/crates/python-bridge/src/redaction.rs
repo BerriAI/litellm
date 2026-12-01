@@ -19,7 +19,7 @@ pub(crate) struct PyTokenRedactor {
 
 impl PyTokenRedactor {
     /// The compiled redactor, for Rust code that redacts with the same instance.
-    pub(crate) fn shared(&self) -> Arc<TokenRedactor> {
+    pub(crate) fn redactor(&self) -> Arc<TokenRedactor> {
         Arc::clone(&self.inner)
     }
 }

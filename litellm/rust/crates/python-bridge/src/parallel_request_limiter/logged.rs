@@ -349,7 +349,7 @@ pub(super) fn ended_before_slot_reuse<'py>(
 }
 
 /// What the proxy resolved for the settlement: its models and the live policy.
-pub(super) fn resolved(value: &Bound<'_, PyAny>) -> PyResult<Resolved> {
+pub(super) fn parse_resolved(value: &Bound<'_, PyAny>) -> PyResult<Resolved> {
     serde_json::from_value(json_from_py(value)?)
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }

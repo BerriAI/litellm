@@ -86,7 +86,7 @@ impl BedrockStreamRaise {
     }
 }
 
-pub(crate) fn raised(raise: BedrockStreamRaise) -> Error {
+pub(crate) fn stream_error(raise: BedrockStreamRaise) -> Error {
     Error::InvalidResponse(ErrorDetail::failed("Bedrock event stream", raise))
 }
 
@@ -123,7 +123,7 @@ fn be_u32(bytes: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
-fn checked(data: &[u8], expected: u32, seed: u32) -> Result<(), BedrockStreamRaise> {
+fn verify_crc32(data: &[u8], expected: u32, seed: u32) -> Result<(), BedrockStreamRaise> {
     let mut hasher = crc32fast::Hasher::new_with_initial(seed);
     hasher.update(data);
     let calculated = hasher.finalize();
@@ -146,7 +146,7 @@ impl BotocoreCodec {
     fn prelude(src: &[u8]) -> Result<usize, BedrockStreamRaise> {
         let total = be_u32(src, 0);
         let headers = be_u32(src, 4);
-        checked(&src[..PRELUDE_BYTES - 4], be_u32(src, 8), 0)?;
+        verify_crc32(&src[..PRELUDE_BYTES - 4], be_u32(src, 8), 0)?;
         if headers > MAX_HEADERS_BYTES {
             return Err(BedrockStreamRaise::InvalidHeadersLength(headers));
         }
@@ -183,7 +183,7 @@ impl Decoder for BotocoreCodec {
             return Ok(None);
         }
         if length >= 16 {
-            checked(
+            verify_crc32(
                 &src[PRELUDE_BYTES - 4..length - 4],
                 be_u32(src, length - 4),
                 be_u32(src, 8),
@@ -397,7 +397,7 @@ fn parse_message_from_response(
         .map(|text| {
             let text = String::from_utf8_lossy(&text);
             python_json::loads(&text)
-                .map_err(|_| raised(BedrockStreamRaise::InvalidJson(text.into_owned())))
+                .map_err(|_| stream_error(BedrockStreamRaise::InvalidJson(text.into_owned())))
         })
         .transpose()
 }

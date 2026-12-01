@@ -293,7 +293,7 @@ pub fn standard_logging_payload(
         Some(served) => Some(served.deployment.as_ref()),
         None => context.failed_on,
     };
-    let served_model = deployment.map(Deployment::served);
+    let served_model = deployment.map(Deployment::served_model);
     let provider = served_model
         .and_then(|served| served.provider)
         .map(str::to_owned);

@@ -170,11 +170,11 @@ impl RustSecretManager {
                 .collect(),
             enterprise_enabled: config.getattr("enterprise_enabled")?.extract()?,
         };
-        if let Some(rust) = cached(client, &configuration)? {
+        if let Some(rust) = find_cached_manager(client, &configuration)? {
             return Ok(Some(rust));
         }
         let runtime = Self::build(py, configuration)?;
-        if let Some(rust) = cached(client, &runtime.configuration)? {
+        if let Some(rust) = find_cached_manager(client, &runtime.configuration)? {
             return Ok(Some(rust));
         }
         let rust = Py::new(py, runtime)?;
@@ -411,7 +411,7 @@ fn attribute_path<'py>(object: &Bound<'py, PyAny>, path: &str) -> PyResult<Bound
     }
 }
 
-fn cached(
+fn find_cached_manager(
     client: &Bound<'_, PyAny>,
     configuration: &Configuration,
 ) -> PyResult<Option<Py<RustSecretManager>>> {

@@ -7,7 +7,7 @@ use serde_json::Value;
 pub struct RustBootHost;
 
 impl RegistryHost for RustBootHost {
-    async fn provider(
+    async fn resolve_provider(
         &self,
         call: &DeploymentBuildCall<'_>,
     ) -> Result<Provided, litellm_router_core::Error> {

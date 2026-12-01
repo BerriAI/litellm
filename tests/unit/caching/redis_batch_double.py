@@ -26,7 +26,7 @@ class FakeRedisCache(RedisCache):
             failure_threshold=failure_threshold, recovery_timeout=30.0, timeout_min_duration=5.0
         )
         self._health = RedisHealth(  # pyright: ignore[reportGeneralTypeIssues]  # the fake skips RedisCache.__init__, which sets it
-            RedisBreaker.shared(self.redis_kwargs, breaker), self.service_logger_obj
+            RedisBreaker.for_server(self.redis_kwargs, breaker), self.service_logger_obj
         )
         self.store_settings = RedisStoreSettings(
             redis_kwargs=self.redis_kwargs, namespace=namespace, default_ttl=60, breaker=breaker

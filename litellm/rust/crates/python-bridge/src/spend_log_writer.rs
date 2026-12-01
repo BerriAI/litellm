@@ -80,7 +80,7 @@ pub struct RustSpendLogWriter {
 
 impl RustSpendLogWriter {
     /// The installed writer, for the Rust spend logger that enqueues rows into it.
-    pub(crate) fn shared(&self) -> Arc<SpendLogWriter<PgLedgerStore>> {
+    pub(crate) fn writer(&self) -> Arc<SpendLogWriter<PgLedgerStore>> {
         Arc::clone(&self.writer)
     }
 }

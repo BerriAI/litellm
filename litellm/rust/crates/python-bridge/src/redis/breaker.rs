@@ -67,7 +67,7 @@ impl RedisBreaker {
     /// The breaker of the Redis server `redis_kwargs` names, which every cache and client on that server shares
     /// whatever its db, credentials or namespace. The first caller's settings win.
     #[staticmethod]
-    fn shared(
+    fn for_server(
         py: Python<'_>,
         redis_kwargs: RedisSpec,
         settings: BreakerSettings,
@@ -83,7 +83,7 @@ impl RedisBreaker {
             .map(|admission| RustAdmission(Mutex::new(Some(admission))))
     }
 
-    fn failed(&self, timeout: bool) {
+    fn record_failure(&self, timeout: bool) {
         self.0.record_failure(failure(timeout), Instant::now());
     }
 
@@ -105,13 +105,13 @@ impl RustAdmission {
 
 #[pymethods]
 impl RustAdmission {
-    fn succeeded(&self) {
+    fn record_success(&self) {
         if let Some(admission) = self.take() {
             admission.record_success();
         }
     }
 
-    fn failed(&self, timeout: bool) {
+    fn record_failure(&self, timeout: bool) {
         if let Some(admission) = self.take() {
             admission.record_failure(failure(timeout), Instant::now());
         }

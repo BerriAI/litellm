@@ -307,7 +307,7 @@ fn atomic(reply: AtomicReply) -> PyAtomicReply {
     }
 }
 
-fn guarded(GuardedReply { applied, count }: GuardedReply) -> PyGuardedReply {
+fn guarded_reply(GuardedReply { applied, count }: GuardedReply) -> PyGuardedReply {
     PyGuardedReply { applied, count }
 }
 
@@ -452,7 +452,7 @@ impl PyRateLimits {
         script(
             "window_guarded_token_increment_script",
             self.0.guarded_increment(send.send(), &increment),
-            guarded,
+            guarded_reply,
         )
     }
 
