@@ -1149,6 +1149,7 @@
         "credentialsHint": "Either select existing credentials OR enter provider credentials below",
         "credentials": "Existing Credentials",
         "credentialsPlaceholder": "Select or search for existing credentials",
+        "apiKeyPlaceholder": "Leave blank to keep the current API key",
         "or": "OR",
         "metadata": "Metadata",
         "metadataHint": "JSON metadata for the vector store",
@@ -1173,6 +1174,7 @@
         "fetchFailed": "Error fetching vector store details: {{error}}",
         "invalidMetadata": "Invalid JSON in metadata field",
         "updated": "Vector store updated successfully",
+        "updatedNotTested": "Vector store updated, but its connection was not tested",
         "updateFailed": "Error updating vector store: {{error}}"
       }
     },
@@ -1220,6 +1222,7 @@
       "toasts": {
         "invalidMetadata": "Invalid JSON in metadata field",
         "created": "Vector store created successfully",
+        "createdNotTested": "Vector store created, but its connection was not tested",
         "createFailed": "Error creating vector store: {{error}}"
       },
       "pgVector": {

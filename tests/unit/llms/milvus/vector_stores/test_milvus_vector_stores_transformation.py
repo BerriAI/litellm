@@ -2,7 +2,10 @@
 Tests for Milvus Vector Store
 """
 
+import asyncio
 import json
+import socket
+import ssl
 from unittest.mock import MagicMock
 
 import httpx
@@ -13,6 +16,11 @@ import litellm
 from litellm import Router
 from litellm.llms.milvus.vector_stores.transformation import MilvusVectorStoreConfig
 from litellm.types.utils import EmbeddingResponse
+from litellm.types.vector_stores import (
+    VectorStoreConnectionFailure,
+    VectorStoreConnectionSkipped,
+    VectorStoreConnectionSuccess,
+)
 from litellm.vector_stores import asearch as vector_store_asearch
 from litellm.vector_stores import search as vector_store_search
 
@@ -88,11 +96,24 @@ ALIAS_QUERY_VECTOR = [0.5, -0.25, 0.125]
 ALIAS_EMBEDDING_RESPONSE = EmbeddingResponse(
     data=[{"embedding": ALIAS_QUERY_VECTOR, "index": 0, "object": "embedding"}]
 )
+
+
+def _certificate_error(verify_message: str) -> ssl.SSLCertVerificationError:
+    error = ssl.SSLCertVerificationError(1, "certificate verify failed")
+    error.verify_message = verify_message
+    return error
+
+
+def _transport_failing_with(cause: BaseException) -> httpx.MockTransport:
+    def raise_connect_error(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection failed", request=request) from cause
+
+    return httpx.MockTransport(raise_connect_error)
+
+
 OPENAI_EMBEDDINGS_URL = "https://api.openai.com/v1/embeddings"
 MILVUS_SEARCH_URL = "https://milvus.example/v2/vectordb/entities/search"
-ZILLIZ_SEARCH_URL = (
-    "https://in03-test.serverless.aws-eu-central-1.cloud.zilliz.com/v2/vectordb/entities/search"
-)
+ZILLIZ_SEARCH_URL = "https://in03-test.serverless.aws-eu-central-1.cloud.zilliz.com/v2/vectordb/entities/search"
 ALIAS_SEARCH_KWARGS = {
     "query": "what is machine learning?",
     "vector_store_id": "book_2",
@@ -243,6 +264,266 @@ class TestMilvusVectorStore:
             assert result["content"][0]["text"] == expected["text"]  # type: ignore
             assert result["attributes"]["book_id"] == expected["book_id"]  # type: ignore
             assert "book_intro_text" not in result["attributes"]  # type: ignore
+
+    @pytest.mark.asyncio
+    async def test_connection_describes_the_collection(self, respx_mock: respx.MockRouter):
+        route = respx_mock.post("https://8.8.8.8/v2/vectordb/collections/describe").mock(
+            return_value=httpx.Response(200, json={"code": 0, "data": {"collectionName": "books"}})
+        )
+        result = await MilvusVectorStoreConfig().test_connection(
+            vector_store_id="books",
+            litellm_params={
+                "api_base": "https://8.8.8.8/",
+                "api_key": "user:password",
+                "milvus_db_name": "tenant_a",
+            },
+            destination_policy="public_or_allowlisted",
+        )
+
+        assert result == VectorStoreConnectionSuccess()
+        request = route.calls.last.request
+        assert request.headers["authorization"] == "Bearer user:password"
+        assert request.headers["host"] == "8.8.8.8"
+        assert json.loads(request.read()) == {"collectionName": "books", "dbName": "tenant_a"}
+
+    @pytest.mark.asyncio
+    async def test_connection_skips_a_private_destination_without_sending_a_request(self, respx_mock: respx.MockRouter):
+        route = respx_mock.post("http://10.0.0.5:19530/v2/vectordb/collections/describe").respond(200, json={"code": 0})
+
+        result = await MilvusVectorStoreConfig().test_connection(
+            vector_store_id="books",
+            litellm_params={"api_base": "http://10.0.0.5:19530", "api_key": "user:password"},
+            destination_policy="public_or_allowlisted",
+        )
+
+        assert isinstance(result, VectorStoreConnectionSkipped)
+        assert "10.0.0.5 is a private address" in result.message
+        assert "user_url_allowed_hosts" in result.message
+        assert not route.called
+
+    @pytest.mark.asyncio
+    async def test_connection_tests_a_private_destination_when_any_destination_is_allowed(
+        self, respx_mock: respx.MockRouter
+    ):
+        route = respx_mock.post("http://10.0.0.5:19530/v2/vectordb/collections/describe").respond(
+            200, json={"code": 100, "message": "collection not found[collection=books]"}
+        )
+
+        result = await MilvusVectorStoreConfig().test_connection(
+            vector_store_id="books",
+            litellm_params={"api_base": "http://10.0.0.5:19530", "api_key": "user:password"},
+            destination_policy="any",
+        )
+
+        assert result == VectorStoreConnectionFailure(
+            message="Milvus rejected the request: collection not found[collection=books]"
+        )
+        assert route.calls.last.request.headers["host"] == "10.0.0.5:19530"
+
+    @pytest.mark.asyncio
+    async def test_connection_tests_an_allowlisted_private_destination(
+        self, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["10.0.0.5:19530"])
+        route = respx_mock.post("http://10.0.0.5:19530/v2/vectordb/collections/describe").respond(200, json={"code": 0})
+
+        result = await MilvusVectorStoreConfig().test_connection(
+            vector_store_id="books",
+            litellm_params={"api_base": "http://10.0.0.5:19530", "api_key": "user:password"},
+            destination_policy="public_or_allowlisted",
+        )
+
+        assert result == VectorStoreConnectionSuccess()
+        assert route.called
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("response", "expected_message"),
+        [
+            (
+                httpx.Response(307, headers={"Location": "https://1.1.1.1/v2/vectordb/collections/describe"}),
+                "The API base redirects to https://1.1.1.1. Use that as the API base instead.",
+            ),
+            (
+                httpx.Response(308, headers={"Location": "/milvus/v2/vectordb/collections/describe?x=1"}),
+                "The API base redirects to https://8.8.8.8/milvus. Use that as the API base instead.",
+            ),
+            (
+                httpx.Response(302, headers={"Location": "https://8.8.8.8/login"}),
+                "The API base redirects to https://8.8.8.8/login, which doesn't look like a Milvus REST API. "
+                "Check the API base.",
+            ),
+            (httpx.Response(401, json={"code": 0}), "Milvus rejected the API key."),
+            (httpx.Response(403, text="forbidden"), "Milvus rejected the API key."),
+            (
+                httpx.Response(200, text="<html>hello</html>"),
+                "8.8.8.8:443 responded with HTTP 200, but it doesn't look like a Milvus REST API. Check the API base.",
+            ),
+            (
+                httpx.Response(404, json={"detail": "not found"}),
+                "8.8.8.8:443 responded with HTTP 404, but it doesn't look like a Milvus REST API. Check the API base.",
+            ),
+            (
+                httpx.Response(200, json={"code": 1800}),
+                "Milvus rejected the request: error code 1800",
+            ),
+            (
+                httpx.Response(200, json={"code": 1, "message": "x" * 1000}),
+                f"Milvus rejected the request: {'x' * 300}…",
+            ),
+        ],
+    )
+    async def test_connection_explains_an_unusable_response(
+        self, respx_mock: respx.MockRouter, response: httpx.Response, expected_message: str
+    ):
+        respx_mock.post("https://8.8.8.8/v2/vectordb/collections/describe").mock(return_value=response)
+
+        result = await MilvusVectorStoreConfig().test_connection(
+            vector_store_id="books",
+            litellm_params={"api_base": "https://8.8.8.8", "api_key": "user:password"},
+            destination_policy="public_or_allowlisted",
+        )
+
+        assert result == VectorStoreConnectionFailure(message=expected_message)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("cause", "expected_message"),
+        [
+            (
+                socket.gaierror(8, "nodename nor servname provided"),
+                "Could not resolve milvus.example from the proxy. Check the API base.",
+            ),
+            (
+                ConnectionRefusedError(61, "Connection refused"),
+                "Nothing is accepting connections at milvus.example:19530. Check the API base and port, "
+                "and that Milvus is running.",
+            ),
+            (
+                _certificate_error("self-signed certificate"),
+                "TLS handshake with milvus.example failed: self-signed certificate.",
+            ),
+            (
+                ssl.SSLError(1, "WRONG_VERSION_NUMBER"),
+                "TLS handshake with milvus.example failed: WRONG_VERSION_NUMBER.",
+            ),
+        ],
+    )
+    async def test_connection_explains_a_failed_connection(self, cause: BaseException, expected_message: str):
+        result = await MilvusVectorStoreConfig().test_connection(
+            vector_store_id="books",
+            litellm_params={"api_base": "https://milvus.example:19530", "api_key": "user:password"},
+            destination_policy="any",
+            transport=_transport_failing_with(cause),
+        )
+
+        assert result == VectorStoreConnectionFailure(message=expected_message)
+
+    @pytest.mark.asyncio
+    async def test_connection_explains_a_timeout(self, respx_mock: respx.MockRouter):
+        respx_mock.post("https://milvus.example/v2/vectordb/collections/describe").mock(
+            side_effect=httpx.ConnectTimeout("timed out")
+        )
+
+        result = await MilvusVectorStoreConfig().test_connection(
+            vector_store_id="books",
+            litellm_params={"api_base": "https://milvus.example", "api_key": "user:password"},
+            destination_policy="any",
+        )
+
+        assert result == VectorStoreConnectionFailure(
+            message="No response from milvus.example:443 within 10 seconds. Check the address, and any firewall "
+            "between the proxy and Milvus."
+        )
+
+    @pytest.mark.asyncio
+    async def test_connection_stops_reading_an_endless_response(self):
+        async def endless_body():
+            while True:
+                await asyncio.sleep(0)
+                yield b"x" * 1024
+
+        result = await MilvusVectorStoreConfig().test_connection(
+            vector_store_id="books",
+            litellm_params={"api_base": "https://milvus.example", "api_key": "user:password"},
+            destination_policy="any",
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, content=endless_body())),
+            timeout_seconds=2,
+        )
+
+        assert result == VectorStoreConnectionFailure(
+            message="milvus.example:443 responded with HTTP 200, but it doesn't look like a Milvus REST API. "
+            "Check the API base."
+        )
+
+    @pytest.mark.asyncio
+    async def test_connection_gives_up_on_a_response_that_trickles_past_the_deadline(self):
+        async def trickling_body():
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                yield b" "
+
+        result = await MilvusVectorStoreConfig().test_connection(
+            vector_store_id="books",
+            litellm_params={"api_base": "https://milvus.example", "api_key": "user:password"},
+            destination_policy="any",
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, content=trickling_body())),
+            timeout_seconds=0.5,
+        )
+
+        assert result == VectorStoreConnectionFailure(
+            message="No response from milvus.example:443 within 0.5 seconds. Check the address, and any firewall "
+            "between the proxy and Milvus."
+        )
+
+    @pytest.mark.asyncio
+    async def test_connection_explains_an_unresolvable_host_under_the_ssrf_guard(self, monkeypatch: pytest.MonkeyPatch):
+        def fail_to_resolve(*_args: object, **_kwargs: object) -> list[object]:
+            raise socket.gaierror(8, "nodename nor servname provided")
+
+        monkeypatch.setattr(socket, "getaddrinfo", fail_to_resolve)
+        result = await MilvusVectorStoreConfig().test_connection(
+            vector_store_id="books",
+            litellm_params={"api_base": "https://milvus.invalid", "api_key": "user:password"},
+            destination_policy="public_or_allowlisted",
+        )
+
+        assert result == VectorStoreConnectionFailure(
+            message="Could not resolve milvus.invalid from the proxy. Check the API base."
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("litellm_params", "expected_fragment"),
+        [
+            ({"api_key": "user:password"}, "Milvus API base URL is required"),
+            ({"api_base": "https://8.8.8.8"}, "MILVUS_API_KEY is not set"),
+            (
+                {"api_base": "ftp://8.8.8.8", "api_key": "user:password"},
+                "Milvus API base must be an http:// or https:// URL.",
+            ),
+        ],
+    )
+    async def test_connection_rejects_incomplete_settings_before_sending_a_request(
+        self,
+        respx_mock: respx.MockRouter,
+        monkeypatch: pytest.MonkeyPatch,
+        litellm_params: dict[str, str],
+        expected_fragment: str,
+    ):
+        monkeypatch.delenv("MILVUS_API_BASE", raising=False)
+        monkeypatch.delenv("MILVUS_API_KEY", raising=False)
+        route = respx_mock.post(url__regex=r".*").respond(200, json={"code": 0})
+
+        result = await MilvusVectorStoreConfig().test_connection(
+            vector_store_id="books",
+            litellm_params=litellm_params,
+            destination_policy="any",
+        )
+
+        assert isinstance(result, VectorStoreConnectionFailure)
+        assert expected_fragment in result.message
+        assert not route.called
 
     def test_user_supplied_db_and_partition_are_dropped(self, respx_mock: respx.MockRouter):
         """User-supplied dbName / partitionNames must not be forwarded to Milvus."""
