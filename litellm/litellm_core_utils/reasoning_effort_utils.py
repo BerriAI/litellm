@@ -13,7 +13,7 @@ OpenAIStyleReasoningEffort = Literal["minimal", "low", "medium", "high"]
 
 
 def reasoning_effort_from_thinking_budget(
-    budget_tokens: int,
+    budget_tokens: float,
 ) -> OpenAIStyleReasoningEffort:
     """Bucket an Anthropic ``thinking.budget_tokens`` into an OpenAI-style
     ``reasoning_effort`` using the shared ``DEFAULT_REASONING_EFFORT_*_THINKING_BUDGET``
@@ -38,7 +38,7 @@ def strongest_reasoning_effort_within_thinking_budget(thinking: object) -> str |
         return "max"
     if budget >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET:
         return "xhigh"
-    return reasoning_effort_from_thinking_budget(int(budget))
+    return reasoning_effort_from_thinking_budget(budget)
 
 
 def reasoning_effort_level(reasoning_effort: object) -> str | None:
