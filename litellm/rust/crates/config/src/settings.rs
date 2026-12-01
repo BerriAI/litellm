@@ -358,6 +358,9 @@ pub struct LiteLlmSettings {
     pub set_verbose: Option<bool>,
     /// As written: the proxy leaves `/metrics` open only when this is exactly `false`.
     pub require_auth_for_metrics_endpoint: Option<Value>,
+    /// As written: the Prometheus logger labels its series with the stream flag only when this
+    /// is exactly `true`.
+    pub prometheus_emit_stream_label: Option<Value>,
     /// In the order written, which the proxy's dict keeps.
     #[serde_as(as = "Option<Map<_, _>>")]
     pub priority_reservation: Option<Vec<(String, PriorityReservation)>>,
