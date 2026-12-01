@@ -169,6 +169,10 @@ POST /customer/delete                             # known gap: litellm_customer 
 GET /team/{team_id}/callback                      # known gap: team callback resource
 POST /team/{team_id}/callback                     # known gap: team callback resource
 DELETE /team/{team_id}/callback/{callback_name}   # known gap: team callback resource
+GET /team/{team_id}/ai_tool_budgets               # known gap: team AI tool budgets resource
+PUT /team/{team_id}/ai_tool_budgets               # known gap: team AI tool budgets resource
+GET /team/{team_id}/member/{user_id}/ai_tool_budgets # known gap: team AI tool budgets resource
+PUT /team/{team_id}/member/{user_id}/ai_tool_budgets # known gap: team AI tool budgets resource
 GET /access_group/{access_group}/budget           # known gap: budget attributes on litellm_access_group
 PUT /access_group/{access_group}/budget           # known gap: budget attributes on litellm_access_group
 DELETE /access_group/{access_group}/budget        # known gap: budget attributes on litellm_access_group

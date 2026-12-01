@@ -111,6 +111,8 @@ mod _rust {
         RustProvenance, RustRegistered, RustRejected, RustTableSwapped,
     };
     #[pymodule_export]
+    use crate::model_cost::{model_info_names, model_registration_keys, potential_model_names};
+    #[pymodule_export]
     use crate::model_registry::bundled_model_cost_map;
     #[pymodule_export]
     use crate::parallel_request_limiter::{ParallelRequestLimiterState, PyParallelRequestLimiter};
@@ -304,6 +306,9 @@ mod tests {
                 "RustSpendLogRepository",
                 "trace_encode_error",
                 "bundled_model_cost_map",
+                "potential_model_names",
+                "model_info_names",
+                "model_registration_keys",
                 "ModelCostMap",
                 "RustPrices",
                 "RustTokenUsage",

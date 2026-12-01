@@ -61,7 +61,7 @@ Every price in a row lowers to one `Price { meter, channel, when }` and its `Uni
 
 Catalog errors use one opaque `Error` with typed causes and JSON Pointer accessors (`path`, `key`, `field`). `Error::rejects` alone decides whether an error fails the document, rejects its row or neither, and `ErrorKind` is the stable name hosts report it by
 
-`model_info.rs` holds `ModelInfoFields`, types only, and `native_structured_output`, the one `ModelInfoBase` field the gateway's capability probe reads through a rule
+`model_info.rs` renders what the catalog lookup found as Python's `ModelInfoBase`: the field list in Python's build order, the few fields with a rule of their own (`Slot`), and `native_structured_output`, which the gateway's capability probe also reads. It knows no table, only the lookup's answer, its filled fields and the host's values (`HostValue`, `NewValue`), so Python's objects pass through untouched. `test_get_model_info_builds_the_model_info_base_fields_rust_lists` in `tests/unit/test_utils.py` fails when Python's `ModelInfoBase` gains a field this list does not build
 
 `resolve/` holds the catalog's general lookups. Each file is a port of named Python functions and says which. Which rows a call bills, and in which order, is completion_cost's rule and lives in litellm-cost's `candidates`, never here
 

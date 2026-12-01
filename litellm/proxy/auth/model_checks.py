@@ -30,13 +30,13 @@ from litellm.responses.main import strip_responses_routing_prefix
 from litellm.router import Router
 from litellm.router_api import RouterRegistry, fallback_chain
 from litellm.router_rust.surface.registry import cost_map_backend_model
+from litellm.rust_bridge._rust import model_info_names
 from litellm.types.router import CredentialLiteLLMParams, Deployment, LiteLLM_Params
 from litellm.types.utils import LlmProviders
 from litellm.utils import (
     AZURE_MODEL_PLACEHOLDER,
     ProviderConfigManager,
     get_valid_models,
-    potential_model_names_in_lookup_order,
 )
 
 LLM_PROVIDER_PREFIXES: Final = frozenset(llm_provider.value for llm_provider in LlmProviders)
@@ -420,7 +420,7 @@ def _resolves_to_catalog_model(model: str, provider: str, provider_model_ids: fr
     )
     return any(
         name.removeprefix(provider_id_prefix) in provider_model_ids
-        for name in potential_model_names_in_lookup_order(resolved_model, provider)
+        for name in model_info_names(resolved_model, provider)
     )
 
 

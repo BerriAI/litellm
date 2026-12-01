@@ -133,6 +133,26 @@ impl Spellings {
         }
     }
 
+    /// `get_potential_model_names(model, provider)` and the provider it read the spellings through: `provider`, else
+    /// the one `infer` reads off `model` as `get_llm_provider` would, `None` when it raised
+    pub fn read<E>(
+        model: &str,
+        provider: Option<&str>,
+        infer: impl FnOnce(&str) -> Result<Option<InferredProvider>, E>,
+    ) -> Result<(Self, Option<String>), E> {
+        if let Some(provider) = provider {
+            return Ok((
+                Self::of(model, Through::Named(provider)),
+                Some(provider.to_owned()),
+            ));
+        }
+        let inferred = infer(model)?;
+        Ok((
+            Self::of(model, Through::Inferred(inferred.as_ref())),
+            inferred.map(|inferred| inferred.provider),
+        ))
+    }
+
     pub fn spelling(&self, spelling: Spelling) -> &str {
         match spelling {
             Spelling::Combined => &self.combined,
