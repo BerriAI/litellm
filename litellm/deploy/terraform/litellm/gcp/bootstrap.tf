@@ -1,4 +1,4 @@
-# Auto-runs the prisma schema migration as part of `terraform apply`. Mirrors
+# Auto-runs the schema migration as part of `terraform apply`. Mirrors
 # the AWS stack's terraform_data.migration in spirit. Cloud SQL doesn't need a
 # separate user-bootstrap step because google_sql_user.app already creates the
 # application user — so the only post-cluster work is the migration.
@@ -7,7 +7,7 @@
 # so they don't go live until the schema is in place.
 #
 # Triggers:
-#   - re-runs if the image changes (new release ships new prisma migration
+#   - re-runs if the image changes (new release ships new migration
 #     files).
 #   - re-runs if the migration job is recreated.
 #

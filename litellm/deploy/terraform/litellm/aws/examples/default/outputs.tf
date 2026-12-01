@@ -59,6 +59,6 @@ output "db_bootstrap_sql" {
 }
 
 output "migration_run_command" {
-  description = "Break-glass command to re-run the one-off prisma migration task."
+  description = "Break-glass command to re-run the one-off migration task."
   value       = module.litellm.migration_run_command
 }

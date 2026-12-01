@@ -10,7 +10,7 @@
 #   gateway     python -m gateway.launch ARGS    inference routes, 0.0.0.0:4000
 #   backend     uvicorn litellm.runtime.backend.main:app ARGS    management routes, 0.0.0.0:4001
 #   ui          nginx serving the admin UI       port 3000
-#   migrations  python litellm/runtime/migrations/run.py         prisma migrate deploy, then exit
+#   migrations  python litellm/runtime/migrations/run.py         apply SQL migrations, then exit
 #   metrics     python -m litellm.proxy.prometheus_metrics_server ARGS
 #   collector   python -m litellm.proxy.collector ARGS
 #   --admin-agent  the bundled LiteAdmin Slack agent (litellm-admin-agent --web ARGS)

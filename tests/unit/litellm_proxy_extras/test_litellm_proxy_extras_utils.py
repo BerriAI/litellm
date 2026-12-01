@@ -1,14 +1,11 @@
 import glob
-import logging
 import os
 import re
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, NoReturn, Optional
+from typing import Final, NoReturn
 
 import pytest
 from psycopg.conninfo import conninfo_to_dict
@@ -170,112 +167,6 @@ def test_custom_prisma_dir(monkeypatch):
     ## Check if the migrations dir is in the temp directory
     migrations_dir = os.path.join(temp_dir, "migrations")
     assert os.path.exists(migrations_dir)
-
-
-class TestPermissionErrorDetection:
-    """Test cases for permission error detection in Prisma migrations"""
-
-    def test_is_permission_error_postgres_42501(self):
-        """Test detection of PostgreSQL 42501 error code (insufficient privilege)"""
-        error_message = "Database error code: 42501 - permission denied for table users"
-        assert ProxyExtrasDBManager._is_permission_error(error_message) is True
-
-    def test_is_permission_error_must_be_owner(self):
-        """Test detection of 'must be owner of table' error"""
-        error_message = "ERROR: must be owner of table my_table"
-        assert ProxyExtrasDBManager._is_permission_error(error_message) is True
-
-    def test_is_permission_error_permission_denied_schema(self):
-        """Test detection of 'permission denied for schema' error"""
-        error_message = "permission denied for schema public"
-        assert ProxyExtrasDBManager._is_permission_error(error_message) is True
-
-    def test_is_permission_error_permission_denied_table(self):
-        """Test detection of 'permission denied for table' error"""
-        error_message = "permission denied for table my_table"
-        assert ProxyExtrasDBManager._is_permission_error(error_message) is True
-
-    def test_is_permission_error_must_be_owner_schema(self):
-        """Test detection of 'must be owner of schema' error"""
-        error_message = "must be owner of schema public"
-        assert ProxyExtrasDBManager._is_permission_error(error_message) is True
-
-    def test_is_permission_error_case_insensitive(self):
-        """Test that permission error detection is case insensitive"""
-        error_message = "PERMISSION DENIED FOR TABLE my_table"
-        assert ProxyExtrasDBManager._is_permission_error(error_message) is True
-
-    def test_is_permission_error_negative(self):
-        """Test that non-permission errors are not detected as permission errors"""
-        error_message = "column 'id' already exists"
-        assert ProxyExtrasDBManager._is_permission_error(error_message) is False
-
-
-class TestIdempotentErrorDetection:
-    """Test cases for idempotent error detection in Prisma migrations"""
-
-    def test_is_idempotent_error_already_exists(self):
-        """Test detection of generic 'already exists' error"""
-        error_message = "object already exists"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-    def test_is_idempotent_error_column_already_exists(self):
-        """Test detection of 'column already exists' error"""
-        error_message = "column 'email' already exists"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-    def test_is_idempotent_error_duplicate_key(self):
-        """Test detection of duplicate key violation error"""
-        error_message = "duplicate key value violates unique constraint"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-    def test_is_idempotent_error_relation_already_exists(self):
-        """Test detection of 'relation already exists' error"""
-        error_message = "relation 'users_pkey' already exists"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-    def test_is_idempotent_error_constraint_already_exists(self):
-        """Test detection of 'constraint already exists' error"""
-        error_message = "constraint 'fk_user_id' already exists"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-
-    def test_is_idempotent_error_case_insensitive(self):
-        """Test that idempotent error detection is case insensitive"""
-        error_message = "COLUMN 'ID' ALREADY EXISTS"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-    def test_is_idempotent_error_does_not_exist(self):
-        """Test detection of 'does not exist' error"""
-        error_message = "ERROR: index 'idx' does not exist"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-
-    def test_is_idempotent_error_negative(self):
-        """Test that non-idempotent errors are not detected as idempotent errors"""
-        error_message = "Database error code: 42501 - permission denied"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is False
-
-
-class TestErrorClassificationPriority:
-    """Test cases to ensure errors are correctly classified"""
-
-    def test_permission_error_not_classified_as_idempotent(self):
-        """Ensure permission errors are not mistakenly classified as idempotent"""
-        error_message = "Database error code: 42501 - must be owner of table users"
-        assert ProxyExtrasDBManager._is_permission_error(error_message) is True
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is False
-
-    def test_idempotent_error_not_classified_as_permission(self):
-        """Ensure idempotent errors are not mistakenly classified as permission errors"""
-        error_message = "column 'created_at' already exists"
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is True
-        assert ProxyExtrasDBManager._is_permission_error(error_message) is False
-
-    def test_unknown_error_classified_as_neither(self):
-        """Ensure unknown errors are classified as neither permission nor idempotent"""
-        error_message = "connection timeout"
-        assert ProxyExtrasDBManager._is_permission_error(error_message) is False
-        assert ProxyExtrasDBManager._is_idempotent_error(error_message) is False
 
 
 def _get_all_migrations():
@@ -659,74 +550,6 @@ class TestPartitionedSpendLogsDriftFilter:
         assert 'PRIMARY KEY ("team_id")' in filtered
 
 
-class _FakeCompleted:
-    stdout = ""
-    stderr = ""
-
-
-class TestResolveAllMigrationsLedger:
-    def _run(self, monkeypatch, tmp_path, partitioned, execute_fails):
-        import subprocess as subprocess_module
-
-        import litellm_proxy_extras.utils as utils_module
-
-        monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost:5432/db")
-        monkeypatch.delenv("DIRECT_URL", raising=False)
-        monkeypatch.setattr(
-            ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: partitioned)
-        )
-        monkeypatch.setattr(
-            ProxyExtrasDBManager,
-            "_get_migration_names",
-            staticmethod(lambda migrations_dir: ["20250326162113_baseline"]),
-        )
-        calls = []
-
-        def fake_run(cmd, **kwargs):
-            calls.append(cmd)
-            if "diff" in cmd:
-                kwargs["stdout"].write(_PARTITIONED_DRIFT_SQL)
-                return _FakeCompleted()
-            if "execute" in cmd:
-                executed_sql = open(cmd[cmd.index("--file") + 1]).read()
-                calls.append(("executed_sql", executed_sql))
-                if execute_fails:
-                    raise subprocess_module.CalledProcessError(1, cmd, stderr="boom")
-                return _FakeCompleted()
-            return _FakeCompleted()
-
-        monkeypatch.setattr(utils_module.prisma_toolchain, "run_prisma", fake_run)
-        ProxyExtrasDBManager._resolve_all_migrations(str(tmp_path), "schema.prisma")
-        return calls
-
-    def _resolved(self, calls):
-        return [c for c in calls if isinstance(c, list) and "resolve" in c]
-
-    def _executed_sql(self, calls):
-        return next(c[1] for c in calls if isinstance(c, tuple) and c[0] == "executed_sql")
-
-    def test_failed_drift_apply_does_not_mark_migrations_applied(self, monkeypatch, tmp_path):
-        calls = self._run(monkeypatch, tmp_path, partitioned=False, execute_fails=True)
-        assert self._resolved(calls) == []
-
-    def test_successful_drift_apply_still_marks_migrations_applied(self, monkeypatch, tmp_path):
-        calls = self._run(monkeypatch, tmp_path, partitioned=False, execute_fails=False)
-        assert len(self._resolved(calls)) == 1
-
-    def test_partitioned_spend_logs_gets_the_filtered_drift_script(self, monkeypatch, tmp_path):
-        calls = self._run(monkeypatch, tmp_path, partitioned=True, execute_fails=False)
-        executed_sql = self._executed_sql(calls)
-        assert 'PRIMARY KEY ("request_id")' not in executed_sql
-        assert "LiteLLM_SpendLogs_legacy" not in executed_sql
-        assert 'ALTER TABLE "LiteLLM_BudgetTable" ADD COLUMN     "updated_by" TEXT;' in executed_sql
-        assert 'ADD COLUMN     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP' in executed_sql
-        assert len(self._resolved(calls)) == 1
-
-    def test_unpartitioned_spend_logs_drift_script_is_untouched(self, monkeypatch, tmp_path):
-        calls = self._run(monkeypatch, tmp_path, partitioned=False, execute_fails=False)
-        assert self._executed_sql(calls) == _PARTITIONED_DRIFT_SQL
-
-
 class TestPartitionedSpendLogsPushGuard:
     def _forbid_subprocess(self, monkeypatch):
         import litellm_proxy_extras.utils as utils_module
@@ -913,125 +736,7 @@ class TestSpendLogsPartitionDetectionMissingPsycopg:
         )
 
 
-_ATTEMPT_BUDGET = 4
-_P3009_MIGRATION_NAME = "20260415120000_health_check_latest_per_model_index"
-_P3009_STARTED_AT = "2026-10-02 23:20:56.439594 UTC"
-_P3009_DEADLOCK_LOGS = "ERROR: deadlock detected\nDETAIL: Process 72 waits for ShareLock on transaction 991"
-
-_P3005_STDERR = """Error: P3005
-
-The database schema is not empty. Read more about how to baseline an existing production database: https://pris.ly/d/migrate-baseline
-"""
-
-_LOCK_TIMEOUT_MIGRATION = "20260818000000_add_spend_log_timestamps"
-
-_P3018_LOCK_TIMEOUT_STDERR = (
-    "Error: P3018\n\n"
-    "A migration failed to apply. New migrations cannot be applied before the error is recovered from. "
-    "Read more about how to resolve migration issues in a production database: "
-    "https://pris.ly/d/migrate-resolve\n\n"
-    "Migration name: 20260818000000_add_spend_log_timestamps\n\n"
-    "Database error code: 55P03\n\n"
-    "Database error:\n"
-    "ERROR: canceling statement due to lock timeout\n\n"
-    'DbError { severity: "ERROR", parsed_severity: Some(Error), code: SqlState(E55P03), '
-    'message: "canceling statement due to lock timeout", detail: None, hint: None, position: None, '
-    "where_: None, schema: None, table: None, column: None, datatype: None, constraint: None, "
-    'file: Some("postgres.c"), line: Some(3298), routine: Some("ProcessInterrupts") }\n'
-)
-
-_LOCK_TIMEOUT_CONTENTION_STDERR = """Error: ERROR: canceling statement due to lock timeout
-   0: schema_core::state::ApplyMigrations
-             at schema-engine/core/src/state.rs:201
-"""
-
-
-def _p3018_stderr(migration_name):
-    return f"""Error: P3018
-
-A migration failed to apply. New migrations cannot be applied before the error is recovered from.
-
-Migration name: {migration_name}
-
-Database error code: 42P07
-
-Database error:
-ERROR: relation "SomeTable" already exists
-"""
-
-
-def _p3009_stderr(migration_name: str, started_at: str) -> str:
-    return (
-        "Error: P3009\n\n"
-        "migrate found failed migrations in the target database, new migrations will not be applied. "
-        "Read more about how to resolve migration issues in a production database: "
-        "https://pris.ly/d/migrate-resolve\n"
-        f"The `{migration_name}` migration started at {started_at} failed\n"
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _LedgerRow:
-    migration_name: str
-    started_at: str
-    finished: bool = False
-    rolled_back: bool = False
-    logs: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _LedgerCursor:
-    row: tuple[object, ...] | None = None
-
-    def fetchone(self) -> tuple[object, ...] | None:
-        return self.row
-
-    def fetchall(self) -> tuple[tuple[object, ...], ...]:
-        return ()
-
-
-class _LedgerConnection:
-    def __init__(self, ledger: "_FakeLedger") -> None:
-        self.ledger = ledger
-
-    def __enter__(self) -> "_LedgerConnection":
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        return None
-
-    def execute(self, query: object, params: tuple[object, ...] = ()) -> _LedgerCursor:
-        return self.ledger.execute(query, params)
-
-
-class _FakeLedger:
-    def __init__(self, at_error: tuple[_LedgerRow, ...], after_peer: tuple[_LedgerRow, ...]) -> None:
-        self.rows = at_error
-        self.after_peer = after_peer
-        self._peer_observed = False
-
-    def connect(self, *args: object, **kwargs: object) -> _LedgerConnection:
-        return _LedgerConnection(self)
-
-    def execute(self, query: object, params: tuple[object, ...]) -> _LedgerCursor:
-        text: Final = str(query)
-        if "WHERE migration_name = %s" not in text or not params:
-            return _LedgerCursor()
-        if not self._peer_observed:
-            self.rows = self.after_peer
-            self._peer_observed = True
-        matching: Final = tuple(
-            row
-            for row in self.rows
-            if row.migration_name == params[0] and (len(params) == 1 or row.started_at == params[1])
-        )
-        if "rolled_back_at IS NULL" in text:
-            unresolved: Final = next((row for row in matching if not row.finished and not row.rolled_back), None)
-            return _LedgerCursor((unresolved.logs,) if unresolved else None)
-        if "IS NOT NULL" in text:
-            resolved: Final = next((row for row in matching if row.finished or row.rolled_back), None)
-            return _LedgerCursor((1,) if resolved else None)
-        return _LedgerCursor()
+_LOCK_TIMEOUT_MIGRATION: Final = "20260818000000_add_spend_log_timestamps"
 
 
 @pytest.mark.parametrize(
@@ -1060,464 +765,6 @@ def test_v2_migrations_use_the_direct_connection_with_the_runtime_schema(pooled,
     assert migrated["DATABASE_URL"] == expected
     assert migrated["PRISMA_OFFLINE_MODE"] == "true"
     assert configured["DATABASE_URL"] == pooled
-
-
-class _MigrateDeployHarness:
-    """Drives _setup_database_v2 with a scripted sequence of
-    `prisma migrate deploy` outcomes, with every recovery command faked out so
-    nothing touches a database or the packaged migrations directory."""
-
-    def __init__(
-        self,
-        monkeypatch,
-        tmp_path,
-        outcomes,
-        repeat_last=False,
-        confirmed_migrations=(),
-        ledger: "_FakeLedger | None" = None,
-        database_url: str = "postgresql://u:p@localhost:9/x",
-        prisma_env: dict[str, str] | None = None,
-    ):
-        import subprocess as subprocess_module
-
-        import litellm_proxy_extras.utils as utils_module
-
-        self.deploy_calls: list[Sequence[str]] = []
-        self.deploy_environments = []
-        self.deploy_prisma_environments: list[dict[str, str]] = []
-        self.resolved = []
-        self.rolled_back = []
-        self.sleeps = []
-        self.baselines = 0
-        self._outcomes = list(outcomes)
-        self._repeat_last = repeat_last
-        self._subprocess_module = subprocess_module
-        self.confirmed_migrations = set(confirmed_migrations)
-
-        if ledger is None:
-            monkeypatch.delenv("DATABASE_URL", raising=False)
-            monkeypatch.delenv("DIRECT_URL", raising=False)
-        else:
-            monkeypatch.setenv("DATABASE_URL", database_url)
-            monkeypatch.delenv("DIRECT_URL", raising=False)
-            monkeypatch.setattr("psycopg.connect", ledger.connect)
-        monkeypatch.setenv("LITELLM_MIGRATION_DIR", str(tmp_path))
-        monkeypatch.setattr(utils_module.prisma_toolchain, "run_prisma", self._fake_run)
-        monkeypatch.setattr(utils_module, "_get_prisma_env", lambda: prisma_env or {})
-        monkeypatch.setattr(utils_module.time, "sleep", self.sleeps.append)
-
-        self.baseline_succeeds = True
-        self.on_deploy: Callable[[str], None] = lambda database_url: None
-
-    def _fake_baseline(self, *args, **kwargs):
-        self.baselines += 1
-        if not self.baseline_succeeds:
-            raise RuntimeError("The existing schema was not verified")
-
-    def _next_outcome(self):
-        if self._outcomes:
-            if self._repeat_last and len(self._outcomes) == 1:
-                return self._outcomes[0]
-            return self._outcomes.pop(0)
-        raise AssertionError("prisma migrate deploy called more times than scripted")
-
-    def _fake_run(self, cmd: Sequence[str], *, env: Mapping[str, str], **kwargs: object):
-        if cmd[1:] == ["migrate", "deploy"]:
-            self.deploy_calls.append(cmd)
-            self.deploy_environments.append(env.get("DATABASE_URL", ""))
-            self.on_deploy(env.get("DATABASE_URL", ""))
-            self.deploy_prisma_environments.append(dict(env))
-            outcome = self._next_outcome()
-            if outcome == "ok":
-                return _FakeCompleted()
-            if outcome == "timeout":
-                raise self._subprocess_module.TimeoutExpired(cmd, 1)
-            raise self._subprocess_module.CalledProcessError(1, cmd, stderr=outcome)
-        if cmd[1:4] == ["migrate", "resolve", "--rolled-back"] and len(cmd) == 5:
-            self.rolled_back.append(cmd[4])
-            return _FakeCompleted()
-        raise AssertionError(f"unexpected prisma command: {cmd}")
-
-    def run(self):
-        while not ProxyExtrasDBManager._run_database_v2(
-            use_migrate=True,
-            recover_completed=self._fake_recovery,
-            baseline_existing=self._fake_baseline,
-        ):
-            continue
-        return True
-
-    def _fake_recovery(self, name):
-        if name not in self.confirmed_migrations:
-            return False
-        self.confirmed_migrations.remove(name)
-        self.resolved.append(name)
-        return True
-
-
-class TestConcurrentP3009Recovery:
-    @pytest.mark.parametrize(
-        "after_peer",
-        (
-            (_LedgerRow(_P3009_MIGRATION_NAME, _P3009_STARTED_AT, rolled_back=True, logs=_P3009_DEADLOCK_LOGS),),
-            (
-                _LedgerRow(_P3009_MIGRATION_NAME, _P3009_STARTED_AT, rolled_back=True, logs=_P3009_DEADLOCK_LOGS),
-                _LedgerRow(_P3009_MIGRATION_NAME, "2026-10-02 23:21:11.539224 UTC"),
-            ),
-            (_LedgerRow(_P3009_MIGRATION_NAME, _P3009_STARTED_AT, finished=True, logs=_P3009_DEADLOCK_LOGS),),
-        ),
-        ids=("rolled-back", "rolled-back-beside-a-fresh-in-flight-row", "finished"),
-    )
-    def test_a_p3009_row_a_peer_already_recovered_is_retried(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-        after_peer: tuple[_LedgerRow, ...],
-    ) -> None:
-        deadlocked_row: Final = _LedgerRow(
-            _P3009_MIGRATION_NAME,
-            _P3009_STARTED_AT,
-            logs=_P3009_DEADLOCK_LOGS,
-        )
-        harness: Final = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            [_p3009_stderr(_P3009_MIGRATION_NAME, _P3009_STARTED_AT), "ok"],
-            ledger=_FakeLedger(at_error=(deadlocked_row,), after_peer=after_peer),
-        )
-
-        assert harness.run() is True
-        assert len(harness.deploy_calls) == 2
-
-    @pytest.mark.parametrize(
-        "ledger_rows",
-        (
-            (
-                _LedgerRow(
-                    _P3009_MIGRATION_NAME,
-                    _P3009_STARTED_AT,
-                    logs='ERROR: syntax error at or near "SLECT"',
-                ),
-            ),
-            (
-                _LedgerRow(
-                    _P3009_MIGRATION_NAME,
-                    _P3009_STARTED_AT,
-                    logs='ERROR: syntax error at or near "SLECT"',
-                ),
-                _LedgerRow(
-                    _P3009_MIGRATION_NAME,
-                    "2026-10-02 23:19:40.120000 UTC",
-                    rolled_back=True,
-                    logs=_P3009_DEADLOCK_LOGS,
-                ),
-            ),
-        ),
-        ids=("only-row", "beside-a-recovered-earlier-attempt"),
-    )
-    def test_an_unresolved_p3009_row_without_the_deadlock_marker_stops(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-        ledger_rows: tuple[_LedgerRow, ...],
-    ) -> None:
-        harness: Final = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            [_p3009_stderr(_P3009_MIGRATION_NAME, _P3009_STARTED_AT)],
-            ledger=_FakeLedger(at_error=ledger_rows, after_peer=ledger_rows),
-        )
-
-        with pytest.raises(RuntimeError, match="Migration completion could not be verified"):
-            harness.run()
-        assert len(harness.deploy_calls) == 1
-
-
-def _session_name(database_url: str) -> str:
-    from urllib.parse import parse_qsl, urlsplit
-
-    names: Final = tuple(value for key, value in parse_qsl(urlsplit(database_url).query) if key == "application_name")
-    assert len(names) == 1, database_url
-    return names[0]
-
-
-def _without_session_name(database_url: str) -> str:
-    return re.sub(r"[?&]application_name=litellm-migrate-[0-9a-f]+$", "", database_url)
-
-
-def test_tagged_environment_replaces_the_application_name_and_keeps_every_other_parameter() -> None:
-    from litellm_proxy_extras.migration_lock import tagged_environment
-
-    tagged: Final = tagged_environment(
-        {
-            "DATABASE_URL": "postgresql://u:p%40ss@db:5432/x?schema=tenant&application_name=litellm-prisma"
-            "&options=-c%20lock_timeout%3D5000",
-            "PRISMA_OFFLINE_MODE": "true",
-        },
-        "litellm-migrate-abc",
-    )
-
-    assert tagged == {
-        "DATABASE_URL": "postgresql://u:p%40ss@db:5432/x?schema=tenant&options=-c%20lock_timeout%3D5000"
-        "&application_name=litellm-migrate-abc",
-        "PRISMA_OFFLINE_MODE": "true",
-    }
-
-
-def test_tagged_environment_without_a_database_url_is_unchanged() -> None:
-    from litellm_proxy_extras.migration_lock import tagged_environment
-
-    environment: Final = {"PRISMA_OFFLINE_MODE": "true"}
-
-    assert tagged_environment(environment, "litellm-migrate-abc") is environment
-
-
-class TestMigrateDeployAttemptAccounting:
-    def test_a_deploy_killed_at_its_time_limit_has_its_own_sessions_rolled_back_before_the_retry(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        database_url: Final = "postgresql://u:p@localhost:9/x"
-        harness: Final = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            ["timeout", "timeout", "ok"],
-            ledger=_FakeLedger(at_error=(), after_peer=()),
-            database_url=database_url,
-            prisma_env={"DATABASE_URL": database_url},
-        )
-        events: Final[list[str]] = []
-        harness.on_deploy = lambda url: events.append(f"deploy {_session_name(url)}")
-
-        while not ProxyExtrasDBManager._run_database_v2(
-            use_migrate=True,
-            roll_back_killed=lambda session_name, attempt_started: events.append(f"roll back {session_name}"),
-        ):
-            continue
-
-        first, second, third = (_session_name(url) for url in harness.deploy_environments)
-        assert len({first, second, third}) == 3, "each attempt needs its own session name"
-        assert events == [
-            f"deploy {first}",
-            f"roll back {first}",
-            f"deploy {second}",
-            f"roll back {second}",
-            f"deploy {third}",
-        ]
-
-    def test_a_deploy_that_fails_on_its_own_is_not_rolled_back_as_killed(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        harness: Final = _MigrateDeployHarness(monkeypatch, tmp_path, [_P3005_STDERR, "ok"])
-        killed: Final[list[str]] = []
-
-        while not ProxyExtrasDBManager._run_database_v2(
-            use_migrate=True,
-            baseline_existing=harness._fake_baseline,
-            roll_back_killed=lambda session_name, attempt_started: killed.append(session_name),
-        ):
-            continue
-
-        assert killed == []
-
-    def test_migrate_deploy_does_not_add_startup_options_to_a_pooled_url(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        from urllib.parse import parse_qsl, urlsplit
-
-        pooled_url: Final = "postgresql://pool/db?schema=tenant&connection_limit=5"
-        harness: Final = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            ["ok"],
-            ledger=_FakeLedger(at_error=(), after_peer=()),
-            database_url=pooled_url,
-            prisma_env={"DATABASE_URL": pooled_url},
-        )
-
-        assert harness.run() is True
-        received_url: Final = harness.deploy_environments[0]
-        assert _without_session_name(received_url) == pooled_url
-        assert all(key != "options" for key, _ in parse_qsl(urlsplit(received_url).query))
-
-    def test_a_push_created_database_finishes_bootstrapping(self, monkeypatch, tmp_path):
-        harness = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            [_P3005_STDERR, "ok"],
-        )
-
-        assert harness.run() is True
-        assert harness.baselines == 1
-        assert harness.resolved == []
-        assert len(harness.deploy_calls) == 2
-
-    def test_repeated_recovery_of_one_migration_still_gives_up(self, monkeypatch, tmp_path):
-        harness = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            [_p3018_stderr("20250329084805_new_cron_job_table")],
-            repeat_last=True,
-            confirmed_migrations=("20250329084805_new_cron_job_table",),
-        )
-
-        with pytest.raises(RuntimeError):
-            harness.run()
-        assert len(harness.deploy_calls) == 2
-        assert harness.resolved == ["20250329084805_new_cron_job_table"]
-
-    def test_timeouts_still_spend_the_budget(self, monkeypatch, tmp_path):
-        harness = _MigrateDeployHarness(monkeypatch, tmp_path, ["timeout"], repeat_last=True)
-
-        with pytest.raises(RuntimeError):
-            harness.run()
-        assert len(harness.deploy_calls) == _ATTEMPT_BUDGET
-
-    def test_an_unverified_baseline_stops_without_replaying_migrations(self, monkeypatch, tmp_path):
-        harness = _MigrateDeployHarness(monkeypatch, tmp_path, [_P3005_STDERR], repeat_last=True)
-        harness.baseline_succeeds = False
-
-        with pytest.raises(RuntimeError):
-            harness.run()
-        assert len(harness.deploy_calls) == 1
-
-    def test_lock_contention_does_not_spend_the_failure_budget(self, monkeypatch, tmp_path):
-        harness = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            ["Error: P1002\nTimed out waiting for the advisory lock"] * 6 + ["ok"],
-        )
-        assert harness.run() is True
-        assert len(harness.deploy_calls) == 7
-
-    def test_duplicate_object_error_without_completion_proof_is_fatal(self, monkeypatch, tmp_path):
-        harness = _MigrateDeployHarness(monkeypatch, tmp_path, [_p3018_stderr("20260101000000_x")])
-        with pytest.raises(RuntimeError, match="cannot be auto-recovered"):
-            harness.run()
-        assert harness.resolved == []
-        assert len(harness.deploy_calls) == 1
-
-    @pytest.mark.parametrize("name", ("20260101000000_x", "20260101000000_migration with spaces"))
-    def test_an_interrupted_migration_with_confirmed_sql_can_finish(self, monkeypatch, tmp_path, name):
-        harness = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            [f"Error: P3009\nThe `{name}` migration failed", "ok"],
-            confirmed_migrations=(name,),
-        )
-        assert harness.run() is True
-        assert harness.resolved == [name]
-
-    def test_an_interrupted_migration_without_confirmation_stops(self, monkeypatch, tmp_path):
-        name = "20260101000000_x"
-        started = "2026-09-12 20:15:06.694553 UTC"
-        report = f"Error: P3009\nThe `{name}` migration started at {started} failed"
-        harness = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            [report],
-        )
-        with pytest.raises(RuntimeError, match="Migration completion could not be verified") as failure:
-            harness.run()
-        message = str(failure.value)
-        assert name in message
-        assert started in message
-        assert "start record but no successful completion record" in message
-        assert "cannot determine whether its SQL committed" in message
-        assert "avoid repeating or skipping database changes" in message
-        assert "_prisma_migrations" in message
-        assert "migration.sql" in message
-        assert "same database" in message
-        assert "Only after verifying every migration change is present" in message
-        assert "prisma migrate resolve --applied <migration_name>" in message
-        assert "Only after verifying no migration changes remain" in message
-        assert "prisma migrate resolve --rolled-back <migration_name>" in message
-        assert "leave migration history unchanged" in message
-        assert "Repeated restarts alone" in message
-        assert report in message
-        assert len(harness.deploy_calls) == 1
-        assert harness.resolved == []
-
-    def test_an_unrecoverable_error_is_not_retried(self, monkeypatch, tmp_path):
-        harness = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            ['Error: P3018\n\nMigration name: 20260101000000_x\n\nERROR: syntax error at or near "SLECT"\n'],
-            repeat_last=True,
-        )
-
-        with pytest.raises(RuntimeError):
-            harness.run()
-        assert len(harness.deploy_calls) == 1
-        assert harness.resolved == []
-
-
-class TestMigrationLockTimeoutRecovery:
-    """A migration whose DDL wait Postgres cancelled (55P03, from the lock_timeout the
-    migration SQL sets locally) is retryable: the half-written ledger row is rolled back and
-    the next attempt reruns the migration, priced like a deadlock retry."""
-
-    def test_a_lock_timed_out_migration_rolls_back_and_retries(self, monkeypatch, tmp_path):
-        harness = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            [_P3018_LOCK_TIMEOUT_STDERR, "ok"],
-        )
-
-        assert harness.run() is True
-        assert len(harness.deploy_calls) == 2
-        assert harness.rolled_back == [_LOCK_TIMEOUT_MIGRATION]
-        assert len(harness.sleeps) == 1
-
-    def test_repeated_lock_timeouts_spend_the_failure_budget(self, monkeypatch, tmp_path):
-        harness = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            [_P3018_LOCK_TIMEOUT_STDERR],
-            repeat_last=True,
-        )
-
-        with pytest.raises(RuntimeError, match="SET LOCAL lock_timeout"):
-            harness.run()
-        assert len(harness.deploy_calls) == _ATTEMPT_BUDGET
-        assert harness.rolled_back == [_LOCK_TIMEOUT_MIGRATION] * _ATTEMPT_BUDGET
-
-    def test_lock_timeout_on_prismas_own_lock_wait_is_contention(self, monkeypatch, tmp_path):
-        harness = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            [_LOCK_TIMEOUT_CONTENTION_STDERR] * 6 + ["ok"],
-        )
-
-        assert harness.run() is True
-        assert len(harness.deploy_calls) == 7
-        assert harness.rolled_back == []
-        assert harness.sleeps == []
-
-    def test_a_p3009_row_logging_a_lock_timeout_rolls_back_and_retries(self, monkeypatch, tmp_path):
-        locked_row = _LedgerRow(
-            _LOCK_TIMEOUT_MIGRATION,
-            _P3009_STARTED_AT,
-            logs=_P3018_LOCK_TIMEOUT_STDERR,
-        )
-        harness = _MigrateDeployHarness(
-            monkeypatch,
-            tmp_path,
-            [_p3009_stderr(_LOCK_TIMEOUT_MIGRATION, _P3009_STARTED_AT), "ok"],
-            ledger=_FakeLedger(at_error=(locked_row,), after_peer=(locked_row,)),
-        )
-
-        assert harness.run() is True
-        assert len(harness.deploy_calls) == 2
-        assert harness.rolled_back == [_LOCK_TIMEOUT_MIGRATION]
-
-    def test_a_lock_timeout_with_a_permission_error_stays_fatal(self, monkeypatch, tmp_path):
-        stderr = _P3018_LOCK_TIMEOUT_STDERR + "ERROR: permission denied for table LiteLLM_SpendLogs\n"
-        harness = _MigrateDeployHarness(monkeypatch, tmp_path, [stderr])
-
-        with pytest.raises(RuntimeError, match="insufficient"):
-            harness.run()
-        assert len(harness.deploy_calls) == 1
-        assert harness.rolled_back == []
 
 
 class TestLogMigrationLockHolders:
@@ -1599,36 +846,6 @@ class TestLogMigrationLockHolders:
         ProxyExtrasDBManager._log_migration_lock_holders("99999999999999_not_on_disk")
 
         assert connections == []
-
-
-@pytest.mark.parametrize(
-    "steps,logs,script,expected",
-    (
-        (1, "", b"CREATE TABLE item (id int);", True),
-        (0, "", b"CREATE TABLE item (id int);", False),
-        (0, "already exists", b"CREATE TABLE item (id int);", False),
-        (1, "permission denied", b"CREATE TABLE item (id int);", False),
-        (1, "", b"CREATE TABLE item (id text);", False),
-        (2, "", b"CREATE TABLE item (id int);", False),
-    ),
-)
-def test_migration_completion_requires_a_matching_successful_script(steps, logs, script, expected):
-    import hashlib
-
-    from litellm_proxy_extras.migration_recovery import MigrationProgress
-
-    progress = MigrationProgress(hashlib.sha256(b"CREATE TABLE item (id int);").hexdigest(), steps, logs)
-    assert progress.confirms_completion(frozenset({hashlib.sha256(script).hexdigest()})) is expected
-
-
-def test_prisma_lock_waiting_has_its_own_deadline():
-    from litellm_proxy_extras.utils import _MigrateAttemptBudget
-
-    budget = _MigrateAttemptBudget(attempts_left=4, contention_seconds_left=2)
-    waiting = budget.after_contention(1)
-    assert waiting.attempts_left == 4
-    with pytest.raises(RuntimeError, match="advisory lock"):
-        waiting.after_contention(2)
 
 
 class TestJWTKeyMappingCascade:
@@ -1796,6 +1013,71 @@ class TestStripPrismaQueryParams:
         cleaned = ProxyExtrasDBManager._strip_prisma_query_params(url)
 
         assert self._query(cleaned) == {"sslmode": "verify-full", "sslrootcert": "/certs/ca.pem"}
+
+    @pytest.mark.parametrize("sslmode", ["", "&sslmode=require", "&sslmode=prefer"])
+    def test_strict_without_a_ca_uses_system_roots_and_checks_the_hostname(
+        self, sslmode: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from psycopg import pq
+
+        monkeypatch.setattr(pq, "version", lambda: 160000)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("APPDATA", str(tmp_path))
+        monkeypatch.delenv("PGSSLROOTCERT", raising=False)
+        url: Final = f"postgresql://writer/db?sslaccept=strict{sslmode}"
+
+        settings: Final = conninfo_to_dict(ProxyExtrasDBManager._strip_prisma_query_params(url))
+
+        assert settings["sslrootcert"] == "system"
+        assert settings["sslmode"] == "verify-full"
+
+    def test_older_libpq_uses_the_openssl_ca_file_for_strict_connections(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from psycopg import pq
+
+        bundle: Final = tmp_path / "bundle.pem"
+        bundle.touch()
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("APPDATA", str(tmp_path))
+        monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+        monkeypatch.delenv("PGSSLROOTCERT", raising=False)
+        monkeypatch.setattr(pq, "version", lambda: 150000)
+
+        url: Final = ProxyExtrasDBManager._strip_prisma_query_params("postgresql://writer/db?sslaccept=strict")
+        settings: Final = conninfo_to_dict(url)
+
+        assert settings["sslrootcert"] == str(bundle)
+        assert settings["sslmode"] == "verify-full"
+
+    def test_strict_preserves_an_installed_libpq_root_certificate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("APPDATA", str(tmp_path))
+        monkeypatch.delenv("PGSSLROOTCERT", raising=False)
+        user_root: Final = tmp_path / ("postgresql" if os.name == "nt" else ".postgresql") / "root.crt"
+        user_root.parent.mkdir()
+        user_root.touch()
+
+        url: Final = ProxyExtrasDBManager._strip_prisma_query_params("postgresql://writer/db?sslaccept=strict")
+        settings: Final = conninfo_to_dict(url)
+
+        assert settings["sslrootcert"] == str(user_root)
+        assert settings["sslmode"] == "verify-full"
+
+    def test_strict_honors_the_libpq_environment_root_and_preserves_client_credentials(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PGSSLROOTCERT", "/ca.pem")
+        url: Final = "postgresql://writer/db?sslaccept=strict&sslcert=/client.crt&sslkey=/client.key"
+
+        settings: Final = conninfo_to_dict(ProxyExtrasDBManager._strip_prisma_query_params(url))
+
+        assert settings.get("sslrootcert", os.environ["PGSSLROOTCERT"]) == "/ca.pem"
+        assert settings["sslmode"] == "verify-full"
+        assert settings["sslcert"] == "/client.crt"
+        assert settings["sslkey"] == "/client.key"
 
     def test_strict_with_tls_disabled_stays_off(self):
         url = "postgresql://writer/db?sslmode=disable&sslcert=/certs/ca.pem&sslaccept=strict"
@@ -1995,297 +1277,6 @@ class TestMigrationJobOwnedDrift:
         assert 'ALTER TABLE "LiteLLM_BudgetTable" ADD COLUMN     "updated_by" TEXT;' in filtered
 
 
-_P3018_UNCLASSIFIED_STDERR: Final = (
-    "Error: P3018\n\n"
-    "A migration failed to apply. New migrations cannot be applied before the error is "
-    "recovered from.\n\n"
-    "Migration name: 20260921190000_agent_identity\n\n"
-    "Database error code: 23505\n\n"
-    "Database error:\n"
-    'ERROR: could not create unique index "agent_identity_key"\n'
-    "DETAIL: Key (agent_id)=(agent-1) is duplicated.\n"
-)
-
-
-_FAKE_PRISMA_PID: Final = 424242
-
-
-class TestV1MigrationFailuresLogAtError:
-    @staticmethod
-    def _run_v1_migrations(
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-        *,
-        deploy_stderr: Optional[str] = None,
-        deploy_timeout: bool = False,
-        diff_stderr: Optional[str] = None,
-        database_url: Optional[str] = None,
-        member_budget_rename_pending: bool = False,
-    ) -> tuple[bool, list[list[str]], list[int]]:
-        import litellm_proxy_extras.utils as utils_module
-
-        class _MemberColumnCheck:
-            def __enter__(self) -> "_MemberColumnCheck":
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
-
-            def execute(self, query: str, params: tuple[str]) -> "_MemberColumnCheck":
-                return self
-
-            def fetchone(self) -> tuple[int] | None:
-                return (1,) if member_budget_rename_pending else None
-
-        monkeypatch.setattr(
-            "psycopg.connect", lambda conninfo, *, connect_timeout, autocommit, client_encoding: _MemberColumnCheck()
-        )
-        calls: Final[list[list[str]]] = []
-        killed_pids: Final[list[int]] = []
-
-        class _FakePrismaPopen:
-            def __init__(
-                self,
-                argv: tuple[str, ...],
-                *,
-                env: Optional[dict[str, str]] = None,
-                stdout: object = None,
-                stderr: object = None,
-                text: object = None,
-                start_new_session: object = None,
-            ) -> None:
-                self.args: Final = argv
-                self.argv: Final = argv
-                self.pid: Final = _FAKE_PRISMA_PID
-                self.returncode: Optional[int] = None
-                calls.append(list(argv))
-
-            def __enter__(self) -> "_FakePrismaPopen":
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
-
-            def _subcommand(self) -> tuple[str, str]:
-                known: Final = (
-                    ("migrate", "deploy"),
-                    ("migrate", "diff"),
-                    ("migrate", "resolve"),
-                    ("db", "execute"),
-                )
-                for index in range(len(self.argv) - 1):
-                    pair: Final = tuple(self.argv[index : index + 2])
-                    if pair in known:
-                        return pair
-                return ("", "")
-
-            def communicate(self, timeout: Optional[float] = None) -> tuple[str, str]:
-                subcommand: Final = self._subcommand()
-                if subcommand == ("migrate", "deploy"):
-                    if deploy_timeout:
-                        raise subprocess.TimeoutExpired(self.argv, timeout)
-                    if deploy_stderr is not None:
-                        self.returncode = 1
-                        return "", deploy_stderr
-                    self.returncode = 0
-                    return "No pending migrations to apply", ""
-                if subcommand == ("migrate", "diff") and diff_stderr is not None:
-                    self.returncode = 1
-                    return "", diff_stderr
-                self.returncode = 0
-                return "", ""
-
-        migration_dir: Final = tmp_path / "migration_dir"
-        migration_dir.mkdir()
-        if database_url is None:
-            monkeypatch.delenv("DATABASE_URL", raising=False)
-        else:
-            monkeypatch.setenv("DATABASE_URL", database_url)
-        monkeypatch.setenv("LITELLM_MIGRATION_DIR", str(migration_dir))
-        monkeypatch.setattr(
-            utils_module.prisma_toolchain.subprocess, "Popen", _FakePrismaPopen
-        )
-        monkeypatch.setattr(
-            utils_module.prisma_toolchain.os, "killpg", lambda pid, sig: killed_pids.append(pid)
-        )
-        monkeypatch.setattr(utils_module.time, "sleep", lambda seconds: None)
-
-        succeeded: Final = ProxyExtrasDBManager._run_migrations(use_migrate=True, use_v2_resolver=False)
-        return succeeded, calls, killed_pids
-
-    @staticmethod
-    def _deploy_call_count(calls: list[list[str]]) -> int:
-        return sum(1 for call in calls if tuple(call[-2:]) == ("migrate", "deploy"))
-
-    @staticmethod
-    def _error_messages(caplog: pytest.LogCaptureFixture) -> list[str]:
-        return [
-            record.getMessage()
-            for record in caplog.records
-            if record.levelno >= logging.ERROR and record.name.startswith("litellm_proxy_extras")
-        ]
-
-    def test_an_unrecognized_prisma_error_logs_its_stderr_at_error(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        stderr: Final = "Error: P1001: Can't reach database server at db:5432"
-        with caplog.at_level(logging.ERROR, logger="litellm_proxy_extras"):
-            succeeded, calls, _ = self._run_v1_migrations(
-                monkeypatch, tmp_path, deploy_stderr=stderr
-            )
-
-        assert succeeded is False
-        assert self._deploy_call_count(calls) == 4
-        assert any(stderr in message for message in self._error_messages(caplog))
-
-    def test_an_unclassified_p3018_logs_its_stderr_and_retry_failure_at_error(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        with caplog.at_level(logging.ERROR, logger="litellm_proxy_extras"):
-            succeeded, calls, _ = self._run_v1_migrations(
-                monkeypatch, tmp_path, deploy_stderr=_P3018_UNCLASSIFIED_STDERR
-            )
-
-        assert succeeded is False
-        assert self._deploy_call_count(calls) == 4
-        messages: Final = self._error_messages(caplog)
-        assert any(
-            "20260921190000_agent_identity" in message and "is duplicated" in message
-            for message in messages
-        )
-        assert any(
-            "The process failed to execute" in message and "Retrying... (3 attempts left)" in message
-            for message in messages
-        )
-
-    def test_called_process_error_with_no_command_retries_all_v1_attempts(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        import litellm_proxy_extras.utils as utils_module
-
-        migration_dir: Final = tmp_path / "migration_dir"
-        migration_dir.mkdir()
-        monkeypatch.setenv("LITELLM_MIGRATION_DIR", str(migration_dir))
-        monkeypatch.delenv("DATABASE_URL", raising=False)
-        monkeypatch.delenv("DIRECT_URL", raising=False)
-        monkeypatch.setenv("PRISMA_OFFLINE_MODE", "true")
-        monkeypatch.setenv("PRISMA_CLI_PATH", sys.executable)
-        monkeypatch.setattr(utils_module.time, "sleep", lambda seconds: None)
-        calls: Final[list[None]] = []
-
-        class _FakePrismaPopen:
-            def __init__(
-                self,
-                argv: tuple[str, ...],
-                *,
-                env: Optional[dict[str, str]] = None,
-                stdout: object = None,
-                stderr: object = None,
-                text: object = None,
-                start_new_session: object = None,
-            ) -> None:
-                self.args: Final = None
-                self.returncode: Final = 1
-                calls.append(None)
-
-            def __enter__(self) -> "_FakePrismaPopen":
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
-
-            def communicate(self, timeout: Optional[float] = None) -> tuple[str, str]:
-                return "", "Error: P3018 unclassified"
-
-        monkeypatch.setattr(
-            utils_module.prisma_toolchain.subprocess, "Popen", _FakePrismaPopen
-        )
-
-        try:
-            succeeded: Final = ProxyExtrasDBManager._run_migrations(
-                use_migrate=True, use_v2_resolver=False
-            )
-        except TypeError as error:
-            pytest.fail(
-                f"_run_migrations raised TypeError after {len(calls)} Popen calls: {error}",
-                pytrace=False,
-            )
-
-        assert succeeded is False
-        assert len(calls) == 4
-
-    def test_a_timeout_logs_at_error_naming_the_migrate_deploy_timeout_env_var(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        from litellm_proxy_extras.prisma_toolchain import PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR
-
-        with caplog.at_level(logging.ERROR, logger="litellm_proxy_extras"):
-            succeeded, calls, killed_pids = self._run_v1_migrations(
-                monkeypatch, tmp_path, deploy_timeout=True
-            )
-
-        assert succeeded is False
-        assert self._deploy_call_count(calls) == 4
-        assert killed_pids == [_FAKE_PRISMA_PID] * 4
-        assert any(
-            "timed out" in message and PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR in message
-            for message in self._error_messages(caplog)
-        )
-
-    def test_a_recovered_baseline_logs_nothing_at_error(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        with caplog.at_level(logging.ERROR, logger="litellm_proxy_extras"):
-            succeeded, calls, _ = self._run_v1_migrations(
-                monkeypatch,
-                tmp_path,
-                deploy_stderr=_P3005_STDERR,
-                database_url="postgresql://user:pass@db:5432/litellm",
-            )
-
-        assert succeeded is True
-        assert tuple(calls[0][-2:]) == ("migrate", "deploy")
-        assert self._error_messages(caplog) == []
-
-    def test_a_baseline_refuses_while_the_member_budget_rename_is_pending(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        with pytest.raises(RuntimeError) as err:
-            self._run_v1_migrations(
-                monkeypatch,
-                tmp_path,
-                deploy_stderr=_P3005_STDERR,
-                database_url="postgresql://user:pass@db:5432/litellm",
-                member_budget_rename_pending=True,
-            )
-        assert "20261112120000_rename_customer_member_budget_columns" in str(err.value)
-
-    def test_a_failed_baseline_recovery_logs_its_stderr_at_error(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        database_url: Final = "postgresql://llmproxy:s3cr3t 'p\"w@db:5432/litellm"
-        monkeypatch.delenv("DIRECT_URL", raising=False)
-        with caplog.at_level(logging.DEBUG, logger="litellm_proxy_extras"):
-            succeeded, calls, _ = self._run_v1_migrations(
-                monkeypatch,
-                tmp_path,
-                deploy_stderr=_P3005_STDERR,
-                diff_stderr=f"baseline diff failed: XYZ-7731 for {database_url}",
-                database_url=database_url,
-            )
-
-        assert succeeded is False
-        assert self._deploy_call_count(calls) == 4
-        assert [
-            record.getMessage()
-            for record in caplog.records
-            if "s3cr3t" in record.getMessage() or 'p"w' in record.getMessage()
-        ] == []
-        messages: Final = self._error_messages(caplog)
-        assert any("postgresql://REDACTED@db:5432/litellm" in message for message in messages)
-        assert any("XYZ-7731" in message for message in messages)
-
-
 @pytest.mark.parametrize(
     "database_url,direct_url,text,expected",
     (
@@ -2330,6 +1321,12 @@ class TestV1MigrationFailuresLogAtError:
             None,
             "postgresql://db/litellm?sslpassword=zq'7x",
             "postgresql://db/litellm?REDACTED",
+        ),
+        (
+            None,
+            "postgresql://db/litellm?%73slpassword=pa+ss%27word",
+            "Failed to decode private key with passphrase 'pa ss'word' (pa%20ss%27word)",
+            "Failed to decode private key with passphrase 'REDACTED' (REDACTED)",
         ),
         (
             None,
@@ -2438,189 +1435,3 @@ def test_repair_survives_an_unreachable_database(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@127.0.0.1:9/x?schema=whatever")
 
     assert ProxyExtrasDBManager.repair_invalid_indexes() is False
-
-
-@pytest.mark.parametrize(
-    "environment",
-    (
-        {"DATABASE_URL": "postgresql://pool/db"},
-        {"DATABASE_URL": "postgresql://pool/db?pgbouncer=true", "DIRECT_URL": "postgresql://writer/db"},
-    ),
-    ids=("pooled-only", "pooled-with-direct"),
-)
-def test_prisma_runs_its_migrations_without_a_session_advisory_lock(environment):
-    from litellm_proxy_extras.migration_lock import migration_environment
-
-    migrated = migration_environment(environment)
-
-    assert migrated["PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK"] == "1"
-    assert "PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK" not in migration_environment({"PRISMA_OFFLINE_MODE": "true"})
-
-
-@pytest.mark.parametrize("inherited", ({}, {"PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK": "1"}), ids=("unset", "inherited"))
-def test_prisma_keeps_its_own_advisory_lock_when_psycopg_cannot_be_imported(
-    unloadable_psycopg: str, inherited: dict[str, str]
-) -> None:
-    from litellm_proxy_extras.migration_lock import migration_environment
-
-    environment: Final = {
-        "DATABASE_URL": "postgresql://pool/db?schema=tenant&pgbouncer=true",
-        "DIRECT_URL": "postgresql://writer/db?sslmode=require",
-        "PRISMA_OFFLINE_MODE": "true",
-        **inherited,
-    }
-
-    migrated: Final = migration_environment(environment)
-
-    assert "PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK" not in migrated
-    assert migrated["DATABASE_URL"] == "postgresql://writer/db?sslmode=require&schema=tenant"
-    assert migrated["PRISMA_OFFLINE_MODE"] == "true"
-
-
-class TestV2MigrationsWithoutPsycopg:
-    """With psycopg unloadable, deploy runs under Prisma's own lock so the migration job finishes,
-    and any recovery that needs the coordinator connection stops with a clear error."""
-
-    DATABASE_URL: Final = "postgresql://user:secret@pool:5432/litellm?schema=tenant"
-    DIRECT_URL: Final = "postgresql://user:secret@writer:5432/litellm"
-
-    def _harness(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcomes: list[str]) -> "_MigrateDeployHarness":
-        prisma_env: Final = {
-            "DATABASE_URL": self.DATABASE_URL,
-            "DIRECT_URL": self.DIRECT_URL,
-            "PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK": "1",
-        }
-        harness: Final = _MigrateDeployHarness(monkeypatch, tmp_path, outcomes, prisma_env=prisma_env)
-        monkeypatch.setenv("DATABASE_URL", self.DATABASE_URL)
-        monkeypatch.setenv("DIRECT_URL", self.DIRECT_URL)
-        return harness
-
-    def test_the_migration_job_succeeds_under_prismas_own_lock(
-        self,
-        unloadable_psycopg: str,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        harness: Final = self._harness(monkeypatch, tmp_path, ["ok"])
-
-        with caplog.at_level(logging.WARNING, logger="litellm_proxy_extras"):
-            finished: Final = ProxyExtrasDBManager.run_migration_job(
-                True, True, setup=ProxyExtrasDBManager._run_migrations
-            )
-
-        assert finished is True
-        assert len(harness.deploy_calls) == 1
-        deployed_with: Final = harness.deploy_prisma_environments[0]
-        assert "PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK" not in deployed_with
-        assert _without_session_name(deployed_with["DATABASE_URL"]) == f"{self.DIRECT_URL}?schema=tenant"
-        warnings: Final = "\n".join(record.getMessage() for record in caplog.records)
-        assert "prisma runs its migrations under its own advisory lock" in warnings
-        assert "skipping the request-log index build" in warnings
-        assert unloadable_psycopg in warnings
-
-    @pytest.mark.parametrize(
-        "stderr",
-        (_P3005_STDERR, _p3009_stderr(_P3009_MIGRATION_NAME, _P3009_STARTED_AT)),
-        ids=("baseline", "completed-migration-recovery"),
-    )
-    def test_recovery_that_needs_the_coordinator_stops_with_a_clear_error(
-        self,
-        unloadable_psycopg: str,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-        stderr: str,
-    ) -> None:
-        harness: Final = self._harness(monkeypatch, tmp_path, [stderr])
-
-        with pytest.raises(RuntimeError) as raised:
-            ProxyExtrasDBManager._setup_database_v2(use_migrate=True)
-
-        message: Final = str(raised.value)
-        assert message.startswith(
-            f"The v2 migration coordinator lock needs psycopg, which could not be imported: {unloadable_psycopg}."
-        )
-        assert "secret" not in message
-        assert len(harness.deploy_calls) == 1
-
-
-class TestMigrateDeployRunsUnderTheCoordinatorLock:
-    """`prisma migrate deploy` only runs while the injected lock is held, and the lock is
-    released again before the resolver handles the outcome, success or failure."""
-
-    @staticmethod
-    def _recording_lock(events: list[str]):
-        from contextlib import contextmanager
-
-        @contextmanager
-        def lock():
-            events.append("lock")
-            try:
-                yield
-            finally:
-                events.append("unlock")
-
-        return lock
-
-    def test_deploy_runs_between_lock_and_unlock(self, monkeypatch, tmp_path):
-        import litellm_proxy_extras.utils as utils_module
-
-        events: list[str] = []
-        harness = _MigrateDeployHarness(monkeypatch, tmp_path, ["ok"])
-        original_run = harness._fake_run
-
-        def run_and_record(cmd: Sequence[str], *, env: Mapping[str, str], **kwargs: object):
-            events.append("deploy")
-            return original_run(cmd, env=env, **kwargs)
-
-        monkeypatch.setattr(utils_module.prisma_toolchain, "run_prisma", run_and_record)
-
-        assert ProxyExtrasDBManager._run_database_v2(True, deploy_lock=self._recording_lock(events)) is True
-        assert events == ["lock", "deploy", "unlock"]
-
-    def test_a_failed_deploy_releases_the_lock_before_the_retry(self, monkeypatch, tmp_path):
-        import litellm_proxy_extras.utils as utils_module
-
-        events: list[str] = []
-        harness = _MigrateDeployHarness(
-            monkeypatch, tmp_path, ["Error: P1002\nTimed out waiting for the advisory lock", "ok"]
-        )
-        original_run = harness._fake_run
-
-        def run_and_record(cmd: Sequence[str], *, env: Mapping[str, str], **kwargs: object):
-            events.append("deploy")
-            return original_run(cmd, env=env, **kwargs)
-
-        monkeypatch.setattr(utils_module.prisma_toolchain, "run_prisma", run_and_record)
-
-        assert ProxyExtrasDBManager._run_database_v2(True, deploy_lock=self._recording_lock(events)) is True
-        assert events == ["lock", "deploy", "unlock", "lock", "deploy", "unlock"]
-
-    def test_a_deadlock_rollback_runs_under_the_coordinator_lock(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        import litellm_proxy_extras.utils as utils_module
-
-        migration_name: Final = "20260921190000_agent_identity"
-        stderr: Final = (
-            "Error: P3018\n\n"
-            "A migration failed to apply. New migrations cannot be applied before the error is recovered from.\n\n"
-            f"Migration name: {migration_name}\n\n"
-            "Database error code: 40P01\n\n"
-            f"Database error:\n{_P3009_DEADLOCK_LOGS}"
-        )
-        events: Final[list[str]] = []
-        harness: Final = _MigrateDeployHarness(monkeypatch, tmp_path, [stderr, "ok"])
-        original_run: Final = harness._fake_run
-
-        def run_and_record(cmd: Sequence[str], *, timeout: float, env: Mapping[str, str]) -> _FakeCompleted:
-            if cmd[1:] == ["migrate", "deploy"]:
-                events.append("deploy")
-            elif cmd[1:4] == ["migrate", "resolve", "--rolled-back"]:
-                events.append("rollback")
-            return original_run(cmd, timeout=timeout, env=env)
-
-        monkeypatch.setattr(utils_module.prisma_toolchain, "run_prisma", run_and_record)
-
-        assert ProxyExtrasDBManager._run_database_v2(True, deploy_lock=self._recording_lock(events)) is True
-        assert events == ["lock", "deploy", "unlock", "lock", "rollback", "unlock", "lock", "deploy", "unlock"]

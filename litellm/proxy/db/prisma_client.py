@@ -1253,10 +1253,10 @@ class PrismaManager:
     @staticmethod
     def setup_database(use_migrate: bool = False, use_v2_resolver: bool = False) -> bool:
         """
-        Set up the database using either prisma migrate or prisma db push
+        Set up the database using SQL migration files or prisma db push.
 
         Args:
-            use_migrate: Use `prisma migrate deploy` instead of `db push`.
+            use_migrate: Apply the SQL migration files in order.
             use_v2_resolver: Opt into the v2 migration resolver that avoids
                 the diff-and-force recovery behavior (which caused schema
                 thrashing during rolling deploys). Defaults to False.
@@ -1265,55 +1265,46 @@ class PrismaManager:
             bool: True if setup was successful, False otherwise
         """
 
+        try:
+            from litellm_proxy_extras.utils import ProxyExtrasDBManager
+        except ImportError as exc:
+            verbose_proxy_logger.error("LiteLLM could not import proxy extras: %s", exc)
+            return False
+
+        if use_migrate:
+            return ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=use_v2_resolver)
+
+        try:
+            from litellm_proxy_extras.prisma_toolchain import (
+                prisma_command_timeout,
+                run_prisma,
+            )
+        except ImportError as exc:
+            verbose_proxy_logger.error("LiteLLM could not import the Prisma CLI runner: %s", exc)
+            return False
+
+        original_dir: Final = os.getcwd()
         for attempt in range(4):
-            original_dir = os.getcwd()
-            prisma_dir = PrismaManager._get_prisma_dir()
-            os.chdir(prisma_dir)
+            os.chdir(PrismaManager._get_prisma_dir())
             try:
-                if use_migrate:
-                    try:
-                        from litellm_proxy_extras.utils import ProxyExtrasDBManager
-                    except ImportError as e:
-                        verbose_proxy_logger.error("\x1b[1;31mLiteLLM: Failed to import proxy extras. Got %s\x1b[0m", e)
-                        return False
-
-                    prisma_dir = PrismaManager._get_prisma_dir()
-
-                    return ProxyExtrasDBManager.setup_database(
-                        use_migrate=use_migrate,
-                        use_v2_resolver=use_v2_resolver,
-                    )
-                else:
-                    try:
-                        from litellm_proxy_extras.prisma_toolchain import (
-                            prisma_command_timeout,
-                            run_prisma,
-                        )
-                    except ImportError as e:
-                        verbose_proxy_logger.error("\x1b[1;31mLiteLLM: Failed to import proxy extras. Got %s\x1b[0m", e)
-                        return False
-
-                    from litellm_proxy_extras.utils import ProxyExtrasDBManager
-
-                    ProxyExtrasDBManager.raise_if_lens_rename_pending()
-                    ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()  # pyright: ignore[reportUnknownMemberType]  # litellm-proxy-extras is an optional install
-                    PrismaManager._raise_if_partitioned_spend_logs()
-                    run_prisma(
-                        [
-                            "prisma",
-                            "db",
-                            "push",
-                            "--accept-data-loss",
-                            "--skip-generate",
-                        ],
-                        timeout=prisma_command_timeout(),
-                        env=os.environ.copy(),
-                        stdout=None,
-                        stderr=None,
-                    )
-                    PrismaManager._apply_environment_variables_revision_trigger()
-                    PrismaManager._apply_replica_identity_full_if_requested()
-                    return True
+                ProxyExtrasDBManager.raise_if_lens_rename_pending()
+                ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()  # pyright: ignore[reportUnknownMemberType]  # litellm-proxy-extras is an optional install
+                PrismaManager._raise_if_partitioned_spend_logs()
+                run_prisma(
+                    [
+                        "prisma",
+                        "db",
+                        "push",
+                        "--accept-data-loss",
+                        "--skip-generate",
+                    ],
+                    timeout=prisma_command_timeout(),
+                    env=os.environ.copy(),
+                    stdout=None,
+                    stderr=None,
+                )
+                PrismaManager._apply_environment_variables_revision_trigger()
+                PrismaManager._apply_replica_identity_full_if_requested()
             except subprocess.TimeoutExpired as e:
                 verbose_proxy_logger.warning("Attempt %s timed out after %.0fs", attempt + 1, e.timeout)
                 time.sleep(random.randrange(5, 15))
@@ -1322,6 +1313,8 @@ class PrismaManager:
                 retry_msg = f" Retrying... ({attempts_left} attempts left)" if attempts_left > 0 else ""
                 verbose_proxy_logger.warning("The process failed to execute. Details: %s.%s", e, retry_msg)
                 time.sleep(random.randrange(5, 15))
+            else:
+                return True
             finally:
                 os.chdir(original_dir)
         return False

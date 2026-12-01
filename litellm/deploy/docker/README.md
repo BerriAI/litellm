@@ -56,7 +56,7 @@ Every LiteLLM container runs the same image. The first word of the container com
 | `gateway`    | `python -m gateway.launch ...` (inference routes)   | 4000 |
 | `backend`    | `uvicorn litellm.runtime.backend.main:app ...` (management routes)  | 4001 |
 | `ui`         | nginx serving the static admin UI                   | 3000 |
-| `migrations` | `python -m litellm.runtime.migrations.run`, `prisma migrate deploy` then exit | |
+| `migrations` | `python -m litellm.runtime.migrations.run`, apply SQL migrations and build request-log indexes, then exit | |
 | `metrics`    | `python -m litellm.proxy.prometheus_metrics_server ...` | `--port` |
 | `collector`  | `python -m litellm.proxy.collector ...`             | |
 

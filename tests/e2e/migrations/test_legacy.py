@@ -3,16 +3,16 @@ from dataclasses import replace
 from typing import Final, Literal
 
 import pytest
+from e2e_metadata import Domain, Subject, meta
 
-from .checks import COMPLETE, assert_completed, confirmed_history, assert_original_proof, start_replicas
+from .checks import COMPLETE, assert_completed, assert_original_proof, confirmed_history, start_replicas
 from .containers import Containers, failed, ready, seeded
 from .database import Database, Databases
-from e2e_metadata import Domain, Subject, meta
 
 pytestmark: Final = [pytest.mark.e2e, pytest.mark.migration_startup]
 
 
-def adopt_legacy(containers: Containers, database: Database) -> None:
+def adopt_legacy(containers: Containers, database: Database, *, empty_ledger: bool = False) -> None:
     count: Final = database.query("SELECT count(*) FROM _prisma_migrations")[0][0]
     existing_keys: Final = database.query('SELECT token FROM "LiteLLM_VerificationToken" ORDER BY token')
     database.execute(
@@ -20,7 +20,7 @@ def adopt_legacy(containers: Containers, database: Database) -> None:
         "shadow_percentage, max_turns, ends_at, stopped_at) VALUES ('migration-legacy', "
         "'migration-legacy', 'target', 'router', 'judge', 1, 1, now(), now())"
     )
-    database.execute("DROP TABLE _prisma_migrations")
+    database.execute("TRUNCATE _prisma_migrations" if empty_ledger else "DROP TABLE _prisma_migrations")
     with ExitStack() as stack:
         replicas: Final = start_replicas(stack, containers, database)
         ready(replicas, database)
@@ -48,8 +48,11 @@ class TestLegacyMigrations:
             domain=Domain.DB,
         )
     )
-    def test_matching_schema_warns_and_starts(self, containers: Containers, database: Database) -> None:
-        adopt_legacy(containers, database)
+    @pytest.mark.parametrize("empty_ledger", (False, True), ids=("missing-ledger", "empty-ledger"))
+    def test_matching_schema_warns_and_starts(
+        self, containers: Containers, database: Database, empty_ledger: bool
+    ) -> None:
+        adopt_legacy(containers, database, empty_ledger=empty_ledger)
 
     @pytest.mark.parametrize("fault", ("schema_drift", "custom_migrations", "empty_ledger"))
     @meta(
@@ -64,10 +67,10 @@ class TestLegacyMigrations:
             database.execute("TRUNCATE _prisma_migrations")
         else:
             database.execute("DROP TABLE _prisma_migrations")
-        if fault == "schema_drift":
+        if fault != "custom_migrations":
             database.execute('ALTER TABLE "LiteLLM_VerificationToken" DROP COLUMN key_alias CASCADE')
         with containers.start(database, (COMPLETE,) if fault == "custom_migrations" else ()) as replica:
-            failed((replica,), "Cannot automatically baseline" if fault != "empty_ledger" else "migration")
+            failed((replica,), "Cannot automatically baseline")
         assert not database.exists("migration_effect")
         if database.exists("_prisma_migrations"):
             assert database.query(

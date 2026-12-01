@@ -12,7 +12,7 @@ Deploys the componentized LiteLLM proxy on AWS:
   - LLM data-plane prefixes (`/v1/chat/*`, `/v1/embeddings`, …) → `gateway`
   - UI assets (`/`, `/_next/*`, `/litellm-asset-prefix/*`, …) → `ui`
   - Everything else (management API: `/key/*`, `/user/*`, …) → `backend`
-- **One-off migration task** (`litellm-migrations`) that runs `prisma migrate deploy` through the `migrations` component of the same image
+- **One-off migration task** (`litellm-migrations`) that applies SQL migrations through the `migrations` component of the same image
 
 ## Bring your own networking, database, and Redis
 
@@ -75,7 +75,7 @@ does this automatically during `terraform apply` via a one-shot Fargate task
 (`postgres:16-alpine` running the bootstrap SQL with the master password from
 Secrets Manager). The SQL is idempotent, so re-applies are safe.
 
-The same apply also runs the prisma schema migration via the existing
+The same apply also runs the schema migration via the existing
 `litellm-migrations` task definition, and the gateway/backend services
 `depends_on` the migration so they don't start until the schema is in place.
 

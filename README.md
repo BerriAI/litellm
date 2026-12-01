@@ -649,7 +649,7 @@ Provider API keys live in Secret Manager; reference resource IDs (e.g. `projects
 - Managed Postgres (writer + reader) and Redis
 - Versioned object store for proxy state + file uploads
 - An auto-generated `LITELLM_MASTER_KEY` in your cloud's secret manager
-- A one-off migration job that runs `prisma migrate deploy` before the proxy starts
+- A one-off job that applies SQL migrations before the proxy starts
 - The same `proxy_config` surface as the [Helm chart](./litellm/deploy/helm/litellm/) — pass YAML as a typed map
 
 The Terraform modules live at [`litellm/deploy/terraform/litellm/aws/`](./litellm/deploy/terraform/litellm/aws/) and [`litellm/deploy/terraform/litellm/gcp/`](./litellm/deploy/terraform/litellm/gcp/) in this repo; the registry entries are read-only mirrors updated on each release.

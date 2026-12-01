@@ -2910,7 +2910,7 @@ class TestRunServerDbSetup:
     @patch(
         "litellm.proxy.db.prisma_client.should_update_prisma_schema"
     )  # test-quality-ok: run_server always wires the DB; same isolation as the sibling CLI tests above
-    def test_migrations_run_when_the_prisma_cli_is_not_on_path(
+    def test_migrations_run_without_the_prisma_toolchain(
         self,
         mock_should_update_schema,
         mock_check_schema_diff,
@@ -2939,6 +2939,7 @@ class TestRunServerDbSetup:
 
         with (
             patch.dict(os.environ, clean_env, clear=True),
+            patch.dict("sys.modules", {"prisma": None}),
             patch.dict(
                 "sys.modules",
                 {
@@ -2967,7 +2968,7 @@ class TestRunServerDbSetup:
         ids=("database-url-set", "no-database-url"),
     )
     @patch("atexit.register")
-    def test_startup_exits_when_the_prisma_toolchain_is_missing_only_if_a_database_is_configured(
+    def test_db_push_requires_the_prisma_toolchain_only_if_a_database_is_configured(
         self,
         mock_atexit_register,
         database_url,
@@ -2975,7 +2976,7 @@ class TestRunServerDbSetup:
         tmp_path,
         capsys,
     ):
-        """A DATABASE_URL with no way to run the Prisma CLI is fatal; no DATABASE_URL needs no Prisma at all."""
+        """Explicit db push needs the Prisma CLI when a database is configured."""
         from litellm_proxy_extras import prisma_toolchain
 
         from litellm.proxy.proxy_cli import run_server
@@ -3007,7 +3008,7 @@ class TestRunServerDbSetup:
             patch.object(prisma_toolchain.importlib.util, "find_spec", side_effect=hide_prisma),
             pytest.raises(SystemExit) if exits else nullcontext() as exit_info,
         ):
-            run_server.main(["--local", "--skip_server_startup"], standalone_mode=False)
+            run_server.main(["--local", "--skip_server_startup", "--use_prisma_db_push"], standalone_mode=False)
 
         out = capsys.readouterr().out
         if exits:

@@ -1,5 +1,5 @@
 """Read-only checks that the rows already in the database can take the pending schema
-changes, run before `prisma migrate deploy` and before each request-log index build.
+changes, run before the SQL migrations and before each request-log index build.
 
 Postgres has a short list of schema statements that fail because of existing rows: a
 btree index whose entry for some row would not fit in a third of a page (2704 bytes on
@@ -118,33 +118,17 @@ def checks_for_index(table: str, name: str, columns: tuple[str, ...]) -> tuple[C
     return (Check("too_long", table, columns, f'CREATE INDEX "{name}"', "request-log index", index=name),)
 
 
-def _applied_migrations(connection: "psycopg.Connection[tuple[object, ...]]", schema: str) -> frozenset[str]:
-    import psycopg
-    from psycopg import sql
-
-    try:
-        rows: Final = connection.execute(
-            sql.SQL("SELECT migration_name FROM {} WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL").format(
-                sql.Identifier(schema, "_prisma_migrations")
-            )
-        ).fetchall()
-    except psycopg.errors.UndefinedTable:
-        return frozenset()
-    return frozenset(str(row[0]) for row in rows)
-
-
 def pending_migrations(
     connection: "psycopg.Connection[tuple[object, ...]]", schema: str, migrations_dir: Path
 ) -> tuple[tuple[str, str], ...]:
     """(name, sql) of every shipped migration the ledger has not finished, oldest first.
     Without a ledger every migration is pending, and the checks skip tables that do not exist yet."""
-    applied: Final = _applied_migrations(connection, schema)
-    folders: Final = tuple(folder for folder in sorted(migrations_dir.iterdir()) if folder.is_dir())
-    return tuple(
-        (folder.name, (folder / "migration.sql").read_text())
-        for folder in folders
-        if folder.name not in applied and (folder / "migration.sql").is_file()
+    from litellm_proxy_extras.sql_migrations import ledger_state, pending_scripts
+
+    paths: Final = pending_scripts(
+        connection, schema, migrations_dir, has_history=ledger_state(connection, schema) == "populated"
     )
+    return tuple((path.parent.name, path.read_text(encoding="utf-8-sig")) for path in paths)
 
 
 def _int(value: object, default: int) -> int:
