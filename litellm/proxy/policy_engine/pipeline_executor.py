@@ -459,6 +459,8 @@ class PipelineExecutor:
             stream_already_sent: the client already received ``streaming_chunks``
                 live, so each step's rewrite is discarded right after the step and
                 every later step scans what the client received.
+            on_copied_raw_evaluations: receives pre-call raw-scan verdicts recorded
+                outside the pipeline's request metadata.
 
         Returns:
             PipelineExecutionResult with terminal action and step results
