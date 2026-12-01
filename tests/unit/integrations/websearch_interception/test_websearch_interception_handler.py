@@ -14,6 +14,7 @@ from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
+from litellm.integrations.websearch_interception.tools import get_litellm_web_search_tool_openai
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
@@ -23,6 +24,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.router_api import RouterSettings
+from litellm.types.integrations.websearch_interception import WebSearchInterceptionConfig
 from litellm.types.utils import CallTypes, LlmProviders
 
 
@@ -1287,3 +1289,63 @@ def test_is_web_search_tool_detection():
     else:
         print("\n❌ Some detection tests failed")
         return False
+
+
+async def _deployment_hook_converts_web_search(logger: WebSearchInterceptionLogger, provider: str) -> bool:
+    result: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "some-model",
+            "messages": [{"role": "user", "content": "What shipped in AI this week?"}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+            "custom_llm_provider": provider,
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+    return result is not None and result["tools"] == [get_litellm_web_search_tool_openai()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "provider", "intercepted"),
+    [
+        ({"enabled_providers": ["*"]}, "bedrock", True),
+        ({"enabled_providers": ["*"]}, "deepseek", True),
+        ({"enabled_providers": ["*"]}, "not_a_known_provider", True),
+        ({"enabled_providers": ["deepseek", "*"]}, "vertex_ai", True),
+        ({"enabled_providers": []}, "bedrock", True),
+        ({"enabled_providers": []}, "deepseek", False),
+        ({}, "bedrock", True),
+        ({}, "deepseek", False),
+        ({"enabled_providers": ["deepseek"]}, "deepseek", True),
+        ({"enabled_providers": ["deepseek"]}, "bedrock", False),
+    ],
+)
+async def test_yaml_enabled_providers_wildcard_and_empty_default(
+    config: WebSearchInterceptionConfig, provider: str, intercepted: bool
+):
+    logger: Final = WebSearchInterceptionLogger.from_config_yaml(config)
+
+    assert await _deployment_hook_converts_web_search(logger, provider) is intercepted
+
+
+@pytest.mark.asyncio
+async def test_wildcard_runs_agentic_loop_for_a_provider_not_listed():
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["*"])
+    response: Final = {
+        "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": LITELLM_WEB_SEARCH_TOOL_NAME, "input": {"query": "LiteLLM"}}
+        ]
+    }
+
+    should_run, tools_dict = await logger.async_should_run_agentic_loop(
+        response=response,
+        model="deepseek-chat",
+        messages=[],
+        tools=[{"name": "WebSearch"}],
+        stream=False,
+        custom_llm_provider="deepseek",
+        kwargs={},
+    )
+
+    assert should_run is True
+    assert len(tools_dict["tool_calls"]) == 1
