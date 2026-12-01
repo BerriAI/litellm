@@ -72,7 +72,9 @@ fn without_stores(inference: Inference) -> AppState {
         inference: inference.gateway,
         redis: RedisClients::default(),
         database: None,
-        keys: None,
+        database_unread: false,
+        auth_store: None,
+        jwt_io: Arc::new(litellm_gateway::JwtIo::new(litellm_http::Client::for_test())),
         spend_logs: None,
         entitlements: Arc::new(Entitlements::Community),
         environment: Arc::new(litellm_env::ProcessEnvironment),
@@ -80,6 +82,10 @@ fn without_stores(inference: Inference) -> AppState {
         variables: Environment::default(),
         gateway_requests: None,
         gateway_requests_flush: None,
+        flushes: litellm_gateway::FlushSupervisor::default(),
+        metrics: litellm_gateway::Metrics::new(&|_: &str| None::<String>, &Environment::default())
+            .unwrap(),
+        mcp_servers: litellm_gateway::McpServers::default(),
     }
 }
 
@@ -319,11 +325,20 @@ async fn routed(config: &str, model: &str) -> axum::response::Response {
     app(config).await.oneshot(asking(&body)).await.unwrap()
 }
 
+/// The headers that tell what the router did for a call.
+const ROUTING_HEADERS: [&str; 5] = [
+    "x-litellm-model-id",
+    "x-litellm-model-group",
+    "x-litellm-attempted-retries",
+    "x-litellm-attempted-fallbacks",
+    "x-litellm-max-retries",
+];
+
 fn routing_headers(response: &axum::response::Response) -> Vec<(&str, &str)> {
     response
         .headers()
         .iter()
-        .filter(|(name, _)| name.as_str().starts_with("x-litellm-") && *name != "x-litellm-call-id")
+        .filter(|(name, _)| ROUTING_HEADERS.contains(&name.as_str()))
         .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
         .collect()
 }
@@ -535,6 +550,32 @@ async fn a_call_through_an_alias_reports_the_alias_as_its_model_group() {
             ("x-litellm-model-group", "alias"),
         ]
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_configured_discount_comes_off_a_served_calls_cost() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1000, "output_tokens": 100}
+        })))
+        .mount(&upstream)
+        .await;
+    let config = format!(
+        "model_list:\n  - model_name: priced\n    litellm_params:\n      model: anthropic/claude-opus-5-5\n      api_base: {}\n      api_key: test-key\nlitellm_settings:\n  cost_discount_config:\n    anthropic: 0.25\ngeneral_settings:\n  master_key: gateway-key\n",
+        upstream.uri(),
+    );
+
+    let response = routed(&config, "priced").await;
+
+    let amount =
+        |name: &str| -> f64 { response.headers()[name].to_str().unwrap().parse().unwrap() };
+    let listed = amount("x-litellm-response-cost-original");
+    assert!(listed > 0.0);
+    assert!((amount("x-litellm-response-cost") - listed * 0.75).abs() < 1e-12);
 }
 
 /// The proxy reads a group's usage by the group an alias names, and still reports the alias as the
@@ -1335,6 +1376,17 @@ async fn a_deployment_param_from_the_environment_reaches_the_provider_resolved(
     let forwarded = forwarded_body(deployment_params, json!({})).await;
 
     assert_eq!(forwarded.pointer(pointer), Some(&expected));
+}
+
+#[tokio::test]
+async fn a_param_the_model_does_not_support_is_dropped_under_the_global_drop_params() {
+    let forwarded = forwarded_body(
+        "litellm_settings:\n  drop_params: true\n",
+        json!({"speed": "fast"}),
+    )
+    .await;
+
+    assert_eq!(forwarded.get("speed"), None);
 }
 
 #[rstest]
