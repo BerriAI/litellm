@@ -209,13 +209,9 @@ fn a_retired_name_is_refused_with_the_code_that_names_its_replacement() {
             "{}",
             entry.id
         );
-        match known.replacement {
-            Some(replacement) => {
-                assert!(registered.contains(replacement), "{replacement}");
-                assert_eq!(known.code, format!("driver_retired_use_{replacement}"));
-            }
-            None => assert_eq!(known.code, "driver_retired_service_ended"),
-        }
+        let replacement = known.replacement.expect("a retired name has a replacement");
+        assert!(registered.contains(replacement), "{replacement}");
+        assert_eq!(known.code, format!("driver_retired_use_{replacement}"));
         assert!(
             !registered.contains(&entry.id),
             "{} is still registered",
@@ -236,10 +232,8 @@ fn every_name_without_a_driver_is_retired_or_blocked() {
         );
         assert_eq!(
             entry.replacement.is_some(),
-            entry.disposition == "retired"
-                && entry.id != "pangea"
-                && entry.id != "crowdstrike_aidr",
-            "{}",
+            entry.disposition == "retired",
+            "a retired name names its replacement: {}",
             entry.id
         );
     }
@@ -253,7 +247,14 @@ fn the_names_that_gained_a_driver_are_registered_and_no_longer_listed() {
         .into_iter()
         .map(|e| e.id)
         .collect();
-    for name in ["javelin", "aim", "cato_networks", "llm_shield_proxy"] {
+    for name in [
+        "javelin",
+        "aim",
+        "cato_networks",
+        "llm_shield_proxy",
+        "pangea",
+        "crowdstrike_aidr",
+    ] {
         assert!(registered.contains(name), "{name}");
         assert!(!listed.contains(name), "{name}");
     }
