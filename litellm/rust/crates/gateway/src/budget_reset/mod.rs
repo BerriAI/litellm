@@ -377,7 +377,7 @@ impl Reset {
         let _ = self.counters.delete_floor(&counter);
         let twins: Vec<_> = counter
             .clone()
-            .committed()
+            .committed_twin()
             .into_iter()
             .chain([counter])
             .collect();

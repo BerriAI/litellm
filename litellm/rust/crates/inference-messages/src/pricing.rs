@@ -1564,6 +1564,9 @@ mod tests {
             (priced.usage.prompt_tokens, priced.usage.output.text),
             (4, 0)
         );
-        assert_eq!(meter.settled().unwrap().receipt.total, total(&priced.usage));
+        assert_eq!(
+            meter.settled_cost().unwrap().receipt.total,
+            total(&priced.usage)
+        );
     }
 }
