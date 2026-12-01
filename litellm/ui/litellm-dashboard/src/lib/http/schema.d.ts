@@ -18853,7 +18853,8 @@ export interface paths {
          *
          *     `all_members_without_key=True` leaves out `default_user_id`, the member the master key adds when it creates a
          *     team, and reports a member who has an email but no `user_id` as failed. A member who already owns a key in the
-         *     team that is neither blocked nor expired is skipped, so the call can be repeated safely. A blocked or expired key
+         *     team that is neither blocked nor expired is skipped, so the call can be repeated once the previous call has
+         *     finished. Two calls that overlap can each create a key for the same member. A blocked or expired key
          *     of that member gives up its alias when the new key needs it. At most 500 members are handled per call. With
          *     `all_members_without_key=True` on a larger team, `members_remaining` says how many are left, and calling again
          *     continues with them.
