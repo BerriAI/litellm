@@ -11,7 +11,7 @@ use litellm_callbacks::{
 };
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
-    Affiliation, Caller, Credential, Named, StoredKey, Team,
+    Affiliation, Caller, Credential, Named, StoredKey, Team, Via,
     record::{Budget, Label},
 };
 use litellm_gateway_inference::{
@@ -102,6 +102,13 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
             None,
         ),
     };
+    let LoggedOwnerAndTeam {
+        owner_email: user_email,
+        owner_spend: user_spend,
+        owner_max_budget: user_max_budget,
+        team_spend,
+        team_max_budget,
+    } = logged_owner_and_team(identity);
     Charged {
         key_hash,
         key_alias,
@@ -116,6 +123,76 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
         max_budget: budget.and_then(|budget| budget.max),
         budget_reset_at,
         metadata,
+        user_email,
+        user_spend,
+        user_max_budget,
+        team_spend,
+        team_max_budget,
+    }
+}
+
+/// What the proxy logs of a caller's owner and team, `user_api_key_user_*` and
+/// `user_api_key_team_*`.
+#[derive(Default)]
+struct LoggedOwnerAndTeam {
+    /// `user_api_key_user_email`.
+    owner_email: Option<String>,
+    /// `user_api_key_user_spend`.
+    owner_spend: Option<f64>,
+    /// `user_api_key_user_max_budget`.
+    owner_max_budget: Option<f64>,
+    /// `user_api_key_team_spend`.
+    team_spend: Option<f64>,
+    /// `user_api_key_team_max_budget`.
+    team_max_budget: Option<f64>,
+}
+
+/// A key's team values are those the cached key copies of its team. Its owner's are those of the
+/// owner's row, as `return_user_api_key_auth_obj` sets them over the key's own, or the key's own
+/// for a key whose owner has no row, with the email of the JWT a mapped key was reached by. The owner's budget is `effective_max_budget()`, which is its
+/// `max_budget` since a user with rollover credit goes to Python. A JWT logs the email the core
+/// read for it and its team row's values, as `auth_from_result` builds it with `team_grants`, and
+/// no owner spend or budget. The master key logs none.
+fn logged_owner_and_team(identity: &Authenticated<RustRows>) -> LoggedOwnerAndTeam {
+    let holder = &identity.affiliation.holder;
+    let team_row = || match holder.team() {
+        Some(Team::Row(team)) => Some(team.budget),
+        Some(Team::Unstored(_) | Team::KeyCopy(_)) | None => None,
+    };
+    match &identity.credential {
+        Credential::MasterKey => LoggedOwnerAndTeam::default(),
+        Credential::Key { key, via } => {
+            let team = key.team_budget_copy();
+            let own_email = match via {
+                Via::OwnToken => key.owner_copy().email.as_deref().map(str::to_owned),
+                Via::MappedJwt(jwt) => jwt.user_email.clone(),
+            };
+            let (owner_email, owner_spend, owner_max_budget) =
+                match holder.user().and_then(Named::as_stored) {
+                    Some(owner) => (
+                        owner.record.user_email.clone(),
+                        Some(owner.record.budget.spend),
+                        owner.record.budget.max,
+                    ),
+                    None => (own_email, key.owner_copy().spend, None),
+                };
+            LoggedOwnerAndTeam {
+                owner_email,
+                owner_spend,
+                owner_max_budget,
+                team_spend: team.spend,
+                team_max_budget: team.max,
+            }
+        }
+        Credential::Jwt { jwt, .. } => {
+            let team = team_row();
+            LoggedOwnerAndTeam {
+                owner_email: jwt.user_email.clone(),
+                team_spend: team.map(|budget| budget.spend),
+                team_max_budget: team.and_then(|budget| budget.max),
+                ..LoggedOwnerAndTeam::default()
+            }
+        }
     }
 }
 
@@ -519,8 +596,16 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
 
+    use std::sync::Arc;
+
     use super::*;
-    use crate::{callbacks::payloads::LoggingPayloads, host::auth::UserRow};
+    use crate::{
+        callbacks::payloads::LoggingPayloads,
+        host::{
+            Key,
+            auth::{OwnerCopy, TeamBudgetCopy, UserRow},
+        },
+    };
 
     /// Runs `look` on a fresh record of a Messages call holding a body that names `claude`.
     fn on_a_call<R>(look: impl FnOnce(&mut CallState) -> R) -> R {
@@ -852,6 +937,11 @@ mod tests {
                 holder: Holder::Member {
                     user: Named::Stored(UserRow::from(UserRecord {
                         user_id: "u1".to_owned(),
+                        user_email: Some("u1@example.com".to_owned()),
+                        budget: Budget {
+                            max: Some(5.0),
+                            spend: 1.0,
+                        },
                         ..UserRecord::default()
                     })),
                     team: Team::Row(TeamRecord {
@@ -877,6 +967,34 @@ mod tests {
                 ..EndUserRecord::default()
             },
         )
+    }
+
+    fn unstored_member_with_copies() -> Authenticated<RustRows> {
+        Authenticated::from(Caller {
+            credential: Credential::Key {
+                key: Key::from_hash("stored", None).with_copies(
+                    TeamBudgetCopy {
+                        spend: Some(4.0),
+                        max: Some(40.0),
+                    },
+                    OwnerCopy {
+                        email: Some(Arc::from("u1@example.com")),
+                        spend: Some(3.0),
+                    },
+                ),
+                via: Via::OwnToken,
+            },
+            affiliation: Affiliation {
+                holder: Holder::Member {
+                    user: Named::Unstored("u1".to_owned()),
+                    team: Team::Unstored("t1".to_owned()),
+                    membership: None,
+                },
+                org: None,
+                project: None,
+            },
+            end_user: None,
+        })
     }
 
     fn unstored() -> Authenticated<RustRows> {
@@ -958,6 +1076,26 @@ mod tests {
             end_user_id: Some("e1".to_owned()),
             spend: Some(0.0),
             metadata: Some(Map::new()),
+            user_email: Some("u1@example.com".to_owned()),
+            user_spend: Some(1.0),
+            user_max_budget: Some(5.0),
+            ..Charged::default()
+        }
+    )]
+    #[case::a_key_whose_owner_has_no_row_logs_its_own_copies(
+        unstored_member_with_copies(),
+        Charged {
+            key_hash: Some("stored".to_owned()),
+            team: Some(Label {
+                id: "t1".to_owned(),
+                alias: None,
+            }),
+            spend: Some(0.0),
+            metadata: Some(Map::new()),
+            user_email: Some("u1@example.com".to_owned()),
+            user_spend: Some(3.0),
+            team_spend: Some(4.0),
+            team_max_budget: Some(40.0),
             ..Charged::default()
         }
     )]
@@ -1012,6 +1150,7 @@ mod tests {
                 id: "t1".to_owned(),
                 alias: Some("team one".to_owned()),
             }),
+            team_spend: Some(0.0),
             ..Charged::default()
         }
     )]

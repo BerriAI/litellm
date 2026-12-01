@@ -383,6 +383,7 @@ impl Sent {
 #[case::user_agent_tags_settings("user_agent_tags_settings")]
 #[case::virtual_key_org("virtual_key_org")]
 #[case::virtual_key_membership("virtual_key_membership")]
+#[case::virtual_key_team_budgets("virtual_key_team_budgets")]
 #[case::jwt("jwt")]
 #[case::jwt_team_claim("jwt_team_claim")]
 #[case::jwt_without_enterprise("jwt_without_enterprise")]

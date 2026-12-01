@@ -36,23 +36,19 @@ requests:
   - name: a key owner's stored membership
     headers: {authorization: Bearer sk-plain}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: credential
-    over: team
+    expect: rust
 
   - name: no row for the key owner's membership
     headers: {authorization: Bearer sk-missing}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: credential
-    over: team
+    expect: rust
 
-  - name: the key owner's membership has an unserved budget
+  - name: the key owner's membership has a budget Python reserves against
     headers: {authorization: Bearer sk-capped}
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
-    reason: credential
-    over: max_budget
+    reason: settings
+    over: general_settings.disable_budget_reservation
 
   - name: the key owner's membership budget has a per-model map
     headers: {authorization: Bearer sk-structured}

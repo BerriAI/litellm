@@ -106,6 +106,16 @@ pub struct Charged {
     pub budget_reset_at: Option<String>,
     /// The key's `metadata` without its callback settings, `user_api_key_auth_metadata`.
     pub metadata: Option<Map<String, Value>>,
+    /// `user_api_key_user_email`.
+    pub user_email: Option<String>,
+    /// `user_api_key_user_spend`.
+    pub user_spend: Option<f64>,
+    /// `user_api_key_user_max_budget`.
+    pub user_max_budget: Option<f64>,
+    /// `user_api_key_team_spend`.
+    pub team_spend: Option<f64>,
+    /// `user_api_key_team_max_budget`.
+    pub team_max_budget: Option<f64>,
 }
 
 /// One call as it stands.

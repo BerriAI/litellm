@@ -1,15 +1,16 @@
 //! The gateway's answers to the spend log callback's host calls, the counterpart of the proxy's
 //! `SpendLogHost` (`rust_spend_logger.py`) and the counter step's `_CounterHost`.
 //!
-//! A caller the gateway serves is the master key, a key that names no team, owner, project,
-//! organization, budget or access group, or a JWT whose user, team and membership hold no budget or
+//! A caller the gateway serves is the master key, a key or a JWT whose team, user and membership
+//! hold nothing Rust does not read, with no project, organization, `budget_limits` window or
 //! access group, since `host/auth` and `admit` send any other to Python. So the caller's identity
 //! is already whole and its charge debits no budget window, customer, access group or committed
 //! counter. A lifetime counter's stored spend is read from its row (`Rows`), which a
 //! spend reader seeds and floors a counter from too. A counter with no row of its own, as a tag's
-//! is, starts from the spend the auth cache holds. The work Python does after a row is written
-//! or charged, its alerts and the logging payload's cost have no counterpart here yet and are
-//! answered with nothing.
+//! is, starts from the spend the auth cache holds. Once a call is charged, its cost is added to
+//! this pod's cached user, end user, team and tags, as `update_cache` adds it. The rest of the work
+//! Python does after a row is written or charged, its alerts and the logging payload's cost have
+//! no counterpart here yet and are answered with nothing.
 
 use std::sync::Arc;
 
@@ -71,6 +72,21 @@ enum StoredCounter {
 #[derive(Deserialize)]
 struct StoredSpend {
     counters: Vec<StoredCounter>,
+}
+
+/// What `update_cache` reads of an `AfterCharge`.
+#[derive(Deserialize)]
+struct AfterChargeFields {
+    /// The user charged, whose cached row gains the cost.
+    user_id: Option<String>,
+    /// The end user charged.
+    end_user_id: Option<String>,
+    /// The team charged.
+    team_id: Option<String>,
+    /// The tags charged, each a cached tag row.
+    tags: Option<Vec<String>>,
+    /// The cost added to each.
+    response_cost: f64,
 }
 
 #[derive(Deserialize)]
@@ -220,6 +236,43 @@ impl RustSpendLogHost {
             .await
     }
 
+    /// `update_cache` of a charged call: its cost added to this pod's copy of the user, end user,
+    /// team and each tag it was charged to, where this pod holds one, for as long as a management
+    /// object stays cached here. The key's projected soft budget alert and the proxy's own spend
+    /// are left out, since `admit` sends a key with a soft budget and a config that sets a proxy
+    /// `max_budget` or `alerting` to Python, and so is the customer spend alert.
+    fn update_cache(&self, charge: AfterChargeFields) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let cost = charge.response_cost;
+        let add = |object: AuthObject| {
+            let added = cache.add_local_spend(&object, cost).map(drop);
+            if let Err(error) = added {
+                tracing::warn!(error = %litellm_error::Report::new(&error), key = object.key(), response_cost = cost, "Spend tracking - failed to update a cached object's spend. Budget enforcement may use stale spend values.");
+            }
+        };
+        let AfterChargeFields {
+            user_id,
+            end_user_id,
+            team_id,
+            tags,
+            response_cost: _,
+        } = charge;
+        let tags = tags
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|tag| !tag.is_empty())
+            .map(AuthObject::Tag);
+        user_id
+            .map(AuthObject::User)
+            .into_iter()
+            .chain(end_user_id.map(AuthObject::EndUser))
+            .chain(team_id.map(AuthObject::Team))
+            .chain(tags)
+            .for_each(add);
+    }
+
     async fn reply(&self, call: &'static str, request: Value) -> HostReply {
         match call {
             EnrichKeyIdentity::NAME => {
@@ -264,8 +317,11 @@ impl RustSpendLogHost {
                 );
                 Ok(Value::Null)
             }
+            AfterCharge::NAME => {
+                self.update_cache(parse_request(request)?);
+                Ok(Value::Null)
+            }
             AfterWrite::NAME
-            | AfterCharge::NAME
             | LoggedCost::NAME
             | BatchAccounting::NAME
             | IncrementSearchFreeTier::NAME => Ok(Value::Null),
@@ -376,20 +432,21 @@ mod tests {
         }
     }
 
-    struct Charged {
+    /// What one charge queued and left on the key's counter.
+    struct ChargeOutcome {
         rows: Vec<Value>,
         key_spend: Option<f64>,
     }
 
     /// One success through the spend log callback with this host answering it.
-    async fn charge(cost: Option<f64>) -> Charged {
+    async fn charge(cost: Option<f64>) -> ChargeOutcome {
         let counters = Arc::new(SpendCounters::new(None));
         let rows = charged_on(&counters, &RustSpendLogHost::new(None, None), input(cost)).await;
         let counter = SpendCounter::Key {
             token: KEY.to_owned(),
             window: None,
         };
-        Charged {
+        ChargeOutcome {
             rows,
             key_spend: counters.get_local(&counter).unwrap().map(Number::as_f64),
         }
@@ -487,6 +544,60 @@ mod tests {
         assert_eq!(
             (rows[0]["request_tags"].clone(), spend("paid"), spend("eu")),
             (json!(r#"["paid", "eu"]"#), Some(spent), Some(0.25))
+        );
+    }
+
+    /// `update_cache`: the cost is added to this pod's copy of the user, end user and team the
+    /// call is charged to, and an object this pod does not hold stays uncached.
+    #[rstest]
+    #[tokio::test]
+    async fn a_charge_adds_its_cost_to_the_cached_user_end_user_and_team() {
+        let cache = crate::host::auth::keys::memory_cache();
+        let cached = |value: Value| litellm_python_compat::json::from_json(value);
+        cache
+            .set(
+                None,
+                &AuthObject::User("u1".to_owned()),
+                cached(json!({"user_id": "u1", "spend": 1.0})),
+                None,
+            )
+            .await
+            .unwrap();
+        cache
+            .set(
+                None,
+                &AuthObject::Team("t1".to_owned()),
+                cached(json!({"team_id": "t1", "spend": 2.0})),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut served = served();
+        served["identity"]["user_id"] = json!("u1");
+        served["identity"]["team_id"] = json!("t1");
+        served["identity"]["end_user_id"] = json!("e1");
+        let host = RustSpendLogHost::new(None, Some(cache.clone()));
+
+        charged_on(
+            &Arc::new(SpendCounters::new(None)),
+            &host,
+            input_of(served, Some(0.25)),
+        )
+        .await;
+
+        let spend = |object: AuthObject| {
+            cache
+                .get_local(&object)
+                .unwrap()
+                .map(|entry| super::spend(&entry))
+        };
+        assert_eq!(
+            (
+                spend(AuthObject::User("u1".to_owned())),
+                spend(AuthObject::Team("t1".to_owned())),
+                spend(AuthObject::EndUser("e1".to_owned())),
+            ),
+            (Some(1.25), Some(2.25), None)
         );
     }
 

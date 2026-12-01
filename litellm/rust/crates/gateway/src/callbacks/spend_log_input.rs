@@ -34,9 +34,9 @@ const CACHE_OFF: &str = "Cache OFF";
 ///   read, so admit cannot see it, but it only reaches background Responses jobs, which this
 ///   route never serves.
 /// - `end_user_max_budget` and `window_resets`: none. `host/auth` and `admit` send to Python any
-///   key with a team, owner, budget or access group, any JWT whose user, team or membership holds
-///   a budget, and any end user whose row holds a budget, so no served caller has a budget window
-///   or an end user that holds a budget.
+///   caller Python reserves a budget for, any `budget_limits` window, any access group and any end
+///   user whose row holds a budget, so no served caller has a budget window or an end user that
+///   holds a budget.
 /// - `batch_accounting`: false. `/v1/messages` is the only route served, and it runs no batch.
 /// - `response` and `kwargs_response_cost`: none. The gateway builds no logging payload yet, and
 ///   the cost comes from `Field::Cost`, which the served attempt's settled cost fills.
@@ -103,6 +103,7 @@ struct Metadata<'a> {
     user_api_key_hash: Option<&'a str>,
     user_api_key_alias: Option<&'a str>,
     user_api_key_user_id: Option<&'a str>,
+    user_api_key_user_email: Option<&'a str>,
     user_api_key_team_id: Option<&'a str>,
     user_api_key_team_alias: Option<&'a str>,
     user_api_key_org_id: Option<&'a str>,
@@ -208,6 +209,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
             user_api_key_hash: charged.key_hash.as_deref(),
             user_api_key_alias: charged.key_alias.as_deref(),
             user_api_key_user_id: charged.user_id.as_deref(),
+            user_api_key_user_email: charged.user_email.as_deref(),
             user_api_key_team_id: charged.team.as_ref().map(|team| team.id.as_str()),
             user_api_key_team_alias: charged.team.as_ref().and_then(|team| team.alias.as_deref()),
             user_api_key_org_id: charged.org.as_ref().map(|org| org.id.as_str()),

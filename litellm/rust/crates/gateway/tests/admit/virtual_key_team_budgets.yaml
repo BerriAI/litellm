@@ -1,0 +1,103 @@
+# With the budget reservation disabled, the budgets of a key's team, owner and team membership are
+# checked in Rust at read time (`callbacks/budget_check.rs`) and charged by the Rust spend log,
+# as a key's own is, so a key whose team, owner or membership holds `max_budget`,
+# `budget_duration` or `budget_reset_at` is served. A team's or a membership's soft budget, and an
+# owner's rollover budget, still go to Python over that column.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+    - model_name: unpriced
+      litellm_params:
+        model: anthropic/claude-unlisted-9
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    disable_budget_reservation: true
+
+database: true
+
+teams:
+  capped: {max_budget: 10}
+  spent: {max_budget: 10, spend: 12}
+  resets: {max_budget: 10, budget_duration: 30d, budget_reset_at: "2100-01-01T00:00:00"}
+  soft: {soft_budget: 5}
+  squad: {}
+
+users:
+  capped: {max_budget: 10, budget_duration: 30d, budget_reset_at: "2100-01-01T00:00:00"}
+  rollover: {max_budget: 10, rollover_max_budget: 20}
+  member: {}
+  soft_member: {}
+
+rows:
+  - LiteLLM_BudgetTable: {budget_id: member_budget, max_budget: 5, budget_duration: 7d, created_by: test, updated_by: test}
+  - LiteLLM_BudgetTable: {budget_id: member_soft, max_budget: 5, soft_budget: 4, created_by: test, updated_by: test}
+  - LiteLLM_TeamMembership: {team_id: squad, user_id: member, budget_id: member_budget}
+  - LiteLLM_TeamMembership: {team_id: squad, user_id: soft_member, budget_id: member_soft}
+
+keys:
+  sk-team: {team_id: capped}
+  sk-team-spent: {team_id: spent}
+  sk-team-resets: {team_id: resets}
+  sk-team-soft: {team_id: soft}
+  sk-owner: {user_id: capped}
+  sk-rollover: {user_id: rollover}
+  sk-member: {team_id: squad, user_id: member}
+  sk-soft-member: {team_id: squad, user_id: soft_member}
+
+requests:
+  - name: a key in a team with a budget
+    headers: {authorization: Bearer sk-team}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key in a team over its budget
+    headers: {authorization: Bearer sk-team-spent}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key in a team whose budget resets
+    headers: {authorization: Bearer sk-team-resets}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key in a team with a soft budget
+    headers: {authorization: Bearer sk-team-soft}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: soft_budget
+
+  - name: a key whose owner has a budget that resets
+    headers: {authorization: Bearer sk-owner}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key whose owner has a rollover budget
+    headers: {authorization: Bearer sk-rollover}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: rollover_max_budget
+
+  - name: a key whose membership has a budget that resets
+    headers: {authorization: Bearer sk-member}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key whose membership has a soft budget
+    headers: {authorization: Bearer sk-soft-member}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: soft_budget
+
+  - name: a key in a team with a budget calling a model the gateway cannot price
+    headers: {authorization: Bearer sk-team}
+    body: {model: unpriced, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: unpriced model_list.litellm_params.model anthropic/claude-unlisted-9
