@@ -8,6 +8,8 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
+use litellm_cost::money::UnitPrice;
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::view::{CatalogView, LoweredRow};
@@ -26,11 +28,9 @@ pub(crate) fn is_price_key(key: &str) -> bool {
     PRICE_BLOCKS.contains(&key) || FlatKey::parse(key).is_some()
 }
 
-/// A flat price is `null` or a number that is not negative, as the row's own key of that name is
+/// A flat price is `null` or what the row's own key of that name reads as a price
 fn is_price(key: &str, value: &Value) -> bool {
-    PRICE_BLOCKS.contains(&key)
-        || value.is_null()
-        || value.as_f64().is_some_and(|price| price >= 0.0)
+    PRICE_BLOCKS.contains(&key) || value.is_null() || UnitPrice::deserialize(value).is_ok()
 }
 
 /// A calendar date with no hour is midnight UTC. Anything else needs its own UTC offset
@@ -357,6 +357,18 @@ mod tests {
         assert_eq!(
             Value::Object(changes),
             json!({"output_cost_per_token": 5e-6})
+        );
+    }
+
+    #[rstest]
+    fn a_scheduled_price_written_as_a_numeric_string_replaces_the_price_before_it() {
+        let scheduled = json!([{"effective_at": "2027-01-01", "input_cost_per_token": "0.000002"}]);
+
+        let changes = changes_at(&scheduled, at("2027-01-02T00:00:00Z"));
+
+        assert_eq!(
+            Value::Object(changes),
+            json!({"input_cost_per_token": "0.000002"})
         );
     }
 }
