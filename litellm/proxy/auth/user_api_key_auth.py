@@ -74,6 +74,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     can_object_call_model,
     can_project_access_model,
     can_team_access_model,
+    can_user_call_model,
     check_end_user_budget,
     common_checks,
     delete_cache_key_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
@@ -94,6 +95,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     key_access_group_grants_model,
     key_model_aliases_for_auth_check,
     model_max_budget_of,
+    personal_key_team_model_access_applies,
     request_skips_budget_checks,
     resolve_and_validate_end_user_id,
     resolve_default_end_user_budget,
@@ -556,10 +558,39 @@ async def _first_callable_model(
     for candidate in candidates[:-1]:
         try:
             await can_key_call_resolved_model(candidate, None, valid_token, llm_router)
+            await _can_personal_key_owner_call_model(candidate, valid_token, llm_router)
         except (ProxyException, HTTPException):
             continue
         return candidate
     return candidates[-1]
+
+
+async def _can_personal_key_owner_call_model(
+    model: str, valid_token: UserAPIKeyAuth, llm_router: litellm.Router
+) -> None:
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    if valid_token.team_id is not None or valid_token.user_id is None:
+        return
+    if valid_token.dashboard_session_origin is not None and personal_key_team_model_access_applies(valid_token):
+        return
+    try:
+        owner: Final = await get_user_object(
+            user_id=valid_token.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=valid_token.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except UserNotFoundError:
+        return
+    await can_user_call_model(
+        model=model,
+        llm_router=llm_router,
+        user_object=owner,
+        key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+    )
 
 
 def get_model_names_for_budget_checks(

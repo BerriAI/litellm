@@ -6,10 +6,12 @@ from starlette.requests import Request
 
 import litellm
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import normalize_model_for_auth
 from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
 from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.redis.stores.auth_cache import AuthObject
 
 ALIAS = "gemini/gemini-flash-latest"
 VERSIONED = expand_model_latest_alias(ALIAS)[1]
@@ -108,6 +110,40 @@ async def test_auth_checks_the_versioned_config_model_for_a_latest_alias_request
     router = _router(("flash-latest", ALIAS), ("a", VERSIONED), ("b", VERSIONED))
     seen = await _model_auth_sees(monkeypatch, router, "flash-latest", UserAPIKeyAuth(token="t", models=allowed))
     assert seen == expected
+
+
+def test_a_config_model_the_callers_team_serves_with_another_model_is_not_a_target() -> None:
+    router = litellm.Router(
+        model_list=[
+            {"model_name": "flash-latest", "litellm_params": {"model": ALIAS, "api_key": "k"}},
+            {"model_name": "a", "litellm_params": {"model": VERSIONED, "api_key": "k"}},
+            {
+                "model_name": "a_team-1",
+                "litellm_params": {"model": "openai/gpt-x", "api_key": "k"},
+                "model_info": {"team_id": "team-1", "team_public_model_name": "a"},
+            },
+            {"model_name": "b", "litellm_params": {"model": VERSIONED, "api_key": "k"}},
+        ]
+    )
+    assert [latest_alias_versioned_models("flash-latest", router, team) for team in ("team-1", "team-2", None)] == [
+        ("b",),
+        ("a", "b"),
+        ("a", "b"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_personal_key_is_served_by_the_first_config_model_its_owner_may_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("owner-1"), value=LiteLLM_UserTable(user_id="owner-1", models=["b"])
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+    router = _router(("flash-latest", ALIAS), ("a", VERSIONED), ("b", VERSIONED), ("c", VERSIONED))
+    key = UserAPIKeyAuth(token="t", user_id="owner-1", models=["a", "b", "c"])
+    assert await _model_auth_sees(monkeypatch, router, "flash-latest", key) == "b"
 
 
 @pytest.mark.asyncio

@@ -53,7 +53,14 @@ def latest_alias_versioned_models(
     )
     if target is None:
         return ()
-    return tuple(name for name in _model_groups_serving_only(target, registry.deployments()) if name != model)
+    return tuple(
+        name
+        for name in _model_groups_serving_only(target, registry.deployments())
+        if name != model
+        and all(
+            underlying == target for _, underlying in _underlying_models(registry.deployments(name, team_id=team_id))
+        )
+    )
 
 
 def latest_alias_config_models(llm_router: RegistryReader) -> Mapping[str, tuple[str, ...]]:
