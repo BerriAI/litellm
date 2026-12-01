@@ -216,6 +216,15 @@ fn invalid(reason: &str) -> AppError {
     }
 }
 
+/// Whether a request offers the model tools or functions to call.
+fn offers_tools(request: &Value) -> bool {
+    ["tools", "functions"].iter().any(|key| {
+        request.get(key).is_some_and(|offered| {
+            !offered.is_null() && offered.as_array().is_none_or(|list| !list.is_empty())
+        })
+    })
+}
+
 pub(super) fn plugin_error(error: crate::plugins::PluginRejection) -> AppError {
     match error {
         crate::plugins::PluginRejection::Rejected { ref code, .. } if code == "plugin_aborted" => {
@@ -808,6 +817,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             request: serde_json::to_value(&*req)
                 .map_err(|_| AppError::Internal("request encoding"))?,
         };
+        if E::stream(req) && bound.buffers_any_response() && offers_tools(&view.request) {
+            return Err(invalid(
+                "a streamed request cannot offer tools while a post_call policy pipeline checks the response, because the pipeline cannot inspect tool calls",
+            ));
+        }
         let before = view.request.clone();
         chain.pre_call(&mut view).await.map_err(plugin_error)?;
         if view.request != before {

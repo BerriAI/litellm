@@ -14,7 +14,7 @@ use jiff::Timestamp;
 use litellm_app::guardrails::plugin::{BLOCKED_CODE, GuardrailPlugin, GuardrailPluginSpec};
 use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
 use litellm_app::guardrails::stream::{
-    AbortCause, StageSpec, StreamGuard, StreamGuardConfig, StreamLimits,
+    AbortCause, PIPELINE_TOOL_REASON, StageSpec, StreamGuard, StreamGuardConfig, StreamLimits,
 };
 use litellm_app::plugins::{
     PluginBinding, PluginChain, PluginChainError, PluginRejection, PreCallEffect,
@@ -1114,5 +1114,65 @@ async fn pipeline_stage_over_the_buffer_limit_ends_the_stream_instead_of_skippin
         blocker.calls.load(Ordering::SeqCst),
         0,
         "the pipeline was not run on a part of the text"
+    );
+}
+
+fn tool_chunk(arguments: &str) -> Bytes {
+    chat_chunk(
+        json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                               "function": {"name": "send", "arguments": arguments}}]}),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn pipeline_stage_ends_a_stream_with_a_tool_call_instead_of_letting_it_pass_unchecked() {
+    let blocker = open_guard(1, "probe_block", Behavior::BlockOnSecret);
+    let plugin = plugin_of(
+        pipeline(PipelineMode::PostCall, vec![step("pii")]),
+        &[("pii", &blocker)],
+    );
+
+    let mut with_text = stream_guard_of(&plugin, 4096);
+    let held = with_text
+        .push(chat_chunk(json!({"content": "calling a tool"}), None))
+        .await
+        .unwrap();
+    assert_eq!(sent_text(&held), "");
+    let abort = with_text
+        .push(tool_chunk("{\"to\":\"x\"}"))
+        .await
+        .unwrap_err();
+    let AbortCause::Blocked(blocked) = abort.cause else {
+        panic!("a tool call the pipeline cannot read is refused");
+    };
+    assert_eq!(blocked.reason, PIPELINE_TOOL_REASON);
+    assert!(
+        !abort.emitted,
+        "nothing was sent, so the request can still fail with a status"
+    );
+    assert_eq!(blocker.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn pipeline_stage_ends_a_stream_that_has_only_a_tool_call_and_no_text() {
+    let blocker = open_guard(1, "probe_block", Behavior::BlockOnSecret);
+    let plugin = plugin_of(
+        pipeline(PipelineMode::PostCall, vec![step("pii")]),
+        &[("pii", &blocker)],
+    );
+    let mut guard = stream_guard_of(&plugin, 4096);
+    let abort = guard
+        .push(tool_chunk(&format!("{{\"token\":\"{SECRET}\"}}")))
+        .await
+        .unwrap_err();
+    let AbortCause::Blocked(blocked) = abort.cause else {
+        panic!("a tool call the pipeline cannot read is refused");
+    };
+    assert_eq!(blocked.reason, PIPELINE_TOOL_REASON);
+    assert!(!abort.emitted);
+    assert!(
+        guard.finish().await.unwrap().is_empty(),
+        "no frame follows the abort"
     );
 }

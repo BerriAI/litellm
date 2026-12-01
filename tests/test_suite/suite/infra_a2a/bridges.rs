@@ -679,3 +679,32 @@ async fn bridges_refuse_a_registration_that_names_nothing_to_call() {
         );
     }
 }
+
+#[tokio::test]
+async fn databricks_agent_reports_the_usage_of_its_answer_only_when_it_gives_both_figures() {
+    let server = RecordingServer::start().await.unwrap();
+    let bridge = DatabricksAgentBridge::new(client());
+    let output = json!([{"type": "message", "content": [{"type": "output_text", "text": "hi"}]}]);
+    for (usage, expected) in [
+        (
+            json!({"input_tokens": 12, "output_tokens": 3, "total_tokens": 15}),
+            Some(litellm_ports::a2a::BridgeUsage {
+                input_tokens: 12,
+                output_tokens: 3,
+            }),
+        ),
+        (json!({"input_tokens": 12}), None),
+        (json!("many"), None),
+    ] {
+        server.queue(Reply::json(200, &json!({"output": output, "usage": usage})));
+        let reply = ask(
+            &bridge,
+            &backend(&server, bearer()),
+            &json!({"endpoint": "e"}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.usage, expected, "{usage}");
+    }
+}

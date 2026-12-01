@@ -56,7 +56,7 @@ impl LanggraphBridge {
             )
             .await?;
         let text = answer_text(&json_object(&answer)?).ok_or(A2aError::Malformed)?;
-        Ok(BridgeReply { text })
+        Ok(BridgeReply { text, usage: None })
     }
 }
 

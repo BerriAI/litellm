@@ -26,6 +26,7 @@ use litellm_domain::cost::meter::{InputUnit, Meter};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{AgentId, ModelGroupId, RequestId};
 use litellm_domain::money::{Money, Quantity, UnitPrice};
+use litellm_domain::platform::agent::bridge::BridgeConfig;
 use litellm_domain::platform::agent::card::{rpc_endpoint, served};
 use litellm_domain::platform::agent::headers::{AgentCfg, CallerFacts, outbound};
 use litellm_domain::platform::agent::price::{
@@ -42,8 +43,8 @@ use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::event::AgentAttribution;
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::a2a::{
-    A2aClient, A2aError, AgentBackend, AgentBridge, BridgeBackend, BridgeCredential, BridgeRequest,
-    DEFAULT_AGENT_TIMEOUT, RpcCall, SseEvent,
+    A2aClient, A2aError, AgentBackend, AgentBridge, BridgeBackend, BridgeCredential, BridgeReply,
+    BridgeRequest, BridgeUsage, DEFAULT_AGENT_TIMEOUT, RpcCall, SseEvent,
 };
 use litellm_ports::billing::{AdmittedOp, EventMeta, OperationKey, SettleItem};
 use litellm_ports::passthrough::PassthroughCredentials;
@@ -293,15 +294,15 @@ struct BridgeTarget {
     request_id: String,
 }
 
-/// The operator's parameters of a bridged agent: the `bridge` object of its limit policy.
+/// The parameters of a bridged agent, read through the typed configuration of its kind; one that
+/// does not parse is empty, which its bridge refuses.
 fn bridge_params(agent: &Agent) -> Map<String, Value> {
     agent
         .spec
-        .limit_policy
+        .bridge_config
         .as_ref()
-        .and_then(|policy| policy.get("bridge"))
-        .and_then(Value::as_object)
-        .cloned()
+        .and_then(|value| BridgeConfig::parse(&agent.spec.backend_kind, value).ok())
+        .map(|config| config.params())
         .unwrap_or_default()
 }
 
@@ -386,7 +387,7 @@ fn answer_events(id: &Value, text: &str, task: &str, context: &str) -> Vec<SseEv
 }
 
 impl BridgeTarget {
-    async fn answer(&self, call: &RpcCall) -> Result<String, A2aError> {
+    async fn answer(&self, call: &RpcCall) -> Result<BridgeReply, A2aError> {
         let text = message_text(&call.params).ok_or(A2aError::Malformed)?;
         let reply = self
             .bridge
@@ -398,22 +399,32 @@ impl BridgeTarget {
                 request_id: &self.request_id,
             })
             .await?;
-        Ok(reply.text)
+        Ok(reply)
     }
 
-    async fn send(&self, call: &RpcCall) -> Result<Value, A2aError> {
-        let text = self.answer(call).await?;
-        Ok(message_answer(&call.id, &text, &self.request_id))
+    async fn send(&self, call: &RpcCall) -> Result<(Value, Option<BridgeUsage>), A2aError> {
+        let reply = self.answer(call).await?;
+        Ok((
+            message_answer(&call.id, &reply.text, &self.request_id),
+            reply.usage,
+        ))
     }
 
     async fn stream(
         &self,
         call: &RpcCall,
-    ) -> Result<BoxStream<'static, Result<SseEvent, A2aError>>, A2aError> {
-        let text = self.answer(call).await?;
+    ) -> Result<
+        (
+            BoxStream<'static, Result<SseEvent, A2aError>>,
+            Option<BridgeUsage>,
+        ),
+        A2aError,
+    > {
+        let reply = self.answer(call).await?;
         let context = self.session.as_deref().unwrap_or(&self.request_id);
-        let events = answer_events(&call.id, &text, &self.request_id, context);
-        Ok(futures_util::stream::iter(events.into_iter().map(Ok)).boxed())
+        let events = answer_events(&call.id, &reply.text, &self.request_id, context);
+        let stream = futures_util::stream::iter(events.into_iter().map(Ok)).boxed();
+        Ok((stream, reply.usage))
     }
 }
 
@@ -957,6 +968,8 @@ fn end_of(error: &A2aError) -> End {
 struct Tally {
     input_tokens: u64,
     output_tokens: u64,
+    /// The platform reported these tokens; they are not an estimate.
+    reported: bool,
 }
 
 /// The admitted operation of one billed call and what its settlement needs.
@@ -996,7 +1009,11 @@ fn breakdown(version: PriceVersion, amount: Money) -> CostBreakdown {
 fn usage_of(requests: u64, tally: Tally) -> Usage {
     Usage {
         requests,
-        usage_source: UsageSource::Estimated,
+        usage_source: if tally.reported {
+            UsageSource::Upstream
+        } else {
+            UsageSource::Estimated
+        },
         input_uncached: tally.input_tokens,
         output_text: tally.output_tokens,
         ..Usage::default()
@@ -1006,7 +1023,11 @@ fn usage_of(requests: u64, tally: Tally) -> Usage {
 impl Ledger {
     fn charge(&self, tally: Tally) -> Money {
         let estimate = Estimate {
-            input_tokens: tally.input_tokens.max(self.input_tokens),
+            input_tokens: if tally.reported {
+                tally.input_tokens
+            } else {
+                tally.input_tokens.max(self.input_tokens)
+            },
             output_tokens: tally.output_tokens,
         };
         let amount = cost(&self.price, None, &estimate).unwrap_or_else(|error| {
@@ -1037,11 +1058,15 @@ impl Ledger {
             ),
             End::Completed => (
                 BillingEvent::Settle {
-                    basis: SettlementBasis::ContractEstimated,
+                    basis: if tally.reported {
+                        SettlementBasis::Authoritative
+                    } else {
+                        SettlementBasis::ContractEstimated
+                    },
                 },
                 usage_of(1, tally),
                 self.charge(tally),
-                Some(json!({"estimated": true})),
+                Some(json!({"estimated": !tally.reported})),
             ),
             End::Unknown => (
                 BillingEvent::Settle {
@@ -1268,15 +1293,25 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 let tally = Tally {
                     input_tokens,
                     output_tokens: 0,
+                    ..Tally::default()
                 };
                 ledger
                     .settle(End::Cut(PartialReason::ClientCancelled), tally)
                     .await;
                 rpc(499, &call.id, ErrorCode::Internal, "the client went away")
             }
-            Some(Ok(answer)) => {
+            Some(Ok((answer, reported))) => {
                 let (end, tally) = if is_error_answer(&answer) {
                     (End::UpstreamError, Tally::default())
+                } else if let Some(usage) = reported {
+                    (
+                        End::Completed,
+                        Tally {
+                            input_tokens: usage.input_tokens,
+                            output_tokens: usage.output_tokens,
+                            reported: true,
+                        },
+                    )
                 } else {
                     let output = estimate_tokens(&answer.to_string());
                     (
@@ -1284,6 +1319,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                         Tally {
                             input_tokens,
                             output_tokens: output,
+                            ..Tally::default()
                         },
                     )
                 };
@@ -1300,11 +1336,18 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         }
     }
 
-    async fn upstream_send(&self, upstream: &Upstream, call: &RpcCall) -> Result<Value, A2aError> {
+    async fn upstream_send(
+        &self,
+        upstream: &Upstream,
+        call: &RpcCall,
+    ) -> Result<(Value, Option<BridgeUsage>), A2aError> {
         match upstream {
-            Upstream::A2a { backend, endpoint } => {
-                self.p.client.send(backend, endpoint, call).await
-            }
+            Upstream::A2a { backend, endpoint } => self
+                .p
+                .client
+                .send(backend, endpoint, call)
+                .await
+                .map(|answer| (answer, None)),
             Upstream::Bridge(target) => target.send(call).await,
         }
     }
@@ -1313,11 +1356,20 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         &self,
         upstream: &Upstream,
         call: &RpcCall,
-    ) -> Result<BoxStream<'static, Result<SseEvent, A2aError>>, A2aError> {
+    ) -> Result<
+        (
+            BoxStream<'static, Result<SseEvent, A2aError>>,
+            Option<BridgeUsage>,
+        ),
+        A2aError,
+    > {
         match upstream {
-            Upstream::A2a { backend, endpoint } => {
-                self.p.client.stream(backend, endpoint, call).await
-            }
+            Upstream::A2a { backend, endpoint } => self
+                .p
+                .client
+                .stream(backend, endpoint, call)
+                .await
+                .map(|events| (events, None)),
             Upstream::Bridge(target) => target.stream(call).await,
         }
     }
@@ -1333,11 +1385,12 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             () = request.cancel.cancelled() => None,
             result = self.upstream_stream(upstream, call) => Some(result),
         };
-        let mut upstream = match opened {
+        let (mut upstream, reported) = match opened {
             None => {
                 let tally = Tally {
                     input_tokens: ledger.input_tokens,
                     output_tokens: 0,
+                    ..Tally::default()
                 };
                 ledger
                     .settle(End::Cut(PartialReason::ClientCancelled), tally)
@@ -1348,7 +1401,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 ledger.settle(end_of(&error), Tally::default()).await;
                 return upstream_failure(&call.id, &error);
             }
-            Some(Ok(stream)) => stream,
+            Some(Ok(opened)) => opened,
         };
         let first = tokio::select! {
             () = request.cancel.cancelled() => None,
@@ -1359,6 +1412,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 let tally = Tally {
                     input_tokens: ledger.input_tokens,
                     output_tokens: 0,
+                    ..Tally::default()
                 };
                 ledger
                     .settle(End::Cut(PartialReason::ClientCancelled), tally)
@@ -1372,7 +1426,8 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                     call.id.clone(),
                     Some(ledger),
                     self.p.tasks.clone(),
-                );
+                )
+                .reporting(reported);
                 AgentBody::Sse(relay.boxed())
             }
             Some(Some(Err(error))) => {
@@ -1441,6 +1496,7 @@ impl Relay {
         let tally = Tally {
             input_tokens: ledger.as_ref().map_or(0, |ledger| ledger.input_tokens),
             output_tokens: 0,
+            ..Tally::default()
         };
         Relay {
             upstream: Some(upstream),
@@ -1456,6 +1512,19 @@ impl Relay {
         }
     }
 
+    /// The platform reported the tokens of the whole answer: the stream settles from them and does
+    /// not add up an estimate of its events.
+    fn reporting(mut self, usage: Option<BridgeUsage>) -> Relay {
+        if let Some(usage) = usage {
+            self.tally = Tally {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                reported: true,
+            };
+        }
+        self
+    }
+
     fn holding(mut self, permit: Permit) -> Relay {
         self.permit = Some(permit);
         self
@@ -1468,10 +1537,12 @@ impl Relay {
         };
         if !is_error_answer(&payload) {
             self.answered = true;
-            self.tally.output_tokens = self
-                .tally
-                .output_tokens
-                .saturating_add(estimate_tokens(&event.data));
+            if !self.tally.reported {
+                self.tally.output_tokens = self
+                    .tally
+                    .output_tokens
+                    .saturating_add(estimate_tokens(&event.data));
+            }
         }
         self.out.push_back(frame(&payload.to_string()));
     }

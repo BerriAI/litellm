@@ -7,8 +7,9 @@
 use litellm_domain::billing::SettlementBasis;
 use litellm_domain::money::{Money, UnitPrice};
 use litellm_domain::platform::agent::price::AgentPrice;
-use litellm_domain::platform::agent::record::AgentSpec;
+use litellm_domain::platform::agent::record::{AgentSpec, SpecInvalid};
 use litellm_domain::resource::TargetRef;
+use litellm_domain::usage::UsageSource;
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_infra_a2a::all_bridges;
 use litellm_test_suite::recording_server::Reply;
@@ -28,7 +29,7 @@ async fn bridged_world(case: &str) -> World {
 fn langgraph(w: &World, name: &str) -> AgentSpec {
     AgentSpec {
         backend_kind: "langgraph".to_owned(),
-        limit_policy: Some(json!({"bridge": {"assistant_id": "agent"}})),
+        bridge_config: Some(json!({"assistant_id": "agent"})),
         ..w.spec_of(name)
     }
 }
@@ -180,7 +181,7 @@ async fn a_bridged_agent_that_cannot_be_called_is_refused_before_anything_is_adm
     bounded(async {
         let w = bridged_world("bridge_refused").await;
         let mut unconfigured = langgraph(&w, "unconfigured");
-        unconfigured.limit_policy = None;
+        unconfigured.bridge_config = None;
         w.add(unconfigured).await;
         let mut half_priced = langgraph(&w, "halfpriced");
         half_priced.price = Some(AgentPrice {
@@ -325,7 +326,7 @@ async fn a_bridged_conversation_id_is_bound_to_the_calling_key() {
         let w = bridged_world("bridge_session").await;
         let spec = AgentSpec {
             backend_kind: "langflow".to_owned(),
-            limit_policy: Some(json!({"bridge": {"flow_id": "flow-1"}})),
+            bridge_config: Some(json!({"flow_id": "flow-1"})),
             ..w.spec_of("flow")
         };
         w.add(spec).await;
@@ -357,4 +358,191 @@ async fn a_bridged_conversation_id_is_bound_to_the_calling_key() {
         w.close().await;
     })
     .await;
+}
+
+fn token_priced() -> AgentPrice {
+    AgentPrice {
+        input_cost_per_token: Some(UnitPrice::new(dec("0.001")).unwrap()),
+        output_cost_per_token: Some(UnitPrice::new(dec("0.002")).unwrap()),
+        ..AgentPrice::default()
+    }
+}
+
+fn databricks(w: &World, name: &str) -> AgentSpec {
+    AgentSpec {
+        backend_kind: "databricks_agent".to_owned(),
+        bridge_config: Some(json!({"endpoint": "e"})),
+        price: Some(token_priced()),
+        ..w.spec_of(name)
+    }
+}
+
+fn usage_of(item: &litellm_ports::billing::SettleItem) -> &litellm_domain::usage::Usage {
+    match &item.usage_detail {
+        UsageDetail::Service { usage, .. } => usage,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn responses_answer(text: &str, usage: Option<Value>) -> Reply {
+    let mut body = json!({"output": [{"type": "message",
+        "content": [{"type": "output_text", "text": text}]}]});
+    if let Some(usage) = usage {
+        body["usage"] = usage;
+    }
+    Reply::json(200, &body)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn usage_the_platform_reports_settles_authoritatively_and_an_answer_without_it_is_estimated()
+{
+    bounded(async {
+        let w = bridged_world("bridge_usage").await;
+        w.add(databricks(&w, "reports")).await;
+        let mut silent = langgraph(&w, "silent");
+        silent.price = Some(token_priced());
+        w.add(silent).await;
+
+        w.server.queue(responses_answer(
+            "reported answer",
+            Some(json!({"input_tokens": 10, "output_tokens": 5})),
+        ));
+        let (status, _) = json_body(
+            w.call("reports", &message("message/send"), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, 200);
+        let items = w.settled_count(1).await;
+        assert_eq!(basis(&items[0]), Some(SettlementBasis::Authoritative));
+        assert_eq!(
+            items[0].cost.total,
+            Money::new(dec("0.020")),
+            "10 x 0.001 + 5 x 0.002"
+        );
+        let usage = usage_of(&items[0]);
+        assert_eq!(
+            (usage.usage_source, usage.input_uncached, usage.output_text),
+            (UsageSource::Upstream, 10, 5)
+        );
+
+        w.server.queue(responses_answer("no usage here", None));
+        let (status, _) = json_body(
+            w.call("reports", &message("message/send"), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, 200);
+        let items = w.settled_count(2).await;
+        assert_eq!(basis(&items[1]), Some(SettlementBasis::ContractEstimated));
+        assert_eq!(usage_of(&items[1]).usage_source, UsageSource::Estimated);
+        assert_eq!(items[1].evidence, Some(json!({"estimated": true})));
+
+        w.server.queue(graph_answer("no usage field exists"));
+        let (status, _) = json_body(
+            w.call("silent", &message("message/send"), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, 200);
+        let items = w.settled_count(3).await;
+        assert_eq!(basis(&items[2]), Some(SettlementBasis::ContractEstimated));
+        assert_eq!(usage_of(&items[2]).usage_source, UsageSource::Estimated);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_streamed_bridged_answer_settles_from_the_usage_the_platform_reported() {
+    bounded(async {
+        let w = bridged_world("bridge_usage_stream").await;
+        w.add(databricks(&w, "reports")).await;
+        w.server.queue(responses_answer(
+            "short",
+            Some(json!({"input_tokens": 40, "output_tokens": 7})),
+        ));
+        let response = w
+            .call("reports", &message("message/stream"), &[])
+            .await
+            .unwrap();
+        let _ = frames(response).await;
+        let items = w.settled_count(1).await;
+        assert_eq!(basis(&items[0]), Some(SettlementBasis::Authoritative));
+        let usage = usage_of(&items[0]);
+        assert_eq!(
+            (usage.usage_source, usage.input_uncached, usage.output_text),
+            (UsageSource::Upstream, 40, 7),
+            "the events are not added up on top of the reported figure"
+        );
+        assert_eq!(items[0].cost.total, Money::new(dec("0.054")));
+        w.close().await;
+    })
+    .await;
+}
+
+#[test]
+fn bridge_configuration_is_typed_per_kind_and_checked_at_registration() {
+    let base = |kind: &str, config: Option<Value>| AgentSpec {
+        backend_kind: kind.to_owned(),
+        bridge_config: config,
+        ..super::service::spec(None, "bridged")
+    };
+    let accepted = [
+        ("langgraph", json!({"assistant_id": "agent"})),
+        ("langflow", json!({"flow_id": "f"})),
+        ("databricks_agent", json!({})),
+        (
+            "watsonx_orchestrate",
+            json!({"instance_id": "i", "wxo_agent_id": "w", "username": "u"}),
+        ),
+        (
+            "watsonx_orchestrate",
+            json!({"instance_id": "i", "wxo_agent_id": "w", "auth_mode": "ibm_cloud"}),
+        ),
+        (
+            "agentcore",
+            json!({"runtime_arn": "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/x"}),
+        ),
+    ];
+    for (kind, config) in accepted {
+        assert_eq!(
+            base(kind, Some(config.clone())).validate(),
+            Ok(()),
+            "{kind} {config}"
+        );
+    }
+    let refused = [
+        ("langgraph", None),
+        ("langgraph", Some(json!({}))),
+        ("langgraph", Some(json!({"assistant_id": "  "}))),
+        (
+            "langgraph",
+            Some(json!({"assistant_id": "a", "surprise": 1})),
+        ),
+        ("langflow", Some(json!({"flow_id": "f", "tweaks": {}}))),
+        (
+            "watsonx_orchestrate",
+            Some(json!({"instance_id": "i", "wxo_agent_id": "w"})),
+        ),
+        (
+            "watsonx_orchestrate",
+            Some(
+                json!({"instance_id": "i", "wxo_agent_id": "w", "auth_mode": "other", "username": "u"}),
+            ),
+        ),
+        ("agentcore", Some(json!({"qualifier": "prod"}))),
+        ("no_such_platform", Some(json!({"anything": 1}))),
+        ("no_such_platform", None),
+        ("a2a", Some(json!({"assistant_id": "agent"}))),
+    ];
+    for (kind, config) in refused {
+        assert_eq!(
+            base(kind, config.clone()).validate(),
+            Err(SpecInvalid::BridgeConfig),
+            "{kind} {config:?}"
+        );
+    }
 }

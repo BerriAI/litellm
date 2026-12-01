@@ -134,11 +134,19 @@ pub struct BridgeBackend {
     pub binding: String,
 }
 
-/// What a backend answered: the text of its answer. The gateway settles by the tokens of the
-/// text, not by usage a platform reports, which not every platform does.
+/// What a backend answered: the text of its answer and, when the platform reports it, the tokens
+/// it counted. A call settles from the reported usage; without it the gateway estimates from the
+/// text and records the settlement as estimated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeReply {
     pub text: String,
+    pub usage: Option<BridgeUsage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
 }
 
 /// A configuration of a bridge agent a call cannot be served with. The text is fixed and carries

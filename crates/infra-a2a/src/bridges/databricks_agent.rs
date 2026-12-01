@@ -7,7 +7,9 @@
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use litellm_ports::a2a::{A2aError, AgentBridge, BridgeConfigError, BridgeReply, BridgeRequest};
+use litellm_ports::a2a::{
+    A2aError, AgentBridge, BridgeConfigError, BridgeReply, BridgeRequest, BridgeUsage,
+};
 use serde_json::{Map, Value, json};
 use url::Url;
 
@@ -136,7 +138,7 @@ impl DatabricksAgentBridge {
 }
 
 /// The text of the `message` items of the answer's `output` (their `output_text` parts, items
-/// separated by a blank line). An answer without an `output` list is not
+/// separated by a blank line) and the usage it reports. An answer without an `output` list is not
 /// a ResponsesAgent answer.
 fn reply_of(answer: &Map<String, Value>) -> Result<BridgeReply, A2aError> {
     let items = answer
@@ -158,7 +160,16 @@ fn reply_of(answer: &Map<String, Value>) -> Result<BridgeReply, A2aError> {
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(MESSAGE_SEPARATOR);
-    Ok(BridgeReply { text })
+    let usage = answer
+        .get("usage")
+        .filter(|usage| usage.is_object())
+        .and_then(|usage| {
+            Some(BridgeUsage {
+                input_tokens: usage.get("input_tokens")?.as_u64()?,
+                output_tokens: usage.get("output_tokens")?.as_u64()?,
+            })
+        });
+    Ok(BridgeReply { text, usage })
 }
 
 impl AgentBridge for DatabricksAgentBridge {
