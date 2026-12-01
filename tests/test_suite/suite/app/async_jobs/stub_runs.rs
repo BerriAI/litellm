@@ -37,6 +37,9 @@ macro_rules! refuse {
     };
 }
 
+/// The events a streamed run answers with, in order.
+pub(crate) type RunScript = Vec<Result<StreamItem<assistants::RunEvent>, UpstreamError>>;
+
 pub(crate) type Script = Vec<Result<StreamItem<interactions::StreamEvent>, UpstreamError>>;
 
 pub(crate) fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -52,6 +55,18 @@ pub(crate) struct StubRuns {
     pub(crate) run_submits: Mutex<Vec<(String, assistants::CreateRunRequest)>>,
     pub(crate) output_submits: Mutex<Vec<(String, String, assistants::SubmitToolOutputsRequest)>>,
     pub(crate) output_refuse: Mutex<Option<UpstreamError>>,
+    /// The failure the next request to cancel a run answers with (taken once).
+    pub(crate) cancel_refuse: Mutex<Option<UpstreamError>>,
+    /// The scripts of the next streamed runs, and of the next streamed continuations.
+    pub(crate) run_streams: Mutex<VecDeque<RunScript>>,
+    pub(crate) tool_streams: Mutex<VecDeque<RunScript>>,
+    /// The streamed runs and continuations the provider was asked for.
+    pub(crate) stream_runs: Mutex<Vec<(String, assistants::CreateRunRequest)>>,
+    pub(crate) stream_outputs: Mutex<Vec<(String, String, assistants::SubmitToolOutputsRequest)>>,
+    /// How long opening a streamed run takes.
+    pub(crate) stream_delay: Mutex<std::time::Duration>,
+    /// Whether a streamed run goes on silently after its script, as a run the client leaves does.
+    pub(crate) stream_hangs: std::sync::atomic::AtomicBool,
     pub(crate) submits: Mutex<Vec<interactions::CreateRequest>>,
     pub(crate) creates: Mutex<Vec<interactions::CreateRequest>>,
     pub(crate) deletes: Mutex<Vec<String>>,
@@ -75,6 +90,13 @@ impl Default for StubRuns {
             run_submits: Mutex::default(),
             output_submits: Mutex::default(),
             output_refuse: Mutex::default(),
+            cancel_refuse: Mutex::default(),
+            run_streams: Mutex::default(),
+            tool_streams: Mutex::default(),
+            stream_runs: Mutex::default(),
+            stream_outputs: Mutex::default(),
+            stream_delay: Mutex::default(),
+            stream_hangs: std::sync::atomic::AtomicBool::new(false),
             submits: Mutex::default(),
             creates: Mutex::default(),
             deletes: Mutex::default(),
@@ -112,7 +134,9 @@ impl Provider for StubRuns {
 
     fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {
         Capabilities {
-            native: [Protocol::Interactions].into_iter().collect(),
+            native: [Protocol::Interactions, Protocol::AssistantsRuns]
+                .into_iter()
+                .collect(),
             params: ParamMatrix::default(),
             usage_source: BTreeMap::new(),
             max_batch: None,
@@ -409,19 +433,41 @@ impl AssistantsProvider for StubRuns {
 
     fn stream_run<'a>(
         &'a self,
-        _: &'a ProviderResourceRef,
-        _: Call<'a, assistants::CreateRunRequest>,
+        thread: &'a ProviderResourceRef,
+        call: Call<'a, assistants::CreateRunRequest>,
     ) -> litellm_ports::provider::CallResult<'a, assistants::Run, assistants::RunEvent> {
-        refuse!()
+        locked(&self.stream_runs).push((thread.expose().to_owned(), call.request));
+        let script = locked(&self.run_streams).pop_front();
+        let delay = *locked(&self.stream_delay);
+        let hangs = self.stream_hangs.load(Ordering::SeqCst);
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            match script {
+                Some(items) if hangs => Ok(Outcome::Stream(
+                    stream::iter(items).chain(stream::pending()).boxed(),
+                )),
+                Some(items) => Ok(Outcome::Stream(stream::iter(items).boxed())),
+                None => Err(refusal()),
+            }
+        })
     }
 
     fn stream_tool_outputs<'a>(
         &'a self,
-        _: &'a ProviderResourceRef,
-        _: &'a ProviderJobRef,
-        _: Call<'a, assistants::SubmitToolOutputsRequest>,
+        thread: &'a ProviderResourceRef,
+        run: &'a ProviderJobRef,
+        call: Call<'a, assistants::SubmitToolOutputsRequest>,
     ) -> litellm_ports::provider::CallResult<'a, assistants::Run, assistants::RunEvent> {
-        refuse!()
+        locked(&self.stream_outputs).push((
+            thread.expose().to_owned(),
+            run.expose().to_owned(),
+            call.request,
+        ));
+        let script = locked(&self.tool_streams).pop_front();
+        Box::pin(ready(match script {
+            Some(items) => Ok(Outcome::Stream(stream::iter(items).boxed())),
+            None => Err(refusal()),
+        }))
     }
 
     fn submit_run<'a>(
@@ -451,6 +497,9 @@ impl AssistantsProvider for StubRuns {
         _: &'a ResolvedCredentials,
         _: &'a ProviderJobRef,
     ) -> ProviderFuture<'a, CancelAck> {
+        if let Some(error) = locked(&self.cancel_refuse).take() {
+            return Box::pin(ready(Err(error)));
+        }
         self.cancels.fetch_add(1, Ordering::SeqCst);
         Box::pin(ready(Ok(CancelAck::Accepted)))
     }

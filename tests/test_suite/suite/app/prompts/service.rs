@@ -11,7 +11,7 @@ use litellm_app::prompts::{
     PromptService, TestPrompt,
 };
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{OrgId, PromptId, UserId};
+use litellm_domain::ids::{OrgId, ProjectId, PromptId, TeamId, UserId};
 use litellm_domain::platform::prompt::template::{PromptTemplate, SourceKind};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
@@ -337,7 +337,8 @@ async fn put_appends_and_patch_edits_in_place_with_before_and_after_hashes_in_th
             .svc
             .versions(&env.admin_a, id, &AllowedPrompts::Unrestricted)
             .await
-            .unwrap();
+            .unwrap()
+            .rows;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].template.content(), format!("User: edited {CANARY}"));
         assert_eq!(rows[1].template.content(), "User: second");
@@ -436,6 +437,7 @@ async fn a_template_that_does_not_compile_is_refused_at_write_with_its_line_and_
                 .versions(&env.admin_a, id, &any)
                 .await
                 .unwrap()
+                .rows
                 .len(),
             1
         );
@@ -777,6 +779,7 @@ async fn a_sourced_prompt_is_created_without_a_version_by_whoever_may_write_prom
                 .versions(&env.admin_a, prompt.id, &any)
                 .await
                 .unwrap()
+                .rows
                 .is_empty()
         );
         let duplicate = env
@@ -960,6 +963,298 @@ async fn a_credential_that_belongs_to_the_prompts_owner_is_accepted() {
         );
         request.credential = Some(own);
         svc.create_sourced(&env.admin_a, request).await.unwrap();
+        env.close().await;
+    })
+    .await;
+}
+
+fn team_actor(env_user: Ulid, role: Role, team: Ulid) -> Actor {
+    actor(
+        env_user,
+        RoleGrant {
+            role,
+            scope: RoleScope::Team(TeamId::new(team)),
+        },
+    )
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn member_reads_content_viewer_reads_metadata_only() {
+    bounded(async {
+        let env = env("prompt_svc_member_viewer").await;
+        let any = AllowedPrompts::Unrestricted;
+        let private_a = make(&env, &env.admin_a, env.org_a(), "private-a").await;
+        let private_b = make(&env, &env.admin_b, Some(OrgId::new(env.b.org)), "private-b").await;
+        let global = make(&env, &env.platform, None, "shared").await;
+
+        let member = team_actor(env.a.user, Role::Member, env.a.team);
+        let viewer = team_actor(env.a.user, Role::Viewer, env.a.team);
+
+        for reader in [&member, &viewer] {
+            assert_eq!(
+                env.svc.info(reader, private_a, &any).await.unwrap().id,
+                private_a
+            );
+            let listed = env.svc.list(reader, &any).await.unwrap();
+            assert_eq!(
+                listed.iter().map(|p| p.id).collect::<Vec<_>>(),
+                vec![private_a],
+                "the caller's own organization only; a global prompt needs a grant"
+            );
+            for hidden in [private_b, global] {
+                assert_eq!(
+                    env.svc.info(reader, hidden, &any).await.unwrap_err(),
+                    PromptError::NotFound
+                );
+                assert_eq!(
+                    env.svc.versions(reader, hidden, &any).await.unwrap_err(),
+                    PromptError::NotFound
+                );
+            }
+        }
+
+        let seen = env.svc.versions(&member, private_a, &any).await.unwrap();
+        assert!(seen.content_visible);
+        assert_eq!(seen.rows.len(), 1);
+        let seen = env.svc.versions(&viewer, private_a, &any).await.unwrap();
+        assert!(
+            !seen.content_visible,
+            "a viewer is told which versions exist, never their templates"
+        );
+        assert_eq!(seen.rows.len(), 1);
+        let admin = env.svc.versions(&env.admin_a, private_a, &any).await.unwrap();
+        assert!(admin.content_visible);
+
+        sqlx::query!(
+            "INSERT INTO grants (id, prompt_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+            to_uuid(Ulid::new()),
+            to_uuid(global.ulid()),
+            to_uuid(env.a.org),
+            to_uuid(env.a.user)
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(env.svc.info(&member, global, &any).await.unwrap().id, global);
+        assert!(env.svc.versions(&viewer, global, &any).await.unwrap().rows.len() == 1);
+        assert_eq!(
+            env.svc.list(&member, &any).await.unwrap().len(),
+            2,
+            "the global prompt granted to the member's organization joins the list"
+        );
+
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn member_and_viewer_never_write_and_a_team_reaches_only_its_own_organization() {
+    bounded(async {
+        let env = env("prompt_svc_member_no_write").await;
+        let any = AllowedPrompts::Unrestricted;
+        let private_a = make(&env, &env.admin_a, env.org_a(), "private-a").await;
+        let version = version_of(&env, &env.admin_a, private_a).await;
+
+        for role in [Role::Member, Role::Viewer] {
+            let reader = team_actor(env.a.user, role, env.a.team);
+            assert_eq!(
+                env.svc
+                    .create(&reader, request(env.org_a(), "mine", "x"), None)
+                    .await
+                    .unwrap_err(),
+                PromptError::Forbidden,
+                "{role:?}"
+            );
+            assert_eq!(
+                env.svc
+                    .put(&reader, private_a, version, None, template("x"))
+                    .await
+                    .unwrap_err(),
+                PromptError::Forbidden,
+                "{role:?}"
+            );
+            assert_eq!(
+                env.svc.delete(&reader, private_a).await.unwrap_err(),
+                PromptError::Forbidden,
+                "{role:?}"
+            );
+        }
+
+        // A team of organization B never opens the prompts of organization A.
+        let other = team_actor(env.a.user, Role::Member, env.b.team);
+        assert_eq!(
+            env.svc.info(&other, private_a, &any).await.unwrap_err(),
+            PromptError::NotFound
+        );
+        assert!(env.svc.list(&other, &any).await.unwrap().is_empty());
+
+        // A team that no longer exists reaches nothing.
+        let gone = team_actor(env.a.user, Role::Member, Ulid::new());
+        assert_eq!(
+            env.svc.info(&gone, private_a, &any).await.unwrap_err(),
+            PromptError::NotFound
+        );
+        assert!(env.svc.list(&gone, &any).await.unwrap().is_empty());
+
+        env.close().await;
+    })
+    .await;
+}
+
+async fn project_in_team(env: &Env, team: Ulid, org: Ulid) -> ProjectId {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO projects (id, org_id, team_id, name) VALUES ($1, $2, $3, $4)",
+        to_uuid(id),
+        to_uuid(org),
+        to_uuid(team),
+        format!("project-{id}")
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    ProjectId::new(id)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn team_admin_reads_its_teams_prompts_with_content_and_never_another_teams_or_writes() {
+    bounded(async {
+        let env = env("prompt_svc_team_admin").await;
+        let any = AllowedPrompts::Unrestricted;
+        let private_a = make(&env, &env.admin_a, env.org_a(), "private-a").await;
+        let private_b = make(&env, &env.admin_b, Some(OrgId::new(env.b.org)), "private-b").await;
+        let version = version_of(&env, &env.admin_a, private_a).await;
+        let team_admin = team_actor(env.a.user, Role::TeamAdmin, env.a.team);
+        assert_eq!(
+            env.svc.info(&team_admin, private_a, &any).await.unwrap().id,
+            private_a
+        );
+        assert!(
+            env.svc
+                .versions(&team_admin, private_a, &any)
+                .await
+                .unwrap()
+                .content_visible
+        );
+        assert_eq!(
+            env.svc
+                .list(&team_admin, &any)
+                .await
+                .unwrap()
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            vec![private_a]
+        );
+        assert_eq!(
+            env.svc
+                .info(&team_admin, private_b, &any)
+                .await
+                .unwrap_err(),
+            PromptError::NotFound,
+            "another organization's prompt is never visible"
+        );
+        // A team administrator of another organization's team reaches nothing of this one.
+        let other = team_actor(env.a.user, Role::TeamAdmin, env.b.team);
+        assert_eq!(
+            env.svc.info(&other, private_a, &any).await.unwrap_err(),
+            PromptError::NotFound
+        );
+        assert!(env.svc.list(&other, &any).await.unwrap().is_empty());
+        // Reading is all it may do.
+        assert_eq!(
+            env.svc
+                .create(&team_admin, request(env.org_a(), "mine", "x"), None)
+                .await
+                .unwrap_err(),
+            PromptError::Forbidden
+        );
+        assert_eq!(
+            env.svc
+                .put(&team_admin, private_a, version, None, template("x"))
+                .await
+                .unwrap_err(),
+            PromptError::Forbidden
+        );
+        assert_eq!(
+            env.svc.delete(&team_admin, private_a).await.unwrap_err(),
+            PromptError::Forbidden
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn project_admin_reads_only_its_projects_prompts_and_never_writes() {
+    bounded(async {
+        let env = env("prompt_svc_project_admin").await;
+        let any = AllowedPrompts::Unrestricted;
+        let private_a = make(&env, &env.admin_a, env.org_a(), "private-a").await;
+        let private_b = make(&env, &env.admin_b, Some(OrgId::new(env.b.org)), "private-b").await;
+        let version = version_of(&env, &env.admin_a, private_a).await;
+        let mine = project_in_team(&env, env.a.team, env.a.org).await;
+        let foreign = project_in_team(&env, env.b.team, env.b.org).await;
+        let project_admin = |project: ProjectId| {
+            actor(
+                env.a.user,
+                RoleGrant {
+                    role: Role::ProjectAdmin,
+                    scope: RoleScope::Project(project),
+                },
+            )
+        };
+        let reader = project_admin(mine);
+        assert_eq!(
+            env.svc.info(&reader, private_a, &any).await.unwrap().id,
+            private_a
+        );
+        assert!(
+            env.svc
+                .versions(&reader, private_a, &any)
+                .await
+                .unwrap()
+                .content_visible
+        );
+        assert_eq!(
+            env.svc.info(&reader, private_b, &any).await.unwrap_err(),
+            PromptError::NotFound
+        );
+        // A project of another organization reaches nothing of this one, and a project that
+        // does not exist reaches nothing at all.
+        for stranger in [
+            project_admin(foreign),
+            project_admin(ProjectId::new(Ulid::new())),
+        ] {
+            assert_eq!(
+                env.svc.info(&stranger, private_a, &any).await.unwrap_err(),
+                PromptError::NotFound
+            );
+            assert!(env.svc.list(&stranger, &any).await.unwrap().is_empty());
+        }
+        assert_eq!(
+            env.svc
+                .create(&reader, request(env.org_a(), "mine", "x"), None)
+                .await
+                .unwrap_err(),
+            PromptError::Forbidden
+        );
+        assert_eq!(
+            env.svc
+                .put(&reader, private_a, version, None, template("x"))
+                .await
+                .unwrap_err(),
+            PromptError::Forbidden
+        );
+        assert_eq!(
+            env.svc.delete(&reader, private_a).await.unwrap_err(),
+            PromptError::Forbidden
+        );
         env.close().await;
     })
     .await;

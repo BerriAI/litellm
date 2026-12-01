@@ -141,9 +141,10 @@ pub(super) struct Frozen<E: CallEndpoint> {
 }
 
 impl<E: CallEndpoint> Frozen<E> {
-    /// Whether the call may be tried once only (a call the gateway makes for another request).
+    /// Whether the call may be tried once only: a call the gateway makes for another request, or
+    /// an endpoint whose calls start something that cannot be repeated.
     pub(super) fn single_attempt(&self) -> bool {
-        self.internal.is_some_and(|call| call.single_attempt)
+        E::SINGLE_ATTEMPT || self.internal.is_some_and(|call| call.single_attempt)
     }
 
     /// The `part_index` the call's own operations are booked under.
@@ -886,12 +887,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// The bound of one call to exactly `row`.
     pub(super) fn bound_of(
         &self,
-        _snapshot: &Snapshot,
+        snapshot: &Snapshot,
         frozen: &FrozenRequest,
         price: PriceVersion,
         row: &DeploymentRow,
         captured: Option<&str>,
     ) -> Result<UpperBound, Unboundable> {
+        if let Some(own) = E::own_bound(snapshot, frozen, row, price, self.svc.clock.now()) {
+            return own;
+        }
         let unregistered = Unboundable {
             unit: "requests",
             reason: "unregistered_provider",

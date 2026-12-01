@@ -3,7 +3,7 @@
 //! caller; the agent behind a path the caller may not reach does not exist for it.
 
 mod routes;
-mod rpc;
+pub(crate) mod rpc;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +34,10 @@ pub struct A2aApi<A: ApiAuthentication, S> {
     /// The parent of every call's cancellation token.
     pub shutdown: CancellationToken,
 }
+
+/// The route an agent call is authenticated under: a key's route allowlist, the platform's
+/// admin-only routes and the harness rule are judged against it, whichever path carried the call.
+pub(crate) const ROUTE: &str = "/a2a";
 
 const CARD_PATHS: [&str; 2] = [
     "/a2a/{agent}/.well-known/agent-card.json",

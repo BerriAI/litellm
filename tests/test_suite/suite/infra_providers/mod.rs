@@ -1,3 +1,4 @@
+mod a2a;
 mod anthropic;
 mod azure_ai;
 mod bedrock;

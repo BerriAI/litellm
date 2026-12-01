@@ -1252,7 +1252,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         u64::from(cfg.server.event_logging_per_minute.get()),
     ));
     let shared_status = Arc::new(SharedStatus::new(snapshot.clone(), health, readiness, true));
-    let edge = Edge {
+    let mut edge = Edge {
         models: Arc::new(Models::new(
             snapshot,
             Arc::new(PgDiscoveryRepo::new(pools)),
@@ -1276,6 +1276,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             Arc::new(PgAuditSink::new(pools)),
             Arc::new(GuardrailTranscriptionCheck::new(p8.guardrails())),
         ),
+        agents: None,
     };
     let a2a = p9_wiring::a2a_routes(p9_wiring::A2aParts {
         cfg,
@@ -1285,6 +1286,10 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         edge: &edge,
         sealer: Arc::clone(&team_sealer),
         credentials: Arc::clone(&passthrough_credentials),
+    })
+    .map(|(router, chat)| {
+        edge.agents = Some(chat);
+        router
     });
     let harness = harness.map(|service| p9_wiring::harness_routes(service, &services, &edge));
     let surface = p4_wiring::surface(

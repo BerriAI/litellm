@@ -23,6 +23,7 @@ use litellm_infra_cloud_auth::ibm_iam::IBM_IAM_ENDPOINT;
 use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::{Egress, TrustRoots};
 use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_providers_agents::a2a::A2aDeps;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::{
     BedrockAdapter, BedrockDeps, POLLY_ID, PROVIDER_ID as BEDROCK_ID, TEXTRACT_ID,
@@ -115,6 +116,15 @@ fn rest_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> RestDeps {
     }
 }
 
+fn agents_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> A2aDeps {
+    A2aDeps {
+        http: deps.http.clone(),
+        global_policy: deps.global_policy.clone(),
+        clock: Arc::clone(&deps.clock),
+        ids: Arc::clone(&ollama.ids),
+    }
+}
+
 fn bedrock_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> BedrockDeps {
     BedrockDeps {
         http: deps.http.clone(),
@@ -165,10 +175,12 @@ pub(crate) fn build(
         anthropic: skills,
     } = native;
     let rest_deps = rest_deps(deps, &ollama);
+    let agents = agents_deps(deps, &ollama);
     let google = google_deps(deps, &ollama);
     let bedrock = bedrock_deps(deps, &ollama);
     let ports = [
         litellm_infra_providers_native::all(ollama, cohere_deps(deps), rest_deps),
+        litellm_infra_providers_agents::all(agents),
         litellm_infra_providers_anthropic::all(anthropic_deps(deps, &anthropic_betas), skills),
         litellm_infra_providers_openai::all(deps, openai)?,
         litellm_infra_providers_google::all(google.clone(), google_native),

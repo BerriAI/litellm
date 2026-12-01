@@ -1967,6 +1967,8 @@ pub(crate) struct InferenceSection {
     embeddings_max_inputs: NonZeroU32,
     #[serde(deserialize_with = "de_part_concurrency")]
     part_concurrency: NonZeroUsize,
+    /// How many chunks of a streamed part that runs ahead of the one being read are held.
+    part_buffer: NonZeroUsize,
     /// How long a write to a client stream may stay blocked before the client counts as gone.
     #[serde(deserialize_with = "de_duration")]
     stream_write_timeout: Duration,
@@ -1985,6 +1987,7 @@ impl Default for InferenceSection {
             settle_retries: 3,
             embeddings_max_inputs: NonZeroU32::new(2048).unwrap_or(NonZeroU32::MIN),
             part_concurrency: size(8),
+            part_buffer: size(256),
             stream_write_timeout: Duration::from_secs(30),
             allow_fault_injection: false,
             capabilities: BTreeSet::new(),
@@ -2009,6 +2012,7 @@ impl InferenceSection {
             stream_write_timeout: self.stream_write_timeout,
             embeddings_max_inputs: self.embeddings_max_inputs.get(),
             part_concurrency: self.part_concurrency,
+            part_buffer: self.part_buffer,
             settle_retries: self.settle_retries,
         }
     }
