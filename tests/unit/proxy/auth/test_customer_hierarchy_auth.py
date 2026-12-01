@@ -40,7 +40,7 @@ from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.repositories import rust_database
 from litellm.repositories.customer_hierarchy_repository import CustomerMemberRow, CustomerOrgRow
-from litellm.rust_bridge._native import RustCustomerHierarchyRepository
+from litellm.rust_bridge import _rust
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerHierarchyAuth,
     CustomerRequestIdentity,
@@ -478,7 +478,7 @@ def hierarchy_repository(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         rust_database,
         "repository",
-        lambda kind: repository if kind is RustCustomerHierarchyRepository else answer(kind),
+        lambda kind: repository if kind is _rust.RustCustomerHierarchyRepository else answer(kind),
     )
 
 

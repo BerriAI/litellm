@@ -35,7 +35,7 @@ from litellm.repositories import rust_database
 from litellm.repositories.database import Database
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.responses.streaming_iterator import drain_logging_tasks
-from litellm.rust_bridge._native import RustCustomerHierarchyRepository
+from litellm.rust_bridge import _rust
 from litellm.types.utils import ModelResponse, Usage
 from tests.integration._support.database import scratch_database
 
@@ -1909,7 +1909,12 @@ T = TypeVar("T")
 class _HeldHierarchy:
     """The Rust customer hierarchy repository, holding each answer until ``release`` so a reset can land mid-load."""
 
-    def __init__(self, repository: RustCustomerHierarchyRepository, reading: asyncio.Event, release: asyncio.Event):
+    def __init__(
+        self,
+        repository: _rust.RustCustomerHierarchyRepository,
+        reading: asyncio.Event,
+        release: asyncio.Event,
+    ):
         self._repository = repository
         self._reading = reading
         self._release = release
@@ -1928,10 +1933,14 @@ class _HeldHierarchy:
 
 
 def _hold_hierarchy_reads(monkeypatch: pytest.MonkeyPatch, reading: asyncio.Event, release: asyncio.Event) -> None:
-    held: Final = _HeldHierarchy(rust_database.required_repository(RustCustomerHierarchyRepository), reading, release)
+    held: Final = _HeldHierarchy(
+        rust_database.required_repository(_rust.RustCustomerHierarchyRepository), reading, release
+    )
     answer: Final = rust_database.repository
     monkeypatch.setattr(
-        rust_database, "repository", lambda kind: held if kind is RustCustomerHierarchyRepository else answer(kind)
+        rust_database,
+        "repository",
+        lambda kind: held if kind is _rust.RustCustomerHierarchyRepository else answer(kind),
     )
 
 

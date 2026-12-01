@@ -7,7 +7,7 @@ from typing import Final
 from pydantic import BaseModel, ConfigDict
 
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import RustCustomerHierarchyRepository
+from litellm.rust_bridge import _rust
 
 
 class CustomerOrgRow(BaseModel):
@@ -48,11 +48,13 @@ class CustomerMemberRow(BaseModel):
 async def find_customer_member(customer_member_id: str) -> CustomerMemberRow | None:
     return rust_database.decode(
         CustomerMemberRow,
-        await rust_database.required_repository(RustCustomerHierarchyRepository).member(customer_member_id),
+        await rust_database.required_repository(_rust.RustCustomerHierarchyRepository).member(customer_member_id),
     )
 
 
 async def find_customer_organizations_by_alias(alias: str) -> tuple[CustomerOrgRow, ...]:
     """At most two organizations carrying ``alias``, enough to tell a unique alias from an ambiguous one."""
-    payloads: Final = await rust_database.required_repository(RustCustomerHierarchyRepository).organizations(alias)
+    payloads: Final = await rust_database.required_repository(
+        _rust.RustCustomerHierarchyRepository
+    ).organizations(alias)
     return tuple(CustomerOrgRow.model_validate_json(payload) for payload in payloads)
