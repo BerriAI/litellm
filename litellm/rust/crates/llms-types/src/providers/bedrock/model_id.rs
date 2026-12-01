@@ -1,5 +1,5 @@
 //! Bedrock model id spellings: routing prefixes, cross-region profiles, region paths, ARNs and throughput
-//! suffixes, as main's `litellm/llms/bedrock/common_utils.py` reads them
+//! suffixes, as Python's `litellm/llms/bedrock/common_utils.py` reads them
 
 const ROUTING_PREFIXES: [&str; 8] = [
     "bedrock/",

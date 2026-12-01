@@ -2440,11 +2440,11 @@ class TestAnthropicPassthroughFastMode:
     carries the served speed when the request asked for one; the request body's value is
     the fallback, so the handler still threads it into every usage-building path."""
 
-    MODEL = "claude-opus-4-8"
+    MODEL = "claude-opus-5-5"
     STREAM_CHUNKS = [
         "event: message_start",
         'data: {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant",'
-        ' "model": "claude-opus-4-8", "content": [], "stop_reason": null,'
+        ' "model": "claude-opus-5-5", "content": [], "stop_reason": null,'
         ' "usage": {"input_tokens": 1000, "cache_read_input_tokens": 200, "output_tokens": 0}}}',
         "event: content_block_start",
         'data: {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}',

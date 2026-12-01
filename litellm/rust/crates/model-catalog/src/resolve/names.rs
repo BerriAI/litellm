@@ -1,4 +1,4 @@
-//! The names main's `get_model_info` tries for a model and a known provider: `get_potential_model_names` and
+//! The names Python's `get_model_info` tries for a model and a known provider: `get_potential_model_names` and
 //! `_strip_model_name` in `litellm/utils.py`
 
 use litellm_llms_types::providers::bedrock::{
@@ -11,7 +11,7 @@ use super::Candidates;
 const MANTLE: &str = "bedrock_mantle";
 
 impl Candidates {
-    /// Main's seven names for `model` called through `provider`, for a provider with no model cost key of its own
+    /// Python's seven names for `model` called through `provider`, for a provider with no model cost key of its own
     pub fn potential(model: &str, provider: &str) -> Self {
         let prefix = format!("{provider}/");
         let (split_model, combined_model_name, stripped_model_name, provider_prefixed_model_name) =
@@ -83,7 +83,7 @@ impl Candidates {
     }
 }
 
-/// Port of main's `_strip_model_name`
+/// Port of Python's `_strip_model_name`
 pub(crate) fn strip_model_name(model: &str, provider: &str) -> String {
     match provider {
         "bedrock" | "bedrock_converse" => bedrock_base_model(model).to_owned(),

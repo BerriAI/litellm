@@ -332,7 +332,7 @@ async fn a_key_under_its_budget_is_refused_once_its_native_calls_spend_past_it()
 const PROBE: &str = "budget-probe";
 
 /// The text the provider streams. Python's `litellm.token_counter(model="claude-haiku-5-5",
-/// text=CUT_TEXT, count_response_tokens=True)` on main at 11142e93c16 counts it as 12 tokens.
+/// text=CUT_TEXT, count_response_tokens=True)` in Python at commit 11142e93c16 counts it as 12 tokens.
 const CUT_TEXT: &str = "Hello there, this answer was cut short by the client.";
 const CUT_TEXT_TOKENS: u64 = 12;
 const INPUT_TOKENS: u64 = 40_000;
@@ -358,8 +358,8 @@ fn started_with(input_tokens: u64, output_tokens: u64) -> String {
 }
 
 /// Thinking whose count tells the tokenizer apart: `litellm.token_counter(text=THOUGHT,
-/// count_response_tokens=True)`, which counts with no model as main counts thinking, gives 52 and
-/// the same under `model="claude-haiku-5-5"` gives 51, on main at bec9523a8b1.
+/// count_response_tokens=True)`, which counts with no model as Python counts thinking, gives 52 and
+/// the same under `model="claude-haiku-5-5"` gives 51, in Python at commit bec9523a8b1.
 const THOUGHT: &str = "The quick brown fox jumps over the lazy dog. \u{dc}n\u{ef}c\u{f8}d\u{e9} and code: `fn main() { println!(\"hi\"); }` with numbers 1234567890 and JSON {\"a\": [1, 2, 3]}.";
 
 /// A thinking block cut short in its thinking.
@@ -805,7 +805,7 @@ async fn a_budgeted_key_is_charged_for_thinking_and_web_search_and_refused_past_
 }
 
 /// A budgeted key's stream with thinking or a web search, cut short before its final usage, charges
-/// what Python charges for it, so the key's next call is refused. `cost` is what main at bec9523a8b1
+/// what Python charges for it, so the key's next call is refused. `cost` is what Python at commit bec9523a8b1
 /// charged for the same frames on 2026-11-29 with the bundled cost map:
 /// `AnthropicPassthroughLoggingHandler._compute_response_cost` of
 /// `_build_streaming_response_for_logging(all_chunks=<the frames>, model="claude-haiku-5-5")`, which

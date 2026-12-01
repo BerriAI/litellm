@@ -152,7 +152,7 @@ impl CostMap {
     }
 }
 
-/// `git hash-object` of the bytes, which main reports as `source_revision`
+/// `git hash-object` of the bytes, which Python reports as `source_revision`
 pub fn git_blob_id(body: &[u8]) -> String {
     let digest = Sha1::new()
         .chain_update(format!("blob {}\0", body.len()))

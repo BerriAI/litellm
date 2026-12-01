@@ -1,3 +1,4 @@
+import asyncio
 import re
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from http import HTTPStatus
@@ -20,6 +21,9 @@ from litellm.secret_managers.main import str_to_bool
 # Bounds the __cause__/__context__ walk in find_database_service_unavailable_error_in_chain.
 # Real exception chains are a few links deep; the cap also makes the walk cycle-safe.
 _MAX_EXCEPTION_CHAIN_DEPTH: Final = 20
+
+_DATABASE_CLIENT_MODULE_PREFIXES: Final = ("prisma.", "asyncpg.", "litellm.repositories.")
+_TRANSPORT_ERROR_TYPES_SHARED_WITH_OTHER_HOSTS: Final = (OSError, asyncio.TimeoutError, *DB_CONNECTION_ERROR_TYPES)
 
 _TRANSIENT_DB_UNAVAILABLE_MESSAGE: Final = (
     "Service Unavailable, the authentication database is temporarily unreachable. Please retry shortly."
@@ -77,6 +81,27 @@ def _database_service_unavailable_errors(e: BaseException) -> tuple[Exception, .
     )
 
 
+def _raised_by_database_client(e: BaseException) -> bool:
+    tb = e.__traceback__  # rebind-ok: advances one frame per iteration of the traceback walk
+    while tb is not None:
+        if _frame_module_name(tb.tb_frame).startswith(_DATABASE_CLIENT_MODULE_PREFIXES):
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def _is_database_outage(e: Exception) -> bool:
+    if not PrismaDBExceptionHandler.is_database_service_unavailable_error(e):
+        return False
+    if isinstance(e, DBLookupDeadlineExceeded) or not isinstance(e, _TRANSPORT_ERROR_TYPES_SHARED_WITH_OTHER_HOSTS):
+        return True
+    return any(
+        _raised_by_database_client(link)
+        for link in exception_chain(e)
+        if link is e or isinstance(link, asyncio.CancelledError)
+    )
+
+
 def _batch_postgres_sqlstate(e: Exception) -> str | None:
     """The SQLSTATE a batched statement failed with: prisma reports those without a
     ``meta`` payload and only prints the connector error into the message."""
@@ -110,7 +135,7 @@ class _FrameGlobals(Protocol):
 
 
 class _PrefixMatchable(Protocol):
-    def startswith(self, prefix: str, /) -> bool: ...
+    def startswith(self, prefix: str | tuple[str, ...], /) -> bool: ...
 
 
 def _frame_module_name(frame: _FrameGlobals) -> _PrefixMatchable:
@@ -594,6 +619,15 @@ class PrismaDBExceptionHandler:
         The walk is depth-bounded, which also makes it cycle-safe.
         """
         return PrismaDBExceptionHandler.find_database_service_unavailable_error_in_chain(e) is not None
+
+    @staticmethod
+    def is_database_outage_in_chain(e: BaseException) -> bool:
+        """``is_database_service_unavailable_error_in_chain`` for a caller that
+        does not know a database call raised. An ``OSError``, a timeout or an
+        httpx transport error counts only when the database client raised it,
+        since a missing file or an unreachable guardrail, IdP or provider host
+        raises the same types."""
+        return any(isinstance(link, Exception) and _is_database_outage(link) for link in exception_chain(e))
 
     @staticmethod
     def handle_db_exception(e: Exception):

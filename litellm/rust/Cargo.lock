@@ -4005,31 +4005,10 @@ dependencies = [
 name = "litellm-callbacks-spend-log"
 version = "0.1.0"
 dependencies = [
- "aws-lc-rs",
- "base64 0.22.1",
- "fancy-regex 0.19.2",
- "hex",
- "litellm-python-compat",
- "litellm-redaction",
- "litellm-standard-logging",
- "num-traits",
- "regex",
- "rstest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "veil",
-]
-
-[[package]]
-name = "litellm-callbacks-spend-logger"
-version = "0.1.0"
-dependencies = [
  "chrono",
  "futures-util",
  "litellm-callbacks",
  "litellm-callbacks-budgets",
- "litellm-callbacks-spend-log",
  "litellm-coroutine",
  "litellm-db",
  "litellm-python-compat",
@@ -4039,6 +4018,7 @@ dependencies = [
  "litellm-redis-testing",
  "litellm-repositories",
  "litellm-secret-value",
+ "litellm-spend-log-row",
  "litellm-spend-log-writer",
  "rstest",
  "serde",
@@ -4267,7 +4247,6 @@ dependencies = [
  "litellm-callbacks-prometheus",
  "litellm-callbacks-s3-log",
  "litellm-callbacks-spend-log",
- "litellm-callbacks-spend-logger",
  "litellm-circuit-breaker",
  "litellm-claude",
  "litellm-config",
@@ -4305,6 +4284,7 @@ dependencies = [
  "litellm-router-core",
  "litellm-secret-value",
  "litellm-secrets",
+ "litellm-spend-log-row",
  "litellm-spend-log-writer",
  "litellm-standard-logging",
  "litellm-token-counter",
@@ -4929,7 +4909,6 @@ dependencies = [
  "litellm-callbacks-python",
  "litellm-callbacks-s3-log",
  "litellm-callbacks-spend-log",
- "litellm-callbacks-spend-logger",
  "litellm-circuit-breaker",
  "litellm-claude",
  "litellm-config",
@@ -4969,6 +4948,7 @@ dependencies = [
  "litellm-secrets-aws",
  "litellm-secrets-types",
  "litellm-spend-clickhouse",
+ "litellm-spend-log-row",
  "litellm-spend-log-writer",
  "litellm-storage-clickhouse",
  "litellm-token-counter",
@@ -5441,16 +5421,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-spend-log-row"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "fancy-regex 0.19.2",
+ "hex",
+ "litellm-python-compat",
+ "litellm-redaction",
+ "litellm-standard-logging",
+ "num-traits",
+ "regex",
+ "rstest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "veil",
+]
+
+[[package]]
 name = "litellm-spend-log-writer"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "litellm-callbacks-spend-log",
  "litellm-db",
  "litellm-error",
  "litellm-python-compat",
  "litellm-repositories",
  "litellm-secret-value",
+ "litellm-spend-log-row",
  "rstest",
  "serde",
  "serde_json",
