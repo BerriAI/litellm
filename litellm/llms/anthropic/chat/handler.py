@@ -373,15 +373,17 @@ class _RequestTarget:
         return f"{self.model} {self.api_base}"
 
 
-class _RejectionMemory(Protocol):
+class _UnsignedThinkingMemory(Protocol):
     def get_cache(self, key: str) -> object: ...
 
-    def set_cache(self, key: str, value: bool) -> None: ...
+    def set_cache(self, key: str, value: str) -> None: ...
 
 
-_UNSIGNED_THINKING_REJECTION_MEMORY_SECONDS: Final = 3600
-_TARGETS_REJECTING_UNSIGNED_THINKING: Final[_RejectionMemory] = InMemoryCache(
-    max_size_in_memory=1000, default_ttl=_UNSIGNED_THINKING_REJECTION_MEMORY_SECONDS
+_UNSIGNED_THINKING_MEMORY_SECONDS: Final = 3600
+_ACCEPTS_UNSIGNED_THINKING: Final = "accepts"
+_REJECTS_UNSIGNED_THINKING: Final = "rejects"
+_TARGETS_UNSIGNED_THINKING_SUPPORT: Final[_UnsignedThinkingMemory] = InMemoryCache(
+    max_size_in_memory=1000, default_ttl=_UNSIGNED_THINKING_MEMORY_SECONDS
 )
 
 
@@ -390,24 +392,36 @@ def _with_messages(request: Mapping[str, object], messages: Sequence[object] | N
 
 
 def _remember_unsigned_thinking_rejection(
-    target: _RequestTarget, memory: _RejectionMemory = _TARGETS_REJECTING_UNSIGNED_THINKING
+    target: _RequestTarget, memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT
 ) -> None:
     verbose_logger.warning(
         "%s at %s rejected unsigned thinking blocks, so LiteLLM resent the request without them "
         "and leaves them out of requests to it for the next %s seconds",
         target.model,
         urlparse(target.api_base).hostname,
-        _UNSIGNED_THINKING_REJECTION_MEMORY_SECONDS,
+        _UNSIGNED_THINKING_MEMORY_SECONDS,
     )
-    memory.set_cache(target.key, True)
+    memory.set_cache(target.key, _REJECTS_UNSIGNED_THINKING)
+
+
+def _remember_unsigned_thinking_acceptance(
+    request: Mapping[str, object],
+    target: _RequestTarget,
+    memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT,
+) -> None:
+    if memory.get_cache(target.key) is not None:
+        return
+    if messages_without_unsignable_thinking(request.get("messages")) is None:
+        return
+    memory.set_cache(target.key, _ACCEPTS_UNSIGNED_THINKING)
 
 
 def _request_the_target_accepts(
     request: Mapping[str, object],
     target: _RequestTarget,
-    memory: _RejectionMemory = _TARGETS_REJECTING_UNSIGNED_THINKING,
+    memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT,
 ) -> Mapping[str, object]:
-    if memory.get_cache(target.key) is None:
+    if memory.get_cache(target.key) != _REJECTS_UNSIGNED_THINKING:
         return request
     without_unsigned_thinking: Final = _with_messages(
         request, messages_without_unsignable_thinking(request.get("messages"))
@@ -419,7 +433,10 @@ _REQUEST_REJECTION_STATUSES: Final = frozenset({400, 422})
 
 
 def _repaired_request(
-    request: Mapping[str, object], error: AnthropicError, target: _RequestTarget
+    request: Mapping[str, object],
+    error: AnthropicError,
+    target: _RequestTarget,
+    memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT,
 ) -> Mapping[str, object] | None:
     if error.status_code not in _REQUEST_REJECTION_STATUSES:
         return None
@@ -429,8 +446,20 @@ def _repaired_request(
     without_unsigned_thinking: Final = _with_messages(
         request, messages_without_unsignable_thinking(request.get("messages"))
     )
-    if without_unsigned_thinking is not None and is_anthropic_invalid_thinking_block_error(error_text):
-        _remember_unsigned_thinking_rejection(target)
+    if without_unsigned_thinking is None:
+        return None
+    if is_anthropic_invalid_thinking_block_error(error_text):
+        _remember_unsigned_thinking_rejection(target, memory)
+        return without_unsigned_thinking
+    if memory.get_cache(target.key) == _ACCEPTS_UNSIGNED_THINKING:
+        return None
+    verbose_logger.warning(
+        "%s at %s answered %s to a request carrying unsigned thinking blocks, so LiteLLM resent it once without "
+        "them. If this model is Claude, set model_info.base_model to its Claude name to leave them out up front",
+        target.model,
+        urlparse(target.api_base).hostname,
+        error.status_code,
+    )
     return without_unsigned_thinking
 
 
@@ -444,12 +473,14 @@ def _send_repairing_rejected_requests(
     repairs_left: int = _MAX_REQUEST_REPAIRS,
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
-        return send(request)
+        response: Final = send(request)
     except AnthropicError as error:
         repaired_request: Final = _repaired_request(request, error, target) if repairs_left > 0 else None
         if repaired_request is None:
             raise
         return _send_repairing_rejected_requests(send, repaired_request, target, repairs_left - 1)
+    _remember_unsigned_thinking_acceptance(request, target)
+    return response
 
 
 async def _asend_repairing_rejected_requests(
@@ -459,12 +490,14 @@ async def _asend_repairing_rejected_requests(
     repairs_left: int = _MAX_REQUEST_REPAIRS,
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
-        return await send(request)
+        response: Final = await send(request)
     except AnthropicError as error:
         repaired_request: Final = _repaired_request(request, error, target) if repairs_left > 0 else None
         if repaired_request is None:
             raise
         return await _asend_repairing_rejected_requests(send, repaired_request, target, repairs_left - 1)
+    _remember_unsigned_thinking_acceptance(request, target)
+    return response
 
 
 class AnthropicChatCompletion(BaseLLM):
