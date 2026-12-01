@@ -17149,18 +17149,6 @@
         "supports_function_calling": true,
         "supports_vision": true
     },
-    "bineric/gemini-2.5-flash": {
-        "input_cost_per_token": 3e-07,
-        "litellm_provider": "bineric",
-        "max_input_tokens": 1000000,
-        "max_output_tokens": 8192,
-        "mode": "chat",
-        "output_cost_per_token": 2.5e-06,
-        "source": "https://api.bineric.com/v1/models",
-        "supports_function_calling": true,
-        "supports_reasoning": true,
-        "supports_vision": true
-    },
     "bineric/gemini-3.1-flash-lite": {
         "input_cost_per_token": 2.75e-07,
         "litellm_provider": "bineric",
@@ -17207,17 +17195,6 @@
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_vision": true
-    },
-    "bineric/gemini-4-carbon": {
-        "input_cost_per_token": 4.4e-06,
-        "litellm_provider": "bineric",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 8192,
-        "mode": "chat",
-        "output_cost_per_token": 2.2e-05,
-        "source": "https://api.bineric.com/v1/models",
-        "supports_function_calling": true,
         "supports_vision": true
     },
     "bineric/gemini-4-neon": {
@@ -17360,25 +17337,6 @@
         "source": "https://api.bineric.com/v1/models",
         "supports_function_calling": true
     },
-    "bineric/gpt-image-1": {
-        "input_cost_per_token": 1e-05,
-        "litellm_provider": "bineric",
-        "max_input_tokens": 128000,
-        "max_output_tokens": 16384,
-        "mode": "chat",
-        "output_cost_per_token": 4e-05,
-        "source": "https://api.bineric.com/v1/models",
-        "supports_vision": true
-    },
-    "bineric/nano-banana-2": {
-        "input_cost_per_token": 5e-07,
-        "litellm_provider": "bineric",
-        "max_input_tokens": 128000,
-        "max_output_tokens": 4096,
-        "mode": "chat",
-        "output_cost_per_token": 6e-05,
-        "source": "https://api.bineric.com/v1/models"
-    },
     "bineric/gpt-5": {
         "input_cost_per_token": 1.375e-06,
         "litellm_provider": "bineric",
@@ -17445,7 +17403,7 @@
     "bineric/zuse-27b": {
         "input_cost_per_token": 7.5e-07,
         "litellm_provider": "bineric",
-        "max_input_tokens": 8192,
+        "max_input_tokens": 65536,
         "mode": "evaluation",
         "output_cost_per_token": 0.0,
         "source": "https://api.bineric.com/v1/models",
