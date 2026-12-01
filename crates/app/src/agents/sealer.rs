@@ -40,7 +40,7 @@ impl<S: ChunkSealer> AgentSealer for SystemTeamSealer<S> {
     ) -> BoxFuture<'a, Result<(TeamId, Vec<u8>), SealFailure>> {
         Box::pin(async move {
             let team = system_principal(&self.snapshot.load(), owner)
-                .map_err(|_| SealFailure)?
+                .map_err(|_| SealFailure::Failed)?
                 .team;
             let sealed = self.inner.seal(team, aad, plain).await?;
             Ok((team, sealed))

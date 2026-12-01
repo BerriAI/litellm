@@ -626,3 +626,24 @@ async fn other_users_connections_are_hidden() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stale_kek_while_sealing_a_flow_handle_is_kek_rotating() {
+    bounded(async {
+        let rig = rig("pc_stale_kek").await;
+        // The team's data key is gone and the snapshot knows no active KEK, so the key a seal
+        // needs cannot be created under the active KEK: a retry after the reload succeeds.
+        sqlx::query!(
+            "DELETE FROM team_deks WHERE team_id = $1",
+            to_uuid(rig.fx.team.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        let started = rig.service.start(&rig.fx.member, NAME).await.map(|_| ());
+        assert_eq!(started, Err(AdminFailure::KekRotating));
+        assert_eq!(rows(&rig).await, 0);
+    })
+    .await;
+}

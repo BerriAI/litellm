@@ -72,7 +72,6 @@ resource_names! {
     McpOpenapiSpecs => "mcp_openapi_specs",
     McpStdioSpecs => "mcp_stdio_specs",
     McpToolsets => "mcp_toolsets",
-    McpAccessGroups => "mcp_access_groups",
     McpGrants => "mcp_grants",
     McpSubmissions => "mcp_submissions",
     McpSessions => "mcp_sessions",

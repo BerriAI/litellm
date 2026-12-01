@@ -12,7 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::{SignedDuration, Timestamp};
 use litellm_domain::authz::{Action, AdminResource, Caller, Target};
 use litellm_domain::ids::{CredentialId, EventId, TeamId, UserId};
-use litellm_ports::blob::ChunkSealer;
+use litellm_ports::blob::{ChunkSealer, SealFailure};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider_connections::{
     ConnectionRepoError, FlowError, FlowPoll, FlowResume, PersonalConnectionRepo,
@@ -136,6 +136,17 @@ impl<R, F, S, K, C, G> ProviderConnections<R, F, S, K, C, G> {
             cache,
             clock,
             ids,
+        }
+    }
+}
+
+/// A seal that met a KEK rotation is retryable (503 `kek_rotating`); any other cause is persistence.
+fn seal_failure(error: SealFailure, what: &str) -> AdminFailure {
+    match error {
+        SealFailure::StaleKek => AdminFailure::KekRotating,
+        SealFailure::Failed => {
+            tracing::error!("{what}");
+            AdminFailure::Persistence
         }
     }
 }
@@ -312,10 +323,7 @@ where
                 &plain,
             )
             .await
-            .map_err(|_| {
-                tracing::error!("a flow handle could not be sealed");
-                AdminFailure::Persistence
-            })?;
+            .map_err(|error| seal_failure(error, "a flow handle could not be sealed"))?;
         Ok(StartReply {
             user_code: started.user_code,
             verification_uri: started.verification_uri,
@@ -425,10 +433,7 @@ where
             .sealer
             .seal(team, &token_aad(user, credential.id), &plain)
             .await
-            .map_err(|_| {
-                tracing::error!("a connection could not be sealed");
-                AdminFailure::Persistence
-            })?;
+            .map_err(|error| seal_failure(error, "a connection could not be sealed"))?;
         self.repo
             .put(
                 &audit_entry(actor, EventId::new(self.ids.ulid())),

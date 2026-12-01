@@ -109,7 +109,7 @@ pub use responses::{
 };
 pub use services::{
     BoundedCache, CallAdmission, CallCache, CapabilitySource, CredentialResolver, PipelineServices,
-    PlatformCapabilities, Tokenizers, within_lookup_timeout,
+    RbacCapabilities, Tokenizers, within_lookup_timeout,
 };
 pub use stream::{
     ClientStream, Committer, InputStop, ParkedRun, Parking, Release, StreamOutcome,

@@ -108,6 +108,12 @@ fn failure(error: &MemoryError) -> Response {
         MemoryError::InvalidPage => bad("invalid_page", &message),
         MemoryError::MissingValue => bad("missing_value", &message),
         MemoryError::EmptyUpdate => bad("empty_update", &message),
+        MemoryError::KekRotating => refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "kek_rotating",
+            &message,
+        ),
         MemoryError::Unavailable => refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",

@@ -49,6 +49,8 @@ pub enum CredentialAdminError {
     InvalidKey,
     #[error("`{0}` is not a variable the server declares for users")]
     UndeclaredVariable(String),
+    #[error("a key rotation is in progress")]
+    KekRotating,
     #[error("the service is unavailable")]
     Unavailable,
 }
@@ -59,6 +61,7 @@ impl From<CredError> for CredentialAdminError {
             CredError::NotByok => CredentialAdminError::NotByok,
             CredError::InvalidKey => CredentialAdminError::InvalidKey,
             CredError::UndeclaredVariable(name) => CredentialAdminError::UndeclaredVariable(name),
+            CredError::KekRotating => CredentialAdminError::KekRotating,
             CredError::PrincipalMismatch
             | CredError::IdentityUnverified
             | CredError::Unavailable => CredentialAdminError::Unavailable,

@@ -81,6 +81,8 @@ pub enum AgentError {
     Budget(AdmissionFailure),
     #[error("no agent card could be fetched")]
     DiscoverFailed,
+    #[error("a key rotation is in progress")]
+    KekRotating,
     #[error("the service is unavailable")]
     Unavailable,
 }
@@ -93,6 +95,7 @@ impl From<AgentRepoError> for AgentError {
             AgentRepoError::VersionConflict => AgentError::VersionConflict,
             AgentRepoError::DanglingReference => AgentError::DanglingReference,
             AgentRepoError::IdempotencyMismatch => AgentError::IdempotencyMismatch,
+            AgentRepoError::KekRotating => AgentError::KekRotating,
             AgentRepoError::Secrets => {
                 tracing::error!(event = "agent_secrets_unavailable");
                 AgentError::Unavailable

@@ -189,6 +189,24 @@ impl BridgeEnvelopes {
         })
     }
 
+    /// Whether `token` says it is an envelope of this gateway (its unverified payload names the
+    /// bridge issuer), whether or not it verifies. A token that does and does not open was altered
+    /// or forged, and is refused instead of being taken for an upstream's own token.
+    pub fn claims_to_be_envelope(&self, token: &SecretValue) -> bool {
+        let mut parts = token.expose().split('.');
+        let (Some(_), Some(payload), Some(_), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        URL_SAFE_NO_PAD
+            .decode(payload)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok())
+            .and_then(|claims| claims.get("iss").and_then(Value::as_str).map(str::to_owned))
+            .is_some_and(|issuer| issuer == self.issuer())
+    }
+
     /// Opens an envelope of `kind`. The signature, the issuer, the kind and the expiry are checked
     /// before the AEAD is tried, and the AEAD binds the claims again.
     pub fn open(

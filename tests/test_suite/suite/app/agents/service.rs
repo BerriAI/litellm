@@ -2135,3 +2135,51 @@ async fn a_changed_embedding_model_re_embeds_the_agents() {
     })
     .await;
 }
+
+/// A sealer whose data key is not wrapped by the active KEK.
+struct StaleAgentSealer;
+
+impl litellm_ports::platform::AgentSealer for StaleAgentSealer {
+    fn seal<'a>(
+        &'a self,
+        _: Option<OrgId>,
+        _: &'a [u8],
+        _: &'a [u8],
+    ) -> BoxFuture<'a, Result<(TeamId, Vec<u8>), litellm_ports::blob::SealFailure>> {
+        Box::pin(async { Err(litellm_ports::blob::SealFailure::StaleKek) })
+    }
+
+    fn open<'a>(
+        &'a self,
+        _: TeamId,
+        _: &'a [u8],
+        _: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>> {
+        Box::pin(async { Err(litellm_ports::blob::SealFailure::StaleKek) })
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stale_kek_while_sealing_agent_secrets_is_kek_rotating_and_stores_nothing() {
+    bounded(async {
+        let env = env("agent_stale_kek").await;
+        let repo = PgAgentRepo::new(env.rig.pools(), StaleAgentSealer);
+        let mut with_secret = spec(Some(env.org), "sealed");
+        with_secret
+            .static_headers
+            .insert("x-token".to_owned(), CANARY.to_owned());
+        let refused = repo
+            .create(&audit_entry(), AgentId::new(Ulid::new()), &with_secret, None, None)
+            .await
+            .map(|_| ());
+        assert_eq!(refused, Err(litellm_ports::platform::AgentRepoError::KekRotating));
+        let stored = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM agents"#)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 0);
+        env.rig.close().await;
+    })
+    .await;
+}

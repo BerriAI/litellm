@@ -287,7 +287,12 @@ async fn full_request_step_order_with_request_log_enqueue() {
 #[serial(pg_heavy)]
 async fn bad_p10_config_exits_2_with_key_paths_only() {
     let fx = Fixture::new("server_p10_bad_config");
-    let cases: [(&str, toml::Value, &str); 8] = [
+    let cases: [(&str, toml::Value, &str); 9] = [
+        (
+            "request_log.batch_interval",
+            text("30s"),
+            "request_log.batch_interval",
+        ),
         (
             "admin.rate_limit.read_per_min",
             toml::Value::Integer(0),

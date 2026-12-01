@@ -119,10 +119,13 @@ pub enum CredError {
     UndeclaredVariable(String),
     #[error("the credential store, the oauth client or the invalidation channel is unavailable")]
     Unavailable,
+    #[error("a key rotation is in progress")]
+    KekRotating,
 }
 
 fn store_failure(error: UserCredentialError) -> CredError {
     match error {
+        UserCredentialError::StaleKek => CredError::KekRotating,
         UserCredentialError::Unreadable | UserCredentialError::Db(_) => CredError::Unavailable,
     }
 }
@@ -370,6 +373,7 @@ where
         let stored = match self.variables.get(user.id, server).await {
             Ok(stored) => stored,
             Err(UserCredentialError::Unreadable) => None,
+            Err(UserCredentialError::StaleKek) => return Err(CredError::KekRotating),
             Err(UserCredentialError::Db(_)) => return Err(CredError::Unavailable),
         };
         let Some(stored) = stored else {
@@ -399,6 +403,7 @@ where
             Ok(None) | Err(UserCredentialError::Unreadable) => Ok(TokenOutcome::NeedsByok {
                 setup_url: self.links.connect(server),
             }),
+            Err(UserCredentialError::StaleKek) => Err(CredError::KekRotating),
             Err(UserCredentialError::Db(_)) => Err(CredError::Unavailable),
         }
     }
@@ -445,7 +450,9 @@ pub enum StoreOutcome {
 fn assertion_store_failure(error: UserCredentialError) -> AssertionError {
     match error {
         UserCredentialError::Unreadable => AssertionError::Missing,
-        UserCredentialError::Db(_) => AssertionError::Unavailable,
+        UserCredentialError::StaleKek | UserCredentialError::Db(_) => {
+            AssertionError::Unavailable
+        }
     }
 }
 

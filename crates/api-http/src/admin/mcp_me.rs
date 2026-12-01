@@ -114,6 +114,7 @@ impl From<CredentialAdminError> for AdminError {
                 "the server does not declare this variable for users",
             )
             .with_details(json!({"variable": name})),
+            CredentialAdminError::KekRotating => AdminError::kek_rotating(),
             CredentialAdminError::Unavailable => AdminError::unavailable(),
         }
     }

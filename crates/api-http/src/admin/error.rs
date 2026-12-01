@@ -59,6 +59,15 @@ impl AdminError {
         AdminError::new(StatusCode::FORBIDDEN, "forbidden", "not permitted")
     }
 
+    /// 503 `kek_rotating`: a write that seals under the KEK met a rotation; a retry succeeds.
+    pub(crate) fn kek_rotating() -> AdminError {
+        AdminError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "kek_rotating",
+            "a key rotation is in progress, retry shortly",
+        )
+    }
+
     pub(crate) fn unavailable() -> AdminError {
         AdminError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -523,11 +532,7 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
                 "upstream_unavailable",
                 "the upstream source is unavailable",
             ),
-            F::KekRotating => AdminError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "kek_rotating",
-                "a key rotation is in progress, retry shortly",
-            ),
+            F::KekRotating => AdminError::kek_rotating(),
         }
     }
 }

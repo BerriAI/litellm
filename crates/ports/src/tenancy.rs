@@ -1116,7 +1116,14 @@ pub struct AccessGroupMember {
     pub agent: Option<litellm_domain::ids::AgentId>,
 }
 
-/// Grants (reads) and access groups with their model group members.
+/// The members an access group write replaces: a kind that is `None` is left as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemberSet {
+    pub model_groups: Option<Vec<ModelGroupId>>,
+    pub mcp_servers: Option<Vec<litellm_domain::ids::McpServerId>>,
+}
+
+/// Grants (reads) and access groups with their members.
 pub trait GrantAdminRepo: Send + Sync {
     /// The grants whose grantee the scope can see, by id after `after`; the visibility predicate
     /// is part of the query.
@@ -1173,15 +1180,24 @@ pub trait GrantAdminRepo: Send + Sync {
         id: AccessGroupId,
     ) -> impl Future<Output = Result<Vec<AccessGroupMember>, TenancyError>> + Send;
 
-    /// Replaces the model group members of the group (members of other kinds stay) at
-    /// `expected_version`; every model group must be one the group's owner may contain.
-    fn set_model_group_members(
+    /// Replaces, at `expected_version` and in one transaction, the members of each kind `members`
+    /// names; members of the other kinds, and the agents, stay.
+    fn set_members(
         &self,
         audit: &AuditEntry,
         id: AccessGroupId,
         expected_version: u64,
-        model_groups: &[ModelGroupId],
+        members: &MemberSet,
     ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    /// The owner of each live, approved MCP server in `ids` (`None` = global); a server that is
+    /// missing, deleted or not approved is absent from the answer.
+    fn mcp_server_owners(
+        &self,
+        ids: &[litellm_domain::ids::McpServerId],
+    ) -> impl Future<
+        Output = Result<Vec<(litellm_domain::ids::McpServerId, Option<OrgId>)>, TenancyError>,
+    > + Send;
 
     /// The owner of each live model group in `ids` (`None` = global); a missing one is
     /// `NotFound`.

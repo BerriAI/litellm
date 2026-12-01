@@ -115,7 +115,7 @@ impl<E: Envelope, R: TeamDekRepo> litellm_ports::blob::ChunkSealer for TeamSeale
         Box::pin(async move {
             TeamSealer::seal(self, team, aad, plain)
                 .await
-                .map_err(|_| litellm_ports::blob::SealFailure)
+                .map_err(seal_failure)
         })
     }
 
@@ -130,7 +130,17 @@ impl<E: Envelope, R: TeamDekRepo> litellm_ports::blob::ChunkSealer for TeamSeale
             TeamSealer::open(self, team, aad, sealed)
                 .await
                 .map(|plain| plain.to_vec())
-                .map_err(|_| litellm_ports::blob::SealFailure)
+                .map_err(seal_failure)
         })
+    }
+}
+
+/// A key that is not wrapped by the active KEK is retryable; every other cause is one failure.
+fn seal_failure(error: SealError) -> litellm_ports::blob::SealFailure {
+    match error {
+        SealError::NoActiveKek | SealError::Dek(TeamDekError::StaleKek) => {
+            litellm_ports::blob::SealFailure::StaleKek
+        }
+        SealError::Dek(_) | SealError::Envelope(_) => litellm_ports::blob::SealFailure::Failed,
     }
 }

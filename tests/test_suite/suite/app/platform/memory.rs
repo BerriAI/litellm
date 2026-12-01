@@ -1046,3 +1046,45 @@ fn memory_endpoints_add_no_hook_to_the_inference_pipeline() {
         }
     }
 }
+
+/// A sealer whose team key is not wrapped by the active KEK.
+struct StaleSealer;
+
+impl litellm_ports::blob::ChunkSealer for StaleSealer {
+    fn seal<'a>(
+        &'a self,
+        _: TeamId,
+        _: &'a [u8],
+        _: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>>
+    {
+        Box::pin(async { Err(litellm_ports::blob::SealFailure::StaleKek) })
+    }
+
+    fn open<'a>(
+        &'a self,
+        _: TeamId,
+        _: &'a [u8],
+        _: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>>
+    {
+        Box::pin(async { Err(litellm_ports::blob::SealFailure::StaleKek) })
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stale_kek_while_sealing_a_value_is_kek_rotating_and_stores_nothing() {
+    bounded(async {
+        let env = env("memory_stale_kek").await;
+        let svc = MemoryService::new(PgMemoryRepo::new(env.rig.pools()), StaleSealer, UlidGen);
+        let refused = svc.create(&env.owner, new_memory("notes/a", CANARY)).await;
+        assert_eq!(refused.map(|_| ()), Err(MemoryError::KekRotating));
+        let stored = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM memories"#)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 0);
+    })
+    .await;
+}

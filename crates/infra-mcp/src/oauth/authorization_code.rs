@@ -158,7 +158,7 @@ fn http_error(error: OAuthHttpError) -> ExchangeError {
 fn store_error(error: UserCredentialError) -> ExchangeError {
     match error {
         UserCredentialError::Unreadable => ExchangeError::ReauthorizationRequired,
-        UserCredentialError::Db(_) => ExchangeError::StoreUnavailable,
+        UserCredentialError::StaleKek | UserCredentialError::Db(_) => ExchangeError::StoreUnavailable,
     }
 }
 

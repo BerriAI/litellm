@@ -475,3 +475,28 @@ async fn analytics_and_log_queries_read_the_replica_when_one_is_configured() {
     with_replica.close().await.unwrap();
     without.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_batch_in_flight_is_written_at_once_when_shutdown_begins() {
+    let mut cfg = fast();
+    cfg.batch_interval = Duration::from_secs(60);
+    cfg.batch_rows = 10_000;
+    cfg.rollup_interval = Duration::from_secs(3_600);
+    let r = rig("rl_writer_fill_shutdown", 100, cfg).await;
+    for _ in 0..3 {
+        r.sink.try_record(record(Outcome::Success, 200), None);
+    }
+    // The writer holds the first record and waits for more until the interval ends.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rows(&r.pool).await, 0, "nothing is written before the interval");
+    let started = std::time::Instant::now();
+    r.stop.cancel();
+    r.task.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the writer waited out the batch interval instead of flushing: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(rows(&r.pool).await, 3, "the batch in flight was flushed, not dropped");
+    assert_eq!(r.metrics.shutdown.load(Ordering::SeqCst), 0);
+}

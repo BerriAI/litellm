@@ -12,7 +12,7 @@ use litellm_domain::ids::{EventId, MemoryId, OrgId, TeamId, UserId};
 use litellm_domain::platform::limits::{
     MAX_MEMORY_KEY_CHARS, MAX_MEMORY_METADATA_BYTES, MAX_MEMORY_VALUE_BYTES,
 };
-use litellm_ports::blob::ChunkSealer;
+use litellm_ports::blob::{ChunkSealer, SealFailure};
 use litellm_ports::clock::IdGen;
 use litellm_ports::platform::{
     MemoryChange, MemoryKeyFilter, MemoryQuery, MemoryReach, MemoryRepo, MemoryRepoError,
@@ -51,6 +51,8 @@ pub enum MemoryError {
     MissingValue,
     #[error("an update needs a value or metadata")]
     EmptyUpdate,
+    #[error("a key rotation is in progress, retry shortly")]
+    KekRotating,
     #[error("the service is unavailable")]
     Unavailable,
 }
@@ -249,9 +251,12 @@ where
         self.sealer
             .seal(team, &aad(org, id), value.as_bytes())
             .await
-            .map_err(|_| {
-                tracing::error!(event = "memory_seal_failed");
-                MemoryError::Unavailable
+            .map_err(|error| match error {
+                SealFailure::StaleKek => MemoryError::KekRotating,
+                SealFailure::Failed => {
+                    tracing::error!(event = "memory_seal_failed");
+                    MemoryError::Unavailable
+                }
             })
     }
 

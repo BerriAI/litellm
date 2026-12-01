@@ -830,6 +830,8 @@ async fn mcp_rest_test_routes_delegate_to_the_same_use_cases_and_require_manage_
 /// Records what the connector was handed.
 struct RecordingConnector {
     seen: Mutex<Vec<(String, Vec<String>, bool)>>,
+    /// The user each connect was made for.
+    callers: Mutex<Vec<Option<UserId>>>,
     block_host: Option<&'static str>,
 }
 
@@ -914,9 +916,10 @@ impl UpstreamConnector for RecordingConnector {
         server: &'a litellm_domain::mcp::server::McpServerDef,
         cred: &'a ResolvedCredential,
         _: Option<&'a UpstreamRef>,
-        _: &'a CallContext,
+        ctx: &'a CallContext,
     ) -> BoxFuture<'a, Result<Arc<dyn UpstreamClient>, ConnectError>> {
         Box::pin(async move {
+            lock(&self.callers).push(ctx.caller.user);
             let host = server.url.as_ref().and_then(Url::host_str).unwrap_or("");
             lock(&self.seen).push((
                 host.to_owned(),
@@ -984,6 +987,7 @@ async fn test_connection_sends_no_gateway_credential_to_a_client_supplied_url() 
     let w = world("http_mcp_ops_credentials").await;
     let connector = Arc::new(RecordingConnector {
         seen: Mutex::new(Vec::new()),
+        callers: Mutex::new(Vec::new()),
         block_host: Some("metadata.internal.example"),
     });
     let probe = ConnectorProbe::new(
@@ -1049,6 +1053,9 @@ async fn test_connection_sends_no_gateway_credential_to_a_client_supplied_url() 
     );
     assert!(seen[1].2, "no gateway credential kind for a client URL");
     assert!(seen[2].2);
+    // A saved server is probed as the administrator who asked, so a launch that depends on the
+    // user resolves for that user; an unsaved definition has no one to launch for.
+    assert_eq!(*lock(&connector.callers), [Some(w.admin), None, None]);
     w.close().await;
 }
 
