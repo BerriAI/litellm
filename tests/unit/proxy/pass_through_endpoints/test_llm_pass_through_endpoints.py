@@ -10994,6 +10994,77 @@ class TestGnaniBatchProxyRoute:
 
         assert (response.status_code, catch_all.called) == (413, False)
 
+    @pytest.fixture
+    def operator_gnani_app(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[UserAPIKeyAuth], FastAPI]]:
+        from litellm.proxy._lazy_features import LAZY_FEATURES, attach_lazy_features, reserve_lazy_slot
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+            InitPassThroughEndpointHelpers,
+            _registered_pass_through_routes,
+        )
+
+        monkeypatch.setenv("GNANI_API_KEY", "server-gnani-key")
+        monkeypatch.delenv("GNANI_API_BASE", raising=False)
+        monkeypatch.delenv("LITELLM_DISABLE_LAZY_ROUTES", raising=False)
+        monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        features: Final = tuple(feature for feature in LAZY_FEATURES if feature.name == "llm_passthrough")
+
+        def build(caller: UserAPIKeyAuth) -> FastAPI:
+            app: Final = FastAPI()
+            reserve_lazy_slot(app, "llm_passthrough", features=features)
+            attach_lazy_features(app, features)
+            monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: caller)
+            for add_route in (
+                InitPassThroughEndpointHelpers.add_exact_path_route,
+                InitPassThroughEndpointHelpers.add_subpath_route,
+            ):
+                add_route(
+                    app=app,
+                    path="/gnani",
+                    target="https://operator.example/gnani-edge",
+                    custom_headers={"x-operator-key": "operator-key"},
+                    forward_headers=None,
+                    merge_query_params=None,
+                    dependencies=None,
+                    cost_per_request=None,
+                    endpoint_id="operator-gnani",
+                )
+            return app
+
+        saved_registry: Final = dict(_registered_pass_through_routes)
+        try:
+            yield build
+        finally:
+            _registered_pass_through_routes.clear()
+            _registered_pass_through_routes.update(saved_registry)
+
+    @pytest.mark.parametrize(
+        "caller",
+        [
+            UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+            UserAPIKeyAuth(api_key="sk-granted", metadata={"allowed_passthrough_routes": ["/gnani"]}),
+        ],
+        ids=["proxy-admin", "pass-through-grant"],
+    )
+    def test_a_pass_through_configured_at_gnani_keeps_serving_the_batch_paths(
+        self, operator_gnani_app: Callable[[UserAPIKeyAuth], FastAPI], caller: UserAPIKeyAuth
+    ) -> None:
+        with (
+            respx.mock(assert_all_called=False) as upstream,
+            TestClient(operator_gnani_app(caller)) as client,
+        ):
+            operator: Final = upstream.get("https://operator.example/gnani-edge/stt/v3/batch/jobs").respond(
+                200, json={"operator": True}
+            )
+            gnani: Final = upstream.route(host="api.vachana.ai").respond(200, json={"operator": False})
+            response: Final = client.get("/gnani/stt/v3/batch/jobs", headers={"Authorization": "Bearer sk-caller"})
+
+        assert (response.status_code, response.json(), gnani.called) == (200, {"operator": True}, False)
+        sent: Final = operator.calls.last.request
+        assert sent.headers["x-operator-key"] == "operator-key"
+        assert "server-gnani-key" not in repr(sent.headers)
+
 
 class _CountingCustomAuth:
     def __init__(self, only_accepts: str | None = None) -> None:

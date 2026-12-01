@@ -2437,7 +2437,10 @@ def _gnani_batch_base_url(api_base: str) -> httpx.URL:
     )
 
 
-@router.api_route(
+gnani_batch_router: Final = APIRouter(route_class=YieldsToConfiguredPassThroughRoute)
+
+
+@gnani_batch_router.api_route(
     GNANI_BATCH_ROUTE,
     methods=["GET", "POST"],
     tags=["Gnani Pass-through", "pass-through"],
@@ -2536,6 +2539,9 @@ async def gnani_batch_proxy_route(
     )
     setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, raw_body)
     return await endpoint_func(request, fastapi_response, user_api_key_dict)
+
+
+router.include_router(gnani_batch_router)
 
 
 @router.post(
