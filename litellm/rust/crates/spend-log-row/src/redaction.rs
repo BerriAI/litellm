@@ -49,7 +49,7 @@ const DROPPED_PROVIDER_FIELDS: [&str; 21] = [
 ];
 const METADATA_BUCKETS: [&str; 2] = ["metadata", "litellm_metadata"];
 
-fn redacted() -> Value {
+fn redaction_marker() -> Value {
     text(REDACTED_BY_LITELLM)
 }
 
@@ -62,7 +62,7 @@ fn is_mapping(value: &Value) -> bool {
 }
 
 /// A copy of `value` changed by `change` when it is a dict, else `value` itself.
-fn edited(value: &Value, change: impl FnOnce(&Value, &mut Dict)) -> Value {
+fn edit_dict(value: &Value, change: impl FnOnce(&Value, &mut Dict)) -> Value {
     match value {
         Value::Dict(items) => {
             let mut copy = Dict::from_entries(items);
@@ -73,7 +73,7 @@ fn edited(value: &Value, change: impl FnOnce(&Value, &mut Dict)) -> Value {
     }
 }
 
-fn mapped(value: &Value, item: impl Fn(&Value) -> Value) -> Value {
+fn map_list(value: &Value, item: impl Fn(&Value) -> Value) -> Value {
     match value {
         Value::List(items) => Value::List(items.iter().map(item).collect()),
         other => other.clone(),
@@ -118,11 +118,11 @@ fn without_classifier_audit(value: &Value) -> Value {
 /// `_redacted_tool_call_dict(call)`.
 fn redacted_tool_call_dict(call: &Value) -> Value {
     match get_or_none(call, "function") {
-        function @ Value::Dict(_) => edited(call, |_, copy| {
+        function @ Value::Dict(_) => edit_dict(call, |_, copy| {
             copy.set(
                 "function",
-                edited(function, |_, function| {
-                    function.set("arguments", redacted())
+                edit_dict(function, |_, function| {
+                    function.set("arguments", redaction_marker())
                 }),
             );
         }),
@@ -132,10 +132,10 @@ fn redacted_tool_call_dict(call: &Value) -> Value {
 
 /// `_redacted_web_search_action(action)`.
 fn redacted_web_search_action(action: &Value) -> Value {
-    edited(action, |source, copy| {
+    edit_dict(action, |source, copy| {
         for key in WEB_ACTION_TEXT_FIELDS {
             if is_set(source, key) {
-                copy.set(key, redacted());
+                copy.set(key, redaction_marker());
             }
         }
         for key in WEB_ACTION_LIST_FIELDS {
@@ -148,7 +148,7 @@ fn redacted_web_search_action(action: &Value) -> Value {
 
 /// `_redacted_web_search_call(item)`.
 fn redacted_web_search_call(item: &Value) -> Value {
-    edited(item, |source, copy| {
+    edit_dict(item, |source, copy| {
         if is_set(source, "action") {
             copy.set(
                 "action",
@@ -167,17 +167,17 @@ fn redacted_web_search_calls(calls: &Value) -> Value {
                 .map(|(key, call)| (key.clone(), redacted_web_search_call(call)))
                 .collect(),
         ),
-        other => mapped(other, redacted_web_search_call),
+        other => map_list(other, redacted_web_search_call),
     }
 }
 
 /// `_redacted_provider_specific_fields(fields)`: reasoning text redacted the way the message's own
 /// is, and the provider blocks that echo prompt or completion content dropped.
 fn redacted_provider_specific_fields(fields: &Value) -> Value {
-    edited(fields, |source, copy| {
+    edit_dict(fields, |source, copy| {
         for key in REDACTED_REASONING_FIELDS {
             if is_set(source, key) {
-                copy.set(key, redacted());
+                copy.set(key, redaction_marker());
             }
         }
         for key in DROPPED_PROVIDER_FIELDS {
@@ -186,7 +186,10 @@ fn redacted_provider_specific_fields(fields: &Value) -> Value {
             }
         }
         if let Some(calls) = get(source, "server_tool_calls") {
-            copy.set("server_tool_calls", mapped(calls, redacted_tool_call_dict));
+            copy.set(
+                "server_tool_calls",
+                map_list(calls, redacted_tool_call_dict),
+            );
         }
         if let Some(calls) = get(source, "web_search_calls") {
             copy.set("web_search_calls", redacted_web_search_calls(calls));
@@ -197,7 +200,7 @@ fn redacted_provider_specific_fields(fields: &Value) -> Value {
 /// A holder with its `provider_specific_fields` redacted, when they are a mapping.
 fn with_redacted_provider_fields(holder: &Value) -> Value {
     match get_or_none(holder, "provider_specific_fields") {
-        fields @ Value::Dict(_) => edited(holder, |_, copy| {
+        fields @ Value::Dict(_) => edit_dict(holder, |_, copy| {
             copy.set(
                 "provider_specific_fields",
                 redacted_provider_specific_fields(fields),
@@ -210,10 +213,10 @@ fn with_redacted_provider_fields(holder: &Value) -> Value {
 /// The message or delta of a choice with its content, refusal, reasoning, audio, images and
 /// tool arguments redacted.
 fn redacted_choice_body(body: &Value) -> Value {
-    edited(body, |source, copy| {
+    edit_dict(body, |source, copy| {
         for field in ["content", "reasoning_content", "refusal"] {
             if is_set(source, field) {
-                copy.set(field, redacted());
+                copy.set(field, redaction_marker());
             }
         }
         for field in ["thinking_blocks", "reasoning_items", "audio", "images"] {
@@ -225,11 +228,11 @@ fn redacted_choice_body(body: &Value) -> Value {
             let calls = calls
                 .iter()
                 .map(|call| match get_or_none(call, "function") {
-                    function @ Value::Dict(_) => edited(call, |_, call| {
+                    function @ Value::Dict(_) => edit_dict(call, |_, call| {
                         call.set(
                             "function",
-                            edited(function, |_, function| {
-                                function.set("arguments", redacted())
+                            edit_dict(function, |_, function| {
+                                function.set("arguments", redaction_marker())
                             }),
                         );
                     }),
@@ -243,7 +246,9 @@ fn redacted_choice_body(body: &Value) -> Value {
         {
             copy.set(
                 "function_call",
-                edited(function_call, |_, call| call.set("arguments", redacted())),
+                edit_dict(function_call, |_, call| {
+                    call.set("arguments", redaction_marker())
+                }),
             );
         }
     })
@@ -251,7 +256,7 @@ fn redacted_choice_body(body: &Value) -> Value {
 
 /// One dict choice, as `_redact_model_response_dict_choices` leaves it.
 fn redacted_choice(choice: &Value) -> Value {
-    edited(choice, |source, copy| {
+    edit_dict(choice, |source, copy| {
         if let fields @ Value::Dict(_) = get_or_none(source, "provider_specific_fields") {
             copy.set(
                 "provider_specific_fields",
@@ -273,14 +278,14 @@ fn redacted_choice(choice: &Value) -> Value {
             let body = copy.get(key).cloned().unwrap_or(Value::None);
             copy.set(key, redacted_choice_body(&body));
         } else if is_set(source, "text") {
-            copy.set("text", redacted());
+            copy.set("text", redaction_marker());
         }
     })
 }
 
 /// `redact_vertex_ai_metadata_from_logged_object(obj)` for a dict.
 fn without_vertex_metadata(response: &Value) -> Value {
-    edited(response, |source, copy| {
+    edit_dict(response, |source, copy| {
         for field in VERTEX_AI_PROVIDER_METADATA_FIELDS {
             if has(source, field) {
                 copy.set(field, Value::List(Vec::new()));
@@ -289,7 +294,7 @@ fn without_vertex_metadata(response: &Value) -> Value {
         if let hidden @ Value::Dict(_) = get_or_none(source, "_hidden_params") {
             copy.set(
                 "_hidden_params",
-                edited(hidden, |_, hidden| {
+                edit_dict(hidden, |_, hidden| {
                     for field in VERTEX_AI_PROVIDER_METADATA_FIELDS {
                         hidden.remove(field);
                     }
@@ -325,7 +330,7 @@ fn without_matched_text(node: &Value) -> Value {
 /// `_redact_bedrock_guardrail_trace(response)` for a dict: a Bedrock guardrail trace echoes the
 /// matched text of its findings back.
 fn without_bedrock_matched_text(response: &Value) -> Value {
-    edited(response, |source, copy| {
+    edit_dict(response, |source, copy| {
         for field in BEDROCK_GUARDRAIL_TRACE_FIELDS {
             if let trace @ Value::Dict(_) = get_or_none(source, field) {
                 copy.set(field, without_matched_text(trace));
@@ -336,9 +341,9 @@ fn without_bedrock_matched_text(response: &Value) -> Value {
 
 /// A chat completion dict with its choices redacted, then its Vertex metadata and Bedrock trace.
 fn redacted_model_response(response: &Value) -> Value {
-    let with_choices = edited(response, |source, copy| {
+    let with_choices = edit_dict(response, |source, copy| {
         if let choices @ Value::List(_) = get_or_none(source, "choices") {
-            copy.set("choices", mapped(choices, redacted_choice));
+            copy.set("choices", map_list(choices, redacted_choice));
         }
     });
     without_bedrock_matched_text(&without_vertex_metadata(&with_choices))
@@ -349,7 +354,7 @@ fn request_field_redactions(params: &Value) -> Vec<(&'static str, Value)> {
     let mut redactions: Vec<(&'static str, Value)> = REDACTED_REQUEST_FIELDS
         .into_iter()
         .filter(|field| is_set(params, field))
-        .map(|field| (field, redacted()))
+        .map(|field| (field, redaction_marker()))
         .collect();
     for field in NESTED_REQUEST_FIELDS {
         if let nested @ Value::Dict(_) = get_or_none(params, field) {
@@ -361,7 +366,7 @@ fn request_field_redactions(params: &Value) -> Vec<(&'static str, Value)> {
 
 /// `_with_redacted_request_fields(params)`.
 fn with_redacted_request_fields(params: &Value) -> Value {
-    edited(params, |source, copy| {
+    edit_dict(params, |source, copy| {
         for (field, value) in request_field_redactions(source) {
             copy.set(field, value);
         }
@@ -379,7 +384,11 @@ fn redacted_output_part(part: &Value, fields: &[&str]) -> Value {
                         && matches!(key, Value::Str(name) if fields.contains(&name.as_str()));
                     (
                         key.clone(),
-                        if redacts { redacted() } else { value.clone() },
+                        if redacts {
+                            redaction_marker()
+                        } else {
+                            value.clone()
+                        },
                     )
                 })
                 .collect(),
@@ -390,18 +399,18 @@ fn redacted_output_part(part: &Value, fields: &[&str]) -> Value {
 
 /// `_redacted_responses_api_output_item(item)`.
 fn redacted_output_item(item: &Value) -> Value {
-    edited(item, |source, copy| {
+    edit_dict(item, |source, copy| {
         let kind = match get_or_none(source, "type") {
             Value::Str(kind) => kind.as_str(),
             _ => "",
         };
         if is_set(source, "text") {
-            copy.set("text", redacted());
+            copy.set("text", redaction_marker());
         }
         if let content @ Value::List(_) = get_or_none(source, "content") {
             copy.set(
                 "content",
-                mapped(content, |part| {
+                map_list(content, |part| {
                     redacted_output_part(part, &["text", "refusal"])
                 }),
             );
@@ -411,7 +420,7 @@ fn redacted_output_item(item: &Value) -> Value {
         {
             copy.set(
                 "summary",
-                mapped(summary, |part| redacted_output_part(part, &["text"])),
+                map_list(summary, |part| redacted_output_part(part, &["text"])),
             );
         }
         let replaced_field = match kind {
@@ -423,10 +432,10 @@ fn redacted_output_item(item: &Value) -> Value {
         if let Some(field) = replaced_field
             && has(source, field)
         {
-            copy.set(field, redacted());
+            copy.set(field, redaction_marker());
         }
         if kind == "image_generation_call" && is_set(source, "result") {
-            copy.set("result", redacted());
+            copy.set("result", redaction_marker());
         }
         if kind == "web_search_call" && is_set(source, "action") {
             copy.set(
@@ -439,9 +448,9 @@ fn redacted_output_item(item: &Value) -> Value {
 
 /// `_redacted_responses_api_response(response)`.
 fn redacted_responses_api_response(response: &Value) -> Value {
-    let with_output = edited(response, |source, copy| {
+    let with_output = edit_dict(response, |source, copy| {
         if let output @ Value::List(_) = get_or_none(source, "output") {
-            copy.set("output", mapped(output, redacted_output_item));
+            copy.set("output", map_list(output, redacted_output_item));
         }
     });
     with_redacted_request_fields(&with_output)
@@ -456,7 +465,7 @@ pub(crate) fn redacted_response(response: &Value) -> Value {
     } else if has(response, "output") {
         redacted_responses_api_response(response)
     } else {
-        Value::Dict(vec![(text("text"), redacted())])
+        Value::Dict(vec![(text("text"), redaction_marker())])
     }
 }
 
@@ -491,13 +500,13 @@ fn guardrail_entry_without_prompt_text(entry: &Value) -> Value {
                     && matches!(key, Value::Str(name) if PROMPT_CARRYING_GUARDRAIL_FIELDS.contains(&name.as_str()));
                 (
                     key.clone(),
-                    if carries_prompt { redacted() } else { value.clone() },
+                    if carries_prompt { redaction_marker() } else { value.clone() },
                 )
             })
             .collect(),
     );
     match numeric_compression_stats(entry) {
-        Some(stats) => edited(&redacted_entry, |_, copy| {
+        Some(stats) => edit_dict(&redacted_entry, |_, copy| {
             copy.set("guardrail_response", stats);
         }),
         None => redacted_entry,
@@ -519,7 +528,7 @@ fn guardrail_information_without_prompt_text(information: &Value) -> Value {
 
 /// `_redact_standard_logging_object(payload)`.
 fn redacted_standard_logging_object(payload: &Value) -> Value {
-    edited(&without_classifier_audit(payload), |source, copy| {
+    edit_dict(&without_classifier_audit(payload), |source, copy| {
         if is_set(source, "messages") {
             copy.set("messages", redacted_messages());
         }
@@ -542,8 +551,8 @@ fn redacted_standard_logging_object(payload: &Value) -> Value {
                 without_vertex_metadata(&redacted_responses_api_response(response))
             }
             Value::Dict(_) if has(response, "choices") => redacted_model_response(response),
-            Value::Str(_) => redacted(),
-            _ => Value::Dict(vec![(text("text"), redacted())]),
+            Value::Str(_) => redaction_marker(),
+            _ => Value::Dict(vec![(text("text"), redaction_marker())]),
         };
         copy.set("response", stored);
     })
@@ -552,24 +561,24 @@ fn redacted_standard_logging_object(payload: &Value) -> Value {
 fn redacted_messages() -> Value {
     Value::List(vec![Value::Dict(vec![
         (text("role"), text("user")),
-        (text("content"), redacted()),
+        (text("content"), redaction_marker()),
     ])])
 }
 
 /// `_redact_hidden_provider_specific_fields(params)`: the provider fields the success handler
 /// copied into each metadata bucket's `hidden_params`.
 fn with_hidden_provider_fields_redacted(params: &Value) -> Value {
-    edited(params, |source, copy| {
+    edit_dict(params, |source, copy| {
         for bucket_key in METADATA_BUCKETS {
             let bucket = get_or_none(source, bucket_key);
             let hidden = get_or_none(bucket, "hidden_params");
             if let fields @ Value::Dict(_) = get_or_none(hidden, "provider_specific_fields") {
                 copy.set(
                     bucket_key,
-                    edited(bucket, |_, bucket| {
+                    edit_dict(bucket, |_, bucket| {
                         bucket.set(
                             "hidden_params",
-                            edited(hidden, |_, hidden| {
+                            edit_dict(hidden, |_, hidden| {
                                 hidden.set(
                                     "provider_specific_fields",
                                     redacted_provider_specific_fields(fields),
@@ -586,11 +595,11 @@ fn with_hidden_provider_fields_redacted(params: &Value) -> Value {
 /// `redacted_litellm_params(params)`: request fields redacted, and the nested proxy request's
 /// body redacted like the top-level request.
 fn redacted_litellm_params(params: &Value) -> Value {
-    edited(&with_redacted_request_fields(params), |_, copy| {
+    edit_dict(&with_redacted_request_fields(params), |_, copy| {
         if let request @ Value::Dict(_) = get_or_none(params, "proxy_server_request") {
             let stored = match get_or_none(request, "body") {
                 body @ Value::Dict(_) => {
-                    edited(&without_classifier_audit(request), |_, request| {
+                    edit_dict(&without_classifier_audit(request), |_, request| {
                         request.set("body", redacted_request(body));
                     })
                 }
@@ -603,16 +612,16 @@ fn redacted_litellm_params(params: &Value) -> Value {
 
 /// `redact_vertex_ai_metadata_from_litellm_params(details)`.
 fn without_vertex_metadata_in_params(params: &Value) -> Value {
-    edited(params, |source, copy| {
+    edit_dict(params, |source, copy| {
         for bucket_key in METADATA_BUCKETS {
             let bucket = get_or_none(source, bucket_key);
             if let hidden @ Value::Dict(_) = get_or_none(bucket, "hidden_params") {
                 copy.set(
                     bucket_key,
-                    edited(bucket, |_, bucket| {
+                    edit_dict(bucket, |_, bucket| {
                         bucket.set(
                             "hidden_params",
-                            edited(hidden, |_, hidden| {
+                            edit_dict(hidden, |_, hidden| {
                                 for field in VERTEX_AI_PROVIDER_METADATA_FIELDS {
                                     hidden.remove(field);
                                 }
@@ -627,7 +636,7 @@ fn without_vertex_metadata_in_params(params: &Value) -> Value {
 
 /// `perform_redaction(details, result=None)` over a request body treated as the call details.
 fn redacted_request(details: &Value) -> Value {
-    edited(details, |source, copy| {
+    edit_dict(details, |source, copy| {
         if let params @ Value::Dict(_) = get_or_none(source, "litellm_params") {
             copy.set(
                 "litellm_params",

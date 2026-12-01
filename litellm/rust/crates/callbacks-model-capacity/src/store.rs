@@ -84,7 +84,7 @@ fn backfill(ttl: &Value) -> Result<Option<Duration>, CapacityError> {
     }
 }
 
-fn counted(text: &str) -> Result<Local, CapacityError> {
+fn parse_count(text: &str) -> Result<Local, CapacityError> {
     let number = number::float(text).ok_or_else(|| {
         CapacityError::Store(format!(
             "could not convert string to float: {}",
@@ -198,7 +198,7 @@ impl StoreLimiter {
         Self { engine, relabel }
     }
 
-    async fn batched(&self, operations: &[Op], request: &RequestRedis) {
+    async fn apply_batched(&self, operations: &[Op], request: &RequestRedis) {
         let store = self.engine.store();
         let plain: Vec<StoreIncrement> = operations
             .iter()
@@ -236,7 +236,11 @@ impl StoreLimiter {
         }
     }
 
-    async fn labelled<F: Future>(&self, call_type: &'static str, operation: F) -> F::Output {
+    async fn run_with_call_tag<F: Future>(
+        &self,
+        call_type: &'static str,
+        operation: F,
+    ) -> F::Output {
         match (self.relabel.as_ref(), current_tag()) {
             (Some(relabel), Some(tag)) => tagged(relabel(&tag, call_type), operation).await,
             _ => operation.await,
@@ -259,13 +263,13 @@ impl StoreLimiter {
                 CapacityError::Store("the rate limiter has no Redis to run its scripts on".into())
             })?;
         let reply = self
-            .labelled("batch_counter_read_script", pending)
+            .run_with_call_tag("batch_counter_read_script", pending)
             .await
             .map_err(store_error)?;
         let Some(count) = reply.get(1).cloned().flatten() else {
             return Ok(None);
         };
-        let value = counted(&count)?;
+        let value = parse_count(&count)?;
         if store.get_local(&entry).map_err(store_error)?.is_none() {
             store
                 .set_local(&entry, value.clone(), backfill(backfill_ttl)?)
@@ -344,7 +348,7 @@ impl CounterStore for StoreLimiter {
         Box::pin(async move {
             let operations: Vec<Op> = operations.iter().map(operation).collect();
             match redis.filter(|_| self.engine.has_redis()) {
-                Some(request) => self.batched(&operations, request).await,
+                Some(request) => self.apply_batched(&operations, request).await,
                 None => self.engine.reservation_aware(&operations).await,
             }
             Ok(())

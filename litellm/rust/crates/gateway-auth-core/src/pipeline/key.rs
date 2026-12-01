@@ -36,8 +36,8 @@ pub(crate) async fn authenticate<H: AuthHost>(
         Verified::MasterKey { hash, end_user } => Ok(KeyIdentity::MasterKey { hash, end_user }),
         Verified::CachedAdmin { key, end_user } => Ok(KeyIdentity::CachedAdmin { key, end_user }),
         Verified::VirtualKey { key, end_user } => {
-            let principal = identity::key::principal(host, key, end_user).await?;
-            let admitted = crate::admission::key(host, principal, request, settings).await?;
+            let principal = identity::key::resolve_principal(host, key, end_user).await?;
+            let admitted = crate::admission::admit_key(host, principal, request, settings).await?;
             Ok(KeyIdentity::VirtualKey(Box::new(KeyContext::from(
                 admitted,
             ))))
@@ -897,7 +897,7 @@ mod tests {
             ..ScriptedHost::default()
         };
         let context = context(run(&host, "sk-1", "/chat/completions", &settings).await);
-        let owner = context.affiliation.holder.user().and_then(Named::stored);
+        let owner = context.affiliation.holder.user().and_then(Named::as_stored);
         assert_eq!((context.key.as_str(), owner), (key, None));
     }
 
@@ -918,12 +918,12 @@ mod tests {
                 ..virtual_key()
             }),
             team_refreshed_at: Some(at(2)),
-            failing: HashMap::from([(declining, Error::HostDeclined)]),
+            failing: HashMap::from([(declining, Error::NeedsPython)]),
             ..ScriptedHost::default()
         };
         assert_eq!(
             run(&host, "sk-1", "/chat/completions", &settings).await,
-            Err(Error::HostDeclined)
+            Err(Error::NeedsPython)
         );
     }
 

@@ -54,7 +54,7 @@ from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames, UserAPIKe
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.rust_bridge._native import NativeDatabaseFailure
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.utils import StandardAuditLogPayload
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -853,15 +853,15 @@ class _RecordedFailureMetric:
 
 def _database_failure(
     message: str = "database query failed", unavailable: bool = False, requeue_safe: bool = False, kind: str = ""
-) -> NativeDatabaseFailure:
-    failure: Final = NativeDatabaseFailure(message)
+) -> RustDatabaseFailure:
+    failure: Final = RustDatabaseFailure(message)
     failure.kind = kind or ("unreachable" if unavailable else "other" if requeue_safe else "data_rejected")
     failure.unavailable = unavailable
     failure.requeue_safe = requeue_safe
     return failure
 
 
-def _duplicate_id_failure() -> NativeDatabaseFailure:
+def _duplicate_id_failure() -> RustDatabaseFailure:
     return _database_failure('duplicate key value violates unique constraint "LiteLLM_AuditLog_pkey"')
 
 

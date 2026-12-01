@@ -116,7 +116,7 @@ impl AuthCache {
     }
 
     /// Compact fields and the corresponding indexed roster from one cache entry.
-    pub async fn team_snapshot(
+    pub async fn get_team_snapshot(
         &self,
         request: Option<&RequestRedis>,
         object: &AuthObject,
@@ -135,7 +135,7 @@ impl AuthCache {
     }
 
     /// The compact team snapshot, optionally restricted to named scalar fields or one roster member.
-    pub async fn team_fields(
+    pub async fn get_team_fields(
         &self,
         request: Option<&RequestRedis>,
         object: &AuthObject,

@@ -59,8 +59,8 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import AgentAccessGr
 from litellm.types.agents import AgentCaller
 from litellm.proxy.auth import auth_checks
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import (
-    NativeDatabaseFailure,
+from litellm.rust_bridge._rust import (
+    RustDatabaseFailure,
     RustObjectPermissionRepository,
     RustTagRepository,
     RustTeamMembershipRepository,
@@ -1013,7 +1013,7 @@ async def test_rust_repository_reads_fail_at_the_db_lookup_deadline(
 
 
 class _StalledTagStore:
-    async def names(self, limit: int) -> list[str]:
+    async def find_names(self, limit: int) -> list[str]:
         await asyncio.Event().wait()
         return []
 
@@ -1177,10 +1177,10 @@ class _StallableRegistryScanStore(FakeModelAccessGroupStore):
     scan_started: asyncio.Event = field(default_factory=asyncio.Event)
     scan_cancelled: asyncio.Event = field(default_factory=asyncio.Event)
 
-    async def names(self, limit: int) -> list[str]:
+    async def find_names(self, limit: int) -> list[str]:
         self.scans += 1
         if not self.stalled:
-            return await super().names(limit)
+            return await super().find_names(limit)
         self.scan_started.set()
         try:
             await asyncio.Event().wait()
@@ -2210,7 +2210,7 @@ async def test_a_team_read_that_loses_its_connection_twice_raises_the_retry_fail
     )
     _install_store(monkeypatch, RustTeamRepository, reads)
 
-    with pytest.raises(NativeDatabaseFailure) as raised:
+    with pytest.raises(RustDatabaseFailure) as raised:
         await _get_team_db_check(team_id="team-a", prisma_client=MagicMock())
 
     assert (raised.value is retry_failure, reads.await_count) == (True, 2)
@@ -2225,7 +2225,7 @@ async def test_a_team_read_that_fails_with_its_connection_intact_is_not_retried(
     reads: Final = AsyncMock(side_effect=[failure, _team_json(team_id="team-a")])
     _install_store(monkeypatch, RustTeamRepository, reads)
 
-    with pytest.raises(NativeDatabaseFailure) as raised:
+    with pytest.raises(RustDatabaseFailure) as raised:
         await _get_team_db_check(team_id="team-a", prisma_client=MagicMock())
 
     assert (raised.value is failure, reads.await_count) == (True, 1)
@@ -4441,9 +4441,9 @@ class _YieldingTagStore:
     def __init__(self, store):
         self._store = store
 
-    async def names(self, limit):
+    async def find_names(self, limit):
         await asyncio.sleep(0)
-        return await self._store.names(limit)
+        return await self._store.find_names(limit)
 
     async def find_many_with_budgets(self, tag_names):
         return await self._store.find_many_with_budgets(tag_names)

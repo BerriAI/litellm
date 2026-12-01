@@ -1,5 +1,5 @@
 //! The record of one inference call: what the route, the callbacks and every later reader know of
-//! it so far. [`scoped`] makes one for each request on the inference routes and runs the handler,
+//! it so far. [`scope_call_record`] makes one for each request on the inference routes and runs the handler,
 //! every layer inside it and the response body with it in a task-local, so code reaches the call's
 //! record through [`read`] and [`write`] and never takes it as a parameter. The record lives in
 //! `litellm_call_scope`'s task-local, so a task any crate spawns for the call through
@@ -55,10 +55,10 @@ pub struct CallRecord(Mutex<CallState>);
 
 impl CallRecord {
     pub fn new() -> Arc<Self> {
-        Self::traced(uuid::Uuid::new_v4().to_string())
+        Self::with_trace_id(uuid::Uuid::new_v4().to_string())
     }
 
-    fn traced(trace_id: String) -> Arc<Self> {
+    fn with_trace_id(trace_id: String) -> Arc<Self> {
         Arc::new(Self(Mutex::new(CallState::new(trace_id))))
     }
 }
@@ -71,14 +71,14 @@ pub fn scope<F: Future>(record: Arc<CallRecord>, future: F) -> TaskLocalFuture<C
 /// Changes the record of the call this code runs in. `None` outside a call, which is a bug.
 pub fn write<R>(change: impl FnOnce(&mut CallState) -> R) -> Option<R> {
     litellm_call_scope::with(|record: &CallRecord| change(&mut record.0.lock()))
-        .map_err(|error| missed("call record", error))
+        .map_err(|error| report_missing_scope("call record", error))
         .ok()
 }
 
 /// Reads the record of the call this code runs in. `None` outside a call, which is a bug.
 pub fn read<R>(look: impl FnOnce(&CallState) -> R) -> Option<R> {
     litellm_call_scope::with(|record: &CallRecord| look(&record.0.lock()))
-        .map_err(|error| missed("call record", error))
+        .map_err(|error| report_missing_scope("call record", error))
         .ok()
 }
 
@@ -132,12 +132,12 @@ pub(crate) fn stream_head(headers: Vec<(String, String)>) {
 fn note(change: impl FnOnce(&mut AttemptRecord)) {
     let _ = ATTEMPT
         .try_with(|record| change(&mut record.lock()))
-        .map_err(|error| missed("attempt", error));
+        .map_err(|error| report_missing_scope("attempt", error));
 }
 
 /// A read or write with no `what` in scope: a spawn that skipped
 /// `litellm_call_scope::spawn_in_call`, or code run outside a call or an attempt.
-fn missed(what: &str, error: impl std::fmt::Display) {
+fn report_missing_scope(what: &str, error: impl std::fmt::Display) {
     if cfg!(debug_assertions) {
         panic!("no {what} in scope: {error}");
     }
@@ -148,12 +148,12 @@ fn missed(what: &str, error: impl std::fmt::Display) {
 /// its headers name and with what the request tells of its caller, and runs the rest of the
 /// request with it, the response body included, since hyper polls the body after the handler
 /// returned.
-pub(crate) async fn scoped(
+pub(crate) async fn scope_call_record(
     State(use_x_forwarded_for): State<bool>,
     request: Request,
     next: Next,
 ) -> Response {
-    let record = CallRecord::traced(trace::of(request.headers()));
+    let record = CallRecord::with_trace_id(trace::of(request.headers()));
     record.0.lock().request_facts = RequestFacts::of(&request, use_x_forwarded_for);
     let response = scope(record.clone(), next.run(request)).await;
     response.map(|body| {
@@ -231,7 +231,10 @@ mod tests {
                     Body::from_stream(body)
                 }),
             )
-            .layer(axum::middleware::from_fn_with_state(false, scoped))
+            .layer(axum::middleware::from_fn_with_state(
+                false,
+                scope_call_record,
+            ))
     }
 
     #[rstest]
@@ -259,7 +262,10 @@ mod tests {
                 "/",
                 get(|| async { read(|entries| entries.trace_id.clone()).unwrap() }),
             )
-            .layer(axum::middleware::from_fn_with_state(false, scoped));
+            .layer(axum::middleware::from_fn_with_state(
+                false,
+                scope_call_record,
+            ));
         let request = Request::get("/")
             .header("x-claude-code-session-id", session)
             .body(Body::empty())

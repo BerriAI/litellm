@@ -297,7 +297,14 @@ pub enum AwsAuthFlow {
     DefaultChain,
 }
 
-fn role_identity(arn: &str) -> Option<(&str, &str, &str)> {
+#[derive(Debug, PartialEq, Eq)]
+struct RoleIdentity<'a> {
+    partition: &'a str,
+    account: &'a str,
+    role: &'a str,
+}
+
+fn role_identity(arn: &str) -> Option<RoleIdentity<'_>> {
     let mut parts = arn.splitn(6, ':');
     let ("arn", partition, _, _, account, resource) = (
         parts.next()?,
@@ -314,7 +321,11 @@ fn role_identity(arn: &str) -> Option<(&str, &str, &str)> {
     } else {
         resource.strip_prefix("assumed-role/")?.split('/').next()?
     };
-    Some((partition, account, role))
+    Some(RoleIdentity {
+        partition,
+        account,
+        role,
+    })
 }
 
 fn same_role_arns(target: &str, caller: &str) -> bool {
@@ -737,7 +748,7 @@ struct WebIdentityProvider {
 }
 
 impl WebIdentityProvider {
-    async fn token(&self) -> Result<SecretValue, Error> {
+    async fn resolve_web_identity_token(&self) -> Result<SecretValue, Error> {
         let Some(tokens) = &self.tokens else {
             return Ok(self.token.clone());
         };
@@ -770,7 +781,7 @@ impl ProvideCredentials for WebIdentityProvider {
     {
         aws_credential_types::provider::future::ProvideCredentials::new(async {
             let token = self
-                .token()
+                .resolve_web_identity_token()
                 .await
                 .map_err(CredentialsError::provider_error)?;
             let response = self
@@ -812,7 +823,7 @@ struct IrsaCrossAccount {
 }
 
 impl IrsaCrossAccount {
-    async fn credentials(&self) -> Result<Credentials, CredentialsError> {
+    async fn assume_cross_account_role(&self) -> Result<Credentials, CredentialsError> {
         let session_name = self
             .session_name
             .clone()
@@ -890,7 +901,9 @@ impl ProvideCredentials for IrsaCrossAccount {
     where
         Self: 'a,
     {
-        aws_credential_types::provider::future::ProvideCredentials::new(self.credentials())
+        aws_credential_types::provider::future::ProvideCredentials::new(
+            self.assume_cross_account_role(),
+        )
     }
 }
 
@@ -1123,7 +1136,7 @@ fn bedrock_region(
         .unwrap_or_else(|| DEFAULT_BEDROCK_REGION.to_string())
 }
 
-fn configured(
+fn lookup_setting(
     params: &AwsParams,
     spec: &ParamSpec,
     env_lookup: &dyn Fn(&str) -> Option<String>,
@@ -1138,8 +1151,8 @@ pub fn aws_auth_config(
     params: &AwsParams,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> AwsAuthConfig {
-    let secret = |spec: &ParamSpec| configured(params, spec, env_lookup).map(SecretValue::new);
-    let setting = |spec: &ParamSpec| configured(params, spec, env_lookup);
+    let secret = |spec: &ParamSpec| lookup_setting(params, spec, env_lookup).map(SecretValue::new);
+    let setting = |spec: &ParamSpec| lookup_setting(params, spec, env_lookup);
     AwsAuthConfig {
         access_key_id: secret(&AwsParams::ACCESS_KEY_ID),
         secret_access_key: secret(&AwsParams::SECRET_ACCESS_KEY),

@@ -1,5 +1,5 @@
-# The live proof config: one native group, a group whose deployment names tags, a group with a
-# deployment setting, a group that falls back to it, and a provider the native route was not
+# The live proof config: one Rust group, a group whose deployment names tags, a group with a
+# deployment setting, a group that falls back to it, and a provider the Rust route was not
 # compared on.
 config:
   model_list:

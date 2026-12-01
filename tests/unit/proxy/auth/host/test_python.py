@@ -43,7 +43,7 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.router_cooldowns import RouterCooldownStore
 from litellm.router_utils.cooldown_cache import CooldownCache
-from litellm.rust_bridge._native import RustAuth, RustAuthSettings, RustDenial, RustIdentity
+from litellm.rust_bridge._rust import RustAuth, RustAuthSettings, RustDenial, RustIdentity
 from litellm.types.agents import AgentResponse
 from litellm.types.integrations.slack_alerting import Litellm_EntityType
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -260,7 +260,7 @@ async def test_admin_scope_authorizes_a_proxy_admin_from_the_fetched_jwks() -> N
         _token({"sub": "admin-1", "scope": "litellm_proxy_admin"}), "/key/generate", UserApiKeyCache(), jwks
     )
 
-    assert not outcome.denied
+    assert not outcome.is_denied
     identity: Final = outcome.identity
     assert isinstance(identity, RustIdentity.Jwt)
     assert identity.is_proxy_admin is True
@@ -293,7 +293,7 @@ async def test_concurrent_requests_share_one_jwks_fetch() -> None:
         _authorize(token, "/key/generate", cache, jwks, shared_fetches),
     )
 
-    assert not any(outcome.denied for outcome in outcomes)
+    assert not any(outcome.is_denied for outcome in outcomes)
     assert jwks.fetches == 1
 
 
@@ -381,7 +381,7 @@ async def test_a_token_signed_by_another_key_is_denied_with_the_proxy_message() 
 
     outcome: Final = await _authorize(forged, "/key/generate", UserApiKeyCache(), _Jwks())
 
-    assert outcome.denied
+    assert outcome.is_denied
     with pytest.raises(Exception, match="Validation fails"):
         auth_denial.raise_denial(outcome)
 

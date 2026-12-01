@@ -16,7 +16,7 @@ use pyo3::{exceptions::PyRuntimeError, prelude::*};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::db::NativeDatabase;
+use crate::db::RustDatabase;
 
 type RetentionFields = (Option<Vec<String>>, Option<Vec<String>>);
 
@@ -80,7 +80,7 @@ pub struct RustSpendLogWriter {
 
 impl RustSpendLogWriter {
     /// The installed writer, for the Rust spend logger that enqueues rows into it.
-    pub(crate) fn shared(&self) -> Arc<SpendLogWriter<PgLedgerStore>> {
+    pub(crate) fn writer(&self) -> Arc<SpendLogWriter<PgLedgerStore>> {
         Arc::clone(&self.writer)
     }
 }
@@ -92,7 +92,7 @@ impl RustSpendLogWriter {
     #[new]
     #[pyo3(signature = (database, *, queue_max_bytes, write_batch_max_bytes, write_batch_max_rows, on_flush_request))]
     fn new(
-        database: PyRef<'_, NativeDatabase>,
+        database: PyRef<'_, RustDatabase>,
         queue_max_bytes: usize,
         write_batch_max_bytes: usize,
         write_batch_max_rows: usize,
@@ -156,7 +156,7 @@ impl RustSpendLogWriter {
     /// Writes one pass of up to `limit` rows from the head of the queue, cutting each logged row's
     /// metadata to `retention` (`include`, `exclude`). The pass runs to the end even when the
     /// awaiting task is cancelled, and a failed pass requeues its rows at the head before it
-    /// raises `NativeDatabaseFailure`. Returns the written logs the guardrail usage rollup reads.
+    /// raises `RustDatabaseFailure`. Returns the written logs the guardrail usage rollup reads.
     #[pyo3(signature = (limit, retention=None, *, disable_spend_logs=false, disable_error_logs=false))]
     fn flush<'py>(
         &self,

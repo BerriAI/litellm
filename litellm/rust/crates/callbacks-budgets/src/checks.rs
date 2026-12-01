@@ -154,7 +154,11 @@ fn current(spend: PyNumber, max_budget: PyNumber, label: &str) -> String {
 }
 
 fn window(spend: PyNumber, max_budget: PyNumber) -> String {
-    format!("Spend=${}, Limit=${}", spend.fixed(4), max_budget.fixed(2))
+    format!(
+        "Spend=${}, Limit=${}",
+        spend.format_fixed(4),
+        max_budget.format_fixed(2)
+    )
 }
 
 fn at_or_over(spend: PyNumber, max_budget: PyNumber) -> bool {
@@ -165,7 +169,7 @@ fn over(spend: PyNumber, max_budget: PyNumber) -> bool {
     max_budget.value().is_finite() && spend.value() > max_budget.value()
 }
 
-fn crossed(spend: Option<PyNumber>, soft_budget: Option<PyNumber>) -> Decision {
+fn decide_soft_budget(spend: Option<PyNumber>, soft_budget: Option<PyNumber>) -> Decision {
     match (spend, soft_budget) {
         (Some(spend), Some(soft)) if spend.value() >= soft.value() => Decision::Alert,
         _ => Decision::Pass,
@@ -287,7 +291,7 @@ pub fn decide(check: &Check) -> Decision {
             )
         }
         Check::TeamSoft { spend, soft_budget } | Check::ProjectSoft { spend, soft_budget } => {
-            crossed(spend, soft_budget)
+            decide_soft_budget(spend, soft_budget)
         }
         Check::ProjectMax {
             spend,
