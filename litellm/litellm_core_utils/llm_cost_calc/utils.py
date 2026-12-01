@@ -1031,8 +1031,13 @@ def call_context(
 
 
 def _billed_at(current_time: datetime | None) -> AbstractContextManager[None]:
-    """A block whose model info lookups read ``scheduled_pricing`` at the call's own ``current_time``."""
-    return pinned_billing_time(current_time) if current_time is not None else nullcontext()
+    """A block whose model info lookups read ``scheduled_pricing`` at the call's own ``current_time``, a naive one
+    read as UTC."""
+    if current_time is None:
+        return nullcontext()
+    return pinned_billing_time(
+        current_time if current_time.tzinfo is not None else current_time.replace(tzinfo=timezone.utc)
+    )
 
 
 def generic_cost_per_token(

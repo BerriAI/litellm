@@ -96,7 +96,14 @@ def test_a_scheduled_price_is_billed_and_shown_from_its_effective_moment(
         assert litellm.get_model_info(_MODEL)["output_cost_per_token"] == expected
 
 
-def test_a_call_given_its_own_billing_time_is_priced_at_that_time_not_the_pinned_one() -> None:
+@pytest.mark.parametrize(
+    "current_time",
+    [
+        pytest.param(_SWITCH + timedelta(hours=1), id="with_an_offset"),
+        pytest.param((_SWITCH + timedelta(hours=1)).replace(tzinfo=None), id="naive_read_as_utc"),
+    ],
+)
+def test_a_call_given_its_own_billing_time_is_priced_at_that_time_not_the_pinned_one(current_time: datetime) -> None:
     publish({**litellm.model_cost, _MODEL: _scheduled_row()})
 
     with pinned_billing_time(_SWITCH - timedelta(hours=1)):
@@ -104,7 +111,7 @@ def test_a_call_given_its_own_billing_time_is_priced_at_that_time_not_the_pinned
             model=_MODEL,
             usage=Usage(prompt_tokens=1, completion_tokens=0, total_tokens=1),
             custom_llm_provider="openai",
-            current_time=_SWITCH + timedelta(hours=1),
+            current_time=current_time,
         )
 
     assert prompt + completion == _REGULAR
