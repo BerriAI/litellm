@@ -2,6 +2,7 @@ import { cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { ApiError } from '../api/errors';
 import { dataPlaneRequest, request, runtime } from '../api/request';
 import { clearBrowserCookies } from '../test/gateway';
 import { renderApp, signIn, strictI18n } from '../test/harness';
@@ -101,10 +102,13 @@ describe('usage', () => {
     const marker = '<script>window.__consolePwned = 1</script>';
     const gateway = wire();
     await signIn(gateway.admin);
-    const current = await request<{ version: number }>('GET', '/admin/v1/settings/request-logging');
+    // A policy never written reads as not found: the first write carries no version.
+    const current = await request<{ version: number }>('GET', '/admin/v1/settings/request-logging').catch(
+      (error: unknown) => (error instanceof ApiError && error.status === 404 ? undefined : Promise.reject(error)),
+    );
     await request('PUT', '/admin/v1/settings/request-logging', {
       body: { body_mode: 'all' },
-      ...(current.etag === undefined ? {} : { ifMatch: current.etag }),
+      ...(current?.etag === undefined ? {} : { ifMatch: current.etag }),
     });
     cleanup();
     clearBrowserCookies();
@@ -227,8 +231,9 @@ describe('usage', () => {
 
   it('pages_usage::window_rules_match_the_gateway_caps', () => {
     const days = { days: 7, maxDays: 366, inclusive: true } as const;
-    expect(windowFault(days, { from: '2026-01-01', to: '2026-12-31' })).toBeUndefined();
-    expect(windowFault(days, { from: '2026-01-01', to: '2027-01-01' })).toBe('long');
+    // Both ends count: 2026-01-01 to 2027-01-01 is 366 days, one more is refused.
+    expect(windowFault(days, { from: '2026-01-01', to: '2027-01-01' })).toBeUndefined();
+    expect(windowFault(days, { from: '2026-01-01', to: '2027-01-02' })).toBe('long');
     expect(windowFault(days, { from: '2026-01-02', to: '2026-01-01' })).toBe('order');
     expect(windowFault(days, { from: 'yesterday', to: '2026-01-01' })).toBe('invalid');
     // Spend reads `[from, to)`: 366 days end the day after the last one counted.

@@ -47,9 +47,6 @@ const components: Readonly<Record<string, () => ReactElement>> = {
   ),
 };
 
-/** Pages that open without a session (an invited person, the public catalog). */
-export const publicPageIds: ReadonlySet<string> = new Set(['onboarding', 'model_hub', 'model_hub_table']);
-
 /** The page's element, or undefined when it is not built here (another task owns it). */
 export function pageElement(entry: PageEntry): ReactElement | undefined {
   const component = components[entry.id];
