@@ -97,6 +97,9 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) max_output: u64,
     pub(super) input: InputTokens,
     pub(super) price: PriceVersion,
+    /// The instant the call's cost adjustment is resolved at, for the bound and the settlement
+    /// alike: one adjustment per call whatever happens to its window in between (§8.8).
+    pub(super) priced_at: jiff::Timestamp,
     /// The snapshot the price version and the catalog rows of this call come from.
     pub(super) snapshot: Arc<Snapshot>,
     pub(super) fallbacks: RequestFallbacks,
@@ -619,10 +622,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let value =
             serde_json::to_value(&req).map_err(|_| AppError::Internal("request encoding"))?;
         let frozen = frozen_request::<E>(&req, &value, input);
+        let priced_at = svc.clock.now();
         let Bound { bound, unboundable } = self.bound_over(
             &snapshot,
             &frozen,
             price,
+            priced_at,
             &rows,
             requested.captured.as_deref(),
         );
@@ -677,6 +682,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             frozen,
             max_output,
             price,
+            priced_at,
             snapshot: Arc::clone(&snapshot),
             fallbacks,
             continuity,
@@ -858,12 +864,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         snapshot: &Snapshot,
         frozen: &FrozenRequest,
         price: PriceVersion,
+        at: jiff::Timestamp,
         rows: &[DeploymentRow],
         captured: Option<&str>,
     ) -> Bound {
         let bounds: Result<Vec<UpperBound>, Unboundable> = rows
             .iter()
-            .map(|row| self.bound_of(snapshot, frozen, price, row, captured))
+            .map(|row| self.bound_of(snapshot, frozen, price, at, row, captured))
             .collect();
         let unbounded = |reason: Unboundable| Bound {
             bound: zero_bound(price),
@@ -890,10 +897,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         snapshot: &Snapshot,
         frozen: &FrozenRequest,
         price: PriceVersion,
+        at: jiff::Timestamp,
         row: &DeploymentRow,
         captured: Option<&str>,
     ) -> Result<UpperBound, Unboundable> {
-        if let Some(own) = E::own_bound(snapshot, frozen, row, price, self.svc.clock.now()) {
+        if let Some(own) = E::own_bound(snapshot, frozen, row, price, at) {
             return own;
         }
         let unregistered = Unboundable {
@@ -913,7 +921,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             provider_params: &row.params.provider,
             flags: None,
         };
-        ports.bound.bound(&view, frozen, &price)
+        litellm_ports::provider::with_priced_at(at, || ports.bound.bound(&view, frozen, &price))
     }
 }
 

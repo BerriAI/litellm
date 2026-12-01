@@ -357,8 +357,7 @@ impl VideoService {
     /// The label of the dearest resolution the entry prices, for a request that names no size.
     fn dearest(snapshot: &Snapshot, deployment: &DeploymentRow, model: &str) -> String {
         snapshot
-            .catalog
-            .as_deref()
+            .catalog_for(deployment.owner_org)
             .and_then(|catalog| lookup(catalog, &deployment.provider, model))
             .and_then(|entry| {
                 entry

@@ -41,7 +41,6 @@ use super::async_jobs::{
     JobsConfig, OpenJob, job_store_error, sanitize_status, service_detail,
 };
 use crate::billing::settle_item_for_job;
-use crate::catalog::lookup;
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::inference::{CredentialResolver, OwnedPricing};
@@ -732,14 +731,16 @@ impl AsyncJobPoller {
         finalized: &Finalized,
     ) -> Result<litellm_ports::billing::SettleItem, BillingError> {
         let snapshot = self.snapshot.load();
-        let entry = snapshot.catalog.as_deref().and_then(|catalog| {
-            lookup(
-                catalog,
-                &open.deployment.provider,
-                &open.deployment.upstream_model,
-            )
-        });
-        let owned = OwnedPricing::new(entry, claim.facts.event_at, claim.facts.price_version);
+        let entry = snapshot.priced_entry(
+            &open.deployment,
+            &open.deployment.upstream_model,
+            claim.facts.event_at,
+        );
+        let owned = OwnedPricing::new(
+            entry.as_ref(),
+            claim.facts.event_at,
+            claim.facts.price_version,
+        );
         let mut item = settle_item_for_job(
             claim.row.operation,
             terminal,

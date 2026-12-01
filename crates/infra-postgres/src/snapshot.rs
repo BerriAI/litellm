@@ -926,5 +926,5 @@ async fn fetch_overrides(
     };
     let revision = u64::try_from(row.revision)
         .map_err(|_| decode("price_override_versions", 0, "negative revision".to_owned()))?;
-    Ok((revision, (revision > 0).then_some(row.content)))
+    Ok((revision, Some(row.content)))
 }

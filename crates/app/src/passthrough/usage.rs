@@ -196,9 +196,11 @@ impl Rater {
             .as_ref()
             .is_some_and(|meta| meta.id == self.version.catalog);
         let entry = current
-            .then(|| snapshot.catalog.as_deref())
-            .flatten()
-            .and_then(|catalog| crate::catalog::lookup(catalog, self.provider, &model));
+            .then(|| {
+                let markup = snapshot.adjustment_for(self.provider, None, self.at);
+                snapshot.entry_for(None, self.provider, &model, markup)
+            })
+            .flatten();
         let Some(entry) = entry else {
             return unpriced("model_not_in_catalog", Some(&model));
         };

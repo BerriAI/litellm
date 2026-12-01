@@ -546,9 +546,20 @@ where
             explicit_cache: false,
             price_version,
         };
+        // The provider settlement would bill under: the one asked for, else the one serving the
+        // model in the group, else the catalog's.
+        let served = match (request.provider.is_none(), request.model_group) {
+            (true, Some(group)) => self
+                .overrides
+                .group_provider(group, &request.model)
+                .await
+                .map_err(pricing_failure)?,
+            _ => None,
+        };
         let provider = request
             .provider
             .as_deref()
+            .or(served.as_deref())
             .or(entry.capabilities.provider.as_deref());
         let adjustment = provider
             .and_then(|provider| adjustments.resolve(provider, request.model_group, context.at));

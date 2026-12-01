@@ -41,7 +41,6 @@ use super::runner::{GuardrailInstance, GuardrailRunner, RunCtx, RunOutcome};
 use crate::admission::{AdmissionShape, CallPlan, PlannedOp, Ticket};
 use crate::auth::{AuthError, Principal};
 use crate::billing::{Pricing, settle_item_for_end};
-use crate::catalog::lookup;
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::inference::{CallAdmission, price_version, settle_with_retries, zero_bound};
@@ -362,7 +361,7 @@ impl GuardrailApplier {
             chars.min(u64::try_from(max).unwrap_or(u64::MAX))
         });
         let (bound, unboundable) = match priced_bound(
-            snapshot.catalog.as_deref(),
+            &snapshot,
             (price, self.p.clock.now()),
             &metering,
             (chars, 0),
@@ -442,13 +441,15 @@ impl GuardrailApplier {
         );
         let snapshot = self.p.snapshot.load();
         let entry = run.priced_as.as_ref().and_then(|priced| {
-            snapshot
-                .catalog
-                .as_deref()
-                .and_then(|catalog| lookup(catalog, &priced.provider, &priced.model))
+            let markup = snapshot.adjustment_for(&priced.provider, None, event_at);
+            snapshot.entry_for(None, &priced.provider, &priced.model, markup)
         });
-        let prices = entry.map(|e| e.lowered.prices.clone()).unwrap_or_default();
+        let prices = entry
+            .as_ref()
+            .map(|e| e.lowered.prices.clone())
+            .unwrap_or_default();
         let adjustments = entry
+            .as_ref()
             .map(|e| e.lowered.adjustments.clone())
             .unwrap_or_default();
         let pricing = Pricing {

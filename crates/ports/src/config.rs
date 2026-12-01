@@ -510,7 +510,7 @@ pub struct GlobalConfig {
     pub kek: Option<KekState>,
     /// The newest price-override revision; an operation is priced under it (§8.8).
     pub overrides_revision: u64,
-    /// The content of that revision (`None` for revision 0), read in the same snapshot, which the
+    /// The content of that revision (`None` only when the table is empty), read in the same snapshot, which the
     /// reloader lays over the catalog so that admission prices under the overrides too (§8.8).
     pub price_overrides: Option<serde_json::Value>,
     pub mcp: McpConfig,

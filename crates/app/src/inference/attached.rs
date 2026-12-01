@@ -28,7 +28,6 @@ use super::settle::{Admitted, OwnedPricing};
 use crate::admission::{CallPlan, PlannedOp, Ticket};
 use crate::auth::Principal;
 use crate::billing::settle_item_for_end;
-use crate::catalog::lookup;
 use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::guardrails::binder::BoundGuardrails;
@@ -497,12 +496,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     ) -> Result<SettleItem, AppError> {
         let admitted = Admitted::of(ticket, &key)?;
         let entry = run.priced_as.as_ref().and_then(|priced| {
+            let markup = f
+                .snapshot
+                .adjustment_for(&priced.provider, None, f.priced_at);
             f.snapshot
-                .catalog
-                .as_deref()
-                .and_then(|catalog| lookup(catalog, &priced.provider, &priced.model))
+                .entry_for(None, &priced.provider, &priced.model, markup)
         });
-        let pricing = OwnedPricing::new(entry, admitted.event_at, f.price);
+        let pricing = OwnedPricing::new(entry.as_ref(), admitted.event_at, f.price);
         let mut settle =
             settle_item_for_end(admitted.op, run.end, run.detail.clone(), &pricing.view())
                 .or_else(|_| {
@@ -680,6 +680,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &f.snapshot,
             &frozen,
             f.price,
+            f.priced_at,
             &rows,
             f.requested.captured.as_deref(),
         );

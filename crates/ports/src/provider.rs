@@ -595,6 +595,30 @@ pub trait PriceLookup: Send + Sync {
     }
 }
 
+thread_local! {
+    static PRICED_AT: std::cell::Cell<Option<jiff::Timestamp>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs the synchronous cost bound `bound` with `at` as the instant its cost adjustment is
+/// resolved at (§8.8). The caller pins the instant it also settles the call under, so the bound
+/// and the settlement carry the same adjustment whatever happens to the adjustment's window in
+/// between.
+pub fn with_priced_at<R>(at: jiff::Timestamp, bound: impl FnOnce() -> R) -> R {
+    struct Restore(Option<jiff::Timestamp>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PRICED_AT.with(|pinned| pinned.set(self.0));
+        }
+    }
+    let _restore = Restore(PRICED_AT.with(|pinned| pinned.replace(Some(at))));
+    bound()
+}
+
+/// The instant pinned by [`with_priced_at`], else `fallback`.
+pub fn priced_at_or(fallback: jiff::Timestamp) -> jiff::Timestamp {
+    PRICED_AT.with(|pinned| pinned.get()).unwrap_or(fallback)
+}
+
 pub type ProviderFuture<'a, T> = BoxFuture<'a, Result<T, UpstreamError>>;
 
 /// A non-streaming call: the response with the usage the provider reported for it.

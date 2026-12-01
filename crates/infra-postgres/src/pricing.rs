@@ -10,8 +10,8 @@ use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementBasis, Slot
 use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{
-    ApiKeyId, CatalogVersionId, EndUserId, EventId, OperationId, OrgId, ProjectId, RequestId,
-    TeamId, UserId,
+    ApiKeyId, CatalogVersionId, EndUserId, EventId, ModelGroupId, OperationId, OrgId, ProjectId,
+    RequestId, TeamId, UserId,
 };
 use litellm_domain::money::Money;
 use litellm_domain::resource::{ResourceKind, ResourceRef};
@@ -114,6 +114,7 @@ impl PricingRepo for PgPricingRepo {
             r#"SELECT (extract(epoch FROM s.event_at) * 1000000)::bigint AS "event_at_us!",
                       s.event_id, s.detail, s.cost_breakdown, s.catalog_version_id,
                       s.overrides_revision, s.provider, d.upstream_model AS "upstream_model?",
+                      d.owner_org AS "owner_org?", d.model_group_id AS "model_group_id?",
                       COALESCE((SELECT sum(a.cost) FROM spend_events a
                                  WHERE a.event_at = s.event_at AND a.adjusts_event_id = s.event_id),
                                0) AS "adjusted!"
@@ -160,6 +161,10 @@ impl PricingRepo for PgPricingRepo {
                     provider: r.provider,
                     upstream_model: r.upstream_model,
                     captured_model,
+                    owner_org: r.owner_org.map(|org| OrgId::new(from_uuid(org))),
+                    model_group: r
+                        .model_group_id
+                        .map(|group| ModelGroupId::new(from_uuid(group))),
                     adjusted: Money::new(r.adjusted),
                 })
             })

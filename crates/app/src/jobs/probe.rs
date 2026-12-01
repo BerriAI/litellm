@@ -62,7 +62,6 @@ use url::Url;
 
 use super::{Job, RunFailure, Schedule, Target, targets};
 use crate::billing::{Pricing, settle_item_for_end, settle_item_partial};
-use crate::catalog::lookup;
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::inference::{CredentialResolver, completed, failed};
 
@@ -522,10 +521,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
     ) -> Result<(), String> {
         let row = target.deployment;
         let model = upstream_model_of(row, None);
-        let entry = snapshot
-            .catalog
-            .as_deref()
-            .and_then(|catalog| lookup(catalog, &row.provider, &model));
+        let entry = snapshot.priced_entry(row, &model, dispatch.event_at);
         let (prices, adjustments) = entry
             .map(|entry| {
                 (

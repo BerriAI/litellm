@@ -1250,3 +1250,185 @@ async fn a_cost_adjustment_applies_only_inside_its_interval_and_to_its_target() 
     assert_eq!(priced.settled, base.settled);
     assert_eq!(priced.estimated, base.estimated);
 }
+
+// ---------------------------------------------------------------------------------------------
+// One pricing function for every billing path, pinned in time, estimate and settlement alike.
+// ---------------------------------------------------------------------------------------------
+
+fn total_of(entry: &CatalogEntry, at: Timestamp, version: PriceVersion) -> Decimal {
+    litellm_domain::cost::apply::apply(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        &usage_1000_in_500_out(),
+        &PricingContext {
+            at,
+            explicit_cache: false,
+            price_version: version,
+        },
+    )
+    .unwrap()
+    .total
+    .amount()
+}
+
+#[tokio::test]
+async fn the_seeded_revision_zero_prices_reach_the_snapshot_from_startup() {
+    let rig = Rig::new("pricing_revision_zero", true).await;
+    seed_embedded_catalog(&rig).await;
+    let handle = loaded(&rig).await;
+    let snapshot = handle.load();
+    assert_eq!(snapshot.global.overrides_revision, 0);
+    let content = snapshot.global.price_overrides.as_ref().unwrap();
+    assert!(content["model_price_overrides"]["xai/grok-imagine-image"].is_object());
+    // The overlay is applied: the entry prices an image output, which the catalog row alone lacks.
+    let entry = snapshot
+        .catalog
+        .as_ref()
+        .unwrap()
+        .entry("xai/grok-imagine-image")
+        .unwrap();
+    assert!(
+        litellm_app::admin::models::family_priced(
+            &entry.lowered.prices,
+            litellm_domain::usage::detail::EndpointFamily::Images
+        ),
+        "the revision-0 output rate is laid over the catalog"
+    );
+}
+
+#[tokio::test]
+async fn a_call_without_a_model_group_is_adjusted_at_the_providers_level() {
+    let rig = Rig::new("pricing_adjustment_provider_level", true).await;
+    let catalog = seed_embedded_catalog(&rig).await;
+    let admin = rig_pricing(&rig);
+    admin
+        .create_adjustment(&rig.root, adjustment(Some("openai"), None, "0.5", "0"))
+        .await
+        .unwrap();
+    let group_only = admin
+        .create_adjustment(
+            &rig.root,
+            adjustment(None, Some(ModelGroupId::new(Ulid::new())), "9", "0"),
+        )
+        .await;
+    // A group that does not exist is refused, and must not have been adjusted for.
+    assert!(group_only.is_err());
+    let handle = loaded(&rig).await;
+    let snapshot = handle.load();
+    let at = Timestamp::now();
+    let version = PriceVersion {
+        catalog,
+        overrides: OverridesRevision(snapshot.global.overrides_revision),
+    };
+    let base = total_of(
+        snapshot.catalog.as_ref().unwrap().entry("gpt-4o").unwrap(),
+        at,
+        version,
+    );
+    // The shared function, as every path without a deployment calls it.
+    let markup = snapshot.adjustment_for("openai", None, at);
+    let entry = snapshot
+        .entry_for(None, "openai", "gpt-4o", markup.clone())
+        .unwrap();
+    assert_eq!(total_of(&entry, at, version), base * dec("1.5"));
+    assert!(snapshot.adjustment_for("anthropic", None, at).is_none());
+    // The price lookup the sandbox and search paths use applies the same adjustment.
+    let prices = SnapshotPrices::new(handle.clone());
+    let looked = prices
+        .model(&version, &ProviderId("openai".to_owned()), "gpt-4o")
+        .unwrap();
+    assert_eq!(total_of(&looked, at, version), base * dec("1.5"));
+    assert_eq!(markup.unwrap().margin, dec("0.5"));
+}
+
+#[tokio::test]
+async fn the_bound_and_the_settlement_share_one_adjustment_across_a_window_boundary() {
+    let rig = Rig::new("pricing_adjustment_boundary", true).await;
+    let catalog = seed_embedded_catalog(&rig).await;
+    let admin = rig_pricing(&rig);
+    let group = rig.group(&rig.root, None, "global-gpt").await;
+    gpt4o_deployment(&rig, &rig.root, group.id).await;
+    // A margin that ends one hour from now.
+    let end = Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_secs(3600))
+        .unwrap();
+    let mut window = adjustment(Some("openai"), None, "1", "0");
+    window.effective_to = Some(end);
+    admin.create_adjustment(&rig.root, window).await.unwrap();
+    let handle = loaded(&rig).await;
+    let snapshot = handle.load();
+    let row = gpt4o_row(&snapshot.global.deployments);
+    let version = PriceVersion {
+        catalog,
+        overrides: OverridesRevision(snapshot.global.overrides_revision),
+    };
+    let admitted_at = end.checked_sub(jiff::SignedDuration::from_secs(1)).unwrap();
+    let settled_at = end.checked_add(jiff::SignedDuration::from_secs(1)).unwrap();
+    let provider = ProviderId("openai".to_owned());
+    // The bound is taken at admission, pinned at the call's priced instant.
+    let prices = SnapshotPrices::new(handle.clone());
+    let bound_entry = litellm_ports::provider::with_priced_at(admitted_at, || {
+        prices
+            .model_for(&version, &row, &provider, "gpt-4o")
+            .unwrap()
+    });
+    let bound = total_of(&bound_entry, admitted_at, version);
+    // The settlement resolves at the same pinned instant, not at its own time.
+    let settled_pinned = total_of(
+        &snapshot.priced_entry(&row, "gpt-4o", admitted_at).unwrap(),
+        settled_at,
+        version,
+    );
+    assert_eq!(settled_pinned, bound);
+    // Resolving at the settlement's own time would drop the margin: the pin is what keeps the
+    // settled amount within the bound.
+    let unpinned = total_of(
+        &snapshot.priced_entry(&row, "gpt-4o", settled_at).unwrap(),
+        settled_at,
+        version,
+    );
+    assert!(unpinned < bound);
+    assert!(settled_pinned <= bound);
+}
+
+#[tokio::test]
+async fn the_estimate_picks_the_adjustment_settlement_picks_for_the_served_provider() {
+    let rig = Rig::new("pricing_adjustment_estimate_provider", true).await;
+    seed_embedded_catalog(&rig).await;
+    let admin = rig_pricing(&rig);
+    let group = rig.group(&rig.root, None, "served-by-ollama").await;
+    let mut draft = deployment_draft(group.id, "https://unused.example.com");
+    draft.provider = "ollama".to_owned();
+    draft.upstream_model = "gpt-4o".to_owned();
+    rig.models
+        .create_deployment(&rig.root, draft)
+        .await
+        .unwrap();
+    // An adjustment of the provider that serves the group, not of the catalog's provider.
+    let served = admin
+        .create_adjustment(&rig.root, adjustment(Some("ollama"), None, "0.5", "0"))
+        .await
+        .unwrap();
+    admin
+        .create_adjustment(&rig.root, adjustment(Some("openai"), None, "3", "0"))
+        .await
+        .unwrap();
+    let handle = loaded(&rig).await;
+    let snapshot = handle.load();
+    let row = snapshot.global.deployments[0].clone();
+    let settled = snapshot
+        .adjustment_for(&row.provider, Some(row.model_group_id), Timestamp::now())
+        .unwrap();
+    assert_eq!(settled.id, served.id.to_string());
+    let estimate = admin
+        .estimate(
+            &member(),
+            EstimateRequest {
+                model_group: Some(group.id),
+                ..request("gpt-4o", LATEST)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(estimate.adjustment.unwrap().id, settled.id);
+}
