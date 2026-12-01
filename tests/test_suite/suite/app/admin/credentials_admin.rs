@@ -443,3 +443,21 @@ async fn delete_in_use_is_cascade_conflict() {
             .any(|a| a == "credential.delete")
     );
 }
+
+#[tokio::test]
+async fn deleting_a_group_releases_the_credentials_of_its_deployments() {
+    let rig = Rig::new("credentials_group_delete", false).await;
+    let credential = rig
+        .api_key_credential(&rig.admin_a, Some(rig.org_a), "org-key", None, &[])
+        .await;
+    let group = rig.group(&rig.admin_a, Some(rig.org_a), "group").await;
+    let mut draft = deployment_draft(group.id, "https://api.example.com");
+    draft.credential = Some(credential);
+    rig.models.create_deployment(&rig.admin_a, draft).await.unwrap();
+    assert!(matches!(
+        rig.credentials.delete(&rig.admin_a, credential).await.unwrap_err(),
+        AdminFailure::CascadeConflict { .. }
+    ));
+    rig.models.delete_group(&rig.admin_a, group.id).await.unwrap();
+    rig.credentials.delete(&rig.admin_a, credential).await.unwrap();
+}
