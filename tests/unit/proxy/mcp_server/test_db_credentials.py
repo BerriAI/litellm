@@ -898,17 +898,56 @@ async def test_concurrent_refusals_preserve_each_missing_permission(
     assert (grant["access_token"], grant["refresh_token"]) == ("at-1", "rt-1")
 
 
+@pytest.fixture
+def ticking_db_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    fixed_now: Final = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    clock_ticks: Final = itertools.count()
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            current_time: Final = fixed_now + timedelta(seconds=next(clock_ticks))
+            return current_time.replace(tzinfo=None) if tz is None else current_time.astimezone(tz)
+
+    monkeypatch.setattr("litellm.proxy.mcp_server.db.datetime", FrozenDateTime)
+
+
+async def _drop_connected_at(prisma: SimpleNamespace) -> None:
+    grant: Final = await _saved_grant(prisma)
+    legacy: Final = {key: value for key, value in grant.items() if key != "connected_at"}
+    await prisma.db.litellm_mcpusercredentials.upsert(
+        where={"user_id_server_id": {"user_id": "alice", "server_id": "srv-1"}},
+        data={
+            "create": {
+                "user_id": "alice",
+                "server_id": "srv-1",
+                "credential_b64": encrypt_value_helper(json.dumps(legacy)),
+            },
+            "update": {},
+        },
+    )
+
+
 @pytest.mark.asyncio
-async def test_refusal_never_overwrites_a_grant_saved_after_it_was_read(credentials_prisma: SimpleNamespace) -> None:
+@pytest.mark.parametrize("stamped", [True, False])
+@pytest.mark.parametrize(("save", "note"), [("signin", None), ("refresh", ["gist"])])
+async def test_refusal_read_before_a_save_is_kept_only_on_the_same_grant(
+    credentials_prisma: SimpleNamespace, ticking_db_clock: None, stamped: bool, save: str, note: list[str] | None
+) -> None:
     rows: Final = credentials_prisma.db.litellm_mcpusercredentials
-    await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-old")
+    await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-old", refresh_token="rt-old")
+    if not stamped:
+        await _drop_connected_at(credentials_prisma)
     read_before_the_save: Final = rows.rows[("alice", "srv-1")]
-    await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-new")
+    if save == "signin":
+        await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-new", refresh_token="rt-new")
+    else:
+        await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-new", refreshed_from="rt-old")
     rows.find_unique = AsyncMock(side_effect=[read_before_the_save, rows.rows[("alice", "srv-1")]])
     await record_oauth_scope_refusal(credentials_prisma, "alice", "srv-1", "gist")
     del rows.find_unique
     grant: Final = await _saved_grant(credentials_prisma)
-    assert (grant["access_token"], grant.get("needs_scopes")) == ("at-new", None)
+    assert (grant["access_token"], grant.get("needs_scopes")) == ("at-new", note)
 
 
 @pytest.mark.asyncio
@@ -925,26 +964,21 @@ async def test_saving_a_grant_drops_the_refusal_note(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interleaving", ["none", "refusal", "signin", "expired_signin", "delete"])
 @pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("stamped", [True, False])
 async def test_refresh_preserves_refusals_without_replacing_a_new_signin(
     credentials_prisma: SimpleNamespace,
+    ticking_db_clock: None,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: "MockRouter",
     interleaving: str,
     legacy: bool,
+    stamped: bool,
 ) -> None:
-    fixed_now: Final = datetime(2025, 1, 1, tzinfo=timezone.utc)
-    clock_ticks: Final = itertools.count()
-
-    class FrozenDateTime(datetime):
-        @classmethod
-        def now(cls, tz: tzinfo | None = None) -> datetime:
-            current_time: Final = fixed_now + timedelta(seconds=next(clock_ticks))
-            return current_time.replace(tzinfo=None) if tz is None else current_time.astimezone(tz)
-
-    monkeypatch.setattr("litellm.proxy.mcp_server.db.datetime", FrozenDateTime)
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-1", refresh_token="rt-1")
     await record_oauth_scope_refusal(credentials_prisma, "alice", "srv-1", "gist")
+    if not stamped:
+        await _drop_connected_at(credentials_prisma)
     before: Final = await _saved_grant(credentials_prisma)
     rows: Final = credentials_prisma.db.litellm_mcpusercredentials
     update: Final = rows.update_many
@@ -985,7 +1019,7 @@ async def test_refresh_preserves_refusals_without_replacing_a_new_signin(
     assert (
         None if saved is None else (saved["access_token"], saved["refresh_token"], saved.get("needs_scopes"))
     ) == expected[interleaving]
-    same_consent: Final = saved is not None and saved.get("connected_at") == before["connected_at"]
+    same_consent: Final = saved is not None and saved.get("connected_at") == before.get("connected_at")
     assert same_consent == (interleaving in ("none", "refusal"))
 
 
