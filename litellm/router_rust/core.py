@@ -5924,6 +5924,9 @@ class _Driver:
             return {**failed, "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call)}
         return self._succeeded(call, response, "", stream)
 
+    def _counted(self, step: Mapping[str, object], input: object) -> object:  # the request field's name
+        return self._plan.counted_input(input) if step.get("stage") == "pre_call" else input
+
     async def select(self, step: Mapping[str, object]) -> object:
         request: Final = self._request
         messages, input = self._plan.pick_input(request)
@@ -5934,14 +5937,15 @@ class _Driver:
                 _ = self._pick_raised(error, logged=True)
             return answer
         try:
-            return await self._core._answer_select(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+            return await self._core._answer_select(step, request, messages, self._counted(step, input))  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         except Exception as error:  # noqa: BLE001  # handed to the Rust call loop as the try's failure
             return self._pick_raised(error, logged=True)
 
     def select_sync(self, step: Mapping[str, object]) -> object:
         request: Final = self._request
+        messages, input = self._plan.pick_input(request)
         try:
-            return self._core._answer_select_sync(step, request, *self._plan.pick_input(request))  # pyright: ignore[reportPrivateUsage]  # see above
+            return self._core._answer_select_sync(step, request, messages, self._counted(step, input))  # pyright: ignore[reportPrivateUsage]  # see above
         except Exception as error:  # noqa: BLE001  # see select
             return self._pick_raised(error, logged=False)
 
