@@ -1,0 +1,111 @@
+//! The console in a real browser (plan P10 Task 45; D13, OD-9): Playwright specs against a real
+//! gateway process serving the built console. Without `LITELLM_TEST_BROWSER=1`, the installed
+//! Chromium, `node` and `npm` a case is skipped in `local` mode (recorded in `skipped.tsv`) and
+//! fails in `release` and `record` mode.
+
+use litellm_test_suite::console::{
+    console_dir, ensure_browser_ready, playwright_available, run_playwright,
+};
+use litellm_test_suite::live::{TestMode, evaluate};
+use serial_test::serial;
+
+use super::gateway_seed::seed;
+use crate::server::p6_wiring::with_master_key;
+use crate::server::{Fixture, STARTUP, set};
+
+/// Builds the console and runs the specs named `file` against a gateway that serves it.
+async fn run_batch(test: &str, file: &str, expected: &[&str]) {
+    if !ensure_browser_ready(test).unwrap() {
+        return;
+    }
+    let build = std::process::Command::new("npm")
+        .args(["run", "build"])
+        .current_dir(console_dir())
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let fx = Fixture::new(test);
+    let mut config = with_master_key(&fx);
+    let dist = console_dir().join("dist");
+    set(
+        &mut config,
+        "console.dist_dir",
+        toml::Value::String(dist.display().to_string()),
+    );
+    let server = fx.spawn(test, &config, &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    let seed = seed(&fx, &server).await;
+    let file = file.to_owned();
+    let report = tokio::task::spawn_blocking(move || {
+        run_playwright(&file, &[("LITELLM_CONSOLE_SEED", seed.as_str())]).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.failed, 0, "{:#?}", report.failures);
+    assert_eq!(report.skipped, 0);
+    for case in expected {
+        assert!(
+            report.names.iter().any(|name| name == case),
+            "{case} did not run: {:?}",
+            report.names
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn shell() {
+    run_batch(
+        "console_e2e::shell",
+        "shell.spec.ts",
+        &[
+            "cookie_login_sets_csrf_and_survives_reload",
+            "csp_violation_count_is_zero",
+            "color_contrast_has_no_violations",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn session_flow_with_real_cookies() {
+    run_batch(
+        "console_e2e::session_flow_with_real_cookies",
+        "shell.spec.ts",
+        &["session_flow_with_real_cookies"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn aria() {
+    run_batch(
+        "console_e2e::aria",
+        "aria.spec.ts",
+        &["aria_opens_with_the_shortcut_and_reaches_the_playground_key_route"],
+    )
+    .await;
+}
+
+#[test]
+fn missing_browser_skips_in_local_mode_and_fails_in_release_mode() {
+    let missing = ["LITELLM_TEST_BROWSER", "playwright_browsers"];
+    let log = std::env::temp_dir().join("console_e2e_skip.tsv");
+    assert!(!evaluate(TestMode::Local, "console_e2e::probe", &missing, &log).unwrap());
+    assert!(evaluate(TestMode::Release, "console_e2e::probe", &missing, &log).is_err());
+    assert!(evaluate(TestMode::Record, "console_e2e::probe", &missing, &log).is_err());
+    // The probe the cases use names exactly what is missing, or nothing.
+    if let Err(names) = playwright_available() {
+        assert!(
+            names.iter().all(
+                |n| ["LITELLM_TEST_BROWSER", "playwright_browsers", "node", "npm"].contains(n)
+            )
+        );
+    }
+}

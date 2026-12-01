@@ -16,7 +16,7 @@ use http::{HeaderMap, HeaderValue, StatusCode, header};
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
-use litellm_app::inference::InteractionsEndpoint;
+use litellm_app::inference::{AssistantsRunCreate, InteractionsEndpoint};
 use litellm_app::jobs::async_jobs::decode_body;
 use litellm_app::jobs::batches::BatchesService;
 use litellm_app::jobs::fine_tuning::FineTuningService;
@@ -204,6 +204,8 @@ enum Input {
 enum Answer {
     Json(serde_json::Value),
     Bytes(BoxStream<'static, Result<bytes::Bytes, AppError>>),
+    /// The frames of a server-sent event stream.
+    Events(BoxStream<'static, bytes::Bytes>),
 }
 
 type Work = Box<
@@ -259,6 +261,19 @@ async fn serve<A: ApiAuthentication + 'static>(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/octet-stream"),
                 );
+                response
+            }
+            Ok(Ok(Answer::Events(frames))) => {
+                let mut response = Response::new(Body::from_stream(
+                    frames.map(Ok::<bytes::Bytes, std::convert::Infallible>),
+                ));
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
                 response
             }
             Ok(Err(error)) | Err(error) => fail(&error, ErrorProtocol::OpenAi),
@@ -634,25 +649,129 @@ fn eval_run_routes<A: ApiAuthentication + 'static>(prefix: &str) -> Router<Arc<H
         )
 }
 
+/// `POST /v1/threads/{id}/runs`: a run the client watches (`stream=true`) is a call of the
+/// pipeline, any other run a job. The caller is authenticated before the body is read.
+fn runs_create<A: ApiAuthentication + 'static>(
+    route: &'static str,
+) -> impl Fn(
+    ItemState<A>,
+    ItemService<AssistantsRunsService>,
+    ItemParams,
+    Request,
+) -> BoxFuture<'static, Response>
++ Clone
++ Send
++ 'static {
+    move |State(http), Extension(svc), Path(ids), req| {
+        Box::pin(async move {
+            let (parts, body) = req.into_parts();
+            traced(&http, &parts.headers, route, |entry| {
+                start_run::<A>(&http, svc, entry, ids, route, &parts, body)
+            })
+            .await
+        })
+    }
+}
+
+async fn start_run<A: ApiAuthentication + 'static>(
+    http: &Arc<Http<A>>,
+    svc: Arc<AssistantsRunsService>,
+    entry: Arc<crate::inference::Entry>,
+    ids: Vec<String>,
+    route: &'static str,
+    parts: &http::request::Parts,
+    body: Body,
+) -> Response {
+    let (principal, admitted) = match crate::media::admit_as(http, parts, route).await {
+        Ok(admitted) => admitted,
+        Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+    };
+    let raw = match read_managed_body(http, &parts.headers, body).await {
+        Ok(bytes) => bytes,
+        Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+    };
+    let request: assistants::CreateRunRequest = match decode_body(&raw) {
+        Ok(request) => request,
+        Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+    };
+    let thread = match first(&ids) {
+        Ok(thread) => thread.to_owned(),
+        Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+    };
+    let request_id = entry.request_id();
+    let streamed = request.stream == Some(true);
+    let (inbound, in_flight, client_gone) = admitted.into_inbound(&entry, parts, raw);
+    if !streamed {
+        drop(client_gone.disarm());
+        let drain = Arc::clone(&http.edge.drain);
+        let finished = detached(&http.svc.tasks, async move {
+            let result =
+                async { json(&svc.create(&principal, request_id, &thread, request).await?) }.await;
+            drain.tally(result.as_ref().err());
+            let _in_flight = in_flight;
+            result
+        })
+        .await;
+        return match finished {
+            Ok(Ok(value)) => json_response(StatusCode::OK, &value),
+            Ok(Err(error)) | Err(error) => fail(&error, ErrorProtocol::OpenAi),
+        };
+    }
+    let start = match svc.stream_start(&principal, &thread, request).await {
+        Ok(start) => start,
+        Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+    };
+    crate::media::run::<AssistantsRunCreate, A>(http, inbound, Some(start), in_flight, client_gone)
+        .await
+}
+
+/// `POST /v1/threads/{id}/runs/{run}/submit_tool_outputs`: the answer to a run that stopped, plain
+/// or (`stream=true`) with the stream of the run going on.
+fn tool_outputs<A: ApiAuthentication + 'static>(
+    route: &'static str,
+) -> impl Fn(
+    ItemState<A>,
+    ItemService<AssistantsRunsService>,
+    ItemParams,
+    Request,
+) -> BoxFuture<'static, Response>
++ Clone
++ Send
++ 'static {
+    move |State(http), Extension(svc), Path(ids), req| {
+        let tasks = http.svc.tasks.clone();
+        let work: Work = Box::new(move |principal, _, input| {
+            Box::pin(async move {
+                let body: assistants::SubmitToolOutputsRequest = decode_body(&json_input(input)?)?;
+                let (thread, run) = (first(&ids)?.to_owned(), second(&ids)?.to_owned());
+                if body.stream != Some(true) {
+                    return answer(
+                        &svc.submit_tool_outputs(&principal, &thread, &run, body)
+                            .await?,
+                    );
+                }
+                let continued = svc
+                    .submit_tool_outputs_stream(&principal, &thread, &run, body)
+                    .await?;
+                Ok(Answer::Events(svc.serve_continued(
+                    &tasks,
+                    principal,
+                    (thread, run),
+                    continued,
+                )))
+            })
+        });
+        Box::pin(serve(http, req, route, Want::Json, work))
+    }
+}
+
 fn thread_run_routes<A: ApiAuthentication + 'static>(prefix: &str) -> Router<Arc<Http<A>>> {
     let runs = leaked(prefix, "/threads/{id}/runs");
     let run = leaked(prefix, "/threads/{id}/runs/{run}");
     let cancel = leaked(prefix, "/threads/{id}/runs/{run}/cancel");
     let outputs = leaked(prefix, "/threads/{id}/runs/{run}/submit_tool_outputs");
     Router::new()
-        .route(
-            runs,
-            post(on_item::<A, AssistantsRunsService>(
-                runs,
-                Want::Json,
-                |svc, p, request_id, ids, input| {
-                    Box::pin(async move {
-                        let body: assistants::CreateRunRequest = decode_body(&json_input(input)?)?;
-                        answer(&svc.create(&p, request_id, first(&ids)?, body).await?)
-                    })
-                },
-            )),
-        )
+        .route(runs, post(runs_create::<A>(runs)))
         .route(
             run,
             get(on_item::<A, AssistantsRunsService>(
@@ -677,23 +796,7 @@ fn thread_run_routes<A: ApiAuthentication + 'static>(prefix: &str) -> Router<Arc
                 },
             )),
         )
-        .route(
-            outputs,
-            post(on_item::<A, AssistantsRunsService>(
-                outputs,
-                Want::Json,
-                |svc, p, _, ids, input| {
-                    Box::pin(async move {
-                        let body: assistants::SubmitToolOutputsRequest =
-                            decode_body(&json_input(input)?)?;
-                        answer(
-                            &svc.submit_tool_outputs(&p, first(&ids)?, second(&ids)?, body)
-                                .await?,
-                        )
-                    })
-                },
-            )),
-        )
+        .route(outputs, post(tool_outputs::<A>(outputs)))
 }
 
 #[derive(serde::Deserialize)]

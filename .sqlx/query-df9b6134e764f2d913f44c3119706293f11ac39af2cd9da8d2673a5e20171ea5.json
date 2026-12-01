@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM idempotency_keys WHERE principal_id = $1 AND key = $2 AND completed = false",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "df9b6134e764f2d913f44c3119706293f11ac39af2cd9da8d2673a5e20171ea5"
+}

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM api_keys\n              WHERE owner_user_id = $1 AND team_id = $2 AND origin = 'playground'\n                AND deleted_at IS NULL AND id <> $3\n                AND state IN ('active', 'rotating', 'blocked', 'pending_claim')\n              ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "640d9d99eb02c322d87ddf0cae013c02ce040557d385fb40f7565143fccf0762"
+}

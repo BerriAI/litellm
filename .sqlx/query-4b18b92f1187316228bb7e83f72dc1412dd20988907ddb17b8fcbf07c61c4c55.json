@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO budget_accounts (id, scope_kind, scope_id, period_type, period_start, hard_limit, policy_version)\n         VALUES ($1, $2, $3, 'month', date_trunc('month', now() AT TIME ZONE 'UTC')::date, 1.00, 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4b18b92f1187316228bb7e83f72dc1412dd20988907ddb17b8fcbf07c61c4c55"
+}

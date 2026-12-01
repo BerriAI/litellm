@@ -1,0 +1,1 @@
+{"name": "fixture", "dependencies": {"react": "19.3.1", "react-dom": "19.3.1"}, "devDependencies": {"vite": "8.3.8", "vitest": "5.1.0"}}

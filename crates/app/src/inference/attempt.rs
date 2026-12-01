@@ -317,7 +317,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             let hedge = f
                 .policy
                 .hedge
-                .filter(|_| self.parts_for(f, target).is_empty());
+                .filter(|_| !f.single_attempt() && self.parts_for(f, target).is_empty());
             let ended = match hedge {
                 Some(hedge) => {
                     let first = Launch {
@@ -702,6 +702,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     fallback,
                     started,
                     upstream_cancel,
+                    parts: None,
                 };
                 return self
                     .stream_attempt(f, target, upstream, live, stop.token)
@@ -850,7 +851,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .credentials
             .resolve(deployment, byok.as_ref().map(|b| b.key))
             .await?;
-        let mut request = if stripped {
+        let request = if stripped {
             svc.metrics.bridge_lossy("continuity_strip", "opaque_state");
             let mut body = match resume {
                 Some(resume) => serde_json::to_value(&resume.req)
@@ -862,6 +863,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         } else {
             resume.map_or_else(|| f.req.clone(), |resume| resume.req.clone())
         };
+        let mut request = E::bind_resources(&request, &f.resources, deployment.id)?;
         if f.streaming && !f.client_usage && self.takes_stream_options(&row, &base, target) {
             E::inject_usage(&mut request);
         }
@@ -870,7 +872,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             E::set_output_cap(&mut request, self.output_cap_for(f, target)?, param);
         }
         let family = family_of(&row, &base, f.requested.captured.as_deref());
-        let bridge = self.chat_bridge(f, &row, &base, target, &request)?;
+        let divided = resume.is_none() && !self.parts_for(f, target).is_empty();
+        let bridge = if divided {
+            None
+        } else {
+            self.chat_bridge(f, &row, &base, target, &request)?
+        };
         Ok(Prepared {
             row,
             base,
@@ -879,6 +886,19 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             family,
             bridge,
         })
+    }
+
+    /// The chat request of one part of a divided call (§7.5, §8.7): the part's own request
+    /// converted for the deployment of `prepared`, `None` when that adapter serves the endpoint
+    /// itself.
+    pub(super) fn bridge_for(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        prepared: &Prepared<E>,
+        request: &E::Req,
+    ) -> Result<Option<ChatBridge>, AppError> {
+        self.chat_bridge(f, &prepared.row, &prepared.base, target, request)
     }
 
     /// Starts what runs beside an upstream call: the `during_call` plugins, which stop it through
@@ -910,7 +930,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let call = self.call_upstream(
             f,
             target,
-            prepared,
+            (prepared, prepared.bridge.as_ref()),
             prepared.request.clone(),
             attempt,
             cancel,
@@ -929,7 +949,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         &self,
         f: &Frozen<E>,
         target: &ResolvedModel,
-        prepared: &Prepared<E>,
+        (prepared, bridge): (&Prepared<E>, Option<&ChatBridge>),
         request: E::Req,
         attempt: u16,
         cancel: &CancellationToken,
@@ -964,7 +984,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             "gen_ai.usage.input_tokens" = tracing::field::Empty,
             "gen_ai.usage.output_tokens" = tracing::field::Empty,
         );
-        if let Some(bridge) = &prepared.bridge {
+        if let Some(bridge) = bridge {
             let port = svc
                 .providers
                 .get(&ProviderId(prepared.row.provider.clone()))

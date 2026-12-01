@@ -30,8 +30,8 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{SearchTier, ServerToolKind, Usage, UsageSource};
 use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_providers_anthropic::{
-    AnthropicAdapter, AnthropicDeps, BetaPolicy, PARAM_ANTHROPIC_BETA, PARAM_DEFAULT_MAX_TOKENS,
-    PROVIDER_ID,
+    AnthropicAdapter, AnthropicDeps, BetaPolicy, PARAM_ANTHROPIC_BETA, PARAM_ANTHROPIC_VERSION,
+    PARAM_DEFAULT_MAX_TOKENS, PROVIDER_ID,
 };
 use litellm_ports::clock::Clock;
 use litellm_ports::config::DeploymentRow;
@@ -1677,4 +1677,117 @@ async fn a_clients_betas_pass_only_when_the_deployment_forwards_the_header_and_t
         Some("context-management-2025-06-27"),
         "a deployment that does not forward the header ignores the client's betas"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The deployment's `anthropic-version`
+// ---------------------------------------------------------------------------------------------
+
+fn minimal_messages() -> Value {
+    json!({"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+}
+
+#[tokio::test]
+async fn a_deployment_sends_its_own_anthropic_version() {
+    let up = upstream(vec![ok_message()]).await;
+    let target = Target::with(
+        &up,
+        params(
+            &[(PARAM_ANTHROPIC_VERSION, "2026-10-21")],
+            UnsupportedPolicy::Reject,
+        ),
+    );
+    complete(target.messages(minimal_messages()).await);
+    assert_eq!(
+        up.only()
+            .headers
+            .get("anthropic-version")
+            .map(String::as_str),
+        Some("2026-10-21")
+    );
+}
+
+#[tokio::test]
+async fn a_client_cannot_choose_the_anthropic_version() {
+    let up = upstream(vec![ok_message()]).await;
+    let mut target = Target::with(
+        &up,
+        DeploymentParams {
+            forward_headers: ["anthropic-version".to_owned()].into(),
+            ..DeploymentParams::default()
+        },
+    );
+    target.client_headers = litellm_ports::provider::ClientHeaders {
+        api_version: Some("2026-10-21".to_owned()),
+        anthropic_beta: None,
+    };
+    complete(target.messages(minimal_messages()).await);
+    assert_eq!(
+        up.only()
+            .headers
+            .get("anthropic-version")
+            .map(String::as_str),
+        Some("2023-06-01"),
+        "neither the client's api version nor a forward_headers entry reaches the header"
+    );
+}
+
+#[tokio::test]
+async fn an_anthropic_version_that_is_not_a_date_is_refused_before_anything_is_sent() {
+    for bad in [
+        "latest",
+        "2026-10-2",
+        "2026-13-01",
+        "2026-10-32",
+        "2026/10/21",
+        "2026-10-21\r\nx-api-key: stolen",
+        "",
+    ] {
+        let up = upstream(vec![ok_message()]).await;
+        let target = Target::with(
+            &up,
+            params(&[(PARAM_ANTHROPIC_VERSION, bad)], UnsupportedPolicy::Reject),
+        );
+        let error = failure(target.messages(minimal_messages()).await);
+        assert_eq!(error.class, UpstreamErrorClass::Server, "{bad:?}");
+        assert!(!error.sent, "{bad:?}");
+        assert!(
+            up.seen().is_empty(),
+            "{bad:?}: nothing reached the upstream"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sampling_params_are_unsupported_from_the_version_that_removed_them() {
+    let up = upstream(vec![ok_message()]).await;
+    let sampling = ["temperature", "top_p", "top_k"];
+    for (version, removed) in [
+        (None, false),
+        (Some("2023-06-01"), false),
+        (Some("2026-10-20"), false),
+        (Some("2026-10-21"), true),
+        (Some("2027-01-01"), true),
+    ] {
+        for protocol in [None, Some("chat")] {
+            let entries: Vec<(&str, &str)> = version
+                .map(|version| (PARAM_ANTHROPIC_VERSION, version))
+                .into_iter()
+                .collect();
+            let mut target = Target::with(&up, params(&entries, UnsupportedPolicy::Drop));
+            target.row.protocol = protocol.map(str::to_owned);
+            let matrix = target.adapter.capabilities(&target.view()).params;
+            let label = format!("{version:?} {protocol:?}");
+            let dropped = matrix
+                .check(&sampling, UnsupportedPolicy::Drop)
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(dropped.is_empty(), !removed, "{label}");
+            assert_eq!(
+                matrix.check(&sampling, UnsupportedPolicy::Reject).is_err(),
+                removed,
+                "{label}: reject refuses before the call"
+            );
+            assert!(matrix.supported.contains("max_tokens"), "{label}");
+        }
+    }
 }

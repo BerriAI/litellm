@@ -1,0 +1,19 @@
+# Legacy key routes (appendix A.2 g26) and where they went (plan P10 Task 13).
+rows = [
+  ["POST", "/key/generate", "route", "POST /admin/v1/keys"],
+  ["POST", "/key/update", "route", "PATCH /admin/v1/keys/{id}"],
+  ["POST", "/key/delete", "route", "POST /admin/v1/keys/{id}/revoke"],
+  ["POST", "/key/block", "route", "POST /admin/v1/keys/{id}/block"],
+  ["POST", "/key/unblock", "route", "POST /admin/v1/keys/{id}/unblock"],
+  ["POST", "/key/bulk_update", "route", "POST /admin/v1/keys/bulk-update"],
+  ["POST", "/team/key/bulk_update", "route", "POST /admin/v1/keys/bulk-update"],
+  ["POST", "/key/regenerate", "route", "POST /admin/v1/keys/{id}/rotate"],
+  ["POST", "/key/{key}/regenerate", "route", "POST /admin/v1/keys/{id}/rotate"],
+  ["POST", "/key/{key}/reset_spend", "route", "POST /admin/v1/budget-adjustments"],
+  ["GET", "/key/info", "route", "GET /admin/v1/keys/{id}"],
+  ["GET", "/v2/key/info", "route", "GET /admin/v1/keys/{id}"],
+  ["GET", "/key/list", "route", "GET /admin/v1/keys"],
+  ["GET", "/key/aliases", "route", "GET /admin/v1/keys?q="],
+  ["GET", "/key/health", "other_phase", "P8 health checks of keys' guardrail and logging callbacks"],
+  ["POST", "/key/service-account/generate", "route", "POST /admin/v1/keys with owner.service_account_id"],
+]

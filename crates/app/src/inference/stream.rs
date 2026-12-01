@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
+use jiff::Timestamp;
 use litellm_domain::admission::models::ResolvedModel;
 use litellm_domain::billing::{PartialEvidence, PartialReason, SafetyFactor, partial_usage};
 use litellm_domain::continuity::Provenance;
@@ -21,6 +22,7 @@ use litellm_domain::router::continuation::{Emitted, disqualifying};
 use litellm_domain::router::{ContinuityDomain, UpstreamErrorClass};
 use litellm_domain::usage::event::ErrorClass;
 use litellm_domain::usage::{Usage, UsageSource};
+use litellm_ports::async_jobs::StreamedRun;
 use litellm_ports::billing::SettleItem;
 use litellm_ports::config::{DeploymentRow, ModelGroupRow};
 use litellm_ports::plugin::ChunkView;
@@ -52,6 +54,38 @@ use crate::router::{AttemptFailure, InFlight};
 
 /// The SSE frames of a stream that has passed its commit point.
 pub type ClientStream = BoxStream<'static, Bytes>;
+
+/// A stream that ended because the upstream stopped to wait for the client's input (§8.18.6.8 item 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputStop {
+    /// When the provider expires the run, when it says.
+    pub expires_at: Option<Timestamp>,
+    /// The usage the provider showed at the stop.
+    pub observed_usage: Option<Value>,
+}
+
+/// Where a stream stopped: the deployment and group that served it.
+pub struct Parking<'a> {
+    pub deployment: DeploymentId,
+    pub group: ModelGroupId,
+    pub stop: &'a InputStop,
+    /// The stream was cut (the client left, the upstream failed) and the run still runs upstream:
+    /// it is handed over to be cancelled and settled from what the provider reports at its end.
+    pub cut: bool,
+}
+
+/// The job row a stopped stream hands its operation over with, and when the wait for the client
+/// ends.
+pub struct ParkedRun {
+    pub run: StreamedRun,
+    pub abandon_at: Timestamp,
+    pub observed_usage: Option<Value>,
+    /// A job to ask to stop once the hand-over is committed.
+    pub cancel_after: Option<(
+        litellm_domain::jobs::JobKind,
+        litellm_domain::managed::ManagedId,
+    )>,
+}
 
 pub(super) type UpstreamStream<C> = BoxStream<'static, Result<StreamItem<C>, UpstreamError>>;
 
@@ -147,6 +181,9 @@ pub enum StreamOutcome {
         evidence: PartialEvidence,
         error: UpstreamError,
     },
+    /// The upstream stopped to wait for the client's input: nothing is settled, the operation is
+    /// handed over to the job that waits for it.
+    StoppedForInput { stop: InputStop },
     /// A plugin stopped the stream.
     PluginAborted {
         evidence: PartialEvidence,
@@ -425,6 +462,8 @@ pub(super) struct Feed<E: CallEndpoint> {
     pub(super) text: String,
     pub(super) units: u64,
     pub(super) observed_input: Option<u64>,
+    /// The stop for input the stream announced, when it did.
+    pub(super) stop: Option<InputStop>,
     ended: bool,
 }
 
@@ -449,6 +488,7 @@ impl<E: CallEndpoint> Feed<E> {
             text: String::new(),
             units: 0,
             observed_input: None,
+            stop: None,
             ended: false,
         }
     }
@@ -484,6 +524,9 @@ impl<E: CallEndpoint> Feed<E> {
     }
 
     fn admit(&mut self, chunk: E::Chunk) -> Option<Step<E::Chunk>> {
+        if let Some(stop) = E::input_stop(&chunk) {
+            self.stop = Some(stop);
+        }
         if let Some(input) = E::observed_input(&chunk) {
             self.observed_input = Some(input);
         }
@@ -646,6 +689,22 @@ impl From<Unopened> for AppError {
     }
 }
 
+/// What one part of a streamed, fanned-out call has shown so far: its usage when it reported
+/// it, and the text it sent (the evidence of a part that was cut).
+#[derive(Debug, Clone, Default)]
+pub(super) struct PartState {
+    pub(super) usage: Option<Usage>,
+    pub(super) text: String,
+}
+
+/// The operations of the parts of a streamed call, and what each has shown; each settles on its own
+/// operation (§8.7).
+#[derive(Clone)]
+pub(super) struct PartsLive {
+    pub(super) admitted: Vec<Admitted>,
+    pub(super) state: Arc<std::sync::Mutex<Vec<PartState>>>,
+}
+
 /// How an attempt that reached the upstream's stream stands, owned until it is settled.
 pub(super) struct LiveAttempt {
     pub(super) ticket: Ticket,
@@ -661,6 +720,8 @@ pub(super) struct LiveAttempt {
     pub(super) upstream_cancel: CancellationToken,
     /// The groups this call has been to, the attempt's own last.
     pub(super) path: Vec<ModelGroupId>,
+    /// Set for a call whose parts were streamed side by side.
+    pub(super) parts: Option<PartsLive>,
 }
 
 /// An attempt whose stream has passed its commit point: the chunks that open the client's
@@ -678,6 +739,8 @@ enum Ending {
     /// A mock stream: whatever its end, it settles at zero (A.3.13.6).
     Mock,
     Completed(Usage),
+    /// The upstream waits for the client's input: handed over, not settled.
+    Stopped(InputStop),
     Partial(PartialEvidence),
     Failed(UpstreamError),
 }
@@ -716,6 +779,7 @@ impl StreamOutcome {
         }
         match self {
             StreamOutcome::Completed { usage } => Ending::Completed(usage.clone()),
+            StreamOutcome::StoppedForInput { stop } => Ending::Stopped(stop.clone()),
             StreamOutcome::ClientCancelled { evidence }
             | StreamOutcome::UpstreamFailedAfterCommit { evidence, .. }
             | StreamOutcome::PluginAborted { evidence, .. } => Ending::Partial(*evidence),
@@ -726,7 +790,9 @@ impl StreamOutcome {
     /// The error the call ends with; `None` for a stream that finished and for a client that left.
     fn into_error(self) -> Option<AppError> {
         match self {
-            StreamOutcome::Completed { .. } | StreamOutcome::ClientCancelled { .. } => None,
+            StreamOutcome::Completed { .. }
+            | StreamOutcome::StoppedForInput { .. }
+            | StreamOutcome::ClientCancelled { .. } => None,
             StreamOutcome::UpstreamFailedAfterCommit { error, .. }
             | StreamOutcome::Rejected { error } => Some(AppError::Upstream(error)),
             StreamOutcome::PluginAborted { error, .. } => Some(error),
@@ -893,6 +959,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             deployment,
             fallback,
             upstream_cancel,
+            parts,
             ..
         } = live;
         upstream_cancel.cancel();
@@ -914,7 +981,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 target,
                 (ticket, admitted, &deployment, fallback),
                 ending,
-                None,
+                (parts, None),
             )
             .await
         {
@@ -1336,6 +1403,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     async fn outcome_of(&self, run: &mut Run<E>, end: End) -> StreamOutcome {
         let cut = match end {
             End::Upstream => {
+                if let Some(stop) = run.feed.stop.take() {
+                    return StreamOutcome::StoppedForInput { stop };
+                }
                 return StreamOutcome::Completed {
                     usage: self.final_usage(run).await,
                 };
@@ -1402,6 +1472,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             _ => (None, None),
         };
         let completed = matches!(outcome, StreamOutcome::Completed { .. });
+        let stopped = matches!(outcome, StreamOutcome::StoppedForInput { .. });
         let client_left = matches!(outcome, StreamOutcome::ClientCancelled { .. });
         let error = outcome.into_error();
         let StoredEnd {
@@ -1410,7 +1481,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             error: unstored,
         } = self.stored_end(&mut run, &ending).await;
         drop(run.feed);
-        let report = (completed || failure.is_some()).then_some((run.ttft, failure));
+        let report = (completed || stopped || failure.is_some()).then_some((run.ttft, failure));
         let upstream = (!run.live.mock).then(|| run.live.started.elapsed());
         state_guard_settlements(&run.f, run.guard.as_ref());
         let spent = self
@@ -1468,7 +1539,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .checked_add(run.carried.cost)
             .unwrap_or(Decimal::MAX);
         let ended = Ended {
-            completed: completed && unstored.is_none(),
+            completed: (completed || stopped) && unstored.is_none(),
             client_left,
             error: error.or(unstored),
             frames,
@@ -1503,7 +1574,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .as_ref()
             .filter(|_| !guarded)
             .and_then(E::terminal_response);
-        let finished = matches!(ending, Ending::Completed(_) | Ending::Mock);
+        let finished = matches!(
+            ending,
+            Ending::Completed(_) | Ending::Mock | Ending::Stopped(_)
+        );
         let mut frames = match held.filter(|_| finished) {
             Some(chunk) => match self.encode(run, vec![chunk]).await {
                 Ok(frames) => frames,
@@ -1525,7 +1599,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             (Ending::Completed(_) | Ending::Mock, Some(resp)) => Some(resp),
             (Ending::Completed(_) | Ending::Mock, None) => partial("stream_ended_early"),
             (Ending::Partial(evidence), _) => incomplete_reason(evidence.reason).and_then(partial),
-            (Ending::Failed(_), _) => None,
+            (Ending::Stopped(_) | Ending::Failed(_), _) => None,
         };
         let Some(resp) = resp else {
             return StoredEnd {
@@ -1566,6 +1640,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             started,
             upstream_cancel,
             path,
+            parts,
             ..
         } = live;
         upstream_cancel.cancel();
@@ -1578,7 +1653,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 target,
                 (ticket, admitted, &deployment, fallback),
                 ending,
-                stored,
+                (parts, stored),
             )
             .await;
         if let (true, Ok(billed)) = (served, &billed) {
@@ -1673,20 +1748,51 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         target: &ResolvedModel,
         (mut ticket, admitted, deployment, fallback): (Ticket, Admitted, &DeploymentRow, bool),
         ending: Ending,
-        stored: Option<E::Resp>,
+        (parts, stored): (Option<PartsLive>, Option<E::Resp>),
     ) -> Result<Billed, AppError> {
-        let (item, usage) =
-            match self.ending_item(f, target, admitted, deployment, fallback, &ending) {
-                Ok(built) => built,
-                Err(error) => {
-                    self.settle_cancelled(f, target, ticket, admitted, deployment, fallback)
-                        .await;
-                    return Err(error);
-                }
+        if let Ending::Stopped(stop) = &ending {
+            return self
+                .hand_over(f, target, (ticket, admitted, deployment, fallback), stop)
+                .await;
+        }
+        if let (Ending::Partial(_), Some(meta), None) = (&ending, &f.meta, &parts) {
+            let nothing = InputStop {
+                expires_at: None,
+                observed_usage: None,
             };
-        let cost = item.cost.total.amount();
+            let parking = Parking {
+                deployment: deployment.id,
+                group: target.group,
+                stop: &nothing,
+                cut: true,
+            };
+            if let Ok(Some(parked)) = E::parked(&self.svc, meta, &parking).await {
+                return self.accept_parked(f, ticket, admitted, parked).await;
+            }
+        }
+        let built = match &parts {
+            Some(parts) => {
+                self.parts_items(f, target, (admitted, deployment, fallback), parts, &ending)
+                    .await
+            }
+            None => self
+                .ending_item(f, target, admitted, deployment, fallback, &ending)
+                .map(|(item, usage)| (vec![item], usage)),
+        };
+        let (items, usage) = match built {
+            Ok(built) => built,
+            Err(error) => {
+                self.settle_cancelled(f, target, ticket, admitted, deployment, fallback)
+                    .await;
+                return Err(error);
+            }
+        };
+        let cost = items.iter().fold(Decimal::ZERO, |sum, item| {
+            sum.checked_add(item.cost.total.amount())
+                .unwrap_or(Decimal::MAX)
+        });
         let tokens = match ending {
-            Ending::Failed(_) | Ending::Mock => 0,
+            Ending::Failed(_) | Ending::Mock | Ending::Stopped(_) => 0,
             Ending::Completed(_) | Ending::Partial(_) => tokens_of(&usage),
         };
         let unsaved = match &stored {
@@ -1706,7 +1812,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &*self.svc.admission,
             self.svc.cfg.settle_retries,
             ticket,
-            vec![item],
+            items,
             tokens,
         )
         .await?;
@@ -1714,6 +1820,164 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Some(error) => Err(error),
             None => Ok(Billed { usage, cost }),
         }
+    }
+
+    /// The items of a call whose parts were streamed side by side: the root, which called nothing,
+    /// and one for each part by what it showed. A part that reported its usage settles on it, a
+    /// part that was cut on the evidence of the text it sent, a part that failed as failed, and a
+    /// part whose end proves nothing stays for the evidence rules.
+    async fn parts_items(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        (admitted, deployment, fallback): (Admitted, &DeploymentRow, bool),
+        parts: &PartsLive,
+        ending: &Ending,
+    ) -> Result<(Vec<SettleItem>, Usage), AppError> {
+        let states = parts
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let captured = target.captured.as_deref();
+        let mut items = vec![self.end_item(
+            f,
+            target,
+            deployment,
+            fallback,
+            admitted,
+            litellm_domain::billing::CallEnd::NotInvoked,
+        )?];
+        let mut total = Usage::default();
+        let share = u64::try_from(states.len().max(1)).unwrap_or(1);
+        for (part, state) in parts.admitted.iter().zip(&states) {
+            let item = match (&state.usage, ending) {
+                (Some(usage), _) => {
+                    total = sum_usage(&total, usage);
+                    self.completion_item(f, *part, deployment, target.group, usage, fallback)?
+                }
+                (None, Ending::Partial(evidence)) => {
+                    let own = PartialEvidence {
+                        observed_input: None,
+                        forwarded_output: self.count_text(state.text.clone()).await,
+                        ..*evidence
+                    };
+                    let usage = partial_usage(&own, f.input.uncached.div_ceil(share))
+                        .map_err(|_| AppError::Internal("the partial evidence overflows"))?;
+                    total = sum_usage(&total, &usage);
+                    let pricing = self.pricing(f, part.event_at, deployment, captured);
+                    let detail = llm_detail(
+                        f.requested.group,
+                        target.group,
+                        deployment.id,
+                        &deployment.provider,
+                        captured,
+                        usage.clone(),
+                    );
+                    let mut item =
+                        settle_item_partial_usage(part.op, own, usage, detail, &pricing.view())
+                            .map_err(|_| AppError::Internal("the cut part cannot be settled"))?;
+                    item.meta = self.event_meta(f, deployment, target.group, *part, fallback);
+                    item
+                }
+                (None, Ending::Failed(error)) => {
+                    let proven_zero = self.proven_zero(deployment, captured);
+                    let pricing = self.pricing(f, part.event_at, deployment, captured);
+                    let detail = llm_detail(
+                        f.requested.group,
+                        target.group,
+                        deployment.id,
+                        &deployment.provider,
+                        captured,
+                        Usage::default(),
+                    );
+                    let mut item =
+                        failed_item(part.op, error, &proven_zero, detail, &pricing.view())?;
+                    item.meta = self.event_meta(f, deployment, target.group, *part, fallback);
+                    item.meta.error = Some(ErrorClass::Upstream(error.class));
+                    item
+                }
+                (None, _) => self.end_item(
+                    f,
+                    target,
+                    deployment,
+                    fallback,
+                    *part,
+                    litellm_domain::billing::CallEnd::NoEvidence,
+                )?,
+            };
+            items.push(item);
+        }
+        Ok((items, total))
+    }
+
+    /// Hands the operation of a stream that stopped for the client's input over to the job that waits
+    /// for it (§8.18.6.8 item 6): nothing is settled, and a stop that cannot be handed over leaves
+    /// the operation for the evidence rules, never a settlement at zero.
+    async fn hand_over(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        (ticket, admitted, deployment, fallback): (Ticket, Admitted, &DeploymentRow, bool),
+        stop: &InputStop,
+    ) -> Result<Billed, AppError> {
+        let parking = Parking {
+            deployment: deployment.id,
+            group: target.group,
+            stop,
+            cut: false,
+        };
+        let parked = match &f.meta {
+            Some(meta) => E::parked(&self.svc, meta, &parking).await,
+            None => Ok(None),
+        };
+        let parked = match parked {
+            Ok(Some(parked)) => parked,
+            Ok(None) => {
+                self.settle_cancelled(f, target, ticket, admitted, deployment, fallback)
+                    .await;
+                return Err(AppError::Internal("the endpoint cannot hand over a stop"));
+            }
+            Err(error) => {
+                self.settle_cancelled(f, target, ticket, admitted, deployment, fallback)
+                    .await;
+                return Err(error);
+            }
+        };
+        self.accept_parked(f, ticket, admitted, parked).await
+    }
+
+    /// Commits the hand-over of `parked` and, when it asks, then asks its job to stop: a failed
+    /// request to stop leaves the job open for the poller, which reaches the run itself.
+    async fn accept_parked(
+        &self,
+        f: &Frozen<E>,
+        ticket: Ticket,
+        admitted: Admitted,
+        parked: ParkedRun,
+    ) -> Result<Billed, AppError> {
+        let tokens = f.input.uncached.saturating_add(f.max_output);
+        self.svc
+            .admission
+            .accept_stopped_run(
+                ticket,
+                &admitted.key,
+                parked.run,
+                parked.abandon_at,
+                parked.observed_usage,
+                tokens,
+            )
+            .await
+            .map_err(AppError::Admission)?;
+        if let Some((kind, job)) = parked.cancel_after
+            && let Err(error) = self.svc.jobs.cancel(kind, job.as_str(), &f.principal).await
+        {
+            tracing::warn!(event = "handed_over_run_cancel_failed", %job, %error);
+        }
+        Ok(Billed {
+            usage: Usage::default(),
+            cost: Decimal::ZERO,
+        })
     }
 
     fn ending_item(
@@ -1738,6 +2002,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             )
         };
         let (mut item, usage) = match ending {
+            Ending::Stopped(_) => {
+                return Err(AppError::Internal(
+                    "a stream that stopped for input is handed over, not priced",
+                ));
+            }
             Ending::Mock => {
                 let item = settle_item_mock(admitted.op, detail(Usage::default()), &pricing.view())
                     .map_err(|_| AppError::Internal("the mock stream cannot be settled"))?;
@@ -1801,4 +2070,27 @@ pub(super) fn client_stream(rx: mpsc::Receiver<Bytes>) -> ClientStream {
         rx.recv().await.map(|frame| (frame, rx))
     })
     .boxed()
+}
+
+/// The token and request counts of two usages added; the sum is an upstream figure only when both
+/// are.
+pub(super) fn sum_usage(left: &Usage, right: &Usage) -> Usage {
+    Usage {
+        input_uncached: left.input_uncached.saturating_add(right.input_uncached),
+        cache_read: left.cache_read.saturating_add(right.cache_read),
+        cache_write_5m: left.cache_write_5m.saturating_add(right.cache_write_5m),
+        cache_write_1h: left.cache_write_1h.saturating_add(right.cache_write_1h),
+        cache_write_12h: left.cache_write_12h.saturating_add(right.cache_write_12h),
+        output_text: left.output_text.saturating_add(right.output_text),
+        output_reasoning: left.output_reasoning.saturating_add(right.output_reasoning),
+        requests: left.requests.saturating_add(right.requests),
+        usage_source: if left.usage_source == UsageSource::Upstream
+            && right.usage_source == UsageSource::Upstream
+        {
+            UsageSource::Upstream
+        } else {
+            UsageSource::Estimated
+        },
+        ..left.clone()
+    }
 }

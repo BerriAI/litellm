@@ -62,6 +62,7 @@ mod memory_routes;
 mod passthrough_routes;
 mod passthrough_ws_routes;
 mod realtime_routes;
+mod openapi_doc;
 mod resources_routes;
 mod responses_routes;
 mod workflows_routes;

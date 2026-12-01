@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO settings (namespace, owner_org, owner_team, value) VALUES ($1, $2, $3, '{}')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fde240890365b0e0b45f76fc5085fed1043c538a429797912f1ff956d958b27b"
+}

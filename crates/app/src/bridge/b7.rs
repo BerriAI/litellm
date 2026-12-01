@@ -2969,6 +2969,153 @@ pub fn merge_fan_out(
     Ok((merged, rec.finish()))
 }
 
+/// Why the merge of the streams of a string-array prompt's parts cannot go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FanOutStreamError {
+    /// A part later than the one being forwarded produced more chunks than the buffer bound: the
+    /// merged stream ends with a protocol error rather than hold an unbounded buffer.
+    BufferExceeded { part: u32 },
+    /// A chunk or an end named a part the request does not have.
+    UnknownPart { part: u32 },
+}
+
+/// Merges the streams of a string-array prompt's parts into the one stream the client reads
+/// (§8.7, D32, UD-36): the parts run at once, but the client gets them in part order. The events of
+/// part `k` are held until part `k - 1` has ended, within `bound` chunks per part; choices are
+/// numbered `part_index * n + i`; the stream carries one identity (the first chunk's); the usage of
+/// the parts is summed into one closing chunk, and only for a client that asked for it. The one
+/// terminal `[DONE]` is the pipeline's.
+#[derive(Debug)]
+pub struct FanOutStreamMerge {
+    n: u32,
+    bound: usize,
+    include_usage: bool,
+    current: usize,
+    held: Vec<VecDeque<completions::Chunk>>,
+    ended: Vec<bool>,
+    usage: Option<chat::Usage>,
+    usage_missing: bool,
+    reported: Vec<bool>,
+    shape: Option<(String, u64, String)>,
+}
+
+impl FanOutStreamMerge {
+    pub fn new(parts: u32, n: u32, bound: usize, include_usage: bool) -> FanOutStreamMerge {
+        let count = usize::try_from(parts).unwrap_or(usize::MAX);
+        FanOutStreamMerge {
+            n: n.max(1),
+            bound,
+            include_usage,
+            current: 0,
+            held: (0..count).map(|_| VecDeque::new()).collect(),
+            ended: vec![false; count],
+            usage: None,
+            usage_missing: false,
+            reported: vec![false; count],
+            shape: None,
+        }
+    }
+
+    fn slot(&self, part: u32) -> Result<usize, FanOutStreamError> {
+        usize::try_from(part)
+            .ok()
+            .filter(|slot| *slot < self.held.len())
+            .ok_or(FanOutStreamError::UnknownPart { part })
+    }
+
+    /// The chunk as the merged stream carries it: the stream's identity, the usage taken out
+    /// (it is counted once, at the end) and the choices numbered across the parts. `None` when
+    /// nothing is left of it.
+    fn shaped(&mut self, slot: usize, mut chunk: completions::Chunk) -> Option<completions::Chunk> {
+        if let Some(usage) = chunk.usage.take() {
+            if let Some(flag) = self.reported.get_mut(slot) {
+                *flag = true;
+            }
+            self.usage = Some(match self.usage.take() {
+                Some(total) => add_usage(&total, &usage),
+                None => with_total(&usage),
+            });
+        }
+        let (id, created, model) = self
+            .shape
+            .get_or_insert_with(|| (chunk.id.clone(), chunk.created, chunk.model.clone()))
+            .clone();
+        chunk.id = id;
+        chunk.created = created;
+        chunk.model = model;
+        let base = u32::try_from(slot)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(self.n);
+        for choice in &mut chunk.choices {
+            choice.index = choice.index.saturating_add(base);
+        }
+        (!chunk.choices.is_empty()).then_some(chunk)
+    }
+
+    /// A chunk of part `part` arrived: the chunks that can go to the client now.
+    pub fn push(
+        &mut self,
+        part: u32,
+        chunk: completions::Chunk,
+    ) -> Result<Vec<completions::Chunk>, FanOutStreamError> {
+        let slot = self.slot(part)?;
+        let Some(shaped) = self.shaped(slot, chunk) else {
+            return Ok(Vec::new());
+        };
+        if slot == self.current {
+            return Ok(vec![shaped]);
+        }
+        let held = self
+            .held
+            .get_mut(slot)
+            .ok_or(FanOutStreamError::UnknownPart { part })?;
+        if held.len() >= self.bound {
+            return Err(FanOutStreamError::BufferExceeded { part });
+        }
+        held.push_back(shaped);
+        Ok(Vec::new())
+    }
+
+    /// The stream of part `part` ended: the held chunks of the parts behind it that are now due.
+    pub fn end(&mut self, part: u32) -> Result<Vec<completions::Chunk>, FanOutStreamError> {
+        let slot = self.slot(part)?;
+        if let Some(flag) = self.ended.get_mut(slot) {
+            *flag = true;
+        }
+        if !self.reported.get(slot).copied().unwrap_or(false) {
+            self.usage_missing = true;
+        }
+        let mut out = Vec::new();
+        while self.ended.get(self.current).copied().unwrap_or(false) {
+            self.current += 1;
+            if let Some(held) = self.held.get_mut(self.current) {
+                out.extend(held.drain(..));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every part has ended: the closing chunk with the usage of all of them, for a client that
+    /// asked for usage and when every part reported its own (a partial sum would pass for the
+    /// total).
+    pub fn finish(&mut self) -> Option<completions::Chunk> {
+        if !self.include_usage || self.usage_missing {
+            return None;
+        }
+        let (id, created, model) = self.shape.clone()?;
+        Some(completions::Chunk {
+            id,
+            object: "text_completion".to_owned(),
+            created,
+            model,
+            choices: Vec::new(),
+            usage: self.usage.take(),
+            system_fingerprint: Nullable::Absent,
+            extra: Extra::new(),
+        })
+    }
+}
+
 pub(super) struct CompletionsWriter {
     created: u64,
     id: String,

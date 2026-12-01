@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use jiff::{SignedDuration, Timestamp};
 use litellm_domain::alerting::AlertType;
 use litellm_domain::billing::SettlementBasis;
 use litellm_domain::cost::apply::CostBreakdown;
@@ -288,12 +287,7 @@ impl AsyncJobPoller {
         let row = &claim.row;
         match state {
             AsyncJobState::Running => {
-                let ttl = SignedDuration::try_from(self.cfg.assistants_run_input_ttl)
-                    .unwrap_or(SignedDuration::MAX);
-                let by_ttl = self.clock.now().checked_add(ttl).unwrap_or(Timestamp::MAX);
-                let abandon_at = awaiting
-                    .expires_at
-                    .map_or(by_ttl, |expiry| expiry.min(by_ttl));
+                let abandon_at = self.cfg.abandon_at(self.clock.now(), awaiting.expires_at);
                 let park = Park {
                     provider_status: sanitize_status(label),
                     abandon_at,

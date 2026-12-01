@@ -901,6 +901,45 @@ async fn upstream_errors_are_classified_with_their_codes() {
     }
 }
 
+/// Status 498 is a guardrail verdict that may follow generation: a tenant `BadRequest`, as the
+/// reference maps it (`exception_mapping_utils.py`: `status_code == 400 or status_code == 498`
+/// raises `BadRequestError`), and never a status that settles at zero.
+#[tokio::test]
+async fn status_498_is_a_bad_request_on_every_cohere_surface_and_is_not_proven_zero() {
+    let server = DocServer::json(498, ERROR_401).await;
+    let row = deployment_row(
+        "cohere",
+        &server.base(""),
+        MODEL,
+        DeploymentParams::default(),
+    );
+    let chat_err = send(&row, &key(), hello(json!({}))).await.unwrap_err();
+    let embed_row = deployment_row(
+        "cohere",
+        &server.base(""),
+        EMBED_MODEL,
+        DeploymentParams::default(),
+    );
+    let embed_err = send(
+        &embed_row,
+        &key(),
+        embed_req(json!({"model": "x", "input": ["a"]})),
+    )
+    .await
+    .unwrap_err();
+    for (surface, err) in [("chat", chat_err), ("embed", embed_err)] {
+        assert_eq!(
+            (err.class, err.status, err.sent),
+            (UpstreamErrorClass::BadRequest, Some(498), true),
+            "{surface}"
+        );
+    }
+    let base = Url::parse("https://api.cohere.com").unwrap();
+    let row = deployment_row("cohere", base.as_str(), MODEL, DeploymentParams::default());
+    let zero = adapter().proven_zero_statuses(&deployment_view(&row, &base));
+    assert!(!zero.contains(&498), "a 498 may follow generation");
+}
+
 #[test]
 fn only_statuses_that_reject_before_running_settle_at_zero() {
     let base = Url::parse("https://api.cohere.com").unwrap();

@@ -3815,6 +3815,7 @@ dependencies = [
  "tungstenite",
  "ulid",
  "url",
+ "utoipa",
 ]
 
 [[package]]
@@ -4322,6 +4323,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-providers-agents"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "litellm-domain",
+ "litellm-infra-http",
+ "litellm-infra-providers-core",
+ "litellm-ports",
+ "litellm-protocol",
+ "litellm-util",
+ "serde_json",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "litellm-infra-providers-anthropic"
 version = "0.1.0"
 dependencies = [
@@ -4362,6 +4381,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+ "ulid",
  "url",
 ]
 
@@ -4739,6 +4759,7 @@ dependencies = [
  "litellm-infra-mcp",
  "litellm-infra-postgres",
  "litellm-infra-prompt-sources",
+ "litellm-infra-providers-agents",
  "litellm-infra-providers-anthropic",
  "litellm-infra-providers-aws",
  "litellm-infra-providers-azure-ai",
@@ -4753,6 +4774,7 @@ dependencies = [
  "litellm-infra-tokenizer",
  "litellm-ports",
  "litellm-util",
+ "rust-embed",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -4819,6 +4841,7 @@ dependencies = [
  "litellm-infra-mcp",
  "litellm-infra-postgres",
  "litellm-infra-prompt-sources",
+ "litellm-infra-providers-agents",
  "litellm-infra-providers-anthropic",
  "litellm-infra-providers-aws",
  "litellm-infra-providers-azure-ai",
@@ -5026,6 +5049,16 @@ name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
+
+[[package]]
+name = "mime_guess"
+version = "2.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
+dependencies = [
+ "mime",
+ "unicase",
+]
 
 [[package]]
 name = "minijinja"
@@ -6582,6 +6615,41 @@ dependencies = [
  "rustc_version",
  "syn 2.0.119",
  "unicode-ident",
+]
+
+[[package]]
+name = "rust-embed"
+version = "8.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e98f580cf7a2863aeb6827800283f52cbe6fb3f3bb7c1843783f903c16dcb8ad"
+dependencies = [
+ "rust-embed-impl",
+ "rust-embed-utils",
+ "walkdir",
+]
+
+[[package]]
+name = "rust-embed-impl"
+version = "8.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a93e2f69cf224a6c7df7509aa5ba4a23f56828ee41b040e92ac8762371eb9ba7"
+dependencies = [
+ "mime_guess",
+ "proc-macro2",
+ "quote",
+ "rust-embed-utils",
+ "syn 2.0.119",
+ "walkdir",
+]
+
+[[package]]
+name = "rust-embed-utils"
+version = "8.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b"
+dependencies = [
+ "sha2 0.11.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -8245,6 +8313,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
+
+[[package]]
 name = "unicode-bidi"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8373,6 +8447,29 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "utoipa"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8765fe27aeff71012a3f90fa474cf1df863a7d0dd81ed25de4e63fff2544994f"
+dependencies = [
+ "indexmap",
+ "serde",
+ "serde_json",
+ "utoipa-gen",
+]
+
+[[package]]
+name = "utoipa-gen"
+version = "6.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d935f1c83fdf8b88f09bbe050d0cea78ea4afee6d7b0317403228c1200b2c8ab"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
 
 [[package]]
 name = "uuid"
@@ -8972,6 +9069,7 @@ dependencies = [
  "litellm-license-signer",
  "litellm-ports",
  "litellm-util",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",

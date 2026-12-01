@@ -11,13 +11,16 @@
 
 pub mod agents;
 pub mod bootstrap;
+pub mod budgets;
 pub mod diagnostics;
 pub mod error;
 pub mod extract;
 pub mod identity;
 pub mod invitations;
-pub mod mcp_me;
+pub mod keys;
+pub mod license;
 pub mod mcp_catalog;
+pub mod mcp_me;
 pub mod mcp_network;
 pub mod mcp_server_ops;
 pub mod mcp_servers;
@@ -25,13 +28,15 @@ pub mod mcp_sessions;
 pub mod mcp_settings;
 pub mod mcp_stdio;
 pub mod mcp_toolsets;
-pub mod license;
 pub mod me;
+pub mod openapi;
 pub mod policies;
 pub mod policy_templates;
 pub mod prompts;
 pub mod sandbox;
 pub mod search_tools;
+pub mod settings;
+pub mod teams;
 pub mod tools;
 
 use std::str::FromStr;

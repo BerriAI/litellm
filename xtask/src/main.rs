@@ -9,6 +9,7 @@ use litellm_infra_catalog::remote::DEFAULT_CATALOG_URL;
 use xtask::XtaskError;
 use xtask::bench_upstream::serve as serve_bench_upstream;
 use xtask::catalog_sync::{SyncOptions, SyncOutcome, run as run_catalog_sync};
+use xtask::console;
 use xtask::coverage_gate::{
     Thresholds, check as check_coverage, parse_exceptions as parse_coverage_exceptions,
 };
@@ -51,6 +52,9 @@ fn main() -> ExitCode {
         Some("replay-import") => replay_import_command(args.get(1..).unwrap_or_default()),
         Some("replay-scan") => replay_scan_command(args.get(1..).unwrap_or_default()),
         Some("zero-python") => zero_python_command(args.get(1..).unwrap_or_default()),
+        Some("console-check") => console_command(false),
+        Some("openapi") => openapi_command(args.get(1..).unwrap_or_default()),
+        Some("console-build") => console_command(true),
         Some("deps") => deps_command(args.get(1..).unwrap_or_default()),
         Some("gen-integrations") => gen_integrations_command(args.get(1..).unwrap_or_default()),
         Some("p8-guards") => p8_guards_command(args.get(1..).unwrap_or_default()),
@@ -77,6 +81,73 @@ fn main() -> ExitCode {
         }
         None => {
             eprintln!("xtask: missing subcommand");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `openapi [--check] [--server PATH]`: the management API document for the console, from the
+/// built `litellm-server` (default `target/release-fast/litellm-server`).
+fn openapi_command(flags: &[String]) -> ExitCode {
+    let mut check = false;
+    let mut server = None;
+    let mut iter = flags.iter();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--check" => check = true,
+            "--server" => server = iter.next().map(std::path::PathBuf::from),
+            _ => {
+                eprintln!("usage: xtask openapi [--check] [--server PATH]");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let root = match workspace_root() {
+        Ok(root) => root,
+        Err(err) => {
+            eprintln!("xtask openapi: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let server = server.unwrap_or_else(|| root.join("target/release-fast/litellm-server"));
+    match console::openapi(&root.join("console"), &server, check) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("xtask openapi: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `console-check` (the console's repository gates) and `console-build` (install from the lock file
+/// without scripts, then build `console/dist`).
+fn console_command(build: bool) -> ExitCode {
+    let dir = match workspace_root() {
+        Ok(root) => root.join("console"),
+        Err(err) => {
+            eprintln!("xtask console: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if build {
+        return match console::build(&dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("xtask console-build: {err}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    match console::check(&dir) {
+        Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
+        Ok(findings) => {
+            for finding in &findings {
+                println!("{finding}");
+            }
+            ExitCode::from(1)
+        }
+        Err(err) => {
+            eprintln!("xtask console-check: {err}");
             ExitCode::from(2)
         }
     }
