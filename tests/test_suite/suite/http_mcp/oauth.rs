@@ -968,7 +968,10 @@ const SESSION: (&str, &str) = ("cookie", "litellm_session=s1");
 const BRIDGE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
 fn location(reply: &Reply) -> Url {
-    Url::parse(reply.headers.get("location").unwrap().to_str().unwrap()).unwrap()
+    Url::parse(BASE)
+        .unwrap()
+        .join(reply.headers.get("location").unwrap().to_str().unwrap())
+        .unwrap()
 }
 
 fn query(url: &Url, name: &str) -> Option<String> {

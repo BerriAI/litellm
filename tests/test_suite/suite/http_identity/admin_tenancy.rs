@@ -9,7 +9,7 @@ use litellm_ports::tenancy::{NewOrg, NewTeam};
 use serde_json::{Value, json};
 
 use super::admin_identity::{AdminRig, Browser, code};
-use super::{PASSWORD, body_json};
+use super::{PASSWORD, body_json, body_json_or_null};
 
 async fn platform(rig: &AdminRig) -> Browser {
     rig.browser_with("pa@example.test", Some(Role::PlatformAdmin), false)
@@ -29,7 +29,7 @@ async fn send(
         req = req.header("if-match", &format!("\"{version}\""));
     }
     let resp = req.json(&body).send(&rig.app).await;
-    (resp.status(), body_json(resp).await)
+    (resp.status(), body_json_or_null(resp).await)
 }
 
 async fn fetch(rig: &AdminRig, who: &Browser, uri: &str) -> (StatusCode, Value) {
@@ -56,7 +56,7 @@ async fn platform_creates_orgs_and_org_admin_updates_only_the_name_of_its_own() 
         Method::POST,
         "/admin/v1/organizations",
         None,
-        json!({"name": "acme"}),
+        json!({"name": "globex"}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);

@@ -2449,7 +2449,8 @@ async fn priced_under_an_ended_margin(r: &Runs, id: &str) {
     sqlx::query!(
         "UPDATE billing_operations
             SET priced_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond',
-                overrides_revision = $3
+                overrides_revision = $3,
+                bound_units = jsonb_set(bound_units, '{price_version,overrides}', to_jsonb($3::bigint))
           WHERE id = $1",
         to_uuid(operation.ulid()),
         offset_from_now(2 * 3600).as_microsecond(),

@@ -199,7 +199,9 @@ where
     pub async fn close_local(&self, sid: &SessionId) {
         let removed = self.locals.write().await.remove(sid.as_str());
         self.channel.release_session(sid);
-        if let Some(hook) = &self.on_end {
+        if removed.is_some()
+            && let Some(hook) = &self.on_end
+        {
             hook.session_ended(sid.as_str()).await;
         }
         if let Some(local) = removed {

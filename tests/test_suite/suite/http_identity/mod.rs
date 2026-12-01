@@ -629,6 +629,16 @@ pub(super) async fn body_json(resp: Response) -> Value {
     serde_json::from_slice(&body_bytes(resp).await).unwrap()
 }
 
+/// The JSON of a reply, `null` when the reply has no body (a 204, a 405).
+pub(super) async fn body_json_or_null(resp: Response) -> Value {
+    let bytes = body_bytes(resp).await;
+    if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    }
+}
+
 pub(super) fn ctx() -> litellm_app::auth::RequestContext {
     litellm_app::auth::RequestContext {
         peer: std::net::IpAddr::from([10, 0, 0, 2]),
