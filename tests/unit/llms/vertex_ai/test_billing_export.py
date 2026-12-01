@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm.constants import GCP_BILLING_QUERY_TIMEOUT_MS
 from litellm.llms.vertex_ai.billing_export import GcpBillingExportRequestFailed, fetch_gcp_daily_costs
 
 _TABLE = "billing-admin.billing_export.gcp_billing_export_v1_0123AB"
@@ -70,6 +71,7 @@ async def test_gcp_costs_are_the_usd_cost_net_of_credits_of_each_day_in_the_expo
     assert url == _URL
     assert headers == {"Authorization": "Bearer gcp-token"}
     assert body["useLegacySql"] is False
+    assert body["timeoutMs"] == body["jobTimeoutMs"] == GCP_BILLING_QUERY_TIMEOUT_MS
     assert f"FROM `{_TABLE}`" in body["query"]
     assert "project.id" not in body["query"]
     assert "SUM(cost + IFNULL((SELECT SUM(credit.amount) FROM UNNEST(credits) AS credit), 0)) AS cost" in body["query"]

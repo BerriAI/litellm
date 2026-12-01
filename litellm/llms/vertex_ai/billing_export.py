@@ -111,6 +111,7 @@ def _query(
             "useLegacySql": False,
             "parameterMode": "NAMED",
             "timeoutMs": GCP_BILLING_QUERY_TIMEOUT_MS,
+            "jobTimeoutMs": GCP_BILLING_QUERY_TIMEOUT_MS,
             "queryParameters": [
                 _day("start_date", start_date),
                 _day("end_date", end_date + timedelta(days=1)),
