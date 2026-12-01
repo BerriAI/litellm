@@ -67,7 +67,8 @@ def per_call_model_info(
     withdrawn: Final = frozenset(stored) - frozenset(registered) if isinstance(stored, dict) and registered else ()
     catalog: Final = (
         {
-            **{key: value for key, value in row.items() if key not in withdrawn},
+            **row,
+            **dict.fromkeys(withdrawn),
             **{key: value for key, value in registered.items() if value is not None},
         }
         if registered
