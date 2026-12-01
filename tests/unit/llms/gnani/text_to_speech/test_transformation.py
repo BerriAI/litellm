@@ -106,6 +106,29 @@ def test_speech_drops_a_speed_outside_the_model_range_when_drop_params_is_set(mo
 
 
 @respx.mock
+def test_speech_reads_the_speed_range_from_the_cost_map_entry(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    litellm.register_model(
+        {
+            "gnani/timbre-v9.0": {
+                "litellm_provider": "gnani",
+                "mode": "audio_speech",
+                "provider_specific_entry": {"gnani_min_speed": 0.5, "gnani_max_speed": 2.0},
+            }
+        }
+    )
+    route: Final = respx.post(_URL).mock(
+        return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "audio/mpeg"})
+    )
+
+    _speak(model="gnani/timbre-v9.0", speed=1.5, drop_params=True)
+    sent_inside_registered_range: Final = _sent_body(route).get("speed")
+    _speak(model="gnani/timbre-v9.0", speed=2.5, drop_params=True)
+
+    assert (sent_inside_registered_range, _sent_body(route).get("speed")) == (1.5, None)
+
+
+@respx.mock
 def test_speech_forwards_an_out_of_range_speed_for_gnani_to_reject_without_drop_params():
     route: Final = respx.post(_URL).mock(
         return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "audio/mpeg"})
@@ -148,9 +171,9 @@ def test_speech_rejects_an_audio_config_that_is_not_an_object():
         _speak(audio_config="wav")
 
 
-@pytest.mark.parametrize("response_format", ["flac", "aac"])
-def test_speech_rejects_formats_gnani_cannot_encode(response_format: str):
-    with pytest.raises(litellm.UnsupportedParamsError, match=f"{response_format}.*mp3, wav, pcm, opus"):
+@pytest.mark.parametrize(("response_format", "named"), [("flac", "'flac'"), ("aac", "'aac'"), ({"type": "mp3"}, "'type'")])
+def test_speech_rejects_formats_gnani_cannot_encode(response_format: object, named: str):
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"{named}.*mp3, wav, pcm, opus"):
         _speak(response_format=response_format)
 
 

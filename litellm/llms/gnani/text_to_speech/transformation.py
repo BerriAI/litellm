@@ -10,6 +10,7 @@ from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.text_to_speech.transformation import BaseTextToSpeechConfig, TextToSpeechRequestData
 from litellm.secret_managers.main import get_secret_str
+from litellm.utils import get_model_info
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -66,7 +67,6 @@ _OPENAI_VOICES_BY_MODEL: Final = MappingProxyType(
     }
 )
 _TIMBRE_V3_SPEED_RANGE: Final = (0.8, 1.2)
-_SPEED_RANGES_BY_MODEL: Final = MappingProxyType({"timbre-v2.5": (0.85, 1.15)})
 _CALLER_FIELDS: Final = ("language", "audio_config")
 _KEY_HEADER: Final = "X-API-Key-ID"
 _RAW_AUDIO: Final = "application/octet-stream"
@@ -92,9 +92,22 @@ def _gnani_voice(model: str, voice: str) -> str:
     return openai_voices.get(voice.lower(), voice)
 
 
+def _speed_range(model: str) -> tuple[float, float]:
+    try:
+        info: Final = get_model_info(model=model.removeprefix("gnani/"), custom_llm_provider="gnani")
+    except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped model
+        return _TIMBRE_V3_SPEED_RANGE
+    entry: Final = info.get("provider_specific_entry") or {}
+    low: Final = entry.get("gnani_min_speed")
+    high: Final = entry.get("gnani_max_speed")
+    return _TIMBRE_V3_SPEED_RANGE if low is None or high is None else (low, high)
+
+
 def _speed_in_range(model: str, speed: object) -> bool:
-    low, high = _SPEED_RANGES_BY_MODEL.get(model.removeprefix("gnani/"), _TIMBRE_V3_SPEED_RANGE)
-    return isinstance(speed, int | float) and not isinstance(speed, bool) and low <= speed <= high
+    if not isinstance(speed, int | float) or isinstance(speed, bool):
+        return False
+    low, high = _speed_range(model)
+    return low <= speed <= high
 
 
 def _media_type(raw_response: httpx.Response) -> str:
@@ -123,7 +136,9 @@ class GnaniTextToSpeechConfig(BaseTextToSpeechConfig):
         caller_kwargs: Final = kwargs or {}
         drops_unsupported: Final = drop_params or drops_unsupported_params(caller_kwargs.get("drop_params"))
         response_format: Final = optional_params.get("response_format")
-        supported_format: Final = response_format is None or response_format in _AUDIO_CONFIGS
+        supported_format: Final = response_format is None or (
+            isinstance(response_format, str) and response_format in _AUDIO_CONFIGS
+        )
         unsupported: Final = tuple(
             name
             for name, is_unsupported in (
