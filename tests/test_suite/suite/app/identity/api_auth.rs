@@ -19,7 +19,7 @@ use litellm_app::auth::{
     Selected, Selection,
 };
 use litellm_app::identity::api_auth::{
-    ApiAuthentication, ApiAuthenticator, BearerAuthentication, ExternalAuthentication,
+    ApiAuthentication, ApiAuthenticator, BearerAuthentication, ExternalAuthentication, GrantedMcp,
     IdentityAuth, NoBearerAuth, NoExternalAuth,
 };
 use litellm_app::identity::bearer::TokenAuth;
@@ -42,8 +42,8 @@ use litellm_domain::identity::login::JIT_PLACEHOLDER_DOMAIN;
 use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleSync};
 use litellm_domain::identity::provider::{JwtConfig, ProviderKind, ProviderScope, validate_config};
 use litellm_domain::ids::{
-    ApiKeyId, EventId, IdentityProviderId, JwtKeyMappingId, LicenseId, OrgId, RoleMappingId,
-    ServiceAccountId, TeamId, UserId,
+    ApiKeyId, EventId, IdentityProviderId, JwtKeyMappingId, LicenseId, OAuthGrantId, OrgId,
+    RoleMappingId, ServiceAccountId, TeamId, UserId,
 };
 use litellm_domain::license::feature::FeatureId;
 use litellm_infra_http::{HttpClients, HttpConfig};
@@ -3426,6 +3426,136 @@ async fn entity_selected_by_an_external_method_needs_the_mcp_scope_too() {
         assert_eq!(via("cred-user").await, Err(AuthError::Forbidden));
         assert!(rig.inference("cred-user").await.is_ok());
         rig.stop().await;
+    })
+    .await;
+}
+
+fn granted(entity: Selected, grant: OAuthGrantId) -> GrantedMcp {
+    GrantedMcp {
+        selection: Selection {
+            method: AuthMethod::GatewayOAuth { grant },
+            entity,
+            scopes: BTreeSet::from([KeyScope::Mcp]),
+            scope_org: None,
+        },
+        client_id: Some("client-1".to_owned()),
+        upstream_credential: None,
+        consumed: HashSet::new(),
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_grant_for_a_key_carries_the_keys_standing_and_ends_with_the_key() {
+    bounded(async {
+        let fx = fixture("api_auth_granted_key").await;
+        let (inference_key, _) = scoped_key(&fx, "inf", &[KeyScope::Inference]).await;
+        let (key, secret) = scoped_key(&fx, "mcp", &[KeyScope::Mcp]).await;
+        let run = start(&fx, "api_auth_granted_key", AuthConfig::default()).await;
+        let api = ApiAuthenticator::new(run.authenticator());
+        let here = mcp_ctx();
+        let grant = OAuthGrantId::new(Ulid::new());
+
+        // The grant is admitted as the key itself: same identity, limits, network controls and
+        // admission settings as a call with the key's own secret, only the method differs.
+        let own = api
+            .authenticate_mcp(&gateway_only(&secret), &here)
+            .await
+            .unwrap();
+        let via_grant = api
+            .authenticate_granted_mcp(granted(Selected::Key(key), grant), &here)
+            .await
+            .unwrap();
+        let (a, b) = (&own.principal, &via_grant.principal);
+        assert_eq!(b.via, AuthMethod::GatewayOAuth { grant });
+        assert_eq!(
+            (a.key, a.org, a.team, a.user, a.project),
+            (b.key, b.org, b.team, b.user, b.project)
+        );
+        assert_eq!(
+            (&a.facts, &a.network, &a.key_admission, &a.scopes),
+            (&b.facts, &b.network, &b.key_admission, &b.scopes)
+        );
+        assert_eq!(via_grant.client_id.as_deref(), Some("client-1"));
+
+        // A key that holds no `mcp` scope cannot be reached through a grant either.
+        assert_eq!(
+            api.authenticate_granted_mcp(granted(Selected::Key(inference_key), grant), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Forbidden)
+        );
+
+        // Revoking the key ends the grant at once; the next request is refused.
+        sqlx::query!(
+            "UPDATE api_keys SET state = 'revoked' WHERE id = $1",
+            to_uuid(key.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            api.authenticate_granted_mcp(granted(Selected::Key(key), grant), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_grant_for_a_user_holds_only_the_mcp_scope_and_ends_with_the_user() {
+    bounded(async {
+        let fx = fixture("api_auth_granted_user").await;
+        let (owner, team) = (fx.owner, fx.team);
+        let run = start(&fx, "api_auth_granted_user", AuthConfig::default()).await;
+        let api = ApiAuthenticator::new(run.authenticator());
+        let here = mcp_ctx();
+        let grant = OAuthGrantId::new(Ulid::new());
+        let user = |team: TeamId| Selected::User {
+            user: owner,
+            team: Some(team),
+            email: None,
+        };
+
+        let admitted = api
+            .authenticate_granted_mcp(granted(user(team), grant), &here)
+            .await
+            .unwrap();
+        let principal = &admitted.principal;
+        assert_eq!(
+            (principal.key, principal.user, principal.team),
+            (None, Some(owner), team)
+        );
+        assert_eq!(principal.scopes, BTreeSet::from([KeyScope::Mcp]));
+        assert_eq!(principal.via, AuthMethod::GatewayOAuth { grant });
+
+        // A team the user is not a member of is not served from the grant's record alone.
+        assert_eq!(
+            api.authenticate_granted_mcp(granted(user(TeamId::new(Ulid::new())), grant), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+
+        // A disabled user is refused on the next request.
+        sqlx::query!(
+            "UPDATE users SET status = 'disabled' WHERE id = $1",
+            to_uuid(owner.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            api.authenticate_granted_mcp(granted(user(team), grant), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        run.stop().await;
     })
     .await;
 }

@@ -87,14 +87,38 @@ pub trait ApiAuthentication: Send + Sync {
         creds: &ApiCredentials,
         ctx: &RequestContext,
     ) -> impl Future<Output = Result<McpAuthenticated, AuthError>> + Send;
+
+    /// The principal of an MCP request whose gateway credential a grant already proved (a gateway
+    /// access token or a bridge envelope): the entity is loaded again, the key or the user must
+    /// still be usable, and the network controls and limits of that entity apply as they do to
+    /// its own credential. An implementation that serves no such credential refuses.
+    fn authenticate_granted_mcp(
+        &self,
+        _granted: GrantedMcp,
+        _ctx: &RequestContext,
+    ) -> impl Future<Output = Result<McpAuthenticated, AuthError>> + Send {
+        async { Err(AuthError::Unauthenticated) }
+    }
 }
 
 /// An authenticated MCP caller: who it is, the credential the caller meant for the upstream
 /// (OAuth delegation only) and the header names the authentication layer consumed as gateway
-/// credentials, the only source of what is never forwarded upstream.
+/// credentials, the only source of what is never forwarded upstream. `client_id` is the OAuth
+/// client of a gateway access token, the identity the client allowlist judges.
 #[derive(Debug, Clone)]
 pub struct McpAuthenticated {
     pub principal: Arc<Principal>,
+    pub upstream_credential: Option<SecretValue>,
+    pub consumed: HashSet<HeaderName>,
+    pub client_id: Option<String>,
+}
+
+/// An MCP caller a grant stands for: the selection the grant decides, the OAuth client it was
+/// issued to and what the request presented besides the gateway credential.
+#[derive(Debug, Clone)]
+pub struct GrantedMcp {
+    pub selection: Selection,
+    pub client_id: Option<String>,
     pub upstream_credential: Option<SecretValue>,
     pub consumed: HashSet<HeaderName>,
 }
@@ -478,6 +502,31 @@ impl<
             principal,
             upstream_credential: creds.upstream.clone(),
             consumed: creds.consumed.clone(),
+            client_id: None,
+        })
+    }
+
+    async fn authenticate_granted_mcp(
+        &self,
+        granted: GrantedMcp,
+        ctx: &RequestContext,
+    ) -> Result<McpAuthenticated, AuthError> {
+        let principal = self
+            .keys
+            .select_for(&granted.selection, KeyScope::Mcp)
+            .await?;
+        self.admit(
+            ctx,
+            Some(principal.org),
+            &principal.network,
+            &principal.subject.caller,
+        )
+        .await?;
+        Ok(McpAuthenticated {
+            principal,
+            upstream_credential: granted.upstream_credential,
+            consumed: granted.consumed,
+            client_id: granted.client_id,
         })
     }
 }
@@ -506,6 +555,14 @@ impl<A: ApiAuthentication> ApiAuthentication for Arc<A> {
         ctx: &RequestContext,
     ) -> impl Future<Output = Result<McpAuthenticated, AuthError>> + Send {
         (**self).authenticate_mcp(creds, ctx)
+    }
+
+    fn authenticate_granted_mcp(
+        &self,
+        granted: GrantedMcp,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<McpAuthenticated, AuthError>> + Send {
+        (**self).authenticate_granted_mcp(granted, ctx)
     }
 }
 

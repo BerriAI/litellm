@@ -103,7 +103,7 @@ impl RequestLogWriter {
                 first = rx.recv() => {
                     let Some(first) = first else { break };
                     batch.push(first);
-                    self.fill(&mut batch, &mut rx, &cfg).await;
+                    self.fill(&mut batch, &mut rx, &cfg, &shutdown).await;
                     self.write_batch(std::mem::take(&mut batch), &cfg, &mut health).await;
                 }
             }
@@ -111,13 +111,23 @@ impl RequestLogWriter {
         self.drain_on_shutdown(&mut rx, batch, &cfg, &mut health).await;
     }
 
-    /// Collects more records until the batch is full or its interval has passed.
-    async fn fill(&self, batch: &mut Vec<Queued>, rx: &mut impl RecordSource, cfg: &WriterConfig) {
+    /// Collects more records until the batch is full, its interval has passed or the shutdown
+    /// begins; the caller writes what was collected, so a batch in flight is never held back.
+    async fn fill(
+        &self,
+        batch: &mut Vec<Queued>,
+        rx: &mut impl RecordSource,
+        cfg: &WriterConfig,
+        shutdown: &CancellationToken,
+    ) {
         let deadline = Instant::now() + cfg.batch_interval;
         while batch.len() < cfg.batch_rows {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(next)) => batch.push(next),
-                Ok(None) | Err(_) => break,
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                next = tokio::time::timeout_at(deadline, rx.recv()) => match next {
+                    Ok(Some(next)) => batch.push(next),
+                    Ok(None) | Err(_) => break,
+                },
             }
         }
     }

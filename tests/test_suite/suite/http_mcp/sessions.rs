@@ -12,6 +12,7 @@ use litellm_infra_mcp::{
     OwnershipConfig, OwnershipLayer, spawn_listener,
 };
 use litellm_infra_redis::{KeySpace, RedisMcpEvents, RedisMcpSessions};
+use litellm_ports::mcp::SessionEndHook;
 use litellm_test_suite::redis::TestRedis;
 use serde_json::{Value, json};
 
@@ -20,13 +21,21 @@ use crate::infra_redis::limiter::connect;
 use crate::infra_redis::mcp::{TAG_KEY, cfg};
 
 async fn redis_rig(case: &str, per_owner: u32) -> (Rig, TestRedis) {
+    redis_rig_with(case, per_owner, None).await
+}
+
+async fn redis_rig_with(
+    case: &str,
+    per_owner: u32,
+    hook: Option<Arc<dyn SessionEndHook>>,
+) -> (Rig, TestRedis) {
     let t = TestRedis::new(case).unwrap();
     let client = connect(&t).await;
     let keys = KeySpace::new(t.prefix());
     let sessions = Arc::new(RedisMcpSessions::new(client.clone(), keys.clone(), cfg()));
     let events = Arc::new(RedisMcpEvents::new(client, keys, cfg(), TAG_KEY));
     let channel = InstanceChannel::new(InstanceId::new(ulid::Ulid::new()));
-    let manager = Arc::new(GatewaySessionManager::new(
+    let manager = GatewaySessionManager::new(
         sessions.clone(),
         events.clone(),
         channel.clone(),
@@ -38,7 +47,11 @@ async fn redis_rig(case: &str, per_owner: u32) -> (Rig, TestRedis) {
             epoch_check_interval: Duration::from_millis(200),
             caps: SessionCaps { per_owner },
         },
-    ));
+    );
+    let manager = Arc::new(match hook {
+        Some(hook) => manager.with_session_end(hook),
+        None => manager,
+    });
     let listener = spawn_listener(channel, events, manager.clone(), Duration::from_millis(200))
         .await
         .unwrap();
@@ -198,4 +211,38 @@ async fn session_cap_evicts_idle_sessions_and_answers_429_when_all_are_in_flight
     assert_eq!(released.status, StatusCode::OK);
     let text: &Value = &released.result()["content"][0]["text"];
     assert_eq!(text, "released");
+}
+
+/// Records the sessions it was told ended.
+#[derive(Default)]
+struct EndedSessions(std::sync::Mutex<Vec<String>>);
+
+impl SessionEndHook for EndedSessions {
+    fn session_ended<'a>(&'a self, session_id: &'a str) -> futures_util::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(session_id.to_owned());
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_session_end_hook_is_told_when_the_owner_ends_the_session() {
+    let ended = Arc::new(EndedSessions::default());
+    let hook: Arc<dyn SessionEndHook> = ended.clone();
+    let (rig, _redis) = redis_rig_with("http_mcp_session_end_hook", 100, Some(hook)).await;
+    let sid = open_session(&rig, "/mcp", "good-a").await;
+    assert!(
+        ended.0.lock().unwrap().is_empty(),
+        "an open session ends nothing"
+    );
+    let deleted = send(
+        &rig,
+        request("DELETE", "/mcp", Some("good-a"), &sid_headers(&sid), None),
+    )
+    .await;
+    assert!(deleted.status.is_success(), "{}", deleted.status);
+    assert_eq!(*ended.0.lock().unwrap(), [sid]);
 }

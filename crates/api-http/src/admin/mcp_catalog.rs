@@ -1,7 +1,6 @@
-//! `/admin/v1/access-groups`, `/admin/v1/mcp-grants`, `/admin/v1/mcp-permissions` and
-//! `/admin/v1/mcp-tool-prices` (design §8.10.7, §8.10.16; plan P7 Task 31): who reaches which MCP
-//! servers and what a tool call costs. The use cases decide who may do what; this module only
-//! reads bodies and shows rows.
+//! `/admin/v1/mcp-grants`, `/admin/v1/mcp-permissions` and `/admin/v1/mcp-tool-prices` (design
+//! §8.10.7, §8.10.16; plan P7 Task 31): who reaches which MCP servers and what a tool call costs.
+//! The use cases decide who may do what; this module only reads bodies and shows rows.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -11,10 +10,7 @@ use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::Response;
 use axum::routing::get;
 use http::StatusCode;
-use litellm_app::mcp::access::{
-    AccessGroupFlows, AccessGroupRow, CatalogAdminError, GrantFlows, GrantResource, GrantRow,
-    Grantee,
-};
+use litellm_app::mcp::access::{CatalogAdminError, GrantFlows, GrantResource, GrantRow, Grantee};
 use litellm_app::mcp::permissions::{
     PermissionFlows, StoredPermissions, SubjectRef, ToolPriceFlows, ToolPriceRow,
 };
@@ -52,33 +48,6 @@ impl From<CatalogAdminError> for AdminError {
             CatalogAdminError::Unavailable => AdminError::unavailable(),
         }
     }
-}
-
-pub fn access_groups_router<Au, S>(
-    auth: Au,
-    service: Arc<S>,
-    edge: crate::session::PublicEdge,
-) -> Router
-where
-    Au: AdminAuthority,
-    S: AccessGroupFlows,
-{
-    Router::new()
-        .route(
-            "/admin/v1/access-groups",
-            get(list_groups::<Au, S>).post(create_group::<Au, S>),
-        )
-        .route(
-            "/admin/v1/access-groups/{id}",
-            get(read_group::<Au, S>)
-                .put(replace_group::<Au, S>)
-                .delete(remove_group::<Au, S>),
-        )
-        .with_state(Group {
-            auth,
-            service,
-            edge,
-        })
 }
 
 pub fn grants_router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
@@ -148,124 +117,8 @@ where
         })
 }
 
-// ---------------------------------------------------------------------------------------------
-// Access groups
-// ---------------------------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateGroupBody {
-    #[serde(default)]
-    owner_org: Option<String>,
-    name: String,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    servers: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReplaceGroupBody {
-    #[serde(default)]
-    description: Option<String>,
-    servers: Vec<String>,
-}
-
 fn server_set(raw: &[String], field: &str) -> Result<BTreeSet<McpServerId>, AdminError> {
     raw.iter().map(|id| parsed(id, field)).collect()
-}
-
-fn group_json(row: &AccessGroupRow) -> Value {
-    json!({
-        "id": row.id.to_string(),
-        "owner_org": row.owner_org.map(|org| org.to_string()),
-        "name": row.name,
-        "description": row.description,
-        "servers": row.servers.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        "version": row.version,
-    })
-}
-
-async fn list_groups<Au: AdminAuthority, S: AccessGroupFlows>(
-    State(st): State<Group<Au, S>>,
-    caller: AdminCaller,
-    page: Page,
-    RawQuery(query): RawQuery,
-) -> Result<Response, AdminError> {
-    let owner: Option<OrgId> = query_param(&query, "org_id")?;
-    let rows = st.service.list(&caller.actor, owner).await?;
-    Ok(page.reply(rows, |row| row.id.to_string(), group_json))
-}
-
-async fn read_group<Au: AdminAuthority, S: AccessGroupFlows>(
-    State(st): State<Group<Au, S>>,
-    caller: AdminCaller,
-    Path(id): Path<String>,
-) -> Result<Response, AdminError> {
-    let id: AccessGroupId = path_id(&id)?;
-    Ok(ok(&group_json(&st.service.get(&caller.actor, id).await?)))
-}
-
-async fn create_group<Au: AdminAuthority, S: AccessGroupFlows>(
-    State(st): State<Group<Au, S>>,
-    caller: AdminCaller,
-    request: Request,
-) -> Result<Response, AdminError> {
-    let (parts, body) = request.into_parts();
-    let body: CreateGroupBody = json_body(&parts.headers, body).await?;
-    let owner = body
-        .owner_org
-        .as_deref()
-        .map(|raw| parsed::<OrgId>(raw, "owner_org"))
-        .transpose()?;
-    let id = st
-        .service
-        .create(
-            &caller.actor,
-            owner,
-            body.name,
-            body.description,
-            server_set(&body.servers, "servers")?,
-        )
-        .await?;
-    Ok(created(&group_json(
-        &st.service.get(&caller.actor, id).await?,
-    )))
-}
-
-async fn replace_group<Au: AdminAuthority, S: AccessGroupFlows>(
-    State(st): State<Group<Au, S>>,
-    caller: AdminCaller,
-    Path(id): Path<String>,
-    if_match: IfMatch,
-    request: Request,
-) -> Result<Response, AdminError> {
-    let id: AccessGroupId = path_id(&id)?;
-    let version = if_match.require()?;
-    let (parts, body) = request.into_parts();
-    let body: ReplaceGroupBody = json_body(&parts.headers, body).await?;
-    let row = st
-        .service
-        .replace(
-            &caller.actor,
-            id,
-            version,
-            body.description,
-            server_set(&body.servers, "servers")?,
-        )
-        .await?;
-    Ok(ok(&group_json(&row)))
-}
-
-async fn remove_group<Au: AdminAuthority, S: AccessGroupFlows>(
-    State(st): State<Group<Au, S>>,
-    caller: AdminCaller,
-    Path(id): Path<String>,
-) -> Result<Response, AdminError> {
-    let id: AccessGroupId = path_id(&id)?;
-    st.service.delete(&caller.actor, id).await?;
-    Ok(no_content())
 }
 
 // ---------------------------------------------------------------------------------------------

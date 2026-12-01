@@ -1,27 +1,22 @@
-//! Management of access groups and of the grants of MCP resources (design §8.10.7, plan P7
-//! Task 31). A group collects servers so one grant covers them; a grant gives an organization,
-//! team or project a server, a toolset or a group.
+//! Management of the grants of MCP resources (design §8.10.7, plan P7 Task 31): a grant gives an
+//! organization, team or project a server, a toolset or an access group (the groups themselves are
+//! managed with the tenancy objects).
 //!
 //! A global resource is the platform administrator's to grant; an organization's own resource
 //! can be granted only inside that organization, by its administrators.
 
-use std::collections::BTreeSet;
 use std::future::Future;
 
 use litellm_domain::authz::{Action, AdminResource};
-use litellm_domain::ids::{AccessGroupId, EventId, GrantId, McpServerId, OrgId};
+use litellm_domain::ids::{EventId, GrantId, OrgId};
 use litellm_ports::clock::IdGen;
 pub use litellm_ports::config::Grantee;
-use litellm_ports::mcp_catalog::{AccessGroupRepo, CatalogRepoError, GrantAdminRepo};
-pub use litellm_ports::mcp_catalog::{AccessGroupRow, GrantResource, GrantRow};
+use litellm_ports::mcp_catalog::{CatalogRepoError, GrantAdminRepo};
+pub use litellm_ports::mcp_catalog::{GrantResource, GrantRow};
 use litellm_ports::tenancy::Actor;
 
 use crate::admin::tenancy::audit_entry;
 use crate::platform::{acting_user, allowed};
-
-const MAX_NAME_LEN: usize = 128;
-const MAX_DESCRIPTION_LEN: usize = 2_000;
-const MAX_MEMBERS: usize = 10_000;
 
 /// Why a management request over the access resources failed. The kinds are shared by every
 /// resource of this family so the routes map them once.
@@ -71,177 +66,6 @@ impl From<CatalogRepoError> for CatalogAdminError {
                 CatalogAdminError::Unavailable
             }
         }
-    }
-}
-
-pub trait AccessGroupFlows: Send + Sync + 'static {
-    fn list(
-        &self,
-        actor: &Actor,
-        owner: Option<OrgId>,
-    ) -> impl Future<Output = Result<Vec<AccessGroupRow>, CatalogAdminError>> + Send;
-
-    fn get(
-        &self,
-        actor: &Actor,
-        id: AccessGroupId,
-    ) -> impl Future<Output = Result<AccessGroupRow, CatalogAdminError>> + Send;
-
-    fn create(
-        &self,
-        actor: &Actor,
-        owner: Option<OrgId>,
-        name: String,
-        description: Option<String>,
-        servers: BTreeSet<McpServerId>,
-    ) -> impl Future<Output = Result<AccessGroupId, CatalogAdminError>> + Send;
-
-    fn replace(
-        &self,
-        actor: &Actor,
-        id: AccessGroupId,
-        expected_version: u64,
-        description: Option<String>,
-        servers: BTreeSet<McpServerId>,
-    ) -> impl Future<Output = Result<AccessGroupRow, CatalogAdminError>> + Send;
-
-    fn delete(
-        &self,
-        actor: &Actor,
-        id: AccessGroupId,
-    ) -> impl Future<Output = Result<(), CatalogAdminError>> + Send;
-}
-
-pub struct AccessGroupService<R, G> {
-    repo: R,
-    ids: G,
-}
-
-impl<R: AccessGroupRepo, G: IdGen> AccessGroupService<R, G> {
-    pub fn new(repo: R, ids: G) -> AccessGroupService<R, G> {
-        AccessGroupService { repo, ids }
-    }
-
-    /// A group the actor may not read is as absent as one that does not exist.
-    async fn visible(
-        &self,
-        actor: &Actor,
-        id: AccessGroupId,
-    ) -> Result<AccessGroupRow, CatalogAdminError> {
-        let row = self
-            .repo
-            .get(id)
-            .await?
-            .ok_or(CatalogAdminError::NotFound)?;
-        allowed(
-            actor,
-            Action::Read(AdminResource::McpAccessGroups),
-            row.owner_org,
-        )
-        .then_some(row)
-        .ok_or(CatalogAdminError::NotFound)
-    }
-}
-
-fn check_group(
-    description: &Option<String>,
-    servers: &BTreeSet<McpServerId>,
-) -> Result<(), CatalogAdminError> {
-    let too_long = description
-        .as_deref()
-        .is_some_and(|text| text.len() > MAX_DESCRIPTION_LEN);
-    if too_long || servers.len() > MAX_MEMBERS {
-        return Err(CatalogAdminError::Invalid);
-    }
-    Ok(())
-}
-
-impl<R: AccessGroupRepo + 'static, G: IdGen + 'static> AccessGroupFlows
-    for AccessGroupService<R, G>
-{
-    async fn list(
-        &self,
-        actor: &Actor,
-        owner: Option<OrgId>,
-    ) -> Result<Vec<AccessGroupRow>, CatalogAdminError> {
-        if !allowed(actor, Action::Read(AdminResource::McpAccessGroups), owner) {
-            return Err(CatalogAdminError::Forbidden);
-        }
-        Ok(self.repo.list(owner).await?)
-    }
-
-    async fn get(
-        &self,
-        actor: &Actor,
-        id: AccessGroupId,
-    ) -> Result<AccessGroupRow, CatalogAdminError> {
-        self.visible(actor, id).await
-    }
-
-    async fn create(
-        &self,
-        actor: &Actor,
-        owner: Option<OrgId>,
-        name: String,
-        description: Option<String>,
-        servers: BTreeSet<McpServerId>,
-    ) -> Result<AccessGroupId, CatalogAdminError> {
-        if !allowed(actor, Action::Write(AdminResource::McpAccessGroups), owner) {
-            return Err(CatalogAdminError::Forbidden);
-        }
-        if name.trim().is_empty() || name.len() > MAX_NAME_LEN {
-            return Err(CatalogAdminError::Invalid);
-        }
-        check_group(&description, &servers)?;
-        let id = AccessGroupId::new(self.ids.ulid());
-        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
-        self.repo
-            .create(&audit, id, owner, &name, description.as_deref(), &servers)
-            .await?;
-        Ok(id)
-    }
-
-    async fn replace(
-        &self,
-        actor: &Actor,
-        id: AccessGroupId,
-        expected_version: u64,
-        description: Option<String>,
-        servers: BTreeSet<McpServerId>,
-    ) -> Result<AccessGroupRow, CatalogAdminError> {
-        let current = self.visible(actor, id).await?;
-        if !allowed(
-            actor,
-            Action::Write(AdminResource::McpAccessGroups),
-            current.owner_org,
-        ) {
-            return Err(CatalogAdminError::Forbidden);
-        }
-        check_group(&description, &servers)?;
-        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
-        Ok(self
-            .repo
-            .replace(
-                &audit,
-                id,
-                expected_version,
-                description.as_deref(),
-                &servers,
-            )
-            .await?)
-    }
-
-    async fn delete(&self, actor: &Actor, id: AccessGroupId) -> Result<(), CatalogAdminError> {
-        let current = self.visible(actor, id).await?;
-        if !allowed(
-            actor,
-            Action::Write(AdminResource::McpAccessGroups),
-            current.owner_org,
-        ) {
-            return Err(CatalogAdminError::Forbidden);
-        }
-        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
-        Ok(self.repo.delete(&audit, id).await?)
     }
 }
 

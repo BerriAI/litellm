@@ -51,7 +51,7 @@ use litellm_app::mcp::server_credentials::{CredentialServerSecrets, ServerCreden
 use litellm_app::mcp::server_ops::{
     ConnectorProbe, CredentialDraftTokens, ProbeLimits, ServerOps, ServerOpsConfig,
 };
-use litellm_app::mcp::session::{McpGateway, ToolSearchPresentation};
+use litellm_app::mcp::session::{McpAdmission, McpGateway, ToolSearchPresentation};
 use litellm_app::mcp::settings::SettingsService;
 use litellm_app::mcp::stdio_inputs::ServerStdioInputs;
 use litellm_app::mcp::stdio_specs::StdioSpecService;
@@ -98,7 +98,7 @@ use litellm_infra_redis::{
     RedisMcpEvents, RedisMcpSessions, RedisTokenLock,
 };
 use litellm_infra_secrets::{KeyRing, KeyRingSubkeys, Resolver};
-use litellm_ports::mcp::{LoginCaptureSink, LoginIdpKinds, UpstreamConnector};
+use litellm_ports::mcp::{LoginCaptureSink, LoginIdpKinds, SessionEndHook, UpstreamConnector};
 use litellm_ports::secrets::{SecretResolver, SubkeyPurpose, SubkeySource};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -566,7 +566,7 @@ pub(crate) async fn gateway(
     let Tasks { stop, set } = tasks;
     let clock: Arc<dyn litellm_ports::clock::Clock> = Arc::new(SystemClock);
     let ids: Arc<dyn litellm_ports::clock::IdGen> = Arc::new(UlidGen);
-    let stdio = stdio_connector(StdioParts {
+    let stdio_parts = stdio_connector(StdioParts {
         cfg,
         pools,
         snapshot,
@@ -576,6 +576,8 @@ pub(crate) async fn gateway(
         identity,
     })
     .await?;
+    let session_end = stdio_parts.as_ref().map(|(_, hook)| Arc::clone(hook));
+    let stdio = stdio_parts.map(|(connector, _)| connector);
     user_stack! {
         cfg: cfg, http: http, pools: pools, snapshot: snapshot, redis: redis, keys: keys,
         identity: identity, credentials: credentials, credential_service: credential_service,
@@ -630,7 +632,7 @@ pub(crate) async fn gateway(
         McpRepo::new(pools),
         authz_config(cfg),
     ));
-    let flows_gateway = Arc::new(McpGateway::new(
+    let flows_gateway = McpGateway::new(
         Arc::clone(&identity.api),
         authorizer,
         catalog,
@@ -638,7 +640,13 @@ pub(crate) async fn gateway(
         search,
         ToolSearchPresentation::default(),
         ContinuationSealer::new(Arc::clone(&subkeys)),
-    ));
+    );
+    let flows_gateway = Arc::new(
+        match gateway_admission(cfg, pools, resolver, identity).await? {
+            Some(admission) => flows_gateway.with_admission(admission),
+            None => flows_gateway,
+        },
+    );
 
     let tag_key = subkey_ring(
         &subkeys,
@@ -661,7 +669,7 @@ pub(crate) async fn gateway(
         tag_key,
     ));
     let channel = InstanceChannel::new(instance);
-    let manager = Arc::new(GatewaySessionManager::new(
+    let manager = GatewaySessionManager::new(
         Arc::clone(&sessions),
         Arc::clone(&events),
         Arc::clone(&channel),
@@ -675,7 +683,11 @@ pub(crate) async fn gateway(
                 per_owner: mcp.per_owner_session_cap,
             },
         },
-    ));
+    );
+    let manager = Arc::new(match session_end {
+        Some(hook) => manager.with_session_end(hook),
+        None => manager,
+    });
     let legacy = Arc::new(LegacySessions::default());
     let relay = Arc::new(RedisLegacyRelay::new(
         Arc::clone(&sessions),
@@ -895,7 +907,8 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
         credentials: &credentials,
         identity,
     })
-    .await?;
+    .await?
+    .map(|(connector, _)| connector);
     user_stack! {
         cfg: cfg, http: http, pools: pools, snapshot: snapshot, redis: redis, keys: keys,
         identity: identity, credentials: credentials, credential_service: credential_service,
@@ -1059,32 +1072,8 @@ where
         tracing::warn!("oauth_server_off: oauth.signing_keys is empty");
         return Ok(litellm_api_http::oauth::unconfigured_router());
     }
-    let entries: Vec<(String, litellm_domain::secret_ref::SecretRef)> = cfg
-        .oauth
-        .signing_keys
-        .iter()
-        .map(|key| (key.kid.clone(), key.secret_ref.clone()))
-        .collect();
-    let gateway_keys = Arc::new(
-        litellm_infra_identity::GatewayKeys::resolve(resolver.as_ref(), &entries)
-            .await
-            .map_err(|error| {
-                startup_failure("oauth_signing_keys_unavailable")(error.to_string())
-            })?,
-    );
-    let oauth_cfg = Arc::new(litellm_app::oauth::OAuthConfig::new(
-        public.clone(),
-        litellm_domain::oauth::redirect::RedirectPolicy {
-            gateway_origin: public,
-            trusted_https: cfg
-                .oauth
-                .trusted_redirect_origins
-                .iter()
-                .filter_map(|origin| litellm_domain::oauth::redirect::OriginPattern::parse(origin))
-                .collect(),
-            native_callbacks: cfg.oauth.native_callbacks.clone(),
-        },
-    ));
+    let gateway_keys = signing_keys(cfg, resolver).await?;
+    let oauth_cfg = oauth_config(cfg, public);
     let clock: Arc<dyn litellm_ports::clock::Clock> = Arc::new(SystemClock);
     let ids: Arc<dyn litellm_ports::clock::IdGen> = Arc::new(UlidGen);
     let flows = || Shared(Arc::new(RedisFlowStore::new(redis.clone(), keys.clone())));
@@ -1218,6 +1207,80 @@ where
     )))
 }
 
+/// The gateway's signing key ring of `oauth.signing_keys`; an entry that does not resolve refuses
+/// the whole ring.
+async fn signing_keys(
+    cfg: &BootstrapConfig,
+    resolver: &Arc<Resolver>,
+) -> Result<Arc<litellm_infra_identity::GatewayKeys>, StartupError> {
+    let entries: Vec<(String, litellm_domain::secret_ref::SecretRef)> = cfg
+        .oauth
+        .signing_keys
+        .iter()
+        .map(|key| (key.kid.clone(), key.secret_ref.clone()))
+        .collect();
+    litellm_infra_identity::GatewayKeys::resolve(resolver.as_ref(), &entries)
+        .await
+        .map(Arc::new)
+        .map_err(|error| startup_failure("oauth_signing_keys_unavailable")(error.to_string()))
+}
+
+/// The deployment settings of the authorization server over the external base.
+fn oauth_config(cfg: &BootstrapConfig, public: url::Url) -> Arc<litellm_app::oauth::OAuthConfig> {
+    Arc::new(litellm_app::oauth::OAuthConfig::new(
+        public.clone(),
+        litellm_domain::oauth::redirect::RedirectPolicy {
+            gateway_origin: public,
+            trusted_https: cfg
+                .oauth
+                .trusted_redirect_origins
+                .iter()
+                .filter_map(|origin| litellm_domain::oauth::redirect::OriginPattern::parse(origin))
+                .collect(),
+            native_callbacks: cfg.oauth.native_callbacks.clone(),
+        },
+    ))
+}
+
+/// Admission of the gateway's own access tokens and bridge envelopes at the MCP routes. `None`
+/// where the authorization server is off (no external base or no signing keys): such a gateway
+/// issues neither, so the MCP routes take the ordinary credentials only.
+async fn gateway_admission(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    resolver: &Arc<Resolver>,
+    identity: &Identity,
+) -> Result<Option<Arc<dyn McpAdmission>>, StartupError> {
+    let Some(public) = cfg.server.public_base_url().cloned() else {
+        return Ok(None);
+    };
+    if cfg.oauth.signing_keys.is_empty() {
+        return Ok(None);
+    }
+    let keys = signing_keys(cfg, resolver).await?;
+    let oauth_cfg = oauth_config(cfg, public);
+    let clock: Arc<dyn litellm_ports::clock::Clock> = Arc::new(SystemClock);
+    let subkeys: Arc<dyn SubkeySource> = identity.subkeys();
+    let envelopes = Arc::new(litellm_app::oauth::envelope::BridgeEnvelopes::new(
+        Arc::clone(&keys) as Arc<dyn litellm_ports::oauth::EnvelopeJws>,
+        litellm_app::oauth::SharedKeys(subkeys),
+        Arc::clone(&clock),
+        Arc::clone(&oauth_cfg),
+    ));
+    Ok(Some(Arc::new(
+        litellm_app::oauth::grants::GatewayAdmission::new(
+            litellm_infra_postgres::oauth::PgGrants::new(pools),
+            Arc::new(litellm_infra_identity::GatewayTokenVerifier::new(
+                keys,
+                oauth_cfg.issuer(),
+            )),
+            envelopes,
+            clock,
+            oauth_cfg,
+        ),
+    )))
+}
+
 /// What the exchange grants are assembled from.
 struct ExchangeParts<'a, C, G> {
     cfg: &'a BootstrapConfig,
@@ -1320,7 +1383,7 @@ struct StdioParts<'a> {
 /// `[sandbox_client]`: a stdio server is then unavailable and the gateway starts nothing itself.
 async fn stdio_connector(
     parts: StdioParts<'_>,
-) -> Result<Option<Arc<dyn UpstreamConnector>>, StartupError> {
+) -> Result<Option<(Arc<dyn UpstreamConnector>, Arc<dyn SessionEndHook>)>, StartupError> {
     let StdioParts {
         cfg,
         pools,
@@ -1353,7 +1416,7 @@ async fn stdio_connector(
         snapshot.clone(),
     ));
     tracing::info!("stdio_runner_configured");
-    Ok(Some(Arc::new(StdioUpstreamConnector::new(
+    let connector = Arc::new(StdioUpstreamConnector::new(
         Arc::new(runner),
         inputs,
         StdioConnectorConfig {
@@ -1362,5 +1425,7 @@ async fn stdio_connector(
             max_pooled: cfg.sandbox_client.max_pooled(),
             idle_ttl: cfg.sandbox_client.idle_ttl(),
         },
-    ))))
+    ));
+    let session_end: Arc<dyn SessionEndHook> = connector.clone();
+    Ok(Some((connector, session_end)))
 }

@@ -9,12 +9,14 @@ use litellm_domain::ids::{AccessGroupId, GrantId, ModelGroupId, OrgId, ProjectId
 use litellm_ports::config::Grantee;
 use litellm_ports::tenancy::{
     AccessGroupMember, AccessGroupRow, AuditEntry, ConflictKind, GrantAdminRepo, GrantFilter,
-    GrantRow, TenancyError,
+    GrantRow, MemberSet, TenancyError,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::admin_tenancy::{check_violation, expected, nonneg, scope_arrays, stale_or_missing, version_of};
+use crate::admin_tenancy::{
+    check_violation, expected, nonneg, scope_arrays, stale_or_missing, version_of,
+};
 use crate::ids::{from_uuid, to_uuid};
 use crate::pools::PgPools;
 use crate::tenancy::{
@@ -228,7 +230,13 @@ impl GrantAdminRepo for PgGrantAdminRepo {
         .await
         .map_err(persistence)?
         .ok_or(TenancyError::NotFound)?;
-        group_row(to_uuid(id.ulid()), r.owner_org, r.name, r.description, r.version)
+        group_row(
+            to_uuid(id.ulid()),
+            r.owner_org,
+            r.name,
+            r.description,
+            r.version,
+        )
     }
 
     async fn list_access_groups(
@@ -388,16 +396,15 @@ impl GrantAdminRepo for PgGrantAdminRepo {
             .collect())
     }
 
-    async fn set_model_group_members(
+    async fn set_members(
         &self,
         audit: &AuditEntry,
         id: AccessGroupId,
         expected_version: u64,
-        model_groups: &[ModelGroupId],
+        members: &MemberSet,
     ) -> Result<u64, TenancyError> {
         let version = expected(expected_version)?;
         let raw = to_uuid(id.ulid());
-        let members: Vec<Uuid> = model_groups.iter().map(|m| to_uuid(m.ulid())).collect();
         let mut tx = self.pool.begin().await.map_err(persistence)?;
         let updated = sqlx::query!(
             r#"UPDATE access_groups SET version = version + 1, updated_at = now()
@@ -420,23 +427,45 @@ impl GrantAdminRepo for PgGrantAdminRepo {
             .is_some();
             return Err(stale_or_missing(exists, expected_version));
         };
-        sqlx::query!(
-            "DELETE FROM access_group_members WHERE access_group_id = $1 AND model_group_id IS NOT NULL",
-            raw
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(persistence)?;
-        // The member row ids are not read anywhere; the database makes them.
-        sqlx::query!(
-            "INSERT INTO access_group_members (id, access_group_id, model_group_id)
-             SELECT gen_random_uuid(), $1, m FROM unnest($2::uuid[]) AS m",
-            raw,
-            &members
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(write_error)?;
+        if let Some(model_groups) = &members.model_groups {
+            let wanted: Vec<Uuid> = model_groups.iter().map(|m| to_uuid(m.ulid())).collect();
+            sqlx::query!(
+                "DELETE FROM access_group_members WHERE access_group_id = $1 AND model_group_id IS NOT NULL",
+                raw
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(persistence)?;
+            // The member row ids are not read anywhere; the database makes them.
+            sqlx::query!(
+                "INSERT INTO access_group_members (id, access_group_id, model_group_id)
+                 SELECT gen_random_uuid(), $1, m FROM unnest($2::uuid[]) AS m",
+                raw,
+                &wanted
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(write_error)?;
+        }
+        if let Some(servers) = &members.mcp_servers {
+            let wanted: Vec<Uuid> = servers.iter().map(|s| to_uuid(s.ulid())).collect();
+            sqlx::query!(
+                "DELETE FROM access_group_members WHERE access_group_id = $1 AND mcp_server_id IS NOT NULL",
+                raw
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(persistence)?;
+            sqlx::query!(
+                "INSERT INTO access_group_members (id, access_group_id, mcp_server_id)
+                 SELECT gen_random_uuid(), $1, s FROM unnest($2::uuid[]) AS s",
+                raw,
+                &wanted
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(write_error)?;
+        }
         let (owner, orgs) = owner_orgs(row.owner_org);
         record(
             &mut tx,
@@ -453,6 +482,30 @@ impl GrantAdminRepo for PgGrantAdminRepo {
         bump_owner(&mut tx, owner, &orgs).await?;
         commit(tx).await?;
         version_of(row.version)
+    }
+
+    async fn mcp_server_owners(
+        &self,
+        ids: &[litellm_domain::ids::McpServerId],
+    ) -> Result<Vec<(litellm_domain::ids::McpServerId, Option<OrgId>)>, TenancyError> {
+        let raw: Vec<Uuid> = ids.iter().map(|s| to_uuid(s.ulid())).collect();
+        let rows = sqlx::query!(
+            "SELECT id, owner_org FROM mcp_servers
+              WHERE id = ANY($1) AND deleted_at IS NULL AND approval_status = 'active'",
+            &raw
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    litellm_domain::ids::McpServerId::new(from_uuid(r.id)),
+                    r.owner_org.map(org_id),
+                )
+            })
+            .collect())
     }
 
     async fn model_group_owners(

@@ -288,13 +288,15 @@ impl UserTeams for Teams {
 pub struct Resources;
 
 impl ResourceDirectory for Resources {
-    fn exists(&self, scope: &RouteScope) -> bool {
-        matches!(scope, RouteScope::Aggregate | RouteScope::Proxy)
-            || matches!(scope, RouteScope::Server(name) if name == "files")
+    /// `ops` is a server of the organization the teams belong to: nobody without a team sees it.
+    fn exists(&self, scope: &RouteScope, teams: &[TeamId]) -> bool {
+        self.public(scope)
+            || (matches!(scope, RouteScope::Server(name) if name == "ops") && !teams.is_empty())
     }
 
     fn public(&self, scope: &RouteScope) -> bool {
-        self.exists(scope)
+        matches!(scope, RouteScope::Aggregate | RouteScope::Proxy)
+            || matches!(scope, RouteScope::Server(name) if name == "files")
     }
 
     fn auth(&self, _: &RouteScope) -> ResourceAuth {

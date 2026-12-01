@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::ids::{ApiKeyId, IdentityProviderId, OAuthGrantId, OrgId, ProjectId, TeamId, UserId};
+use crate::ids::{
+    ApiKeyId, IdentityProviderId, McpServerId, OAuthGrantId, OrgId, ProjectId, TeamId, UserId,
+};
 use crate::oauth::scope::OAuthScope;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -106,6 +108,11 @@ pub enum AuthMethod {
     GatewayOAuth {
         grant: OAuthGrantId,
     },
+    /// A bridge envelope of one `OAuthDelegate` server (§8.10.12): the envelope proves which user
+    /// authorized the upstream, and it is only good for that server.
+    BridgeEnvelope {
+        server: McpServerId,
+    },
     /// The gateway acting for itself (§8.23: a classifier, an embedding, a maintenance call). It
     /// is built only by gateway code and is never read from a credential, a header, a token or the
     /// configuration; the external authentication paths refuse a selection that names it.
@@ -158,7 +165,6 @@ pub enum AdminResource {
     McpOpenapiSpecs,
     McpStdioSpecs,
     McpToolsets,
-    McpAccessGroups,
     McpGrants,
     McpSubmissions,
     McpSessions,
@@ -665,7 +671,6 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::Guardrails
         | AdminResource::McpOpenapiSpecs
         | AdminResource::McpToolsets
-        | AdminResource::McpAccessGroups
         | AdminResource::McpGrants
         | AdminResource::McpSubmissions
         | AdminResource::McpSessions

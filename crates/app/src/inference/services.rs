@@ -498,20 +498,22 @@ impl<C: CallCache> CallCache for BoundedCache<C> {
     }
 }
 
-/// The capabilities every principal holds, from the platform's table until RBAC supplies them
-/// per key and team (§6.2): a capability the table lacks is refused (fail closed).
+/// The capabilities of a principal (§6.2, design §8.12): the platform table (`[inference]
+/// capabilities`) is the base every principal holds. Capabilities per key and per team enter through
+/// `domain::permissions::effective_capabilities` once their storage is decided (plan OD-17); until
+/// then a capability the table lacks is refused (fail closed).
 #[derive(Debug, Clone, Default)]
-pub struct PlatformCapabilities {
+pub struct RbacCapabilities {
     granted: BTreeSet<Capability>,
 }
 
-impl PlatformCapabilities {
-    pub fn new(granted: BTreeSet<Capability>) -> PlatformCapabilities {
-        PlatformCapabilities { granted }
+impl RbacCapabilities {
+    pub fn new(granted: BTreeSet<Capability>) -> RbacCapabilities {
+        RbacCapabilities { granted }
     }
 }
 
-impl CapabilitySource for PlatformCapabilities {
+impl CapabilitySource for RbacCapabilities {
     fn capabilities(&self, _: &Principal) -> BTreeSet<Capability> {
         self.granted.clone()
     }

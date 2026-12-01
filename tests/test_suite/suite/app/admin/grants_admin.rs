@@ -1,11 +1,11 @@
 //! Grants and access groups (plan P10 Task 10) over real PostgreSQL.
 
 use litellm_domain::authz::{Role, RoleScope};
-use litellm_domain::ids::{ModelGroupId, OrgId};
+use litellm_domain::ids::{McpServerId, ModelGroupId, OrgId};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::config::Grantee;
 use litellm_ports::tenancy::{
-    ConflictKind, GrantFilter, NewGrant, TenancyError,
+    ConflictKind, GrantFilter, MemberSet, NewGrant, TenancyError,
 };
 use ulid::Ulid;
 
@@ -182,13 +182,13 @@ async fn member_rules_for_global_and_private_groups() {
     let version = rig.grants.get_access_group(&rig.root, platform_group).await.unwrap().version;
     assert!(matches!(
         rig.grants
-            .set_model_group_members(&rig.root, platform_group, version, vec![global_a, private_a])
+            .set_members(&rig.root, platform_group, version, MemberSet { model_groups: Some(vec![global_a, private_a]), ..MemberSet::default() })
             .await,
         Err(TenancyError::Validation(_))
     ));
     let version = rig
         .grants
-        .set_model_group_members(&rig.root, platform_group, version, vec![global_a, global_b, global_a])
+        .set_members(&rig.root, platform_group, version, MemberSet { model_groups: Some(vec![global_a, global_b, global_a]), ..MemberSet::default() })
         .await
         .unwrap();
     let members = rig.grants.access_group_members(&rig.root, platform_group).await.unwrap();
@@ -208,13 +208,13 @@ async fn member_rules_for_global_and_private_groups() {
     let v = rig.grants.get_access_group(&boss, group).await.unwrap().version;
     assert!(matches!(
         rig.grants
-            .set_model_group_members(&boss, group, v, vec![private_b])
+            .set_members(&boss, group, v, MemberSet { model_groups: Some(vec![private_b]), ..MemberSet::default() })
             .await,
         Err(TenancyError::Validation(_))
     ));
     assert!(matches!(
         rig.grants
-            .set_model_group_members(&boss, group, v, vec![global_a])
+            .set_members(&boss, group, v, MemberSet { model_groups: Some(vec![global_a]), ..MemberSet::default() })
             .await,
         Err(TenancyError::Validation(_))
     ), "a global group not granted to the organization");
@@ -230,21 +230,21 @@ async fn member_rules_for_global_and_private_groups() {
         .unwrap();
     let v = rig
         .grants
-        .set_model_group_members(&boss, group, v, vec![global_a, private_a])
+        .set_members(&boss, group, v, MemberSet { model_groups: Some(vec![global_a, private_a]), ..MemberSet::default() })
         .await
         .unwrap();
     assert_eq!(rig.grants.access_group_members(&boss, group).await.unwrap().len(), 2);
     // The organization administrator cannot change the global group.
     assert_eq!(
         rig.grants
-            .set_model_group_members(&boss, platform_group, 2, vec![global_a])
+            .set_members(&boss, platform_group, 2, MemberSet { model_groups: Some(vec![global_a]), ..MemberSet::default() })
             .await,
         Err(TenancyError::Forbidden)
     );
     // A stale version conflicts.
     assert!(matches!(
         rig.grants
-            .set_model_group_members(&boss, group, v + 7, vec![private_a])
+            .set_members(&boss, group, v + 7, MemberSet { model_groups: Some(vec![private_a]), ..MemberSet::default() })
             .await,
         Err(TenancyError::Conflict(_))
     ));
@@ -294,4 +294,158 @@ async fn access_group_referenced_by_a_grant_cannot_be_deleted() {
         .await
         .unwrap();
     rig.grants.delete_access_group(&rig.root, group).await.unwrap();
+}
+
+async fn mcp_server(rig: &Rig, owner: Option<OrgId>, name: &str, status: &str) -> McpServerId {
+    let id = McpServerId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO mcp_servers (id, owner_org, name, transport, url, auth, approval_status)
+         VALUES ($1, $2, $3, 'http', 'https://mcp.example.test', '{}', $4)",
+        to_uuid(id.ulid()),
+        owner.map(|o| to_uuid(o.ulid())),
+        name,
+        status
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn org_revision(rig: &Rig, org: OrgId) -> i64 {
+    sqlx::query_scalar!(
+        "SELECT revision FROM config_revision WHERE org_id = $1",
+        to_uuid(org.ulid())
+    )
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap()
+}
+
+fn servers(list: Vec<McpServerId>) -> MemberSet {
+    MemberSet {
+        mcp_servers: Some(list),
+        ..MemberSet::default()
+    }
+}
+
+#[tokio::test]
+async fn mcp_server_members_follow_the_owner_scope_and_the_approval_of_the_server() {
+    let rig = rig("access_groups_mcp_members").await;
+    let global = mcp_server(&rig, None, "global_srv", "active").await;
+    let own = mcp_server(&rig, Some(rig.org_a), "own_srv", "active").await;
+    let foreign = mcp_server(&rig, Some(rig.org_b), "foreign_srv", "active").await;
+    let pending = mcp_server(&rig, Some(rig.org_a), "pending_srv", "pending_review").await;
+    let missing = McpServerId::new(Ulid::new());
+    // A global group holds global servers only.
+    let platform_group = rig
+        .grants
+        .create_access_group(&rig.root, None, "all-servers".into(), None)
+        .await
+        .unwrap();
+    let v = rig.grants.get_access_group(&rig.root, platform_group).await.unwrap().version;
+    for refused in [vec![global, own], vec![missing]] {
+        assert!(matches!(
+            rig.grants
+                .set_members(&rig.root, platform_group, v, servers(refused))
+                .await,
+            Err(TenancyError::Validation(_))
+        ));
+    }
+    let v = rig
+        .grants
+        .set_members(&rig.root, platform_group, v, servers(vec![global, global]))
+        .await
+        .unwrap();
+    assert_eq!(v, 2);
+    let members = rig.grants.access_group_members(&rig.root, platform_group).await.unwrap();
+    assert_eq!(members.len(), 1, "a duplicate is one member");
+    assert_eq!(members[0].mcp_server, Some(global));
+    // An organization's group holds global servers and its own, live and approved.
+    let boss = actor(
+        rig.member("a@example.test", Role::OrgAdmin, rig.org_a, None).await,
+        Role::OrgAdmin,
+        RoleScope::Org(rig.org_a),
+    );
+    let group = rig
+        .grants
+        .create_access_group(&boss, Some(rig.org_a), "team-a-servers".into(), None)
+        .await
+        .unwrap();
+    let v = rig.grants.get_access_group(&boss, group).await.unwrap().version;
+    for refused in [vec![foreign], vec![pending]] {
+        assert!(matches!(
+            rig.grants.set_members(&boss, group, v, servers(refused)).await,
+            Err(TenancyError::Validation(_))
+        ));
+    }
+    let before = org_revision(&rig, rig.org_a).await;
+    let v = rig
+        .grants
+        .set_members(&boss, group, v, servers(vec![global, own]))
+        .await
+        .unwrap();
+    assert_eq!(rig.grants.access_group_members(&boss, group).await.unwrap().len(), 2);
+    assert!(
+        org_revision(&rig, rig.org_a).await > before,
+        "the write publishes a new snapshot of the organization"
+    );
+    // The organization administrator cannot change the global group; a stale version conflicts.
+    assert_eq!(
+        rig.grants
+            .set_members(&boss, platform_group, 2, servers(vec![global]))
+            .await,
+        Err(TenancyError::Forbidden)
+    );
+    assert!(matches!(
+        rig.grants.set_members(&boss, group, v + 7, servers(vec![own])).await,
+        Err(TenancyError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn setting_one_kind_of_member_leaves_the_other_kinds() {
+    let rig = rig("access_groups_mixed_members").await;
+    let model = model_group(&rig, None, "mixed-model").await;
+    let server = mcp_server(&rig, None, "mixed_srv", "active").await;
+    let group = rig
+        .grants
+        .create_access_group(&rig.root, None, "mixed".into(), None)
+        .await
+        .unwrap();
+    let v = rig.grants.get_access_group(&rig.root, group).await.unwrap().version;
+    let v = rig
+        .grants
+        .set_members(
+            &rig.root,
+            group,
+            v,
+            MemberSet {
+                model_groups: Some(vec![model]),
+                mcp_servers: Some(vec![server]),
+            },
+        )
+        .await
+        .unwrap();
+    let v = rig
+        .grants
+        .set_members(&rig.root, group, v, servers(vec![]))
+        .await
+        .unwrap();
+    let members = rig.grants.access_group_members(&rig.root, group).await.unwrap();
+    assert_eq!(members.len(), 1, "emptying the servers kept the model group");
+    assert_eq!(members[0].model_group, Some(model));
+    rig.grants
+        .set_members(
+            &rig.root,
+            group,
+            v,
+            MemberSet {
+                model_groups: Some(vec![]),
+                mcp_servers: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(rig.grants.access_group_members(&rig.root, group).await.unwrap().is_empty());
 }

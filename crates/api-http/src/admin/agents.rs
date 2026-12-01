@@ -95,6 +95,7 @@ impl From<AgentError> for AdminError {
                 "an agent of this owner already uses the name",
             ),
             AgentError::VersionConflict => AdminError::version_conflict(),
+            AgentError::KekRotating => AdminError::kek_rotating(),
             AgentError::IdempotencyMismatch => AdminError::idempotency_mismatch(),
             AgentError::NotGlobal => AdminError::new(
                 StatusCode::CONFLICT,
