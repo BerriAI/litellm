@@ -16,7 +16,6 @@ use axum::Router;
 use litellm_api_http::inbound::BodyLimitExemption;
 use litellm_api_http::realtime::RealtimeEdge;
 use litellm_api_http::{files, jobs, media, passthrough, resources};
-use litellm_app::SystemClock;
 use litellm_app::billing::ExpiredOpHook;
 use litellm_app::billing::recovery_background::{BackgroundRecovery, CancelSweeper};
 use litellm_app::config::SnapshotHandle;
@@ -43,6 +42,7 @@ use litellm_app::passthrough::{
     PassthroughParts, PassthroughService, PassthroughSockets, RouteTable, SocketConfig,
     SocketParts,
 };
+use litellm_app::pricing::versions::StoredPriceBook;
 use litellm_app::resources::files::{FilesConfig, FilesEndpoint, FilesService};
 use litellm_app::resources::misc::{self, MiscConfig, UpstreamAccess};
 use litellm_app::resources::storage_meter::{
@@ -59,6 +59,7 @@ use litellm_app::responses::cleanup::{DEFAULT_CLEANUP_BATCH, ResponsesCleanup};
 use litellm_app::secrets::shred::DekCryptoShred;
 use litellm_app::session::{AuditSink, SessionConfig};
 use litellm_app::uploads::BodyLimits;
+use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::price::{Adjustments, Price, Prices, When};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
@@ -74,9 +75,11 @@ use litellm_infra_http::passthrough_socket::HttpPassthroughSocket;
 use litellm_infra_http::{
     ClientTimeouts, HttpClients, HttpDocumentFetcher, HttpError, SystemResolver,
 };
+use litellm_infra_postgres::admin_pricing::PgPricingAdminRepo;
 use litellm_infra_postgres::async_jobs::PgAsyncJobRepo;
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::integrations::PgOpsAlertWriter;
 use litellm_infra_postgres::passthrough::PgPassthroughRepo;
 use litellm_infra_postgres::pools::PgPools;
@@ -507,6 +510,10 @@ where
         Arc::clone(&assistants_endpoint),
         Arc::clone(&svc.resources),
         svc.snapshot.clone(),
+        Arc::new(StoredPriceBook::new(
+            PgCatalogStore::new(pools, Arc::new(UlidGen)),
+            PgPricingAdminRepo::new(pools),
+        )),
         Arc::clone(&clock),
     ));
     let interactions = Arc::new(InteractionsService::new(

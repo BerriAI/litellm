@@ -29,6 +29,17 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// This snapshot with the prices of another price version (§8.8): everything that is not a price
+    /// (deployments, groups, grants) stays current.
+    pub(crate) fn with_prices(&self, prices: &super::VersionedPrices) -> Snapshot {
+        Snapshot {
+            catalog: Some(Arc::clone(&prices.catalog)),
+            org_catalogs: prices.org_catalogs.clone(),
+            cost_adjustments: Arc::clone(&prices.cost_adjustments),
+            ..self.clone()
+        }
+    }
+
     /// The catalog that prices a deployment of `owner`: the organization's own when it holds price
     /// overrides, the active catalog otherwise. A gateway-wide deployment never sees an
     /// organization's entries.

@@ -59,6 +59,7 @@ use crate::error::AppError;
 use crate::inference::{
     DONE_FRAME, RunShown, RunStart, post_commit_error_frames, reject_interaction_pointers,
 };
+use crate::pricing::versions::PriceBook;
 use crate::resources::files::{base_url, gateway_fault, view_of};
 use crate::resources::misc::{ASSISTANT, EVAL, EVAL_RUN, THREAD, references, rewritten};
 use crate::resources::{ManagedResourceService, ResourceRefSet};
@@ -990,6 +991,7 @@ pub struct AssistantsRunsService {
     endpoint: Arc<AssistantsRunsEndpoint>,
     resources: Arc<ManagedResourceService>,
     snapshot: SnapshotHandle,
+    prices: Arc<dyn PriceBook>,
     clock: Arc<dyn Clock>,
 }
 
@@ -999,6 +1001,7 @@ impl AssistantsRunsService {
         endpoint: Arc<AssistantsRunsEndpoint>,
         resources: Arc<ManagedResourceService>,
         snapshot: SnapshotHandle,
+        prices: Arc<dyn PriceBook>,
         clock: Arc<dyn Clock>,
     ) -> AssistantsRunsService {
         AssistantsRunsService {
@@ -1006,6 +1009,7 @@ impl AssistantsRunsService {
             endpoint,
             resources,
             snapshot,
+            prices,
             clock,
         }
     }
@@ -1216,17 +1220,26 @@ impl AssistantsRunsService {
             .to_provider(thread_raw)
             .map_err(|_| AppError::NotFound)?
             .clone();
-        let version = current_price_version(&snapshot)?;
+        // A later phase of the run is bounded under the run operation's own price version and
+        // anchor, the ones its settlement resolves at, never the current ones (§8.8). A version
+        // that cannot be had refuses the phase and leaves the operation open for its poller.
+        let version = row.price_version.ok_or_else(version_unavailable)?;
+        let priced = self
+            .prices
+            .at(&snapshot, version)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, run = %run_raw, "the price version of a run could not be loaded");
+                version_unavailable()
+            })?;
         let max_completion = open
             .metadata
             .get("max_completion_tokens")
             .and_then(Value::as_u64);
         let (phase, _, _) = self.bound(
-            &snapshot,
+            &priced,
             &open.deployment,
             max_completion,
-            // A later phase of the run is bounded under the run operation's own anchor, the one its
-            // settlement resolves at, never at the time of this call (§8.8).
             (version, row.priced_at.unwrap_or(row.created_at)),
         );
         Ok(Waiting {
@@ -1407,6 +1420,17 @@ impl AssistantsRunsService {
 }
 
 /// The run that waits for tool outputs and what its answer is sent with.
+/// A later phase of an operation whose recorded price version cannot be had is refused, fail
+/// closed: the current prices are never a substitute (§8.8).
+fn version_unavailable() -> AppError {
+    AppError::Admission(crate::admission::AdmissionFailure::Unboundable(
+        Unboundable {
+            unit: "cost",
+            reason: "price_version_unavailable",
+        },
+    ))
+}
+
 struct Waiting {
     row: AsyncJobRow,
     open: super::async_jobs::OpenJob,
