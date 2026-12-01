@@ -1,0 +1,308 @@
+//! The request log jobs over real PostgreSQL (plan P10 Task 32; design §8.16, §8.26.4, §8.26.5).
+
+use std::time::Duration;
+
+use jiff::{SignedDuration, Timestamp};
+use litellm_app::UlidGen;
+use litellm_app::jobs::Job;
+use litellm_app::request_log::jobs::{
+    RequestLogErasure, RequestLogPartitions, RequestLogRetention, RequestLogRetentionJob,
+    RequestLogShortRetention,
+};
+use litellm_domain::ids::{InstanceId, OrgId, UserId};
+use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::jobs::PgJobLock;
+use litellm_infra_postgres::partitions::PgPartitionMaintenance;
+use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_infra_postgres::request_log::PgRequestLogMaintenance;
+use litellm_ports::clock::Clock;
+use litellm_ports::jobs::{JobLock, LeaderLease};
+use litellm_test_suite::pg::{TestDb, test_pool_sizes};
+use litellm_util::secret::SecretValue;
+use sqlx::PgPool;
+use ulid::Ulid;
+
+struct Now;
+impl Clock for Now {
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
+    }
+}
+
+struct Rig {
+    _db: TestDb,
+    pool: PgPool,
+    pools: PgPools,
+    lock: PgJobLock,
+}
+
+async fn rig(case: &str) -> Rig {
+    let db = TestDb::fresh(case).unwrap();
+    let pool = db.pool().await.unwrap();
+    let pools = PgPools::connect(&PoolsConfig {
+        url: SecretValue::new(db.url()),
+        read_replica_url: None,
+        sizes: test_pool_sizes(),
+        acquire_timeout: Duration::from_secs(5),
+        analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
+        application_name: "litellm-test-request-log-jobs".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    })
+    .await
+    .unwrap();
+    let lock = PgJobLock::connect(
+        &SecretValue::new(db.url()),
+        InstanceId::new(Ulid::new()),
+        &pools,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    Rig { _db: db, pool, pools, lock }
+}
+
+async fn lease(rig: &Rig, job: &impl Job) -> LeaderLease {
+    rig.lock.try_acquire(Job::name(job)).await.unwrap().unwrap()
+}
+
+async fn log_row(pool: &PgPool, org: Option<OrgId>, user: Option<UserId>, days_ago: i64, body: bool) -> String {
+    let id = format!("req_{}", Ulid::new());
+    let at = Timestamp::now()
+        .checked_sub(SignedDuration::from_hours(24 * days_ago))
+        .unwrap()
+        .as_microsecond();
+    sqlx::query!(
+        r#"INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome, org_id, user_id,
+                                     client_ip, user_agent, body_stored)
+           VALUES ($1, timestamptz 'epoch' + $2::bigint * interval '1 microsecond', 'inference', 'chat', 'success',
+                   $3, $4, '10.0.0.9'::inet, 'ua', $5)"#,
+        id,
+        at,
+        org.map(|o| to_uuid(o.ulid())),
+        user.map(|u| to_uuid(u.ulid())),
+        body
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    if body {
+        sqlx::query!(
+            r#"INSERT INTO request_log_bodies (started_at, request_id, team_id, dek_id, truncated)
+               VALUES (timestamptz 'epoch' + $2::bigint * interval '1 microsecond', $1, $3, 'team', false)"#,
+            id,
+            at,
+            to_uuid(Ulid::new())
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    id
+}
+
+async fn org(pool: &PgPool, name: &str, retention_days: Option<i32>) -> OrgId {
+    let id = OrgId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO organizations (id, name, request_log_retention_days) VALUES ($1, $2, $3)",
+        to_uuid(id.ulid()),
+        name,
+        retention_days
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn count(pool: &PgPool, org: OrgId) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM request_logs WHERE org_id = $1"#,
+        to_uuid(org.ulid())
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn partitions_ensure_creates_7_days_and_3_months_idempotently() {
+    let r = rig("rl_jobs_partitions").await;
+    let job = RequestLogPartitions {
+        repo: PgPartitionMaintenance::new(&r.pools, Duration::from_millis(500), std::sync::Arc::new(UlidGen)),
+    };
+    let lease = lease(&r, &job).await;
+    job.run_once(&lease).await.unwrap();
+    job.run_once(&lease).await.unwrap();
+    let named = |table: &str, digits: usize| {
+        let table = table.to_owned();
+        let pool = r.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid \
+                  WHERE i.inhparent = $1::text::regclass AND c.relname ~ ('^' || $1 || '_p[0-9]{' || $2 || '}$')",
+            )
+            .bind(table)
+            .bind(digits as i32)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(named("request_logs", 8).await, 8, "today and 7 days ahead");
+    assert_eq!(named("request_log_bodies", 8).await, 8);
+    for t in ["request_rollups", "tool_call_rollups", "deployment_health_checks"] {
+        assert_eq!(named(t, 6).await, 4, "this month and 3 ahead: {t}");
+    }
+}
+
+#[tokio::test]
+async fn retention_drops_only_partitions_older_than_the_policy_and_never_the_default_partition() {
+    let r = rig("rl_jobs_retention").await;
+    let old = Timestamp::now().checked_sub(SignedDuration::from_hours(24 * 40)).unwrap();
+    let recent = Timestamp::now().checked_sub(SignedDuration::from_hours(24 * 5)).unwrap();
+    for at in [old, recent] {
+        let day = at.to_zoned(jiff::tz::TimeZone::UTC).date();
+        let start = day.to_zoned(jiff::tz::TimeZone::UTC).unwrap().timestamp();
+        let end = start.checked_add(SignedDuration::from_hours(24)).unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE request_logs_p{} PARTITION OF request_logs FOR VALUES FROM ('{}') TO ('{}')",
+            day.strftime("%Y%m%d"),
+            start,
+            end
+        ))
+        .execute(&r.pool)
+        .await
+        .unwrap();
+    }
+    let job = RequestLogRetentionJob {
+        repo: PgPartitionMaintenance::new(&r.pools, Duration::from_millis(500), std::sync::Arc::new(UlidGen)),
+        clock: Now,
+        retention: RequestLogRetention::default(),
+    };
+    let lease = lease(&r, &job).await;
+    job.run_once(&lease).await.unwrap();
+    let names = sqlx::query_scalar::<_, String>(
+        "SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid \
+          WHERE i.inhparent = 'request_logs'::regclass ORDER BY 1",
+    )
+    .fetch_all(&r.pool)
+    .await
+    .unwrap();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names.contains(&"request_logs_default".to_owned()));
+    assert!(names.contains(&format!(
+        "request_logs_p{}",
+        recent.to_zoned(jiff::tz::TimeZone::UTC).date().strftime("%Y%m%d")
+    )));
+}
+
+#[tokio::test]
+async fn org_short_retention_deletes_in_batches_without_touching_other_orgs() {
+    let r = rig("rl_jobs_short").await;
+    let short = org(&r.pool, "short", Some(1)).await;
+    let normal = org(&r.pool, "normal", None).await;
+    for _ in 0..3 {
+        log_row(&r.pool, Some(short), None, 3, true).await;
+        log_row(&r.pool, Some(normal), None, 3, true).await;
+    }
+    let fresh = log_row(&r.pool, Some(short), None, 0, false).await;
+    let job = RequestLogShortRetention {
+        repo: PgRequestLogMaintenance::new(&r.pools),
+        clock: Now,
+        retention: RequestLogRetention::default(),
+    };
+    let lease = lease(&r, &job).await;
+    job.run_once(&lease).await.unwrap();
+    assert_eq!(count(&r.pool, short).await, 1, "only the row inside its day is left: {fresh}");
+    assert_eq!(count(&r.pool, normal).await, 3);
+    let bodies = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM request_log_bodies"#)
+        .fetch_one(&r.pool)
+        .await
+        .unwrap();
+    assert_eq!(bodies, 3, "the short organization's bodies went with its rows");
+}
+
+#[tokio::test]
+async fn erasure_nulls_identifiers_deletes_bodies_resumes_and_never_touches_another_org() {
+    let r = rig("rl_jobs_erasure").await;
+    let (a, b) = (org(&r.pool, "a", None).await, org(&r.pool, "b", None).await);
+    let user = UserId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO users (id, email) VALUES ($1, 'e@example.test')",
+        to_uuid(user.ulid())
+    )
+    .execute(&r.pool)
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        log_row(&r.pool, Some(a), Some(user), 0, true).await;
+    }
+    let other = log_row(&r.pool, Some(b), Some(user), 0, true).await;
+    let request = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO request_log_erasures (id, requested_by, org_id, user_id, state) VALUES ($1, 'tester', $2, $3, 'pending')",
+        to_uuid(request),
+        to_uuid(a.ulid()),
+        to_uuid(user.ulid())
+    )
+    .execute(&r.pool)
+    .await
+    .unwrap();
+    let job = RequestLogErasure {
+        repo: PgRequestLogMaintenance::new(&r.pools),
+        ids: UlidGen,
+    };
+    let lease = lease(&r, &job).await;
+    job.run_once(&lease).await.unwrap();
+    job.run_once(&lease).await.unwrap();
+    let left = sqlx::query!(
+        r#"SELECT count(*) FILTER (WHERE user_id IS NOT NULL) AS "named!",
+                  count(*) FILTER (WHERE client_ip IS NOT NULL OR user_agent IS NOT NULL) AS "traced!"
+             FROM request_logs WHERE org_id = $1"#,
+        to_uuid(a.ulid())
+    )
+    .fetch_one(&r.pool)
+    .await
+    .unwrap();
+    assert_eq!((left.named, left.traced), (0, 0));
+    let state = sqlx::query!("SELECT state, rows_done FROM request_log_erasures WHERE id = $1", to_uuid(request))
+        .fetch_one(&r.pool)
+        .await
+        .unwrap();
+    assert_eq!((state.state.as_str(), state.rows_done), ("done", 3));
+    let untouched = sqlx::query_scalar!(
+        r#"SELECT user_id IS NOT NULL AS "named!" FROM request_logs WHERE request_id = $1"#,
+        other
+    )
+    .fetch_one(&r.pool)
+    .await
+    .unwrap();
+    assert!(untouched, "another organization's row keeps its user");
+    let audited = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'request_logs.erasure_done'"#
+    )
+    .fetch_one(&r.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+}
+
+#[tokio::test]
+async fn jobs_are_fenced_by_leader_epoch() {
+    let r = rig("rl_jobs_fence").await;
+    let job = RequestLogShortRetention {
+        repo: PgRequestLogMaintenance::new(&r.pools),
+        clock: Now,
+        retention: RequestLogRetention::default(),
+    };
+    let stale = lease(&r, &job).await;
+    // A newer election bumps the epoch; the stale lease must not delete anything.
+    r.lock.release(&stale).await.unwrap();
+    let _current = lease(&r, &job).await;
+    let short = org(&r.pool, "short-fenced", Some(0)).await;
+    log_row(&r.pool, Some(short), None, 3, false).await;
+    let error = job.run_once(&stale).await.unwrap_err();
+    assert!(matches!(error, litellm_ports::jobs::JobError::Fenced { .. }), "{error:?}");
+    assert_eq!(count(&r.pool, short).await, 1);
+}
