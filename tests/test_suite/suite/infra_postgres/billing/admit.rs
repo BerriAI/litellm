@@ -851,3 +851,23 @@ async fn admission_records_the_pricing_instant_and_a_replay_reads_it_back() {
     })
     .await;
 }
+
+#[test]
+fn the_pricing_instant_is_the_recorded_one_and_the_event_time_for_an_unrecorded_operation() {
+    let event_at = Timestamp::from_second(1_800_000_100).unwrap();
+    let recorded = Timestamp::from_second(1_800_000_000).unwrap();
+    let op = |priced_at| litellm_ports::billing::AdmittedOp {
+        key: litellm_ports::billing::OperationKey {
+            request_id: RequestId::from_ulid(Ulid::new()),
+            attempt_index: 0,
+            part_index: 0,
+            slot: Slot::PRIMARY,
+        },
+        id: OperationId::new(Ulid::new()),
+        event_at,
+        priced_at,
+        replayed: false,
+    };
+    assert_eq!(op(Some(recorded)).pricing_instant(), recorded);
+    assert_eq!(op(None).pricing_instant(), event_at);
+}

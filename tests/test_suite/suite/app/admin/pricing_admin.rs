@@ -1575,3 +1575,40 @@ async fn a_group_less_bound_and_its_settlement_share_one_adjustment_across_a_win
     let at_own_time = snapshot.adjustment_for("openai", None, settled_at);
     assert!(at_own_time.is_none(), "the window closed in between");
 }
+
+#[tokio::test]
+async fn a_deployment_bound_lookup_prices_at_the_instant_it_is_given() {
+    let rig = Rig::new("pricing_model_for_instant", true).await;
+    let catalog = seed_embedded_catalog(&rig).await;
+    let admin = rig_pricing(&rig);
+    let private_a = rig.group(&rig.admin_a, Some(rig.org_a), "a-gpt").await;
+    gpt4o_deployment(&rig, &rig.admin_a, private_a.id).await;
+    let end = Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_secs(3600))
+        .unwrap();
+    let mut window = adjustment(Some("openai"), None, "1", "0");
+    window.effective_to = Some(end);
+    admin.create_adjustment(&rig.root, window).await.unwrap();
+    let handle = loaded(&rig).await;
+    let snapshot = handle.load();
+    let row = gpt4o_row(&snapshot.orgs[&rig.org_a].deployments);
+    let version = PriceVersion {
+        catalog,
+        overrides: OverridesRevision(snapshot.global.overrides_revision),
+    };
+    let prices = SnapshotPrices::new(handle.clone());
+    let provider = ProviderId("openai".to_owned());
+    let inside = end.checked_sub(jiff::SignedDuration::from_secs(1)).unwrap();
+    let outside = end.checked_add(jiff::SignedDuration::from_secs(1)).unwrap();
+    let priced = |at: Timestamp| {
+        let entry = prices
+            .model_for(&version, &row, &provider, "gpt-4o", at)
+            .unwrap();
+        total_of(&entry, at, version)
+    };
+    assert_eq!(
+        priced(inside),
+        priced(outside) * dec("2"),
+        "the margin applies at an instant inside its window and not after it"
+    );
+}
