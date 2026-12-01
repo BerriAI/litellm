@@ -446,7 +446,7 @@ impl Rig {
         let (mut settings, version) = self.identity.get_auth_settings().await.unwrap();
         change(&mut settings);
         self.identity
-            .update_auth_settings(&audit(), version, &settings)
+            .update_auth_settings(&audit(), version, &settings, false)
             .await
             .unwrap();
         self.directory.reload().await.unwrap();

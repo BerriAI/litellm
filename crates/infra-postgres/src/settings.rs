@@ -1,5 +1,6 @@
 //! Typed settings rows and branding images (design §8.11.9; plan P10 Task 33, D18).
 
+use litellm_domain::admin::settings::OrgBounds;
 use litellm_domain::ids::{OrgId, TeamId};
 use litellm_ports::config::ConfigScope;
 use litellm_ports::settings::{AssetKind, SettingsRepo, StoredAsset, StoredSetting};
@@ -9,7 +10,7 @@ use sqlx::PgPool;
 use crate::ids::to_uuid;
 use crate::pools::PgPools;
 use crate::revision::bump;
-use crate::tenancy::{Audited, persistence, record};
+use crate::tenancy::{Audited, persistence, record, stored_policy};
 
 /// Settings and assets through the admin pool.
 #[derive(Debug, Clone)]
@@ -34,6 +35,50 @@ fn check_error(e: sqlx::Error) -> TenancyError {
     }
 }
 
+/// The row of `(namespace, org, team)`, if any.
+pub(crate) async fn read_setting(
+    pool: &PgPool,
+    namespace: &str,
+    org: Option<OrgId>,
+    team: Option<TeamId>,
+) -> Result<Option<StoredSetting>, TenancyError> {
+    let row = sqlx::query!(
+        r#"SELECT value, version FROM settings
+            WHERE namespace = $1 AND owner_org IS NOT DISTINCT FROM $2
+              AND owner_team IS NOT DISTINCT FROM $3"#,
+        namespace,
+        org.map(|o| to_uuid(o.ulid())),
+        team.map(|t| to_uuid(t.ulid()))
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(persistence)?;
+    row.map(|r| {
+        Ok(StoredSetting {
+            value: r.value,
+            version: u64::try_from(r.version).map_err(persistence)?,
+        })
+    })
+    .transpose()
+}
+
+/// The ceilings of a live organization: its limit policy and model allowlist.
+pub(crate) async fn read_org_bounds(pool: &PgPool, org: OrgId) -> Result<OrgBounds, TenancyError> {
+    let row = sqlx::query!(
+        "SELECT limit_policy, allowed_models FROM organizations
+          WHERE id = $1 AND deleted_at IS NULL",
+        to_uuid(org.ulid())
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(persistence)?
+    .ok_or(TenancyError::NotFound)?;
+    Ok(OrgBounds {
+        limit_policy: stored_policy(row.limit_policy)?,
+        allowed_models: row.allowed_models,
+    })
+}
+
 impl SettingsRepo for PgSettingsRepo {
     async fn get(
         &self,
@@ -41,24 +86,11 @@ impl SettingsRepo for PgSettingsRepo {
         org: Option<OrgId>,
         team: Option<TeamId>,
     ) -> Result<Option<StoredSetting>, TenancyError> {
-        let row = sqlx::query!(
-            r#"SELECT value, version FROM settings
-                WHERE namespace = $1 AND owner_org IS NOT DISTINCT FROM $2
-                  AND owner_team IS NOT DISTINCT FROM $3"#,
-            namespace,
-            org.map(|o| to_uuid(o.ulid())),
-            team.map(|t| to_uuid(t.ulid()))
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(persistence)?;
-        row.map(|r| {
-            Ok(StoredSetting {
-                value: r.value,
-                version: u64::try_from(r.version).map_err(persistence)?,
-            })
-        })
-        .transpose()
+        read_setting(&self.pool, namespace, org, team).await
+    }
+
+    async fn org_bounds(&self, org: OrgId) -> Result<OrgBounds, TenancyError> {
+        read_org_bounds(&self.pool, org).await
     }
 
     async fn put(

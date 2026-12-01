@@ -1,0 +1,289 @@
+//! Grants and access groups for the management API (design §8.11.2 `grants`, `access-groups`,
+//! §6.3; plan P10 Task 10). Creating and revoking a grant reuse [`Tenancy::grant`] and
+//! [`Tenancy::revoke_grant`], which read the group and the grantee from rows and never trust the
+//! request. An access group is global (platform-owned, global model groups only) or an
+//! organization's (its own private model groups and the global ones granted to it).
+
+use std::collections::BTreeSet;
+
+use litellm_domain::admin::{VisibleScope, visible_scope};
+use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
+use litellm_domain::ids::{AccessGroupId, GrantId, ModelGroupId, OrgId};
+use litellm_ports::clock::IdGen;
+use litellm_ports::tenancy::{
+    AccessGroupMember, AccessGroupRow, Actor, GrantAdminRepo, GrantFilter, GrantRow, LimitTarget,
+    NewGrant, TenancyError, TenancyRepo,
+};
+
+use super::tenancy::{Tenancy, hide_missing, permit, require_name};
+
+/// The longest access group name.
+const NAME_MAX: usize = 128;
+
+/// How many grants of one organization are read to decide which global model groups it holds.
+const GRANT_LOOKUP_LIMIT: u32 = 1000;
+
+pub struct GrantAdmin<R: TenancyRepo, G: IdGen, A> {
+    tenancy: Tenancy<R, G>,
+    admin: A,
+}
+
+impl<R, G, A> GrantAdmin<R, G, A>
+where
+    R: TenancyRepo,
+    G: IdGen,
+    A: GrantAdminRepo,
+{
+    pub fn new(tenancy: Tenancy<R, G>, admin: A) -> Self {
+        GrantAdmin { tenancy, admin }
+    }
+
+    pub async fn list_grants(
+        &self,
+        actor: &Actor,
+        filter: GrantFilter,
+        after: Option<GrantId>,
+        limit: u32,
+    ) -> Result<Vec<GrantRow>, TenancyError> {
+        let scope = visible_scope(&actor.subject, AdminResource::Grants);
+        self.admin.list_grants(&scope, &filter, after, limit).await
+    }
+
+    /// A grant whose grantee the caller may read; anything else is `NotFound`.
+    pub async fn get_grant(&self, actor: &Actor, id: GrantId) -> Result<GrantRow, TenancyError> {
+        let row = self.admin.get_grant(id).await?;
+        let target = self
+            .tenancy
+            .repo
+            .load_target(LimitTarget::from(row.grantee))
+            .await
+            .map_err(|_| TenancyError::NotFound)?;
+        match authorize(&actor.subject, &Action::Read(AdminResource::Grants), &target) {
+            Decision::Allow => Ok(row),
+            Decision::Deny(_) => Err(TenancyError::NotFound),
+        }
+    }
+
+    pub async fn create_grant(&self, actor: &Actor, grant: NewGrant) -> Result<GrantId, TenancyError> {
+        self.tenancy.grant(actor, grant).await
+    }
+
+    pub async fn revoke_grant(&self, actor: &Actor, id: GrantId) -> Result<(), TenancyError> {
+        self.tenancy.revoke_grant(actor, id).await
+    }
+
+    fn owner_target(owner: Option<OrgId>) -> Target {
+        Target {
+            org: owner,
+            ..Target::default()
+        }
+    }
+
+    fn check_name(name: &str) -> Result<(), TenancyError> {
+        require_name("access group name", name)?;
+        if name.chars().count() > NAME_MAX {
+            return Err(TenancyError::Validation(format!(
+                "access group name is at most {NAME_MAX} characters"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn create_access_group(
+        &self,
+        actor: &Actor,
+        owner_org: Option<OrgId>,
+        name: String,
+        description: Option<String>,
+    ) -> Result<AccessGroupId, TenancyError> {
+        Self::check_name(&name)?;
+        match owner_org {
+            Some(org) => {
+                self.tenancy
+                    .authorized_target(actor, AdminResource::AccessGroups, LimitTarget::Org(org))
+                    .await?;
+            }
+            None => permit(actor, AdminResource::AccessGroups, &Target::default())?,
+        }
+        let id = AccessGroupId::new(self.tenancy.next_ulid());
+        self.admin
+            .create_access_group(
+                &self.tenancy.audit(actor),
+                id,
+                owner_org,
+                &name,
+                description.as_deref(),
+            )
+            .await?;
+        Ok(id)
+    }
+
+    /// A group the caller may read: global ones by any reader of access groups, an organization's
+    /// own by that organization's readers; anything else is `NotFound`.
+    pub async fn get_access_group(
+        &self,
+        actor: &Actor,
+        id: AccessGroupId,
+    ) -> Result<AccessGroupRow, TenancyError> {
+        let row = self.admin.get_access_group(id).await?;
+        let readable = match row.owner_org {
+            Some(_) => {
+                authorize(
+                    &actor.subject,
+                    &Action::Read(AdminResource::AccessGroups),
+                    &Self::owner_target(row.owner_org),
+                ) == Decision::Allow
+            }
+            None => visible_scope(&actor.subject, AdminResource::AccessGroups) != VisibleScope::Nothing,
+        };
+        if readable {
+            Ok(row)
+        } else {
+            Err(TenancyError::NotFound)
+        }
+    }
+
+    pub async fn list_access_groups(
+        &self,
+        actor: &Actor,
+        after: Option<AccessGroupId>,
+        limit: u32,
+    ) -> Result<Vec<AccessGroupRow>, TenancyError> {
+        let scope = visible_scope(&actor.subject, AdminResource::AccessGroups);
+        self.admin.list_access_groups(&scope, after, limit).await
+    }
+
+    async fn group_for_write(
+        &self,
+        actor: &Actor,
+        id: AccessGroupId,
+    ) -> Result<AccessGroupRow, TenancyError> {
+        let row = self
+            .admin
+            .get_access_group(id)
+            .await
+            .map_err(|e| hide_missing(actor, AdminResource::AccessGroups, e))?;
+        permit(
+            actor,
+            AdminResource::AccessGroups,
+            &Self::owner_target(row.owner_org),
+        )?;
+        Ok(row)
+    }
+
+    pub async fn update_access_group(
+        &self,
+        actor: &Actor,
+        id: AccessGroupId,
+        expected_version: u64,
+        name: Option<String>,
+        description: Option<Option<String>>,
+    ) -> Result<u64, TenancyError> {
+        if let Some(name) = &name {
+            Self::check_name(name)?;
+        }
+        self.group_for_write(actor, id).await?;
+        self.admin
+            .update_access_group(
+                &self.tenancy.audit(actor),
+                id,
+                expected_version,
+                name.as_deref(),
+                description.as_ref().map(Option::as_deref),
+            )
+            .await
+    }
+
+    /// Refused while a grant references the group.
+    pub async fn delete_access_group(
+        &self,
+        actor: &Actor,
+        id: AccessGroupId,
+    ) -> Result<(), TenancyError> {
+        self.group_for_write(actor, id).await?;
+        self.admin
+            .delete_access_group(&self.tenancy.audit(actor), id)
+            .await
+    }
+
+    pub async fn access_group_members(
+        &self,
+        actor: &Actor,
+        id: AccessGroupId,
+    ) -> Result<Vec<AccessGroupMember>, TenancyError> {
+        self.get_access_group(actor, id).await?;
+        self.admin.access_group_members(id).await
+    }
+
+    /// Replaces the model group members. A global group holds global model groups only; an
+    /// organization's holds its own private ones and the global ones granted to the organization.
+    pub async fn set_model_group_members(
+        &self,
+        actor: &Actor,
+        id: AccessGroupId,
+        expected_version: u64,
+        members: Vec<ModelGroupId>,
+    ) -> Result<u64, TenancyError> {
+        let group = self.group_for_write(actor, id).await?;
+        let members: Vec<ModelGroupId> = members
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let owners = self.admin.model_group_owners(&members).await?;
+        let granted: BTreeSet<String> = match group.owner_org {
+            Some(org) => self
+                .admin
+                .list_grants(
+                    &VisibleScope::Platform,
+                    &GrantFilter {
+                        grantee_org: Some(org),
+                        resource_kind: Some("model_group".to_owned()),
+                        ..GrantFilter::default()
+                    },
+                    None,
+                    GRANT_LOOKUP_LIMIT,
+                )
+                .await?
+                .into_iter()
+                .map(|grant| grant.resource_id)
+                .collect(),
+            None => BTreeSet::new(),
+        };
+        for (member, owner) in owners {
+            let allowed = match (group.owner_org, owner) {
+                (None, None) => true,
+                (None, Some(_)) => false,
+                (Some(org), Some(owner)) => owner == org,
+                (Some(_), None) => granted.contains(&member.ulid().to_string()),
+            };
+            if !allowed {
+                return Err(TenancyError::Validation(
+                    "a model group is not one this access group may hold".to_owned(),
+                ));
+            }
+        }
+        self.admin
+            .set_model_group_members(&self.tenancy.audit(actor), id, expected_version, &members)
+            .await
+    }
+}
+
+flows! {
+    /// What the HTTP layer needs from grants and access groups.
+    GrantFlows for GrantAdmin<R, G, A>,
+    impl [R: TenancyRepo + 'static, G: IdGen + 'static, A: GrantAdminRepo + 'static]
+    where [] {
+        fn list_grants(&self, actor: &Actor, filter: GrantFilter, after: Option<GrantId>, limit: u32) -> Result<Vec<GrantRow>, TenancyError>;
+        fn get_grant(&self, actor: &Actor, id: GrantId) -> Result<GrantRow, TenancyError>;
+        fn create_grant(&self, actor: &Actor, grant: NewGrant) -> Result<GrantId, TenancyError>;
+        fn revoke_grant(&self, actor: &Actor, id: GrantId) -> Result<(), TenancyError>;
+        fn create_access_group(&self, actor: &Actor, owner_org: Option<OrgId>, name: String, description: Option<String>) -> Result<AccessGroupId, TenancyError>;
+        fn get_access_group(&self, actor: &Actor, id: AccessGroupId) -> Result<AccessGroupRow, TenancyError>;
+        fn list_access_groups(&self, actor: &Actor, after: Option<AccessGroupId>, limit: u32) -> Result<Vec<AccessGroupRow>, TenancyError>;
+        fn update_access_group(&self, actor: &Actor, id: AccessGroupId, expected_version: u64, name: Option<String>, description: Option<Option<String>>) -> Result<u64, TenancyError>;
+        fn delete_access_group(&self, actor: &Actor, id: AccessGroupId) -> Result<(), TenancyError>;
+        fn access_group_members(&self, actor: &Actor, id: AccessGroupId) -> Result<Vec<AccessGroupMember>, TenancyError>;
+        fn set_model_group_members(&self, actor: &Actor, id: AccessGroupId, expected_version: u64, members: Vec<ModelGroupId>) -> Result<u64, TenancyError>;
+    }
+}

@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
+use litellm_domain::admin::settings::OrgBounds;
 use litellm_domain::admission::end_user;
 use litellm_domain::authz::{Role, RoleGrant, RoleScope, Target};
 use litellm_domain::ids::{
@@ -15,7 +16,7 @@ use litellm_domain::license::limits::{LimitCounter, Limits};
 use litellm_domain::limits::{Budget, LimitPolicy, LimitScope, ScopeKind};
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::state::api_key::{
-    ApiKeyState, ApiKeyStatus, BlockReason, KeyCascade, transition,
+    ApiKeyEvent, ApiKeyState, ApiKeyStatus, BlockReason, KeyCascade, transition,
 };
 use litellm_ports::config::{ConfigScope, Grantee};
 use litellm_ports::license::LimitContext;
@@ -57,7 +58,7 @@ pub(crate) fn persistence(e: impl std::fmt::Display) -> TenancyError {
 
 /// Maps constraint violations to caller errors: unique → `Conflict`, foreign key →
 /// `NotFound`, check → `Validation`.
-fn write_error(e: sqlx::Error) -> TenancyError {
+pub(crate) fn write_error(e: sqlx::Error) -> TenancyError {
     let classified = e.as_database_error().and_then(|d| {
         let constraint = d.constraint().unwrap_or_default().to_owned();
         match d.code().as_deref() {
@@ -70,11 +71,11 @@ fn write_error(e: sqlx::Error) -> TenancyError {
     classified.unwrap_or_else(|| persistence(e))
 }
 
-fn org_id(u: Uuid) -> OrgId {
+pub(crate) fn org_id(u: Uuid) -> OrgId {
     OrgId::new(from_uuid(u))
 }
 
-fn team_id(u: Uuid) -> TeamId {
+pub(crate) fn team_id(u: Uuid) -> TeamId {
     TeamId::new(from_uuid(u))
 }
 
@@ -82,11 +83,73 @@ fn project_id(u: Uuid) -> ProjectId {
     ProjectId::new(from_uuid(u))
 }
 
-fn policy_json(policy: Option<&LimitPolicy>) -> Result<Option<serde_json::Value>, TenancyError> {
+pub(crate) fn policy_json(
+    policy: Option<&LimitPolicy>,
+) -> Result<Option<serde_json::Value>, TenancyError> {
     policy
         .map(serde_json::to_value)
         .transpose()
         .map_err(persistence)
+}
+
+/// Adds a membership inside the caller's transaction: the parent (team, else organization) must
+/// be live and a system team takes no members; bumps the organization revision and audits.
+pub(crate) async fn insert_membership(
+    conn: &mut PgConnection,
+    audit: &AuditEntry,
+    m: &NewMembership,
+    id: MembershipId,
+) -> Result<(), TenancyError> {
+    let org = to_uuid(m.org.ulid());
+    // The parent (team, else organization) must be live (C2); a system team takes no
+    // members (D30).
+    let system = match m.team {
+        Some(t) => sqlx::query_scalar!(
+            "SELECT is_system FROM teams WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL
+                FOR KEY SHARE",
+            to_uuid(t.ulid()),
+            org
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(persistence)?,
+        None => sqlx::query_scalar!(
+            r#"SELECT false AS "system!" FROM organizations WHERE id = $1 AND deleted_at IS NULL
+                FOR KEY SHARE"#,
+            org
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(persistence)?,
+    }
+    .ok_or(TenancyError::NotFound)?;
+    if system {
+        return Err(TenancyError::Validation(
+            "a system team has no members".to_owned(),
+        ));
+    }
+    sqlx::query!(
+        "INSERT INTO memberships (id, user_id, org_id, team_id, project_id, role)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        to_uuid(id.ulid()),
+        to_uuid(m.user.ulid()),
+        org,
+        m.team.map(|t| to_uuid(t.ulid())),
+        m.project.map(|p| to_uuid(p.ulid())),
+        m.role.name()
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(write_error)?;
+    bump_org(&mut *conn, m.org).await?;
+    let what = Audited {
+        action: "membership.add",
+        target_kind: "membership",
+        target_id: id.to_string(),
+        org: Some(m.org),
+        team: m.team,
+    };
+    record(&mut *conn, audit, what).await
 }
 
 pub(crate) async fn bump_org(conn: &mut PgConnection, org: OrgId) -> Result<(), TenancyError> {
@@ -158,7 +221,7 @@ pub(crate) async fn write_audit_details(
     .map(|_| ())
 }
 
-async fn commit(tx: sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(), TenancyError> {
+pub(crate) async fn commit(tx: sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(), TenancyError> {
     tx.commit().await.map_err(persistence)
 }
 
@@ -209,20 +272,29 @@ impl TenancyRepo for PgTenancyRepo {
         id: TeamId,
         limit: &LimitContext,
     ) -> Result<(), TenancyError> {
+        let policy = policy_json(t.limit_policy.as_ref())?;
+        let models: &[String] = t.allowed_models.as_deref().unwrap_or_default();
         let mut tx = self.pool.begin().await.map_err(persistence)?;
         let inserted = sqlx::query!(
-            "INSERT INTO teams (id, org_id, name)
-             SELECT $1, id, $3 FROM organizations WHERE id = $2 AND deleted_at IS NULL
+            "INSERT INTO teams (id, org_id, name, limit_policy, allowed_models)
+             SELECT $1, id, $3, $4, $5 FROM organizations WHERE id = $2 AND deleted_at IS NULL
                 FOR KEY SHARE",
             to_uuid(id.ulid()),
             to_uuid(t.org.ulid()),
-            t.name
+            t.name,
+            policy,
+            models
         )
         .execute(&mut *tx)
         .await
         .map_err(write_error)?;
         if inserted.rows_affected() == 0 {
             return Err(TenancyError::NotFound);
+        }
+        // The team's own budget account copies its policy at version 1, as a later write would.
+        if let Some(own) = &t.limit_policy {
+            let owner = owner_scope(LimitTarget::Team(id), to_uuid(id.ulid()));
+            refresh_copies(&mut tx, owner, None, Some(own), 1).await?;
         }
         bump_org(&mut tx, t.org).await?;
         let what = Audited {
@@ -278,24 +350,7 @@ impl TenancyRepo for PgTenancyRepo {
         limit: &LimitContext,
     ) -> Result<(), TenancyError> {
         let mut tx = self.pool.begin().await.map_err(persistence)?;
-        sqlx::query!(
-            "INSERT INTO users (id, email, platform_role) VALUES ($1, $2, $3)",
-            to_uuid(id.ulid()),
-            u.email,
-            u.platform_role.map(|r| r.name())
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(write_error)?;
-        let what = Audited {
-            action: "user.create",
-            target_kind: "user",
-            target_id: id.to_string(),
-            org: None,
-            team: None,
-        };
-        record(&mut tx, audit, what).await?;
-        adjust_usage(&mut tx, UsageChange::Add(limit, audit)).await?;
+        insert_user(&mut tx, audit, u, id, limit).await?;
         commit(tx).await
     }
 
@@ -306,56 +361,7 @@ impl TenancyRepo for PgTenancyRepo {
         id: MembershipId,
     ) -> Result<(), TenancyError> {
         let mut tx = self.pool.begin().await.map_err(persistence)?;
-        let org = to_uuid(m.org.ulid());
-        // The parent (team, else organization) must be live (C2); a system team takes no
-        // members (D30).
-        let system = match m.team {
-            Some(t) => sqlx::query_scalar!(
-                "SELECT is_system FROM teams WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL
-                    FOR KEY SHARE",
-                to_uuid(t.ulid()),
-                org
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(persistence)?,
-            None => sqlx::query_scalar!(
-                r#"SELECT false AS "system!" FROM organizations WHERE id = $1 AND deleted_at IS NULL
-                    FOR KEY SHARE"#,
-                org
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(persistence)?,
-        }
-        .ok_or(TenancyError::NotFound)?;
-        if system {
-            return Err(TenancyError::Validation(
-                "a system team has no members".to_owned(),
-            ));
-        }
-        sqlx::query!(
-            "INSERT INTO memberships (id, user_id, org_id, team_id, project_id, role)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-            to_uuid(id.ulid()),
-            to_uuid(m.user.ulid()),
-            org,
-            m.team.map(|t| to_uuid(t.ulid())),
-            m.project.map(|p| to_uuid(p.ulid())),
-            m.role.name()
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(write_error)?;
-        bump_org(&mut tx, m.org).await?;
-        let what = Audited {
-            action: "membership.add",
-            target_kind: "membership",
-            target_id: id.to_string(),
-            org: Some(m.org),
-            team: m.team,
-        };
-        record(&mut tx, audit, what).await?;
+        insert_membership(&mut tx, audit, m, id).await?;
         commit(tx).await
     }
 
@@ -567,6 +573,22 @@ impl TenancyRepo for PgTenancyRepo {
         Ok(new_version)
     }
 
+    async fn tenant_defaults(
+        &self,
+        namespace: &str,
+        org: Option<OrgId>,
+    ) -> Result<Option<serde_json::Value>, TenancyError> {
+        Ok(
+            crate::settings::read_setting(&self.pool, namespace, org, None)
+                .await?
+                .map(|row| row.value),
+        )
+    }
+
+    async fn org_bounds(&self, org: OrgId) -> Result<OrgBounds, TenancyError> {
+        crate::settings::read_org_bounds(&self.pool, org).await
+    }
+
     async fn load_target(&self, r: LimitTarget) -> Result<Target, TenancyError> {
         let mut conn = self.pool.acquire().await.map_err(persistence)?;
         load_target(&mut conn, r)
@@ -715,6 +737,61 @@ impl TenancyRepo for PgTenancyRepo {
         record(&mut tx, audit, what).await?;
         release_usage(&mut tx, &[LimitCounter::Teams], limits).await?;
         commit(tx).await?;
+        Ok(effects)
+    }
+
+    async fn delete_project(
+        &self,
+        audit: &AuditEntry,
+        project: ProjectId,
+    ) -> Result<CascadeEffects, TenancyError> {
+        let id = to_uuid(project.ulid());
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        let locked = sqlx::query!(
+            "SELECT org_id, team_id FROM projects WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(TenancyError::NotFound)?;
+        let org = org_id(locked.org_id);
+        let live_keys = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM api_keys
+                WHERE project_id = $1 AND state NOT IN ('expired','revoked') AND deleted_at IS NULL"#,
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        blocked_by(ConflictKind::ActiveKeys, live_keys)?;
+        sqlx::query!("DELETE FROM grants WHERE project_id = $1", id)
+            .execute(&mut *tx)
+            .await
+            .map_err(persistence)?;
+        sqlx::query!("DELETE FROM memberships WHERE project_id = $1", id)
+            .execute(&mut *tx)
+            .await
+            .map_err(persistence)?;
+        sqlx::query!(
+            "UPDATE projects SET deleted_at = now(), updated_at = now() WHERE id = $1",
+            id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        bump_org(&mut tx, org).await?;
+        let what = Audited {
+            action: "project.delete",
+            target_kind: "project",
+            target_id: project.to_string(),
+            org: Some(org),
+            team: Some(team_id(locked.team_id)),
+        };
+        record(&mut tx, audit, what).await?;
+        commit(tx).await?;
+        let mut effects = CascadeEffects::default();
+        effects.bumped_orgs.insert(org);
         Ok(effects)
     }
 
@@ -881,6 +958,7 @@ impl TenancyRepo for PgTenancyRepo {
     ) -> Result<Option<CascadeEffects>, TenancyError> {
         let id = to_uuid(user.ulid());
         let mut tx = self.pool.begin().await.map_err(persistence)?;
+        guard_last_platform_admin(&mut tx, id).await?;
         let status = sqlx::query_scalar!(
             "SELECT status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
             id
@@ -1123,7 +1201,7 @@ pub(crate) async fn user_counters(
 }
 
 /// The live organizations where `user` holds a membership or owns a live key.
-async fn live_user_orgs(
+pub(crate) async fn live_user_orgs(
     conn: &mut PgConnection,
     user: Uuid,
 ) -> Result<BTreeSet<OrgId>, TenancyError> {
@@ -1143,8 +1221,122 @@ async fn live_user_orgs(
     Ok(orgs.into_iter().map(org_id).collect())
 }
 
+/// Inserts a user, audits it and counts it against the license (one statement group in the
+/// caller's transaction).
+pub(crate) async fn insert_user(
+    conn: &mut PgConnection,
+    audit: &AuditEntry,
+    u: &NewUser,
+    id: UserId,
+    limit: &LimitContext,
+) -> Result<(), TenancyError> {
+    sqlx::query!(
+        "INSERT INTO users (id, email, platform_role) VALUES ($1, $2, $3)",
+        to_uuid(id.ulid()),
+        u.email,
+        u.platform_role.map(|r| r.name())
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(write_error)?;
+    let what = Audited {
+        action: "user.create",
+        target_kind: "user",
+        target_id: id.to_string(),
+        org: None,
+        team: None,
+    };
+    record(&mut *conn, audit, what).await?;
+    adjust_usage(&mut *conn, UsageChange::Add(limit, audit)).await
+}
+
+/// `CascadeConflict(LastPlatformAdmin)` when `user` is the only active platform administrator.
+/// An active administrator locks the whole set of them first (in id order), so two of them
+/// cannot disable or demote each other at once.
+pub(crate) async fn guard_last_platform_admin(
+    conn: &mut PgConnection,
+    user: Uuid,
+) -> Result<(), TenancyError> {
+    let is_admin = sqlx::query_scalar!(
+        r#"SELECT (platform_role = 'platform_admin' AND status = 'active') AS "admin!"
+             FROM users WHERE id = $1 AND deleted_at IS NULL"#,
+        user
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    if is_admin != Some(true) {
+        return Ok(());
+    }
+    let admins = sqlx::query_scalar!(
+        "SELECT id FROM users
+          WHERE platform_role = 'platform_admin' AND status = 'active' AND deleted_at IS NULL
+          ORDER BY id FOR UPDATE"
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    blocked_by(
+        ConflictKind::LastPlatformAdmin,
+        usize::from(admins.iter().all(|admin| *admin == user)),
+    )
+}
+
+/// Lifts the `owner_disabled` block of the user's keys by the domain transition: a key that is
+/// blocked for another reason stays blocked. Returns the organizations of the changed keys.
+pub(crate) async fn clear_owner_disabled(
+    conn: &mut PgConnection,
+    user: Uuid,
+) -> Result<BTreeSet<OrgId>, TenancyError> {
+    let keys = sqlx::query!(
+        "SELECT id, org_id, state, block_reasons FROM api_keys
+          WHERE owner_user_id = $1 AND 'owner_disabled' = ANY(block_reasons) AND deleted_at IS NULL
+          ORDER BY id FOR UPDATE",
+        user
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    let mut ids = Vec::new();
+    let mut states = Vec::new();
+    let mut reasons = Vec::new();
+    let mut orgs = BTreeSet::new();
+    for key in keys {
+        let from = key_state(&key.state, &key.block_reasons)?;
+        let to = transition(&from, &ApiKeyEvent::Unblock(BlockReason::OwnerDisabled))
+            .map_err(persistence)?;
+        let (status, block) = to.to_parts();
+        ids.push(key.id);
+        states.push(status.name().to_owned());
+        reasons.push(
+            block
+                .iter()
+                .map(BlockReason::name)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        orgs.insert(org_id(key.org_id));
+    }
+    if !ids.is_empty() {
+        sqlx::query!(
+            "UPDATE api_keys k
+                SET state = u.state, block_reasons = string_to_array(u.reasons, ','),
+                    version = k.version + 1, updated_at = now()
+               FROM unnest($1::uuid[], $2::text[], $3::text[]) AS u(id, state, reasons)
+              WHERE k.id = u.id",
+            &ids,
+            &states,
+            &reasons
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(persistence)?;
+    }
+    Ok(orgs)
+}
+
 /// `CascadeConflict` when `count` dependents of `kind` block a deletion.
-fn blocked_by<N>(kind: ConflictKind, count: N) -> Result<(), TenancyError>
+pub(crate) fn blocked_by<N>(kind: ConflictKind, count: N) -> Result<(), TenancyError>
 where
     u64: TryFrom<N>,
     <u64 as TryFrom<N>>::Error: std::fmt::Display,
@@ -1157,7 +1349,7 @@ where
 
 /// Bumps the revision of a deleted resource's owner scope (`None` = global) and of every
 /// organization in `orgs`.
-async fn bump_owner(
+pub(crate) async fn bump_owner(
     conn: &mut PgConnection,
     owner: Option<OrgId>,
     orgs: &BTreeSet<OrgId>,
@@ -1548,7 +1740,7 @@ async fn lock_live_grant_parents(
     }
 }
 
-fn role(name: &str) -> Result<Role, TenancyError> {
+pub(crate) fn role(name: &str) -> Result<Role, TenancyError> {
     Role::from_str(name).map_err(persistence)
 }
 
@@ -1573,7 +1765,9 @@ fn limit_target_name(t: LimitTarget) -> (&'static str, String) {
 }
 
 /// A policy read back from its row; a stored policy always decodes (it was validated on write).
-fn stored_policy(json: Option<serde_json::Value>) -> Result<Option<LimitPolicy>, TenancyError> {
+pub(crate) fn stored_policy(
+    json: Option<serde_json::Value>,
+) -> Result<Option<LimitPolicy>, TenancyError> {
     json.map(serde_json::from_value)
         .transpose()
         .map_err(persistence)
@@ -1709,9 +1903,11 @@ async fn limit_cas(
             id
         ),
         LimitTarget::Team(id) => cas!(
-            r#"WITH cur AS (SELECT id, org_id, version, limit_policy FROM teams
-                             WHERE id = $1 AND deleted_at IS NULL FOR UPDATE),
-                    upd AS (UPDATE teams e SET limit_policy = $2, version = e.version + 1,
+            r#"WITH cur AS (SELECT id, org_id, version,
+                           COALESCE(limit_policy, (SELECT p.policy FROM limit_policy_templates p
+                                                    WHERE p.id = teams.limit_template_id AND p.deleted_at IS NULL)) AS limit_policy
+                      FROM teams WHERE id = $1 AND deleted_at IS NULL FOR UPDATE),
+                    upd AS (UPDATE teams e SET limit_policy = $2, limit_template_id = NULL, version = e.version + 1,
                                    updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
@@ -1732,10 +1928,12 @@ async fn limit_cas(
         // `FOR UPDATE` (writes through any key of one lineage serialize) and bumps its
         // `limit_version`, which state changes never touch; `expected` is that version.
         LimitTarget::Key(id) => cas!(
-            r#"WITH cur AS (SELECT r.id, r.org_id, r.limit_version, r.limit_policy
+            r#"WITH cur AS (SELECT r.id, r.org_id, r.limit_version,
+                           COALESCE(r.limit_policy, (SELECT p.policy FROM limit_policy_templates p
+                                                      WHERE p.id = r.limit_template_id AND p.deleted_at IS NULL)) AS limit_policy
                               FROM api_keys k JOIN api_keys r ON r.id = k.lineage_root_id
                              WHERE k.id = $1 AND k.deleted_at IS NULL FOR UPDATE OF r),
-                    upd AS (UPDATE api_keys e SET limit_policy = $2,
+                    upd AS (UPDATE api_keys e SET limit_policy = $2, limit_template_id = NULL,
                                    limit_version = e.limit_version + 1, updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.limit_version = $3
                             RETURNING e.limit_version)
@@ -1762,8 +1960,11 @@ async fn limit_cas(
             id
         ),
         LimitTarget::EndUser(id) => cas!(
-            r#"WITH cur AS (SELECT id, org_id, version, limit_policy FROM end_users WHERE id = $1 FOR UPDATE),
-                    upd AS (UPDATE end_users e SET limit_policy = $2, version = e.version + 1
+            r#"WITH cur AS (SELECT id, org_id, version,
+                           COALESCE(limit_policy, (SELECT p.policy FROM limit_policy_templates p
+                                                    WHERE p.id = end_users.limit_template_id AND p.deleted_at IS NULL)) AS limit_policy
+                      FROM end_users WHERE id = $1 FOR UPDATE),
+                    upd AS (UPDATE end_users e SET limit_policy = $2, limit_template_id = NULL, version = e.version + 1
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
                SELECT cur.org_id AS "org!", cur.id AS "owner!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,

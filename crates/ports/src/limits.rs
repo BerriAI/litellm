@@ -187,6 +187,25 @@ pub enum LimiterError {
     InvalidRequest(String),
 }
 
+/// The cost class of a management API call; each class has its own per-principal counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdminCallClass {
+    Read,
+    Write,
+    /// Bulk, export, erasure and manual-check routes.
+    Expensive,
+}
+
+impl AdminCallClass {
+    pub fn name(self) -> &'static str {
+        match self {
+            AdminCallClass::Read => "read",
+            AdminCallClass::Write => "write",
+            AdminCallClass::Expensive => "expensive",
+        }
+    }
+}
+
 /// Authentication-failure counters (D35); separate from limit scopes and accounts. The
 /// unauthenticated `event_logging` route counts its requests per source IP in a counter of its own
 /// (`EventLoggingIp`), so that its traffic never uses up the failure budget of that IP.
@@ -199,6 +218,9 @@ pub enum AuthFailureScope {
     PassthroughIp(IpAddr),
     /// The requests of the unauthenticated skill discovery routes, per source IP.
     SkillsIp(IpAddr),
+    /// The management API calls of one principal in one class (`principal` is the first 16 bytes of
+    /// the sha256 of its audit identity).
+    AdminPrincipal { principal: [u8; 16], class: AdminCallClass },
 }
 
 pub trait RateLimiter: Send + Sync {

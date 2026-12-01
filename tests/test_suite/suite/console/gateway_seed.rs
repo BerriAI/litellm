@@ -122,6 +122,8 @@ pub(crate) async fn seed(fx: &Fixture, server: &ServerProcess) -> String {
             NewTeam {
                 org,
                 name: "console-team".to_owned(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await

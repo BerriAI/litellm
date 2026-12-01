@@ -100,6 +100,8 @@ async fn rig(case: &str) -> Rig {
             NewTeam {
                 org: org_a,
                 name: "team-a".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -110,6 +112,8 @@ async fn rig(case: &str) -> Rig {
             NewTeam {
                 org: org_b,
                 name: "team-b".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -495,6 +499,8 @@ async fn list_is_keyset_ordered_and_filtered_in_sql() {
                 NewTeam {
                     org: rig.org_a,
                     name: format!("extra-{n}"),
+                    limit_policy: None,
+                    allowed_models: None,
                 },
             )
             .await
@@ -506,7 +512,7 @@ async fn list_is_keyset_ordered_and_filtered_in_sql() {
     loop {
         let page = rig
             .admin
-            .list_teams(&boss, false, after.clone(), 2)
+            .list_teams(&boss, false, None, after.clone(), 2)
             .await
             .unwrap();
         if page.is_empty() {
@@ -540,6 +546,8 @@ async fn list_teams_state_deleted_shows_only_soft_deleted_in_scope() {
             NewTeam {
                 org: rig.org_a,
                 name: "doomed".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -553,12 +561,12 @@ async fn list_teams_state_deleted_shows_only_soft_deleted_in_scope() {
         .await
         .unwrap();
     let boss = org_admin(user(&rig, "a@example.test").await, rig.org_a);
-    let deleted = rig.admin.list_teams(&boss, true, None, 50).await.unwrap();
+    let deleted = rig.admin.list_teams(&boss, true, None, None, 50).await.unwrap();
     assert_eq!(
         deleted.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
         ["doomed"]
     );
-    let live = rig.admin.list_teams(&boss, false, None, 50).await.unwrap();
+    let live = rig.admin.list_teams(&boss, false, None, None, 50).await.unwrap();
     assert!(live.iter().all(|r| r.name != "doomed"));
     let none = rig
         .admin
@@ -569,6 +577,7 @@ async fn list_teams_state_deleted_shows_only_soft_deleted_in_scope() {
                 RoleScope::Team(rig.team_a),
             ),
             false,
+            None,
             None,
             50,
         )
@@ -663,7 +672,7 @@ async fn project_and_member_lists_are_scoped_in_sql() {
             .await
             .unwrap();
     }
-    let members = rig.admin.list_members(&boss, None, None, 50).await.unwrap();
+    let members = rig.admin.list_members(&boss, None, None, None, 50).await.unwrap();
     assert_eq!(members.iter().map(|m| m.user).collect::<Vec<_>>(), [a]);
     let plain = actor(
         user(&rig, "plain@example.test").await,
@@ -672,14 +681,14 @@ async fn project_and_member_lists_are_scoped_in_sql() {
     );
     assert!(
         rig.admin
-            .list_members(&plain, None, None, 50)
+            .list_members(&plain, None, None, None, 50)
             .await
             .unwrap()
             .is_empty()
     );
     let one_team = rig
         .admin
-        .list_members(&rig.root, Some(rig.team_b), None, 50)
+        .list_members(&rig.root, None, Some(rig.team_b), None, 50)
         .await
         .unwrap();
     assert_eq!(one_team.iter().map(|m| m.user).collect::<Vec<_>>(), [b]);
@@ -823,7 +832,7 @@ async fn a_project_admin_lists_its_project_and_not_the_teams_other_projects() {
     );
     assert!(
         rig.admin
-            .list_teams(&lead, false, None, 50)
+            .list_teams(&lead, false, None, None, 50)
             .await
             .unwrap()
             .is_empty()
@@ -843,4 +852,38 @@ async fn a_project_admin_lists_its_project_and_not_the_teams_other_projects() {
         Err(TenancyError::Forbidden),
         "a project admin reads its project but does not edit it"
     );
+}
+
+#[tokio::test]
+async fn team_list_filters_by_name_substring_inside_the_visible_scope() {
+    let rig = rig("tenancy_admin_team_q").await;
+    for name in ["Alpha Ops", "beta-ops", "gamma"] {
+        rig.tenancy
+            .create_team(
+                &rig.root,
+                NewTeam {
+                    org: rig.org_a,
+                    name: name.into(),
+                    limit_policy: None,
+                    allowed_models: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let names = |rows: Vec<litellm_ports::tenancy::TeamRow>| {
+        rows.into_iter().map(|r| r.name).collect::<Vec<_>>()
+    };
+    let ops = rig
+        .admin
+        .list_teams(&rig.root, false, Some("OPS".into()), None, 50)
+        .await
+        .unwrap();
+    assert_eq!(names(ops), ["Alpha Ops", "beta-ops"], "case-insensitive substring");
+    let none = rig
+        .admin
+        .list_teams(&rig.root, false, Some("zzz".into()), None, 50)
+        .await
+        .unwrap();
+    assert!(none.is_empty());
 }

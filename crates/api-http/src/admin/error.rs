@@ -101,6 +101,15 @@ impl AdminError {
         )
     }
 
+    pub(crate) fn lockout(client_ip: &str, allowlist: &[String]) -> AdminError {
+        AdminError::new(
+            StatusCode::CONFLICT,
+            "lockout_warning",
+            "the change would lock the caller out",
+        )
+        .with_details(json!({"client_ip": client_ip, "allowlist": allowlist}))
+    }
+
     pub(crate) fn secret_already_issued(details: Value) -> AdminError {
         AdminError::new(
             StatusCode::CONFLICT,
@@ -185,6 +194,10 @@ impl From<IdentityError> for AdminError {
                 "a resource with the same identity exists",
             ),
             IdentityError::IdempotencyMismatch => AdminError::idempotency_mismatch(),
+            IdentityError::Lockout {
+                client_ip,
+                allowlist,
+            } => AdminError::lockout(&client_ip, &allowlist),
             IdentityError::LicenseRequired { feature } => AdminError::license_required(feature),
             IdentityError::Config(error) => AdminError::bad_request(&error.to_string()),
             IdentityError::Mapping(error) => AdminError::bad_request(&error.to_string()),
@@ -414,6 +427,21 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
             F::NotFound => AdminError::not_found(),
             F::Forbidden => AdminError::forbidden(),
             F::VersionConflict => AdminError::version_conflict(),
+            F::LicenseLimit {
+                counter,
+                value,
+                limit,
+            } => AdminError::new(
+                StatusCode::FORBIDDEN,
+                "license_limit",
+                "the license limit is reached",
+            )
+            .with_details(json!({"counter": counter, "value": value, "limit": limit})),
+            F::Conflict => AdminError::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                "the change conflicts with an existing resource",
+            ),
             F::PreconditionRequired => AdminError::new(
                 StatusCode::PRECONDITION_REQUIRED,
                 "precondition_required",
@@ -473,11 +501,10 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
                 "too many requests",
             )
             .with_retry_after(retry_after),
-            F::Lockout => AdminError::new(
-                StatusCode::CONFLICT,
-                "lockout_warning",
-                "the change would lock the caller out",
-            ),
+            F::Lockout {
+                client_ip,
+                allowlist,
+            } => AdminError::lockout(&client_ip, &allowlist),
             F::Persistence => AdminError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "persistence_unavailable",

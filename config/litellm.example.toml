@@ -334,6 +334,17 @@ request_log_days = 30
 # Days request and response bodies are kept for a team that sets no retention. 0 keeps nothing.
 body_days = 7
 
+[admin.rate_limit]
+# Management API calls per minute per principal: reads, writes, and the expensive operations
+# (bulk, export, erasure, manual health checks).
+read_per_min = 600
+write_per_min = 120
+expensive_per_min = 10
+
+[admin.limits]
+# The most items one bulk request of the management API may carry.
+bulk_max_items = 100
+
 [telemetry.metrics]
 # The dedicated metrics port: GET /metrics, plus /health/live and /health/ready over the same
 # readiness state, apart from the data and admin port (which never serve /metrics). A listen

@@ -444,7 +444,7 @@ async fn fetch_teams(
     org_ids: &[Uuid],
 ) -> Result<BTreeMap<OrgId, Vec<TeamRow>>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, org_id, name, limit_policy, version, allowed_models, allowed_prompts, allowed_search_tools, policies, \
+        "SELECT id, org_id, name, COALESCE(limit_policy, (SELECT p.policy FROM limit_policy_templates p WHERE p.id = teams.limit_template_id AND p.deleted_at IS NULL)) AS limit_policy, version, allowed_models, allowed_prompts, allowed_search_tools, policies, \
          model_aliases, blocked, allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, \
          store_policy, body_retention_days, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids

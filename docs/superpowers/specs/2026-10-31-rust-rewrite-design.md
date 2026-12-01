@@ -2753,6 +2753,8 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 
 **实现期回写（P2，计划 C1、E-T20-3、E-T20-4）** **[设计方决定]**：`users` 行的写入（禁用、改 email、删除）只能由 platform_admin 执行，或对该用户在**全部**组织中的角色逐一通过 `may_manage_member`（上表"O（本组织成员）"据此收窄）；P2 的创建用户只允许 platform_admin，组织级开通随 SSO/SCIM 在 P6。租户用例先授权再做存在性与归属检查，非平台写入者对缺失或不属于本组织的行一律得到 `Forbidden`（§6.1）。`end-users` 的策略写入经 `limit` 写入用例（`TenancyRepo::set_limit_policy(LimitTarget::EndUser)`），`block`/`unblock` 经 `EndUserRepo::block`（同事务审计与 `litellm_end_users` 通知，值未变时为无操作）；授权在 P10 的 `end-users` 用例。
 
+**实现期回写（P10，租户默认值、成员批量添加）** **[设计方决定]**：`tenant-defaults.team` 的形状为 `{limit_policy, allowed_models}`，`tenant-defaults.user` 的形状为 `{platform_role}`（只能是 `platform_viewer` 或不设；`billing_admin` 与管理员角色会让配置给每个新用户授予平台级权限，写入时 422 拒绝）；用户是网关级对象且创建只有平台管理员可做，所以组织级覆盖（`?org_id=`，O 只能写本组织）只存在于 team 默认值，user 默认值只有平台一行。新建 team 时组织自己的一行整体取代平台的一行，创建者显式给出的 `limit_policy`、`allowed_models` 逐字段优先，显式空模型列表表示继承；新建用户（含 `bulk-create`）未给平台角色时取默认，并与显式角色一样过角色封顶。默认值与创建者给出的值都不得宽于组织自己的 `limit_policy` 与模型白名单（`LimitPolicy::within`：同周期且不大的硬预算、父级设了的速率各项都设且不大、逐资源条目同理；非空的组织白名单要求子集）：组织一行在写入时、team 在创建时检查，超出即拒绝，不截断。`POST teams/{id}/members/bulk` 必带 `Idempotency-Key`，1 到 100 项，逐项过 `role_ceiling_allows` 与 `may_manage_member`，任一项被拒整个请求 403 且不写；通过后一个事务内认领幂等键、写入全部成员、保存回复并提交，所以失败（例如某用户已在该 team，409）连同认领一起回滚、键可重试，重放返回保存的回复，同键不同请求为 422 `idempotency_mismatch`。
+
 #### 8.11.3 Key（`app::admin::keys`）
 
 | 资源 | 操作 | 权限 | 作用域 | 门控 |

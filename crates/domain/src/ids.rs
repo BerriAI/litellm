@@ -175,6 +175,7 @@ define_ulid_id!(
     SandboxToolId,
     AccessGroupId,
     ToolId,
+    LimitTemplateId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).
