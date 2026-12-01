@@ -148,36 +148,6 @@ def test_deploy_timeout_cancels_the_migration_and_allows_an_operator_to_retry(tm
     assert sql_migrations.deploy(database_url, tmp_path, 60) == 1
 
 
-def test_legacy_resolver_records_a_baseline_only_after_all_schema_changes_succeed(tmp_path: Path) -> None:
-    from litellm_proxy_extras.utils import ProxyExtrasDBManager
-
-    database_url: Final = os.environ["DATABASE_URL"]
-    migrations: Final = tmp_path / "migrations"
-    migrations.mkdir()
-    _migration(migrations, "001_journal", "CREATE TABLE journal (id integer PRIMARY KEY, note text NOT NULL);")
-    schema: Final = tmp_path / "schema.prisma"
-    schema.write_text(
-        'datasource db {\n  provider = "postgresql"\n  url = env("DATABASE_URL")\n}\n'
-        "model journal {\n  id Int @id\n  note String\n}\n",
-        encoding="utf-8",
-    )
-    with psycopg.connect(database_url, autocommit=True) as connection:
-        connection.execute("CREATE TABLE journal (id integer PRIMARY KEY)")
-        connection.execute("INSERT INTO journal VALUES (1)")
-        with pytest.raises(RuntimeError, match="null"):
-            ProxyExtrasDBManager._resolve_all_migrations(str(tmp_path), str(schema))
-        assert connection.execute("SELECT to_regclass('_prisma_migrations')").fetchone() == (None,)
-        assert connection.execute("SELECT * FROM journal").fetchall() == [(1,)]
-
-        connection.execute("DELETE FROM journal")
-        ProxyExtrasDBManager._resolve_all_migrations(str(tmp_path), str(schema))
-        connection.execute("INSERT INTO journal VALUES (1, 'migrated')")
-        assert connection.execute("SELECT * FROM journal").fetchall() == [(1, "migrated")]
-        assert connection.execute(
-            "SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL"
-        ).fetchall() == [("001_journal",)]
-
-
 @pytest.mark.parametrize(
     "previous_logs", ("ERROR: deadlock detected", "ERROR: canceling statement due to lock timeout")
 )
@@ -196,7 +166,7 @@ def test_resolver_retries_an_unfinished_prisma_lock_failure(tmp_path: Path, prev
             "VALUES ('failed', '002_write', %s, %s)",
             (hashlib.sha256(script.read_bytes()).hexdigest(), previous_logs),
         )
-        assert ProxyExtrasDBManager._run_database_v2(True, directory=str(tmp_path))
+        assert ProxyExtrasDBManager._run_database_v2(str(tmp_path))
         assert connection.execute("SELECT * FROM events").fetchall() == [("recovered",)]
         assert connection.execute(
             "SELECT finished_at IS NOT NULL, rolled_back_at IS NOT NULL FROM _prisma_migrations "
@@ -276,15 +246,14 @@ def test_first_deploy_requires_a_baseline_before_changing_existing_tables(tmp_pa
         assert connection.execute("SELECT to_regclass('_prisma_migrations')").fetchone() == (None,)
 
 
-@pytest.mark.parametrize("use_v2_resolver", (False, True), ids=("legacy", "v2"))
 def test_restart_recovers_committed_sql_when_the_writer_dies_before_recording_completion(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_v2_resolver: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
     database_url: Final = os.environ["DATABASE_URL"]
     monkeypatch.setenv("LITELLM_MIGRATION_DIR", str(tmp_path))
-    assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=True)
+    assert ProxyExtrasDBManager.setup_database()
     name: Final = "99999999999999_receipt"
     _migration(tmp_path / "migrations", name, "CREATE TABLE receipt AS SELECT 1 AS id;")
     history: Final = (
@@ -298,13 +267,13 @@ def test_restart_recovers_committed_sql_when_the_writer_dies_before_recording_co
             "WHEN (NEW.finished_at IS NOT NULL) EXECUTE FUNCTION interrupt_finish()"
         )
         with pytest.raises(RuntimeError):
-            ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=True)
+            ProxyExtrasDBManager.setup_database()
         assert connection.execute("SELECT id FROM receipt").fetchall() == [(1,)]
         (interrupted,) = connection.execute(history, (name,)).fetchall()
         assert interrupted[1:] == (1, False)
 
         connection.execute("DROP TRIGGER interrupt_finish ON _prisma_migrations")
-        assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=use_v2_resolver)
+        assert ProxyExtrasDBManager.setup_database()
         assert connection.execute(history, (name,)).fetchall() == [(interrupted[0], 1, True)]
         assert connection.execute("SELECT id FROM receipt").fetchall() == [(1,)]
 

@@ -94,7 +94,7 @@ def pool(database: Database, output: Path) -> Generator[str]:
 
 
 class TestMigrationPooling:
-    @pytest.mark.parametrize("scenario,replica_count", (("fresh", 3), ("upgrade", 3), ("legacy", 3), ("upgrade", 6)))
+    @pytest.mark.parametrize("scenario,replica_count", (("fresh", 3), ("upgrade", 3), ("upgrade", 6)))
     @meta(
         Subject(
             domain=Domain.DB,
@@ -109,8 +109,6 @@ class TestMigrationPooling:
         replica_count: int,
     ) -> None:
         with databases.create(None if scenario == "fresh" else migrated_template) as database:
-            if scenario == "legacy":
-                database.execute("DROP TABLE _prisma_migrations")
             with (
                 application_user(database) as application,
                 pool(application, containers.output) as pooled_url,
@@ -132,11 +130,3 @@ class TestMigrationPooling:
                 ready(replicas, database)
                 if scenario == "upgrade":
                     assert_completed(database)
-                if scenario == "legacy":
-                    assert any(
-                        "historical data backfills were not replayed or verified" in replica.logs()
-                        for replica in replicas
-                    )
-                    assert database.query("SELECT count(*) FROM _prisma_migrations WHERE applied_steps_count <> 0") == (
-                        (0,),
-                    )

@@ -77,7 +77,7 @@ def test_catalog_pages_are_portable_repeatable_and_complete(tmp_path: Path, prot
     with paginated_mcp_peer() as peer, httpx.Client() as client:
         seed = Gateway(client, "sk-pagination-test", peer.url)
         config = config_file(tmp_path, peer.url, protocol)
-        options = dict(config=config, database_setup=(), remove_environment=REMOVE_DATABASE)
+        options = dict(config=config, remove_environment=REMOVE_DATABASE)
         environment = {
             "STORE_MODEL_IN_DB": "False",
             "DISABLE_SCHEMA_UPDATE": "true",
@@ -126,7 +126,7 @@ def test_no_salt_preserves_complete_lists_and_calls_but_rejects_continuations(tm
         config = config_file(tmp_path, peer.url)
         environment = {"STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": ""}
         with owned_proxy(
-            seed, tmp_path / "proxy", environment, config=config, database_setup=(), remove_environment=REMOVE_DATABASE
+            seed, tmp_path / "proxy", environment, config=config, remove_environment=REMOVE_DATABASE
         ) as gateway:
             asyncio.run(exercise(gateway))
 
@@ -227,7 +227,6 @@ def test_continuations_reauthorize_and_reject_registry_changes(tmp_path: Path, m
             }
             options = dict(
                 config=config,
-                database_setup=(),
                 remove_environment=("DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH"),
             )
             with (
@@ -286,7 +285,7 @@ def test_cursor_rejects_changed_replica_configuration_before_dispatch(tmp_path: 
             "LITELLM_SALT_KEY": "original-key",
         }
         second_environment = {**environment, "LITELLM_SALT_KEY": "rotated-key" if changed == "key" else "original-key"}
-        options = dict(database_setup=(), remove_environment=REMOVE_DATABASE)
+        options = dict(remove_environment=REMOVE_DATABASE)
         with (
             owned_proxy(seed, tmp_path / "a", environment, config=config, **options) as a,
             owned_proxy(seed, tmp_path / "b", second_environment, config=second_config, **options) as b,
@@ -327,7 +326,7 @@ def test_pages_preserve_supported_protocol_versions(tmp_path: Path):
         config = config_file(tmp_path, peer.url)
         environment = {"STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "shared-key"}
         with owned_proxy(
-            seed, tmp_path / "proxy", environment, config=config, database_setup=(), remove_environment=REMOVE_DATABASE
+            seed, tmp_path / "proxy", environment, config=config, remove_environment=REMOVE_DATABASE
         ) as gateway:
             asyncio.run(exercise(gateway))
 
@@ -362,7 +361,7 @@ def test_incomplete_discovery_never_establishes_a_bare_tool_route(tmp_path: Path
         config = config_file(tmp_path, peer.url)
         environment = {"STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "shared-key"}
         with owned_proxy(
-            seed, tmp_path / "proxy", environment, config=config, database_setup=(), remove_environment=REMOVE_DATABASE
+            seed, tmp_path / "proxy", environment, config=config, remove_environment=REMOVE_DATABASE
         ) as gateway:
             asyncio.run(exercise(gateway, peer))
 
@@ -395,7 +394,7 @@ def test_partial_catalog_keeps_sanitized_failure_metadata_on_following_pages(tmp
         config.write_text(yaml.safe_dump(values))
         environment = {"STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "shared-key"}
         with owned_proxy(
-            seed, tmp_path / "proxy", environment, config=config, database_setup=(), remove_environment=REMOVE_DATABASE
+            seed, tmp_path / "proxy", environment, config=config, remove_environment=REMOVE_DATABASE
         ) as gateway:
             asyncio.run(exercise(gateway))
 
@@ -415,7 +414,7 @@ def test_failed_upstream_continuation_requires_restart_for_every_catalog(tmp_pat
         config = config_file(tmp_path, peer.url)
         environment = {"STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "shared-key"}
         with owned_proxy(
-            seed, tmp_path / "proxy", environment, config=config, database_setup=(), remove_environment=REMOVE_DATABASE
+            seed, tmp_path / "proxy", environment, config=config, remove_environment=REMOVE_DATABASE
         ) as gateway:
             asyncio.run(exercise(gateway))
 
@@ -443,7 +442,7 @@ def test_optional_catalog_ignores_upstream_gateway_outcomes(tmp_path: Path, fore
         config = config_file(tmp_path, peer.url)
         environment = {"STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "shared-key"}
         with owned_proxy(
-            seed, tmp_path / "proxy", environment, config=config, database_setup=(), remove_environment=REMOVE_DATABASE
+            seed, tmp_path / "proxy", environment, config=config, remove_environment=REMOVE_DATABASE
         ) as gateway:
             asyncio.run(exercise(gateway))
 
@@ -494,7 +493,7 @@ def test_complete_initial_page_keeps_bare_routes_with_a_cached_database_revision
             }))
             environment = {"DATABASE_URL": database_url, "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "shared-pagination-test"}
             with owned_proxy(
-                seed, tmp_path / "proxy", environment, config=config, database_setup=(),
+                seed, tmp_path / "proxy", environment, config=config,
                 remove_environment=("DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH"),
             ) as gateway, gateway.scenario() as scenario:
                 first_id = register_mcp(scenario, first, "first")
@@ -538,7 +537,7 @@ def test_missing_user_keeps_explicit_key_and_team_grants(
                 "model_list": [], "general_settings": {"master_key": seed.key, "store_model_in_db": True},
             }))
             environment = {"DATABASE_URL": database_url, "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "shared-pagination-test"}
-            options = dict(config=config, database_setup=(), remove_environment=("DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH"))
+            options = dict(config=config, remove_environment=("DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH"))
             with (
                 owned_proxy(seed, tmp_path / "a", environment, **options) as a,
                 owned_proxy(seed, tmp_path / "b", environment, **options) as b,

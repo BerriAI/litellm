@@ -816,7 +816,6 @@ def test_sdk_progress_and_cancellation_reach_upstream_without_losing_session(
             tmp_path / "gateway",
             environment,
             config=config,
-            database_setup=(),
             remove_environment=(
                 "DATABASE_URL",
                 "DATABASE_URL_READ_REPLICA",
@@ -871,7 +870,6 @@ def test_configured_sse_limit_rejects_large_results_and_allows_the_next_call(tmp
                 "LITELLM_MCP_MAX_SSE_EVENT_SIZE_BYTES": str(limit),
             },
             config=config,
-            database_setup=(),
             remove_environment=(
                 "DATABASE_URL",
                 "DATABASE_URL_READ_REPLICA",

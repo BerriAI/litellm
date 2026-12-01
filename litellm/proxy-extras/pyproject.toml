@@ -9,7 +9,6 @@ dependencies = [
     "psycopg>=3.2,<4.0",
     "psycopg-binary>=3.2,<4.0",
     "pydantic-core>=2,<3",
-    "sqlparse>=0.5.5,<1",
 ]
 license = "MIT"
 license-files = ["LICENSE"]

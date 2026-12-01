@@ -204,14 +204,14 @@ def append_query_params(url: str | None, params: dict) -> str:
     return modified_url
 
 
-def resolve_v2_migration_resolver(*, use_legacy_flag: bool, env_value: str | None) -> bool:
-    from litellm_proxy_extras.utils import str_to_bool
+def _removed_migration_option(use_prisma_db_push: bool, use_legacy_migration_resolver: bool) -> str | None:
+    from litellm_proxy_extras.utils import legacy_resolver_requested, removed_migration_setting
 
-    if use_legacy_flag:
-        return False
-    if env_value is None:
-        return True
-    return bool(str_to_bool(env_value))
+    return removed_migration_setting(
+        db_push=use_prisma_db_push,
+        legacy_resolver=use_legacy_migration_resolver
+        or legacy_resolver_requested(os.getenv("USE_V2_MIGRATION_RESOLVER")),
+    )
 
 
 def deprecated_v2_flag_passed_on_cli() -> bool:
@@ -432,7 +432,7 @@ class ProxyInitializationHelpers:
     _run_health_check = run_health_check
 
     @staticmethod
-    def run_migration_data_check(use_migrate: bool) -> int:
+    def run_migration_data_check() -> int:
         """`--check_migrations_against_existing_data`: the pending migrations applied to DATABASE_URL inside one
         transaction that is rolled back, so Postgres reports what the upgrade would hit. 0 when they all apply,
         2 with Postgres's error when one does not."""
@@ -440,7 +440,7 @@ class ProxyInitializationHelpers:
             raise click.UsageError("--check_migrations_against_existing_data requires DATABASE_URL")
         from litellm.proxy.db.prisma_client import PrismaManager
 
-        ok, summary = PrismaManager.migration_dry_run_summary(use_migrate=use_migrate)
+        ok, summary = PrismaManager.migration_dry_run_summary()
         if ok:
             print(f"LiteLLM Proxy: {summary}")
             return 0
@@ -1310,7 +1310,8 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     "--use_prisma_db_push",
     is_flag=True,
     default=False,
-    help="Use prisma db push instead of applying SQL migration files",
+    hidden=True,
+    help="Removed: startup always applies the SQL migration files. Passing it stops startup with what to do instead.",
 )
 @click.option("--local", is_flag=True, default=False, help="no-op, kept for backwards compatibility")
 @click.option(
@@ -1415,10 +1416,9 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     is_flag=True,
     default=False,
     help=(
-        "Deprecated and ignored: the v2 migration resolver is now the default, "
+        "Deprecated and ignored: the v2 migration resolver is the only resolver, "
         "so this flag has no effect. It is still accepted so existing commands "
-        "keep working. Pass --use_legacy_migration_resolver, or set "
-        "USE_V2_MIGRATION_RESOLVER=false, to opt back into v1."
+        "keep working."
     ),
     envvar="USE_V2_MIGRATION_RESOLVER",
 )
@@ -1437,12 +1437,8 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     "--use_legacy_migration_resolver",
     is_flag=True,
     default=False,
-    help=(
-        "Fall back to the legacy v1 migration resolver. By default the proxy "
-        "uses the v2 resolver, which avoids the diff-and-force recovery path "
-        "that can cause schema thrashing during rolling deploys where two "
-        "LiteLLM versions contend for the same DB."
-    ),
+    hidden=True,
+    help="Removed together with schema drift repair. Passing it stops startup with what to do instead.",
 )
 @click.option(
     "--reload",
@@ -1533,6 +1529,10 @@ def run_server(
                 click.echo(f"Access token expires at {auth_data['expires_at']}.")
             return
         raise click.UsageError(f"Unknown command: {' '.join(cli_args)}")
+
+    removed: Final = _removed_migration_option(use_prisma_db_push, use_legacy_migration_resolver)
+    if removed is not None:
+        raise click.UsageError(removed)
 
     if setup:
         from litellm.setup_wizard import run_setup_wizard
@@ -1630,7 +1630,7 @@ def run_server(
         ProxyInitializationHelpers.run_config_validation(config)
         return
     if check_migrations_against_existing_data is True:
-        sys.exit(ProxyInitializationHelpers.run_migration_data_check(use_migrate=not use_prisma_db_push))
+        sys.exit(ProxyInitializationHelpers.run_migration_data_check())
     held_prisma_notice: Final = (
         _print_or_hold_enforce_prisma_migration_check_notice(
             reads_config_file=config is not None, returns_before_config=health is True or test is True
@@ -1978,76 +1978,39 @@ def run_server(
                     num_workers=f"{1 if run_hypercorn else num_workers}",
                 )
             )
-            from litellm_proxy_extras.prisma_toolchain import prisma_cli_available
-
-            from litellm.proxy.db.check_migration import check_prisma_schema_diff
             from litellm.proxy.db.prisma_client import (
                 PrismaManager,
                 should_update_prisma_schema,
             )
 
-            update_schema: Final = should_update_prisma_schema(general_settings.get("disable_prisma_schema_update"))
-            if (update_schema and not use_prisma_db_push) or prisma_cli_available():
-                if not update_schema:
-                    check_prisma_schema_diff(db_url=None)
-                else:
-                    use_v2_resolver: Final = resolve_v2_migration_resolver(
-                        use_legacy_flag=use_legacy_migration_resolver,
-                        env_value=os.getenv("USE_V2_MIGRATION_RESOLVER"),
+            if should_update_prisma_schema(general_settings.get("disable_prisma_schema_update")):
+                if deprecated_v2_flag_passed_on_cli():
+                    print_startup_warning(
+                        "\033[1;33mLiteLLM Proxy: --use_v2_migration_resolver is "
+                        "deprecated and has no effect. You can safely remove it.\033[0m",
                     )
-                    if deprecated_v2_flag_passed_on_cli() and use_v2_resolver:
-                        print_startup_warning(
-                            "\033[1;33mLiteLLM Proxy: --use_v2_migration_resolver is "
-                            "deprecated and has no effect, because the v2 migration "
-                            "resolver is now the default. You can safely remove it. To "
-                            "opt back into the legacy v1 resolver, pass "
-                            "--use_legacy_migration_resolver.\033[0m",
-                        )
-                    if not use_v2_resolver:
-                        print_startup_warning(
-                            "\033[1;33mLiteLLM Proxy: Using the legacy (v1) migration "
-                            "resolver. It performs the diff-and-force recovery that can "
-                            "cause schema thrashing during rolling deploys where two "
-                            "LiteLLM versions contend for the same DB.\033[0m",
-                        )
-                    try:
-                        migrated: Final = PrismaManager.setup_database(
-                            use_migrate=not use_prisma_db_push,
-                            use_v2_resolver=use_v2_resolver,
-                        )
-                        setup_ok: Final = migrated and (
-                            not skip_server_startup or PrismaManager.build_request_log_indexes()
-                        )
-                        if migrated and not skip_server_startup:
-                            PrismaManager.start_request_log_index_build()
-                    except RuntimeError as e:
-                        # Raised on unrecoverable migration errors: the v2
-                        # resolver's non-idempotent failures and permission
-                        # issues, and any `prisma db push` against a
-                        # partitioned LiteLLM_SpendLogs.
-                        print(
-                            terminal_text(f"\033[1;31mLiteLLM Proxy: Database migration cannot proceed. {e}\033[0m"),
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        sys.exit(2)
-                    if not setup_ok:
-                        print(
-                            terminal_text(
-                                "\033[1;31mLiteLLM Proxy: Database setup failed after multiple retries. "
-                                "The proxy cannot start safely. Please check your database connection and migration status.\033[0m"
-                            )
-                        )
-                        sys.exit(1)
-            else:
-                print(
-                    terminal_text(
-                        "\033[1;31mLiteLLM Proxy: a database URL is set but the prisma CLI is neither on PATH nor importable "
-                        "as a package, so the database cannot be set up. Install it with `pip install 'litellm[extra_proxy]'` "
-                        "or run a shipped LiteLLM image.\033[0m"
+                try:
+                    migrated: Final = PrismaManager.setup_database()
+                    setup_ok: Final = migrated and (
+                        not skip_server_startup or PrismaManager.build_request_log_indexes()
                     )
-                )
-                sys.exit(1)
+                    if migrated and not skip_server_startup:
+                        PrismaManager.start_request_log_index_build()
+                except RuntimeError as e:
+                    print(
+                        terminal_text(f"\033[1;31mLiteLLM Proxy: Database migration cannot proceed. {e}\033[0m"),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    sys.exit(2)
+                if not setup_ok:
+                    print(
+                        terminal_text(
+                            "\033[1;31mLiteLLM Proxy: Database setup failed after multiple retries. "
+                            "The proxy cannot start safely. Please check your database connection and migration status.\033[0m"
+                        )
+                    )
+                    sys.exit(1)
         pgbouncer_settings: Final = PgBouncerSettings()
         upstream_database_url: Final = os.getenv("DATABASE_URL")
         if pgbouncer_settings.enabled and upstream_database_url is not None:

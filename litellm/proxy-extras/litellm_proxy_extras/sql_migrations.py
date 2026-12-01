@@ -21,6 +21,14 @@ if TYPE_CHECKING:
     from litellm.rust_bridge.database import NativeClientIdentity
 
 
+BASELINE_REQUIRED: Final = (
+    "The database has LiteLLM tables but no migration history, and LiteLLM no longer baselines a database on its "
+    "own. Confirm the schema matches this release, then record every migration this release ships as applied, "
+    "for example with `prisma migrate resolve --applied <name>` for each folder in "
+    "litellm_proxy_extras/migrations, and start the proxy again."
+)
+
+
 class ExistingSchema(RuntimeError):
     pass
 
@@ -214,7 +222,6 @@ def recover(
     name: str,
     started_at: str | None,
     *,
-    legacy: bool,
     direct_url: str | None = None,
 ) -> bool:
     from litellm.rust_bridge import _native
@@ -226,7 +233,6 @@ def recover(
             str(migrations_dir),
             name,
             started_at,
-            legacy,
             migration_lock_timeout(),
             _client_identity(direct_url or database_url),
         )

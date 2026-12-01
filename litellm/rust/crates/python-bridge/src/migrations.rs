@@ -287,7 +287,7 @@ pub(crate) fn migration_resolve(
 
 /// Whether the attempt of `name` that started at `started_at` completed or is now safe to retry.
 #[pyfunction]
-#[pyo3(signature = (database_url, direct_url, migrations_dir, name, started_at, legacy, lock_timeout, client_identity=None))]
+#[pyo3(signature = (database_url, direct_url, migrations_dir, name, started_at, lock_timeout, client_identity=None))]
 #[expect(clippy::too_many_arguments, reason = "one Python argument each")]
 pub(crate) fn migration_recover(
     py: Python<'_>,
@@ -296,7 +296,6 @@ pub(crate) fn migration_recover(
     migrations_dir: PathBuf,
     name: String,
     started_at: Option<String>,
-    legacy: bool,
     lock_timeout: f64,
     #[pyo3(from_py_with = litellm_host_python::from_py_argument)] client_identity: Option<
         ClientIdentity,
@@ -320,7 +319,6 @@ pub(crate) fn migration_recover(
             &target,
             &name,
             started_at.as_deref(),
-            legacy,
         )
         .await
         .map_err(|error| Failure::Engine(error, Some(database_name)))
@@ -331,15 +329,6 @@ pub(crate) fn migration_recover(
 #[pyfunction]
 pub(crate) fn migration_pending_names(bundled: Vec<String>, finished: Vec<String>) -> Vec<String> {
     policy::pending_names(&bundled, &finished)
-}
-
-/// Active history entries this build does not ship.
-#[pyfunction]
-pub(crate) fn migration_unrecognized_history(
-    bundled: Vec<String>,
-    active: Vec<String>,
-) -> Vec<String> {
-    policy::unrecognized_history(&bundled, &active)
 }
 
 /// Finished migrations a newer build than this one applied.

@@ -28,7 +28,7 @@ from litellm_proxy_extras.request_log_indexes import (
     build_index_on_partitioned_table,
     ensure_request_log_indexes,
 )
-from litellm_proxy_extras.sql_migrations import recover
+from litellm_proxy_extras.sql_migrations import BASELINE_REQUIRED, recover
 from litellm_proxy_extras.utils import ProxyExtrasDBManager
 from psycopg import sql
 from psycopg.abc import Params, QueryNoTemplate
@@ -111,7 +111,6 @@ RUNBOOK_DAY: Final = date(2026, 1, 15)
 RUNBOOK_TODAY: Final = "today CONSTANT date := (now() AT TIME ZONE 'UTC')::date;"
 RUNBOOK_INTERVAL: Final = "partition_interval CONSTANT text := 'day';"
 ROWS_PER_PARTITION: Final = 200
-RESOLVERS: Final = pytest.mark.parametrize("use_v2_resolver", (True, False), ids=("v2", "v1"))
 
 
 def _base_url() -> str:
@@ -240,7 +239,7 @@ def _leave_the_tool_index_migration_unfinished(database_url: str, checksum: str)
 
 
 def _recover_tool_index_migration(database_url: str) -> bool:
-    return recover(database_url, PACKAGE / "migrations", TOOL_INDEX_MIGRATION, None, legacy=False)
+    return recover(database_url, PACKAGE / "migrations", TOOL_INDEX_MIGRATION, None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,10 +330,6 @@ def _index_oids(database_url: str, table: str = "LiteLLM_SpendLogs") -> Mapping[
     return MappingProxyType({row.name: row.oid for row in rows})
 
 
-def _migration_job(use_v2_resolver: bool) -> bool:
-    return ProxyExtrasDBManager.run_migration_job(use_migrate=True, use_v2_resolver=use_v2_resolver)
-
-
 def _assert_no_pending_migrations(database_url: str) -> None:
     status: Final = _migrate_deploy(database_url, PACKAGE / "schema.prisma")
     assert status.returncode == 0 and "No pending migrations" in status.stdout, status.stdout + status.stderr
@@ -362,12 +357,11 @@ def _assert_index_covers_every_partition(database_url: str, parent_index: str, s
 
 
 @requires_db
-@RESOLVERS
 @RELEASES
 def test_a_partitioned_spend_logs_upgrade_builds_both_indexes_per_partition_and_a_rerun_is_idempotent(
-    partitioned_database: str, use_v2_resolver: bool
+    partitioned_database: str,
 ) -> None:
-    assert _migration_job(use_v2_resolver) is True
+    assert ProxyExtrasDBManager.run_migration_job() is True
 
     _assert_index_covers_every_partition(partitioned_database, API_KEY_INDEX, "api_key_startTime_idx")
     _assert_index_covers_every_partition(partitioned_database, CALL_ID_INDEX, "litellm_call_id_idx")
@@ -389,22 +383,21 @@ def test_a_partitioned_spend_logs_upgrade_builds_both_indexes_per_partition_and_
     )
     assert inherited <= attached, attached
 
-    assert _migration_job(use_v2_resolver) is True
+    assert ProxyExtrasDBManager.run_migration_job() is True
     assert _ledger(partitioned_database) == ledger
     assert {name: oid for name, oid in _index_oids(partitioned_database).items() if name in oids} == oids
 
 
 @requires_db
-@RESOLVERS
 @RELEASES
 def test_a_plain_spend_logs_upgrade_builds_both_indexes_and_a_second_job_run_rebuilds_nothing(
-    scratch_database: str, use_v2_resolver: bool
+    scratch_database: str,
 ) -> None:
     with psycopg.connect(scratch_database, autocommit=True) as conn:
         for row in range(ROWS_PER_PARTITION):
             _insert_spend_log(conn, f"flat-{row}", "2026-09-01")
 
-    assert _migration_job(use_v2_resolver) is True
+    assert ProxyExtrasDBManager.run_migration_job() is True
 
     assert _index_validity(scratch_database, "api_key_startTime_idx") == {API_KEY_INDEX: True}
     assert _index_validity(scratch_database, "litellm_call_id_idx") == {CALL_ID_INDEX: True}
@@ -412,14 +405,13 @@ def test_a_plain_spend_logs_upgrade_builds_both_indexes_and_a_second_job_run_reb
     _assert_no_pending_migrations(scratch_database)
     oids: Final = _index_oids(scratch_database)
 
-    assert _migration_job(use_v2_resolver) is True
+    assert ProxyExtrasDBManager.run_migration_job() is True
     assert _index_oids(scratch_database) == oids
 
 
 @requires_db
-@RESOLVERS
 def test_a_database_that_applied_the_original_migration_files_sees_no_pending_migrations_and_no_rebuild(
-    scratch_database: str, use_v2_resolver: bool, tmp_path: Path
+    scratch_database: str, tmp_path: Path
 ) -> None:
     """A plain table upgraded on v1.103.0 applied both original files. The inert files in
     this build must neither re-run nor fail those rows, and the migration job must keep the
@@ -432,20 +424,19 @@ def test_a_database_that_applied_the_original_migration_files_sees_no_pending_mi
     assert {API_KEY_INDEX, CALL_ID_INDEX} <= set(oids)
 
     _assert_no_pending_migrations(scratch_database)
-    assert _migration_job(use_v2_resolver) is True
+    assert ProxyExtrasDBManager.run_migration_job() is True
 
     assert _ledger(scratch_database) == before
     assert _index_oids(scratch_database) == oids
 
 
 @requires_db
-@RESOLVERS
 def test_a_failed_call_id_ledger_row_from_a_v1_103_boot_is_rolled_back_and_the_inert_file_applied(
-    partitioned_database: str, use_v2_resolver: bool, tmp_path: Path
+    partitioned_database: str, tmp_path: Path
 ) -> None:
     _fail_the_call_id_migration_like_the_shipped_release(partitioned_database, tmp_path)
 
-    assert _migration_job(use_v2_resolver) is True
+    assert ProxyExtrasDBManager.run_migration_job() is True
 
     _assert_every_ledger_row_is_finished(partitioned_database)
     _assert_index_covers_every_partition(partitioned_database, API_KEY_INDEX, "api_key_startTime_idx")
@@ -474,7 +465,11 @@ def test_tool_index_recovery_accepts_only_the_shipped_checksum(
 ) -> None:
     _leave_the_tool_index_migration_unfinished(scratch_database, checksum)
 
-    recovered: Final = _migration_job(True) if use_v2_migration_job else _recover_tool_index_migration(scratch_database)
+    recovered: Final = (
+        ProxyExtrasDBManager.run_migration_job()
+        if use_v2_migration_job
+        else _recover_tool_index_migration(scratch_database)
+    )
 
     assert recovered is expected
     with psycopg.connect(scratch_database) as conn:
@@ -506,7 +501,7 @@ def test_a_failed_tool_index_run_of_the_shipped_file_is_rolled_back_and_its_inde
         scratch_database, hashlib.sha256(ORIGINAL_MIGRATION_SQL[TOOL_INDEX_MIGRATION].encode()).hexdigest()
     )
 
-    assert _migration_job(True) is True
+    assert ProxyExtrasDBManager.run_migration_job() is True
 
     _assert_no_pending_migrations(scratch_database)
     with psycopg.connect(scratch_database) as conn:
@@ -530,7 +525,7 @@ def test_a_failed_tool_index_run_of_the_shipped_file_is_rolled_back_and_its_inde
 def test_a_failed_tool_index_row_with_an_unknown_checksum_is_left_for_the_operator(scratch_database: str) -> None:
     _fail_the_tool_index_migration(scratch_database, hashlib.sha256(b"unrelated checksum").hexdigest())
 
-    assert not recover(scratch_database, PACKAGE / "migrations", TOOL_INDEX_MIGRATION, None, legacy=False)
+    assert not recover(scratch_database, PACKAGE / "migrations", TOOL_INDEX_MIGRATION, None)
 
     assert _ledger(scratch_database)[TOOL_INDEX_MIGRATION] == (False, False)
 
@@ -544,7 +539,7 @@ def test_a_failed_row_whose_migration_still_runs_sql_in_this_build_is_left_for_t
     still_building.parent.mkdir(parents=True)
     still_building.write_text(ORIGINAL_MIGRATION_SQL[CALL_ID_INDEX_MIGRATION])
 
-    assert not recover(partitioned_database, still_building.parents[1], CALL_ID_INDEX_MIGRATION, None, legacy=False)
+    assert not recover(partitioned_database, still_building.parents[1], CALL_ID_INDEX_MIGRATION, None)
 
     assert _ledger(partitioned_database)[CALL_ID_INDEX_MIGRATION] == (False, False)
 
@@ -553,7 +548,7 @@ def test_a_failed_row_whose_migration_still_runs_sql_in_this_build_is_left_for_t
 def test_a_migration_without_a_failed_row_is_not_touched(partitioned_database: str) -> None:
     before: Final = _ledger(partitioned_database)
 
-    recover(partitioned_database, PACKAGE / "migrations", CALL_ID_INDEX_MIGRATION, None, legacy=False)
+    recover(partitioned_database, PACKAGE / "migrations", CALL_ID_INDEX_MIGRATION, None)
 
     assert _ledger(partitioned_database) == before
 
@@ -590,7 +585,7 @@ def _wait_until(condition: Callable[[], bool], what: str, seconds: float = 180.0
 def test_a_migration_killed_at_the_deploy_time_limit_is_rolled_back_and_applied_once_the_table_lock_is_free(
     scratch_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert _migration_job(True) is True
+    assert ProxyExtrasDBManager.run_migration_job() is True
     with psycopg.connect(scratch_database, autocommit=True) as conn:
         conn.execute("DELETE FROM _prisma_migrations WHERE migration_name = %s", (AGENT_IDENTITY_MIGRATION,))
         conn.execute('ALTER TABLE "LiteLLM_SpendLogs" DROP COLUMN billing_agent_id')
@@ -608,7 +603,7 @@ def test_a_migration_killed_at_the_deploy_time_limit_is_rolled_back_and_applied_
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         released: Final = pool.submit(release_the_table_once_the_killed_run_is_rolled_back)
-        finished: Final = _migration_job(True)
+        finished: Final = ProxyExtrasDBManager.run_migration_job()
         released.result()
 
     assert finished is True
@@ -970,41 +965,37 @@ def test_a_process_holding_the_migration_lock_makes_the_build_wait_for_the_next_
 
 
 @requires_db
-@RESOLVERS
 def test_a_migration_job_that_could_not_build_the_indexes_reports_failure_and_succeeds_when_rerun(
-    scratch_database: str, use_v2_resolver: bool
+    scratch_database: str,
 ) -> None:
     """The migration job waits for the build and exits by run_migration_job's result; a job
     that exits 0 with the indexes missing would leave the table unindexed until the next
     deploy or until a serving proxy's background build gets to them."""
     with psycopg.connect(scratch_database, autocommit=True) as other_replica:
         other_replica.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
-        assert _migration_job(use_v2_resolver) is False
+        assert ProxyExtrasDBManager.run_migration_job() is False
         _assert_every_ledger_row_is_finished(scratch_database)
         assert _index_validity(scratch_database, "litellm_call_id_idx") == {}
 
-    assert _migration_job(use_v2_resolver) is True
+    assert ProxyExtrasDBManager.run_migration_job() is True
     assert _index_validity(scratch_database, "litellm_call_id_idx") == {CALL_ID_INDEX: True}
     assert _index_validity(scratch_database, "api_key_startTime_idx") == {API_KEY_INDEX: True}
 
 
 @requires_db
-@RESOLVERS
-def test_the_serving_proxy_setup_applies_the_inert_migrations_and_builds_no_index(
-    partitioned_database: str, use_v2_resolver: bool
-) -> None:
+def test_the_serving_proxy_setup_applies_the_inert_migrations_and_builds_no_index(partitioned_database: str) -> None:
     """setup_database alone applies the inert files and builds nothing, so a serving proxy's
     readiness is never held up by an index build; the build it starts afterwards, or the
     migration job, is what puts the indexes in place."""
     api_key_index_before: Final = _index_validity(partitioned_database, "api_key_startTime_idx")
-    assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=use_v2_resolver) is True
+    assert ProxyExtrasDBManager.setup_database() is True
 
     _assert_every_ledger_row_is_finished(partitioned_database)
     _assert_no_pending_migrations(partitioned_database)
     assert _index_validity(partitioned_database, "litellm_call_id_idx") == {}
     assert _index_validity(partitioned_database, "api_key_startTime_idx") == api_key_index_before
 
-    assert _migration_job(use_v2_resolver) is True
+    assert ProxyExtrasDBManager.run_migration_job() is True
     _assert_index_covers_every_partition(partitioned_database, API_KEY_INDEX, "api_key_startTime_idx")
     _assert_index_covers_every_partition(partitioned_database, CALL_ID_INDEX, "litellm_call_id_idx")
 
@@ -1263,15 +1254,13 @@ def test_a_different_partial_predicate_is_not_adopted(scratch_database: str, def
 
 
 @requires_db
-@RESOLVERS
 def test_a_pending_migration_upgrade_keeps_the_partial_workaround_index(
     scratch_database: str,
-    use_v2_resolver: bool,
 ) -> None:
     original: Final = _create_index(
         scratch_database, END_USER_INDEX.name, END_USER_INDEX.table, END_USER_INDEX.definition
     )
-    assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=use_v2_resolver) is True
+    assert ProxyExtrasDBManager.setup_database() is True
     _assert_no_pending_migrations(scratch_database)
     assert _index_oids(scratch_database, END_USER_INDEX.table)[END_USER_INDEX.name] == original
     assert ensure_request_log_indexes(scratch_database, "public") is True
@@ -1284,7 +1273,7 @@ def test_a_failed_end_user_index_build_fails_the_job_after_applying_the_upgrade(
         conn.execute(
             sql.SQL('CREATE INDEX {} ON "LiteLLM_ErrorLogs" (request_id)').format(sql.Identifier(END_USER_INDEX.name))
         )
-    assert ProxyExtrasDBManager.run_migration_job(use_migrate=True) is False
+    assert ProxyExtrasDBManager.run_migration_job() is False
     _assert_no_pending_migrations(scratch_database)
     assert _indexed_table(scratch_database, END_USER_INDEX.name) == "LiteLLM_ErrorLogs"
 
@@ -1504,10 +1493,9 @@ _HASH_LEGACY_KEYS: Final = (
 
 
 @requires_db
-@RESOLVERS
 @pytest.mark.parametrize("release", (API_KEY_INDEX_MIGRATION,), ids=("v1.102.1",))
 def test_the_migration_job_applies_every_migration_and_only_the_index_build_waits_for_too_long_keys(
-    scratch_database: str, use_v2_resolver: bool
+    scratch_database: str,
 ) -> None:
     """Rows never stop an upgrade. The migrations go through, and the one request-log index
     whose keys do not fit is left for the next build with the rows named in the log."""
@@ -1517,13 +1505,13 @@ def test_the_migration_job_applies_every_migration_and_only_the_index_build_wait
         _insert_spend_log_with_key(conn, "hashed-1", "a" * 64)
     ledger_before: Final = _ledger(scratch_database)
 
-    assert ProxyExtrasDBManager.run_migration_job(use_migrate=True, use_v2_resolver=use_v2_resolver) is False
+    assert ProxyExtrasDBManager.run_migration_job() is False
     assert len(_ledger(scratch_database)) > len(ledger_before), "the rows must not hold back a single migration"
     assert API_KEY_INDEX not in _index_validity(scratch_database, "api_key_startTime_idx")
 
     with psycopg.connect(scratch_database, autocommit=True) as conn:
         conn.execute(_HASH_LEGACY_KEYS)
-    assert ProxyExtrasDBManager.run_migration_job(use_migrate=True, use_v2_resolver=use_v2_resolver) is True
+    assert ProxyExtrasDBManager.run_migration_job() is True
     assert _index_validity(scratch_database, "api_key_startTime_idx") == {API_KEY_INDEX: True}
 
 
@@ -1532,7 +1520,7 @@ def test_the_migration_job_applies_every_migration_and_only_the_index_build_wait
 def test_a_serving_proxy_index_build_that_meets_too_long_keys_reports_the_rows_instead_of_the_postgres_error(
     scratch_database: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=True) is True
+    assert ProxyExtrasDBManager.setup_database() is True
     with psycopg.connect(scratch_database, autocommit=True) as conn:
         _insert_spend_log_with_key(conn, "legacy-1", _legacy_bearer_token())
 
@@ -1755,14 +1743,14 @@ def test_the_cli_summary_turns_from_postgres_error_to_timings_once_the_rows_are_
     with psycopg.connect(scratch_database, autocommit=True) as conn:
         conn.execute('INSERT INTO "LiteLLM_TeamTable" ("team_id") VALUES (%s)', ("no-alias",))
 
-    ok, summary = ProxyExtrasDBManager.migration_dry_run_summary(use_migrate=True)
+    ok, summary = ProxyExtrasDBManager.migration_dry_run_summary()
     assert ok is False
     assert summary.startswith(f"Migration {REQUIRE_TEAM_ALIAS} fails on this database after "), summary
     assert "contains null values" in summary
 
     with psycopg.connect(scratch_database, autocommit=True) as conn:
         conn.execute('UPDATE "LiteLLM_TeamTable" SET "team_alias" = \'filled\' WHERE "team_alias" IS NULL')
-    ok_after, summary_after = ProxyExtrasDBManager.migration_dry_run_summary(use_migrate=True)
+    ok_after, summary_after = ProxyExtrasDBManager.migration_dry_run_summary()
     assert ok_after is True
     assert summary_after.startswith("1 pending migration(s) applied one at a time in a dry run"), summary_after
     assert f"\n  {REQUIRE_TEAM_ALIAS}: " in summary_after
@@ -1808,37 +1796,17 @@ def test_a_migration_that_depends_on_the_one_before_it_is_replayed_with_it_while
 
 @requires_db
 @pytest.mark.parametrize("release", (CURRENT_RELEASE,), ids=("current",))
-def test_a_database_with_tables_but_no_ledger_is_judged_by_the_schema_diff_instead_of_replaying_history(
-    scratch_database: str, tmp_path: Path
+def test_a_database_with_tables_but_no_ledger_fails_the_dry_run_with_the_baseline_steps(
+    scratch_database: str,
 ) -> None:
     with psycopg.connect(scratch_database, autocommit=True) as conn:
         conn.execute("DROP TABLE _prisma_migrations")
-        matching: Final = migration_dry_run.dry_run(conn, "public", PACKAGE / "migrations", baseline_check=lambda: None)
-        differing: Final = migration_dry_run.dry_run(
-            conn,
-            "public",
-            PACKAGE / "migrations",
-            baseline_check=lambda: (
-                "the schema differs from this build. prisma migrate diff:\nALTER TABLE x ADD COLUMN y TEXT;"
-            ),
-        )
-        custom: Final = migration_dry_run.dry_run(
-            conn,
-            "public",
-            PACKAGE / "migrations",
-            baseline_check=lambda: ProxyExtrasDBManager._baseline_refusal(
-                _extras_with_scratch_migration(
-                    tmp_path, "20991231000000_custom", 'ALTER TABLE "LiteLLM_TeamTable" ADD COLUMN "c" TEXT;\n'
-                )
-            ),
-        )
+        result: Final = migration_dry_run.dry_run(conn, "public", PACKAGE / "migrations")
+        recreated: Final = conn.execute("SELECT to_regclass('_prisma_migrations')").fetchone()
 
-    assert matching.ok is True and matching.applied == ()
-    assert "nothing to dry-run" in migration_dry_run.report(matching)
-    assert differing.ok is False
-    assert "ALTER TABLE x ADD COLUMN y TEXT;" in migration_dry_run.report(differing)
-    assert custom.ok is False
-    assert "custom migration history" in migration_dry_run.report(custom)
+    assert result.ok is False and result.applied == ()
+    assert migration_dry_run.report(result) == BASELINE_REQUIRED
+    assert recreated == (None,), "a dry run must not create the migration history"
 
 
 def _partition_bounds(database_url: str) -> dict[str, str]:
@@ -1892,12 +1860,9 @@ def sql_ascii_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 
 
 @requires_db
-@RESOLVERS
-def test_a_sql_ascii_database_migrates_on_every_boot_and_gets_its_request_log_indexes(
-    sql_ascii_database: str, use_v2_resolver: bool
-) -> None:
-    assert _migration_job(use_v2_resolver) is True
-    assert _migration_job(use_v2_resolver) is True
+def test_a_sql_ascii_database_migrates_on_every_boot_and_gets_its_request_log_indexes(sql_ascii_database: str) -> None:
+    assert ProxyExtrasDBManager.run_migration_job() is True
+    assert ProxyExtrasDBManager.run_migration_job() is True
 
     assert ensure_request_log_indexes(sql_ascii_database, "public") is True
     with psycopg.connect(sql_ascii_database, client_encoding="utf8") as conn:

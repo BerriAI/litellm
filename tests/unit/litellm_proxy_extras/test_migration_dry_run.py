@@ -1,7 +1,8 @@
 from typing import Final
 
 import pytest
-from litellm_proxy_extras.migration_dry_run import Applied, Baseline, DryRun, Rejected, report, transactional
+from litellm_proxy_extras.migration_dry_run import Applied, DryRun, Rejected, report, transactional
+from litellm_proxy_extras.sql_migrations import BASELINE_REQUIRED
 
 INDEX: Final = 'CREATE INDEX IF NOT EXISTS "a_idx" ON "T"("c")'
 
@@ -61,20 +62,7 @@ def test_a_migration_that_needed_the_one_before_it_says_which_were_replayed_in_f
     )
 
 
-def test_a_database_without_history_that_matches_this_build_has_nothing_to_dry_run() -> None:
-    result: Final = DryRun((), None, Baseline(None))
-    assert result.ok is True
-    assert report(result) == (
-        "No migration history and the schema matches this build, the proxy baselines it at boot, nothing to dry-run."
-    )
-
-
-def test_a_database_without_history_the_boot_refuses_to_baseline_reports_the_refusal() -> None:
-    result: Final = DryRun(
-        (), None, Baseline('the schema differs from this build. prisma migrate diff:\n-- AlterTable\nALTER TABLE "x"')
-    )
+def test_a_database_with_tables_but_no_history_fails_the_dry_run_with_the_baseline_steps() -> None:
+    result: Final = DryRun((), None, needs_baseline=True)
     assert result.ok is False
-    assert report(result) == (
-        "No migration history and the proxy cannot baseline it at boot: "
-        'the schema differs from this build. prisma migrate diff:\n-- AlterTable\nALTER TABLE "x"'
-    )
+    assert report(result) == BASELINE_REQUIRED

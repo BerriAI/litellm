@@ -73,7 +73,6 @@ def test_reload_replaces_every_worker_and_shutdown_leaves_none(
         config=config,
         remove_environment=("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "PYTHON_DOTENV_DISABLED"),
         workers=workers,
-        database_setup=(),
         extra_arguments=("--reload",),
     ) as owned:
         initial: Final = eventually(

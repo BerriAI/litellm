@@ -1,11 +1,10 @@
 import glob
 import os
 import re
-import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Final, NoReturn
+from typing import Final
 
 import pytest
 from psycopg.conninfo import conninfo_to_dict
@@ -17,13 +16,8 @@ sys.path.insert(
     ),
 )
 
-from litellm_proxy_extras.utils import (
-    PARTITIONED_SPEND_LOGS_PUSH_ERROR,
-    ProxyExtrasDBManager,
-    _redact_command_error,
-    _redact_credentials,
-    filter_partitioned_spend_logs_diff,
-)
+from litellm_proxy_extras._redaction import _redact_credentials
+from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
 # Path to the migrations directory
 _MIGRATIONS_DIR = os.path.abspath(
@@ -500,271 +494,7 @@ class TestMigrationGuardScope:
         assert not redundant, f"these no longer violate and should be removed: {redundant}"
 
 
-_PARTITIONED_DRIFT_SQL = """-- AlterTable
-ALTER TABLE "LiteLLM_BudgetTable" ADD COLUMN     "updated_by" TEXT;
-
--- AlterTable
-ALTER TABLE "LiteLLM_SpendLogs" DROP CONSTRAINT "LiteLLM_SpendLogs_pkey",
-ADD COLUMN     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-ADD COLUMN     "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-ADD CONSTRAINT "LiteLLM_SpendLogs_pkey" PRIMARY KEY ("request_id");
-
--- DropTable
-DROP TABLE "LiteLLM_SpendLogs_legacy";
-"""
-
-
-class TestPartitionedSpendLogsDriftFilter:
-    """A doc-partitioned LiteLLM_SpendLogs (litellm/scripts/db/partition_spend_logs.sql) has a
-    composite primary key that schema.prisma cannot express, so `prisma migrate diff`
-    emits a primary-key rewrite that Postgres rejects, aborting the whole drift script
-    before its legitimate statements run."""
-
-    def test_pk_rewrite_and_runbook_artifact_drops_are_removed(self):
-        filtered = filter_partitioned_spend_logs_diff(_PARTITIONED_DRIFT_SQL)
-        assert 'DROP CONSTRAINT "LiteLLM_SpendLogs_pkey"' not in filtered
-        assert 'PRIMARY KEY ("request_id")' not in filtered
-        assert "LiteLLM_SpendLogs_legacy" not in filtered
-
-    def test_legitimate_statements_in_the_same_script_are_kept(self):
-        filtered = filter_partitioned_spend_logs_diff(_PARTITIONED_DRIFT_SQL)
-        assert 'ALTER TABLE "LiteLLM_BudgetTable" ADD COLUMN     "updated_by" TEXT;' in filtered
-        assert 'ADD COLUMN     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP' in filtered
-        assert 'ADD COLUMN     "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP' in filtered
-        assert filtered.count('ALTER TABLE "LiteLLM_SpendLogs"') == 1
-
-    def test_an_alter_containing_only_the_pk_rewrite_is_dropped_entirely(self):
-        sql = (
-            'ALTER TABLE "LiteLLM_SpendLogs" DROP CONSTRAINT "LiteLLM_SpendLogs_pkey",\n'
-            'ADD CONSTRAINT "LiteLLM_SpendLogs_pkey" PRIMARY KEY ("request_id");\n'
-        )
-        assert filter_partitioned_spend_logs_diff(sql).strip() == ""
-
-    def test_other_tables_pk_changes_are_untouched(self):
-        sql = (
-            'ALTER TABLE "LiteLLM_TeamTable" DROP CONSTRAINT "LiteLLM_TeamTable_pkey",\n'
-            'ADD CONSTRAINT "LiteLLM_TeamTable_pkey" PRIMARY KEY ("team_id");\n'
-        )
-        filtered = filter_partitioned_spend_logs_diff(sql)
-        assert 'DROP CONSTRAINT "LiteLLM_TeamTable_pkey"' in filtered
-        assert 'PRIMARY KEY ("team_id")' in filtered
-
-
-class TestPartitionedSpendLogsPushGuard:
-    def _forbid_subprocess(self, monkeypatch):
-        import litellm_proxy_extras.utils as utils_module
-
-        def fail_run(cmd, **kwargs):
-            raise AssertionError(f"run_prisma should not be called, got: {cmd}")
-
-        monkeypatch.setattr(utils_module.prisma_toolchain, "run_prisma", fail_run)
-
-    def test_v1_db_push_fails_fast_with_guidance(self, monkeypatch):
-        monkeypatch.setattr(
-            ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: True)
-        )
-        self._forbid_subprocess(monkeypatch)
-        with pytest.raises(RuntimeError) as err:
-            ProxyExtrasDBManager._run_migrations(use_migrate=False, use_v2_resolver=False)
-        assert str(err.value) == PARTITIONED_SPEND_LOGS_PUSH_ERROR
-
-    def test_v2_db_push_fails_fast_with_guidance(self, monkeypatch):
-        monkeypatch.setattr(
-            ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: True)
-        )
-        self._forbid_subprocess(monkeypatch)
-        with pytest.raises(RuntimeError) as err:
-            ProxyExtrasDBManager._setup_database_v2(use_migrate=False)
-        assert str(err.value) == PARTITIONED_SPEND_LOGS_PUSH_ERROR
-
-
-class _FakeCursor:
-    def fetchone(self):
-        return (1,)
-
-
-class _FakePsycopgConn:
-    def __init__(self, executed):
-        self._executed = executed
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-    def execute(self, query, params):
-        self._executed.append((query, params))
-        return _FakeCursor()
-
-
-class TestLensRenamePendingCheck:
-    _DATABASE_URL: Final = "postgresql://litellm:hunter2@localhost:5432/litellm"
-
-    def test_database_failure_text_reaches_the_raised_message(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import psycopg
-
-        monkeypatch.setenv("DATABASE_URL", self._DATABASE_URL)
-
-        def refuse(conninfo: str, *, connect_timeout: int, autocommit: bool, client_encoding: str) -> NoReturn:
-            raise psycopg.OperationalError("FATAL:  sorry, too many clients already")
-
-        with pytest.raises(RuntimeError) as err:
-            ProxyExtrasDBManager.raise_if_lens_rename_pending(connect=refuse)
-        assert "FATAL:  sorry, too many clients already" in str(err.value)
-
-    def test_password_libpq_echoes_is_redacted_from_the_message(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import psycopg
-
-        password: Final = "p%zzword"
-        database_url: Final = f"postgresql://litellm:{password}@localhost:5432/litellm"
-        monkeypatch.setenv("DATABASE_URL", database_url)
-        monkeypatch.delenv("DIRECT_URL", raising=False)
-        with pytest.raises(psycopg.Error) as libpq:
-            psycopg.connect(database_url, connect_timeout=10, autocommit=True)
-
-        def raise_libpq_error(
-            conninfo: str, *, connect_timeout: int, autocommit: bool, client_encoding: str
-        ) -> NoReturn:
-            raise libpq.value
-
-        with pytest.raises(RuntimeError) as err:
-            ProxyExtrasDBManager.raise_if_lens_rename_pending(connect=raise_libpq_error)
-        assert password not in str(err.value)
-        assert str(err.value).endswith(str(libpq.value).strip().replace(password, "REDACTED"))
-
-    def test_legacy_tables_keep_their_own_message(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DATABASE_URL", self._DATABASE_URL)
-        executed: Final[list[tuple[str, tuple[str]]]] = []
-
-        def legacy_tables_present(
-            conninfo: str, *, connect_timeout: int, autocommit: bool, client_encoding: str
-        ) -> _FakePsycopgConn:
-            return _FakePsycopgConn(executed)
-
-        with pytest.raises(RuntimeError) as err:
-            ProxyExtrasDBManager.raise_if_lens_rename_pending(connect=legacy_tables_present)
-        assert str(err.value).startswith("Legacy Lens tables exist.")
-        assert executed[0][1] == ("public",)
-
-
-class TestCustomerMemberBudgetRenamePendingCheck:
-    _DATABASE_URL: Final = "postgresql://litellm:hunter2@localhost:5432/litellm?schema=tenant_a"
-
-    def test_a_leftover_budget_template_id_column_refuses_the_push(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DATABASE_URL", self._DATABASE_URL)
-        executed: Final[list[tuple[str, tuple[str]]]] = []
-
-        def legacy_column_present(
-            conninfo: str, *, connect_timeout: int, autocommit: bool, client_encoding: str
-        ) -> _FakePsycopgConn:
-            return _FakePsycopgConn(executed)
-
-        with pytest.raises(RuntimeError) as err:
-            ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending(connect=legacy_column_present)
-        assert "20261112120000_rename_customer_member_budget_columns" in str(err.value)
-        assert executed[0][1] == ("tenant_a",)
-
-    def test_an_unreachable_database_refuses_the_push(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import psycopg
-
-        monkeypatch.setenv("DATABASE_URL", self._DATABASE_URL)
-
-        def refuse(conninfo: str, *, connect_timeout: int, autocommit: bool, client_encoding: str) -> NoReturn:
-            raise psycopg.OperationalError("FATAL:  sorry, too many clients already")
-
-        with pytest.raises(RuntimeError) as err:
-            ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending(connect=refuse)
-        assert "FATAL:  sorry, too many clients already" in str(err.value)
-
-
-class TestSpendLogsPartitionDetectionSchemaScope:
-    """A same-named LiteLLM_SpendLogs in another schema must not trip the
-    detector: the catalog lookup has to be scoped to Prisma's target schema."""
-
-    def _detect(self, monkeypatch, database_url):
-        import sys
-        import types
-
-        executed = []
-        fake_psycopg = types.ModuleType("psycopg")
-        fake_psycopg.connect = lambda url, **kwargs: _FakePsycopgConn(executed)
-        fake_psycopg.OperationalError = type("OperationalError", (Exception,), {})
-        fake_psycopg.DatabaseError = type("DatabaseError", (Exception,), {})
-        monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
-        monkeypatch.setenv("DATABASE_URL", database_url)
-        assert ProxyExtrasDBManager.spend_logs_is_partitioned() is True
-        return executed[0]
-
-    def test_lookup_is_scoped_to_the_schema_url_param(self, monkeypatch):
-        query, params = self._detect(
-            monkeypatch, "postgresql://u:p@localhost:5432/db?schema=tenant_a"
-        )
-        assert "pg_namespace" in query
-        assert "n.nspname = %s" in query
-        assert params == ("tenant_a",)
-
-    def test_lookup_falls_back_to_public_without_a_schema_param(self, monkeypatch):
-        query, params = self._detect(monkeypatch, "postgresql://u:p@localhost:5432/db")
-        assert "n.nspname = %s" in query
-        assert params == ("public",)
-
-    def test_only_partitioned_relations_match(self, monkeypatch):
-        query, _ = self._detect(monkeypatch, "postgresql://u:p@localhost:5432/db")
-        assert "pg_partitioned_table" in query
-
-
-class TestSpendLogsPartitionDetectionMissingPsycopg:
-    """psycopg ships in the `extra_proxy` install, but a stripped-down image
-    can still lack it. When it does, detection must fail closed to False
-    (never crash the migration path) and say so loudly, because a silent
-    False here is what let a genuinely partitioned LiteLLM_SpendLogs hit the
-    unfiltered primary-key rewrite in production."""
-
-    def test_missing_psycopg_returns_false(self, monkeypatch):
-        monkeypatch.setitem(sys.modules, "psycopg", None)
-        monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost:5432/db")
-        assert ProxyExtrasDBManager.spend_logs_is_partitioned() is False
-
-    def test_missing_psycopg_logs_a_warning(self, monkeypatch, caplog):
-        monkeypatch.setitem(sys.modules, "psycopg", None)
-        monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost:5432/db")
-        with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
-            ProxyExtrasDBManager.spend_logs_is_partitioned()
-        assert any(
-            "psycopg is not installed" in record.message for record in caplog.records
-        )
-
-
 _LOCK_TIMEOUT_MIGRATION: Final = "20260818000000_add_spend_log_timestamps"
-
-
-@pytest.mark.parametrize(
-    "pooled,direct,expected",
-    (
-        ("postgresql://pool/db?pgbouncer=true", None, "postgresql://pool/db?pgbouncer=true"),
-        (
-            "postgresql://pool/db?pgbouncer=true",
-            "postgresql://writer/db",
-            "postgresql://writer/db?schema=public",
-        ),
-        (
-            "postgresql://pool/db?schema=tenant%20one&pgbouncer=true",
-            "postgresql://writer/db?sslmode=require&schema=wrong",
-            "postgresql://writer/db?sslmode=require&schema=tenant+one",
-        ),
-    ),
-)
-def test_v2_migrations_use_the_direct_connection_with_the_runtime_schema(pooled, direct, expected):
-    from litellm_proxy_extras.migration_lock import migration_environment
-
-    environment = {"DATABASE_URL": pooled, "PRISMA_OFFLINE_MODE": "true"}
-    configured = {**environment, **({"DIRECT_URL": direct} if direct else {})}
-    migrated = migration_environment(configured)
-
-    assert migrated["DATABASE_URL"] == expected
-    assert migrated["PRISMA_OFFLINE_MODE"] == "true"
-    assert configured["DATABASE_URL"] == pooled
 
 
 class TestLogMigrationLockHolders:
@@ -1216,8 +946,8 @@ class TestRunMigrationJob:
     @pytest.fixture
     def setup(self, calls):
         def record(result: bool):
-            def setup_database(use_migrate: bool, use_v2_resolver: bool) -> bool:
-                calls.append(("setup", use_migrate, use_v2_resolver))
+            def setup_database() -> bool:
+                calls.append(("setup",))
                 return result
 
             return setup_database
@@ -1236,45 +966,19 @@ class TestRunMigrationJob:
         return record
 
     def test_the_job_builds_the_indexes_after_the_migrations_succeed(self, calls, setup, build):
-        assert ProxyExtrasDBManager.run_migration_job(True, False, setup=setup(True), build=build(True)) is True
+        assert ProxyExtrasDBManager.run_migration_job(setup=setup(True), build=build(True)) is True
 
-        assert calls == [("setup", True, False), ("build",)]
+        assert calls == [("setup",), ("build",)]
 
     def test_the_job_fails_without_building_when_the_migrations_fail(self, calls, setup, build):
-        assert ProxyExtrasDBManager.run_migration_job(True, True, setup=setup(False), build=build(True)) is False
+        assert ProxyExtrasDBManager.run_migration_job(setup=setup(False), build=build(True)) is False
 
-        assert calls == [("setup", True, True)]
+        assert calls == [("setup",)]
 
     def test_the_job_fails_when_an_index_could_not_be_built(self, calls, setup, build):
-        assert ProxyExtrasDBManager.run_migration_job(True, True, setup=setup(True), build=build(False)) is False
+        assert ProxyExtrasDBManager.run_migration_job(setup=setup(True), build=build(False)) is False
 
-        assert calls == [("setup", True, True), ("build",)]
-
-
-class TestMigrationJobOwnedDrift:
-    JOB_INDEXES = (
-        "-- CreateIndex\n"
-        'CREATE INDEX "LiteLLM_SpendLogs_litellm_call_id_idx" ON "LiteLLM_SpendLogs"("litellm_call_id");\n'
-        "\n-- CreateIndex\n"
-        'CREATE INDEX "LiteLLM_SpendLogs_api_key_startTime_idx" ON "LiteLLM_SpendLogs"("api_key", "startTime");\n'
-    )
-
-    def test_a_plain_spend_logs_table_only_loses_the_migration_job_indexes(self):
-        filtered = ProxyExtrasDBManager._filter_migration_job_owned_drift(
-            _PARTITIONED_DRIFT_SQL + self.JOB_INDEXES, partitioned=False
-        )
-        assert "LiteLLM_SpendLogs_litellm_call_id_idx" not in filtered
-        assert "LiteLLM_SpendLogs_api_key_startTime_idx" not in filtered
-        assert 'PRIMARY KEY ("request_id")' in filtered
-
-    def test_a_partitioned_spend_logs_table_also_loses_its_partitioning_artifacts(self):
-        filtered = ProxyExtrasDBManager._filter_migration_job_owned_drift(
-            _PARTITIONED_DRIFT_SQL + self.JOB_INDEXES, partitioned=True
-        )
-        assert "LiteLLM_SpendLogs_litellm_call_id_idx" not in filtered
-        assert 'PRIMARY KEY ("request_id")' not in filtered
-        assert "LiteLLM_SpendLogs_legacy" not in filtered
-        assert 'ALTER TABLE "LiteLLM_BudgetTable" ADD COLUMN     "updated_by" TEXT;' in filtered
+        assert calls == [("setup",), ("build",)]
 
 
 @pytest.mark.parametrize(
@@ -1376,58 +1080,6 @@ def test_redact_credentials_masks_passwords_in_embedded_urls(
     else:
         monkeypatch.setenv("DIRECT_URL", direct_url)
     assert _redact_credentials(text) == expected
-
-
-@pytest.mark.parametrize("password", ("zq'7x", 'zq"7x', "zq'\"7x", "zq 7x", "zq@7x"))
-def test_redact_command_error_masks_url_arguments(password: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    database_url: Final = f"postgresql://u:{password}@db:5432/litellm"
-    monkeypatch.setenv("DATABASE_URL", database_url)
-    monkeypatch.delenv("DIRECT_URL", raising=False)
-    error: Final = subprocess.CalledProcessError(1, ["prisma", "migrate", "diff", "--to-url", database_url])
-
-    message: Final = _redact_command_error(error)
-
-    assert "zq" not in message
-    assert "7x" not in message
-    assert "postgresql://REDACTED@db:5432/litellm" in message
-    assert "returned non-zero exit status 1" in message
-
-
-@pytest.mark.parametrize(
-    "command",
-    (
-        None,
-        Path("/usr/bin/prisma"),
-        7,
-        ("prisma", "migrate", "deploy"),
-        ["prisma", "migrate", "deploy"],
-        "prisma migrate deploy",
-    ),
-)
-def test_redact_command_error_preserves_unredacted_command_format(
-    command: object, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    monkeypatch.delenv("DIRECT_URL", raising=False)
-    error: Final = subprocess.CalledProcessError(1, command)
-
-    assert _redact_command_error(error) == str(error)
-
-
-def test_redact_command_error_masks_password_in_tuple_url_argument(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    password: Final = "zq 7x"
-    database_url: Final = f"postgresql://u:{password}@db:5432/litellm"
-    monkeypatch.setenv("DATABASE_URL", database_url)
-    monkeypatch.delenv("DIRECT_URL", raising=False)
-    error: Final = subprocess.CalledProcessError(1, ("prisma", "migrate", "deploy", "--to-url", database_url))
-
-    message: Final = _redact_command_error(error)
-
-    assert message.startswith("Command '('")
-    assert password not in message
-    assert "postgresql://REDACTED@db:5432/litellm" in message
 
 
 def test_repair_survives_an_unreachable_database(monkeypatch: pytest.MonkeyPatch) -> None:

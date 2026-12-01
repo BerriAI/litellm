@@ -28,15 +28,15 @@ def union_waiting_identities(
 
 
 class TestMigrationStartup:
-    @pytest.mark.parametrize("replicas,v2", ((1, True), (3, True), (1, False)))
+    @pytest.mark.parametrize("replicas", (1, 3))
     @meta(
         Subject(
             domain=Domain.DB,
         )
     )
-    def test_fresh_database(self, containers: Containers, databases: Databases, replicas: int, v2: bool) -> None:
+    def test_fresh_database(self, containers: Containers, databases: Databases, replicas: int) -> None:
         with databases.create() as database, ExitStack() as stack:
-            ready(tuple(stack.enter_context(containers.start(database, v2=v2)) for _ in range(replicas)), database)
+            ready(tuple(stack.enter_context(containers.start(database)) for _ in range(replicas)), database)
             assert database.query(
                 "SELECT count(*) FROM _prisma_migrations WHERE finished_at IS NULL AND rolled_back_at IS NULL"
             ) == ((0,),)
@@ -160,17 +160,16 @@ class TestMigrationStartup:
                 "SELECT finished_at IS NULL FROM _prisma_migrations WHERE migration_name = %s", (COMPLETE.name,)
             ) == ((True,),)
 
-    @pytest.mark.parametrize("v2", (True, False))
     @meta(
         Subject(
             domain=Domain.DB,
         )
     )
-    def test_restart_preserves_history_and_data(self, containers: Containers, database: Database, v2: bool) -> None:
+    def test_restart_preserves_history_and_data(self, containers: Containers, database: Database) -> None:
         history: Final = database.history()
         before: Final = database.query('SELECT token FROM "LiteLLM_VerificationToken" ORDER BY token')
         for _ in range(2):
-            with containers.start(database, v2=v2) as replica:
+            with containers.start(database) as replica:
                 ready((replica,), database)
         assert database.history() == history
         assert set(before).issubset(database.query('SELECT token FROM "LiteLLM_VerificationToken" ORDER BY token'))

@@ -6,7 +6,7 @@ This crate is a close-parity port of the proxy's migration tooling in `litellm/p
 
 - A host gives the engine connections through `Connector` and `Session`, and the migrations through `MigrationSource`. Every statement, rule and decision lives here, never in a host
 - Pure decisions (checksum policy, failure settlement, recovery verdicts, placeholder detection) are plain functions with unit tests. Code that talks to PostgreSQL stays a thin protocol around them
-- A job still in Python (data checks, dry run, request-log indexes, replica identity, lock-holder logs, recovery leftovers, legacy rename checks) is ported here as a step over `Session`, and the PR that ports it deletes the Python copy. No new migration logic goes into Python
+- A job still in Python (data checks, dry run, request-log indexes, replica identity, lock-holder logs, recovery leftovers) is ported here as a step over `Session`, and the PR that ports it deletes the Python copy. No new migration logic goes into Python
 
 ## Transport
 

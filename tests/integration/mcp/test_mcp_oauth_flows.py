@@ -2448,7 +2448,7 @@ def test_managed_scope_step_up_preserves_read_and_write_without_retry(
     with (
         (
             owned_proxy(
-                gateway, tmp_path / "gateway", {"DISABLE_SCHEMA_UPDATE": "true"}, config=config, database_setup=()
+                gateway, tmp_path / "gateway", {"DISABLE_SCHEMA_UPDATE": "true"}, config=config
             )
             if modern
             else nullcontext(gateway)

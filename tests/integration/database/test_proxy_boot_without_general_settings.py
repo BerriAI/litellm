@@ -10,10 +10,10 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import pytest
-from pydantic import JsonValue
 from integration._support.client import JSON_OBJECT, Gateway, list_value, object_value, string_value
 from integration._support.database import read_rows, scratch_database
-from integration._support.process import DB_PUSH, LEGACY_MIGRATE_DEPLOY, MIGRATE_DEPLOY, owned_proxy_process
+from integration._support.process import owned_proxy_process
+from pydantic import JsonValue
 
 pytestmark: Final = pytest.mark.timeout(300)
 
@@ -23,9 +23,6 @@ SHIPPED_MIGRATIONS: Final = frozenset(path.name for path in MIGRATIONS_DIR.iterd
 CANNED_REPLY: Final = "Hello! This is a mock response from the fake OpenAI endpoint."
 PROVIDER_KEY: Final = "integration-provider-key"
 SCRATCH_ONLY: Final = ("DATABASE_URL_READ_REPLICA",)
-RESOLVERS: Final = pytest.mark.parametrize(
-    "database_setup", (MIGRATE_DEPLOY, LEGACY_MIGRATE_DEPLOY), ids=("v2-resolver", "legacy-resolver")
-)
 
 
 def _config_without_general_settings(directory: Path) -> Path:
@@ -111,7 +108,7 @@ def _serves_a_completion_through_a_stored_key(proxy: Gateway, database_url: str)
     ) == [{"model_name": model}]
 
 
-def test_db_push_boots_without_general_settings_and_serves_a_stored_key(gateway: Gateway, tmp_path: Path) -> None:
+def test_boot_applies_every_shipped_migration_and_serves_a_stored_key(gateway: Gateway, tmp_path: Path) -> None:
     with (
         scratch_database() as database_url,
         owned_proxy_process(
@@ -120,25 +117,6 @@ def test_db_push_boots_without_general_settings_and_serves_a_stored_key(gateway:
             {"DATABASE_URL": database_url},
             config=_config_without_general_settings(tmp_path),
             remove_environment=SCRATCH_ONLY,
-            database_setup=DB_PUSH,
-        ) as owned,
-    ):
-        _serves_a_completion_through_a_stored_key(owned.gateway, database_url)
-
-
-@RESOLVERS
-def test_migration_resolver_applies_every_shipped_migration_and_serves_a_stored_key(
-    gateway: Gateway, tmp_path: Path, database_setup: tuple[str, ...]
-) -> None:
-    with (
-        scratch_database() as database_url,
-        owned_proxy_process(
-            gateway,
-            tmp_path,
-            {"DATABASE_URL": database_url},
-            config=_config_without_general_settings(tmp_path),
-            remove_environment=SCRATCH_ONLY,
-            database_setup=database_setup,
         ) as owned,
     ):
         ledger: Final = read_rows(
@@ -152,7 +130,7 @@ def test_migration_resolver_applies_every_shipped_migration_and_serves_a_stored_
         _serves_a_completion_through_a_stored_key(owned.gateway, database_url)
 
 
-def test_v2_resolver_boots_on_a_unix_socket_database_url(gateway: Gateway, tmp_path: Path) -> None:
+def test_boot_on_a_unix_socket_database_url(gateway: Gateway, tmp_path: Path) -> None:
     with (
         scratch_database() as database_url,
         _unix_socket_url(database_url) as socket_url,
@@ -162,7 +140,6 @@ def test_v2_resolver_boots_on_a_unix_socket_database_url(gateway: Gateway, tmp_p
             {"DATABASE_URL": socket_url},
             config=_config_without_general_settings(tmp_path),
             remove_environment=SCRATCH_ONLY,
-            database_setup=MIGRATE_DEPLOY,
         ) as owned,
     ):
         _serves_a_completion_through_a_stored_key(owned.gateway, database_url)

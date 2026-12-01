@@ -9,7 +9,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from tests.integration._support.client import Gateway, eventually
 from tests.integration._support.database import read_rows, scratch_database
-from tests.integration._support.process import MIGRATE_DEPLOY, owned_proxy
+from tests.integration._support.process import owned_proxy
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
@@ -82,7 +82,6 @@ def test_spend_log_retention_prunes_expired_guardrail_index_rows(gateway: Gatewa
             tmp_path,
             {"DATABASE_URL": database_url},
             config=_cleanup_config(tmp_path),
-            database_setup=MIGRATE_DEPLOY,
         ),
     ):
         for request_id, guardrail_id in zip(expired, guardrails, strict=True):
