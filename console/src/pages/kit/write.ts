@@ -45,6 +45,7 @@ function typed(field: Field, raw: string): unknown {
         .map((item) => item.trim())
         .filter((item) => item !== '');
     case 'json':
+    case 'secret_json':
       try {
         return JSON.parse(raw) as unknown;
       } catch {
@@ -97,7 +98,9 @@ export async function perform(
 ): Promise<Done> {
   const source = { ...values, ...context };
   const path = fillPath(submit.path, source);
-  const body = bodyOf(submit, values);
+  const fromRow = Object.fromEntries((submit.rowFields ?? []).map((name) => [name, source[name]]));
+  const typedBody = bodyOf(submit, values);
+  const body = Object.keys(fromRow).length === 0 ? typedBody : { ...(typedBody ?? {}), ...fromRow };
   let ifMatch: string | undefined;
   if (submit.etagFrom !== undefined) {
     const read = await request<unknown>('GET', fillPath(submit.etagFrom, source));
