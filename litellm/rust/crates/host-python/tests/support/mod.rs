@@ -147,13 +147,13 @@ impl Log {
 
 #[derive(Clone, Copy, Debug)]
 pub enum OpScript {
-    Answer,
+    Respond,
     RaisePython,
     RejectNatively,
     RejectRequestNatively,
     RaiseRequestPython,
     CancelRequest,
-    AwaitAnswer,
+    AwaitResponse,
     AwaitFailure,
 }
 
@@ -192,9 +192,9 @@ impl SyntheticBinding {
         }
     }
 
-    fn answer(&self, value: impl FnOnce() -> String) -> Result<String, InvokeError<Error>> {
+    fn respond(&self, value: impl FnOnce() -> String) -> Result<String, InvokeError<Error>> {
         match self.op {
-            OpScript::Answer | OpScript::AwaitAnswer | OpScript::AwaitFailure => Ok(value()),
+            OpScript::Respond | OpScript::AwaitResponse | OpScript::AwaitFailure => Ok(value()),
             OpScript::RaisePython | OpScript::RaiseRequestPython => {
                 Err(PyValueError::new_err("op failed").into())
             }
@@ -220,7 +220,7 @@ impl PythonBinding for SyntheticBinding {
         match self.op {
             OpScript::RejectRequestNatively
             | OpScript::RaiseRequestPython
-            | OpScript::CancelRequest => self.answer(String::new),
+            | OpScript::CancelRequest => self.respond(String::new),
             _ => Ok(format!("project:{}", arguments.len())),
         }
     }
@@ -266,8 +266,8 @@ impl PythonHostCalls<Synthetic> for SyntheticBinding {
         (op, reply): (&'static str, Reply<String>),
     ) -> Result<(), InvokeError<Error>> {
         self.log.push(format!("op:{op}"));
-        self.answer(|| op.to_string())
-            .map(|answer| reply.send(answer))
+        self.respond(|| op.to_string())
+            .map(|response| reply.send(response))
     }
 
     fn begin_host_call(
@@ -275,7 +275,7 @@ impl PythonHostCalls<Synthetic> for SyntheticBinding {
         py: Python<'_>,
         (op, reply): (&'static str, Reply<String>),
     ) -> Result<Option<Py<PyAny>>, InvokeError<Error>> {
-        if !matches!(self.op, OpScript::AwaitAnswer | OpScript::AwaitFailure) {
+        if !matches!(self.op, OpScript::AwaitResponse | OpScript::AwaitFailure) {
             return self.handle_host_call(py, (op, reply)).map(|()| None);
         }
         self.pending_reply = Some(reply);
@@ -300,8 +300,8 @@ impl PythonHostCalls<Synthetic> for SyntheticBinding {
         py: Python<'_>,
         result: PyResult<Py<PyAny>>,
     ) -> Result<Option<Py<PyAny>>, InvokeError<Error>> {
-        let answer = result?.extract::<String>(py)?;
-        self.pending_reply.take().unwrap().send(answer);
+        let response = result?.extract::<String>(py)?;
+        self.pending_reply.take().unwrap().send(response);
         Ok(None)
     }
 }

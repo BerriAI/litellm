@@ -610,10 +610,10 @@ async fn the_request_context_carries_the_requested_reasoning_not_its_translation
 }
 
 #[derive(Default)]
-struct RecordingAnswer(Mutex<Vec<bool>>);
+struct RecordingResponder(Mutex<Vec<bool>>);
 
-impl litellm_inference_messages::HostAnswer for RecordingAnswer {
-    fn answer(&self, stream: bool) -> futures_util::future::BoxFuture<'_, Result<(), Error>> {
+impl litellm_inference_messages::HostResponder for RecordingResponder {
+    fn respond(&self, stream: bool) -> futures_util::future::BoxFuture<'_, Result<(), Error>> {
         self.0.lock().unwrap().push(stream);
         Box::pin(async { Ok(()) })
     }
@@ -628,8 +628,8 @@ async fn an_intercepted_call_is_answered_by_the_host_before_the_mock_and_the_pro
     #[case] streaming: bool,
 ) {
     let upstream = upstream([message_response()]).await;
-    let answer = Arc::new(RecordingAnswer::default());
-    let route = messages_route(no_secrets()).with_host_answer(answer.clone());
+    let responder = Arc::new(RecordingResponder::default());
+    let route = messages_route(no_secrets()).with_host_responder(responder.clone());
     let mut request = authenticated(
         with_fields(call, json!({"stream": streaming})),
         upstream.uri(),
@@ -647,7 +647,7 @@ async fn an_intercepted_call_is_answered_by_the_host_before_the_mock_and_the_pro
         output,
         MessagesCallResponse::Complete(MessagesBody::Unchecked(body)) if body.is_empty()
     ));
-    assert_eq!(*answer.0.lock().unwrap(), vec![streaming]);
+    assert_eq!(*responder.0.lock().unwrap(), vec![streaming]);
     assert!(received(&upstream).await.is_empty());
     let facts = host.facts.lock().unwrap();
     assert_eq!(facts.len(), 1);
@@ -658,8 +658,8 @@ async fn an_intercepted_call_is_answered_by_the_host_before_the_mock_and_the_pro
 #[tokio::test]
 async fn a_call_no_interceptor_owns_never_asks_the_host(call: MessagesCall) {
     let upstream = upstream([message_response()]).await;
-    let answer = Arc::new(RecordingAnswer::default());
-    let route = messages_route(no_secrets()).with_host_answer(answer.clone());
+    let responder = Arc::new(RecordingResponder::default());
+    let route = messages_route(no_secrets()).with_host_responder(responder.clone());
     let host = RecordingHost::passthrough(authenticated(call, upstream.uri()));
 
     route
@@ -667,15 +667,15 @@ async fn a_call_no_interceptor_owns_never_asks_the_host(call: MessagesCall) {
         .await
         .unwrap();
 
-    assert!(answer.0.lock().unwrap().is_empty());
+    assert!(responder.0.lock().unwrap().is_empty());
     assert_eq!(received(&upstream).await.len(), 1);
 }
 
 #[derive(Default)]
-struct DecliningAnswer(Mutex<Vec<bool>>);
+struct DecliningResponder(Mutex<Vec<bool>>);
 
-impl litellm_inference_messages::HostAnswer for DecliningAnswer {
-    fn answer(&self, _stream: bool) -> futures_util::future::BoxFuture<'_, Result<(), Error>> {
+impl litellm_inference_messages::HostResponder for DecliningResponder {
+    fn respond(&self, _stream: bool) -> futures_util::future::BoxFuture<'_, Result<(), Error>> {
         panic!("a declined interception never asks for an answer")
     }
 
@@ -689,8 +689,8 @@ impl litellm_inference_messages::HostAnswer for DecliningAnswer {
 #[tokio::test]
 async fn an_interception_no_interceptor_takes_reaches_the_provider(call: MessagesCall) {
     let upstream = upstream([message_response()]).await;
-    let answer = Arc::new(DecliningAnswer::default());
-    let route = messages_route(no_secrets()).with_host_answer(answer.clone());
+    let responder = Arc::new(DecliningResponder::default());
+    let route = messages_route(no_secrets()).with_host_responder(responder.clone());
     let mut request = authenticated(call, upstream.uri());
     request.shaping.settings.intercepted = true;
     let host = RecordingHost::passthrough(request);
@@ -700,6 +700,6 @@ async fn an_interception_no_interceptor_takes_reaches_the_provider(call: Message
         .await
         .unwrap();
 
-    assert_eq!(*answer.0.lock().unwrap(), vec![false]);
+    assert_eq!(*responder.0.lock().unwrap(), vec![false]);
     assert_eq!(received(&upstream).await.len(), 1);
 }

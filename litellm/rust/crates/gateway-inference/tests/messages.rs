@@ -662,7 +662,7 @@ async fn reasoning_auto_summary_asks_for_summarized_thinking(#[values(false, tru
 async fn a_call_waits_for_the_first_timeout_python_reads(
     #[case] litellm_params: Value,
     #[case] settings: Value,
-    #[case] answered: bool,
+    #[case] served: bool,
 ) {
     let delay = Duration::from_secs(1);
     let upstream = MockServer::start().await;
@@ -690,7 +690,7 @@ async fn a_call_waits_for_the_first_timeout_python_reads(
     let error_type = support::json(response).await["error"]["type"].clone();
     assert_eq!(
         (status, waited, error_type),
-        if answered {
+        if served {
             (200, true, Value::Null)
         } else {
             (408, false, json!("api_error"))

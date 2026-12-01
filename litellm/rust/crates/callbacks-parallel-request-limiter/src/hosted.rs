@@ -192,10 +192,10 @@ impl Reservation<'_> {
     /// saturated counts and the exact values the PTU settlement compares in floating point.
     async fn estimate(
         &self,
-        answer: Option<Out<(i128, i128)>>,
+        response: Option<Out<(i128, i128)>>,
         call: MediaEstimate,
     ) -> Result<TokenEstimate, Stop> {
-        match answer {
+        match response {
             Some(Ok((input, output))) => Ok(TokenEstimate {
                 input: saturated(input),
                 output: saturated(output),

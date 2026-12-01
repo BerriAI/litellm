@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 pub enum ConfigError {
     /// The config reached a host step its host does not answer.
     #[error("the host does not answer {step}")]
-    Unanswered { step: &'static str },
+    NoResponse { step: &'static str },
     #[error("deployment `{model_name}` has invalid litellm_params")]
     InvalidDeployment {
         model_name: String,
