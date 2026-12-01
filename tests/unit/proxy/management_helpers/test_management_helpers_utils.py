@@ -920,7 +920,7 @@ async def test_add_new_member_with_user_email_links_default_budget():
 
     mock_prisma_client = AsyncMock()
 
-    mock_prisma_client.get_data = AsyncMock(return_value=[])
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
     mock_user_response = MagicMock()
     mock_user_response.model_dump.return_value = {
@@ -966,10 +966,8 @@ async def test_add_new_member_with_user_email_links_default_budget():
     assert result_team_membership is not None
     assert result_team_membership.budget_id == test_default_budget_id
 
-    mock_prisma_client.get_data.assert_called_once_with(
-        key_val={"user_email": test_user_email},
-        table_name="user",
-        query_type="find_all",
+    mock_prisma_client.db.litellm_usertable.find_many.assert_called_once_with(
+        where={"user_email": {"equals": test_user_email, "mode": "insensitive"}}
     )
 
     mock_prisma_client.insert_data.assert_called_once()
@@ -982,6 +980,85 @@ async def test_add_new_member_with_user_email_links_default_budget():
         where={"budget_id": test_default_budget_id}
     )
     mock_prisma_client.db.litellm_budgettable.create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_add_new_member_by_email_resolves_the_stored_row_case_insensitively():
+    """A member added by an email differing in case from the stored row must join that
+    row's team, not insert a second user for the same mailbox that the unique email
+    index would reject."""
+    from litellm.proxy._types import LitellmUserRoles
+
+    new_member = Member(user_email="user@example.com", role="user")
+
+    mock_prisma_client = AsyncMock()
+
+    existing_user = MagicMock()
+    existing_user.user_id = "stored-user"
+    existing_user.model_dump.return_value = {
+        "user_id": "stored-user",
+        "user_email": "User@Example.com",
+        "teams": ["team-1"],
+        "user_role": "internal_user",
+    }
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[existing_user])
+    mock_prisma_client.db.litellm_usertable.update_many = AsyncMock()
+    mock_prisma_client.db.litellm_budgettable.find_unique = AsyncMock(return_value=None)
+    mock_membership = MagicMock()
+    mock_membership.model_dump.return_value = {
+        "team_id": "team-1",
+        "user_id": "stored-user",
+        "budget_id": None,
+        "litellm_budget_table": None,
+    }
+    mock_prisma_client.db.litellm_teammembership.upsert = AsyncMock(return_value=mock_membership)
+
+    result_user, _ = await add_new_member(
+        new_member=new_member,
+        max_budget_in_team=None,
+        prisma_client=mock_prisma_client,
+        team_id="team-1",
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin_user", user_role=LitellmUserRoles.PROXY_ADMIN),
+        litellm_proxy_admin_name="admin",
+    )
+
+    assert result_user is not None
+    assert result_user.user_id == "stored-user"
+
+    mock_prisma_client.db.litellm_usertable.find_many.assert_called_once_with(
+        where={"user_email": {"equals": "user@example.com", "mode": "insensitive"}}
+    )
+    mock_prisma_client.insert_data.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_add_new_member_losing_an_email_race_surfaces_the_409():
+    """Creating the member's user row must refuse, with 409, an email another request
+    just inserted, instead of writing a second user row for it."""
+    from litellm.proxy._types import LitellmUserRoles
+
+    new_member = Member(user_email="raced@example.com", role="user")
+
+    mock_prisma_client = AsyncMock()
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
+    mock_prisma_client.insert_data = AsyncMock(
+        side_effect=HTTPException(
+            status_code=409, detail={"error": "User with this user_email already exists"}
+        )
+    )
+
+    with pytest.raises(HTTPException) as error:
+        await add_new_member(
+            new_member=new_member,
+            max_budget_in_team=None,
+            prisma_client=mock_prisma_client,
+            team_id="team-1",
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin_user", user_role=LitellmUserRoles.PROXY_ADMIN),
+            litellm_proxy_admin_name="admin",
+        )
+
+    assert error.value.status_code == 409
+    assert mock_prisma_client.insert_data.await_args.kwargs["allow_existing_user"] is False
 
 
 def _as_stored(data: Mapping[str, object]) -> dict[str, object]:
@@ -1647,6 +1724,7 @@ async def test_add_new_member_gives_a_new_user_the_default_budget_windows(new_me
     prisma_client.db.litellm_usertable.upsert = AsyncMock(return_value=created_row)
     prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=created_row)
     prisma_client.db.litellm_teammembership.upsert = AsyncMock(return_value=membership_row)
+    prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
     prisma_client.get_data = AsyncMock(return_value=[])
     prisma_client.insert_data = AsyncMock(return_value=created_row)
     resets_before_call: Final = {duration: get_budget_reset_time(duration) for duration in ("1h", "30d")}
