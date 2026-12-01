@@ -9629,14 +9629,34 @@ class TestTeamMemberAutoRouterWrites:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
     @pytest.mark.parametrize("legacy", [False, True])
-    @pytest.mark.parametrize("classifier", [{}, {"api_key": "os.environ/UNSET_JEV_WRITE_KEY"}])
-    async def test_unresolvable_jev_key_is_rejected_before_persistence_on_every_attempt(
-        self, monkeypatch: pytest.MonkeyPatch, endpoint: str, legacy: bool, classifier: Mapping[str, object]
+    @pytest.mark.parametrize(
+        "classifier,required",
+        [
+            ({}, "TYPESAFE_API_KEY is required"),
+            ({"api_key": "os.environ/UNSET_JEV_WRITE_KEY"}, "TYPESAFE_API_KEY is required"),
+            ({"provider": "laya", "model": "english"}, "laya requires api_base"),
+            ({"provider": "databricks", "model": "ai_decide"}, "Databricks requires api_key"),
+        ],
+    )
+    async def test_unloadable_classifier_connection_is_rejected_before_persistence_on_every_attempt(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        endpoint: str,
+        legacy: bool,
+        classifier: Mapping[str, object],
+        required: str,
     ) -> None:
         from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
 
-        monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
-        monkeypatch.delenv("UNSET_JEV_WRITE_KEY", raising=False)
+        unset: Final = (
+            "TYPESAFE_API_KEY",
+            "UNSET_JEV_WRITE_KEY",
+            "LAYA_API_BASE",
+            "DATABRICKS_API_BASE",
+            "DATABRICKS_API_KEY",
+        )
+        for name in unset:
+            monkeypatch.delenv(name, raising=False)
         row: Final = self._row()
         stored_params: Final = copy.deepcopy(row.litellm_params)
         database: Final = self._database(self._team(), row)
@@ -9661,7 +9681,7 @@ class TestTeamMemberAutoRouterWrites:
                 with pytest.raises(ProxyException) as denied:
                     await operations[endpoint]()
                 assert denied.value.code == "400"
-                assert "TYPESAFE_API_KEY is required" in denied.value.message
+                assert required in denied.value.message
         database.db.litellm_proxymodeltable.create.assert_not_awaited()
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
         assert row.litellm_params == stored_params
@@ -9803,6 +9823,8 @@ class TestTeamMemberAutoRouterWrites:
         stored_legacy: bool, supplied_legacy: bool,
     ) -> None:
         monkeypatch.setenv("TYPESAFE_API_KEY", "synthetic-environment-jev-key")
+        monkeypatch.setenv("LAYA_API_BASE", "https://laya-environment.test")
+        monkeypatch.setenv("BESPOKE_API_BASE", "https://bespoke-environment.test")
         original: Final = self._row()
         row: Final = original.model_copy(update={"litellm_params": {
             "model": "auto_router/complexity_router",

@@ -182,32 +182,78 @@ def _router_loads(config: Mapping[str, object]) -> bool:
     return True
 
 
+_JEV_KEY_REQUIRED: Final = "TYPESAFE_API_KEY is required"
+_LAYA: Final = {"provider": "laya", "model": "english"}
+_BESPOKE: Final = {"provider": "bespoke", "model": "nimble-latest"}
+_DATABRICKS: Final = {"provider": "databricks", "model": "ai_decide"}
+_CONNECTION_ENVIRONMENT: Final = (
+    "TYPESAFE_API_KEY",
+    "TYPESAFE_API_BASE",
+    "JEV_WRITE_KEY",
+    "JEV_WRITE_BASE",
+    "LAYA_API_BASE",
+    "LAYA_API_KEY",
+    "BESPOKE_API_BASE",
+    "BESPOKE_API_KEY",
+    "DATABRICKS_API_BASE",
+    "DATABRICKS_API_KEY",
+    "DATABRICKS_TOKEN",
+)
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize(
-    "classifier,environment,accepted",
+    "classifier,environment,rejection",
     [
-        ({}, {}, False),
-        ({"provider": "typesafe"}, {}, False),
-        ({}, {"TYPESAFE_API_KEY": "   "}, False),
-        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"TYPESAFE_API_KEY": "default-key"}, False),
-        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"JEV_WRITE_KEY": ""}, False),
-        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"JEV_WRITE_KEY": "  "}, False),
-        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"JEV_WRITE_KEY": "referenced-key"}, True),
-        ({"api_key": "literal-key"}, {}, True),
-        ({}, {"TYPESAFE_API_KEY": "default-key"}, True),
-        ({"deployment_name": "decision-deployment"}, {}, True),
-        ({"provider": "laya", "model": "english", "api_base": "https://laya.test"}, {}, True),
-        ({"provider": "bespoke", "model": "nimble-latest", "api_base": "https://bespoke.test"}, {}, True),
+        ({}, {}, _JEV_KEY_REQUIRED),
+        ({"provider": "typesafe"}, {}, _JEV_KEY_REQUIRED),
+        ({}, {"TYPESAFE_API_KEY": "   "}, _JEV_KEY_REQUIRED),
+        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"TYPESAFE_API_KEY": "default-key"}, _JEV_KEY_REQUIRED),
+        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"JEV_WRITE_KEY": ""}, _JEV_KEY_REQUIRED),
+        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"JEV_WRITE_KEY": "  "}, _JEV_KEY_REQUIRED),
+        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"JEV_WRITE_KEY": "referenced-key"}, None),
+        ({"api_key": "literal-key"}, {}, None),
+        ({}, {"TYPESAFE_API_KEY": "default-key"}, None),
+        (
+            {"api_key": "literal-key", "api_base": "os.environ/JEV_WRITE_BASE"},
+            {"TYPESAFE_API_BASE": "https://default-jev.test"},
+            "api_base must resolve",
+        ),
+        (
+            {"api_key": "literal-key", "api_base": "os.environ/JEV_WRITE_BASE"},
+            {"JEV_WRITE_BASE": "https://jev.test"},
+            None,
+        ),
+        ({"deployment_name": "decision-deployment"}, {}, None),
+        (_LAYA, {}, "laya requires api_base or LAYA_API_BASE"),
+        (_LAYA, {"LAYA_API_BASE": "https://laya.test"}, None),
+        ({**_LAYA, "api_base": "https://laya.test"}, {}, None),
+        (_BESPOKE, {}, "bespoke requires api_base or BESPOKE_API_BASE"),
+        (_BESPOKE, {"BESPOKE_API_BASE": "https://bespoke.test"}, None),
+        ({**_BESPOKE, "api_base": "https://bespoke.test"}, {}, None),
+        (_DATABRICKS, {}, "Databricks requires api_key"),
+        (
+            _DATABRICKS,
+            {"DATABRICKS_API_BASE": "https://workspace.test/serving-endpoints"},
+            "Databricks requires api_key",
+        ),
+        (_DATABRICKS, {"DATABRICKS_API_KEY": "workspace-key"}, "Databricks requires api_key"),
+        (
+            _DATABRICKS,
+            {"DATABRICKS_API_BASE": "https://workspace.test/serving-endpoints", "DATABRICKS_API_KEY": "workspace-key"},
+            None,
+        ),
+        ({**_DATABRICKS, "api_base": "https://workspace.test/serving-endpoints", "api_key": "workspace-key"}, {}, None),
     ],
 )
-def test_classifier_key_write_check_agrees_with_router_load(
+def test_classifier_connection_write_check_agrees_with_router_load(
     monkeypatch: pytest.MonkeyPatch,
     legacy: bool,
     classifier: Mapping[str, object],
     environment: Mapping[str, str],
-    accepted: bool,
+    rejection: str | None,
 ) -> None:
-    for name in ("TYPESAFE_API_KEY", "JEV_WRITE_KEY"):
+    for name in _CONNECTION_ENVIRONMENT:
         monkeypatch.delenv(name, raising=False)
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
@@ -217,8 +263,8 @@ def test_classifier_key_write_check_agrees_with_router_load(
         "tiers": VALID_TIERS,
     }
     violation: Final = validate_complexity_router_config_write(config)
-    assert (violation is None, _router_loads(config)) == (accepted, accepted)
-    assert accepted or "TYPESAFE_API_KEY is required" in (violation or "")
+    assert (violation is None, _router_loads(config)) == (rejection is None, rejection is None)
+    assert rejection is None or rejection in (violation or "")
 
 
 @pytest.mark.parametrize(

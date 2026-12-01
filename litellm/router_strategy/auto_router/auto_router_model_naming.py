@@ -387,9 +387,9 @@ def validate_complexity_router_config_write(complexity_router_config: Mapping[st
     from pydantic import ValidationError
 
     from litellm.router_strategy.complexity_router.config import (
-        JEV_API_KEY_REQUIRED,
         ComplexityRouterConfig,
-        resolve_jev_api_key,
+        OpenSourceClassifierConnectionError,
+        resolve_open_source_classifier_connection,
     )
 
     if complexity_router_config is None:
@@ -404,12 +404,13 @@ def validate_complexity_router_config_write(complexity_router_config: Mapping[st
             "The router would drop this deployment at load time, so the write is rejected instead."
         )
     classifier: Final = parsed.opensource_classifier_config
-    if classifier is None or classifier.deployment_name is not None or classifier.provider != "jev":
+    if classifier is None or classifier.deployment_name is not None:
         return None
-    if resolve_jev_api_key(classifier.api_key) is not None:
+    connection: Final = resolve_open_source_classifier_connection(classifier)
+    if not isinstance(connection, OpenSourceClassifierConnectionError):
         return None
     return (
-        f"complexity_router_config is invalid: {JEV_API_KEY_REQUIRED}. "
+        f"complexity_router_config is invalid: {connection.message}. "
         "The router could not load this deployment, so the write is rejected instead."
     )
 

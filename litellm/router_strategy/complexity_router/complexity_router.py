@@ -24,7 +24,6 @@ import re
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate, chain, islice, takewhile
 from threading import Lock
@@ -72,7 +71,6 @@ from litellm.litellm_core_utils.sensitive_data_masker import mask_credentials_in
 from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
-from litellm.llms.databricks.decisions.transformation import DATABRICKS_DECISIONS_CONFIG
 from litellm.redis.stores.router_session_pins import TierModelPin, TierSessionPin
 from litellm.router_deprecated import RenamedRouterAttribute, renamed_router_param
 from litellm.router_strategy.adaptive_router.classifier import classify_prompt
@@ -82,7 +80,6 @@ from litellm.router_strategy.complexity_router.tier_predictor import (
     resolve_tier_artifact,
 )
 from litellm.router_utils.pre_call_checks.deployment_affinity_check import DeploymentAffinityCheck
-from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.llms.openai import (
@@ -121,7 +118,6 @@ from .config import (
     DEFAULT_SIMPLE_KEYWORDS,
     DEFAULT_TECHNICAL_KEYWORDS,
     HOUSEKEEPING_ASK_SENTINELS,
-    JEV_API_KEY_REQUIRED,
     PLAN_MODE_SYSTEM_SENTINELS,
     PLAN_MODE_TAIL_SENTINELS,
     PLAN_MODE_TOOL_NAME,
@@ -131,9 +127,10 @@ from .config import (
     ComplexityTier,
     CustomDimension,
     OpenSourceClassifierConfig,
+    OpenSourceClassifierConnectionError,
     TierDefinition,
     configured_local_heuristic,
-    resolve_jev_api_key,
+    resolve_open_source_classifier_connection,
 )
 from .jev_classifier import (
     DEFAULT_JEV_INSTRUCTIONS,
@@ -1432,11 +1429,6 @@ def _session_affinity_cache_value(model: str, tier: ComplexityTier | str | None)
     return {"model": model, "tier": tier_value}
 
 
-@dataclass(frozen=True, slots=True)
-class _JevConnectionError:
-    message: str
-
-
 class ComplexityRouter(CustomLogger):
     """
     Complexity router that classifies requests and routes to appropriate models.
@@ -1454,41 +1446,19 @@ class ComplexityRouter(CustomLogger):
 
     litellm_router_instance: Final = RenamedRouterAttribute()  # deprecated: the router attribute before ``ctx``
 
-    def _build_jev_client(self, config: OpenSourceClassifierConfig) -> JevClassifierClient | _JevConnectionError:
+    def _build_jev_client(
+        self, config: OpenSourceClassifierConfig
+    ) -> JevClassifierClient | OpenSourceClassifierConnectionError:
         if config.deployment_name is not None:
             return RouterJevClassifierClient(self.ctx, config.deployment_name)
-        if config.provider in ("laya", "bespoke"):
-            from litellm.llms.oss_decision import oss_connection
-
-            connection: Final = oss_connection(config.provider, config.api_base, config.api_key)
-            return HttpJevClassifierClient(
-                api_key=connection.api_key,
-                api_base=connection.api_base,
-                http_client=get_async_httpx_client(httpxSpecialProvider.PassThroughEndpoint),
-                provider=config.provider,
-            )
-        if config.provider == "databricks":
-            databricks: Final = DATABRICKS_DECISIONS_CONFIG.connection(config.api_base, config.api_key)
-            return HttpJevClassifierClient(
-                api_key=databricks.api_key,
-                api_base=databricks.api_base,
-                http_client=get_async_httpx_client(httpxSpecialProvider.PassThroughEndpoint),
-                provider="databricks",
-            )
-        api_key: Final = resolve_jev_api_key(config.api_key)
-        if api_key is None:
-            return _JevConnectionError(JEV_API_KEY_REQUIRED)
-        api_base: Final = (
-            get_secret_str(config.api_base)
-            if config.api_base is not None and config.api_base.startswith("os.environ/")
-            else config.api_base or get_secret_str("TYPESAFE_API_BASE") or "https://api.typesafe.ai"
-        )
-        if not api_base or not api_base.strip():
-            return _JevConnectionError("opensource_classifier_config.api_base must resolve to a non-empty value")
+        connection: Final = resolve_open_source_classifier_connection(config)
+        if isinstance(connection, OpenSourceClassifierConnectionError):
+            return connection
         return HttpJevClassifierClient(
-            api_key=api_key,
-            api_base=api_base,
+            api_key=connection.api_key,
+            api_base=connection.api_base,
             http_client=get_async_httpx_client(httpxSpecialProvider.PassThroughEndpoint),
+            provider="typesafe" if connection.provider == "jev" else connection.provider,
         )
 
     @renamed_router_param("litellm_router_instance")
@@ -1536,7 +1506,7 @@ class ComplexityRouter(CustomLogger):
             else None
         )
         match jev_client_result:
-            case _JevConnectionError(message=message):
+            case OpenSourceClassifierConnectionError(message=message):
                 raise ValueError(message)
             case _:
                 self._jev_client: JevClassifierClient | None = jev_client_result

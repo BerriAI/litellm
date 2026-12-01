@@ -741,22 +741,6 @@ _ENVIRONMENT_KEY_SCOPE: Final = MappingProxyType(
 )
 
 
-JEV_API_KEY_REQUIRED: Final = (
-    "opensource_classifier_config.api_key or TYPESAFE_API_KEY is required for classifier_type 'oss_classifier'"
-)
-
-
-def resolve_jev_api_key(api_key: str | None) -> str | None:
-    from litellm.secret_managers.main import get_secret_str
-
-    resolved: Final = (
-        get_secret_str(api_key)
-        if api_key is not None and api_key.startswith("os.environ/")
-        else api_key or get_secret_str("TYPESAFE_API_KEY")
-    )
-    return resolved if resolved and resolved.strip() else None
-
-
 class OpenSourceClassifierConfig(LiteLLMBaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -833,6 +817,62 @@ class OpenSourceClassifierConfig(LiteLLMBaseModel):
 
 
 JevClassifierConfig = OpenSourceClassifierConfig
+
+
+@dataclass(frozen=True, slots=True)
+class OpenSourceClassifierConnection:
+    provider: Literal["jev", "laya", "bespoke", "databricks"]
+    api_base: str
+    api_key: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class OpenSourceClassifierConnectionError:
+    message: str
+
+
+def resolve_open_source_classifier_connection(
+    config: OpenSourceClassifierConfig,
+) -> OpenSourceClassifierConnection | OpenSourceClassifierConnectionError:
+    """The provider connection a classifier without ``deployment_name`` calls, resolved once
+    for both router load and config writes so a write is refused exactly when load would fail."""
+    from litellm.secret_managers.main import get_secret_str
+
+    if config.provider in ("laya", "bespoke"):
+        from litellm.llms.oss_decision import oss_connection
+
+        try:
+            oss: Final = oss_connection(config.provider, config.api_base, config.api_key)
+        except ValueError as exc:
+            return OpenSourceClassifierConnectionError(str(exc))
+        return OpenSourceClassifierConnection(config.provider, oss.api_base, oss.api_key)
+    if config.provider == "databricks":
+        from litellm.llms.databricks.decisions.transformation import DATABRICKS_DECISIONS_CONFIG
+
+        try:
+            databricks: Final = DATABRICKS_DECISIONS_CONFIG.connection(config.api_base, config.api_key)
+        except ValueError as exc:
+            return OpenSourceClassifierConnectionError(str(exc))
+        return OpenSourceClassifierConnection("databricks", databricks.api_base, databricks.api_key)
+    api_key: Final = (
+        get_secret_str(config.api_key)
+        if config.api_key is not None and config.api_key.startswith("os.environ/")
+        else config.api_key or get_secret_str("TYPESAFE_API_KEY")
+    )
+    if not api_key or not api_key.strip():
+        return OpenSourceClassifierConnectionError(
+            "opensource_classifier_config.api_key or TYPESAFE_API_KEY is required for classifier_type 'oss_classifier'"
+        )
+    api_base: Final = (
+        get_secret_str(config.api_base)
+        if config.api_base is not None and config.api_base.startswith("os.environ/")
+        else config.api_base or get_secret_str("TYPESAFE_API_BASE") or "https://api.typesafe.ai"
+    )
+    if not api_base or not api_base.strip():
+        return OpenSourceClassifierConnectionError(
+            "opensource_classifier_config.api_base must resolve to a non-empty value"
+        )
+    return OpenSourceClassifierConnection("jev", api_base, api_key)
 
 
 @dataclass(frozen=True, slots=True)
