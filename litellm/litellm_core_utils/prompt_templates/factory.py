@@ -2788,7 +2788,7 @@ def _replayable_thinking_blocks(
     keeps_unsigned_thinking: bool = False,
 ) -> list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
     return [
-        _without_stream_index(_with_native_redacted_data(block))
+        _without_keys(_with_native_redacted_data(block), _keys_to_drop_on_replay(block))
         for block in thinking_blocks
         if _is_replayable_thinking_block(block, keeps_unsigned_thinking=keeps_unsigned_thinking)
     ]
@@ -2832,14 +2832,22 @@ def with_reasoning_content_as_thinking_block(message: AllMessageValues) -> AllMe
             return message
 
 
-def _without_stream_index(
-    block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock,
+def _keys_to_drop_on_replay(block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock) -> frozenset[str]:
+    return _UNSIGNED_REPLAY_DROPPED_KEYS if is_unsignable_thinking_block(block) else _STREAM_ONLY_THINKING_KEYS
+
+
+_STREAM_ONLY_THINKING_KEYS: Final = frozenset({"index"})
+_UNSIGNED_REPLAY_DROPPED_KEYS: Final = frozenset({"index", "signature"})
+
+
+def _without_keys(
+    block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, keys: frozenset[str]
 ) -> ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock:
-    if "index" not in block:
+    if keys.isdisjoint(block):
         return block
-    return cast(  # cast-ok: dropping one key keeps the block's TypedDict shape
+    return cast(  # cast-ok: dropping keys keeps the block's TypedDict shape
         ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock,
-        {key: value for key, value in block.items() if key != "index"},
+        {key: value for key, value in block.items() if key not in keys},
     )
 
 
