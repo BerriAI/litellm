@@ -174,6 +174,7 @@ impl Config {
                 blog_posts_url,
                 anthropic_beta_headers_url,
                 autorouter_presets_url,
+                store_audit_logs,
             ]
         );
         let (reasoning_auto_summary, summarized) =

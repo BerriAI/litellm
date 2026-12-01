@@ -1,11 +1,13 @@
-# The spend log retention is enforced by the Python proxy's cleanup job, which runs beside the
-# gateway in front of it, so a request stays native.
+# The spend log retention and the audit logs are enforced by the Python proxy, its cleanup job and
+# its management endpoints, which run beside the gateway in front of it, so a request stays native.
 config:
   model_list:
     - model_name: claude
       litellm_params:
         model: anthropic/claude-haiku-5-5
         api_key: provider-key
+  litellm_settings:
+    store_audit_logs: true
   general_settings:
     master_key: gateway-key
     maximum_spend_logs_retention_period: 30d

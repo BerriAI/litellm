@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use litellm_config::{Config, GeneralSettings};
+use litellm_config::Config;
 
 use crate::Error;
 
@@ -24,6 +24,8 @@ pub enum PythonEnforced {
     SpendLogsRetentionPeriod,
     #[strum(serialize = "general_settings.maximum_spend_logs_retention_interval")]
     SpendLogsRetentionInterval,
+    #[strum(serialize = "litellm_settings.store_audit_logs")]
+    StoreAuditLogs,
 }
 
 /// What enforces a [`PythonEnforced`] setting, and how far porting it to Rust has come.
@@ -38,15 +40,23 @@ const SPEND_LOG_CLEANUP: Enforcement = Enforcement {
     port: "not yet ported to Rust",
 };
 
+const AUDIT_LOGS: Enforcement = Enforcement {
+    by: "the Python management endpoints, litellm/proxy/management_helpers/audit_logs.py",
+    port: "not yet ported to Rust",
+};
+
 impl PythonEnforced {
     pub const fn enforcement(self) -> Enforcement {
         match self {
             Self::SpendLogsRetentionPeriod | Self::SpendLogsRetentionInterval => SPEND_LOG_CLEANUP,
+            Self::StoreAuditLogs => AUDIT_LOGS,
         }
     }
 
-    /// A `null` asks Python for nothing, as `_wants_retention_job` reads it.
-    const fn is_set(self, settings: &GeneralSettings) -> bool {
+    /// A `null` retention asks Python for nothing, as `_wants_retention_job` reads it, and audit
+    /// logs are on only when the setting, or `LITELLM_STORE_AUDIT_LOGS` under it, is on.
+    const fn is_set(self, config: &Config) -> bool {
+        let settings = &config.general_settings;
         match self {
             Self::SpendLogsRetentionPeriod => {
                 matches!(settings.maximum_spend_logs_retention_period, Some(Some(_)))
@@ -57,6 +67,7 @@ impl PythonEnforced {
                     Some(Some(_))
                 )
             }
+            Self::StoreAuditLogs => matches!(config.litellm_settings.store_audit_logs, Some(true)),
         }
     }
 
@@ -64,7 +75,7 @@ impl PythonEnforced {
         <Self as strum::VariantArray>::VARIANTS
             .iter()
             .copied()
-            .filter(|setting| setting.is_set(&config.general_settings))
+            .filter(|setting| setting.is_set(config))
     }
 
     /// Fails boot when the gateway runs without the Python proxy and `config` sets a setting
@@ -140,8 +151,14 @@ mod tests {
         "general_settings:\n  maximum_spend_logs_retention_period: null\n",
         vec![]
     )]
+    #[case::audit_logs_on(
+        "litellm_settings:\n  store_audit_logs: true\n",
+        vec![PythonEnforced::StoreAuditLogs]
+    )]
+    #[case::audit_logs_off("litellm_settings:\n  store_audit_logs: false\n", vec![])]
+    #[case::audit_logs_null("litellm_settings:\n  store_audit_logs: null\n", vec![])]
     #[case::unset("model_list: []\n", vec![])]
-    fn a_setting_is_set_unless_it_is_missing_or_null(
+    fn a_setting_is_set_unless_it_is_missing_null_or_off(
         #[case] yaml: &str,
         #[case] set: Vec<PythonEnforced>,
     ) {
@@ -163,6 +180,38 @@ mod tests {
                  Python process enforces, so the gateway cannot run without the Python proxy",
                 by = SPEND_LOG_CLEANUP.by,
                 port = SPEND_LOG_CLEANUP.port,
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::the_variable_alone(None, vec![PythonEnforced::StoreAuditLogs])]
+    #[case::under_a_config_that_turns_them_off(Some(false), vec![])]
+    fn audit_logs_turned_on_by_their_variable_are_set(
+        #[case] configured: Option<bool>,
+        #[case] set: Vec<PythonEnforced>,
+    ) {
+        let yaml = configured.map_or_else(
+            || "model_list: []\n".to_owned(),
+            |on| format!("litellm_settings:\n  store_audit_logs: {on}\n"),
+        );
+        let lookup = |name: &str| (name == "LITELLM_STORE_AUDIT_LOGS").then(|| "true".to_owned());
+        let config = Config::from_yaml(&yaml).unwrap().with_environment(&lookup);
+
+        assert_eq!(PythonEnforced::set_in(&config).collect::<Vec<_>>(), set);
+    }
+
+    #[rstest]
+    fn boot_without_python_names_the_audit_logs() {
+        let config = Config::from_yaml("litellm_settings:\n  store_audit_logs: true\n").unwrap();
+
+        assert_eq!(
+            Report::new(&PythonEnforced::refuse_alone(&config).unwrap_err()).to_string(),
+            format!(
+                "the config sets litellm_settings.store_audit_logs (enforced by {by}, {port}), which only the Python \
+                 process enforces, so the gateway cannot run without the Python proxy",
+                by = AUDIT_LOGS.by,
+                port = AUDIT_LOGS.port,
             )
         );
     }

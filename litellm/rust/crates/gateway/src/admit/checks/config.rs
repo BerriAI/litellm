@@ -32,7 +32,7 @@ const HONORED_GENERAL_SETTINGS: [&str; 2] = ["supported_db_objects", "encryption
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
 /// `reasoning_auto_summary` and `request_timeout` read their variables as Python does, so neither
 /// is here.
-const LAYERED: [&str; 11] = [
+const LAYERED: [&str; 12] = [
     "litellm_settings.drop_params",
     "litellm_settings.modify_params",
     "litellm_settings.enable_anthropic_prompt_caching",
@@ -44,6 +44,7 @@ const LAYERED: [&str; 11] = [
     "litellm_settings.blog_posts_url",
     "litellm_settings.anthropic_beta_headers_url",
     "litellm_settings.autorouter_presets_url",
+    "litellm_settings.store_audit_logs",
 ];
 
 pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
@@ -433,8 +434,8 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 /// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
 /// dynamic rate limiter reads
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
-/// unless [`s3_log::python_hosted`] names them. The others the native app does not read only shape
-/// another route or the UI.
+/// unless [`s3_log::python_hosted`] names them. `store_audit_logs` is [`unenforced`]. The others
+/// the native app does not read only shape another route or the UI.
 fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let LiteLlmSettings {
         ssl_verify: _,
@@ -453,6 +454,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         set_verbose: _,
         require_auth_for_metrics_endpoint: _,
         enable_redis_auth_cache: _,
+        store_audit_logs: _,
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
         gemini_live_defer_setup: _,
@@ -868,15 +870,16 @@ mod tests {
         vec![
             "general_settings.maximum_spend_logs_retention_period",
             "general_settings.maximum_spend_logs_retention_interval",
+            "litellm_settings.store_audit_logs",
         ]
     )]
-    fn the_spend_log_retention_is_named_only_without_python_to_enforce_it(
+    fn settings_python_enforces_are_named_only_without_python_to_enforce_them(
         #[case] companion: Companion,
         #[case] named: Vec<&str>,
     ) {
         let config = Config::from_yaml(
             "general_settings:\n  maximum_spend_logs_retention_period: 0\n  \
-             maximum_spend_logs_retention_interval: 1d\n",
+             maximum_spend_logs_retention_interval: 1d\nlitellm_settings:\n  store_audit_logs: true\n",
         )
         .unwrap();
 
