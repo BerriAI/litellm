@@ -139,6 +139,8 @@ pub(crate) struct IdentityParts<'a> {
     pub(crate) authenticator: &'a Arc<PgAuthenticator>,
     pub(crate) license: LicenseHandle,
     pub(crate) counters: Arc<GateCounters>,
+    /// Told about every completed OIDC login, so a login assertion can be kept for ID-JAG servers.
+    pub(crate) login_capture: Option<Arc<dyn litellm_ports::mcp::LoginCaptureSink>>,
 }
 
 /// Everything the identity side contributes to the running gateway.
@@ -169,7 +171,7 @@ fn webhooks(parts: &IdentityParts<'_>, policy: &UrlPolicy) -> Webhooks {
     HttpWebhookClient::with_policy(parts.http, policy.clone(), secrets(parts))
 }
 
-fn public_base_url(cfg: &BootstrapConfig) -> Result<Url, StartupError> {
+pub(crate) fn public_base_url(cfg: &BootstrapConfig) -> Result<Url, StartupError> {
     match cfg.server.public_base_url() {
         Some(url) => Ok(url.clone()),
         None => {
@@ -302,6 +304,10 @@ pub(crate) async fn build(
     )
     .and_then(|sso| sso.with_default_return_to(&cfg.identity.login_return_default))
     .map_err(fail(LICENSE_EVALUATION, Exit::Config, "sso_config_invalid"))?;
+    let sso = match &parts.login_capture {
+        Some(sink) => sso.with_login_capture(Arc::clone(sink)),
+        None => sso,
+    };
     let local = Arc::new(LocalLogin::new(
         Argon2Hasher::new(),
         HibpClient::new(parts.http),
@@ -549,6 +555,16 @@ pub(crate) async fn build(
 }
 
 impl Identity {
+    /// The identity provider directory, which the MCP assertion renewal reads providers from.
+    pub(crate) fn directory(&self) -> IdentityDirectory<PgIdentityRepo> {
+        self.directory.clone()
+    }
+
+    /// The subkeys of the active KEK, for the MCP sealed state.
+    pub(crate) fn subkeys(&self) -> Arc<KeyRingSubkeys> {
+        Arc::clone(&self.subkeys)
+    }
+
     /// The header names the HTTP edge collects for the authentication chain.
     pub(crate) fn auth_headers(&self) -> Arc<dyn AuthHeaderNames> {
         Arc::new(DirectoryHeaders(self.directory.clone()))

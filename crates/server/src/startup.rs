@@ -167,6 +167,8 @@ use crate::hot_reload::ConfigWatcher;
 use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
 use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
+use crate::mcp_gateway;
+use crate::mcp_wiring;
 use crate::p9_wiring;
 use crate::providers::{self, NativeDeps, ProductionCredentials};
 use crate::signals::ShutdownSignals;
@@ -179,7 +181,7 @@ const LISTEN: &str = "listen";
 const SNAPSHOT_LOAD: &str = "snapshot_load";
 const BACKLOG_DRAIN: &str = "backlog_drain";
 pub(crate) const LICENSE_EVALUATION: &str = "license_evaluation";
-const SCHEDULER: &str = "scheduler";
+pub(crate) const SCHEDULER: &str = "scheduler";
 const HTTP_LISTEN: &str = "http_listen";
 const READY: &str = "ready";
 const PLATFORM_EXPORT: &str = "platform_export";
@@ -340,6 +342,8 @@ struct Lifecycle {
     grace: Duration,
     readiness: Option<Arc<ReadinessWriter>>,
     http: Option<(CancellationToken, JoinHandle<()>)>,
+    /// Cancelled first at shutdown: the MCP streams this instance holds end and new ones are refused.
+    mcp_drain: Option<CancellationToken>,
     metrics: Option<(CancellationToken, JoinHandle<()>)>,
     exports: Option<PlatformExport>,
     inference: Option<InferenceHandles>,
@@ -357,6 +361,7 @@ impl Lifecycle {
             grace: Duration::ZERO,
             readiness: None,
             http: None,
+            mcp_drain: None,
             metrics: None,
             exports: None,
             inference: None,
@@ -449,6 +454,26 @@ async fn start(
         pdf_worker_cpu_seconds = cfg.rag.pdf_worker_cpu_seconds,
         "pdf_extraction_configured"
     );
+    tracing::info!(
+        allowed_hosts = cfg.mcp.allowed_hosts.len(),
+        allowed_origins = cfg.mcp.allowed_origins.len(),
+        protocol_versions = cfg.mcp.protocol_versions.len(),
+        session_idle_timeout_secs = cfg.mcp.session_idle_timeout.as_secs(),
+        per_owner_session_cap = cfg.mcp.per_owner_session_cap,
+        replay_window_secs = cfg.mcp.replay_window_secs,
+        replay_max_events = cfg.mcp.replay_max_events,
+        internal_cidrs = cfg.mcp.internal_cidrs.len(),
+        allowed_clients = cfg.mcp.allowed_clients.len(),
+        user_management_mode = cfg.mcp.user_management_mode,
+        public_registry = cfg.mcp.public_registry.enabled,
+        tool_prefix_separator = cfg.mcp.tool_prefix_separator,
+        use_short_prefix = cfg.mcp.use_short_prefix,
+        max_message_bytes = cfg.mcp.max_message_bytes,
+        max_sse_event_bytes = cfg.mcp.max_sse_event_bytes,
+        page_cap = cfg.mcp.page_cap,
+        bridge_max_rounds = cfg.mcp.bridge_max_rounds,
+        "mcp_configured"
+    );
     report_legacy_otel_variables();
     life.completed(BOOTSTRAP_CONFIG);
     let secrets = secrets_kek(cfg, &boot.http).await?;
@@ -472,6 +497,8 @@ async fn start(
     let redis_config = cfg.redis.redis_config(secrets.redis.clone());
     let keys = KeySpace::new(&redis_config.key_prefix);
     let redis = RedisClient::connect_lazy(redis_config);
+    let mcp_redis = redis.clone();
+    let mcp_keys = keys.clone();
     life.completed(REDIS);
     let metrics = metrics_registry(cfg)?;
     if let Some(exports) = &life.exports {
@@ -498,6 +525,17 @@ async fn start(
         resolver: &secrets.resolver,
         snapshot: &snapshot,
     });
+    let mcp_credentials = mcp_gateway::credentials(mcp_gateway::CredentialParts {
+        cfg,
+        http: &boot.http,
+        pools: &pools,
+        keyring: &secrets.keyring,
+        resolver: &secrets.resolver,
+        snapshot: &snapshot,
+        redis: &redis,
+        keys: &keys,
+        credentials: &credential_service,
+    });
     let identity = identity_wiring::build(
         IdentityParts {
             cfg,
@@ -512,11 +550,13 @@ async fn start(
             authenticator: &auth,
             license,
             counters: Arc::new(GateCounters::default()),
+            login_capture: Some(mcp_credentials.capture()),
         },
         license_writer,
         p8_core.invitation_delivery(),
     )
     .await?;
+    mcp_credentials.attach(&identity);
     let end_users = Arc::new(EndUserCache::new(
         PgEndUserRepo::new(&pools, Arc::new(UlidGen)),
         END_USER_CACHE_TTL,
@@ -640,7 +680,7 @@ async fn start(
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
-            let inference = inference(InferenceParts {
+            let mut inference = inference(InferenceParts {
                 boot: &boot,
                 pools: &pools,
                 secrets: &secrets,
@@ -673,6 +713,31 @@ async fn start(
             ))?;
             let Tasks { stop, set } = life.tasks();
             inference.surface.spawn(stop, set);
+            let mcp = mcp_gateway::gateway(
+                mcp_gateway::GatewayParts {
+                    cfg,
+                    http: &boot.http,
+                    pools: &pools,
+                    snapshot: &snapshot,
+                    redis: &mcp_redis,
+                    keys: &mcp_keys,
+                    instance,
+                    identity: &identity,
+                    credentials: mcp_credentials.clone(),
+                    credential_service: &credential_service,
+                    resolver: &secrets.resolver,
+                    admission: Arc::clone(&inference.mcp_admission),
+                    guardrails: litellm_app::guardrails::mcp_hooks::GuardrailMcpHooks::new(
+                        p8.guardrails(),
+                        snapshot.clone(),
+                    ),
+                    auth_headers: identity.auth_headers(),
+                },
+                life.tasks(),
+            )
+            .await?;
+            life.mcp_drain = Some(mcp.drain);
+            inference.mcp = Some(mcp.router);
             tracing::info!(
                 recovery_hooks = recovery_hooks_registered,
                 max_background_executions = cfg.responses.responses_config().background.max_executions,
@@ -696,6 +761,22 @@ async fn start(
         providers: probe_providers,
         provider_credentials: probe_credentials,
     });
+    let mcp_admin = mcp_gateway::admin(
+        mcp_gateway::AdminParts {
+            cfg,
+            http: &boot.http,
+            pools: &pools,
+            snapshot: &snapshot,
+            redis: &mcp_redis,
+            keys: &mcp_keys,
+            instance,
+            identity: &identity,
+            credentials: mcp_credentials,
+            credential_service: &credential_service,
+            resolver: &secrets.resolver,
+        },
+        life.tasks(),
+    )?;
     let search_routes = serving.as_ref().map(|inference| {
         p9_wiring::search_routes(
             &pools,
@@ -723,7 +804,18 @@ async fn start(
             readiness.handle.clone(),
             serving,
             search_routes,
-            identity.surfaces().merge(p8.surfaces()).merge(admin_routes),
+            identity
+                .surfaces()
+                .merge(p8.surfaces())
+                .merge(admin_routes)
+                .merge(mcp_admin)
+                .merge(mcp_wiring::admin_routes(mcp_wiring::McpAdminParts {
+                    cfg: &cfg.mcp,
+                    identity: &identity,
+                    pools: &pools,
+                    redis: &mcp_redis,
+                    keys: &mcp_keys,
+                })),
         )
         .await?,
     );
@@ -755,6 +847,10 @@ const CANCELLED_CALLS_SETTLE: Duration = Duration::from_secs(5);
 /// The services and edge of the inference routes.
 struct Inference {
     services: Arc<PipelineServices<PgApi>>,
+    /// The admission service the MCP tool calls share with the inference pipeline.
+    mcp_admission: Arc<mcp_gateway::PgAdmission>,
+    /// The MCP routes of the data plane, set once the inference side exists.
+    mcp: Option<Router>,
     edge: Edge,
     drain: Arc<DrainState>,
     surface: Surface,
@@ -1178,7 +1274,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         Arc::clone(&service_metrics),
         tasks.clone(),
     ));
-    let admission: Arc<dyn litellm_app::inference::CallAdmission> = Arc::new(admission);
+    let mcp_admission = Arc::new(admission);
+    let admission: Arc<dyn litellm_app::inference::CallAdmission> = mcp_admission.clone();
     let jobs = Arc::new(litellm_app::jobs::async_jobs::AsyncJobService::new(
         litellm_app::jobs::async_jobs::JobServices {
             repo: Arc::new(litellm_infra_postgres::async_jobs::PgAsyncJobRepo::new(
@@ -1312,6 +1409,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     .map_err(fail(SCHEDULER, Exit::Other, "p4_wiring_invalid"))?;
     Ok(Inference {
         services,
+        mcp_admission,
+        mcp: None,
         edge,
         drain,
         surface,
@@ -2263,6 +2362,7 @@ async fn http_listen(
             a2a,
             harness,
             apply,
+            mcp,
             ..
         }) => {
             inbound_config.body_limit_exemption = surface.exemption();
@@ -2273,6 +2373,10 @@ async fn http_listen(
             };
             let inference = match harness {
                 Some(harness) => harness.merge(inference),
+                None => inference,
+            };
+            let inference = match mcp {
+                Some(mcp) => mcp.merge(inference),
                 None => inference,
             };
             apply.merge(surface.attach(match search {
@@ -2444,6 +2548,10 @@ impl Lifecycle {
     async fn shutdown(mut self) -> ExitCode {
         if let Some(readiness) = &self.readiness {
             readiness.set_shutting_down();
+        }
+        if let Some(drain) = &self.mcp_drain {
+            tracing::info!("mcp_drain_started");
+            drain.cancel();
         }
         if let Some(inference) = &self.inference {
             inference.drain.begin();

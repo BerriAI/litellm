@@ -4,7 +4,6 @@
 //! failed replay with an empty 200.
 
 use std::convert::Infallible;
-use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -17,7 +16,7 @@ use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body::Body;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use litellm_domain::mcp::session::{OwnerFp, RouteScope, SessionId, SessionMeta};
+use litellm_domain::mcp::session::SessionId;
 use litellm_ports::mcp::{CapOutcome, McpEventBus, McpSessionStore};
 use serde_json::Value;
 use sse_stream::{KeepAlive, Sse, SseBody};
@@ -33,23 +32,7 @@ const PRIMING_EVENT_ID: &str = "0";
 pub type ResponseBody = BoxBody<Bytes, Infallible>;
 type Refusal = Box<Response<ResponseBody>>;
 
-/// Who is calling, placed in the request extensions by the authentication middleware.
-#[derive(Clone)]
-pub struct SessionOrigin {
-    pub owner_fp: OwnerFp,
-    pub principal_ref: String,
-    pub config_generation: u64,
-    pub scope: RouteScope,
-    pub meta: SessionMeta,
-}
-
-impl fmt::Debug for SessionOrigin {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SessionOrigin")
-            .field("scope", &self.scope)
-            .finish_non_exhaustive()
-    }
-}
+pub use litellm_domain::mcp::session::SessionOrigin;
 
 #[derive(Debug, Clone)]
 pub struct OwnershipConfig {

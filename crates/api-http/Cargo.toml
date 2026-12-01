@@ -36,4 +36,6 @@ cookie.workspace = true
 tungstenite.workspace = true
 multer.workspace = true
 sha2.workspace = true
+rmcp.workspace = true
+rand.workspace = true
 utoipa = "=6.0.0"

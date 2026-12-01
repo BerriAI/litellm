@@ -1,0 +1,922 @@
+//! The MCP data plane of the server (design §8.10, §8.12, plan P7 Task 40, closing E-21b-1): the
+//! credential stack, the catalog and call pipeline over the inference admission service, the
+//! session manager with the ownership layer, the instance channel, and the drain on SIGTERM.
+//!
+//! Assembled in two steps because the identity side needs the login capture sink before it exists
+//! and the credential stack needs the identity side's license gate: [`credentials`] builds what
+//! the login capture shares, [`gateway`] the rest.
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::State;
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use futures_util::StreamExt;
+use http::header::RETRY_AFTER;
+use http::{HeaderValue, Method, Request, StatusCode};
+use ipnet::IpNet;
+use litellm_api_http::admin::{mcp_me, mcp_server_ops};
+use litellm_api_http::inference::AuthHeaderNames;
+use litellm_api_http::mcp::legacy::LegacySessions;
+use litellm_api_http::mcp::public::{self as mcp_public, IpLimiter, PublicRateLimit};
+use litellm_api_http::mcp::{
+    HostOriginPolicy, McpHttpConfig, McpLimits, ProtocolPolicy, policy::KNOWN_VERSIONS,
+};
+use litellm_api_http::session::PublicEdge;
+use litellm_app::admission::AdmissionService;
+use litellm_app::config::SnapshotHandle;
+use litellm_app::guardrails::mcp_hooks::GuardrailMcpHooks;
+use litellm_app::identity::api_auth::ProviderSecrets;
+use litellm_app::mcp::authz::{ManagementMode, McpAuthorizer, McpAuthzConfig};
+use litellm_app::mcp::call::ToolCallPipeline;
+use litellm_app::mcp::catalog::{CatalogConfig, CatalogService};
+use litellm_app::mcp::continuation::ContinuationSealer;
+use litellm_app::mcp::credentials::UserCredentialService;
+use litellm_app::mcp::credentials::{
+    AssertionConfig, CredentialConfig, LoginAssertionCapture, SetupLinks, SsoAssertions,
+    SubjectService,
+};
+use litellm_app::mcp::embedded_catalog::EmbeddedCatalogs;
+use litellm_app::mcp::features::{ProxyIds, ToolSearch};
+use litellm_app::mcp::me::CredentialAdminService;
+use litellm_app::mcp::openapi_specs::OpenApiSpecService;
+use litellm_app::mcp::public_registry::PublicRegistryService;
+use litellm_app::mcp::server_credentials::{CredentialServerSecrets, ServerCredentialResolver};
+use litellm_app::mcp::server_ops::{
+    ConnectorProbe, CredentialDraftTokens, ProbeLimits, ServerOps, ServerOpsConfig,
+};
+use litellm_app::mcp::session::{McpGateway, ToolSearchPresentation};
+use litellm_app::mcp::settings::SettingsService;
+use litellm_app::secrets::{CredentialService, OrgSealer};
+use litellm_app::{OsSecretRng, SystemClock, UlidGen};
+use litellm_domain::ids::InstanceId;
+use litellm_domain::mcp::cursor::PageCap;
+use litellm_domain::mcp::exposure::{AllowedClient, ClientAllowlist};
+use litellm_domain::mcp::name::PrefixSep;
+use litellm_domain::mcp::session::SessionCaps;
+use litellm_infra_http::{Egress, HttpClients, HttpDocumentFetcher, UrlPolicy};
+use litellm_infra_identity::{OidcSettings, OpenIdClient};
+use litellm_infra_mcp::BackendLimits;
+use litellm_infra_mcp::oauth::{
+    AuthCodeConfig, AuthorizationCodeClient, IdJagClient, JwksIdTokenVerifier, OAuthHttp,
+    OAuthLimits, Sources, TokenConfig, TokenExchangeClient, TokenSource,
+};
+use litellm_infra_mcp::{
+    ConnectorConfig, GatewaySessionConfig, GatewaySessionManager, GatewaySessionStore,
+    InstanceChannel, McpUpstreamConnector, McpUpstreamHeaders, McpUpstreamTokens, OwnershipConfig,
+    OwnershipLayer, RedisLegacyRelay, spawn_listener,
+};
+use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::end_users::PgEndUserRepo;
+use litellm_infra_postgres::mcp::{McpRepo, McpUsageOutbox};
+use litellm_infra_postgres::mcp_credentials::{
+    PgSsoAssertions, PgUpstreamCredentials, PgUserVariables,
+};
+use litellm_infra_postgres::mcp_directory::PgMcpDirectory;
+use litellm_infra_postgres::mcp_openapi_specs::PgOpenApiSpecRepo;
+use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
+use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
+use litellm_infra_postgres::mcp_user_directory::{PgCredentialUsers, PgUpstreamOAuthClients};
+use litellm_infra_postgres::org_dek::PgOrgDeks;
+use litellm_infra_postgres::pools::PgPools;
+use litellm_infra_redis::{
+    KeySpace, RedisClient, RedisCredentialInvalidation, RedisFlowStore, RedisMcpDrafts,
+    RedisMcpEvents, RedisMcpSessions, RedisTokenLock,
+};
+use litellm_infra_secrets::{KeyRing, KeyRingSubkeys, Resolver};
+use litellm_ports::mcp::{LoginCaptureSink, LoginIdpKinds, UpstreamConnector};
+use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+use crate::config::BootstrapConfig;
+use crate::identity_wiring::{Identity, PgGate, public_base_url};
+use crate::mcp_adapters::{
+    DirectoryIdpKinds, InstanceSink, LateDirectory, OidcAssertionRenewer, Shared,
+    SnapshotIdJagDirectory, UnconfiguredRunner, UserOAuthAdapter,
+};
+use crate::mcp_wiring::redis_config;
+use crate::startup::{Exit, SCHEDULER, StartupError, Tasks, fail};
+
+/// The admission service the inference pipeline and the MCP tool calls share.
+pub(crate) type PgAdmission = AdmissionService<
+    PgBillingRepo,
+    litellm_infra_redis::RedisLimiter,
+    PgEndUserRepo,
+    SystemClock,
+    UlidGen,
+>;
+
+type Sealer = Shared<OrgSealer<Arc<KeyRing>, PgOrgDeks>>;
+type ProviderSecretsOf = ProviderSecrets<PgCredentialRepo, Arc<KeyRing>, Arc<Resolver>>;
+type Assertions = SsoAssertions<
+    PgSsoAssertions<Sealer>,
+    OidcAssertionRenewer<ProviderSecretsOf>,
+    RedisTokenLock,
+    SnapshotIdJagDirectory,
+>;
+
+/// How long the DEK of an organization stays cached, and how many are kept.
+const ORG_DEK_TTL: Duration = Duration::from_secs(300);
+const ORG_DEK_CAPACITY: u64 = 10_000;
+/// How long a login assertion is renewed ahead of its expiry, and the renewal lock timings.
+const ASSERTION_RENEW_LEAD: Duration = Duration::from_secs(60);
+const LOCK_TTL: Duration = Duration::from_secs(30);
+const LOCK_POLL: Duration = Duration::from_millis(100);
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+/// Upstream OAuth state, token lifetimes and cache sizes.
+const AUTH_STATE_TTL: Duration = Duration::from_secs(600);
+const TOKEN_REFRESH_LEAD: Duration = Duration::from_secs(60);
+const TOKEN_MIN_TTL: Duration = Duration::from_secs(30);
+const TOKEN_DEFAULT_TTL: Duration = Duration::from_secs(3600);
+const TOKEN_CACHE_CAPACITY: u64 = 10_000;
+const OAUTH_MAX_BODY_BYTES: usize = 1 << 20;
+const VARIABLE_TTL: Duration = Duration::from_secs(60);
+const VARIABLE_CAPACITY: u64 = 10_000;
+/// The catalog caches and cursor lifetime.
+const CATALOG_TTL: Duration = Duration::from_secs(60);
+const CATALOG_CAPACITY: u64 = 10_000;
+const SCAN_CACHE_TTL: Duration = Duration::from_secs(300);
+const CURSOR_TTL: Duration = Duration::from_secs(600);
+/// Upstream connections.
+const UPSTREAM_MAX_RESPONSE_BYTES: usize = 16 << 20;
+const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const UPSTREAM_MAX_POOLED: u64 = 1024;
+const UPSTREAM_IDLE_TTL: Duration = Duration::from_secs(300);
+/// Session timings.
+const WORKER_KEEP_ALIVE: Duration = Duration::from_secs(30 * 60);
+const LEASE_TTL: Duration = Duration::from_secs(60);
+const PENDING_TTL: Duration = Duration::from_secs(30);
+const EPOCH_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
+const SSE_RETRY: Duration = Duration::from_secs(3);
+const LISTENER_RETRY: Duration = Duration::from_secs(1);
+const INVALIDATION_RETRY: Duration = Duration::from_secs(1);
+/// `Retry-After` of a stream refused while the instance drains.
+const DRAIN_RETRY_AFTER: &str = "1";
+
+/// What the login capture and the later steps share, built before the identity side.
+#[derive(Clone)]
+pub(crate) struct McpCredentials {
+    sealer: Sealer,
+    assertions: Arc<Assertions>,
+    directory: LateDirectory,
+    capture: Arc<dyn LoginCaptureSink>,
+}
+
+pub(crate) struct CredentialParts<'a> {
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) http: &'a HttpClients,
+    pub(crate) pools: &'a PgPools,
+    pub(crate) keyring: &'a Arc<KeyRing>,
+    pub(crate) resolver: &'a Arc<Resolver>,
+    pub(crate) snapshot: &'a SnapshotHandle,
+    pub(crate) redis: &'a RedisClient,
+    pub(crate) keys: &'a KeySpace,
+    pub(crate) credentials: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+}
+
+impl McpCredentials {
+    /// The sink the identity side tells about completed OIDC logins.
+    pub(crate) fn capture(&self) -> Arc<dyn LoginCaptureSink> {
+        Arc::clone(&self.capture)
+    }
+
+    /// Fills the directory the renewal and the SAML check read from, once the identity side
+    /// exists.
+    pub(crate) fn attach(&self, identity: &Identity) {
+        if self.directory.set(identity.directory()).is_err() {
+            tracing::error!("mcp_identity_directory_attached_twice");
+        }
+    }
+}
+
+/// Builds the organization sealer, the login assertion store with its renewer, and the capture
+/// sink over them.
+pub(crate) fn credentials(parts: CredentialParts<'_>) -> McpCredentials {
+    let CredentialParts {
+        cfg,
+        http,
+        pools,
+        keyring,
+        resolver,
+        snapshot,
+        redis,
+        keys,
+        credentials,
+    } = parts;
+    let sealer = Shared(Arc::new(OrgSealer::new(
+        Arc::clone(keyring),
+        PgOrgDeks::new(pools),
+        snapshot.clone(),
+        ORG_DEK_TTL,
+        ORG_DEK_CAPACITY,
+    )));
+    let directory: LateDirectory = Arc::new(OnceLock::new());
+    let oidc = OpenIdClient::with_settings(
+        http.clone(),
+        OidcSettings {
+            platform_policy: cfg.http.global_url_policy(),
+            ..OidcSettings::default()
+        },
+    );
+    let renewer = OidcAssertionRenewer::new(
+        oidc,
+        Arc::clone(&directory),
+        ProviderSecrets::new(
+            Arc::clone(credentials),
+            Arc::clone(resolver),
+            snapshot.clone(),
+        ),
+    );
+    let assertions = Arc::new(SsoAssertions::new(
+        PgSsoAssertions::new(pools, sealer.clone()),
+        renewer,
+        RedisTokenLock::new(redis.clone(), keys.clone()),
+        SnapshotIdJagDirectory(snapshot.clone()),
+        Arc::new(SystemClock),
+        AssertionConfig {
+            renew_lead: ASSERTION_RENEW_LEAD,
+            lock_ttl: LOCK_TTL,
+            lock_poll: LOCK_POLL,
+            wait: LOCK_WAIT,
+        },
+    ));
+    let capture: Arc<dyn LoginCaptureSink> = Arc::new(LoginAssertionCapture::new(
+        Arc::clone(&assertions),
+        PgCredentialUsers::new(pools),
+    ));
+    McpCredentials {
+        sealer,
+        assertions,
+        directory,
+        capture,
+    }
+}
+
+pub(crate) struct GatewayParts<'a> {
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) http: &'a HttpClients,
+    pub(crate) pools: &'a PgPools,
+    pub(crate) snapshot: &'a SnapshotHandle,
+    pub(crate) redis: &'a RedisClient,
+    pub(crate) keys: &'a KeySpace,
+    pub(crate) instance: InstanceId,
+    pub(crate) identity: &'a Identity,
+    pub(crate) credentials: McpCredentials,
+    pub(crate) credential_service: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    pub(crate) resolver: &'a Arc<Resolver>,
+    pub(crate) admission: Arc<PgAdmission>,
+    pub(crate) guardrails: GuardrailMcpHooks,
+    pub(crate) auth_headers: Arc<dyn AuthHeaderNames>,
+}
+
+/// The MCP routes and what shutdown needs of them.
+pub(crate) struct McpGatewayRuntime {
+    pub(crate) router: Router,
+    /// Cancelled first when the instance shuts down: held streams end, new streams are refused.
+    pub(crate) drain: CancellationToken,
+}
+
+fn startup_failure(reason: &'static str) -> impl Fn(String) -> StartupError {
+    move |detail| {
+        tracing::error!(reason, %detail, "mcp_gateway_build_failed");
+        fail(SCHEDULER, Exit::Other, reason)(detail)
+    }
+}
+
+fn subkey_ring(
+    source: &KeyRingSubkeys,
+    purpose: SubkeyPurpose,
+    reason: &'static str,
+) -> Result<Vec<Zeroizing<[u8; 32]>>, StartupError> {
+    source
+        .subkeys(purpose)
+        .map_err(|error| startup_failure(reason)(error.to_string()))
+}
+
+fn authz_config(cfg: &BootstrapConfig) -> McpAuthzConfig {
+    let mcp = &cfg.mcp;
+    McpAuthzConfig {
+        internal_cidrs: mcp
+            .internal_cidrs
+            .iter()
+            .filter_map(|cidr| cidr.parse::<IpNet>().ok())
+            .collect(),
+        allowlist: ClientAllowlist {
+            enabled: !mcp.allowed_clients.is_empty(),
+            allowed: mcp
+                .allowed_clients
+                .iter()
+                .map(|client| AllowedClient {
+                    alias: client.clone(),
+                    value: client.clone(),
+                })
+                .collect(),
+        },
+        client_header: http::HeaderName::from_static("x-mcp-client-id"),
+        management_mode: if mcp.user_management_mode == "view_all" {
+            ManagementMode::ViewAll
+        } else {
+            ManagementMode::Restricted
+        },
+    }
+}
+
+fn protocol_policy(cfg: &BootstrapConfig) -> ProtocolPolicy {
+    let versions: BTreeSet<String> = if cfg.mcp.protocol_versions.is_empty() {
+        KNOWN_VERSIONS.iter().map(|v| (*v).to_owned()).collect()
+    } else {
+        cfg.mcp.protocol_versions.iter().cloned().collect()
+    };
+    ProtocolPolicy {
+        versions,
+        ..ProtocolPolicy::default()
+    }
+}
+
+/// Refuses a new stream while the instance drains; the client reconnects to another instance
+/// with its last event id. Everything else, in-flight POSTs included, goes through.
+async fn refuse_new_streams(
+    State(drain): State<CancellationToken>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if drain.is_cancelled() && request.method() == Method::GET {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static(DRAIN_RETRY_AFTER));
+        return response;
+    }
+    next.run(request).await
+}
+
+/// Builds the upstream credential stack of the MCP side: the token clients, the per-user
+/// credential service (with its cross-instance cache follower), the credential resolver and the
+/// upstream connector. The gateway and the management routes each build their own over the same
+/// stores; a credential written through either announces itself on the instance channel and both
+/// stacks drop what they cache. A macro because the stack's type is long and has no use outside
+/// the two builders.
+macro_rules! user_stack {
+    (
+        cfg: $cfg:ident, http: $http:ident, pools: $pools:ident, snapshot: $snapshot:ident,
+        redis: $redis:ident, keys: $keys:ident, identity: $identity:ident,
+        credentials: $credentials:ident, credential_service: $credential_service:ident,
+        resolver: $resolver:ident, stop: $stop:ident, set: $set:ident,
+        clock: $clock:ident, ids: $ids:ident;
+        tokens: $tokens:ident, user_credentials: $user_credentials:ident,
+        upstream_credentials: $upstream_credentials:ident, connector: $connector:ident
+    ) => {
+        let mcp = &$cfg.mcp;
+        let flows = || RedisFlowStore::new($redis.clone(), $keys.clone());
+        let lock = || RedisTokenLock::new($redis.clone(), $keys.clone());
+        let sealer = $credentials.sealer.clone();
+        let server_secrets = || {
+            CredentialServerSecrets::new(
+                Arc::clone($credential_service),
+                Arc::clone($resolver),
+                $snapshot.clone(),
+            )
+        };
+
+        let oauth_http = OAuthHttp::new(
+            $http.clone(),
+            UrlPolicy::public_only(),
+            Egress::Direct,
+            OAuthLimits {
+                timeout: $cfg.http.request_timeout(),
+                connect_timeout: $cfg.http.connect_timeout(),
+                max_body_bytes: OAUTH_MAX_BODY_BYTES,
+            },
+        );
+        let token_config = TokenConfig {
+            refresh_lead: TOKEN_REFRESH_LEAD,
+            min_ttl: TOKEN_MIN_TTL,
+            default_ttl: TOKEN_DEFAULT_TTL,
+            lock_ttl: LOCK_TTL,
+            lock_poll: LOCK_POLL,
+            capacity: TOKEN_CACHE_CAPACITY,
+        };
+        let $tokens = Arc::new(McpUpstreamTokens::new(
+            TokenSource::new(
+                oauth_http.clone(),
+                flows(),
+                sealer.clone(),
+                lock(),
+                Arc::clone(&$clock),
+                Arc::clone(&$ids),
+                token_config,
+            ),
+            TokenExchangeClient::new(
+                oauth_http.clone(),
+                flows(),
+                sealer.clone(),
+                lock(),
+                Arc::clone(&$clock),
+                token_config,
+            ),
+            IdJagClient::new(
+                oauth_http.clone(),
+                flows(),
+                sealer.clone(),
+                lock(),
+                Arc::clone(&$clock),
+                Arc::clone(&$ids),
+                token_config,
+            ),
+        ));
+        let authorization_code = AuthorizationCodeClient::new(
+            oauth_http.clone(),
+            flows(),
+            JwksIdTokenVerifier::new(oauth_http),
+            PgUpstreamCredentials::new($pools, sealer.clone()),
+            lock(),
+            Sources {
+                clock: Arc::clone(&$clock),
+                rng: Arc::new(OsSecretRng),
+                ids: Arc::clone(&$ids),
+            },
+            AuthCodeConfig {
+                state_ttl: AUTH_STATE_TTL,
+                refresh_lead: TOKEN_REFRESH_LEAD,
+                default_ttl: TOKEN_DEFAULT_TTL,
+                lock_ttl: LOCK_TTL,
+                lock_poll: LOCK_POLL,
+            },
+        );
+        let user_oauth = UserOAuthAdapter::new(
+            authorization_code,
+            PgUpstreamOAuthClients::new($pools),
+            server_secrets(),
+            $snapshot.clone(),
+        );
+        let links = SetupLinks::new(public_base_url($cfg)?)
+            .map_err(|error| startup_failure("mcp_setup_base_invalid")(error.to_string()))?;
+        let $user_credentials = Arc::new(UserCredentialService::new(
+            PgUpstreamCredentials::new($pools, sealer.clone()),
+            PgUserVariables::new($pools, sealer.clone()),
+            user_oauth,
+            RedisCredentialInvalidation::new($redis.clone(), $keys.clone()),
+            links,
+            CredentialConfig {
+                variable_ttl: VARIABLE_TTL,
+                variable_capacity: VARIABLE_CAPACITY,
+            },
+        ));
+        follow_credential_changes(
+            RedisCredentialInvalidation::new($redis.clone(), $keys.clone()),
+            Arc::clone(&$user_credentials),
+            Arc::clone(&$tokens),
+            $stop,
+            $set,
+        );
+
+        let kinds: Arc<dyn LoginIdpKinds> =
+            Arc::new(DirectoryIdpKinds(Arc::clone(&$credentials.directory)));
+        let gate: PgGate = $identity.gate.clone();
+        let subjects = SubjectService::new(gate, Arc::clone(&$credentials.assertions), kinds);
+        let $upstream_credentials = ServerCredentialResolver::new(
+            server_secrets(),
+            McpUpstreamHeaders::new(),
+            Shared(Arc::clone(&$tokens)),
+            Shared(Arc::clone(&$user_credentials)),
+            subjects,
+            PgCredentialUsers::new($pools),
+        );
+        let $connector: Arc<dyn UpstreamConnector> = Arc::new(McpUpstreamConnector::new(
+            $http.clone(),
+            ConnectorConfig {
+                global_policy: $cfg.http.global_url_policy(),
+                org_policy: UrlPolicy::public_only(),
+                limits: BackendLimits {
+                    max_response_bytes: UPSTREAM_MAX_RESPONSE_BYTES,
+                    max_sse_event_bytes: mcp.max_sse_event_bytes,
+                    request_timeout: UPSTREAM_REQUEST_TIMEOUT,
+                    connect_timeout: $cfg.http.connect_timeout(),
+                },
+                max_pooled: UPSTREAM_MAX_POOLED,
+                idle_ttl: UPSTREAM_IDLE_TTL,
+            },
+        ));
+    };
+}
+
+/// Builds the MCP routes over the real services and starts the loops they need on `tasks`.
+pub(crate) async fn gateway(
+    parts: GatewayParts<'_>,
+    tasks: Tasks<'_>,
+) -> Result<McpGatewayRuntime, StartupError> {
+    let GatewayParts {
+        cfg,
+        http,
+        pools,
+        snapshot,
+        redis,
+        keys,
+        instance,
+        identity,
+        credentials,
+        credential_service,
+        resolver,
+        admission,
+        guardrails,
+        auth_headers,
+    } = parts;
+    let mcp = &cfg.mcp;
+    let Tasks { stop, set } = tasks;
+    let clock: Arc<dyn litellm_ports::clock::Clock> = Arc::new(SystemClock);
+    let ids: Arc<dyn litellm_ports::clock::IdGen> = Arc::new(UlidGen);
+    user_stack! {
+        cfg: cfg, http: http, pools: pools, snapshot: snapshot, redis: redis, keys: keys,
+        identity: identity, credentials: credentials, credential_service: credential_service,
+        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids;
+        tokens: _tokens, user_credentials: _user_credentials,
+        upstream_credentials: upstream_credentials, connector: connector
+    }
+    let subkeys = identity.subkeys();
+    let separator = mcp
+        .tool_prefix_separator
+        .chars()
+        .next()
+        .and_then(PrefixSep::new)
+        .unwrap_or(PrefixSep::DEFAULT);
+    let catalog = Arc::new(CatalogService::new(
+        snapshot.clone(),
+        Arc::clone(&connector),
+        upstream_credentials,
+        Arc::clone(&subkeys),
+        guardrails,
+        McpRepo::new(pools),
+        Arc::clone(&clock),
+        Arc::clone(&ids),
+        CatalogConfig {
+            separator,
+            use_short_prefix: mcp.use_short_prefix,
+            cache_ttl: CATALOG_TTL,
+            cache_capacity: CATALOG_CAPACITY,
+            scan_cache_ttl: SCAN_CACHE_TTL,
+            page_cap: PageCap(mcp.page_cap),
+            cursor_ttl: CURSOR_TTL,
+        },
+    ));
+    let pipeline = Arc::new(ToolCallPipeline::new(
+        Arc::clone(&catalog),
+        admission,
+        connector,
+        McpUsageOutbox::new(pools),
+        snapshot.clone(),
+        Arc::clone(&clock),
+        Arc::clone(&ids),
+    ));
+    let proxy_ids = ProxyIds::from_source(subkeys.as_ref())
+        .ok_or_else(|| startup_failure("mcp_proxy_key_unavailable")(String::new()))?;
+    let search = Arc::new(ToolSearch::new(
+        Arc::clone(&catalog),
+        Arc::clone(&pipeline),
+        Arc::new(proxy_ids),
+    ));
+    let authorizer = Arc::new(McpAuthorizer::new(
+        snapshot.clone(),
+        McpRepo::new(pools),
+        authz_config(cfg),
+    ));
+    let flows_gateway = Arc::new(McpGateway::new(
+        Arc::clone(&identity.api),
+        authorizer,
+        catalog,
+        pipeline,
+        search,
+        ToolSearchPresentation::default(),
+        ContinuationSealer::new(Arc::clone(&subkeys)),
+    ));
+
+    let tag_key = subkey_ring(
+        &subkeys,
+        SubkeyPurpose::McpEventTag,
+        "mcp_event_key_unavailable",
+    )?
+    .first()
+    .map(|key| **key)
+    .ok_or_else(|| startup_failure("mcp_event_key_unavailable")(String::new()))?;
+    let session_config = redis_config(mcp);
+    let sessions = Arc::new(RedisMcpSessions::new(
+        redis.clone(),
+        keys.clone(),
+        session_config,
+    ));
+    let events = Arc::new(RedisMcpEvents::new(
+        redis.clone(),
+        keys.clone(),
+        session_config,
+        tag_key,
+    ));
+    let channel = InstanceChannel::new(instance);
+    let manager = Arc::new(GatewaySessionManager::new(
+        Arc::clone(&sessions),
+        Arc::clone(&events),
+        Arc::clone(&channel),
+        GatewaySessionConfig {
+            idle_timeout: mcp.session_idle_timeout,
+            worker_keep_alive: WORKER_KEEP_ALIVE,
+            lease_ttl: LEASE_TTL,
+            pending_ttl: PENDING_TTL,
+            epoch_check_interval: EPOCH_CHECK_INTERVAL,
+            caps: SessionCaps {
+                per_owner: mcp.per_owner_session_cap,
+            },
+        },
+    ));
+    let legacy = Arc::new(LegacySessions::default());
+    let relay = Arc::new(RedisLegacyRelay::new(
+        Arc::clone(&sessions),
+        Arc::clone(&events),
+        instance,
+        mcp.session_idle_timeout,
+    ));
+    let listener = spawn_listener(
+        Arc::clone(&channel),
+        Arc::clone(&events),
+        Arc::new(InstanceSink {
+            manager: Arc::clone(&manager),
+            legacy: Arc::clone(&legacy),
+        }),
+        LISTENER_RETRY,
+    )
+    .await
+    .map_err(|error| startup_failure("mcp_instance_channel_unavailable")(error.to_string()))?;
+    let listener_stop = stop.clone();
+    set.spawn(async move {
+        listener_stop.cancelled().await;
+        listener.abort();
+    });
+    let layer = OwnershipLayer::new(
+        Arc::clone(&manager),
+        OwnershipConfig {
+            max_body_bytes: mcp.max_message_bytes,
+            sse_keep_alive: Some(SSE_KEEP_ALIVE),
+        },
+    );
+    let drain = CancellationToken::new();
+    let router = litellm_api_http::mcp::router(
+        flows_gateway,
+        manager,
+        layer,
+        McpHttpConfig {
+            host_origin: HostOriginPolicy {
+                allowed_hosts: mcp.allowed_hosts.clone(),
+                allowed_origins: mcp.allowed_origins.clone(),
+            },
+            protocol: protocol_policy(cfg),
+            limits: McpLimits {
+                max_message_bytes: mcp.max_message_bytes,
+                max_sse_event_bytes: mcp.max_sse_event_bytes,
+            },
+            public_base_url: cfg.server.public_base_url().map(|url| url.to_string()),
+            trusted_proxies: cfg.server.trusted_proxies(),
+            identity_header_names: auth_headers.identity(),
+            webhook_header_names: auth_headers.webhook(),
+            sse_keep_alive: Some(SSE_KEEP_ALIVE),
+            sse_retry: Some(SSE_RETRY),
+            shutdown: drain.clone(),
+            session_store: Some(Arc::new(GatewaySessionStore::new(sessions))),
+            legacy,
+            relay: Some(relay),
+        },
+    );
+    let router = router.layer(middleware::from_fn_with_state(
+        drain.clone(),
+        refuse_new_streams,
+    ));
+    let router = router.merge(public_registry(cfg, pools, identity.edge())?);
+    tracing::info!(
+        instance_id = %instance,
+        sessions_per_owner = mcp.per_owner_session_cap,
+        "mcp_gateway_ready"
+    );
+    Ok(McpGatewayRuntime { router, drain })
+}
+
+/// Drops what this instance caches for a (user, server) pair whenever any instance announces a
+/// change of its credential or variables, until the server stops. A lost subscription is reopened.
+fn follow_credential_changes<U, T>(
+    changes: RedisCredentialInvalidation,
+    users: Arc<U>,
+    tokens: Arc<T>,
+    stop: &CancellationToken,
+    set: &mut tokio::task::JoinSet<()>,
+) where
+    U: CacheEviction + 'static,
+    T: TokenForget + 'static,
+{
+    let stop = stop.clone();
+    set.spawn(async move {
+        loop {
+            match changes.subscribe().await {
+                Ok(mut stream) => loop {
+                    let next = tokio::select! {
+                        () = stop.cancelled() => return,
+                        next = stream.next() => next,
+                    };
+                    let Some((user, server)) = next else {
+                        break;
+                    };
+                    users.evict(user, server).await;
+                    tokens.forget(user, server).await;
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "mcp_credential_change_subscription_failed");
+                }
+            }
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(INVALIDATION_RETRY) => {}
+            }
+        }
+    });
+}
+
+/// What the credential change follower drops from the per-user service.
+trait CacheEviction: Send + Sync {
+    fn evict(
+        &self,
+        user: litellm_domain::ids::UserId,
+        server: litellm_domain::ids::McpServerId,
+    ) -> futures_util::future::BoxFuture<'_, ()>;
+}
+
+/// What the credential change follower drops from the token clients.
+trait TokenForget: Send + Sync {
+    fn forget(
+        &self,
+        user: litellm_domain::ids::UserId,
+        server: litellm_domain::ids::McpServerId,
+    ) -> futures_util::future::BoxFuture<'_, ()>;
+}
+
+impl<S, V, A, I> CacheEviction for UserCredentialService<S, V, A, I>
+where
+    S: litellm_ports::mcp::UpstreamCredentialStore + 'static,
+    V: litellm_ports::mcp::UserVariableStore + 'static,
+    A: litellm_ports::mcp::UserOAuth + 'static,
+    I: litellm_ports::mcp::CredentialInvalidation + 'static,
+{
+    fn evict(
+        &self,
+        user: litellm_domain::ids::UserId,
+        server: litellm_domain::ids::McpServerId,
+    ) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(UserCredentialService::evict(self, user, server))
+    }
+}
+
+impl<F, S, L> TokenForget for McpUpstreamTokens<F, S, L>
+where
+    F: litellm_ports::sessions::FlowStore + 'static,
+    S: litellm_ports::secrets::OrgRowSealer + 'static,
+    L: litellm_ports::mcp::TokenLock + 'static,
+{
+    fn forget(
+        &self,
+        user: litellm_domain::ids::UserId,
+        server: litellm_domain::ids::McpServerId,
+    ) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Err(error) = McpUpstreamTokens::forget(self, user, server).await {
+                tracing::warn!(%error, "mcp_cached_token_not_dropped");
+            }
+        })
+    }
+}
+
+/// An on-demand health check younger than this answers with the stored row.
+const HEALTH_MIN_INTERVAL: Duration = Duration::from_secs(10);
+/// The most servers one import carries.
+const IMPORT_MAX: usize = 100;
+/// One probe of a server definition: its time and how many pages of tools it reads.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// The largest OpenAPI document a specification download accepts.
+const OPENAPI_MAX_BYTES: u64 = 8 << 20;
+/// The public registry: requests per window and per address, and how many addresses are tracked.
+const PUBLIC_RATE: PublicRateLimit = PublicRateLimit {
+    requests: 60,
+    window: Duration::from_secs(60),
+};
+const PUBLIC_RATE_ADDRESSES: usize = 10_000;
+
+pub(crate) struct AdminParts<'a> {
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) http: &'a HttpClients,
+    pub(crate) pools: &'a PgPools,
+    pub(crate) snapshot: &'a SnapshotHandle,
+    pub(crate) redis: &'a RedisClient,
+    pub(crate) keys: &'a KeySpace,
+    pub(crate) instance: InstanceId,
+    pub(crate) identity: &'a Identity,
+    pub(crate) credentials: McpCredentials,
+    pub(crate) credential_service: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    pub(crate) resolver: &'a Arc<Resolver>,
+}
+
+/// The management routes that run on the credential stack: server drafts, import, tests, health
+/// and pins, OpenAPI specifications, the per-user credential routes and the embedded catalogs.
+pub(crate) fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Router, StartupError> {
+    let AdminParts {
+        cfg,
+        http,
+        pools,
+        snapshot,
+        redis,
+        keys,
+        instance,
+        identity,
+        credentials,
+        credential_service,
+        resolver,
+    } = parts;
+    let Tasks { stop, set } = tasks;
+    let clock: Arc<dyn litellm_ports::clock::Clock> = Arc::new(SystemClock);
+    let ids: Arc<dyn litellm_ports::clock::IdGen> = Arc::new(UlidGen);
+    user_stack! {
+        cfg: cfg, http: http, pools: pools, snapshot: snapshot, redis: redis, keys: keys,
+        identity: identity, credentials: credentials, credential_service: credential_service,
+        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids;
+        tokens: _tokens, user_credentials: user_credentials,
+        upstream_credentials: upstream_credentials, connector: connector
+    }
+    let sealer = credentials.sealer.clone();
+    let auth = || identity.admin_auth();
+    let edge = || identity.edge();
+    let probe = ConnectorProbe::new(
+        connector,
+        upstream_credentials,
+        UnconfiguredRunner,
+        ProbeLimits {
+            timeout: PROBE_TIMEOUT,
+            max_pages: usize::try_from(cfg.mcp.page_cap).unwrap_or(usize::MAX),
+        },
+    );
+    let server_ops = Arc::new(ServerOps::new(
+        PgMcpServerRepo::new(pools),
+        UlidGen,
+        probe,
+        RedisMcpDrafts::new(redis.clone(), keys.clone()),
+        identity.subkeys(),
+        CredentialDraftTokens(PgUpstreamCredentials::new(pools, sealer.clone())),
+        ServerOpsConfig {
+            instance: instance.to_string(),
+            health_min_interval: HEALTH_MIN_INTERVAL,
+            import_max: IMPORT_MAX,
+        },
+    ));
+    let specs = Arc::new(OpenApiSpecService::new(
+        PgOpenApiSpecRepo::new(pools),
+        HttpDocumentFetcher::new(Arc::new(http.clone()), cfg.http.global_url_policy()),
+        UlidGen,
+        OPENAPI_MAX_BYTES,
+    ));
+    let credential_admin = Arc::new(CredentialAdminService::new(
+        user_credentials,
+        PgUpstreamCredentials::new(pools, sealer),
+        PgCredentialUsers::new(pools),
+        PgMcpDirectory::new(pools),
+        PgMcpServerRepo::new(pools),
+    ));
+    Ok(
+        mcp_server_ops::router(auth(), Arc::clone(&server_ops), edge())
+            .merge(mcp_server_ops::rest_test_router(auth(), server_ops, edge()))
+            .merge(mcp_server_ops::specs_router(auth(), specs, edge()))
+            .merge(mcp_me::router(auth(), credential_admin, edge()))
+            .merge(mcp_me::catalog_router(
+                auth(),
+                Arc::new(EmbeddedCatalogs),
+                edge(),
+            )),
+    )
+}
+
+/// `/registry.json` and `/public/mcp_hub`: unauthenticated, rate limited per address, answering
+/// only while the bootstrap switch and the platform setting are on.
+fn public_registry(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    edge: PublicEdge,
+) -> Result<Router, StartupError> {
+    let service = PublicRegistryService::new(
+        PgMcpDirectory::new(pools),
+        SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen),
+        cfg.mcp.public_registry.enabled,
+        public_base_url(cfg)?,
+    );
+    Ok(mcp_public::router(
+        Arc::new(service),
+        Arc::new(IpLimiter::new(PUBLIC_RATE, PUBLIC_RATE_ADDRESSES)),
+        edge,
+    ))
+}

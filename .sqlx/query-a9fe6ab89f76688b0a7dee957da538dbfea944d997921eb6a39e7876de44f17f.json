@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE mcp_servers\n                SET public_listing = $3, version = version + 1, updated_at = now()\n              WHERE id = $1 AND deleted_at IS NULL AND version = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a9fe6ab89f76688b0a7dee957da538dbfea944d997921eb6a39e7876de44f17f"
+}

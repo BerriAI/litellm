@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tool_policies (tool_id, policy, updated_by_user_id) VALUES ($1, $2, $3)\n                 ON CONFLICT (tool_id) DO NOTHING RETURNING version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "42ac129d5f4a3c70db5fdf714f9ad3a58a33e9d281aa7a8edb01f04e9f66bc6c"
+}

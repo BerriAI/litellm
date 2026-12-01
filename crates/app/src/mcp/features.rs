@@ -469,6 +469,7 @@ impl<C: ToolCatalog, I: ToolInvoker> ToolSearch<C, I> {
             meta: None,
             source,
             tags: Vec::new(),
+            resume: None,
             end_user: no_identities(),
         };
         Ok(

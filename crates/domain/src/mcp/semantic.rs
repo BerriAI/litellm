@@ -52,6 +52,10 @@ pub enum SettingsInvalid {
     EnabledWithoutModelGroup,
     #[error("`{0}` of an organization may only narrow the platform setting")]
     WidensGlobal(&'static str),
+    #[error("every allowed client needs a non-empty alias and a distinct non-empty value")]
+    AllowedClient,
+    #[error("an enabled client allowlist needs at least one allowed client")]
+    EmptyAllowlist,
 }
 
 impl SemanticFilterSettings {

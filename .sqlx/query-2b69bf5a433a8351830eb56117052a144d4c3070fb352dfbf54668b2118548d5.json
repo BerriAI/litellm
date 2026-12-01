@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_toolset_tools (toolset_id, server_id, tool_name)\n         SELECT $1, u.server_id, u.tool_name FROM UNNEST($2::uuid[], $3::text[]) AS u(server_id, tool_name)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2b69bf5a433a8351830eb56117052a144d4c3070fb352dfbf54668b2118548d5"
+}

@@ -285,6 +285,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) bridge: BridgeSection,
     #[serde(default)]
+    pub(crate) mcp: McpSection,
+    #[serde(default)]
     pub(crate) tokenizers: TokenizersSection,
     #[serde(default)]
     pub(crate) console: ConsoleSection,
@@ -378,6 +380,7 @@ impl BootstrapConfig {
         self.prompts.check()?;
         self.a2a.check()?;
         self.harness.check(self.server.public_base_url())?;
+        self.mcp.check()?;
         if self.http.record.is_some() {
             return Err(invalid(
                 "http.record",
@@ -3462,6 +3465,154 @@ pub(crate) struct BridgeSection {
     pub(crate) effort_budgets: Option<EffortBudgets>,
     #[serde(deserialize_with = "de_model_budgets")]
     pub(crate) models: BTreeMap<String, EffortBudgets>,
+}
+
+/// `[mcp]` (design §8.10.5, plan P7 Task 40): the downstream MCP surface. Hosts and origins are
+/// allowlists, so an unset list admits nobody, and every limit has a floor and a ceiling so that a
+/// typo cannot switch a protection off.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct McpSection {
+    /// `Host` authorities (`host` or `host:port`) the MCP routes answer to.
+    pub(crate) allowed_hosts: Vec<String>,
+    /// Browser origins (`scheme://host[:port]`) that may call the MCP routes.
+    pub(crate) allowed_origins: Vec<String>,
+    /// The protocol versions announced; every known version when empty.
+    pub(crate) protocol_versions: Vec<String>,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) session_idle_timeout: Duration,
+    pub(crate) per_owner_session_cap: u32,
+    pub(crate) replay_window_secs: u64,
+    pub(crate) replay_max_events: u32,
+    /// Ranges whose servers are reachable only from them (`network_exposure = internal_only`).
+    pub(crate) internal_cidrs: Vec<String>,
+    /// Client applications allowed to connect; every client when empty.
+    pub(crate) allowed_clients: Vec<String>,
+    /// What a member sees of the management API: `restricted` or `view_all`.
+    pub(crate) user_management_mode: String,
+    pub(crate) public_registry: McpPublicRegistry,
+    pub(crate) tool_prefix_separator: String,
+    pub(crate) use_short_prefix: bool,
+    pub(crate) max_message_bytes: usize,
+    pub(crate) max_sse_event_bytes: usize,
+    pub(crate) page_cap: u32,
+    pub(crate) bridge_max_rounds: u32,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct McpPublicRegistry {
+    pub(crate) enabled: bool,
+}
+
+impl Default for McpSection {
+    fn default() -> Self {
+        McpSection {
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            protocol_versions: Vec::new(),
+            session_idle_timeout: Duration::from_secs(30 * 60),
+            per_owner_session_cap: 100,
+            replay_window_secs: 300,
+            replay_max_events: 1000,
+            internal_cidrs: Vec::new(),
+            allowed_clients: Vec::new(),
+            user_management_mode: "restricted".to_owned(),
+            public_registry: McpPublicRegistry::default(),
+            tool_prefix_separator: "-".to_owned(),
+            use_short_prefix: false,
+            max_message_bytes: 4 << 20,
+            max_sse_event_bytes: 4 << 20,
+            page_cap: 100,
+            bridge_max_rounds: 10,
+        }
+    }
+}
+
+const MCP_PROTOCOL_VERSIONS: [&str; 5] = [
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+    "2026-07-28",
+];
+
+impl McpSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "mcp.per_owner_session_cap",
+            self.per_owner_session_cap,
+            1,
+            100_000,
+        )?;
+        within("mcp.replay_window_secs", self.replay_window_secs, 1, 86_400)?;
+        within(
+            "mcp.replay_max_events",
+            self.replay_max_events,
+            1,
+            1_000_000,
+        )?;
+        within(
+            "mcp.max_message_bytes",
+            self.max_message_bytes,
+            1024,
+            1 << 30,
+        )?;
+        within(
+            "mcp.max_sse_event_bytes",
+            self.max_sse_event_bytes,
+            1024,
+            1 << 30,
+        )?;
+        within("mcp.page_cap", self.page_cap, 1, 10_000)?;
+        within("mcp.bridge_max_rounds", self.bridge_max_rounds, 1, 100)?;
+        for (key, list) in [
+            ("mcp.allowed_hosts", &self.allowed_hosts),
+            ("mcp.allowed_origins", &self.allowed_origins),
+            ("mcp.allowed_clients", &self.allowed_clients),
+        ] {
+            if list.iter().any(|entry| entry.trim().is_empty()) {
+                return Err(invalid(key, "must not hold an empty entry"));
+            }
+        }
+        if self
+            .protocol_versions
+            .iter()
+            .any(|version| !MCP_PROTOCOL_VERSIONS.contains(&version.as_str()))
+        {
+            return Err(invalid(
+                "mcp.protocol_versions",
+                "names a protocol version that is not known",
+            ));
+        }
+        if self
+            .internal_cidrs
+            .iter()
+            .any(|cidr| cidr.parse::<ipnet::IpNet>().is_err())
+        {
+            return Err(invalid("mcp.internal_cidrs", "must hold CIDR ranges"));
+        }
+        if !matches!(
+            self.user_management_mode.as_str(),
+            "restricted" | "view_all"
+        ) {
+            return Err(invalid(
+                "mcp.user_management_mode",
+                "must be `restricted` or `view_all`",
+            ));
+        }
+        let mut separator = self.tool_prefix_separator.chars();
+        match (separator.next(), separator.next()) {
+            (Some(c), None) if litellm_domain::mcp::name::PrefixSep::new(c).is_some() => {}
+            _ => {
+                return Err(invalid(
+                    "mcp.tool_prefix_separator",
+                    "must be one ASCII punctuation character",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `[tokenizers]` (plan P5 Task 6): where the pinned Hugging Face `tokenizer.json` files are read from.

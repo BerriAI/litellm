@@ -934,3 +934,38 @@ async fn authorize_carries_the_credential_and_consumed_headers() {
     assert_eq!(granted.access.tool_search, TriState::Inherit);
     rig.close().await;
 }
+
+#[tokio::test]
+async fn toolset_scope_route_requires_a_toolset_grant() {
+    let (a, b) = (row("a", |_| {}), row("b", |_| {}));
+    let ungranted = toolset("ungranted", None, &[&a]);
+    let elsewhere = toolset("elsewhere", None, &[&a]);
+    let granted = toolset("granted", None, &[&b]);
+    let mut world = World::new();
+    world.mcp_global.servers = vec![a.clone(), b.clone()];
+    world.mcp_global.toolsets = vec![ungranted.clone(), elsewhere.clone(), granted.clone()];
+    world.mcp_org.grants = vec![
+        grant(
+            McpGrantTarget::Toolset(elsewhere.id),
+            Grantee::Org(OrgId::new(Ulid::new())),
+        ),
+        grant(McpGrantTarget::Toolset(granted.id), Grantee::Org(world.org)),
+    ];
+    let rig = Rig::new("authz_toolset_grant_required", world).await;
+    let principal = rig.keyed();
+
+    for name in ["ungranted", "elsewhere", "missing"] {
+        assert_eq!(
+            rig.effective(&principal, &RouteScope::Toolset(name.to_owned()))
+                .await,
+            Err(McpDenied::UnknownScope),
+            "{name}"
+        );
+    }
+    let scoped = rig
+        .effective(&principal, &RouteScope::Toolset("granted".to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(scoped.toolsets, Some(BTreeSet::from([granted.id])));
+    rig.close().await;
+}

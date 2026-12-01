@@ -31,10 +31,12 @@ use litellm_ports::billing::{BillingRepo, EventMeta, OperationKey, SettleItem};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::end_users::EndUserRepo;
 use litellm_ports::limits::{ConcurrencyLimiter, RateLimiter};
+pub use litellm_ports::mcp::ToolResume;
 use litellm_ports::mcp::{
     CallContext, ConnectError, McpCatalogRepo, ToolUsageEmitter, UpstreamClient, UpstreamConnector,
     UpstreamError,
 };
+use litellm_ports::mcp_catalog::ToolPolicy;
 use litellm_ports::secrets::SubkeySource;
 use moka::future::Cache;
 use serde_json::{Map, Value, json};
@@ -92,6 +94,10 @@ pub struct ToolCallRequest {
     pub meta: Option<RequestMeta>,
     pub source: CallSource,
     pub tags: Vec<String>,
+    /// Resume fields of a 2026-07-28 continuation. Across the downstream seam (`McpFlows`) the
+    /// `request_state` is the client's sealed token; the gateway opens it and the pipeline sees only
+    /// the upstream's own state.
+    pub resume: Option<ToolResume>,
     pub end_user: RequestIdentities,
 }
 
@@ -128,6 +134,12 @@ pub enum McpCallError {
     Unauthorized { server: McpServerId },
     #[error("the caller has to set up a credential or variables for the server of the tool")]
     SetupRequired { server: McpServerId },
+    #[error("the tool policy denies the call")]
+    PolicyDenied,
+    #[error("the tool policy requires an approval the gateway cannot collect")]
+    ApprovalRequired,
+    #[error("the tool policy is unavailable")]
+    PolicyUnavailable,
     #[error("the call was cancelled")]
     Cancelled,
     #[error("internal error")]
@@ -197,6 +209,9 @@ impl McpCallError {
             }
             McpCallError::Unauthorized { .. } => (401, RPC_UNAUTHORIZED, "authorization_required"),
             McpCallError::SetupRequired { .. } => (412, RPC_SETUP_REQUIRED, "setup_required"),
+            McpCallError::PolicyDenied => (403, RPC_REFUSED, "tool_denied"),
+            McpCallError::ApprovalRequired => (403, RPC_REFUSED, "approval_required"),
+            McpCallError::PolicyUnavailable => (503, RPC_INTERNAL, "policy_unavailable"),
             McpCallError::Cancelled => (499, RPC_CANCELLED, "cancelled"),
             McpCallError::Internal => (500, RPC_INTERNAL, "internal"),
         };
@@ -436,6 +451,7 @@ where
         cancel: CancellationToken,
     ) -> Result<ToolCallOutcome, McpCallError> {
         let target = self.target(p, scope, &req).await?;
+        self.enforce_policy(p, &target)?;
         let hooks = self.catalog.hooks().freeze(p, target.resolved.server);
         let ticket = self
             .admission
@@ -496,6 +512,36 @@ where
             },
             version,
         })
+    }
+
+    /// The tool policy of the call (design §8.11.5): a key override, else the team override, else
+    /// the tool's own policy; a tool with no policy row is allowed. `require_approval` is refused
+    /// because a direct MCP call has no approval channel (a client approves before it calls), and an
+    /// unreadable policy refuses the call: nothing is sent upstream and nothing is admitted.
+    fn enforce_policy(&self, p: &McpPrincipal, target: &Target) -> Result<(), McpCallError> {
+        let snapshot = self.snapshot.load();
+        let policy = super::catalog::tool_policy(
+            &snapshot,
+            target.resolved.row.def.owner_org,
+            target.resolved.server,
+            &target.resolved.tool.original_name,
+            &p.principal,
+        )
+        .map_err(|_| {
+            tracing::error!(tool = %target.tool_id, "mcp_tool_policy_unavailable");
+            McpCallError::PolicyUnavailable
+        })?;
+        match policy {
+            None | Some(ToolPolicy::Allow) => Ok(()),
+            Some(ToolPolicy::Deny) => {
+                tracing::warn!(tool = %target.tool_id, "mcp_tool_denied_by_policy");
+                Err(McpCallError::PolicyDenied)
+            }
+            Some(ToolPolicy::RequireApproval) => {
+                tracing::warn!(tool = %target.tool_id, "mcp_tool_requires_approval");
+                Err(McpCallError::ApprovalRequired)
+            }
+        }
     }
 
     async fn tool_id(&self, server: McpServerId, name: &str) -> Result<McpToolId, McpCallError> {
@@ -720,6 +766,7 @@ where
             let upstream = client.call_tool(
                 original,
                 Some(Value::Object(arguments.clone())),
+                req.resume.as_ref(),
                 &upstream_cancel,
             );
             let during = async {

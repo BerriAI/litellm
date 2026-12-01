@@ -179,6 +179,8 @@ pub enum SubkeyPurpose {
     Onboarding,
     McpContinuation,
     McpProxyToolId,
+    McpEventTag,
+    McpDraft,
 }
 
 impl SubkeyPurpose {
@@ -191,6 +193,8 @@ impl SubkeyPurpose {
             Self::Onboarding => "onboarding",
             Self::McpContinuation => "mcp_continuation",
             Self::McpProxyToolId => "mcp_proxy_tool_id",
+            Self::McpDraft => "mcp_draft",
+            Self::McpEventTag => "mcp_event_tag",
         }
     }
 }

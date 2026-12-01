@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.id AS \"id!\" FROM tools t JOIN mcp_tools m ON m.id = t.mcp_tool_id\n                    WHERE m.server_id = $1 AND m.tool_name = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "cd46d88bfdafe74fa404973848d1be04dbd73250ae80ef9cbcbf4e9f52354ad3"
+}

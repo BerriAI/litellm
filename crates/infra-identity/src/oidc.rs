@@ -317,6 +317,72 @@ impl OpenIdClient {
         Ok(jws.claims)
     }
 
+    /// Renews the login tokens with the refresh token the provider issued at login (RFC 6749 §6).
+    /// The refreshed id token is verified like the login one except `nonce` and `iat` age, which
+    /// a refresh response does not repeat (OIDC Core §12.2). A provider that rotates the refresh
+    /// token returns the new one, otherwise the old one stays in force.
+    pub async fn refresh_tokens(
+        &self,
+        p: &ProviderRow,
+        cfg: &OidcConfig,
+        client_secret: Option<&SecretValue>,
+        refresh_token: &SecretValue,
+    ) -> Result<IdpTokens, IdpError> {
+        let found = self.discover(p, cfg).await?;
+        let mut fields = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.expose()),
+        ];
+        let basic = match client_secret {
+            Some(secret) if found.basic_auth => Some((cfg.client_id.as_str(), secret)),
+            Some(secret) => {
+                fields.push(("client_id", cfg.client_id.as_str()));
+                fields.push(("client_secret", secret.expose()));
+                None
+            }
+            None => {
+                fields.push(("client_id", cfg.client_id.as_str()));
+                None
+            }
+        };
+        let reply = self
+            .bridge
+            .post_form(p, &found.token_endpoint, &fields, basic)
+            .await
+            .map_err(|e| e.into_idp(IdpError::Token))?;
+        let response =
+            serde_json::from_slice::<TokenResponse>(&reply).map_err(|_| IdpError::Token)?;
+        let token = response.id_token.ok_or(IdpError::Token)?;
+        let jws = Jws::parse(&token).map_err(|e| rejected(e.reason()))?;
+        let keys = self.keys_for(p, &found.jwks_uri, &jws).await?;
+        jws.verify(&keys).map_err(|e| rejected(e.reason()))?;
+        let claims = jws.claims;
+        let now = Timestamp::now().as_second() as f64;
+        let skew = self.settings.clock_skew.as_secs_f64();
+        if !string_claim(&claims, "iss").is_some_and(|iss| issuer_matches(&cfg.issuer, iss)) {
+            return Err(rejected("iss"));
+        }
+        if !list_claim(&claims, "aud").contains(&cfg.client_id) {
+            return Err(rejected("aud"));
+        }
+        if !number_claim(&claims, "exp").is_some_and(|exp| exp + skew > now) {
+            return Err(rejected("exp"));
+        }
+        let expires_at = claims
+            .get("exp")
+            .and_then(Value::as_i64)
+            .and_then(|seconds| Timestamp::from_second(seconds).ok())
+            .ok_or_else(|| rejected("exp"))?;
+        Ok(IdpTokens {
+            id_token: SecretValue::new(token),
+            refresh_token: response
+                .refresh_token
+                .map(SecretValue::new)
+                .or_else(|| Some(refresh_token.clone())),
+            expires_at,
+        })
+    }
+
     fn check_claims(
         &self,
         cfg: &OidcConfig,

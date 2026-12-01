@@ -1,0 +1,397 @@
+//! `/admin/v1/mcp-servers` and `/admin/v1/mcp-server-submissions` (design §8.10.15; plan P7
+//! Task 30): the registration of upstream MCP servers and the review of the ones members propose.
+//! The use case decides who may do what; this module only reads bodies and shows rows. A reply
+//! shows the names of the static headers, never their values.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Path, RawQuery, Request, State};
+use axum::response::Response;
+use axum::routing::{get, post};
+use http::StatusCode;
+use litellm_app::mcp::servers::{IdempotencyRequest, McpServerRow, ServerAdminError, ServerFlows};
+use litellm_domain::ids::{McpOpenapiSpecId, McpServerId, McpStdioSpecId, OrgId};
+use litellm_domain::mcp::auth::UpstreamAuth;
+use litellm_domain::mcp::server::{
+    ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion, UpstreamTransport,
+    Visibility,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use super::error::AdminError;
+use super::extract::{
+    AdminAuthority, AdminCaller, Group, IdempotencyKey, IfMatch, Page, json_body,
+};
+use super::{created, no_content, ok, parsed, path_id, query_param};
+
+pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    S: ServerFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/mcp-servers",
+            get(list::<Au, S>).post(create_server::<Au, S>),
+        )
+        .route(
+            "/admin/v1/mcp-servers/{id}",
+            get(read::<Au, S>)
+                .put(update::<Au, S>)
+                .delete(remove::<Au, S>),
+        )
+        .route("/admin/v1/mcp-server-submissions", post(submit::<Au, S>))
+        .route(
+            "/admin/v1/mcp-server-submissions/{id}/approve",
+            post(approve::<Au, S>),
+        )
+        .route(
+            "/admin/v1/mcp-server-submissions/{id}/reject",
+            post(reject::<Au, S>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+impl From<ServerAdminError> for AdminError {
+    fn from(error: ServerAdminError) -> AdminError {
+        match error {
+            ServerAdminError::Forbidden => AdminError::forbidden(),
+            ServerAdminError::NotFound => AdminError::not_found(),
+            ServerAdminError::Invalid(reason) => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_server",
+                "the server definition is not valid",
+            )
+            .with_details(json!({"reason": reason.to_string()})),
+            ServerAdminError::NameTaken => AdminError::new(
+                StatusCode::CONFLICT,
+                "name_taken",
+                "a server with this name already exists",
+            ),
+            ServerAdminError::PrefixTaken => AdminError::new(
+                StatusCode::CONFLICT,
+                "short_prefix_taken",
+                "another server already uses this short prefix",
+            ),
+            ServerAdminError::VersionConflict => AdminError::version_conflict(),
+            ServerAdminError::NotReviewable => AdminError::new(
+                StatusCode::CONFLICT,
+                "not_reviewable",
+                "the server is not waiting for a decision",
+            ),
+            ServerAdminError::StdioSubmission => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "stdio_not_submittable",
+                "a stdio server cannot be submitted for review",
+            ),
+            ServerAdminError::IdempotencyMismatch => AdminError::idempotency_mismatch(),
+            ServerAdminError::NotTestable => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_testable",
+                "a stdio or spec-backed server is not probed through the upstream",
+            ),
+            ServerAdminError::PinRequiresCredential => AdminError::new(
+                StatusCode::CONFLICT,
+                "pin_requires_credential",
+                "the server takes per-user credentials; connect it as yourself before pinning",
+            ),
+            ServerAdminError::TooLarge => AdminError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "the request carries more servers than allowed",
+            ),
+            ServerAdminError::ProbeFailed(class) => AdminError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_check_failed",
+                "the upstream server could not be read",
+            )
+            .with_details(json!({"error_class": class})),
+            ServerAdminError::Unavailable => AdminError::unavailable(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ServerBody {
+    #[serde(default)]
+    owner_org: Option<String>,
+    name: String,
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    short_prefix: Option<String>,
+    transport: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    protocol_version: Option<String>,
+    #[serde(default)]
+    stdio_spec_id: Option<String>,
+    #[serde(default)]
+    openapi_spec_id: Option<String>,
+    auth: Value,
+    #[serde(default)]
+    static_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    forward_headers: Vec<String>,
+    #[serde(default)]
+    visibility: Option<String>,
+    #[serde(default)]
+    network_exposure: Option<String>,
+}
+
+pub(super) fn definition(body: ServerBody) -> Result<McpServerDef, AdminError> {
+    let protocol = match body.protocol_version.as_deref() {
+        None | Some("auto") => ProtocolPin::Auto,
+        Some(raw) => ProtocolPin::Fixed(parsed::<ProtocolVersion>(raw, "protocol_version")?),
+    };
+    Ok(McpServerDef {
+        owner_org: body
+            .owner_org
+            .as_deref()
+            .map(|raw| parsed::<OrgId>(raw, "owner_org"))
+            .transpose()?,
+        name: body.name,
+        alias: body.alias,
+        short_prefix: body.short_prefix,
+        transport: parsed::<UpstreamTransport>(&body.transport, "transport")?,
+        url: body
+            .url
+            .as_deref()
+            .map(|raw| Url::parse(raw).map_err(|_| AdminError::bad_request("`url` is not valid")))
+            .transpose()?,
+        protocol,
+        stdio_spec: body
+            .stdio_spec_id
+            .as_deref()
+            .map(|raw| parsed::<McpStdioSpecId>(raw, "stdio_spec_id"))
+            .transpose()?,
+        openapi_spec: body
+            .openapi_spec_id
+            .as_deref()
+            .map(|raw| parsed::<McpOpenapiSpecId>(raw, "openapi_spec_id"))
+            .transpose()?,
+        auth: UpstreamAuth::from_json(&body.auth).map_err(|reason| {
+            AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_server",
+                "the server definition is not valid",
+            )
+            .with_details(json!({"reason": reason.to_string()}))
+        })?,
+        static_headers: body.static_headers,
+        forward_headers: body.forward_headers,
+        visibility: match body.visibility.as_deref() {
+            None => Visibility::Granted,
+            Some(raw) => parsed::<Visibility>(raw, "visibility")?,
+        },
+        network_exposure: match body.network_exposure.as_deref() {
+            None => NetworkExposure::Public,
+            Some(raw) => parsed::<NetworkExposure>(raw, "network_exposure")?,
+        },
+        approval_status: ApprovalStatus::Active,
+    })
+}
+
+pub(super) fn idempotent(
+    key: IdempotencyKey,
+    request_sha256: [u8; 32],
+) -> Option<IdempotencyRequest> {
+    key.0.map(|key| IdempotencyRequest {
+        key,
+        request_sha256,
+    })
+}
+
+/// The digest an idempotency record keeps of a write: the request with the values of its static
+/// headers reduced to their names.
+pub(super) fn request_digest(request: &Value) -> [u8; 32] {
+    let mut canonical = request.clone();
+    super::mcp_server_ops::reduce_header_values(&mut canonical);
+    Sha256::digest(canonical.to_string().as_bytes()).into()
+}
+
+/// A server definition read from a stored body (a draft).
+pub(super) fn definition_from_value(value: &Value) -> Result<McpServerDef, AdminError> {
+    let body: ServerBody = serde_json::from_value(value.clone())
+        .map_err(|_| AdminError::bad_request("the body is not a valid server"))?;
+    definition(body)
+}
+
+pub(super) fn row_json(row: &McpServerRow) -> Result<Value, AdminError> {
+    let def = &row.def;
+    let protocol = match def.protocol {
+        ProtocolPin::Auto => "auto",
+        ProtocolPin::Fixed(version) => version.name(),
+    };
+    Ok(json!({
+        "id": row.id.to_string(),
+        "owner_org": def.owner_org.map(|org| org.to_string()),
+        "name": def.name,
+        "alias": def.alias,
+        "short_prefix": def.short_prefix,
+        "transport": def.transport.name(),
+        "url": def.url.as_ref().map(Url::as_str),
+        "protocol_version": protocol,
+        "stdio_spec_id": def.stdio_spec.map(|id| id.to_string()),
+        "openapi_spec_id": def.openapi_spec.map(|id| id.to_string()),
+        "auth": serde_json::to_value(&def.auth).map_err(|e| AdminError::internal(&e))?,
+        "static_header_names": def.static_headers.keys().collect::<Vec<_>>(),
+        "forward_headers": def.forward_headers,
+        "visibility": def.visibility.name(),
+        "network_exposure": def.network_exposure.name(),
+        "approval_status": def.approval_status.name(),
+        "version": row.version,
+    }))
+}
+
+async fn list<Au: AdminAuthority, S: ServerFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    page: Page,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    let owner: Option<OrgId> = query_param(&query, "org_id")?;
+    let rows = st.service.list(&caller.actor, owner).await?;
+    let rendered = rows
+        .iter()
+        .map(|row| row_json(row).map(|body| (row.id.to_string(), body)))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(page.reply(rendered, |(id, _)| id.clone(), |(_, body)| body.clone()))
+}
+
+async fn read<Au: AdminAuthority, S: ServerFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: McpServerId = path_id(&id)?;
+    Ok(ok(&row_json(&st.service.get(&caller.actor, id).await?)?))
+}
+
+async fn create_server<Au: AdminAuthority, S: ServerFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    idempotency: IdempotencyKey,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = request.into_parts();
+    let raw: Value = json_body(&parts.headers, body).await?;
+    let digest = request_digest(&raw);
+    let body: ServerBody = serde_json::from_value(raw)
+        .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
+    let id = st
+        .service
+        .create(
+            &caller.actor,
+            definition(body)?,
+            idempotent(idempotency, digest),
+        )
+        .await?;
+    let row = st.service.get(&caller.actor, id).await?;
+    Ok(created(&row_json(&row)?))
+}
+
+async fn submit<Au: AdminAuthority, S: ServerFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    idempotency: IdempotencyKey,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = request.into_parts();
+    let raw: Value = json_body(&parts.headers, body).await?;
+    let digest = request_digest(&raw);
+    let body: ServerBody = serde_json::from_value(raw)
+        .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
+    let id = st
+        .service
+        .submit(
+            &caller.actor,
+            definition(body)?,
+            idempotent(idempotency, digest),
+        )
+        .await?;
+    // The submitter may not be able to read the pending row back; the reply is the id alone.
+    Ok(created(
+        &json!({"id": id.to_string(), "approval_status": "pending_review"}),
+    ))
+}
+
+async fn update<Au: AdminAuthority, S: ServerFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    if_match: IfMatch,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let id: McpServerId = path_id(&id)?;
+    let version = if_match.require()?;
+    let (parts, body) = request.into_parts();
+    let body: ServerBody = json_body(&parts.headers, body).await?;
+    let row = st
+        .service
+        .update(&caller.actor, id, definition(body)?, version)
+        .await?;
+    Ok(ok(&row_json(&row)?))
+}
+
+async fn remove<Au: AdminAuthority, S: ServerFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: McpServerId = path_id(&id)?;
+    st.service.delete(&caller.actor, id).await?;
+    Ok(no_content())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct Decision {
+    notes: Option<String>,
+}
+
+async fn decide<Au: AdminAuthority, S: ServerFlows>(
+    st: &Group<Au, S>,
+    caller: &AdminCaller,
+    id: &str,
+    request: Request,
+    approve: bool,
+) -> Result<Response, AdminError> {
+    let id: McpServerId = path_id(id)?;
+    let (parts, body) = request.into_parts();
+    let decision: Decision = json_body(&parts.headers, body).await?;
+    let row = st
+        .service
+        .review(&caller.actor, id, approve, decision.notes)
+        .await?;
+    Ok(ok(&row_json(&row)?))
+}
+
+async fn approve<Au: AdminAuthority, S: ServerFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    decide(&st, &caller, &id, request, true).await
+}
+
+async fn reject<Au: AdminAuthority, S: ServerFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    decide(&st, &caller, &id, request, false).await
+}

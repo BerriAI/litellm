@@ -32,6 +32,8 @@ pub mod keys;
 pub mod license;
 pub mod limits;
 pub mod mcp;
+pub mod mcp_catalog;
+pub mod mcp_server_ops;
 pub mod media;
 pub mod models;
 pub mod oauth;
