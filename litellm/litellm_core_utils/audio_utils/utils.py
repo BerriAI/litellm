@@ -439,6 +439,7 @@ def audio_duration_tokens(data: str, models: Sequence[str], fallback_model: str 
 
 
 DEFAULT_SPEECH_MEDIA_TYPE: Final = "audio/mpeg"
+SPEECH_SSE_MEDIA_TYPE: Final = "text/event-stream"
 
 
 def _speech_media_type_for_response_format(response_format: str) -> str | None:
@@ -453,7 +454,7 @@ def _speech_media_type_for_response_format(response_format: str) -> str | None:
 
 def resolve_speech_media_type(upstream_content_type: str | None, response_format: str | None) -> str:
     upstream_media_type: Final = (upstream_content_type or "").split(";", 1)[0].strip().lower()
-    if upstream_media_type.startswith("audio/"):
+    if upstream_media_type.startswith("audio/") or upstream_media_type == SPEECH_SSE_MEDIA_TYPE:
         return upstream_media_type
     requested_media_type: Final = (
         None if response_format is None else _speech_media_type_for_response_format(response_format)

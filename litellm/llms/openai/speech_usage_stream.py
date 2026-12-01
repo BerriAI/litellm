@@ -1,8 +1,8 @@
 import base64
 import re
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from fractions import Fraction
-from functools import reduce
+from functools import partial, reduce
 from itertools import accumulate
 from typing import Final
 
@@ -328,20 +328,34 @@ def _decoded_audio(decoder: SpeechUsageDecoder, speech_response: HttpxBinaryResp
     return audio
 
 
+def _relayed_events(decoder: SpeechUsageDecoder, speech_response: HttpxBinaryResponseContent, chunk: bytes) -> bytes:
+    _ = _decoded_audio(decoder, speech_response, chunk)
+    return chunk
+
+
+def _flushed_audio(decoder: SpeechUsageDecoder, speech_response: HttpxBinaryResponseContent) -> bytes:
+    return _decoded_audio(decoder, speech_response, b"\n")
+
+
+def _flushed_events(decoder: SpeechUsageDecoder, speech_response: HttpxBinaryResponseContent) -> bytes:
+    _ = _decoded_audio(decoder, speech_response, b"\n")
+    return b""
+
+
 class _UsageAsyncByteStream(httpx.AsyncByteStream):
     def __init__(
-        self, stream: httpx.AsyncByteStream, speech_response: HttpxBinaryResponseContent, decoder: SpeechUsageDecoder
+        self, stream: httpx.AsyncByteStream, relay: Callable[[bytes], bytes], flush: Callable[[], bytes]
     ) -> None:
         self._stream: Final = stream
-        self._speech_response: Final = speech_response
-        self._decoder: Final = decoder
+        self._relay: Final = relay
+        self._flush: Final = flush
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         async for chunk in self._stream:
-            if audio := _decoded_audio(self._decoder, self._speech_response, chunk):
-                yield audio
-        if last_audio := _decoded_audio(self._decoder, self._speech_response, b"\n"):
-            yield last_audio
+            if relayed := self._relay(chunk):
+                yield relayed
+        if last := self._flush():
+            yield last
 
     async def aclose(self) -> None:
         await self._stream.aclose()
@@ -349,18 +363,18 @@ class _UsageAsyncByteStream(httpx.AsyncByteStream):
 
 class _UsageSyncByteStream(httpx.SyncByteStream):
     def __init__(
-        self, stream: httpx.SyncByteStream, speech_response: HttpxBinaryResponseContent, decoder: SpeechUsageDecoder
+        self, stream: httpx.SyncByteStream, relay: Callable[[bytes], bytes], flush: Callable[[], bytes]
     ) -> None:
         self._stream: Final = stream
-        self._speech_response: Final = speech_response
-        self._decoder: Final = decoder
+        self._relay: Final = relay
+        self._flush: Final = flush
 
     def __iter__(self) -> Iterator[bytes]:
         for chunk in self._stream:
-            if audio := _decoded_audio(self._decoder, self._speech_response, chunk):
-                yield audio
-        if last_audio := _decoded_audio(self._decoder, self._speech_response, b"\n"):
-            yield last_audio
+            if relayed := self._relay(chunk):
+                yield relayed
+        if last := self._flush():
+            yield last
 
     def close(self) -> None:
         self._stream.close()
@@ -385,11 +399,12 @@ def _caller_extra_headers(optional_params: Mapping[str, object]) -> Mapping[str,
     return _EXTRA_BODY.validate_python(optional_params.get("extra_headers") or {})
 
 
+def _caller_asked_for_stream_format(optional_params: Mapping[str, object]) -> bool:
+    return _STREAM_FORMAT_KEY in optional_params or _STREAM_FORMAT_KEY in _caller_extra_body(optional_params)
+
+
 def wants_usage_stream(model: str, optional_params: Mapping[str, object]) -> bool:
-    caller_asked: Final = _STREAM_FORMAT_KEY in optional_params or _STREAM_FORMAT_KEY in _caller_extra_body(
-        optional_params
-    )
-    return bills_audio_output_tokens(model) and not caller_asked
+    return bills_audio_output_tokens(model) and not _caller_asked_for_stream_format(optional_params)
 
 
 def with_usage_stream(model: str, optional_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -413,13 +428,23 @@ def _audio_headers(headers: httpx.Headers, response_format: object) -> httpx.Hea
     return httpx.Headers((*kept, ("content-type", media_type)))
 
 
-def speech_response_with_usage(
-    raw_response: httpx.Response, model: str, optional_params: Mapping[str, object]
+def _streaming_with_usage(
+    raw_response: httpx.Response,
+    speech_response: HttpxBinaryResponseContent,
+    relay: Callable[[bytes], bytes],
+    flush: Callable[[], bytes],
 ) -> HttpxBinaryResponseContent:
-    """The speech response the caller gets. The SSE answer we asked for is decoded back to audio with its usage."""
-    unchanged: Final = HttpxBinaryResponseContent(response=raw_response)
-    if not wants_usage_stream(model, optional_params) or not (unchanged.content_type or "").startswith(_SSE_MEDIA_TYPE):
-        return unchanged
+    raw_response.stream = (  # rebind-ok: the unread provider response is what streams to the caller
+        _UsageAsyncByteStream(raw_response.stream, relay, flush)
+        if isinstance(raw_response.stream, httpx.AsyncByteStream)
+        else _UsageSyncByteStream(raw_response.stream, relay, flush)
+    )
+    return speech_response
+
+
+def _decoded_speech_response(
+    raw_response: httpx.Response, optional_params: Mapping[str, object]
+) -> HttpxBinaryResponseContent:
     response_format: Final = optional_params.get("response_format")
     headers: Final = _audio_headers(raw_response.headers, response_format)
     decoder: Final = SpeechUsageDecoder(response_format, optional_params.get("speed"))
@@ -433,9 +458,39 @@ def speech_response_with_usage(
         )
     raw_response.headers = headers  # rebind-ok: the unread provider response is what streams the audio to the caller
     speech_response: Final = HttpxBinaryResponseContent(response=raw_response)
-    raw_response.stream = (  # rebind-ok: the unread provider response is what streams the audio to the caller
-        _UsageAsyncByteStream(raw_response.stream, speech_response, decoder)
-        if isinstance(raw_response.stream, httpx.AsyncByteStream)
-        else _UsageSyncByteStream(raw_response.stream, speech_response, decoder)
+    return _streaming_with_usage(
+        raw_response,
+        speech_response,
+        partial(_decoded_audio, decoder, speech_response),
+        partial(_flushed_audio, decoder, speech_response),
     )
-    return speech_response
+
+
+def _relayed_speech_response(
+    raw_response: httpx.Response, optional_params: Mapping[str, object]
+) -> HttpxBinaryResponseContent:
+    decoder: Final = SpeechUsageDecoder(optional_params.get("response_format"), optional_params.get("speed"))
+    if raw_response.is_stream_consumed:
+        _ = decoder.feed(raw_response.content + b"\n")
+        return HttpxBinaryResponseContent(response=raw_response, usage=decoder.usage)
+    speech_response: Final = HttpxBinaryResponseContent(response=raw_response)
+    return _streaming_with_usage(
+        raw_response,
+        speech_response,
+        partial(_relayed_events, decoder, speech_response),
+        partial(_flushed_events, decoder, speech_response),
+    )
+
+
+def speech_response_with_usage(
+    raw_response: httpx.Response, model: str, optional_params: Mapping[str, object]
+) -> HttpxBinaryResponseContent:
+    """The speech response the caller gets, with the usage OpenAI reports in its SSE answer.
+
+    SSE we asked for is decoded back to audio. SSE the caller asked for reaches them as events."""
+    unchanged: Final = HttpxBinaryResponseContent(response=raw_response)
+    if not (unchanged.content_type or "").startswith(_SSE_MEDIA_TYPE) or not bills_audio_output_tokens(model):
+        return unchanged
+    if _caller_asked_for_stream_format(optional_params):
+        return _relayed_speech_response(raw_response, optional_params)
+    return _decoded_speech_response(raw_response, optional_params)
