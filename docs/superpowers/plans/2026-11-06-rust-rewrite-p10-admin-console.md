@@ -1746,7 +1746,20 @@
 
 ## 入口核对结论（Task 0 回写）
 
-尚未执行。Task 0 完成后在此处填入三张表：P6 骨架真实签名、P6 门控与会话、P4 至 P8 落点矩阵，以及基线 SHA。
+执行于 2026-12-01，基线 `98dc110af2`（`feature/p10-tenancy`，含 P10 Task 3、5、7、8、13、13b、33 至 36、44、45）。
+
+**P6 骨架（真实形态，与计划的名字有出入处已标注）。** `crates/api-http/src/admin/{mod.rs, extract.rs, error.rs}` 已合入：`AdminCaller { actor, ctx }`、`AdminAuthority`（`AdminAuth` 经 `ApiAuthentication` 与 `SessionFlows` 认证，`ctx.route` 取 `parts.uri.path()`）、`IdempotencyKey(Option<String>)`（`require()`）、`IfMatch(Option<u64>)`（`require()`）、`Page { cursor, limit }`（默认 50，上限 200）、`AdminError`、`Group<Au, T>`、各资源模块的 `router(auth, service, edge)`；`AdminFailure`（`app::admin::failure`）与其到 `AdminError` 的映射已在 `api-http/src/admin/error.rs`。**没有** `RouteTable`、`registry.rs`、`AppError::Admin`：路由登记由逐处理器 `#[utoipa::path]` 加 `openapi::TABLE_ROUTES`（Task 7）承担，Task 4 的 `RouteTable` 部分因此作废。
+
+**P6 门控与会话。** `Gate::check_write` 在 `app::license::gate`；`FeatureId::{UiCustomization, PriorityReservation, PassthroughRouteAcl, ConsoleAdminAssistant}` 与 `Projects` 存在；`Sessions::authenticate`（`SessionFlows::authenticate`）与 `api_http::session::read_cookies` 存在。结论：P6 Task 29 已落地，依赖它的 HTTP 半部（Task 5b、6、11、12）不顺延。
+
+| 项 | 状态 |
+|---|---|
+| P4 `domain::responses::StorePolicy`、`PassthroughConfigService` | 已合入 |
+| P5 `SpecAttestationRepo`、`AliasTable`、`check_extra_endpoints`（`domain::router::policy`）、`DeviceFlow`（`infra-cloud-auth`） | 已合入 |
+| P7 `AdminResource::McpOpenapiSpecs` | 已合入（`domain::authz`、`permissions`） |
+| P8 `PartitionedTable`（`ports::partitions`，现有 `SpendEvents`、`BillingOperationsArchive`） | 已合入；`request_logs` 等新表的日分区条目随 Task 27 加入 |
+| `schema.sql` 管理面表 | `settings`、`ui_assets`、`teams.joinable`、`api_keys.origin = 'playground'` 已在基线；本批补 `limit_policy_templates` 与三处 `limit_template_id`、`spend_exports`、`spend_export_chunks`、`system_warning_acks`、`cost_adjustments`、`user_provider_connections`、`audit_log` 只追加触发器与两个索引。`api_keys.capabilities` 与 `teams.capabilities` 不加：协调者裁定（设计 §8.12 全局 `[inference].capabilities` 是唯一来源，RBAC 能力来源晚于本批）。`settings` 的键空间与 `ui_assets` 的列沿用基线的形态（`ui-settings` namespace、`etag`、`updated_by`），与计划文字不同，以基线为准 |
+| `schema.sql` 请求与错误日志表 | 基线没有；本批补 `request_logs`（日分区，十三个索引含 trace、tool、mcp_server、tags、request_id 前缀）、`request_log_bodies`、`request_rollups`、`tool_call_rollups`、`deployment_health_checks`、`request_log_erasures`。`guardrail_rollups` 保持 P8 的形态（`subject_kind`、`subject_id`），不按计划改写 |
 
 ## 匹配性审查与修订记录
 
