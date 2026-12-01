@@ -32,8 +32,8 @@ if TYPE_CHECKING:
 _GROUNDER_DOCS_URL: Final = "https://grounder.net/docs/api/search"
 
 
-# Grounder's own /v1/search request fields (its OpenAPI `SearchRequest`) besides `query` and `top_k`. A caller passes any of them to
-# `litellm.search()` as a provider-specific param and it goes to Grounder as given; `query` and `top_k` come from LiteLLM's own params.
+# Grounder's own /v1/search request fields (its OpenAPI `SearchRequest`) besides `query`. A caller passes any of them to
+# `litellm.search()` as a provider-specific param and it goes to Grounder as given; `query` comes from LiteLLM's own param.
 _GROUNDER_FIELDS: Final = (
     "include_text",
     "reader",
@@ -76,9 +76,6 @@ _MODEL_MAX_CHARS: Final = 80
 # Grounder's limit on a query and on the user's words a search carries. The Hermes plugin cuts both to it, so a long question or a
 # pasted page still searches, and Grounder records the same words from either harness.
 _MAX_QUERY_CHARS: Final = 2000
-# Grounder's top_k range. The Hermes plugin clamps a model's count into it, so a count outside it is not a refused search.
-_MIN_RESULTS: Final = 1
-_MAX_RESULTS: Final = 100
 # What each of `usage.steps` is called on the "Searched with" line, as the Hermes plugin writes it under an answer.
 _STEP_WORDS: Final = MappingProxyType(
     {
@@ -214,13 +211,12 @@ class GrounderSearchConfig(BaseSearchConfig):
 
         - query -> query (a list is joined with spaces; Grounder takes a single string), stripped and cut to Grounder's
           2,000-character limit, as the Hermes plugin cuts it
-        - max_results -> top_k, clamped to Grounder's range of 1 to 100, as the Hermes plugin clamps it
         - Grounder's own request fields, passed to `litellm.search()` as provider-specific params, as given:
           include_text, reader, format, site, urls, user_agent, signed_in, purpose, filters (e.g.
           `{"recency": {"mode": "rolling", "days": 7}}`) and context (e.g. `{"prompt_content": "<the user's message>"}`)
 
-        `search_domain_filter`, `country` and `max_tokens_per_page` have no Grounder field and are dropped;
-        pass `site` for one site. With no `max_results` no count is sent, so Grounder's default applies.
+        `max_results`, `search_domain_filter`, `country` and `max_tokens_per_page` have no Grounder field and are dropped;
+        Grounder sets how many results a search returns, as it does for its Hermes plugin. Pass `site` for one site.
 
         What the search was for goes in `context`, as Grounder's Hermes plugin sends it: from a `conversation` param
         (`{"user_message": ..., "model": ..., "session_id": ...}`), the user's own words (a string, or the text parts of a
@@ -232,7 +228,6 @@ class GrounderSearchConfig(BaseSearchConfig):
             "query": (" ".join(query) if isinstance(query, list) else query).strip()[:_MAX_QUERY_CHARS],
             **_present(
                 {
-                    "top_k": _count(optional_params.get("max_results")),
                     **{field: optional_params.get(field) for field in _GROUNDER_FIELDS},
                     "context": _context(optional_params),
                 }
@@ -332,14 +327,6 @@ def _items(value: object) -> tuple[object, ...]:
         return _JSON_ARRAY.validate_python(value)
     except ValidationError:
         return ()
-
-
-def _count(value: object) -> object:
-    """`max_results` clamped into Grounder's top_k range, as the Hermes plugin clamps a model's count; anything but a whole
-    number goes as given, for Grounder to refuse."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        return value
-    return max(_MIN_RESULTS, min(value, _MAX_RESULTS))
 
 
 def _words(message: object) -> str:

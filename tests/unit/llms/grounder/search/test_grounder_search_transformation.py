@@ -132,9 +132,11 @@ def test_get_complete_url_appends_search_exactly_once(api_base: str):
     assert url == "https://grounder.internal.example/v1/search"
 
 
-def test_transform_search_request_maps_max_results_to_top_k():
-    body = _config().transform_search_request("caffeine half-life", {"max_results": 7})
-    assert body == {"query": "caffeine half-life", "top_k": 7}
+@pytest.mark.parametrize("max_results", [7, 0, 101, "3", 2.5, True, None])
+def test_transform_search_request_sends_no_count_whatever_max_results_is(max_results: object):
+    # Grounder sets how many results a search returns; its public API ignores a count, so none is sent.
+    body = _config().transform_search_request("caffeine half-life", {"max_results": max_results})
+    assert body == {"query": "caffeine half-life"}
 
 
 def test_transform_search_request_joins_list_query():
@@ -147,22 +149,6 @@ def test_transform_search_request_strips_a_long_query_and_cuts_it_to_grounders_l
     assert query == long_query.strip()[:2000]
     assert len(query) == 2000
     assert _config().transform_search_request("  q  ", {})["query"] == "q"
-
-
-@pytest.mark.parametrize(
-    ("max_results", "top_k"), [(0, 1), (-3, 1), (1, 1), (2, 2), (99, 99), (100, 100), (101, 100), (10**9, 100)]
-)
-def test_transform_search_request_clamps_max_results_into_grounders_range_as_hermes_does(max_results: int, top_k: int):
-    sent: Final = _config().transform_search_request("q", {"max_results": max_results})["top_k"]
-    assert sent == top_k
-    assert type(sent) is int
-
-
-@pytest.mark.parametrize("max_results", ["3", 2.5, True])
-def test_transform_search_request_sends_a_count_that_is_not_a_whole_number_as_given(max_results: object):
-    sent: Final = _config().transform_search_request("q", {"max_results": max_results})["top_k"]
-    assert sent == max_results
-    assert type(sent) is type(max_results)
 
 
 def test_transform_search_request_omits_unset_fields():
@@ -190,7 +176,7 @@ GROUNDER_FIELDS: Final = {
 
 def test_transform_search_request_passes_every_grounder_field_as_given():
     body = _config().transform_search_request("q", {"max_results": 3, **GROUNDER_FIELDS})
-    assert body == {"query": "q", "top_k": 3, **GROUNDER_FIELDS}
+    assert body == {"query": "q", **GROUNDER_FIELDS}
 
 
 def test_transform_search_request_drops_params_grounder_does_not_take():
@@ -612,7 +598,7 @@ class TestGrounderSearchEndToEnd:
         assert call_kwargs["url"] == "https://api.grounder.net/v1/search"
         assert call_kwargs["headers"]["Authorization"] == "Bearer test-api-key"
         assert call_kwargs["headers"]["User-Agent"] == USER_AGENT
-        assert call_kwargs["json"] == {"query": FIXTURE["query"], "top_k": 2}
+        assert call_kwargs["json"] == {"query": FIXTURE["query"]}
         assert [r.model_extra["position"] for r in response.results] == [1, 2]
 
     def test_grounder_fields_survive_to_the_wire(self):
@@ -645,7 +631,7 @@ class TestGrounderSearchEndToEnd:
         ) as mock_post:
             response = await litellm.asearch(query="q", search_provider="grounder", max_results=3)
 
-        assert mock_post.call_args.kwargs["json"]["top_k"] == 3
+        assert mock_post.call_args.kwargs["json"] == {"query": "q"}
         assert len(response.results) == len(FIXTURE["results"])
 
     def test_cost_matches_the_price_table(self):
