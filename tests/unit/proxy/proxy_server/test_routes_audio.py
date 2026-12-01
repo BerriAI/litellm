@@ -287,6 +287,7 @@ def test_audio_speech_reports_a_free_clip_as_zero_cost(
         ("application/json", "flac", "audio/flac"),
         (None, "wav", "audio/wav"),
         (None, None, "audio/mpeg"),
+        ("text/event-stream; charset=utf-8", "wav", "text/event-stream"),
     ],
     indirect=["patched_speech"],
 )
