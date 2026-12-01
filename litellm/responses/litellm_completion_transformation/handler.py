@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Final
 
 from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.caching.caching import responses_input_message_count, with_caller_message_count
@@ -16,10 +17,10 @@ from litellm.exceptions import UnknownPreviousResponseError, UnresolvablePreviou
 from litellm.litellm_core_utils.allowed_tools_tool_choice import unenforced_allowed_tools_tool_choice
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, drops_unsupported_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.model_param_helper import embeds_thought_signature_in_tool_call_id
 from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message, is_present_non_string
 from litellm.responses.additional_tools import HoistedAdditionalTools, hoist_additional_tools
+from litellm.responses.bridge_check import str_keyed_mapping
 from litellm.responses.litellm_completion_transformation.client_tool_search import bridge_client_tool_search
 from litellm.responses.litellm_completion_transformation.compaction_items import holds_compaction_summary
 from litellm.responses.litellm_completion_transformation.compaction_trigger import (
@@ -52,25 +53,7 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import ModelResponse
 
 _REQUEST_KWARGS_ADAPTER: Final = TypeAdapter(dict[str, object])
-_BRIDGE_TRANSFORM_KEYWORDS: Final = frozenset(
-    {
-        "model",
-        "input",
-        "caller_input",
-        "names_non_string_fields",
-        "responses_api_request",
-        "custom_llm_provider",
-        "stream",
-        "extra_headers",
-    }
-)
 _NO_REQUEST_KWARGS: Final[Mapping[str, object]] = MappingProxyType({})
-
-
-def _without_bridge_transform_keywords(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    return MappingProxyType(
-        {key: value for key, value in request_kwargs.items() if key not in _BRIDGE_TRANSFORM_KEYWORDS}
-    )
 
 
 def _chat_verbosity(responses_api_request: Mapping[str, object]) -> Mapping[str, object]:
@@ -79,6 +62,28 @@ def _chat_verbosity(responses_api_request: Mapping[str, object]) -> Mapping[str,
             return {"verbosity": verbosity}
         case _:
             return {}
+
+
+class _ExplicitTransformArgs(TypedDict):
+    model: ReadOnly[str]
+    input: ReadOnly[str | ResponseInputParam]
+    caller_input: ReadOnly[str | ResponseInputParam]
+    names_non_string_fields: ReadOnly[bool]
+    responses_api_request: ReadOnly[ResponsesAPIOptionalRequestParams]
+    custom_llm_provider: ReadOnly[str | None]
+    stream: ReadOnly[bool | None]
+    extra_headers: ReadOnly[Mapping[str, object] | None]
+
+
+def _chat_completion_request(
+    explicit: _ExplicitTransformArgs, request_kwargs: Mapping[str, object]
+) -> dict[str, object]:
+    return {
+        **LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            **explicit, **{key: value for key, value in request_kwargs.items() if key not in explicit}
+        ),
+        **_chat_verbosity(explicit["responses_api_request"]),
+    }
 
 
 def _proxy_database_connected() -> bool:
@@ -162,7 +167,7 @@ def _bridged_reply(
             request_input=request_input,
             responses_api_request=responses_api_request,
             custom_llm_provider=custom_llm_provider,
-            litellm_metadata=litellm_metadata if is_str_keyed_dict(litellm_metadata) else None,
+            litellm_metadata=str_keyed_mapping(litellm_metadata),
             tool_call_provider_fields=tool_call_provider_fields,
             compaction_summary=(
                 CompactionSummaryStream(llm_provider=custom_llm_provider) if summarizes_into_compaction else None
@@ -262,20 +267,19 @@ class LiteLLMCompletionTransformationHandler:
         bridged: Final = _bridged_request(hoisted, request, ())
         bridged_input: Final = bridged.input
         bridged_request: Final = bridged.responses_api_request
-        litellm_completion_request: Final[dict[str, object]] = {
-            **LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
-                model=model,
-                input=bridged_input,
-                caller_input=input,
-                names_non_string_fields=True,
-                responses_api_request=bridged_request,
-                custom_llm_provider=custom_llm_provider,
-                stream=stream,
-                extra_headers=extra_headers,
-                **_without_bridge_transform_keywords(request_kwargs),
-            ),
-            **_chat_verbosity(bridged_request),
-        }
+        litellm_completion_request: Final = _chat_completion_request(
+            {
+                "model": model,
+                "input": bridged_input,
+                "caller_input": input,
+                "names_non_string_fields": True,
+                "responses_api_request": bridged_request,
+                "custom_llm_provider": custom_llm_provider,
+                "stream": stream,
+                "extra_headers": extra_headers,
+            },
+            request_kwargs,
+        )
         echoed_request: Final = _with_the_tool_choice_sent(bridged_request, custom_llm_provider, request_kwargs)
 
         if _is_async:
@@ -349,20 +353,19 @@ class LiteLLMCompletionTransformationHandler:
             previous_response_client_ids,
             stored_turns,
             responses_input_message_count(caller_input),
-            litellm_completion_request={
-                **LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
-                    model=model,
-                    input=bridged.input,
-                    caller_input=caller_input,
-                    names_non_string_fields=True,
-                    responses_api_request=bridged.responses_api_request,
-                    custom_llm_provider=custom_llm_provider,
-                    stream=stream,
-                    extra_headers=extra_headers,
-                    **_without_bridge_transform_keywords(request_kwargs),
-                ),
-                **_chat_verbosity(bridged.responses_api_request),
-            },
+            litellm_completion_request=_chat_completion_request(
+                {
+                    "model": model,
+                    "input": bridged.input,
+                    "caller_input": caller_input,
+                    "names_non_string_fields": True,
+                    "responses_api_request": bridged.responses_api_request,
+                    "custom_llm_provider": custom_llm_provider,
+                    "stream": stream,
+                    "extra_headers": extra_headers,
+                },
+                request_kwargs,
+            ),
             request_input=bridged.input,
             responses_api_request=_with_the_tool_choice_sent(
                 bridged.responses_api_request, custom_llm_provider, request_kwargs
