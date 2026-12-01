@@ -23,14 +23,15 @@ use litellm_redis_store::{
     FromValue, IntoValue,
     auth_cache::{
         AppDefinitionEntry, AuthCache, AuthObject, EndUserEntry, KeyEntry, OrganizationEntry,
-        ProjectEntry, RestrictedEndUsers, Settings, TeamEntry, TeamMembershipEntry,
+        ProjectEntry, RestrictedEndUsers, Settings, TagNames, TeamEntry, TeamMembershipEntry,
         TeamMembershipReservation, UserEntry,
     },
 };
 use litellm_repositories::{
     ConfigRepository, Database, EndUserRepository, Inserted, JwtKeyMappingRepository,
     KeyRepository, NewUserDefaults, ObjectPermissionRepository, OrganizationRepository,
-    ProjectRepository, Side, SignIn, TeamMembershipRepository, TeamRepository, UserRepository,
+    ProjectRepository, Side, SignIn, TagRepository, TeamMembershipRepository, TeamRepository,
+    UserRepository,
 };
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -46,8 +47,12 @@ const EMAIL_BACKFILLS_KEPT: u64 = 1000;
 
 /// `END_USER_RESTRICTED_REGISTRY_MAX_SIZE`.
 const RESTRICTED_IDS_MAX: usize = 5000;
+/// `TAG_REGISTRY_MAX_SIZE`.
+const TAG_NAMES_MAX: usize = 5000;
+/// `AI_TOOL_TAG_PREFIX`.
+const AI_TOOL_TAG_PREFIX: &str = "LITELLM_AI_TOOL:";
 /// `REGISTRY_ERROR_NEGATIVE_CACHE_TTL`.
-const RESTRICTED_IDS_ERROR_TTL: Duration = Duration::from_secs(30);
+const REGISTRY_ERROR_TTL: Duration = Duration::from_secs(30);
 /// How long `bounded_db_lookup` gives an auth read, the default of
 /// `PROXY_DB_LOOKUP_DEADLINE_SECONDS`, a variable the gateway does not read yet.
 const LOOKUP_DEADLINE: Duration = Duration::from_secs(10);
@@ -67,6 +72,9 @@ pub struct AuthStore {
     apps: AppDefinitionDatabase,
     /// Lets one request at a time load the restricted end-user ids (`_END_USER_REGISTRY_LOAD_LOCK`).
     restricted_ids_loading: Mutex<()>,
+    tags: TagRepository,
+    /// Lets one request at a time load the tag names (`_TAG_REGISTRY_LOAD_LOCK`).
+    tag_names_loading: Mutex<()>,
     lookup_deadline: Duration,
 }
 
@@ -107,6 +115,8 @@ impl AuthStore {
                 .time_to_live(EMAIL_BACKFILL_TTL)
                 .build(),
             apps: AppDefinitionDatabase::new(Arc::new(ConfigRepository::new(database.clone()))),
+            tags: TagRepository::new(database.clone()),
+            tag_names_loading: Mutex::new(()),
             end_users: EndUserDatabase::new(Arc::new(EndUserRepository::new(database))),
             restricted_ids_loading: Mutex::new(()),
             lookup_deadline: LOOKUP_DEADLINE,
@@ -436,44 +446,79 @@ impl AuthStore {
     /// than the cache holds or the database did not list them in time, which the cache remembers
     /// too, so every end user is read by its id until that expires.
     async fn restricted_ids(&self) -> Option<Vec<String>> {
-        let object = AuthObject::EndUserRestrictedRegistry;
-        let cached = async || self.read::<RestrictedEndUsers>(&object).await.map(usable);
+        let limit = i64::try_from(RESTRICTED_IDS_MAX + 1).unwrap_or(i64::MAX);
+        self.load_registry::<RestrictedEndUsers>(
+            &AuthObject::EndUserRestrictedRegistry,
+            &self.restricted_ids_loading,
+            RESTRICTED_IDS_MAX,
+            self.bounded_db_lookup(
+                "end_user_registry",
+                self.end_users.find_restricted_ids(limit),
+            ),
+        )
+        .await
+    }
+
+    /// Whether Python may hold a caller of `team_id`, and of `user_id` in it, to the budget of an
+    /// AI tool (`ai_tool_budget_tags`): a tag named for the team, or for the user in it, has a
+    /// row, whatever tool it is for. `true` too when the tag names could not all be listed.
+    pub async fn has_ai_tool_tag(&self, team_id: &str, user_id: Option<&str>) -> bool {
+        let limit = i64::try_from(TAG_NAMES_MAX + 1).unwrap_or(i64::MAX);
+        let names = self
+            .load_registry::<TagNames>(
+                &AuthObject::TagRegistry,
+                &self.tag_names_loading,
+                TAG_NAMES_MAX,
+                self.bounded_db_lookup("tag_registry", async {
+                    Ok(self.tags.find_names(limit).await?)
+                }),
+            )
+            .await;
+        let team = format!(":team:{}", tag_component(team_id));
+        let member = user_id.map(|user_id| format!("{team}:user:{}", tag_component(user_id)));
+        names.is_none_or(|names| {
+            names
+                .iter()
+                .filter(|name| name.starts_with(AI_TOOL_TAG_PREFIX))
+                .any(|name| {
+                    name.ends_with(&team)
+                        || member.as_ref().is_some_and(|member| name.ends_with(member))
+                })
+        })
+    }
+
+    /// `_load_bounded_registry`: the ids `object` lists, from the cache or `listing`, cached whole
+    /// and loaded by one request at a time. `None` when there are more than `max` or the listing
+    /// failed, which the cache remembers too.
+    async fn load_registry<T>(
+        &self,
+        object: &AuthObject,
+        loading: &Mutex<()>,
+        max: usize,
+        listing: impl Future<Output = Result<Vec<String>, litellm_gateway_auth_core::Error>>,
+    ) -> Option<Vec<String>>
+    where
+        T: Registry,
+    {
+        let cached = async || self.read::<T>(object).await.map(Registry::into_ids);
         if let Some(ids) = cached().await {
             return ids;
         }
-        let _loading = match self.restricted_ids_loading.try_lock() {
+        let _loading = match loading.try_lock() {
             Ok(loading) => loading,
             Err(_) => {
-                let loading = self.restricted_ids_loading.lock().await;
+                let loading = loading.lock().await;
                 if let Some(ids) = cached().await {
                     return ids;
                 }
                 loading
             }
         };
-        let limit = i64::try_from(RESTRICTED_IDS_MAX + 1).unwrap_or(i64::MAX);
-        let listing = self.end_users.find_restricted_ids(limit);
-        match self
-            .bounded_db_lookup("end_user_registry", listing)
-            .await
-            .ok()
-        {
-            Some(ids) if ids.len() > RESTRICTED_IDS_MAX => {
-                self.write(&object, RestrictedEndUsers::Overflow, None)
-                    .await;
-                None
-            }
-            Some(ids) => {
-                self.write(&object, RestrictedEndUsers::Ids(ids.clone()), None)
-                    .await;
-                Some(ids)
-            }
-            None => {
-                let ttl = Some(RESTRICTED_IDS_ERROR_TTL);
-                self.write(&object, RestrictedEndUsers::Overflow, ttl).await;
-                None
-            }
-        }
+        let listed = listing.await;
+        let ttl = listed.is_err().then_some(REGISTRY_ERROR_TTL);
+        let ids = listed.ok().filter(|ids| ids.len() <= max);
+        self.write(object, T::from_ids(ids.clone()), ttl).await;
+        ids
     }
 
     /// `bounded_db_lookup`: `read`, or `None` when it fails or does not answer within the
@@ -568,12 +613,41 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 
-/// The cached ids, or `None` when they overflowed and every end user is read by its id.
-fn usable(cached: RestrictedEndUsers) -> Option<Vec<String>> {
-    match cached {
-        RestrictedEndUsers::Ids(ids) => Some(ids),
-        RestrictedEndUsers::Overflow => None,
+/// The ids a bounded registry caches whole, `None` for its overflow word.
+trait Registry: FromValue + IntoValue {
+    fn from_ids(ids: Option<Vec<String>>) -> Self;
+    fn into_ids(self) -> Option<Vec<String>>;
+}
+
+impl Registry for RestrictedEndUsers {
+    fn from_ids(ids: Option<Vec<String>>) -> Self {
+        ids.map_or(Self::Overflow, Self::Ids)
     }
+
+    fn into_ids(self) -> Option<Vec<String>> {
+        match self {
+            Self::Ids(ids) => Some(ids),
+            Self::Overflow => None,
+        }
+    }
+}
+
+impl Registry for TagNames {
+    fn from_ids(names: Option<Vec<String>>) -> Self {
+        names.map_or(Self::Overflow, Self::Names)
+    }
+
+    fn into_ids(self) -> Option<Vec<String>> {
+        match self {
+            Self::Names(names) => Some(names),
+            Self::Overflow => None,
+        }
+    }
+}
+
+/// `_tag_component`: `value` as an AI tool tag spells it.
+fn tag_component(value: &str) -> String {
+    value.replace('%', "%25").replace(':', "%3A")
 }
 
 fn object(hash: &KeyHash) -> AuthObject {
@@ -792,5 +866,39 @@ mod tests {
             ),
             (Err(()), Ok(Some(0.0)), Ok(Some(3.0)))
         );
+    }
+
+    const AS_MANY_TAGS_AS_THE_CACHE_HOLDS: &str = r#"
+        INSERT INTO "LiteLLM_TagTable" (tag_name) SELECT 'tag-' || n FROM generate_series(1, 5000) n;
+    "#;
+    const ONE_MORE_TAG: &str = r#"INSERT INTO "LiteLLM_TagTable" (tag_name) VALUES ('tag-0')"#;
+
+    /// Tags the gateway could not all list may name the caller's team, so it is taken as budgeted.
+    #[rstest]
+    #[case::as_many_as_the_cache_holds(&[AS_MANY_TAGS_AS_THE_CACHE_HOLDS], false)]
+    #[case::more_than_the_cache_holds(&[AS_MANY_TAGS_AS_THE_CACHE_HOLDS, ONE_MORE_TAG], true)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_team_is_taken_as_budgeted_only_when_its_tags_cannot_all_be_listed(
+        #[case] tags: &[&'static str],
+        #[case] budgeted: bool,
+    ) {
+        let (store, held) = stored().await;
+        for insert in tags {
+            held.execute(insert).await;
+        }
+
+        assert_eq!(store.has_ai_tool_tag("team", Some("user")).await, budgeted);
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_team_is_taken_as_budgeted_while_the_database_does_not_list_the_tags() {
+        let (store, held) = stored().await;
+        let stalled = held.locking("LiteLLM_TagTable").await;
+
+        let while_stalled = store.has_ai_tool_tag("team", None).await;
+        stalled.rollback().await.unwrap();
+
+        assert!(while_stalled);
     }
 }
