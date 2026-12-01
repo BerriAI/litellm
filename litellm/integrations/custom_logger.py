@@ -944,12 +944,23 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         the original fields.
         """
         max_str_length: Final = 10_000
-        candidates: Final = {
-            field: self._truncate_field(field_value=standard_logging_object.get(field), max_length=max_str_length)
-            for field in ("error_str", "messages", "response")
-        }
-        truncated_fields: Final = {field: text for field, text in candidates.items() if text is not None}
-        return {**standard_logging_object, **truncated_fields}
+        truncated: Final[StandardLoggingPayload] = {**standard_logging_object}
+        error_str: Final = self._truncate_field(
+            field_value=standard_logging_object.get("error_str"), max_length=max_str_length
+        )
+        if error_str is not None:
+            truncated["error_str"] = error_str
+        messages: Final = self._truncate_field(
+            field_value=standard_logging_object.get("messages"), max_length=max_str_length
+        )
+        if messages is not None:
+            truncated["messages"] = messages
+        response: Final = self._truncate_field(
+            field_value=standard_logging_object.get("response"), max_length=max_str_length
+        )
+        if response is not None:
+            truncated["response"] = response
+        return truncated
 
     def _truncate_field(self, field_value: object, max_length: int) -> str | None:
         """
@@ -1102,7 +1113,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         verbose_logger.debug("[CustomLogger] Stripping base64 from %s messages", len(messages))
 
         if messages:
-            payload["messages"] = self._process_messages(messages=messages, max_depth=max_depth)
+            payload["messages"] = [*self._process_messages(messages=messages, max_depth=max_depth)]
 
         total_items = 0
         for m in payload.get("messages", []) or []:
@@ -1134,7 +1145,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         verbose_logger.debug("[CustomLogger] Stripping base64 from %s messages", len(messages))
 
         if messages:
-            payload["messages"] = self._process_messages(messages=messages, max_depth=max_depth)
+            payload["messages"] = [*self._process_messages(messages=messages, max_depth=max_depth)]
 
         total_items = 0
         for m in payload.get("messages", []) or []:

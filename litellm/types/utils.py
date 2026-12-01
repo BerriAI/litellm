@@ -4077,16 +4077,16 @@ class StandardLoggingPayload(ClassifierAudit):
     cache_hit: bool | None
     cache_key: str | None
     saved_cache_cost: float
-    request_tags: list
+    request_tags: list[str]
     request_model_access_groups: NotRequired[ReadOnly[Sequence[str]]]
     end_user: str | None
     requester_ip_address: str | None
     user_agent: str | None
-    messages: str | list | dict | None
-    response: str | list | dict | None
+    messages: str | list[object] | dict[str, object] | None
+    response: str | list[object] | dict[str, object] | None
     error_str: str | None
     error_information: StandardLoggingPayloadErrorInformation | None
-    model_parameters: dict
+    model_parameters: dict[str, object]
     hidden_params: StandardLoggingHiddenParams
     guardrail_information: list[StandardLoggingGuardrailInformation] | None
     standard_built_in_tools_params: StandardBuiltInToolsParams | None

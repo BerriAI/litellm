@@ -32,6 +32,7 @@ from litellm.integrations.datadog.datadog_mock_client import (
     create_mock_datadog_client,
     should_use_datadog_mock,
 )
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.llm_cost_calc.cache_tokens import (
     extract_cache_creation_tokens,
@@ -852,9 +853,10 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             try:
                 # Safely extract message from response_obj, handle failure cases
                 if isinstance(response_obj, dict) and "choices" in response_obj:
-                    choices: Final = response_obj["choices"]
-                    if choices and len(choices) > 0 and "message" in choices[0]:
-                        return _to_dd_messages([choices[0]["message"]])
+                    choices: Final[object] = response_obj["choices"]
+                    first_choice: Final = as_str_mapping(choices[0]) if isinstance(choices, list) and choices else None
+                    if first_choice is not None and "message" in first_choice:
+                        return _to_dd_messages([first_choice["message"]])
                 return ()
             except (KeyError, IndexError, TypeError):
                 # In case of any error accessing the response structure, return empty list
@@ -1051,8 +1053,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             return True
 
         # Fallback to model_parameters.stream for original request parameters
-        model_params: Final = standard_logging_payload.get("model_parameters", {})
-        if isinstance(model_params, dict):
+        model_params: Final = as_str_mapping(standard_logging_payload.get("model_parameters", {}))
+        if model_params is not None:
             stream_value = model_params.get("stream")
             if stream_value is True:
                 return True
