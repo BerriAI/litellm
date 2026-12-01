@@ -110,8 +110,8 @@ class _FakeSpendDb:
 
     async def execute_raw(self, query: str, provider: str, days: list[str], spends: list[float], scope: str) -> int:
         assert "LiteLLM_ProviderDailyBilledSpend" in query, query
-        self.bill.update({(provider, day): spend for day, spend in zip(days, spends, strict=True)})
-        self.scopes.update({(provider, day): scope for day in days})
+        self.bill = {**self.bill, **{(provider, day): spend for day, spend in zip(days, spends, strict=True)}}
+        self.scopes = {**self.scopes, **{(provider, day): scope for day in days}}
         return len(days)
 
 
@@ -644,8 +644,11 @@ async def test_report_asks_the_provider_only_for_the_days_not_stored_yet(monkeyp
     ],
 )
 async def test_report_reuses_a_stored_day_only_for_the_billing_filters_it_was_read_with(
-    monkeypatch, stored_projects, requested_projects, billed
-):
+    monkeypatch: pytest.MonkeyPatch,
+    stored_projects: tuple[str, ...],
+    requested_projects: tuple[str, ...],
+    billed: float,
+) -> None:
     monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
     db = _FakeSpendDb({})
     await run_spend_capture_rate_check(

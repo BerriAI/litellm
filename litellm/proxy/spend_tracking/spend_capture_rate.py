@@ -265,6 +265,27 @@ _DEFAULT_GCP_SCOPE: Final = GcpBillingScope()
 _DEFAULT_GCP_TRANSPORT: Final = GcpBillingTransport()
 
 
+def _bill_filters(
+    provider: SpendCaptureProvider,
+    *,
+    openai_project_ids: Sequence[str],
+    bedrock_scope: BedrockBillingScope,
+    azure_scope: AzureBillingScope,
+    gcp_scope: GcpBillingScope,
+) -> Sequence[Sequence[str]]:
+    match provider:
+        case "openai":
+            return (openai_project_ids,)
+        case "bedrock":
+            return (bedrock_scope.services, bedrock_scope.linked_account_ids)
+        case "azure":
+            return (azure_scope.scopes, azure_scope.service_names)
+        case "vertex_ai":
+            return ((gcp_scope.table or "",), gcp_scope.service_names, gcp_scope.project_ids)
+        case _:
+            assert_never(provider)
+
+
 def bill_scope(
     provider: SpendCaptureProvider,
     *,
@@ -274,17 +295,13 @@ def bill_scope(
     gcp_scope: GcpBillingScope,
 ) -> str:
     """Names the slice of ``provider``'s bill these filters select, so a stored day is reused only for the same slice."""
-    match provider:
-        case "openai":
-            filters: Sequence[Sequence[str]] = (openai_project_ids,)
-        case "bedrock":
-            filters = (bedrock_scope.services, bedrock_scope.linked_account_ids)
-        case "azure":
-            filters = (azure_scope.scopes, azure_scope.service_names)
-        case "vertex_ai":
-            filters = ((gcp_scope.table or "",), gcp_scope.service_names, gcp_scope.project_ids)
-        case _:
-            assert_never(provider)
+    filters: Final = _bill_filters(
+        provider,
+        openai_project_ids=openai_project_ids,
+        bedrock_scope=bedrock_scope,
+        azure_scope=azure_scope,
+        gcp_scope=gcp_scope,
+    )
     return hashlib.sha256(json.dumps([sorted(set(values)) for values in filters]).encode()).hexdigest()
 
 
