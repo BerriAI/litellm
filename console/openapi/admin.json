@@ -8927,6 +8927,1670 @@
         }
       }
     },
+    "/admin/v1/mcp-catalog/discover": {
+      "get": {
+        "tags": [
+          "mcp-catalog"
+        ],
+        "summary": "mcp-catalog: discover",
+        "operationId": "get_admin_v1_mcp_catalog_discover",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpCatalogList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-catalog/openapi": {
+      "get": {
+        "tags": [
+          "mcp-catalog"
+        ],
+        "summary": "mcp-catalog: openapi",
+        "operationId": "get_admin_v1_mcp_catalog_openapi",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenapiCatalogList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-grants": {
+      "get": {
+        "tags": [
+          "mcp-grants"
+        ],
+        "summary": "mcp-grants: list grants",
+        "operationId": "get_admin_v1_mcp_grants",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpGrantViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "mcp-grants"
+        ],
+        "summary": "mcp-grants: create grant",
+        "operationId": "post_admin_v1_mcp_grants",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpGrantBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpGrantView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-grants/{id}": {
+      "delete": {
+        "tags": [
+          "mcp-grants"
+        ],
+        "summary": "mcp-grants: remove grant",
+        "operationId": "delete_admin_v1_mcp_grants_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-openapi-specs": {
+      "get": {
+        "tags": [
+          "mcp-openapi-specs"
+        ],
+        "summary": "mcp-openapi-specs: list specs",
+        "operationId": "get_admin_v1_mcp_openapi_specs",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpOpenapiSpecList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "mcp-openapi-specs"
+        ],
+        "summary": "mcp-openapi-specs: create spec",
+        "operationId": "post_admin_v1_mcp_openapi_specs",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpOpenapiSpecBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpOpenapiSpecView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-openapi-specs/{id}": {
+      "get": {
+        "tags": [
+          "mcp-openapi-specs"
+        ],
+        "summary": "mcp-openapi-specs: read spec",
+        "operationId": "get_admin_v1_mcp_openapi_specs_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpOpenapiSpecView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-openapi-specs/{id}/refresh": {
+      "post": {
+        "tags": [
+          "mcp-openapi-specs"
+        ],
+        "summary": "mcp-openapi-specs: refresh spec",
+        "operationId": "post_admin_v1_mcp_openapi_specs_id_refresh",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the version last read, as the number or quoted",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpOpenapiSpecView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-openapi-specs/{id}/tools": {
+      "get": {
+        "tags": [
+          "mcp-openapi-specs"
+        ],
+        "summary": "mcp-openapi-specs: preview spec",
+        "operationId": "get_admin_v1_mcp_openapi_specs_id_tools",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpOpenapiToolList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-permissions/{subject_kind}/{subject_id}": {
+      "get": {
+        "tags": [
+          "mcp-permissions"
+        ],
+        "summary": "mcp-permissions: read permissions",
+        "operationId": "get_admin_v1_mcp_permissions_subject_kind_subject_id",
+        "parameters": [
+          {
+            "name": "subject_kind",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "subject_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpPermissionsView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "mcp-permissions"
+        ],
+        "summary": "mcp-permissions: put permissions",
+        "operationId": "put_admin_v1_mcp_permissions_subject_kind_subject_id",
+        "parameters": [
+          {
+            "name": "subject_kind",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "subject_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the version last read, as the number or quoted",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpPermissionsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpPermissionsView"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpPermissionsView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "mcp-permissions"
+        ],
+        "summary": "mcp-permissions: remove permissions",
+        "operationId": "delete_admin_v1_mcp_permissions_subject_kind_subject_id",
+        "parameters": [
+          {
+            "name": "subject_kind",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "subject_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-server-drafts": {
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: create draft",
+        "operationId": "post_admin_v1_mcp_server_drafts",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpServerBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpDraftCreated"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-server-drafts/{id}": {
+      "get": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: read draft",
+        "operationId": "get_admin_v1_mcp_server_drafts_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpDraftView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: discard draft",
+        "operationId": "delete_admin_v1_mcp_server_drafts_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-server-drafts/{id}/oauth/authorize": {
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: authorize draft",
+        "operationId": "post_admin_v1_mcp_server_drafts_id_oauth_authorize",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpDraftAuthorizeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpDraftAuthorizeReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-server-drafts/{id}/oauth/register": {
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: register draft client",
+        "operationId": "post_admin_v1_mcp_server_drafts_id_oauth_register",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpDraftClientBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpDraftClientView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-server-drafts/{id}/save": {
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: save draft",
+        "operationId": "post_admin_v1_mcp_server_drafts_id_save",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "1 to 255 visible ASCII bytes; a retry with the same key and body replays the first answer",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpServerBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-server-submissions": {
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: submit",
+        "operationId": "post_admin_v1_mcp_server_submissions",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "1 to 255 visible ASCII bytes; a retry with the same key and body replays the first answer",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpServerBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServerSubmitted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-server-submissions/{id}/approve": {
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: approve",
+        "operationId": "post_admin_v1_mcp_server_submissions_id_approve",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpDecisionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServerView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-server-submissions/{id}/reject": {
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: reject",
+        "operationId": "post_admin_v1_mcp_server_submissions_id_reject",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpDecisionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServerView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-servers": {
+      "get": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: list",
+        "operationId": "get_admin_v1_mcp_servers",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServerViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: create server",
+        "operationId": "post_admin_v1_mcp_servers",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "1 to 255 visible ASCII bytes; a retry with the same key and body replays the first answer",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpServerBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServerView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-servers/{id}": {
+      "get": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: read",
+        "operationId": "get_admin_v1_mcp_servers_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServerView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: update",
+        "operationId": "put_admin_v1_mcp_servers_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the version last read, as the number or quoted",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpServerBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServerView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: remove",
+        "operationId": "delete_admin_v1_mcp_servers_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: patch server",
+        "operationId": "patch_admin_v1_mcp_servers_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the version last read, as the number or quoted",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpListingBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServerView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-servers/{id}/health": {
+      "get": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: health",
+        "operationId": "get_admin_v1_mcp_servers_id_health",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpHealthView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-servers/{id}/pin": {
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: pin",
+        "operationId": "post_admin_v1_mcp_servers_id_pin",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpPinReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: unpin",
+        "operationId": "delete_admin_v1_mcp_servers_id_pin",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-servers/{id}/tools": {
+      "get": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: tools",
+        "operationId": "get_admin_v1_mcp_servers_id_tools",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolListReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-servers/{id}/user-credentials": {
+      "get": {
+        "tags": [
+          "mcp-me"
+        ],
+        "summary": "mcp-me: list user credentials",
+        "operationId": "get_admin_v1_mcp_servers_id_user_credentials",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpUserCredentialList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-servers/{id}/user-credentials/{user_id}": {
+      "delete": {
+        "tags": [
+          "mcp-me"
+        ],
+        "summary": "mcp-me: revoke user credentials",
+        "operationId": "delete_admin_v1_mcp_servers_id_user_credentials_user_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-servers:import": {
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: import",
+        "operationId": "post_admin_v1_mcp_servers_import",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpImportBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpImportReply"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpImportReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-servers:test-connection": {
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: test connection",
+        "operationId": "post_admin_v1_mcp_servers_test_connection",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpProbeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpConnectionTestReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-servers:test-list-tools": {
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: test list tools",
+        "operationId": "post_admin_v1_mcp_servers_test_list_tools",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpProbeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolListReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-sessions": {
+      "get": {
+        "tags": [
+          "mcp-sessions"
+        ],
+        "summary": "mcp-sessions: list",
+        "operationId": "get_admin_v1_mcp_sessions",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpSessionPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "mcp-sessions"
+        ],
+        "summary": "mcp-sessions: terminate",
+        "operationId": "delete_admin_v1_mcp_sessions",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpSessionsTerminated"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/mcp-settings/semantic-filter": {
       "get": {
         "tags": [
@@ -8991,6 +10655,104 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PlatformSemanticReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-settings/{section}": {
+      "get": {
+        "tags": [
+          "mcp-settings"
+        ],
+        "summary": "mcp-settings: read section",
+        "operationId": "get_admin_v1_mcp_settings_section",
+        "parameters": [
+          {
+            "name": "section",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpSectionReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "mcp-settings"
+        ],
+        "summary": "mcp-settings: write section",
+        "operationId": "put_admin_v1_mcp_settings_section",
+        "parameters": [
+          {
+            "name": "section",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the version last read, as the number or quoted",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpSectionReply"
                 }
               }
             }
@@ -9160,6 +10922,330 @@
         }
       }
     },
+    "/admin/v1/mcp-tool-prices": {
+      "get": {
+        "tags": [
+          "mcp-tool-prices"
+        ],
+        "summary": "mcp-tool-prices: list prices",
+        "operationId": "get_admin_v1_mcp_tool_prices",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolPriceViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "mcp-tool-prices"
+        ],
+        "summary": "mcp-tool-prices: put price",
+        "operationId": "put_admin_v1_mcp_tool_prices",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpToolPriceBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolPriceView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "mcp-tool-prices"
+        ],
+        "summary": "mcp-tool-prices: remove price",
+        "operationId": "delete_admin_v1_mcp_tool_prices",
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-tools": {
+      "get": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "tools: mcp tools",
+        "operationId": "get_admin_v1_mcp_tools",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SeenMcpToolViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-toolsets": {
+      "get": {
+        "tags": [
+          "mcp-toolsets"
+        ],
+        "summary": "mcp-toolsets: list",
+        "operationId": "get_admin_v1_mcp_toolsets",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolsetViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "mcp-toolsets"
+        ],
+        "summary": "mcp-toolsets: create toolset",
+        "operationId": "post_admin_v1_mcp_toolsets",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpToolsetCreateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolsetView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-toolsets/{id}": {
+      "get": {
+        "tags": [
+          "mcp-toolsets"
+        ],
+        "summary": "mcp-toolsets: read",
+        "operationId": "get_admin_v1_mcp_toolsets_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolsetView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "mcp-toolsets"
+        ],
+        "summary": "mcp-toolsets: replace",
+        "operationId": "put_admin_v1_mcp_toolsets_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the version last read, as the number or quoted",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpToolsetReplaceBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolsetView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "mcp-toolsets"
+        ],
+        "summary": "mcp-toolsets: remove",
+        "operationId": "delete_admin_v1_mcp_toolsets_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/me": {
       "get": {
         "tags": [
@@ -9208,6 +11294,365 @@
         "responses": {
           "204": {
             "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/me/mcp-credentials": {
+      "get": {
+        "tags": [
+          "mcp-me"
+        ],
+        "summary": "mcp-me: own credentials",
+        "operationId": "get_admin_v1_me_mcp_credentials",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpOwnServerList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/me/mcp-servers": {
+      "get": {
+        "tags": [
+          "mcp-me"
+        ],
+        "summary": "mcp-me: visible servers",
+        "operationId": "get_admin_v1_me_mcp_servers",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpVisibleServerList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/me/mcp-servers/{id}/credential": {
+      "put": {
+        "tags": [
+          "mcp-me"
+        ],
+        "summary": "mcp-me: store key",
+        "operationId": "put_admin_v1_me_mcp_servers_id_credential",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpKeyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "mcp-me"
+        ],
+        "summary": "mcp-me: remove key",
+        "operationId": "delete_admin_v1_me_mcp_servers_id_credential",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/me/mcp-servers/{id}/oauth-credential": {
+      "delete": {
+        "tags": [
+          "mcp-me"
+        ],
+        "summary": "mcp-me: remove authorization",
+        "operationId": "delete_admin_v1_me_mcp_servers_id_oauth_credential",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/me/mcp-servers/{id}/oauth-credential/status": {
+      "get": {
+        "tags": [
+          "mcp-me"
+        ],
+        "summary": "mcp-me: authorization status",
+        "operationId": "get_admin_v1_me_mcp_servers_id_oauth_credential_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpAuthorizationStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/me/mcp-servers/{id}/variables": {
+      "get": {
+        "tags": [
+          "mcp-me"
+        ],
+        "summary": "mcp-me: variables",
+        "operationId": "get_admin_v1_me_mcp_servers_id_variables",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpVariableStateList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "mcp-me"
+        ],
+        "summary": "mcp-me: store variables",
+        "operationId": "put_admin_v1_me_mcp_servers_id_variables",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpVariablesBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "mcp-me"
+        ],
+        "summary": "mcp-me: clear variables",
+        "operationId": "delete_admin_v1_me_mcp_servers_id_variables",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/me/mcp-variables/status": {
+      "get": {
+        "tags": [
+          "mcp-me"
+        ],
+        "summary": "mcp-me: variable status",
+        "operationId": "get_admin_v1_me_mcp_variables_status",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpMissingVariablesList"
+                }
+              }
+            }
           },
           "default": {
             "description": "Error",
@@ -10277,6 +12722,37 @@
         }
       }
     },
+    "/admin/v1/network/client-ip": {
+      "get": {
+        "tags": [
+          "network"
+        ],
+        "summary": "network: client ip",
+        "operationId": "get_admin_v1_network_client_ip",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientIpReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/org-email-domains": {
       "get": {
         "tags": [
@@ -10910,6 +13386,120 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OrgSemanticReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/organizations/{id}/mcp-settings/{section}": {
+      "get": {
+        "tags": [
+          "mcp-settings"
+        ],
+        "summary": "mcp-settings: read org section",
+        "operationId": "get_admin_v1_organizations_id_mcp_settings_section",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "section",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpSectionReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "mcp-settings"
+        ],
+        "summary": "mcp-settings: write org section",
+        "operationId": "put_admin_v1_organizations_id_mcp_settings_section",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "section",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the version last read, as the number or quoted",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpSectionReply"
                 }
               }
             }
@@ -17981,6 +20571,432 @@
         }
       }
     },
+    "/admin/v1/tools": {
+      "get": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "tools: list",
+        "operationId": "get_admin_v1_tools",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryToolViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/tools/policy-options": {
+      "get": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "tools: policy options",
+        "operationId": "get_admin_v1_tools_policy_options",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolPolicyOptionsReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/tools/{id}": {
+      "get": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "tools: read",
+        "operationId": "get_admin_v1_tools_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryToolView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/tools/{id}/logs": {
+      "get": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "tools: logs",
+        "operationId": "get_admin_v1_tools_id_logs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolLogsReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/tools/{id}/overrides": {
+      "get": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "tools: list overrides",
+        "operationId": "get_admin_v1_tools_id_overrides",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolOverrideViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "tools: put override",
+        "operationId": "post_admin_v1_tools_id_overrides",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolOverrideBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolOverrideView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/tools/{id}/overrides/{override_id}": {
+      "delete": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "tools: remove override",
+        "operationId": "delete_admin_v1_tools_id_overrides_override_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "override_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/tools/{id}/policy": {
+      "get": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "tools: read policy",
+        "operationId": "get_admin_v1_tools_id_policy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolPolicyReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "tools: set policy",
+        "operationId": "put_admin_v1_tools_id_policy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the version last read, as the number or quoted",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolPolicyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolPolicyReply"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolPolicyReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/tools/{id}/spend": {
+      "get": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "tools: spend",
+        "operationId": "get_admin_v1_tools_id_spend",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolSpendReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/ui-settings": {
       "get": {
         "tags": [
@@ -20664,6 +23680,26 @@
           }
         },
         "additionalProperties": false
+      },
+      "ClientIpReply": {
+        "type": "object",
+        "description": "The client address the gateway resolved for the request, whether it lies in the configured\ninternal ranges, and whether the peer is a trusted proxy.",
+        "required": [
+          "client_ip",
+          "internal",
+          "trusted_peer"
+        ],
+        "properties": {
+          "client_ip": {
+            "type": "string"
+          },
+          "internal": {
+            "type": "boolean"
+          },
+          "trusted_peer": {
+            "type": "boolean"
+          }
+        }
       },
       "ContentFilterFileReply": {
         "type": "object",
@@ -25402,6 +28438,1708 @@
           }
         }
       },
+      "McpAuthorizationStatus": {
+        "type": "object",
+        "description": "Whether the user has authorized an OAuth server, and the credential's metadata.",
+        "required": [
+          "authorized"
+        ],
+        "properties": {
+          "authorized": {
+            "type": "boolean"
+          },
+          "credential": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpCredentialInfoView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "McpBlockedTool": {
+        "type": "object",
+        "description": "A tool of a server that is blocked.",
+        "required": [
+          "server",
+          "tool"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpCatalogEntryView": {
+        "type": "object",
+        "description": "An entry of the built-in MCP server catalog.",
+        "required": [
+          "id",
+          "title",
+          "description",
+          "category",
+          "transport",
+          "url",
+          "auth",
+          "homepage"
+        ],
+        "properties": {
+          "auth": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "homepage": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "transport": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "McpCatalogList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpCatalogEntryView"
+            }
+          }
+        }
+      },
+      "McpConnectionTestReply": {
+        "type": "object",
+        "description": "The result of a connection test: `tool_count` when the upstream answered, `error_class` (never\nthe upstream's text) when it did not.",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "error_class": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "tool_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "McpCredentialInfoView": {
+        "type": "object",
+        "description": "What a stored credential is, never what it holds: `kind` is `api_key` or `oauth`.",
+        "required": [
+          "kind",
+          "scopes",
+          "updated_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        }
+      },
+      "McpDecisionBody": {
+        "type": "object",
+        "description": "The reviewer's note on an approval or a rejection.",
+        "properties": {
+          "notes": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpDraftAuthorizeBody": {
+        "type": "object",
+        "description": "The parameters of a draft's authorization: an optional `client_id` (otherwise the registered\none), the scopes, and the console path the browser returns to.",
+        "required": [
+          "return_to"
+        ],
+        "properties": {
+          "client_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "return_to": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpDraftAuthorizeReply": {
+        "type": "object",
+        "description": "Where the browser goes to authorize a draft.",
+        "required": [
+          "authorization_url"
+        ],
+        "properties": {
+          "authorization_url": {
+            "type": "string"
+          }
+        }
+      },
+      "McpDraftClientBody": {
+        "type": "object",
+        "description": "What a draft's creator says about the client to register (RFC 7591 members).",
+        "properties": {
+          "application_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token_endpoint_auth_method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpDraftClientView": {
+        "type": "object",
+        "description": "The registered client as the creator sees it: never the secret.",
+        "required": [
+          "issuer",
+          "client_id",
+          "redirect_uris",
+          "has_client_secret"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "has_client_secret": {
+            "type": "boolean"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "redirect_uris": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "token_endpoint_auth_method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "McpDraftCreated": {
+        "type": "object",
+        "description": "A draft's creation: its id and how long it lives.",
+        "required": [
+          "id",
+          "expires_in_secs"
+        ],
+        "properties": {
+          "expires_in_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          }
+        }
+      },
+      "McpDraftOAuthClientView": {
+        "type": "object",
+        "description": "The client a draft's OAuth relay registered or was given.",
+        "required": [
+          "issuer",
+          "client_id",
+          "redirect_uris"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "redirect_uris": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "McpDraftView": {
+        "type": "object",
+        "description": "A draft as its creator sees it: the server body with the values of its static headers reduced\nto their names, the OAuth client and whether a token is parked; never the token.",
+        "required": [
+          "id",
+          "server",
+          "has_oauth_token"
+        ],
+        "properties": {
+          "has_oauth_token": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "oauth_client": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpDraftOAuthClientView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "server": {
+            "type": "object"
+          }
+        }
+      },
+      "McpGrantBody": {
+        "type": "object",
+        "description": "The resource and grantee a grant body names; each side names exactly one.",
+        "properties": {
+          "access_group_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mcp_server_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mcp_toolset_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "team_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpGrantTargetView": {
+        "type": "object",
+        "description": "What a grant names on either side: `kind` is `mcp_server`, `mcp_toolset` or `access_group` for\na resource, `org`, `team` or `project` for a grantee.",
+        "required": [
+          "kind",
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          }
+        }
+      },
+      "McpGrantView": {
+        "type": "object",
+        "description": "A grant of an MCP server, toolset or access group to an organization, team or project.",
+        "required": [
+          "id",
+          "resource",
+          "grantee",
+          "grantee_org"
+        ],
+        "properties": {
+          "grantee": {
+            "$ref": "#/components/schemas/McpGrantTargetView"
+          },
+          "grantee_org": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "resource": {
+            "$ref": "#/components/schemas/McpGrantTargetView"
+          },
+          "resource_owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "McpGrantViewPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpGrantView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "McpHealthView": {
+        "type": "object",
+        "description": "The health of a server: `status`, the class of the last failure and when it was checked.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_class": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "McpImportBody": {
+        "type": "object",
+        "description": "The servers of an import, written all or none.",
+        "required": [
+          "servers"
+        ],
+        "properties": {
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpServerBody"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpImportError": {
+        "type": "object",
+        "description": "Why one server of an import was not written: `forbidden`, `invalid_server` (with `reason`),\n`name_taken`, `short_prefix_taken`, `not_applied` or `unavailable`.",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "McpImportReply": {
+        "type": "object",
+        "description": "The per-item results of an import; `committed` is false when nothing was written (the reply\nthen answers `422`).",
+        "required": [
+          "committed",
+          "results"
+        ],
+        "properties": {
+          "committed": {
+            "type": "boolean"
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpImportResult"
+            }
+          }
+        }
+      },
+      "McpImportResult": {
+        "type": "object",
+        "description": "The outcome of one server of an import: `created` with its `id`, or `failed` with its `error`.",
+        "required": [
+          "index",
+          "status"
+        ],
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpImportError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "index": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "McpKeyBody": {
+        "type": "object",
+        "description": "The body that stores a user's own key for a BYOK server; write-only.",
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpListingBody": {
+        "type": "object",
+        "description": "Whether the server shows in the public catalog.",
+        "required": [
+          "public_listing"
+        ],
+        "properties": {
+          "public_listing": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpMissingVariablesList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpMissingVariablesView"
+            }
+          }
+        }
+      },
+      "McpMissingVariablesView": {
+        "type": "object",
+        "description": "The variables of a server the user has not set.",
+        "required": [
+          "server_id",
+          "missing"
+        ],
+        "properties": {
+          "missing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "server_id": {
+            "type": "string"
+          }
+        }
+      },
+      "McpOpenapiSpecBody": {
+        "type": "object",
+        "description": "A spec to store: exactly one of `url` (fetched now and on refresh) and `content` (inline).",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "content": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner_org": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpOpenapiSpecList": {
+        "type": "object",
+        "description": "The specs a caller may see.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpOpenapiSpecView"
+            }
+          }
+        }
+      },
+      "McpOpenapiSpecView": {
+        "type": "object",
+        "description": "A stored OpenAPI spec of an OpenAPI-backed server, without its text.",
+        "required": [
+          "id",
+          "name",
+          "content_sha256",
+          "version"
+        ],
+        "properties": {
+          "content_sha256": {
+            "type": "string"
+          },
+          "fetched_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner_org": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "McpOpenapiToolList": {
+        "type": "object",
+        "description": "The tools a spec would give a server.",
+        "required": [
+          "tools"
+        ],
+        "properties": {
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpToolDefView"
+            }
+          }
+        }
+      },
+      "McpOwnServerList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpOwnServerView"
+            }
+          }
+        }
+      },
+      "McpOwnServerView": {
+        "type": "object",
+        "description": "One server of the user's own credential view: how it authenticates the user (`byok`, `oauth`\nor `none`), the credential if the user has one, and the user variables still unset.",
+        "required": [
+          "server_id",
+          "name",
+          "auth",
+          "missing_variables"
+        ],
+        "properties": {
+          "auth": {
+            "type": "string"
+          },
+          "credential": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpCredentialInfoView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "missing_variables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "server_id": {
+            "type": "string"
+          }
+        }
+      },
+      "McpPermissionsBody": {
+        "type": "object",
+        "description": "A permission row as written: an absent or null whitelist inherits the layer above. `tool_allow`\nmaps a server id to its allowed tool names; `tool_search` is on, off or (absent) inherited.",
+        "properties": {
+          "servers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "tool_allow": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "tool_block": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpBlockedTool"
+            }
+          },
+          "tool_search": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "toolsets": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpPermissionsView": {
+        "type": "object",
+        "description": "A permission row as stored; `null` members inherit the layer above.",
+        "required": [
+          "tool_block",
+          "version"
+        ],
+        "properties": {
+          "servers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "tool_allow": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "tool_block": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpBlockedTool"
+            }
+          },
+          "tool_search": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "toolsets": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "McpPinReply": {
+        "type": "object",
+        "description": "The tools a server is pinned to.",
+        "required": [
+          "pinned",
+          "tools"
+        ],
+        "properties": {
+          "pinned": {
+            "type": "boolean"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpToolDefView"
+            }
+          }
+        }
+      },
+      "McpProbeBody": {
+        "type": "object",
+        "description": "What a test is about: a definition in the body, a draft, or a saved server (exactly one).",
+        "properties": {
+          "draft_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpServerBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpSectionReply": {
+        "type": "object",
+        "description": "One section (`tool-search`, `client-allowlist` or `public-catalog`) of the platform document or\nof an organization's: `value` is what is stored (an organization's override, `null` when it has\nnone), `effective` what the scope runs under, `version` the version of the whole document to\nsend back as `If-Match`. The members of the documents depend on the section.",
+        "required": [
+          "value",
+          "effective"
+        ],
+        "properties": {
+          "effective": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "value": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "McpServerBody": {
+        "type": "object",
+        "description": "The definition of an MCP server as written. `auth` is the `kind`-tagged authentication document\nof the domain (`none`, `static`, `aws_sigv4`, `oauth2_*`, `byok`, ...), validated on write; a\nsecret-named key anywhere in it is refused.",
+        "required": [
+          "name",
+          "transport",
+          "auth"
+        ],
+        "properties": {
+          "alias": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "auth": {
+            "type": "object"
+          },
+          "forward_headers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "network_exposure": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "openapi_spec_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_org": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "protocol_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "short_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "static_headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "stdio_spec_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transport": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpServerSubmitted": {
+        "type": "object",
+        "description": "The reply of a submission: the pending row's id and its status; the submitter may not be able to\nread the row back.",
+        "required": [
+          "id",
+          "approval_status"
+        ],
+        "properties": {
+          "approval_status": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        }
+      },
+      "McpServerView": {
+        "type": "object",
+        "description": "A server as listed and shown: the names of its static headers, never their values.\n`public_listing` is there only in the reply of the listing flag's update.",
+        "required": [
+          "id",
+          "name",
+          "transport",
+          "protocol_version",
+          "auth",
+          "static_header_names",
+          "forward_headers",
+          "visibility",
+          "network_exposure",
+          "approval_status",
+          "version"
+        ],
+        "properties": {
+          "alias": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "approval_status": {
+            "type": "string"
+          },
+          "auth": {
+            "type": "object"
+          },
+          "forward_headers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "network_exposure": {
+            "type": "string"
+          },
+          "openapi_spec_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_org": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "protocol_version": {
+            "type": "string"
+          },
+          "public_listing": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "short_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "static_header_names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "stdio_spec_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transport": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "visibility": {
+            "type": "string"
+          }
+        }
+      },
+      "McpServerViewPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpServerView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "McpSessionPage": {
+        "type": "object",
+        "description": "A page of the live sessions of an organization with the count of sessions per client name and\nper user.",
+        "required": [
+          "items",
+          "by_client",
+          "by_user"
+        ],
+        "properties": {
+          "by_client": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "by_user": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpSessionView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "McpSessionView": {
+        "type": "object",
+        "description": "A live downstream session: only the prefix of its id, who holds it and how idle it is.",
+        "required": [
+          "session_id_prefix",
+          "client_ip",
+          "idle_seconds",
+          "in_flight",
+          "instance_ids"
+        ],
+        "properties": {
+          "client_ip": {
+            "type": "string"
+          },
+          "client_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idle_seconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "in_flight": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "instance_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "key_alias": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id_prefix": {
+            "type": "string"
+          },
+          "team_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "McpSessionsTerminated": {
+        "type": "object",
+        "description": "The sessions a termination ended.",
+        "required": [
+          "terminated"
+        ],
+        "properties": {
+          "terminated": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpSessionView"
+            }
+          }
+        }
+      },
+      "McpToolDefView": {
+        "type": "object",
+        "description": "A tool of an upstream server: its name, description and JSON Schema of the arguments.",
+        "required": [
+          "name",
+          "input_schema"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_schema": {
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "McpToolListReply": {
+        "type": "object",
+        "description": "What the upstream lists: `tools` when it answered, `error_class` when it did not.",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "error_class": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "tools": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/McpToolDefView"
+            }
+          }
+        }
+      },
+      "McpToolPriceBody": {
+        "type": "object",
+        "description": "The price of one call of a tool (`*` names every tool of the server without its own price).",
+        "required": [
+          "server_id",
+          "tool",
+          "unit_price"
+        ],
+        "properties": {
+          "server_id": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "unit_price": {
+            "type": "string",
+            "description": "The price of one call as a decimal string, so no precision is lost."
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpToolPriceView": {
+        "type": "object",
+        "description": "A tool price; the amount is a decimal string.",
+        "required": [
+          "server_id",
+          "tool",
+          "unit_price"
+        ],
+        "properties": {
+          "server_id": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "unit_price": {
+            "type": "string"
+          }
+        }
+      },
+      "McpToolPriceViewPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpToolPriceView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "McpToolsetCreateBody": {
+        "type": "object",
+        "description": "A toolset to create; `tools` maps a server id to the names of its tools in the set.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "owner_org": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tools": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpToolsetReplaceBody": {
+        "type": "object",
+        "description": "The tools a toolset has from now on, by server id.",
+        "required": [
+          "tools"
+        ],
+        "properties": {
+          "tools": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpToolsetView": {
+        "type": "object",
+        "description": "A toolset: a named set of tools per server.",
+        "required": [
+          "id",
+          "name",
+          "tools",
+          "version"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner_org": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tools": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "McpToolsetViewPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpToolsetView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "McpUserCredentialList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpUserCredentialView"
+            }
+          }
+        }
+      },
+      "McpUserCredentialView": {
+        "type": "object",
+        "description": "The credential of one user for a server, as an administrator sees it.",
+        "required": [
+          "kind",
+          "scopes",
+          "updated_at",
+          "user_id",
+          "org_id"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "org_id": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "string"
+          }
+        }
+      },
+      "McpVariableStateList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpVariableStateView"
+            }
+          }
+        }
+      },
+      "McpVariableStateView": {
+        "type": "object",
+        "description": "A user variable of a server: whether it is secret and whether the user has set it; never the\nvalue.",
+        "required": [
+          "name",
+          "secret",
+          "set"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "secret": {
+            "type": "boolean"
+          },
+          "set": {
+            "type": "boolean"
+          }
+        }
+      },
+      "McpVariablesBody": {
+        "type": "object",
+        "description": "The values of the user variables a server declares; write-only.",
+        "required": [
+          "values"
+        ],
+        "properties": {
+          "values": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpVisibleServerList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpVisibleServerView"
+            }
+          }
+        }
+      },
+      "McpVisibleServerView": {
+        "type": "object",
+        "description": "A server the user may see and how the user stands with it.",
+        "required": [
+          "server_id",
+          "name",
+          "transport",
+          "auth",
+          "missing_variables"
+        ],
+        "properties": {
+          "auth": {
+            "type": "string"
+          },
+          "credential": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpCredentialInfoView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "missing_variables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "server_id": {
+            "type": "string"
+          },
+          "transport": {
+            "type": "string"
+          }
+        }
+      },
       "MeReply": {
         "type": "object",
         "required": [
@@ -25959,6 +30697,52 @@
           },
           "supports": {
             "type": "object"
+          }
+        }
+      },
+      "OpenapiCatalogEntryView": {
+        "type": "object",
+        "description": "An entry of the built-in catalog of OpenAPI specs.",
+        "required": [
+          "id",
+          "title",
+          "description",
+          "category",
+          "spec_url",
+          "homepage"
+        ],
+        "properties": {
+          "category": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "homepage": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "spec_url": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "OpenapiCatalogList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpenapiCatalogEntryView"
+            }
           }
         }
       },
@@ -28505,6 +33289,78 @@
         ],
         "description": "A redaction rule of a logging policy: `type` is `secrets`, `pii` (with `entities`) or `cel`\n(with `expr`)."
       },
+      "RegistryToolView": {
+        "type": "object",
+        "description": "A tool of the registry: an MCP tool seen on a server (`kind` `mcp`) or a function tool. The\ndetail also lists its `overrides`.",
+        "required": [
+          "id",
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "overrides": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ToolOverrideView"
+            }
+          },
+          "owner_org": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ToolPolicyState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "RegistryToolViewPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RegistryToolView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "RequestedVersionBody": {
         "type": "object",
         "properties": {
@@ -29752,6 +34608,53 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/SearchToolView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SeenMcpToolView": {
+        "type": "object",
+        "description": "An MCP tool seen on a live server.",
+        "required": [
+          "id",
+          "server_id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "server_id": {
+            "type": "string"
+          },
+          "server_owner_org": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SeenMcpToolViewPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SeenMcpToolView"
             }
           },
           "next_cursor": {
@@ -31408,6 +36311,203 @@
           },
           "output_text": {
             "type": "string"
+          }
+        }
+      },
+      "ToolLogsReply": {
+        "type": "object",
+        "description": "The request logs of a tool; empty, and `source` says why.",
+        "required": [
+          "items",
+          "source"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "ToolOverrideBody": {
+        "type": "object",
+        "description": "An override of a tool's policy for exactly one of a key (`key_id`) and a team (`team_id`).",
+        "required": [
+          "policy"
+        ],
+        "properties": {
+          "key_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy": {
+            "type": "string"
+          },
+          "team_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ToolOverrideTargetView": {
+        "type": "object",
+        "description": "What the override of a key or a team applies to: `kind` is `key` or `team`.",
+        "required": [
+          "kind",
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          }
+        }
+      },
+      "ToolOverrideView": {
+        "type": "object",
+        "description": "The policy a key or a team has for a tool in place of the tool's own.",
+        "required": [
+          "id",
+          "target",
+          "policy",
+          "version"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "policy": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/ToolOverrideTargetView"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ToolOverrideViewPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ToolOverrideView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ToolPolicyBody": {
+        "type": "object",
+        "description": "A tool policy by name (see `GET /admin/v1/tools/policy-options`).",
+        "required": [
+          "policy"
+        ],
+        "properties": {
+          "policy": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ToolPolicyOptionsReply": {
+        "type": "object",
+        "description": "The values a tool policy takes.",
+        "required": [
+          "options"
+        ],
+        "properties": {
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ToolPolicyReply": {
+        "type": "object",
+        "description": "The policy of a tool, `null` while none is set.",
+        "properties": {
+          "policy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ToolPolicyState": {
+        "type": "object",
+        "description": "The policy a tool carries and the version a later write sends in `If-Match`.",
+        "required": [
+          "policy",
+          "version"
+        ],
+        "properties": {
+          "policy": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ToolSpendReply": {
+        "type": "object",
+        "description": "What a tool has cost: a decimal string and the number of requests.",
+        "required": [
+          "cost",
+          "requests"
+        ],
+        "properties": {
+          "cost": {
+            "type": "string"
+          },
+          "requests": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
