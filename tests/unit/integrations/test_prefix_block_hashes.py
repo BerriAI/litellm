@@ -1,9 +1,10 @@
 import asyncio
 import copy
+import hmac
 import json
 import math
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Final
 
@@ -15,6 +16,7 @@ from litellm.constants import (
     PREFIX_BLOCK_HASHES_BLOCK_SIZE,
     PREFIX_BLOCK_HASHES_MAX_CHARS,
 )
+from litellm.integrations import prefix_block_hashes
 from litellm.integrations.prefix_block_hashes import PrefixBlockHashes
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import initialize_standard_callback_dynamic_params
 from litellm.litellm_core_utils.litellm_logging import (
@@ -260,18 +262,20 @@ async def test_cancelled_logging_hook_wait_keeps_admission_until_tokenizer_finis
     callback: Final = PrefixBlockHashes(tokenizer=tokenizer, hash_jobs=admission)
     kwargs: Final = _logging_kwargs({"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]})
     task: Final = asyncio.create_task(callback.async_logging_hook(kwargs, {}, "acompletion"))
-    await asyncio.to_thread(tokenizer_started.wait)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert admission.acquire(blocking=False) is False
-    release_tokenizer.set()
-    await asyncio.to_thread(admission.acquire, True)
+    try:
+        assert await asyncio.to_thread(tokenizer_started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert admission.acquire(blocking=False) is False
+    finally:
+        release_tokenizer.set()
+    assert await asyncio.to_thread(admission.acquire, True, 5)
     admission.release()
 
 
 @pytest.mark.asyncio
-async def test_busy_hash_workers_skip_without_queuing() -> None:
+async def test_busy_hash_workers_wait_in_success_logging_and_preserve_every_hash() -> None:
     loop: Final = asyncio.get_running_loop()
     started: Final[asyncio.Queue[None]] = asyncio.Queue()
     release: Final = threading.Event()
@@ -283,17 +287,78 @@ async def test_busy_hash_workers_skip_without_queuing() -> None:
 
     callback: Final = PrefixBlockHashes(tokenizer=tokenizer, hash_jobs=threading.BoundedSemaphore(2))
     kwargs: Final = _logging_kwargs({"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]})
-    jobs: Final = tuple(
+    running: Final = tuple(
         asyncio.create_task(callback.async_logging_hook(copy.deepcopy(kwargs), {}, "acompletion")) for _ in range(2)
     )
     try:
-        for _ in jobs:
-            await started.get()
-        blocked, _ = await callback.async_logging_hook(copy.deepcopy(kwargs), {}, "acompletion")
-        assert blocked["litellm_params"] == kwargs["litellm_params"]
+        for _ in running:
+            await asyncio.wait_for(started.get(), 5)
+        queued: Final = asyncio.create_task(callback.async_logging_hook(copy.deepcopy(kwargs), {}, "acompletion"))
+        await asyncio.sleep(0)
+        assert not queued.done()
     finally:
         release.set()
-        await asyncio.gather(*jobs)
+    captured: Final = await asyncio.wait_for(asyncio.gather(*running, queued), 5)
+    params: Final = tuple(
+        TypeAdapter(dict[str, object]).validate_python(logged["litellm_params"]) for logged, _ in captured
+    )
+    assert all(len(_hashes(entry)) == 1 for entry in params)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ("queue_full", "deadline_exceeded"))
+async def test_hash_admission_pressure_is_visible_in_spend_metadata(
+    status: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admission: Final = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(prefix_block_hashes, "_MAX_HASH_CALLBACK_SECONDS", 0.05)
+    if status == "queue_full":
+        monkeypatch.setattr(prefix_block_hashes, "_ADMISSION_WAITERS", threading.BoundedSemaphore(0))
+    callback: Final = PrefixBlockHashes(tokenizer=lambda model, prompt: (1,), hash_jobs=admission)
+    kwargs: Final = _logging_kwargs(
+        {"messages": [{"role": "user", "content": "hello"}], "metadata": {"spend_logs_metadata": {"existing": 3}}}
+    )
+    with admission:
+        updated, _ = await callback.async_logging_hook(kwargs, {}, "acompletion")
+    params: Final = TypeAdapter(dict[str, object]).validate_python(updated["litellm_params"])
+    metadata: Final = TypeAdapter(dict[str, object]).validate_python(params["metadata"])
+    assert metadata["spend_logs_metadata"] == {"existing": 3, "prefix_block_hashes_status": status}
+
+
+@pytest.mark.asyncio
+async def test_hash_work_deadline_allows_spend_logging_while_worker_finishes(monkeypatch: pytest.MonkeyPatch) -> None:
+    admission: Final = threading.BoundedSemaphore(1)
+    tokenizer_started: Final = threading.Event()
+    release: Final = threading.Event()
+    monkeypatch.setattr(prefix_block_hashes, "_MAX_HASH_CALLBACK_SECONDS", 0.05)
+
+    def tokenizer(model: str, prompt: str) -> tuple[int, ...]:
+        tokenizer_started.set()
+        release.wait()
+        return (1,)
+
+    callback: Final = PrefixBlockHashes(tokenizer=tokenizer, hash_jobs=admission)
+    kwargs: Final = _logging_kwargs({"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]})
+    response: Final = {"usage": {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1}}
+    task: Final = asyncio.create_task(callback.async_logging_hook(kwargs, response, "acompletion"))
+    try:
+        assert await asyncio.to_thread(tokenizer_started.wait, 5)
+        updated, result = await asyncio.wait_for(task, 5)
+        assert result is response
+        assert admission.acquire(blocking=False) is False
+        timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        payload: Final = get_logging_payload(
+            kwargs=updated,
+            response_obj=response,
+            start_time=timestamp,
+            end_time=timestamp,
+        )
+        stored: Final = TypeAdapter(dict[str, object]).validate_json(payload["metadata"])
+        assert stored["spend_logs_metadata"] == {"prefix_block_hashes_status": "deadline_exceeded"}
+    finally:
+        release.set()
+    assert await asyncio.to_thread(admission.acquire, True, 5)
+    admission.release()
 
 
 @pytest.mark.asyncio
@@ -374,3 +439,27 @@ async def test_tool_call_arguments_change_final_block_id() -> None:
     first: Final = await _call(request('{"city":"Paris"}'))
     second: Final = await _call(request('{"city":"London"}'))
     assert _hashes(first)[-1] != _hashes(second)[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", (False, True))
+async def test_chat_tokenizer_is_used_only_for_matching_chat_rendering(override: bool) -> None:
+    def model_tokenizer(model: str, messages: Sequence[Mapping[str, object]], tools: object) -> tuple[int, ...]:
+        assert model == "selected-model"
+        assert messages == ({"role": "user", "content": "hello"},)
+        assert tools is None
+        return (1, 2, 3)
+
+    def fallback_tokenizer(model: str, prompt: str) -> tuple[int, ...]:
+        return (4, 5, 6)
+
+    callback: Final = PrefixBlockHashes(tokenizer=fallback_tokenizer, chat_tokenizer=model_tokenizer)
+    kwargs: Final = _logging_kwargs({"model": "selected-model", "messages": [{"role": "user", "content": "hello"}]})
+    details: Final = (
+        {**kwargs, "optional_params": {"extra_body": {"truncate_prompt_tokens": 1}}} if override else kwargs
+    )
+    updated, _ = await callback.async_logging_hook(details, {}, "acompletion")
+    params: Final = TypeAdapter(dict[str, object]).validate_python(updated["litellm_params"])
+    block: Final = b"[4,5,6]" if override else b"[1,2,3]"
+    expected: Final = hmac.digest(b"prefix-test-secret", block, "sha256").hex()[:16]
+    assert _hashes(params) == [expected]
