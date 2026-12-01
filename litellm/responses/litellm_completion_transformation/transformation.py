@@ -2742,7 +2742,10 @@ class LiteLLMCompletionResponsesConfig:
             except ValidationError as exc:
                 errors: Final = exc.errors(include_url=False, include_input=False)
                 if len(errors) != 1 or errors[0]["type"] != "missing" or errors[0]["loc"] != ("action",):
-                    raise
+                    fields: Final = (f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in errors)
+                    raise BadRequestError(
+                        message=f"Invalid web_search_call input item. {'; '.join(fields)}", model="", llm_provider=""
+                    ) from exc
                 replay: Final = ResponseFunctionWebSearch.model_construct(None, **input_item)
                 return [
                     GenericChatCompletionMessage(
