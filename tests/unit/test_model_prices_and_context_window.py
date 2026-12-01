@@ -254,6 +254,21 @@ def test_vertex_gemini_flash_rows_carry_the_documented_retirement_date(prices: d
     assert prices[f"{prefix}{model}"]["deprecation_date"] == VERTEX_GEMINI_FLASH_RETIREMENT_DATES[model]
 
 
+# Every Agent API model takes the web_search tool and custom functions, checked 2026-11-30:
+# https://docs.perplexity.ai/docs/cookbook/articles/multi-provider-orchestration/README
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_perplexity_agent_rows_advertise_web_search_and_function_calling(path: Path) -> None:
+    rows: Final = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_text())
+    missing: Final = sorted(
+        key
+        for key, row in rows.items()
+        if isinstance(row, dict)
+        and (row.get("litellm_provider"), row.get("mode")) == ("perplexity", "responses")
+        and not (row.get("supports_web_search") is True and row.get("supports_function_calling") is True)
+    )
+    assert missing == []
+
+
 OPENAI_REASONING_FAMILY_MARKERS = ("codex", "deep-research", "chat-latest")
 
 
