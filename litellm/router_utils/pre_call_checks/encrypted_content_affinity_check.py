@@ -133,6 +133,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
         ctx: Optional["RoutingContext"] = None,
         enable_global_affinity: bool = True,
         model_group_affinity_config: dict[str, list[str]] | None = None,
+        is_priority_group: Callable[[str], bool] | None = None,
         clock: Callable[[], float] = monotonic,
     ) -> None:
         super().__init__()
@@ -140,6 +141,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
         self._clock = clock
         self.enable_global_affinity = enable_global_affinity
         self.model_group_affinity_config: dict[str, list[str]] = model_group_affinity_config or {}
+        self.is_priority_group = is_priority_group
 
     # ------------------------------------------------------------------
     # Helpers
@@ -601,7 +603,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
         target_order: Final = typed_request_kwargs.get("_target_order")
         candidates: Final = (
             get_order_filtered_deployments(typed_healthy_deployments, target_order=target_order)
-            if isinstance(target_order, int)
+            if isinstance(target_order, int) or (self.is_priority_group is not None and self.is_priority_group(model))
             else typed_healthy_deployments
         )
 
