@@ -479,40 +479,128 @@
       "id": "models-and-endpoints",
       "path": "/models-and-endpoints",
       "group": "dashboard",
-      "requires": [],
-      "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "requires": [
+        "models:read"
+      ],
+      "gated": [
+        "passthrough_route_acl"
+      ],
+      "functions": [
+        "group_and_deployment_crud_enable_disable",
+        "credentials_without_payload_readback",
+        "health_manual_latest_history",
+        "test_connection",
+        "catalog_source_and_reload",
+        "per_group_routing_policy_and_fallbacks",
+        "smart_router_config_test_validate",
+        "passthrough_endpoints",
+        "team_model_aliases",
+        "access_group_assignment",
+        "k8s_pods_poll_every_10s",
+        "per_model_spend"
+      ],
+      "api": [
+        "/admin/v1/model-groups",
+        "/admin/v1/model-groups/{id}",
+        "/admin/v1/model-groups/{id}/aliases",
+        "/admin/v1/model-groups/{id}/routing-policy",
+        "/admin/v1/model-groups/{id}/fallbacks",
+        "/admin/v1/deployments",
+        "/admin/v1/deployments/{id}",
+        "/admin/v1/deployments/{id}/enable",
+        "/admin/v1/deployments/{id}/disable",
+        "/admin/v1/deployments/{id}/test-connection",
+        "/admin/v1/deployments:test-connection",
+        "/admin/v1/deployments/{id}/health-checks",
+        "/admin/v1/deployments/{deployment_id}/health-checks",
+        "/admin/v1/deployments/{id}/k8s-pods",
+        "/admin/v1/health/latest",
+        "/admin/v1/credentials",
+        "/admin/v1/credentials/{id}",
+        "/admin/v1/credentials/{id}/usage",
+        "/admin/v1/catalog-versions",
+        "/admin/v1/catalog-versions:refresh",
+        "/admin/v1/passthrough-endpoints",
+        "/admin/v1/passthrough-endpoints/{id}",
+        "/admin/v1/keys/{id}",
+        "/admin/v1/teams/{id}",
+        "/admin/v1/access-groups",
+        "/admin/v1/access-groups/{id}",
+        "/admin/v1/access-groups/{id}/members",
+        "/admin/v1/spend"
+      ],
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "router-settings",
       "path": "/router-settings",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "routing:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
+      "functions": [
+        "global_defaults",
+        "fields_schema"
+      ],
+      "api": [
+        "/admin/v1/routing-defaults",
+        "/admin/v1/meta/routing-fields"
+      ],
       "depends": []
     },
     {
       "id": "cost-tracking",
       "path": "/cost-tracking",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "pricing:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
+      "functions": [
+        "margin_and_discount",
+        "block_unpriced_models_switch",
+        "cost_estimator",
+        "price_overrides",
+        "catalog_versions_activate_rollback"
+      ],
+      "api": [
+        "/admin/v1/cost-adjustments",
+        "/admin/v1/cost-adjustments/{id}",
+        "/admin/v1/settings/pricing",
+        "/admin/v1/pricing/estimate",
+        "/admin/v1/price-overrides",
+        "/admin/v1/price-overrides/{key}",
+        "/admin/v1/catalog-versions",
+        "/admin/v1/catalog-versions/{id}/activate",
+        "/admin/v1/catalog-versions/{id}/rollback",
+        "/admin/v1/catalog-versions:refresh"
+      ],
       "depends": []
     },
     {
       "id": "caching",
       "path": "/caching",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "models:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
+      "functions": [
+        "per_group_ttl_and_switch",
+        "hit_rate",
+        "flush_namespace",
+        "redis_status"
+      ],
+      "api": [
+        "/admin/v1/model-groups/{id}/cache-policy",
+        "/admin/v1/analytics/cache",
+        "/admin/v1/cache/flush",
+        "/admin/v1/cache/ping",
+        "/admin/v1/cache/info"
+      ],
       "depends": []
     },
     {
@@ -521,7 +609,9 @@
       "group": "dashboard",
       "requires": [],
       "gated": [],
-      "functions": [],
+      "functions": [
+        "admin_and_data_plane_documents"
+      ],
       "api": [],
       "depends": []
     },
@@ -531,9 +621,16 @@
       "group": "dashboard",
       "requires": [],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "preview_transformed_request_with_redacted_credentials"
+      ],
+      "api": [
+        "/admin/v1/me/playground-keys",
+        "/utils/transform_request"
+      ],
+      "depends": [
+        "P4"
+      ]
     },
     {
       "id": "home",

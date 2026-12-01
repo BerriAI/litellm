@@ -11,6 +11,7 @@ import { SpecPage } from './kit/SpecPage';
 import type { PageSpec } from './kit/types';
 import { adminPanelSpecs } from './specs/adminPanel';
 import { integrationSpecs } from './specs/integrations';
+import { modelSpecs } from './specs/models';
 import { platformSpecs } from './specs/platform';
 import { tenancySpecs } from './specs/tenancy';
 import { topSpecs } from './specs/top';
@@ -22,6 +23,7 @@ export const specs: Readonly<Record<string, PageSpec>> = {
   ...adminPanelSpecs,
   ...integrationSpecs,
   ...platformSpecs,
+  ...modelSpecs,
 };
 
 const components: Readonly<Record<string, () => ReactElement>> = {

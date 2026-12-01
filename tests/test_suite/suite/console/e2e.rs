@@ -129,6 +129,28 @@ async fn prompts_page() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn credentials_page() {
+    run_batch(
+        "console_e2e::credentials_page",
+        "credentials.spec.ts",
+        &["credential_create_shows_no_secret_afterwards"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn cost_tracking_page() {
+    run_batch(
+        "console_e2e::cost_tracking_page",
+        "cost-tracking.spec.ts",
+        &["price_override_and_cost_adjustment_edits_are_written_and_the_adjustment_under_if_match"],
+    )
+    .await;
+}
+
 #[test]
 fn missing_browser_skips_in_local_mode_and_fails_in_release_mode() {
     let missing = ["LITELLM_TEST_BROWSER", "playwright_browsers"];

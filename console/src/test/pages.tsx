@@ -10,6 +10,7 @@ import registry from '../../pages.json';
 import { specs } from '../pages/registry';
 import { panelsOf } from '../pages/kit/types';
 import type { PageSpec, Panel } from '../pages/kit/types';
+import { defaultWindow } from '../pages/kit/window';
 import { pathParams } from '../pages/kit/write';
 import { connectGateway } from './gateway';
 import type { Seed } from './gateway';
@@ -153,7 +154,11 @@ export async function expectPanel(
         return;
       }
       await settled(scope);
-      const state = within(scope).queryAllByRole('table').length + within(scope).queryAllByRole('alert').length;
+      // A reply is a table, a document of fields (`dd`), or the failure in words.
+      const state =
+        within(scope).queryAllByRole('table').length +
+        within(scope).queryAllByRole('definition').length +
+        within(scope).queryAllByRole('alert').length;
       expect(state).toBeGreaterThan(0);
       if (panel.create !== undefined) {
         const shown = offered(panel.create, can, licensed);
@@ -179,6 +184,22 @@ export async function expectPanel(
       return;
     }
     case 'integration_form':
+      return;
+    case 'report': {
+      if (pathParams(panel.path).length > 0) {
+        expect(button('load').length).toBeGreaterThan(0);
+        return;
+      }
+      await settled(scope);
+      const state =
+        within(scope).queryAllByRole('table').length +
+        within(scope).queryAllByRole('definition').length +
+        within(scope).queryAllByRole('alert').length;
+      expect(state).toBeGreaterThan(0);
+      return;
+    }
+    case 'widget':
+      expect(within(scope).getAllByRole('group', { name: say(`widgets.${panel.name}`) }).length).toBeGreaterThan(0);
       return;
     case 'upload':
       expect(within(scope).queryAllByLabelText(say(`uploads.${panel.path.split('/').pop() ?? ''}`)).length > 0).toBe(
@@ -287,10 +308,18 @@ export function definePageCases(id: string, open: 'session' | 'public' = 'sessio
     // The server refuses the same read whatever the console shows.
     const probe = Object.values(spec)
       .flatMap((item) => panelsOf(item))
-      .find((panel) => (panel.kind === 'list' || panel.kind === 'setting') && pathParams(panel.path).length === 0);
-    if (probe !== undefined && (probe.kind === 'list' || probe.kind === 'setting')) {
+      .find(
+        (panel) =>
+          (panel.kind === 'list' || panel.kind === 'setting' || panel.kind === 'report') &&
+          pathParams(panel.path).length === 0,
+      );
+    if (probe !== undefined && (probe.kind === 'list' || probe.kind === 'setting' || probe.kind === 'report')) {
       runtime.fetch = live;
-      const refused = await request('GET', probe.path.split('?')[0] ?? probe.path).catch((error: unknown) => error);
+      // A read over a window is checked after its window is, so the probe names the default one.
+      const span = probe.kind === 'setting' || probe.window === undefined ? {} : defaultWindow(probe.window);
+      const refused = await request('GET', withWindow(probe.path.split('?')[0] ?? probe.path, span)).catch(
+        (error: unknown) => error,
+      );
       expect((refused as { status?: number }).status).toBe(403);
     }
   });
@@ -362,4 +391,9 @@ export function definePageCases(id: string, open: 'session' | 'public' = 'sessio
     const blocking = result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical');
     expect(blocking.map((v) => v.id)).toEqual([]);
   });
+}
+
+function withWindow(path: string, span: Readonly<Record<string, string>>): string {
+  const query = new URLSearchParams(span).toString();
+  return query === '' ? path : `${path}?${query}`;
 }
