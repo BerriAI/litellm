@@ -16,7 +16,9 @@ use litellm_util::secret::SecretValue;
 use ulid::Ulid;
 use url::Url;
 
-use super::support::{REDIRECT, Rig, Teams, rig, scopes_of, shared_keys};
+use litellm_app::oauth::authorize::AuthorizeService;
+
+use super::support::{REDIRECT, Resources, Rig, Teams, rig, scopes_of, shared_keys};
 
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
@@ -834,4 +836,46 @@ fn introspection_of_every_user_needs_the_platform_credential_read() {
         Role::Member,
         RoleScope::Org(litellm_domain::ids::OrgId::new(Ulid::new()))
     )));
+}
+
+#[tokio::test]
+async fn a_signed_in_user_of_another_organization_cannot_tell_a_private_name_from_an_unused_one() {
+    let rig = rig();
+    let client = register(&rig).await;
+    let outsider = AuthorizeService::new(
+        std::sync::Arc::clone(&rig.registration),
+        rig.flows.clone(),
+        Teams(Vec::new()),
+        rig.upstream.clone(),
+        Resources,
+        shared_keys(),
+        std::sync::Arc::new(litellm_app::OsSecretRng),
+        std::sync::Arc::new(rig.clock.clone()),
+        std::sync::Arc::clone(&rig.cfg),
+    );
+    let ask = |name: &str| AuthorizeRequest {
+        route: RouteScope::Server(name.to_owned()),
+        ..request(&client)
+    };
+    let user = UserId::new(Ulid::new());
+    let refused = |outcome: Result<AuthorizeStep, AuthorizeFailure>| match outcome {
+        Err(AuthorizeFailure::Redirect(to)) => to,
+        _ => panic!("the authorization was not refused with a redirect"),
+    };
+
+    // A member of the organization that owns `ops` is served.
+    assert!(matches!(
+        rig.authorize.start(ask("ops"), Some(user)).await,
+        Ok(AuthorizeStep::Flow { .. })
+    ));
+    // Anyone else is told the same thing for `ops` as for a name nobody uses.
+    let private = refused(outsider.start(ask("ops"), Some(user)).await);
+    let unused = refused(outsider.start(ask("nobody-uses-this"), Some(user)).await);
+    assert!(private.contains("invalid_target"), "{private}");
+    assert_eq!(private, unused);
+    // The platform's resources stay open to them.
+    assert!(matches!(
+        outsider.start(ask("files"), Some(user)).await,
+        Ok(AuthorizeStep::Flow { .. })
+    ));
 }

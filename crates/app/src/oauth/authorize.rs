@@ -75,9 +75,11 @@ pub enum ResourceAuth {
 
 /// Which resources exist: an authorization is only for a route the gateway serves.
 pub trait ResourceDirectory: Send + Sync {
-    /// Whether `scope` is served to someone: a signed in user may name any resource that exists,
-    /// and what the user may do with it is decided per user later.
-    fn exists(&self, scope: &RouteScope) -> bool;
+    /// Whether `scope` is served to a signed in user who is a member of `teams`: a platform
+    /// resource, or one of an organization one of the teams belongs to. A resource the user cannot
+    /// see answers like a name nobody uses, so a user of another organization learns nothing about
+    /// the names of an organization's private resources.
+    fn exists(&self, scope: &RouteScope, teams: &[TeamId]) -> bool;
 
     /// Whether `scope` may be shown to an anonymous caller. A resource of an organization is not:
     /// answering differently for its name would tell anyone that the name is in use.
@@ -458,7 +460,15 @@ where
         let Some(user) = user else {
             return Ok(AuthorizeStep::NeedsLogin);
         };
-        self.require_served(&route).map_err(&fail)?;
+        let teams: Vec<TeamId> = self
+            .teams
+            .teams(user)
+            .await
+            .map_err(&fail)?
+            .into_iter()
+            .map(|team| team.id)
+            .collect();
+        self.require_served(&route, &teams).map_err(&fail)?;
         let (route_kind, name) = route_parts(&route);
         let record = FlowRecord {
             grant_kind: kind.name().to_owned(),
@@ -518,11 +528,13 @@ where
         Ok(route)
     }
 
-    /// Refuses a route no resource serves. Only a signed in user is told: an anonymous caller is
-    /// sent to the login for any name, in use or not, so the answer does not tell whether the name
-    /// of an organization's resource is taken. The check is made when the user comes back signed in.
-    fn require_served(&self, route: &RouteScope) -> Result<(), OAuthError> {
-        if self.resources.exists(route) {
+    /// Refuses a route no resource serves to this user. Only a signed in user is told: an
+    /// anonymous caller is sent to the login for any name, in use or not, and a signed in user is
+    /// refused the same way for a resource of another organization as for a name nobody uses, so
+    /// the answer does not tell whether the name of an organization's resource is taken. The check
+    /// is made when the user comes back signed in.
+    fn require_served(&self, route: &RouteScope, teams: &[TeamId]) -> Result<(), OAuthError> {
+        if self.resources.exists(route, teams) {
             Ok(())
         } else {
             Err(OAuthError::new(
