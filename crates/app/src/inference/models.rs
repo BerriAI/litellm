@@ -291,13 +291,15 @@ fn catalog_entry<'a>(
     deployment: &DeploymentRow,
     captured: Option<&str>,
 ) -> Option<&'a CatalogEntry> {
-    snapshot.catalog.as_deref().and_then(|catalog| {
-        lookup(
-            catalog,
-            &deployment.provider,
-            &upstream_model_of(deployment, captured),
-        )
-    })
+    snapshot
+        .catalog_for(deployment.owner_org)
+        .and_then(|catalog| {
+            lookup(
+                catalog,
+                &deployment.provider,
+                &upstream_model_of(deployment, captured),
+            )
+        })
 }
 
 fn per_mtok(entry: &CatalogEntry, meter: Meter) -> Option<Decimal> {
@@ -351,9 +353,13 @@ fn servable(
     model: &str,
 ) -> bool {
     policy.unknown_model_policy == UnknownModelPolicy::AllowUnpriced
-        || deployments
-            .iter()
-            .any(|deployment| prices_capture(snapshot.catalog.as_deref(), deployment, model))
+        || deployments.iter().any(|deployment| {
+            prices_capture(
+                snapshot.catalog_for(deployment.owner_org),
+                deployment,
+                model,
+            )
+        })
 }
 
 /// The `{capture}` of `template` that yields `upstream`; `None` when it does not fit or the
@@ -415,7 +421,11 @@ fn expand_wildcard(
                 .flatten()
                 .filter(|model| {
                     policy.unknown_model_policy == UnknownModelPolicy::AllowUnpriced
-                        || prices_capture(view.snapshot.catalog.as_deref(), deployment, model)
+                        || prices_capture(
+                            view.snapshot.catalog_for(deployment.owner_org),
+                            deployment,
+                            model,
+                        )
                 })
                 .cloned();
             listed

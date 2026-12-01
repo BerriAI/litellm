@@ -189,7 +189,7 @@ impl SpecCostBound {
         }
         let entry = self
             .prices
-            .model(price, &self.id(), &model_of(d))
+            .model_for(price, d.row, &self.id(), &model_of(d))
             .ok_or(fail("cost", "price_missing"))?;
         let prices = &entry.lowered.prices;
         let usage = match service {
@@ -646,7 +646,7 @@ impl CostBoundProvider for SpecCostBound {
         let cb = &self.spec.spec().cost_bound;
         let entry = self
             .prices
-            .model(price, &self.id(), &model_of(d))
+            .model_for(price, d.row, &self.id(), &model_of(d))
             .ok_or(fail("cost", "price_missing"))?;
         let caps = &entry.capabilities;
         let output = self.output(cb, req, caps)?;

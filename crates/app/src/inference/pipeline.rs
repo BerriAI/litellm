@@ -1006,7 +1006,13 @@ pub(crate) fn check_wildcard(
     }
     let priced = group_deployments(snapshot, p, row.id)
         .iter()
-        .any(|deployment| prices_capture(snapshot.catalog.as_deref(), deployment, captured));
+        .any(|deployment| {
+            prices_capture(
+                snapshot.catalog_for(deployment.owner_org),
+                deployment,
+                captured,
+            )
+        });
     if priced {
         Ok(())
     } else {

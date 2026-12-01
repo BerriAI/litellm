@@ -57,6 +57,34 @@ impl PriceLookup for SnapshotPrices {
             .cloned()
             .map(Arc::new)
     }
+
+    fn model_for(
+        &self,
+        version: &PriceVersion,
+        row: &DeploymentRow,
+        provider: &ProviderId,
+        model: &str,
+    ) -> Option<Arc<CatalogEntry>> {
+        let snapshot = self.snapshot.load();
+        let active = snapshot.global.active_catalog.as_ref()?;
+        if active.id != version.catalog {
+            return None;
+        }
+        let entry = lookup(
+            snapshot.catalog_for(row.owner_org)?,
+            provider.0.as_str(),
+            model,
+        )?;
+        let adjustment = snapshot.cost_adjustments.resolve(
+            &row.provider,
+            Some(row.model_group_id),
+            jiff::Timestamp::now(),
+        );
+        Some(Arc::new(match adjustment {
+            Some(markup) => entry.clone().with_markup(markup),
+            None => entry.clone(),
+        }))
+    }
 }
 
 /// Whether the catalog prices `captured` as served by `deployment`, the one test behind

@@ -135,7 +135,7 @@ pub fn settle_item_for_end(
         event,
         usage_detail: detail,
         cost,
-        evidence: None,
+        evidence: priced_under_adjustment(None, pricing, basis != SettlementBasis::ProvenZero),
         meta: EventMeta::default(),
         free_quota: None,
     })
@@ -164,7 +164,7 @@ pub fn settle_item_for_job(
         event,
         usage_detail: detail,
         cost,
-        evidence,
+        evidence: priced_under_adjustment(evidence, pricing, basis != SettlementBasis::ProvenZero),
         meta: EventMeta::default(),
         free_quota: None,
     })
@@ -265,7 +265,7 @@ pub fn settle_item_partial_usage(
         },
         usage_detail: detail,
         cost,
-        evidence: Some(evidence),
+        evidence: priced_under_adjustment(Some(evidence), pricing, true),
         meta: EventMeta::default(),
         free_quota: None,
     })
@@ -430,6 +430,32 @@ fn price(detail: &UsageDetail, pricing: &Pricing<'_>) -> Result<CostBreakdown, B
     };
     apply(pricing.prices, pricing.adjustments, usage, &pricing.ctx)
         .map_err(|_| BillingError::InvalidBatch("the usage cannot be priced"))
+}
+
+/// `evidence` of a settlement, with the cost adjustment its price carries (§8.8) recorded under
+/// `cost_adjustment`: which adjustment row priced it and its margin and discount, so the amount
+/// can be explained and recomputed. A settlement at zero (`priced` false) or under no
+/// adjustment keeps `evidence` as it is.
+fn priced_under_adjustment(
+    evidence: Option<serde_json::Value>,
+    pricing: &Pricing<'_>,
+    priced: bool,
+) -> Option<serde_json::Value> {
+    let Some(markup) = pricing.adjustments.markup().filter(|_| priced) else {
+        return evidence;
+    };
+    let applied = serde_json::json!({
+        "id": markup.id,
+        "margin": markup.margin.to_string(),
+        "discount": markup.discount.to_string(),
+    });
+    let mut evidence = match evidence {
+        Some(serde_json::Value::Object(fields)) => fields,
+        Some(other) => serde_json::Map::from_iter([("evidence".to_owned(), other)]),
+        None => serde_json::Map::new(),
+    };
+    evidence.insert("cost_adjustment".to_owned(), applied);
+    Some(serde_json::Value::Object(evidence))
 }
 
 /// A zero cost under the pricing's version (a proven-zero settlement).

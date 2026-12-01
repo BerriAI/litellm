@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cost::backfill::ModelPrices;
 use crate::cost::lower::{LoweredEntry, lower_entry};
+use crate::cost::price::Markup;
 
 /// Upper bound of a decompressed catalog document.
 pub const MAX_CATALOG_BYTES: usize = 64 * 1024 * 1024;
@@ -31,6 +32,14 @@ pub struct Capabilities {
 pub struct CatalogEntry {
     pub lowered: LoweredEntry,
     pub capabilities: Capabilities,
+}
+
+impl CatalogEntry {
+    /// The entry whose every rate carries the cost adjustment `markup` (§8.8).
+    pub fn with_markup(mut self, markup: Markup) -> CatalogEntry {
+        self.lowered.adjustments = self.lowered.adjustments.with_markup(markup);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

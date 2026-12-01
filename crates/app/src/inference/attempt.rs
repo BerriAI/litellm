@@ -1134,14 +1134,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         deployment: &DeploymentRow,
         captured: Option<&str>,
     ) -> OwnedPricing {
-        let entry = f.snapshot.catalog.as_deref().and_then(|catalog| {
-            lookup(
-                catalog,
-                &deployment.provider,
-                &upstream_model_of(deployment, captured),
-            )
-        });
-        OwnedPricing::new(entry, event_at, f.price)
+        let entry = f.snapshot.priced_entry(
+            deployment,
+            &upstream_model_of(deployment, captured),
+            event_at,
+        );
+        OwnedPricing::new(entry.as_ref(), event_at, f.price)
     }
 
     /// Steps 7–10 of a completed call: the plugin checks, the settlement (whose commit is what

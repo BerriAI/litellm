@@ -579,6 +579,20 @@ pub trait PriceLookup: Send + Sync {
         provider: &ProviderId,
         model: &str,
     ) -> Option<Arc<CatalogEntry>>;
+
+    /// [`model`](PriceLookup::model) for a call of the deployment `row`: an organization's private
+    /// deployment is priced under that organization's own price overrides and every deployment
+    /// under the cost adjustment that applies to it (§8.8). The default knows neither, which only
+    /// a lookup without organization or adjustment data may keep.
+    fn model_for(
+        &self,
+        version: &PriceVersion,
+        _row: &DeploymentRow,
+        provider: &ProviderId,
+        model: &str,
+    ) -> Option<Arc<CatalogEntry>> {
+        self.model(version, provider, model)
+    }
 }
 
 pub type ProviderFuture<'a, T> = BoxFuture<'a, Result<T, UpstreamError>>;
