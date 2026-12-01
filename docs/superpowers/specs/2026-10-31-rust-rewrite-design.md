@@ -6770,6 +6770,8 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 
 **可见范围**：platform 角色可见全部；`org_admin` 可见本组织；`team_admin` 可见本团队；`member` 只能看到 `user_id` 等于自己，或 `key_id` 属于自己的记录；认证失败的记录（没有租户）只有 platform 角色可见。
 
+**实现期回写（P10，reqlogs 跟进）** **[设计方决定]**：（1）流式响应的记录等流结算结束后才成文：流的结算任务持有记录的结束持有（`EndHold`），客户端中途断开或上游中途失败的流仍带上服务组、deployment、用量和费用，结果记为 `client_cancelled` 或 `upstream_error`。（2）WebSocket 以 101 接受，记录在连接关闭时成文，状态取关闭原因对应的值：客户端先关闭为 101 成功，客户端异常断开为 `client_cancelled`，帧过大 413，上游先结束 502，达到会话限额 429，客户端帧被拒 400，网关关停 503，其余失败取该错误本身的状态。（3）passthrough 的家族为 `passthrough`、`passthrough_socket`、`passthrough_provider`，A2A 为 `a2a`，MCP 为 `mcp`，都不记为 `other`。（4）`GET /analytics/prompt-caching` 返回按 UTC 日的缓存读、缓存写与未缓存输入 token（`request_logs.usage_summary`，按 `sample_weight` 加权），窗口与 leaky-keys 同为 31 天。（5）正文只保存护栏阶段放行的版本：请求取 `pre_call` 之后的内容，响应取 `post_call` 之后的内容；被护栏掩码时记录 `mask` 并只保存该版本，被拦截的请求或响应不保存。
+
 #### 8.26.6 健康历史与部署告警
 
 - `deployment_health_checks`（按月分区，默认保留 90 天）：`check_id`、`deployment_id`、`model_group_id`、`checked_at`、`source`（`probe`，来自 §8.3 主动探活；`manual`；`circuit`，记录熔断器状态迁移）、`status`、`latency_ms`、`error_class`、`error_message`（脱敏）、`checked_by`、`instance_id`。对等旧 `LiteLLM_HealthCheckTable` 与 `/health/history`、`/health/latest`。
