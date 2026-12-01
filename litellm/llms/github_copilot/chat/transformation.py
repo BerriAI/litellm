@@ -1,6 +1,5 @@
 import json
 import os
-import re
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # spread dict loses the role literal without a cast
@@ -11,7 +10,7 @@ from pydantic import TypeAdapter
 from litellm.exceptions import AuthenticationError
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
-    drop_matching_pattern_values,
+    drop_non_python_regex_patterns,
     tool_with_sanitized_parameters,
 )
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
@@ -34,11 +33,6 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding
 
 _DECODED_JSON: Final = TypeAdapter(object)
-_UNICODE_PROPERTY_ESCAPE: Final = re.compile(r"(?:^|[^\\])(?:\\\\)*\\p\{[^{}]+\}")
-
-
-def _drop_copilot_chat_patterns(schema: Mapping[str, object]) -> Mapping[str, object]:
-    return drop_matching_pattern_values(schema, lambda pattern: _UNICODE_PROPERTY_ESCAPE.search(pattern) is not None)
 
 
 class GithubCopilotConfig(OpenAIConfig):
@@ -119,7 +113,7 @@ class GithubCopilotConfig(OpenAIConfig):
         if litellm_params.get("custom_llm_provider") != "github_copilot" or tools is None:
             return optional_params
         sanitized: Final = [
-            tool_with_sanitized_parameters(tool_map, _drop_copilot_chat_patterns)
+            tool_with_sanitized_parameters(tool_map, drop_non_python_regex_patterns)
             if (tool_map := as_str_mapping(tool)) is not None
             else tool
             for tool in tools

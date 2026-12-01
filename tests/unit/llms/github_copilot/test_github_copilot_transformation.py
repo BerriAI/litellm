@@ -17,18 +17,24 @@ from litellm.llms.github_copilot.common_utils import (
 )
 
 
-def test_copilot_chat_only_drops_unicode_property_escapes_from_pattern_values() -> None:
+def test_copilot_chat_drops_uncompilable_patterns_from_values_and_property_keys() -> None:
     unicode_pattern: Final = r"^\p{Cc}+$"
     preserved_properties: Final = {
         "slug": {"type": "string", "pattern": r"^(?!__)[a-z]+$"},
         "ascii": {"type": "string", "pattern": r"^[a-z]+$"},
         "literal": {"type": "string", "pattern": r"^\\p{Cc}$"},
-        "code_point": {"type": "string", "pattern": r"\u{1F600}"},
+        "common_escapes": {"type": "string", "pattern": r"^\w+\s\d+$"},
     }
+    rejected_properties: Final = {
+        "code_point": {"type": "string", "pattern": r"\u{1F600}"},
+        "uppercase_property": {"type": "string", "pattern": r"^\P{Cc}+$"},
+        "short_property": {"type": "string", "pattern": r"^\pL+$"},
+    }
+    preserved_keys: Final = {r"^[a-z]+$": {"type": "integer"}}
     parameters: Final = {
         "type": "object",
         "additionalProperties": False,
-        "patternProperties": {unicode_pattern: {"type": "string"}},
+        "patternProperties": {**preserved_keys, unicode_pattern: {"type": "string"}},
         "required": ["names"],
     }
     names: Final = {"type": "array", "default": [{"pattern": unicode_pattern}]}
@@ -41,6 +47,7 @@ def test_copilot_chat_only_drops_unicode_property_escapes_from_pattern_values() 
                 **parameters,
                 "properties": {
                     **preserved_properties,
+                    **rejected_properties,
                     "names": {**names, "items": {"type": "string", "pattern": unicode_pattern}},
                 },
             },
@@ -61,7 +68,13 @@ def test_copilot_chat_only_drops_unicode_property_escapes_from_pattern_values() 
                 **function,
                 "parameters": {
                     **parameters,
-                    "properties": {**preserved_properties, "names": {**names, "items": {"type": "string"}}},
+                    "additionalProperties": {"type": "string"},
+                    "patternProperties": preserved_keys,
+                    "properties": {
+                        **preserved_properties,
+                        **{name: {"type": "string"} for name in rejected_properties},
+                        "names": {**names, "items": {"type": "string"}},
+                    },
                 },
             },
         }

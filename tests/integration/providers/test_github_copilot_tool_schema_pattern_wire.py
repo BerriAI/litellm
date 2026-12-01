@@ -18,6 +18,15 @@ _MODEL: Final = "github_copilot/gpt-4.1"
 _RESPONSES_MODEL: Final = "github_copilot/gpt-5.4-nano"
 _PATTERN: Final = r'^(?!__.*__$)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}"\\./[\]]{1,200}$'
 _LOOKAHEAD: Final = r"^(?!__)[a-z]+$"
+_NON_PYTHON_PATTERNS: Final = (_PATTERN, r"^\P{Cc}+$", r"^\pL+$", r"\u{1F600}")
+_REJECTED_KEY: Final = r"^\p{Cc}+$"
+_COMPATIBLE_KEY: Final = r"^[a-z]+$"
+_MATCHED_VALUE: Final = {"type": "string"}
+_SANITIZED_NAME_OBJECT: Final = {
+    "type": "object",
+    "patternProperties": {_COMPATIBLE_KEY: {"type": "integer"}},
+    "additionalProperties": _MATCHED_VALUE,
+}
 
 
 class _Parameters(TypedDict):
@@ -92,8 +101,10 @@ def _copilot_chat(request: Request) -> Reply:
     assert request.target == "/chat/completions"
     chat: Final = _CHAT_REQUEST.validate_json(request.body)
     tools: Final = chat["tools"]
-    pattern: Final = tools[0]["function"]["parameters"]["properties"]["name"].get("pattern")
-    if isinstance(pattern, str) and r"\p{" in pattern:
+    name_schema: Final = tools[0]["function"]["parameters"]["properties"]["name"]
+    keys: Final = name_schema.get("patternProperties")
+    pattern: Final = _REJECTED_KEY if isinstance(keys, dict) and _REJECTED_KEY in keys else name_schema.get("pattern")
+    if pattern in (*_NON_PYTHON_PATTERNS, _REJECTED_KEY):
         return Reply(
             status=400,
             body=json.dumps(
@@ -105,7 +116,7 @@ def _copilot_chat(request: Request) -> Reply:
                 }
             ).encode(),
         )
-    assert tools == [_artifact({"type": "string"})]
+    assert tools == [_artifact(_SANITIZED_NAME_OBJECT if name_schema.get("type") == "object" else {"type": "string"})]
     completion_id: Final = f"chatcmpl-{uuid4().hex}"
     if chat.get("stream"):
         chunks: Final = tuple(
@@ -167,15 +178,39 @@ def copilot_chat(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
             yield proxy
 
 
-def test_copilot_chat_keeps_artifact_tool_after_relaxing_unicode_pattern(copilot_chat: Gateway) -> None:
+@pytest.mark.parametrize(
+    "pattern", _NON_PYTHON_PATTERNS, ids=("artifact", "uppercase-property", "short-property", "code-point")
+)
+def test_copilot_chat_keeps_artifact_tool_after_relaxing_unicode_pattern(copilot_chat: Gateway, pattern: str) -> None:
     response: Final = copilot_chat.request(
         "POST",
         "/v1/chat/completions",
         {
             "model": _MODEL,
             "messages": [{"role": "user", "content": "Say hello"}],
-            "tools": [_artifact({"type": "string", "pattern": _PATTERN})],
+            "tools": [_artifact({"type": "string", "pattern": pattern})],
             "num_retries": 0,
+        },
+    )
+    assert response.status_code == 200, response.text
+
+
+def test_copilot_chat_keeps_compatible_pattern_property_and_value_schema(copilot_chat: Gateway) -> None:
+    response: Final = copilot_chat.request(
+        "POST",
+        "/v1/chat/completions",
+        {
+            "model": _MODEL,
+            "messages": [{"role": "user", "content": "Say hello"}],
+            "tools": [
+                _artifact(
+                    {
+                        "type": "object",
+                        "patternProperties": {_REJECTED_KEY: _MATCHED_VALUE, _COMPATIBLE_KEY: {"type": "integer"}},
+                        "additionalProperties": False,
+                    }
+                )
+            ],
         },
     )
     assert response.status_code == 200, response.text
