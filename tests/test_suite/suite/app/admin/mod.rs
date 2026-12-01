@@ -3,6 +3,7 @@
 mod budget_scope;
 mod cache_admin;
 mod health_admin;
+mod provider_connections;
 mod idempotency;
 mod invitation_accept;
 mod scope;
