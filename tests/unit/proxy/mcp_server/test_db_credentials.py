@@ -939,17 +939,16 @@ async def test_concurrent_refusals_preserve_each_missing_permission(
 async def _drop_grant_generation(prisma: SimpleNamespace) -> None:
     grant: Final = await _saved_grant(prisma)
     legacy: Final = {key: value for key, value in grant.items() if key not in ("grant_id", "connected_at")}
+    encoded: Final = encrypt_value_helper(json.dumps(legacy))
     await prisma.db.litellm_mcpusercredentials.upsert(
         where={"user_id_server_id": {"user_id": "alice", "server_id": "srv-1"}},
         data={
-            "create": {
-                "user_id": "alice",
-                "server_id": "srv-1",
-                "credential_b64": encrypt_value_helper(json.dumps(legacy)),
-            },
-            "update": {},
+            "create": {"user_id": "alice", "server_id": "srv-1", "credential_b64": encoded},
+            "update": {"credential_b64": encoded},
         },
     )
+    saved: Final = await _saved_grant(prisma)
+    assert "grant_id" not in saved and "connected_at" not in saved
 
 
 @pytest.mark.asyncio
