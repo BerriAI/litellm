@@ -360,6 +360,14 @@ def _slot_texts(text_slots: Sequence[_TextSlot]) -> tuple[str, ...]:
     return tuple(slot.text for slot in text_slots)
 
 
+def generate_content_request_text_slots(data: Mapping[str, object]) -> tuple[_TextSlot, ...]:
+    return _request_text_slots(data, _FULL_PART_SCOPE)
+
+
+def rewrite_generate_content_text(slots: Sequence[_TextSlot], texts: Sequence[str], guardrail_name: str | None) -> None:
+    _write_back_texts(slots, texts, guardrail_name)
+
+
 def _camel_or_snake(container: object, camel_case: str, snake_case: str) -> object | None:
     camel_value: Final = _field(container, camel_case)
     return camel_value if camel_value is not None else _field(container, snake_case)
@@ -818,6 +826,33 @@ def _data_payload(line: str) -> str | None:
 def _starts_a_line_for_wider_readers(line: str) -> bool:
     """Whether ``str.splitlines``, which also breaks on U+2028 and the like, reads a ``data`` line inside it."""
     return any(piece.lstrip().startswith("data") for piece in line.splitlines()[1:])
+
+
+def generate_content_stream_text(chunks: Sequence[object]) -> str | None:
+    if not all(isinstance(chunk, (bytes, str)) for chunk in chunks):
+        return None
+    try:
+        wire: Final = b"".join(
+            chunk.encode() if isinstance(chunk, str) else chunk for chunk in chunks if isinstance(chunk, (bytes, str))
+        ).decode()
+    except UnicodeError:
+        return None
+    lines: Final = split_sse_lines(wire.removeprefix("\ufeff"))
+    data_lines: Final = tuple(line for line in lines if line.startswith("data:"))
+    if not data_lines or any(
+        _starts_a_line_for_wider_readers(line) or (line and not line.startswith(("data:", *_SSE_FIELD_PREFIXES)))
+        for line in lines
+    ):
+        return None
+    payloads: Final = tuple(_parse_json_dict_or_none(line[5:].strip()) for line in data_lines)
+    if any(payload is None for payload in payloads):
+        return None
+    responses: Final = tuple(payload for payload in payloads if payload is not None)
+    slots: Final = tuple(chain.from_iterable(_response_part_slots(payload) for payload in responses))
+    calls: Final = _function_call_groups(
+        tuple(chain.from_iterable(_function_calls_in_response(payload) for payload in responses))
+    )
+    return "\n".join(text for text in (_joined_stream_text(slots), *map(_group_arguments_text, calls)) if text)
 
 
 def _sse_line_function_calls(index: int, line: str) -> _StreamedCalls | None:
