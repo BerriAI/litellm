@@ -60,14 +60,27 @@ impl ResourceDirectory for Directory {
     fn exists(&self, scope: &RouteScope) -> bool {
         match scope {
             RouteScope::Aggregate => true,
-            RouteScope::Server(name) => ["files", "relay", "upstream"].contains(&name.as_str()),
-            RouteScope::Proxy | RouteScope::Toolset(_) => false,
+            RouteScope::Server(name) => {
+                ["files", "relay", "upstream", "private-relay"].contains(&name.as_str())
+            }
+            RouteScope::Toolset(name) => ["reports", "secret"].contains(&name.as_str()),
+            RouteScope::Proxy => false,
+        }
+    }
+
+    fn public(&self, scope: &RouteScope) -> bool {
+        match scope {
+            RouteScope::Server(name) => name != "private-relay" && self.exists(scope),
+            RouteScope::Toolset(name) => name != "secret" && self.exists(scope),
+            _ => self.exists(scope),
         }
     }
 
     fn auth(&self, scope: &RouteScope) -> ResourceAuth {
         match scope {
-            RouteScope::Server(name) if name == "relay" => ResourceAuth::Relay,
+            RouteScope::Server(name) if name == "relay" || name == "private-relay" => {
+                ResourceAuth::Relay
+            }
             RouteScope::Server(name) if name == "upstream" => ResourceAuth::Passthrough {
                 metadata: Url::parse(UPSTREAM_DOC).unwrap(),
                 org: None,
@@ -260,6 +273,7 @@ struct Reply {
     status: StatusCode,
     headers: HeaderMap,
     body: Value,
+    raw: Bytes,
 }
 
 async fn call(
@@ -296,6 +310,7 @@ async fn call(
         status,
         headers,
         body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        raw: bytes,
     }
 }
 
@@ -630,6 +645,64 @@ async fn protected_resource_metadata_per_route_shape() {
             .status,
         StatusCode::NOT_FOUND
     );
+}
+
+/// What an anonymous caller is told about a name: status, the headers that vary with the answer
+/// and every byte of the body.
+fn answer(reply: &Reply) -> (StatusCode, Option<String>, Bytes) {
+    let cache = reply
+        .headers
+        .get(CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    (reply.status, cache, reply.raw.clone())
+}
+
+#[tokio::test]
+async fn anonymous_metadata_does_not_tell_an_organization_name_from_an_unused_one() {
+    let (app, _) = app_for(BASE, 100, &[]);
+    for template in [
+        "/.well-known/oauth-protected-resource/{}/mcp",
+        "/.well-known/oauth-protected-resource/mcp/{}",
+        "/.well-known/oauth-authorization-server/{}",
+    ] {
+        let private = get(&app, &template.replace("{}", "private-relay")).await;
+        let missing = get(&app, &template.replace("{}", "no-such-server")).await;
+        assert!(private.status.is_client_error(), "{template}");
+        assert_eq!(answer(&private), answer(&missing), "{template}");
+    }
+    // The toolset form answers the same way for a toolset only an organization could own.
+    let private = get(
+        &app,
+        "/.well-known/oauth-protected-resource/toolset/secret/mcp",
+    )
+    .await;
+    let missing = get(
+        &app,
+        "/.well-known/oauth-protected-resource/toolset/nope/mcp",
+    )
+    .await;
+    assert_eq!(answer(&private), answer(&missing));
+    // A public relay server is still described.
+    assert!(
+        get(&app, "/.well-known/oauth-protected-resource/relay/mcp")
+            .await
+            .status
+            .is_success()
+    );
+}
+
+#[tokio::test]
+async fn toolsets_are_served_as_gateway_protected_resources() {
+    let (app, _) = app_for(BASE, 100, &[]);
+    let doc = get(
+        &app,
+        "/.well-known/oauth-protected-resource/toolset/reports/mcp",
+    )
+    .await;
+    assert!(doc.status.is_success());
+    assert_eq!(doc.body["resource"], format!("{BASE}/toolset/reports/mcp"));
+    assert_eq!(doc.body["authorization_servers"], json!([BASE]));
 }
 
 #[tokio::test]
