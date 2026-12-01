@@ -305,7 +305,7 @@ def _backend_cost_entry(
     return _MODEL_INFO_ADAPTER.validate_python(_without_overridden_schedule(entry)) if isinstance(entry, dict) else None
 
 
-def _without_overridden_schedule(entry: dict[str, object]) -> Mapping[str, object]:
+def _without_overridden_schedule(entry: Mapping[str, object]) -> Mapping[str, object]:
     """``entry`` as it prices now, its schedule keeping only the changes ``priced_now`` applies: a price
     ``register_model`` wrote stays unless it registered the schedule too."""
     priced: Final = priced_now(entry)
