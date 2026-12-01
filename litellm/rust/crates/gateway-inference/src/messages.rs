@@ -103,9 +103,9 @@ impl<'a, H: Host> MessagesAttempt<'a, H> {
         let gateway = &*call.gateway;
         let (body, cache_options) = crate::caching::prepare(&call.identity, body)?;
         let route = gateway.messages.clone();
-        let route = match &gateway.cache {
+        let route = match gateway.cache.as_ref().filter(|cache| cache.takes(&body)) {
             Some(cache) => route.with_cache(litellm_cache_response::ScopedCache::new(
-                cache.clone(),
+                cache.service.clone(),
                 cache_options.scope,
             )),
             None => route,

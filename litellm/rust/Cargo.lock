@@ -3785,6 +3785,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-cache-redis"
+version = "0.1.0"
+dependencies = [
+ "litellm-cache",
+ "litellm-cache-response",
+ "litellm-redis-client",
+ "litellm-redis-testing",
+ "litellm-redis-types",
+ "rstest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "litellm-cache-response"
 version = "0.1.0"
 dependencies = [
@@ -4239,6 +4253,8 @@ dependencies = [
  "litellm-auth",
  "litellm-auth-aws",
  "litellm-auth-store",
+ "litellm-cache-redis",
+ "litellm-cache-response",
  "litellm-call-scope",
  "litellm-callbacks",
  "litellm-callbacks-budgets",

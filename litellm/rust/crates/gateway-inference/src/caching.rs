@@ -1,6 +1,6 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use litellm_cache_response::{CacheOptions, CachePolicy, CacheScope};
+use litellm_cache_response::{CacheOptions, CachePolicy, CacheScope, ResponseCacheService};
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{Caller, Credential, Rows, StoredKey, Token};
 use serde::Deserialize;
@@ -21,6 +21,27 @@ struct Controls {
 }
 
 type Prepared = (Map<String, Value>, CacheOptions);
+
+/// The response cache a gateway serves calls from, and the most `messages` a call it looks up or
+/// stores may send, as `Cache.max_messages` limits it. `None` is no limit.
+#[derive(Clone)]
+pub struct ResponseCaching {
+    pub service: Arc<dyn ResponseCacheService>,
+    pub max_messages: Option<i64>,
+}
+
+impl ResponseCaching {
+    /// Whether a call with `body` is looked up and stored. A body whose `messages` is not a list
+    /// counts none, as `_request_message_count` counts it.
+    pub(crate) fn takes(&self, body: &Map<String, Value>) -> bool {
+        let sent = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        self.max_messages
+            .is_none_or(|limit| i64::try_from(sent).is_ok_and(|sent| sent <= limit))
+    }
+}
 
 /// Whose answers a cached answer may be served to. A key is named by the hash its row is stored
 /// under, so every credential that stands for one key shares its answers. A JWT that acts as

@@ -215,6 +215,10 @@ pub(crate) async fn inference_over(
         discounts: Discounts::new(config.litellm_settings.cost_discount_config.iter().cloned()),
         ..CostConfig::default()
     });
+    let gateway = match redis::response_caching(config, redis) {
+        Some(caching) => gateway.with_cache(caching),
+        None => gateway,
+    };
     Ok(Inference {
         gateway: Arc::new(gateway),
         key_limiter,

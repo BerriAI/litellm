@@ -1,9 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
+use litellm_cache_redis::RedisCache;
+use litellm_cache_response::{ResponseCache, ResponseCacheCodec, ResponseCacheConfig};
 use litellm_circuit_breaker::Config as BreakerConfig;
-use litellm_config::{CacheSettings, Config, Environment, RedisSettings};
+use litellm_config::{CacheMode, CacheSettings, Config, Environment, RedisSettings};
 use litellm_env::Lookup;
-use litellm_gateway_inference::RoutingCache;
+use litellm_gateway_inference::{ResponseCaching, RoutingCache};
 use litellm_http::ClientVariant;
 use litellm_python_compat::{
     flags::{lower_is_true, str_to_bool_or_truthy},
@@ -23,6 +25,11 @@ const ENVIRONMENT_PING_TIMEOUT: Duration = Duration::from_secs(2);
 /// `BaseCache`'s `default_ttl`, which `RedisCache` keeps while `litellm.default_redis_ttl` is unset.
 const ROUTER_REDIS_DEFAULT_TTL: Duration = Duration::from_secs(60);
 type Params = Resolution;
+/// The name `_is_call_type_supported_by_cache` reads for a `/v1/messages` call: the `@client`
+/// function the proxy's router calls.
+const MESSAGES_CALL_TYPE: &str = "anthropic_messages";
+/// What the native cache's keys start with, under the Redis client's namespace.
+const RESPONSE_CACHE_PREFIX: &str = "litellm";
 
 #[derive(Clone, Default)]
 pub struct RedisClients {
@@ -158,6 +165,28 @@ pub(crate) fn routing(redis: &RedisClients, environment: &Environment) -> Routin
         default_ttl: ROUTER_REDIS_DEFAULT_TTL,
     });
     RoutingCache::new(remote, router_tiers(environment))
+}
+
+/// The response cache `/v1/messages` is served from: the `cache_params` Redis, while its settings
+/// cache Messages calls without the caller opting in, as `litellm.Cache` would.
+pub(crate) fn response_caching(config: &Config, redis: &RedisClients) -> Option<ResponseCaching> {
+    let client = redis.response_cache.clone()?;
+    let settings = redis_cache_params(config)?.response_cache().ok()?;
+    let cached = settings.mode == CacheMode::DefaultOn && settings.caches(MESSAGES_CALL_TYPE);
+    cached.then(|| ResponseCaching {
+        service: Arc::new(
+            ResponseCache::new(Arc::new(RedisCache::new(
+                client,
+                ResponseCacheCodec,
+                settings.ttl,
+            )))
+            .with_config(ResponseCacheConfig {
+                namespace: RESPONSE_CACHE_PREFIX.to_owned(),
+                max_entry_bytes: usize::MAX,
+            }),
+        ),
+        max_messages: settings.max_messages,
+    })
 }
 
 fn redis_cache_params(config: &Config) -> Option<&RedisSettings> {

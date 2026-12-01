@@ -8,6 +8,7 @@ mod model;
 mod pass_through;
 mod priority;
 mod redis;
+mod response_cache;
 mod routes;
 mod settings;
 mod value;
@@ -34,6 +35,7 @@ pub use priority::{
     PriorityReservation, PriorityReservationSettings, ReservationUnit,
 };
 pub use redis::{CacheSettings, RedisSettings};
+pub use response_cache::{CacheMode, ResponseCacheSettings, Unread};
 pub use routes::{AddressList, RouteList};
 pub use settings::{
     ClickHouseStoreSettings, GeneralSettings, LiteLlmSettings, RetentionPeriod, TracingSettings,

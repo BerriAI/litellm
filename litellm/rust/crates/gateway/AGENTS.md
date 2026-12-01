@@ -135,6 +135,7 @@
 - A setting the Rust client cannot honor warns and is dropped, and only a security check it cannot enforce fails boot, per `redis-resolve/AGENTS.md`
 - Boot never waits for a configured Redis (clients connect lazily). Only the env-only coordination fallback is pinged, for 2s, and treated as absent when unreachable, as in Python
 - `/health/readiness` never touches Redis, matching the proxy
+- `redis::response_caching` serves `/v1/messages` from the response cache client, through `litellm-cache-redis`, while `litellm_config::ResponseCacheSettings` says `litellm.Cache` would cache the `anthropic_messages` call type by default: `mode` is `default_on` and `supported_call_types` less `excluded_call_types` names it. The expiry, the `max_messages` limit and the namespace are read as Python reads them. A `cache_params` value that type does not read leaves the config to Python through `checks/config.rs`, as does any cache type but `redis` and `cache: true` with no `cache_params`. The native cache keeps its own keys and entry format, scoped to the caller, so Python and the gateway do not answer from each other's entries. `tests/response_cache.rs` shows the cases
 
 ## Database
 - `db::connect` (`src/db.rs`) builds `litellm_db::Pools`, and the `litellm_repositories::Database` the repositories run their queries on, from `resolve` in `db-resolve`, which takes `general_settings` and `resources.secrets` the way `redis-resolve`'s `resolve` does. No database configured, or a token auth toggle Rust cannot mint for yet, is `None`
