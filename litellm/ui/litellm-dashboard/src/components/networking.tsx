@@ -4394,6 +4394,7 @@ export const createGuardrailCall = async (accessToken: string, guardrailData: an
       headers: {
         [globalLitellmHeaderName]: `Bearer ${accessToken}`,
         "Content-Type": "application/json",
+        Accept: "application/json",
       },
       body: JSON.stringify({
         guardrail: guardrailData,
