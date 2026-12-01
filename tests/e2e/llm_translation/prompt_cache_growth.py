@@ -47,7 +47,6 @@ class Backend:
 SKIP_REASONS: Final = MappingProxyType(
     {
         "azure-gpt-6.2-sol": "The stage Azure resource is in East US 2, where Azure does not offer gpt-6.2-sol",
-        "bedrock_mantle-gpt-6.2-sol": "Stage IAM lacks aws-marketplace:Subscribe for Mantle openai.gpt-6.2-sol",
     }
 )
 
