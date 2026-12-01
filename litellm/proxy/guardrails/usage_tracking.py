@@ -79,6 +79,12 @@ class _MetricsKey(NamedTuple):
     date: str
 
 
+class GuardrailMetricEvaluation(NamedTuple):
+    guardrail_id: str
+    action: str
+    guardrail_name: str
+
+
 _PARKED_METRICS_KEY: Final = "litellm_guardrail_metrics_buffer"
 _PARKED_METRICS_CAP: Final = 100_000
 _PARKED_METRICS_BATCH_SIZE: Final = 1_000
@@ -510,7 +516,7 @@ async def recover_parked_guardrail_metrics(redis: "RedisCache", pending: Pending
 
 def _guardrail_evaluations(
     entries: Sequence[Mapping[str, object]],
-) -> Iterator[tuple[str, str, object]]:
+) -> Iterator[tuple[GuardrailMetricEvaluation, object]]:
     ids_by_name: Final = {
         e["guardrail_name"]: e["guardrail_id"]
         for e in entries
@@ -521,7 +527,14 @@ def _guardrail_evaluations(
         guardrail_name = raw_name if isinstance(raw_name, str) else ""
         guardrail_id = entry.get("guardrail_id") or ids_by_name.get(guardrail_name) or guardrail_name
         if isinstance(guardrail_id, str) and guardrail_id:
-            yield guardrail_id, guardrail_status_to_action(entry.get("guardrail_status")), entry.get("policy_id")
+            yield (
+                GuardrailMetricEvaluation(
+                    guardrail_id,
+                    guardrail_status_to_action(entry.get("guardrail_status")),
+                    guardrail_name,
+                ),
+                entry.get("policy_id"),
+            )
 
 
 def _count_evaluation(counters: Mapping[str, int], action: str) -> Mapping[str, int]:
@@ -546,24 +559,39 @@ async def queue_unlogged_guardrail_metrics(
     start_time: datetime,
     pending: PendingRollups = _PENDING_ROLLUPS,
 ) -> None:
-    await queue_guardrail_metric_actions(guardrail_metric_actions(guardrail_information), start_time, pending)
+    await queue_guardrail_metric_evaluations(guardrail_metric_evaluations(guardrail_information), start_time, pending)
 
 
-def guardrail_metric_actions(guardrail_information: object) -> tuple[tuple[str, str], ...]:
+def guardrail_metric_evaluations(guardrail_information: object) -> tuple[GuardrailMetricEvaluation, ...]:
     if not guardrail_information:
         return ()
-    return _guardrail_metric_actions(_GUARDRAIL_ENTRIES.validate_python(guardrail_information))
+    return _guardrail_metric_evaluations(_GUARDRAIL_ENTRIES.validate_python(guardrail_information))
 
 
-async def queue_guardrail_metric_actions(
-    actions: Iterable[tuple[str, str]],
+async def queue_guardrail_metric_evaluations(
+    evaluations: Sequence[GuardrailMetricEvaluation],
     start_time: datetime,
     pending: PendingRollups = _PENDING_ROLLUPS,
     *,
-    kept_row_evaluations: Iterable[tuple[str, str]] = (),
+    kept_row_evaluations: Sequence[GuardrailMetricEvaluation] = (),
 ) -> None:
     date: Final = _date_str(start_time)
-    unlogged: Final = Counter(actions) - Counter(kept_row_evaluations)
+    canonical_pairs: Final = frozenset(
+        (entry.guardrail_name, entry.guardrail_id)
+        for entry in kept_row_evaluations
+        if entry.guardrail_name and entry.guardrail_id != entry.guardrail_name
+    )
+    ids_per_name: Final = Counter(name for name, _ in canonical_pairs)
+    ids_by_name: Final = {name: guardrail_id for name, guardrail_id in canonical_pairs if ids_per_name[name] == 1}
+    unlogged: Final = Counter(
+        (
+            ids_by_name.get(entry.guardrail_name, entry.guardrail_id)
+            if entry.guardrail_id == entry.guardrail_name
+            else entry.guardrail_id,
+            entry.action,
+        )
+        for entry in evaluations
+    ) - Counter((entry.guardrail_id, entry.action) for entry in kept_row_evaluations)
     counts: Final = MappingProxyType(
         {
             _MetricsKey(guardrail_id, date): _evaluation_counts(action for _, action in group)
@@ -575,8 +603,8 @@ async def queue_guardrail_metric_actions(
             pending.merge_metrics(counts)
 
 
-def spend_log_guardrail_actions(payload: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
-    return _guardrail_metric_actions(_parse_guardrail_info_from_payload(payload))
+def spend_log_guardrail_evaluations(payload: Mapping[str, object]) -> tuple[GuardrailMetricEvaluation, ...]:
+    return _guardrail_metric_evaluations(_parse_guardrail_info_from_payload(payload))
 
 
 async def queue_suppressed_spend_log_guardrail_metrics(rows: Sequence[Mapping[str, object]]) -> None:
@@ -584,15 +612,13 @@ async def queue_suppressed_spend_log_guardrail_metrics(rows: Sequence[Mapping[st
         start_time = _parse_payload_start_time(row)
         if start_time is not None:
             try:
-                await queue_guardrail_metric_actions(spend_log_guardrail_actions(row), start_time)
+                await queue_guardrail_metric_evaluations(spend_log_guardrail_evaluations(row), start_time)
             except (AttributeError, TypeError, ValueError):
                 verbose_proxy_logger.warning("Skipped malformed spend-log evaluations for the Guardrails Monitor")
 
 
-def _guardrail_metric_actions(entries: Sequence[Mapping[str, object]]) -> tuple[tuple[str, str], ...]:
-    return tuple(
-        (guardrail_id, action) for guardrail_id, action, _ in _guardrail_evaluations(entries) if action != "not_run"
-    )
+def _guardrail_metric_evaluations(entries: Sequence[Mapping[str, object]]) -> tuple[GuardrailMetricEvaluation, ...]:
+    return tuple(evaluation for evaluation, _ in _guardrail_evaluations(entries) if evaluation.action != "not_run")
 
 
 async def _record_guardrail_usage(
@@ -612,7 +638,8 @@ async def _record_guardrail_usage(
             continue
         date_key = _date_str(start_time)
 
-        for guardrail_id, action, policy_id in _guardrail_evaluations(_parse_guardrail_info_from_payload(payload)):
+        for evaluation, policy_id in _guardrail_evaluations(_parse_guardrail_info_from_payload(payload)):
+            guardrail_id, action = evaluation.guardrail_id, evaluation.action
             if action != "not_run":
                 key = _MetricsKey(guardrail_id, date_key)
                 daily_guardrail[key] = _count_evaluation(daily_guardrail.get(key, _EMPTY_EVALUATION_COUNTS), action)

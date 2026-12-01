@@ -252,7 +252,11 @@ class EnableErrorLogs(CustomLogger):
     async def async_pre_call_hook(self, **kwargs):
         proxy_server.general_settings.apply_db_row("general_settings", {"disable_error_logs": True})
 
-    async def async_post_call_failure_hook(self, original_exception, **kwargs):
+    async def async_post_call_failure_hook(self, request_data, original_exception, **kwargs):
+        if "input-filter" in str(original_exception):
+            for evaluation in request_data["metadata"]["standard_logging_guardrail_information"]:
+                if evaluation["guardrail_name"] == "input-filter":
+                    evaluation["guardrail_id"] = "canonical-input-filter"
         if not PULSE or "input-filter" in str(original_exception):
             proxy_server.general_settings.apply_db_row("general_settings", {"disable_error_logs": False})
         else:
@@ -322,6 +326,13 @@ logger = EnableErrorLogs()
                 return_last_on_timeout=True,
             )
             assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (3, 2, 33.3), overview
+            if error_log_reload is not None:
+                canonical: Final = read_rows(
+                    'SELECT sum(blocked_count) AS blocked FROM "LiteLLM_DailyGuardrailMetrics" WHERE guardrail_id = %s',
+                    ("canonical-input-filter",),
+                    database_url=database_url,
+                )
+                assert canonical == [{"blocked": 1}]
             assert len(upstream.drain()) == 1
             logs: Final = read_rows(
                 'SELECT status FROM "LiteLLM_SpendLogs" WHERE model_group = %s',

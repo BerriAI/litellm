@@ -1228,20 +1228,34 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enable_error_logs", [True, False], ids=["enable-error-logs", "clear-verdicts"])
-async def test_failure_callback_keeps_one_monitor_block(
-    proxy_logging, make_user_api_key_auth, monkeypatch, enable_error_logs
+@pytest.mark.parametrize(
+    ("enable_error_logs", "add_guardrail_id"),
+    [
+        pytest.param(True, False, id="enable-error-logs"),
+        pytest.param(True, True, id="enable-error-logs-and-set-guardrail-id"),
+        pytest.param(False, False, id="clear-verdicts"),
+    ],
+)
+async def test_failure_callback_preserves_monitor_blocks(
+    proxy_logging, make_user_api_key_auth, monkeypatch, enable_error_logs, add_guardrail_id
 ):
     from litellm.proxy import proxy_server
     from litellm.proxy.guardrails import usage_tracking
     from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import dequeue_spend_logs
+
+    block_count = 2 if add_guardrail_id else 1
 
     class UpdateFailure(CustomLogger):
         async def async_post_call_failure_hook(self, request_data, **kwargs):
+            evaluations = request_data["metadata"]["standard_logging_guardrail_information"]
+            if add_guardrail_id:
+                for evaluation in evaluations:
+                    evaluation["guardrail_id"] = "canonical-block"
             if enable_error_logs:
                 proxy_server.general_settings["disable_error_logs"] = False
             else:
-                request_data["metadata"]["standard_logging_guardrail_information"].clear()
+                evaluations.clear()
 
     monkeypatch.setattr(proxy_server, "general_settings", {"disable_error_logs": True, "use_spend_logs_ledger": False})
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
@@ -1251,7 +1265,6 @@ async def test_failure_callback_keeps_one_monitor_block(
     prisma.db.litellm_dailyguardrailmetrics.upsert = AsyncMock()
     prisma.db.litellm_spendlogguardrailindex.create_many = AsyncMock()
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
-    monkeypatch.setattr("litellm.proxy.utils.PrismaClient.spend_log_queue_bytes", 0)
     monkeypatch.setattr(
         litellm,
         "callbacks",
@@ -1267,6 +1280,7 @@ async def test_failure_callback_keeps_one_monitor_block(
         metadata={
             "standard_logging_guardrail_information": [
                 {"guardrail_name": "local-block", "guardrail_status": "guardrail_intervened"}
+                for _ in range(block_count)
             ]
         },
     )
@@ -1278,14 +1292,15 @@ async def test_failure_callback_keeps_one_monitor_block(
         user_api_key_dict=make_user_api_key_auth(request_route="/chat/completions"),
     )
 
-    assert [row["status"] for row in prisma.spend_log_transactions] == (["failure"] if enable_error_logs else [])
-    await usage_tracking.process_spend_logs_guardrail_usage(prisma, prisma.spend_log_transactions)
+    spend_logs = await dequeue_spend_logs(prisma, len(prisma.spend_log_transactions))
+    assert [row["status"] for row in spend_logs] == (["failure"] if enable_error_logs else [])
+    await usage_tracking.process_spend_logs_guardrail_usage(prisma, spend_logs)
     counts = [
-        (create["requests_evaluated"], create["blocked_count"])
+        (create["guardrail_id"], create["requests_evaluated"], create["blocked_count"])
         for call in prisma.db.litellm_dailyguardrailmetrics.upsert.call_args_list
-        if (create := call.kwargs["data"]["create"])["guardrail_id"] == "local-block"
+        for create in (call.kwargs["data"]["create"],)
     ]
-    assert counts == [(1, 1)]
+    assert counts == [("canonical-block" if add_guardrail_id else "local-block", block_count, block_count)]
 
 
 @pytest.mark.asyncio
