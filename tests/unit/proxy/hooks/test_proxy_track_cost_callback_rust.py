@@ -34,7 +34,7 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
 from litellm.proxy.spend_tracking.native_budgets import reservation_inputs
 from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spend_log_success_input
 from litellm.proxy.utils import BilledFailedAttempt, PrismaClient
-from litellm.rust_bridge._native import DatabaseEndpoint, NativeDatabase, NativeSpendCounters, RustSpendLogWriter
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustSpendLogWriter, SpendCounters
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from tests.unit.proxy.db.test_rust_spend_log_writer import FakePrismaClient
 
@@ -75,7 +75,7 @@ class Proxy:
 @pytest_asyncio.fixture(loop_scope="function")
 async def proxy(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Proxy]:
     monkeypatch.setattr(PrismaClient, "spend_log_queue_bytes", 0)
-    database: Final = await NativeDatabase.connect(
+    database: Final = await RustDatabase.connect(
         ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: None),
         await DatabaseEndpoint.resolve(_UNREACHABLE, 1),
         None,
@@ -84,7 +84,7 @@ async def proxy(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Proxy]:
     writer: Final = await install_rust_spend_log_writer(client, database, {"use_spend_logs_ledger": True})  # pyright: ignore[reportArgumentType]  # the fake stands in for the Prisma client
     assert writer is not None
     handle: Final = ps.spend_counter_store.handle
-    assert isinstance(handle, NativeSpendCounters)
+    assert isinstance(handle, SpendCounters)
     after_write: Final = AfterWrite([])
     monkeypatch.setattr(ps, "prisma_client", client)
     monkeypatch.setattr(ps, "general_settings", {"use_spend_logs_ledger": True})
