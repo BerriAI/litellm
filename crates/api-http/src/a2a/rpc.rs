@@ -69,7 +69,7 @@ pub(super) fn render(response: AgentResponse, keepalive: Option<Duration>) -> Re
 }
 
 /// A chat answer: the completion object, or its frames as one event stream.
-pub(super) fn render_chat(response: AgentChatResponse) -> Response {
+pub(crate) fn render_chat(response: AgentChatResponse) -> Response {
     let mut out = match response.body {
         AgentChatBody::Complete(value) => json(200, &value),
         AgentChatBody::Frames(frames) => event_stream(
