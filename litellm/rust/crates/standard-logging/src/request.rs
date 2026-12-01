@@ -26,10 +26,11 @@ const SPECIAL_HEADERS: [&str; 6] = [
 const MCP_SERVER_AUTH_HEADER_PREFIX: &str = "x-mcp-";
 /// `_CREDENTIAL_HEADER_NAMES`, whose values `redact_credential_headers` masks, also under an
 /// `x-pass-` prefix.
-const CREDENTIAL_HEADER_NAMES: [&str; 9] = [
+const CREDENTIAL_HEADER_NAMES: [&str; 10] = [
     "authorization",
     "api-key",
     "x-api-key",
+    "x-api-key-id",
     "x-goog-api-key",
     "ocp-apim-subscription-key",
     "x-litellm-api-key",

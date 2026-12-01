@@ -10816,6 +10816,7 @@ class TestGnaniBatchProxyRoute:
                     "Authorization": "Bearer sk-master-key",
                     "X-API-Key-ID": "caller-supplied-key",
                     "x-pass-X-API-Key-ID": "caller-supplied-key",
+                    "x-pass-x-org-override": "caller-value",
                 },
             )
 
@@ -10826,6 +10827,7 @@ class TestGnaniBatchProxyRoute:
         assert sent.headers.get_list("x-api-key-id") == ["server-gnani-key"]
         assert "authorization" not in sent.headers
         assert "caller-supplied-key" not in repr(sent.headers)
+        assert "x-org-override" not in sent.headers
 
     @pytest.mark.parametrize(
         "method,path,params,body",

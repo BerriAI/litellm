@@ -2430,7 +2430,7 @@ GNANI_FORWARDED_REQUEST_HEADERS: Final = ("content-type", "accept")
 
 @router.api_route(
     GNANI_BATCH_ROUTE,
-    methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
+    methods=["GET", "POST"],
     tags=["Gnani Pass-through", "pass-through"],
     response_model=None,
     openapi_extra={
@@ -2519,6 +2519,7 @@ async def gnani_batch_proxy_route(
         target=str(target_url),
         custom_headers=upstream_headers,
         custom_llm_provider=LlmProviders.GNANI.value,
+        upstream_headers_filter=lambda _forwarded: upstream_headers,
     )
     setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, raw_body)
     return await endpoint_func(request, fastapi_response, user_api_key_dict)

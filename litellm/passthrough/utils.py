@@ -16,7 +16,6 @@ _PASS_THROUGH_PROTECTED_HEADERS: Final[frozenset[str]] = frozenset(
         "authorization",
         "api-key",
         "x-api-key",
-        "x-api-key-id",
         "x-goog-api-key",
         "ocp-apim-subscription-key",
         "host",
