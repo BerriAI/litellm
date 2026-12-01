@@ -1053,7 +1053,7 @@ from litellm.proxy.response_api_endpoints.endpoints import router as response_ro
 from litellm.proxy.route_llm_request import per_request_router_settings, route_request
 from litellm.proxy.route_priority import hot_routes_first
 from litellm.proxy.search_endpoints.endpoints import router as search_router
-from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+from litellm.proxy.shutdown.graceful_shutdown_manager import DrainingFastAPI, GracefulShutdownManager
 from litellm.proxy.shutdown.scheduled_jobs import (
     AwaitableAsyncIOExecutor,
     pause_scheduled_jobs,
@@ -2363,7 +2363,7 @@ def ensure_unique_openapi_operation_ids(
 
 
 docs_url: Final = get_docs_url()
-app = FastAPI(
+app = DrainingFastAPI(
     # FastAPI registers its Swagger handler during construction, before Scalar can claim the docs URL.
     docs_url=None,
     redoc_url=None,
@@ -3235,11 +3235,6 @@ app.add_middleware(
 )
 
 app.add_middleware(PrometheusAuthMiddleware)
-# Added before InFlightRequestsMiddleware so it nests *inside* it: Starlette
-# makes the last-added middleware outermost. The billable count is recorded
-# after the inner app returns, so if this sat outside the in-flight tracker a
-# request could be counted as drained while its record() had not yet run, and
-# proxy_shutdown_event could flush and stop the exporter underneath it.
 app.add_middleware(
     BillableRequestMetricsMiddleware,
     # Factory, not an instance: the recorder is resolved on the first request so

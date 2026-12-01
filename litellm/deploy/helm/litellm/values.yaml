@@ -610,11 +610,22 @@ gateway:
   # Container lifecycle hooks (postStart / preStop) for the gateway container.
   #
   # Prefer the proxy's /health/drain preStop hook over a fixed `sleep`: it
-  # marks the pod NotReady and blocks only until in-flight requests finish
-  # (bounded by GRACEFUL_SHUTDOWN_TIMEOUT). It is off by default; enable it
-  # with general_settings.enable_drain_endpoint: true and, when the health
-  # port is reachable from other pods, set general_settings.drain_endpoint_token
-  # and send the same value on the X-Drain-Token header from the hook.
+  # marks the pod NotReady and blocks until no request other than the drain
+  # calls is open and the minimum below has passed (bounded by
+  # GRACEFUL_SHUTDOWN_TIMEOUT). A websocket counts until it is accepted or
+  # closed, or until the last body message of the HTTP response that denies it
+  # is sent. Each HTTP/1.x response that starts during the drain carries
+  # `Connection: close`. The /health/drain wait also holds at least
+  # GRACEFUL_SHUTDOWN_MIN_SECONDS (default 0) after the drain starts and after
+  # the last response sent without that header ended, still bounded by
+  # GRACEFUL_SHUTDOWN_TIMEOUT. The SIGTERM teardown does not hold this minimum.
+  # The endpoint is off by default; enable it with
+  # general_settings.enable_drain_endpoint: true. The kubelet calls preStop
+  # hooks without proxy credentials, so whenever enable_drain_endpoint is on
+  # the endpoint requires general_settings.drain_endpoint_token (or the
+  # DRAIN_ENDPOINT_TOKEN env var): send the same value on the X-Drain-Token
+  # header from the hook. Calls get a 401 and have no side effect when no
+  # token is configured or the header is missing or wrong.
   lifecycle: {}
   # Grace period the kubelet allows between SIGTERM and SIGKILL. Leave empty
   # to inherit the Kubernetes default of 30s. Set it a few seconds above the

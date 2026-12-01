@@ -2319,15 +2319,18 @@ def _authorize_drain_request(request: Request) -> None:
     """
     Reject /health/drain calls that don't carry the configured X-Drain-Token.
 
-    When no token is configured the endpoint is treated as already opted-in
-    (the ``enable_drain_endpoint`` flag is the only gate). Comparison uses
+    The token is required whenever the endpoint is enabled: with no token
+    configured every call gets a 401. Comparison uses
     ``secrets.compare_digest`` to avoid timing leaks.
     """
     expected: Final = _drain_endpoint_token()
     if expected is None:
-        return
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="No drain token configured: set general_settings.drain_endpoint_token or DRAIN_ENDPOINT_TOKEN",
+        )
     supplied: Final = request.headers.get("x-drain-token") or ""
-    if not secrets.compare_digest(supplied, expected):
+    if not secrets.compare_digest(supplied.encode("latin-1"), expected.encode("utf-8", "surrogateescape")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing X-Drain-Token",
@@ -2435,18 +2438,23 @@ async def health_drain(request: Request):
     of rotation until the pod restarts.
 
     Because the kubelet calls preStop hooks without proxy credentials, the
-    endpoint does not require ``user_api_key_auth``. To prevent any
-    pod-reachable caller from triggering shutdown, set
-    ``general_settings.drain_endpoint_token`` (or the ``DRAIN_ENDPOINT_TOKEN``
-    env var) and supply the same value on the ``X-Drain-Token`` header from
-    the preStop hook. Calls without the header (or with a wrong value) get a
-    401 and have no side effect.
+    endpoint does not require ``user_api_key_auth``. Instead, whenever it is
+    enabled it requires ``general_settings.drain_endpoint_token`` (or the
+    ``DRAIN_ENDPOINT_TOKEN`` env var), and the preStop hook must send the same
+    value on the ``X-Drain-Token`` header. A call with no token configured, no
+    header or a wrong value gets a 401 and starts no drain.
 
-    When enabled, it marks the worker as shutting down (so /health/readiness
+    An authorized call marks the worker as shutting down (so /health/readiness
     and /health/liveliness immediately start returning 503, removing the pod
-    from service) and blocks until the in-flight request counter drains to
-    zero or ``GRACEFUL_SHUTDOWN_TIMEOUT`` elapses. Unlike a fixed ``sleep``,
-    this returns as soon as real in-flight work is done.
+    from service) and blocks until no request other than the waiting drain
+    calls is open, where a websocket counts until it is accepted or closed, or
+    until the last body message of the HTTP response that denies it is sent.
+    Each HTTP/1.x response that starts during the drain carries
+    ``Connection: close``. The drain also waits at least
+    ``GRACEFUL_SHUTDOWN_MIN_SECONDS`` (default 0) after it starts and after the
+    last response sent without that header ended. ``GRACEFUL_SHUTDOWN_TIMEOUT``
+    bounds the whole wait. A call that comes while another one waits returns
+    when that wait ends, with the same answer.
 
     Wire it up as:
 
@@ -2465,7 +2473,9 @@ async def health_drain(request: Request):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
     _authorize_drain_request(request)
     GracefulShutdownManager.start_shutdown()
-    drained: Final = await GracefulShutdownManager.wait_for_drain(exclude_self=True)
+    drained: Final = await GracefulShutdownManager.wait_for_drain(
+        exclude_self=True, min_seconds=GracefulShutdownManager.get_min_seconds()
+    )
     return {"status": "drained", "drained_requests": drained}
 
 
