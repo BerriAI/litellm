@@ -10,7 +10,7 @@ import json
 import os
 import re
 import warnings
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
@@ -1551,10 +1551,13 @@ _BedrockConverseModelFlag: TypeAlias = Literal[
 ]
 
 
-def _bedrock_converse_model_flag(model: str, key: _BedrockConverseModelFlag) -> bool | None:
+def _bedrock_model_info_candidates(model: str) -> tuple[str, ...]:
     base: Final = get_bedrock_base_model(model)
-    candidates: Final = dict.fromkeys((model, base, _BEDROCK_MODEL_VERSION_SUFFIX_RE.sub("", base)))
-    for candidate in candidates:
+    return tuple(dict.fromkeys((model, base, _BEDROCK_MODEL_VERSION_SUFFIX_RE.sub("", base))))
+
+
+def _bedrock_converse_model_flag(model: str, key: _BedrockConverseModelFlag) -> bool | None:
+    for candidate in _bedrock_model_info_candidates(model):
         with contextlib.suppress(Exception):
             model_info = get_cached_model_info()(
                 model=candidate,
@@ -1947,7 +1950,21 @@ _PROMPT_BODY_MISTRAL_MODELS: Final = (
 )
 
 
-def invoke_takes_openai_chat_body(model: str) -> bool:
+def _invoke_openai_chat_body_flag(
+    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None]
+) -> bool | None:
+    keys: Final = (f"bedrock/{model}", *_bedrock_model_info_candidates(model))
+    entries: Final = (model_cost_entry(key) for key in keys)
+    flags: Final = (entry.get("bedrock_invoke_takes_openai_chat_body") for entry in entries if entry is not None)
+    return next((flag for flag in flags if isinstance(flag, bool)), None)
+
+
+def invoke_takes_openai_chat_body(
+    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_entry
+) -> bool:
+    flag: Final = _invoke_openai_chat_body_flag(model, model_cost_entry)
+    if flag is not None:
+        return flag
     base_model: Final = get_bedrock_base_model(model)
     if base_model.startswith("qwen."):
         return True
