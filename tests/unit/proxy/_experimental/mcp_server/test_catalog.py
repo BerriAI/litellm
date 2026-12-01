@@ -1,9 +1,13 @@
 import asyncio
-from collections.abc import Sequence
+import json
+import queue
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Final, Literal
 from unittest.mock import AsyncMock
 
+import httpx2
 import pytest
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
@@ -19,14 +23,18 @@ from mcp.types import (
 )
 
 from litellm.proxy._experimental.mcp_server import catalog
+from litellm.proxy._experimental.mcp_server import operations as mcp_operations
 from litellm.proxy._experimental.mcp_server.contracts import OperationContext
 from litellm.proxy._experimental.mcp_server.faults.list_outcomes import (
     SERVER_OUTCOMES_META_KEY,
     AggregateToolListing,
     ServerListOk,
 )
+from litellm.proxy._experimental.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -316,7 +324,6 @@ async def test_page_limit_rejects_an_unending_upstream(monkeypatch):
         {"_caller": None},
         {"mcp_auth_header": "another upstream credential"},
         {"mcp_servers": ("another-scope",)},
-        {"client_ip": "192.0.2.2"},
         {"raw_headers": {"Authorization": "another bearer"}},
         {"oauth2_headers": {"Authorization": "another upstream bearer"}},
         {"mcp_server_auth_headers": {"a": {"Authorization": "another per-server bearer"}}},
@@ -590,6 +597,191 @@ async def test_continuation_rate_limit_raises_without_refetching_completed_serve
     charged_server_ids: Final = [call.args[1].server_id for call in limiter.await_args_list]
     assert charged_server_ids.count("catalog-a") == 2
     assert charged_server_ids.count("catalog-b") == 1
+
+
+CATALOG_LIST_METHODS: Final[Mapping[CatalogKind, str]] = {
+    "tools": "tools/list",
+    "prompts": "prompts/list",
+    "resources": "resources/list",
+    "templates": "resources/templates/list",
+}
+
+
+def catalog_upstream_page(method: str, label: str) -> Mapping[str, object]:
+    items: Final[Mapping[str, tuple[str, Mapping[str, object]]]] = {
+        "tools/list": ("tools", {"name": label, "inputSchema": {"type": "object"}}),
+        "prompts/list": ("prompts", {"name": label}),
+        "resources/list": ("resources", {"name": label, "uri": f"file:///{label}"}),
+        "resources/templates/list": ("resourceTemplates", {"name": label, "uriTemplate": f"file:///{label}/{{id}}"}),
+    }
+    key, item = items[method]
+    return {key: [item]}
+
+
+def paged_catalog_upstream(
+    dispatches: "queue.SimpleQueue[tuple[str, str, str | None]]",
+) -> Callable[[httpx2.Request], httpx2.Response]:
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.host in ("public.example", "internal.example"), f"unexpected upstream {request.url}"
+        if request.method != "POST":
+            return httpx2.Response(200)
+        payload: Final = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202)
+        if payload["method"] == "initialize":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "protocolVersion": payload["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
+                        "serverInfo": {"name": request.url.host, "version": "1"},
+                    },
+                },
+            )
+        cursor: Final = (payload.get("params") or {}).get("cursor")
+        reach: Final = request.url.host.split(".")[0]
+        dispatches.put((reach, payload["method"], cursor))
+        page: Final = catalog_upstream_page(payload["method"], f"page{1 if cursor is None else 2}-{reach}")
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {**page, "nextCursor": "next"} if cursor is None else page,
+            },
+        )
+
+    return respond
+
+
+def drained(dispatches: "queue.SimpleQueue[tuple[str, str, str | None]]") -> Counter[tuple[str, str, str | None]]:
+    return Counter(dispatches.get_nowait() for _ in range(dispatches.qsize()))
+
+
+def ip_filtered_catalog_setup(monkeypatch: pytest.MonkeyPatch) -> "queue.SimpleQueue[tuple[str, str, str | None]]":
+    import litellm
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "catalog-ip-test-key")
+    dispatches: Final[queue.SimpleQueue[tuple[str, str, str | None]]] = queue.SimpleQueue()
+    respond: Final = paged_catalog_upstream(dispatches)
+    monkeypatch.setattr("httpx2._client.AsyncHTTPTransport", lambda **_options: httpx2.MockTransport(respond))
+    manager: Final = MCPServerManager()
+    for reach in ("public", "internal"):
+        monkeypatch.setitem(
+            manager.config_mcp_servers,
+            f"catalog-{reach}",
+            MCPServer(
+                server_id=f"catalog-{reach}",
+                name=f"catalog-{reach}",
+                url=f"https://{reach}.example/mcp",
+                transport=MCPTransport.http,
+                available_on_public_internet=reach == "public",
+                allow_all_keys=True,
+            ),
+        )
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(litellm, "public_mcp_servers", [])
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    return dispatches
+
+
+async def list_catalog_from_ip(
+    kind: CatalogKind, api_key: str, client_ip: str, cursor: str | None = None
+) -> ListToolsResult | OptionalCatalogResult:
+    from mcp import types
+
+    request: Final = {
+        "tools": types.ListToolsRequest,
+        "prompts": types.ListPromptsRequest,
+        "resources": types.ListResourcesRequest,
+        "templates": types.ListResourceTemplatesRequest,
+    }[kind](params=PaginatedRequestParams(cursor=cursor))
+    context: Final = mcp_operations.prepare_context(
+        user_api_key_auth=UserAPIKeyAuth(api_key=api_key, user_id="catalog-ip-user"), client_ip=client_ip
+    )
+    return await catalog.list_gateway_catalog(context, request, log_list_tools_to_spendlogs=False)
+
+
+def listed_names(result: ListToolsResult | OptionalCatalogResult) -> list[str]:
+    if isinstance(result, ListToolsResult):
+        return [tool.name for tool in result.tools]
+    if isinstance(result, ListPromptsResult):
+        return [prompt.name for prompt in result.prompts]
+    if isinstance(result, ListResourcesResult):
+        return [resource.name for resource in result.resources]
+    return [template.name for template in result.resource_templates]
+
+
+def listed_pages(result: ListToolsResult | OptionalCatalogResult) -> list[str]:
+    return sorted(name[name.index("page") :] for name in listed_names(result))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+@pytest.mark.parametrize(
+    "first_ip,next_ip,visible",
+    [
+        ("10.0.0.5", "10.0.0.5", ("internal", "public")),
+        ("10.0.0.5", "10.0.0.6", ("internal", "public")),
+        ("203.0.113.5", "198.51.100.7", ("public",)),
+    ],
+    ids=["same-client-ip", "another-internal-ip", "another-external-ip"],
+)
+async def test_continuation_returns_the_next_page_while_the_client_ip_keeps_the_same_visible_servers(
+    monkeypatch: pytest.MonkeyPatch, kind: CatalogKind, first_ip: str, next_ip: str, visible: tuple[str, ...]
+) -> None:
+    dispatches: Final = ip_filtered_catalog_setup(monkeypatch)
+    method: Final = CATALOG_LIST_METHODS[kind]
+
+    first: Final = await list_catalog_from_ip(kind, "catalog-ip-key", first_ip)
+    assert listed_pages(first) == [f"page1-{reach}" for reach in visible]
+    assert first.next_cursor is not None
+    assert drained(dispatches) == Counter((reach, method, None) for reach in visible)
+
+    second: Final = await list_catalog_from_ip(kind, "catalog-ip-key", next_ip, first.next_cursor)
+
+    assert listed_pages(second) == [f"page2-{reach}" for reach in visible]
+    assert second.next_cursor is None
+    assert drained(dispatches) == Counter((reach, method, "next") for reach in visible)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+@pytest.mark.parametrize(
+    "first_ip,next_ip,next_api_key,first_visible",
+    [
+        ("10.0.0.5", "203.0.113.9", "catalog-ip-key", ("internal", "public")),
+        ("203.0.113.5", "10.0.0.6", "catalog-ip-key", ("public",)),
+        ("10.0.0.5", "10.0.0.6", "another-catalog-ip-key", ("internal", "public")),
+    ],
+    ids=["client-ip-hides-a-listed-server", "client-ip-reveals-another-server", "another-caller"],
+)
+async def test_continuation_rejects_changed_server_visibility_or_another_caller_before_upstream_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    kind: CatalogKind,
+    first_ip: str,
+    next_ip: str,
+    next_api_key: str,
+    first_visible: tuple[str, ...],
+) -> None:
+    dispatches: Final = ip_filtered_catalog_setup(monkeypatch)
+    method: Final = CATALOG_LIST_METHODS[kind]
+    first: Final = await list_catalog_from_ip(kind, "catalog-ip-key", first_ip)
+    assert listed_pages(first) == [f"page1-{reach}" for reach in first_visible]
+    assert first.next_cursor is not None
+    assert drained(dispatches) == Counter((reach, method, None) for reach in first_visible)
+
+    with pytest.raises(MCPError, match="Pagination scope or snapshot changed; start a fresh listing"):
+        await list_catalog_from_ip(kind, next_api_key, next_ip, first.next_cursor)
+
+    assert drained(dispatches) == Counter()
+
 
 @pytest.mark.parametrize("kind", ("prompts", "resources", "templates"))
 @pytest.mark.parametrize("ttls,expected", (((9000, 4000), 4000), ((9000, 0), 0)))
