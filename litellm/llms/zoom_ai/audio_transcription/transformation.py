@@ -290,13 +290,16 @@ def zoom_ai_outputs(optional_params: Mapping[str, object]) -> Mapping[str, str]:
 
 
 def _transcription_response(scribe: _ScribeResponse) -> TranscriptionResponse:
-    return TranscriptionResponse(
-        text=scribe.result.text_display,
-        usage=scribe.billed_usage(),
-        task="transcribe",
-        duration=scribe.duration_sec,
+    response: Final = TranscriptionResponse(text=scribe.result.text_display)
+    fields: Final[Mapping[str, object]] = {
+        "usage": scribe.billed_usage(),
+        "task": "transcribe",
+        "duration": scribe.duration_sec,
         **_optional_fields(scribe),
-    )
+    }
+    for key, value in fields.items():
+        response[key] = value
+    return response
 
 
 class ZoomAIAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
