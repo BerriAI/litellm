@@ -17,9 +17,9 @@ use wiremock::{
 const MESSAGE_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
 #[rstest]
-#[case::anthropic("anthropic/test-model", "/v1/messages", true)]
-#[case::azure("azure_ai/test-model", "/anthropic/v1/messages", false)]
-#[case::deepseek("deepseek/test-model", "/anthropic/v1/messages", true)]
+#[case::anthropic("anthropic/claude-test-model", "/v1/messages", true)]
+#[case::azure("azure_ai/claude-test-model", "/anthropic/v1/messages", false)]
+#[case::deepseek("deepseek/claude-test-model", "/anthropic/v1/messages", true)]
 #[tokio::test]
 async fn messages_reaches_the_provider_and_preserves_json_or_sse(
     #[case] model: &str,
@@ -29,7 +29,7 @@ async fn messages_reaches_the_provider_and_preserves_json_or_sse(
 ) {
     let upstream = MockServer::start().await;
     let message = json!({"id": "msg_test", "type": "message", "role": "assistant",
-        "model": "test-model", "content": [{"type": "text", "text": "hello"}],
+        "model": "claude-test-model", "content": [{"type": "text", "text": "hello"}],
         "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}});
     let sse = MESSAGE_SSE;
     let template = if streaming {
@@ -47,7 +47,7 @@ async fn messages_reaches_the_provider_and_preserves_json_or_sse(
             .and(header("anthropic-version", "test-version"));
     }
     mock.and(body_json(
-        json!({"model": "test-model", "messages": messages, "max_tokens": 16, "stream": streaming}),
+        json!({"model": "claude-test-model", "messages": messages, "max_tokens": 16, "stream": streaming}),
     ))
     .respond_with(template)
     .expect(1)
@@ -324,18 +324,21 @@ async fn upstream_body(deployment: Value, client: Value) -> Value {
         .respond_with(message_response())
         .mount(&upstream)
         .await;
-    let app = support::app_with_shaping(
+    let (app, gateway) = support::app_and_gateway(
         "anthropic/test-model",
         &upstream.uri(),
         deployment_params(deployment),
-        json!({"capabilities": {
-            "supports_reasoning": true,
-            "supports_adaptive_thinking": true,
-            "supports_output_config": true,
-            "supports_speed": true,
-            "effort_tiers": {"low": true, "medium": true, "high": true},
-        }}),
     );
+    gateway.install(support::cost_map(json!({"test-model": {
+        "litellm_provider": "anthropic",
+        "supports_reasoning": true,
+        "supports_adaptive_thinking": true,
+        "supports_output_config": true,
+        "supports_speed": true,
+        "supports_low_reasoning_effort": true,
+        "supports_medium_reasoning_effort": true,
+        "supports_high_reasoning_effort": true,
+    }})));
     let response = support::post(
         app,
         "/v1/messages",
@@ -346,6 +349,42 @@ async fn upstream_body(deployment: Value, client: Value) -> Value {
     upstream.received_requests().await.unwrap()[0]
         .body_json()
         .unwrap()
+}
+
+#[tokio::test]
+async fn a_cost_map_installed_after_boot_shapes_the_next_call() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(message_response())
+        .mount(&upstream)
+        .await;
+    let (app, gateway) = support::app_and_gateway(
+        "anthropic/test-model",
+        &upstream.uri(),
+        deployment_params(json!({"drop_params": true})),
+    );
+    let request = || messages_request("public/model", json!({"max_tokens": 16, "speed": "fast"}));
+
+    let before = support::post(app.clone(), "/v1/messages", request()).await;
+    gateway.install(support::cost_map(json!({"test-model": {
+        "litellm_provider": "anthropic",
+        "supports_speed": true,
+    }})));
+    let after = support::post(app, "/v1/messages", request()).await;
+
+    assert_eq!(
+        (before.status().as_u16(), after.status().as_u16()),
+        (200, 200)
+    );
+    let sent: Vec<Value> = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.body_json::<Value>().unwrap()["speed"].clone())
+        .collect();
+    assert_eq!(sent, [Value::Null, json!("fast")]);
 }
 
 fn message_response() -> ResponseTemplate {
@@ -450,11 +489,10 @@ async fn sampling_params_reach_a_third_party_anthropic_api_under_an_api_version_
         .expect(1)
         .mount(&upstream)
         .await;
-    let app = support::app_with_shaping(
+    let app = support::app_with_litellm_params(
         "anthropic/test-model",
         &format!("{}/anthropic", upstream.uri()),
-        deployment_params(json!({})),
-        json!({"drop_params": drop_params}),
+        deployment_params(json!({"drop_params": drop_params})),
     );
 
     let response = app
@@ -465,21 +503,30 @@ async fn sampling_params_reach_a_third_party_anthropic_api_under_an_api_version_
     assert_eq!(response.status(), 200, "{}", support::json(response).await);
 }
 
-/// What the provider is sent for `client` params under the deployment `shaping`, or the status
-/// the gateway answers with when it sends nothing.
-async fn sent_under(shaping: Value, client: Value) -> Result<Value, u16> {
+/// What the provider is sent for `client` params to a deployment called with `litellm_params`,
+/// under the `litellm_settings` read as `settings` and the cost map `rows` when given, or the
+/// status the gateway answers with when it sends nothing.
+async fn sent_under(
+    litellm_params: Value,
+    settings: Value,
+    rows: Option<Value>,
+    client: Value,
+) -> Result<Value, u16> {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
         .respond_with(message_response())
         .mount(&upstream)
         .await;
-    let app = support::app_with_shaping(
+    let (app, gateway) = support::app_with_settings(
         "anthropic/test-model",
         &upstream.uri(),
-        deployment_params(json!({})),
-        shaping,
+        deployment_params(litellm_params),
+        settings,
     );
+    if let Some(rows) = rows {
+        gateway.install(support::cost_map(rows));
+    }
 
     let response = support::post(
         app,
@@ -499,26 +546,31 @@ async fn sent_under(shaping: Value, client: Value) -> Result<Value, u16> {
 /// `litellm_settings.drop_params` keeps dropping on whatever the request says. The key never
 /// reaches the provider.
 #[rstest]
-#[case::the_request_turning_it_on(json!({}), json!(true), Ok(()))]
-#[case::a_flag_word(json!({}), json!("yes"), Ok(()))]
+#[case::the_request_turning_it_on(json!({}), json!({}), json!(true), Ok(()))]
+#[case::a_flag_word(json!({}), json!({}), json!("yes"), Ok(()))]
 #[case::the_request_turning_the_deployments_off(
-    json!({"drop_params": true, "drops_unsupported_params": true}),
+    json!({"drop_params": true}),
+    json!({}),
     json!(false),
     Err(400)
 )]
 #[case::the_config_over_the_request(
-    json!({"drop_params": true, "drops_unsupported_params": true, "global_drop_params": true}),
+    json!({}),
+    json!({"global_drop_params": true}),
     json!(false),
     Ok(())
 )]
 #[tokio::test]
 async fn a_requests_drop_params_decides_whether_its_unsupported_params_are_dropped(
-    #[case] shaping: Value,
+    #[case] litellm_params: Value,
+    #[case] settings: Value,
     #[case] requested: Value,
     #[case] expected: Result<(), u16>,
 ) {
     let sent = sent_under(
-        shaping,
+        litellm_params,
+        settings,
+        None,
         json!({"max_tokens": 16, "speed": "fast", "drop_params": requested}),
     )
     .await;
@@ -553,6 +605,8 @@ async fn a_requests_additional_drop_params_replace_the_deployments(
 
     let sent = sent_under(
         json!({"additional_drop_params": ["temperature"]}),
+        json!({}),
+        None,
         Value::Object(client),
     )
     .await;
@@ -566,7 +620,9 @@ async fn reasoning_auto_summary_asks_for_summarized_thinking(#[values(false, tru
     let thinking = json!({"type": "enabled", "budget_tokens": 1024});
 
     let sent = sent_under(
-        json!({"reasoning_auto_summary": on, "capabilities": {"supports_reasoning": true}}),
+        json!({}),
+        json!({"reasoning_auto_summary": on}),
+        Some(json!({"test-model": {"litellm_provider": "anthropic", "supports_reasoning": true}})),
         json!({"max_tokens": 2048, "thinking": thinking}),
     )
     .await
@@ -605,8 +661,8 @@ async fn reasoning_auto_summary_asks_for_summarized_thinking(#[values(false, tru
 #[tokio::test]
 async fn a_call_waits_for_the_first_timeout_python_reads(
     #[case] litellm_params: Value,
-    #[case] shaping: Value,
-    #[case] answered: bool,
+    #[case] settings: Value,
+    #[case] served: bool,
 ) {
     let delay = Duration::from_secs(1);
     let upstream = MockServer::start().await;
@@ -614,11 +670,11 @@ async fn a_call_waits_for_the_first_timeout_python_reads(
         .respond_with(message_response().set_delay(delay))
         .mount(&upstream)
         .await;
-    let app = support::app_with_shaping(
+    let (app, _) = support::app_with_settings(
         "anthropic/test-model",
         &upstream.uri(),
         deployment_params(litellm_params),
-        shaping,
+        settings,
     );
     let started = Instant::now();
 
@@ -634,7 +690,7 @@ async fn a_call_waits_for_the_first_timeout_python_reads(
     let error_type = support::json(response).await["error"]["type"].clone();
     assert_eq!(
         (status, waited, error_type),
-        if answered {
+        if served {
             (200, true, Value::Null)
         } else {
             (408, false, json!("api_error"))
@@ -920,6 +976,63 @@ async fn a_served_response_carries_the_custom_headers_python_sends_for_it(#[case
     );
 }
 
+#[rstest]
+#[case::complete(
+    false,
+    &[
+        ("x-litellm-response-cost", "0.75"),
+        ("x-litellm-response-cost-original", "0.75"),
+        ("x-litellm-response-cost-discount-amount", "0.0"),
+        ("x-litellm-response-cost-margin-amount", "0.0"),
+        ("x-litellm-response-cost-margin-percent", "0.0"),
+        ("x-litellm-response-cost-input", "0.5"),
+        ("x-litellm-response-cost-output", "0.25"),
+        ("x-litellm-response-cost-tool-usage", "0.0"),
+    ]
+)]
+#[case::stream(true, &[])]
+#[tokio::test]
+async fn a_priced_answer_carries_its_cost(
+    #[case] streaming: bool,
+    #[case] expected: &[(&str, &str)],
+) {
+    let upstream = MockServer::start().await;
+    let template = if streaming {
+        ResponseTemplate::new(200).set_body_raw(MESSAGE_SSE, "text/event-stream")
+    } else {
+        message_response()
+    };
+    Mock::given(method("POST"))
+        .respond_with(template)
+        .mount(&upstream)
+        .await;
+    let (app, gateway) =
+        support::app_and_gateway("anthropic/test-model", &upstream.uri(), json!({}));
+    gateway.install(support::cost_map(json!({"test-model": {
+        "litellm_provider": "anthropic",
+        "input_cost_per_token": 0.5,
+        "output_cost_per_token": 0.25,
+    }})));
+    let response = support::post(
+        app,
+        "/v1/messages",
+        json!({"model": "public/model", "max_tokens": 16, "stream": streaming,
+            "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let sent: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| name.as_str().starts_with("x-litellm-response-cost"))
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
+        .collect();
+    let expected: Vec<(String, String)> = expected
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    assert_eq!(sent, expected);
+}
+
 /// A `/v1/messages` call the provider fails carries the zero cost and the attempt's timeout the
 /// proxy's handler adds, and none of the provider's headers.
 #[tokio::test]
@@ -1015,4 +1128,56 @@ async fn a_take_over_that_ends_on_its_own_error_names_the_timeout_of_the_deploym
         ),
         (500, Some("7.0".to_owned()), Some("streamed".to_owned()), 1)
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn azure_ai_keeps_the_inline_tools_beta_and_the_tool_it_adds_under_drop_params() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/anthropic/v1/messages"))
+        .respond_with(message_response())
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let (app, gateway) = support::app_and_gateway(
+        "azure_ai/claude-test-model",
+        &upstream.uri(),
+        json!({"model": "azure_ai/claude-test-model", "drop_params": true}),
+    );
+    gateway.install(support::cost_map(json!({"claude-test-model": {
+        "litellm_provider": "azure_ai",
+        "supports_mid_conversation_system": true,
+    }})));
+    let tool_addition = json!({"role": "system", "content": [{"type": "tool_addition", "tool": {
+        "type": "tool_definition",
+        "definition": {"name": "lookup", "description": "Looks something up.", "input_schema": {"type": "object"}},
+    }}]});
+    let messages = json!([
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+        tool_addition,
+        {"role": "user", "content": "use lookup"},
+    ]);
+    let request = Request::post("/v1/messages")
+        .header("content-type", "application/json")
+        .header(
+            "anthropic-beta",
+            "unknown-beta-2020-01-01,inline-tools-2026-09-15",
+        )
+        .header("authorization", "Bearer proxy-key")
+        .body(Body::from(
+            json!({"model": "public/model", "messages": messages, "max_tokens": 16}).to_string(),
+        ))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), 200, "{}", support::json(response).await);
+    let sent = &upstream.received_requests().await.unwrap()[0];
+    assert_eq!(
+        sent.body_json::<Value>().unwrap()["messages"][2],
+        tool_addition
+    );
+    assert_eq!(sent.headers["anthropic-beta"], "inline-tools-2026-09-15");
 }

@@ -20,9 +20,10 @@ use crate::{
         Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
         UncountedRetries,
     },
-    host_index::python_str,
+    host_index::id_text,
     lookup::Lookup,
     mock::MockFailure,
+    model_info::provider_model_id,
     outcome::{OutcomeCallbacks, OutcomeWrite},
     precall::{PreCallFacts, named_model},
     prerouting::{PreRoute, PreRouted},
@@ -33,7 +34,7 @@ use crate::{
 
 mod stream;
 
-pub use self::stream::{StreamOrigin, StreamPolicy, TakeOver, Unanswered};
+pub use self::stream::{NoResponse, StreamOrigin, StreamPolicy, TakeOver};
 
 #[derive(Clone, Debug)]
 pub struct RouterResponse<R> {
@@ -324,14 +325,14 @@ fn is_bad_request_without_fallback(failure: &AttemptError) -> bool {
     if failure.is_a("UnsupportedParamsError") {
         return true;
     }
-    if [
-        "ContextWindowExceededError",
-        "ContentPolicyViolationError",
-        "UnsupportedEndpointError",
-        "UnresolvablePreviousResponseError",
-    ]
-    .iter()
-    .any(|class| failure.is_a(class))
+    if failure.is_retried_refusal()
+        || [
+            "ContextWindowExceededError",
+            "ContentPolicyViolationError",
+            "UnresolvablePreviousResponseError",
+        ]
+        .iter()
+        .any(|class| failure.is_a(class))
     {
         return false;
     }
@@ -351,15 +352,11 @@ fn retried_failure(error: &Error) -> Option<Cow<'_, AttemptError>> {
     }
 }
 
-fn served_model<H: RouterHost>(host: &H, deployment: &Deployment) -> String {
-    let named = named_model(deployment);
-    let model_id = named.rsplit_once('/').map_or(named.as_str(), |(_, id)| id);
-    host.provider_model_id(model_id, deployment.provider())
-        .to_owned()
+fn served_model(deployment: &Deployment) -> String {
+    provider_model_id(&named_model(deployment), deployment.provider()).to_owned()
 }
 
-fn serving_the_refused_model<'a, H: RouterHost>(
-    host: &'a H,
+fn serving_the_refused_model<'a>(
     snapshot: &RouterStateSnapshot,
     refused: &'a str,
     candidates: &'a Candidates,
@@ -368,12 +365,12 @@ fn serving_the_refused_model<'a, H: RouterHost>(
         .healthy
         .iter()
         .find(|d| d.id == refused)
-        .map(|d| served_model(host, d))
+        .map(|d| served_model(d))
         .or_else(|| {
             snapshot
                 .registry
                 .deployment(refused)
-                .map(|deployment| served_model(host, &deployment))
+                .map(|deployment| served_model(&deployment))
         });
     let refused_window = candidates.pre_call.max_input_tokens(refused);
     let has_a_larger_window = move |d: &Deployment| {
@@ -386,8 +383,7 @@ fn serving_the_refused_model<'a, H: RouterHost>(
         .healthy
         .iter()
         .filter(move |d| {
-            d.id == refused
-                || (model.as_ref() == Some(&served_model(host, d)) && !has_a_larger_window(d))
+            d.id == refused || (model.as_ref() == Some(&served_model(d)) && !has_a_larger_window(d))
         })
         .map(|d| d.id.clone())
 }
@@ -761,7 +757,7 @@ impl<H: RouterHost> Call<'_, H> {
                     }
                     _ => unroutable = None,
                 }
-                let group = unroutable.as_ref().map_or(group, python_str);
+                let group = unroutable.as_ref().map_or(group, id_text);
                 hop += 1;
                 self.host.observe(&RouterEvent::RetryLogged {
                     scope: at.scope,
@@ -879,7 +875,7 @@ impl<H: RouterHost> Call<'_, H> {
         let (strategy, _) = crate::strategy::routing_context(
             &snapshot.registry,
             &snapshot.settings.routing_strategy,
-            request.routing_strategy.as_deref(),
+            request.routing_strategy.as_ref(),
             &kind,
             &target.group,
         );
@@ -1133,9 +1129,9 @@ impl<H: RouterHost> Call<'_, H> {
             |refusal: Option<Failed>, failed: Failed| self.refused_or(at.level, refusal, failed);
         drop(first_failure);
         let all = self
-            .candidates(snapshot, op, request, &target.group, &counting)
+            .select_candidates(snapshot, op, request, &target.group, &counting)
             .await
-            .map(|c| counted(&c, c.routable()))
+            .map(|c| retry_deployment_count(&c, c.routable()))
             .unwrap_or(0);
 
         for retry in 0..=num_retries {
@@ -1307,12 +1303,15 @@ impl<H: RouterHost> Call<'_, H> {
         if !snapshot.settings.enable_pre_call_checks {
             return 0;
         }
-        let candidates = match self.candidates(snapshot, op, request, group, inputs).await {
+        let candidates = match self
+            .select_candidates(snapshot, op, request, group, inputs)
+            .await
+        {
             Ok(c) if !c.kind.is_single() => c,
             _ => return 0,
         };
         let serving: Vec<String> =
-            serving_the_refused_model(self.host, snapshot, refused, &candidates).collect();
+            serving_the_refused_model(snapshot, refused, &candidates).collect();
         let untried = candidates
             .healthy
             .iter()
@@ -1336,11 +1335,11 @@ impl<H: RouterHost> Call<'_, H> {
             ..
         } = level;
         match self
-            .candidates(snapshot, op, request, &target.group, counting)
+            .select_candidates(snapshot, op, request, &target.group, counting)
             .await
         {
             Ok(c) => {
-                let healthy = counted(&c, c.healthy.len());
+                let healthy = retry_deployment_count(&c, c.healthy.len());
                 c.healthy.into_iter().take(healthy).collect()
             }
             // `_async_get_healthy_deployments` swallows the lookup's error and still reads the
@@ -1419,7 +1418,7 @@ impl<H: RouterHost> Call<'_, H> {
             return self.unrouted_attempt(level, (retry, max_retries)).await;
         }
         let pick_started = self.health().now_time();
-        let (deployment, candidates) = match self.picked(level, inputs, retry).await {
+        let (deployment, candidates) = match self.pick_for_attempt(level, inputs, retry).await {
             Ok(picked) => picked,
             Err(failed) if request.passthrough_on_no_deployment => {
                 self.pick_failed(level, &failed.error);
@@ -1498,13 +1497,13 @@ impl<H: RouterHost> Call<'_, H> {
                 .host
                 .attempt(&attempt)
                 .await
-                .map_err(|failure| self.failed(failure, Some(&deployment.id))),
+                .map_err(|failure| self.record_attempt_failure(failure, Some(&deployment.id))),
         };
         match ran {
             Ok(output) => {
                 if !output.deferred {
                     checks
-                        .succeeded(
+                        .log_success_event(
                             self.host.cache(),
                             &deployment,
                             output.total_tokens,
@@ -1633,7 +1632,7 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// The attempt's pick: the deployment and the candidates it was picked from.
-    async fn picked(
+    async fn pick_for_attempt(
         &self,
         level: &Level<'_>,
         inputs: &SelectInputs,
@@ -1664,7 +1663,10 @@ impl<H: RouterHost> Call<'_, H> {
         };
         match routed {
             PreRouted::Model(name) => {
-                match self.resolved(snapshot, op, request, &name, inputs).await {
+                match self
+                    .pick_in_group(snapshot, op, request, &name, inputs)
+                    .await
+                {
                     Ok((deployment, candidates)) => Ok((
                         deployment,
                         Candidates {
@@ -1702,7 +1704,7 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// The pick among the deployments of `name`.
-    async fn resolved(
+    async fn pick_in_group(
         &self,
         snapshot: &RouterStateSnapshot,
         op: &Op,
@@ -1711,7 +1713,9 @@ impl<H: RouterHost> Call<'_, H> {
         inputs: &SelectInputs,
     ) -> Result<(Arc<crate::registry::Deployment>, Candidates), Error> {
         snapshot.missing_routing_group(request, name)?;
-        let candidates = self.candidates(snapshot, op, request, name, inputs).await?;
+        let candidates = self
+            .select_candidates(snapshot, op, request, name, inputs)
+            .await?;
         if candidates.healthy.is_empty() {
             return Err(candidates.none_healthy(&snapshot.registry));
         }
@@ -1728,8 +1732,9 @@ impl<H: RouterHost> Call<'_, H> {
     ) -> Result<RouterResponse<H::Response>, Failed> {
         let (snapshot, op, request, at) = (level.snapshot, level.op, level.request, level.at);
         let target = &level.target;
-        let deployment =
-            Arc::new(crate::registry::Deployment::unrouted(&target.group).map_err(Error::from)?);
+        let deployment = Arc::new(
+            crate::registry::Deployment::unrouted_stand_in(&target.group).map_err(Error::from)?,
+        );
         let attempt = Attempt {
             op: op.clone(),
             request: request.clone(),
@@ -1768,7 +1773,7 @@ impl<H: RouterHost> Call<'_, H> {
                     &attempt,
                 ),
             }),
-            Err(failure) => Err(self.failed(failure, None).into()),
+            Err(failure) => Err(self.record_attempt_failure(failure, None).into()),
         }
     }
 
@@ -1778,9 +1783,14 @@ impl<H: RouterHost> Call<'_, H> {
         deployment: &crate::registry::Deployment,
         failure: &AttemptError,
     ) {
-        let counted = if failure.answered_tokens > 0 {
+        let counted = if failure.billed_response_tokens > 0 {
             self.health()
-                .add_usage(deployment, None, f64::from(failure.answered_tokens), 1.0)
+                .add_usage(
+                    deployment,
+                    None,
+                    f64::from(failure.billed_response_tokens),
+                    1.0,
+                )
                 .await
                 .map(|_| ())
         } else if failure.uncounted_request {
@@ -1967,7 +1977,7 @@ fn counting() -> SelectInputs {
 
 /// `_async_get_healthy_deployments` finds no group for a deployment id, so a call by id counts no
 /// deployments when deciding whether to retry.
-fn counted(candidates: &Candidates, n: usize) -> usize {
+fn retry_deployment_count(candidates: &Candidates, n: usize) -> usize {
     if candidates.kind.is_single() { 0 } else { n }
 }
 

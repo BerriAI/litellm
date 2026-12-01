@@ -24,12 +24,12 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import (
-    NativeDatabaseFailure,
+from litellm.rust_bridge._rust import (
     RustAccessGroupRepository,
     RustAgentIdentityRepository,
     RustAuditLogRepository,
     RustBudgetRepository,
+    RustDatabaseFailure,
     RustEndUserRepository,
     RustJwtKeyMappingRepository,
     RustKeyOwnersRepository,
@@ -46,12 +46,24 @@ from litellm.rust_bridge._native import (
 )
 
 
-def native_database_failure(kind: Literal["unreachable", "capacity", "other"]) -> NativeDatabaseFailure:
-    failure: Final = NativeDatabaseFailure(f"database query failed: {kind}")
+def native_database_failure(kind: Literal["unreachable", "capacity", "other"]) -> RustDatabaseFailure:
+    failure: Final = RustDatabaseFailure(f"database query failed: {kind}")
     failure.kind = kind
     failure.unavailable = kind != "other"
     failure.requeue_safe = False
     return failure
+
+
+def _key_view_json(view: LiteLLM_VerificationTokenView) -> str:
+    """Timestamps end in ``+00:00`` like the Rust key repository writes them, which Python 3.10 can read back."""
+    timestamps: Final = {
+        name: (value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc))
+        .astimezone(timezone.utc)
+        .isoformat()
+        for name, value in view
+        if isinstance(value, datetime)
+    }
+    return json.dumps({**view.model_dump(mode="json"), **timestamps})
 
 
 @dataclass
@@ -68,7 +80,7 @@ class FakeKeyStore:
         row = source.get(token)
         if isinstance(row, Exception):
             raise row
-        return None if row is None else LiteLLM_VerificationTokenView(**row).model_dump_json()
+        return None if row is None else _key_view_json(LiteLLM_VerificationTokenView(**row))
 
 
 @dataclass(frozen=True)
@@ -223,12 +235,12 @@ class FakeModelAccessGroupStore:
     error: Exception | None = None
     budget_lookups: list[tuple[str, ...]] = field(default_factory=list)
 
-    async def names(self, limit: int) -> list[str]:
+    async def find_names(self, limit: int) -> list[str]:
         if self.error is not None:
             raise self.error
         return list(self.groups)[:limit]
 
-    async def budgets(self, names: Sequence[str]) -> list[tuple[str, float, float | None, bool]]:
+    async def find_budgets(self, names: Sequence[str]) -> list[tuple[str, float, float | None, bool]]:
         self.budget_lookups.append(tuple(names))
         if self.error is not None:
             raise self.error
@@ -647,7 +659,8 @@ class FakeAccessGroupStore(FakeFindStore):
 
 class FakeObjectPermissionStore(FakeFindStore):
     async def find_by_object_permission_id(self, object_permission_id: str, *, use_writer: bool = False) -> str | None:
-        return await self._find(object_permission_id, use_writer=use_writer)
+        found: Final = await self._find(object_permission_id, use_writer=use_writer)
+        return None if found is None else json.dumps({"mcp_auth_profiles": None, **json.loads(found)})
 
 
 class FakeKeyReader:
@@ -685,7 +698,7 @@ class FakeTagStore:
         self._rows.batches.append(names)
         return [encoded for name in names if (encoded := _encoded(self._rows.reader.get(name))) is not None]
 
-    async def names(self, limit: int) -> list[str]:
+    async def find_names(self, limit: int) -> list[str]:
         self._rows.name_listings.append(limit)
         if self._rows.names_error is not None:
             raise self._rows.names_error

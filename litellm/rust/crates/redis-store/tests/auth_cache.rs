@@ -170,7 +170,7 @@ async fn local_team_spend_preserves_the_roster_and_deadline_without_recreating_a
         Some(row(vec![member.clone(), peer], 2.5))
     );
     let Some(Value::Dict(compact)) = cache
-        .team_fields(None, &key, None, Some("a"))
+        .get_team_fields(None, &key, None, Some("a"))
         .await
         .unwrap()
     else {
@@ -211,7 +211,7 @@ async fn redis_ttl(raw: &RedisClient, key: &str) -> Duration {
     remaining
 }
 
-/// The spellings `tests/unit/redis/stores/test_auth_cache.py` checks against `main`'s f-strings.
+/// The spellings `tests/unit/redis/stores/test_auth_cache.py` checks against Python's f-strings.
 #[rstest]
 #[case(AuthObject::Key(KEY_OBJECT.to_owned()), KEY_OBJECT)]
 #[case(AuthObject::User("user-1".to_owned()), "user-1")]
@@ -683,7 +683,7 @@ async fn an_eviction_broadcast_drops_only_this_pods_copy_and_the_next_read_refil
     assert!(!this_pod.add_local_team_spend(&team_id("t1"), 1.0).unwrap());
     assert_eq!(
         this_pod
-            .team_fields(None, &team_id("t1"), None, None)
+            .get_team_fields(None, &team_id("t1"), None, None)
             .await
             .unwrap(),
         Some(team("new"))

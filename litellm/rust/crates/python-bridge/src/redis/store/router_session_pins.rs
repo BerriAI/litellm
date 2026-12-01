@@ -7,10 +7,10 @@ use litellm_redis_store::{
 use pyo3::prelude::*;
 
 use super::{
-    NativePending, duration, kind_error, pending, policy::router_tier_policies, python_clock,
-    redis_async, remote, request::NativeSend, unwrap_values, value::PyValue,
+    RustPending, duration, kind_error, pending, policy::router_tier_policies, python_clock,
+    redis_async, remote, request::RustSend, unwrap_values, value::PyValue,
 };
-use crate::redis::client::NativeRedisClient;
+use crate::redis::client::PyRedisClient;
 
 fn pin(value: Option<litellm_python_compat::Value>) -> Option<PyValue> {
     value.map(PyValue)
@@ -92,16 +92,16 @@ impl From<PyPinKey> for PinKey {
 }
 
 /// The router's session affinity pins, behind `RouterSessionPinStore`.
-#[pyclass(frozen, name = "NativeRouterSessionPins")]
-pub(crate) struct NativeRouterSessionPins(Arc<RouterSessionPins>);
+#[pyclass(frozen, name = "RouterSessionPins")]
+pub(crate) struct PyRouterSessionPins(Arc<RouterSessionPins>);
 
 #[pymethods]
-impl NativeRouterSessionPins {
+impl PyRouterSessionPins {
     #[new]
     #[pyo3(signature = (client, clock=None))]
     fn new(
         py: Python<'_>,
-        client: Option<PyRef<'_, NativeRedisClient>>,
+        client: Option<PyRef<'_, PyRedisClient>>,
         clock: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         Ok(Self(Arc::new(RouterSessionPins::with_clock(
@@ -112,7 +112,7 @@ impl NativeRouterSessionPins {
     }
 
     /// Adds the Redis tier and keeps memory; `false` when one was already attached.
-    fn attach(&self, client: PyRef<'_, NativeRedisClient>) -> bool {
+    fn attach(&self, client: PyRef<'_, PyRedisClient>) -> bool {
         self.0.attach(remote(&client))
     }
 
@@ -166,8 +166,8 @@ impl NativeRouterSessionPins {
         })
     }
 
-    /// The read script, declared on the batch the caller's `NativeSend` picked.
-    fn read(&self, key: PyPinKey, ttl_seconds: f64, send: &NativeSend) -> PyResult<NativePending> {
+    /// The read script, declared on the batch the caller's `RustSend` picked.
+    fn read(&self, key: PyPinKey, ttl_seconds: f64, send: &RustSend) -> PyResult<RustPending> {
         let declared = self
             .0
             .read(send.send(), &key.into(), duration(ttl_seconds)?)
@@ -212,6 +212,10 @@ impl NativeRouterSessionPins {
             )
             .map(PyValue)
             .map_err(kind_error)
+    }
+
+    fn flush_local(&self) -> PyResult<()> {
+        self.0.flush_local().map_err(kind_error)
     }
 }
 

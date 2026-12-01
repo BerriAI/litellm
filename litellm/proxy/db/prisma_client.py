@@ -165,6 +165,9 @@ if TYPE_CHECKING:
         def litellm_mcpuserenvvars(self) -> TableActions[prisma_models.LiteLLM_MCPUserEnvVars]: ...
 
         @property
+        def litellm_modeltable(self) -> TableActions[prisma_models.LiteLLM_ModelTable]: ...
+
+        @property
         def litellm_objectpermissiontable(self) -> TableActions[prisma_models.LiteLLM_ObjectPermissionTable]: ...
 
         @property
@@ -239,10 +242,11 @@ class _PrismaEngine(Protocol):
 
 
 class _PrismaClient(Protocol):
-    _Prisma__engine: _PrismaEngine
-
     @property
     def _engine(self) -> _PrismaEngine: ...
+
+    @_engine.setter
+    def _engine(self, engine: _PrismaEngine) -> None: ...
 
 
 class _PrismaDrainTracker:
@@ -503,7 +507,7 @@ class PrismaWrapper:
 
     @staticmethod
     def _write_engine(prisma_client: _PrismaClient, engine: _PrismaEngine) -> None:
-        prisma_client._Prisma__engine = engine
+        prisma_client._engine = engine
 
     def _instrument_prisma_client(self, prisma_client: "Prisma | _PrismaClient") -> _PrismaDrainTracker | None:
         from prisma.errors import ClientNotConnectedError
@@ -1091,6 +1095,8 @@ class PrismaWrapper:
         async def execute_raw(self, query: str, *args: object) -> int: ...
 
         async def query_first(self, query: str, *args: object) -> Mapping[str, object] | None: ...
+
+        async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
 
         def tx(
             self, *, max_wait: int | timedelta = _DEFAULT_TX_MAX_WAIT, timeout: int | timedelta = _DEFAULT_TX_TIMEOUT

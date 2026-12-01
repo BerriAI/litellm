@@ -1,7 +1,7 @@
 //! A sink adapter that scrubs secrets from every record before the inner sink sees it. A host whose output does no
 //! redaction of its own, such as one that prints records to stderr, wraps its sink in it.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use litellm_redaction::{REDACTED, SecretRedactor};
 use parking_lot::RwLock;
@@ -60,7 +60,7 @@ impl Scrub<'_> {
         if text.lines().any(|line| event_data(line).is_some()) {
             return self.events(name, text);
         }
-        self.leaf(name, text)
+        self.leaf(name, text).into_owned()
     }
 
     /// A stream chunk, with each event's JSON scrubbed value by value and the lines between them scrubbed as text.
@@ -82,27 +82,31 @@ impl Scrub<'_> {
         scrubbed
     }
 
-    /// A value is scrubbed with its name, so one under a name like `api_key` is hidden whatever it looks like.
-    fn leaf(&self, name: &str, text: &str) -> String {
-        self.0
-            .try_redact_structured(Some(name), text)
-            .unwrap_or_else(|_| REDACTED.to_owned())
+    /// A value is scrubbed with its name, so one under a name like `api_key` is hidden whatever it looks like. Text
+    /// with nothing to hide is borrowed, and text that could not be searched is owned, as all of it is hidden.
+    fn leaf<'t>(&self, name: &str, text: &'t str) -> Cow<'t, str> {
+        self.0.find_structured(Some(name), text).map_or_else(
+            |_| Cow::Owned(REDACTED.to_owned()),
+            |found| found.into_cow(),
+        )
+    }
+
+    fn key<'t>(&self, key: &'t str) -> Cow<'t, str> {
+        self.0.find(key).map_or_else(
+            |_| Cow::Owned(REDACTED.to_owned()),
+            |found| found.into_cow(),
+        )
     }
 
     /// Every part of a JSON value that can hold text is scrubbed: strings and numbers under their key, and the keys
-    /// themselves, since a caller may use a secret as a key.
+    /// themselves, since a caller may use a secret as a key. What has nothing to hide is kept as it is.
     fn document(&self, name: &str, value: Value) -> Value {
         match value {
-            Value::String(text) => self.leaf(name, &text).into(),
-            Value::Number(number) => {
-                let text = number.to_string();
-                let scrubbed = self.leaf(name, &text);
-                if scrubbed == text {
-                    Value::Number(number)
-                } else {
-                    scrubbed.into()
-                }
-            }
+            Value::String(text) => scrub_text(text, |text| self.leaf(name, text)).into(),
+            Value::Number(number) => match self.leaf(name, &number.to_string()) {
+                Cow::Borrowed(_) => Value::Number(number),
+                Cow::Owned(scrubbed) => scrubbed.into(),
+            },
             Value::Array(items) => items
                 .into_iter()
                 .map(|item| self.document(name, item))
@@ -111,13 +115,21 @@ impl Scrub<'_> {
                 .into_iter()
                 .map(|(key, entry)| {
                     let scrubbed = self.document(&key, entry);
-                    (self.0.redact(&key), scrubbed)
+                    (scrub_text(key, |key| self.key(key)), scrubbed)
                 })
                 .collect::<Map<String, Value>>()
                 .into(),
             other => other,
         }
     }
+}
+
+fn scrub_text(text: String, scrub: impl for<'t> FnOnce(&'t str) -> Cow<'t, str>) -> String {
+    let scrubbed = match scrub(&text) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(scrubbed) => Some(scrubbed),
+    };
+    scrubbed.unwrap_or(text)
 }
 
 fn json_document(text: &str) -> Option<Value> {
@@ -146,8 +158,8 @@ fn event_data(line: &str) -> Option<EventData<'_>> {
 }
 
 impl<S: Sink> Sink for Scrubbed<S> {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        self.sink.enabled(metadata)
+    fn is_enabled(&self, metadata: &Metadata<'_>) -> bool {
+        self.sink.is_enabled(metadata)
     }
 
     fn emit(&self, record: &Record) {

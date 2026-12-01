@@ -1,6 +1,6 @@
 use crate::{
     AuthHost,
-    authn::key::{self, Credential, KeyRequest, KeySettings, Prechecked, Verified},
+    authn::key::{self, KeyRequest, KeySettings, KeySource, Prechecked, Verified},
     authz::RoutePolicy,
     host::KeyRow,
     identity::{
@@ -17,7 +17,7 @@ pub(crate) async fn authenticate<H: AuthHost>(
     request: &KeyRequest<'_>,
     settings: &KeySettings,
     policy: &RoutePolicy<'_>,
-    credential: Credential<'_, KeyRow<H>>,
+    credential: KeySource<'_, KeyRow<H>>,
 ) -> KeyOutcome<H::Rows> {
     let checked = key::precheck::<H::Rows>(request.route, credential, settings)
         .map_err(|denial| Refused::new(denial, None))?;
@@ -36,8 +36,8 @@ pub(crate) async fn authenticate<H: AuthHost>(
         Verified::MasterKey { hash, end_user } => Ok(KeyIdentity::MasterKey { hash, end_user }),
         Verified::CachedAdmin { key, end_user } => Ok(KeyIdentity::CachedAdmin { key, end_user }),
         Verified::VirtualKey { key, end_user } => {
-            let principal = identity::key::principal(host, key, end_user).await?;
-            let admitted = crate::admission::key(host, principal, request, settings).await?;
+            let principal = identity::key::resolve_principal(host, key, end_user).await?;
+            let admitted = crate::admission::admit_key(host, principal, request, settings).await?;
             Ok(KeyIdentity::VirtualKey(Box::new(KeyContext::from(
                 admitted,
             ))))
@@ -54,12 +54,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        Error, KeyDenial, KeyHash, MasterKey, Token,
+        Affiliation, Error, Holder, KeyDenial, KeyHash, MasterKey, Named, Team, TeamCopy, Token,
         authn::{
             jwt::JwtSettings,
             key::{KeyRecord, Keyed},
         },
-        identity::key::TeamGrant,
         testing::{Labels, ScriptedHost},
     };
 
@@ -68,7 +67,7 @@ mod tests {
         host: &ScriptedHost,
         request: &KeyRequest<'_>,
         settings: &KeySettings,
-        credential: Credential<'_, String>,
+        credential: KeySource<'_, String>,
     ) -> KeyOutcome<Labels> {
         let jwt = JwtSettings::default();
         super::authenticate(
@@ -131,13 +130,7 @@ mod tests {
             now: NOW,
             runs_inference_checks: route == "/chat/completions",
         };
-        authenticate(
-            host,
-            &request,
-            settings,
-            Credential::Presented(Some(&token)),
-        )
-        .await
+        authenticate(host, &request, settings, KeySource::Presented(Some(&token))).await
     }
 
     async fn run_resolved(
@@ -155,8 +148,8 @@ mod tests {
             record,
             row: "mapped".to_owned(),
         };
-        let credential = Credential::Resolved {
-            key: resolved,
+        let credential = KeySource::Resolved {
+            key: Box::new(resolved),
             end_user_id: None,
         };
         authenticate(host, &request, settings, credential).await
@@ -208,7 +201,7 @@ mod tests {
             now: NOW,
             runs_inference_checks: true,
         };
-        let outcome = authenticate(&host, &request, &settings, Credential::Presented(None)).await;
+        let outcome = authenticate(&host, &request, &settings, KeySource::Presented(None)).await;
         assert_eq!(
             outcome.map_err(|refused| *refused.error),
             Err(KeyDenial::MissingKey.into())
@@ -285,7 +278,7 @@ mod tests {
         };
         assert_eq!(
             run(&host, "sk-1", "/chat/completions", &settings).await,
-            Err(Error::BudgetExceeded(over_budget()))
+            Err(Error::EndUserBudgetExceeded(over_budget()))
         );
         assert_eq!(host.calls(), ["prefetch_identity - unread", "end_user -"]);
     }
@@ -335,12 +328,12 @@ mod tests {
             runs_inference_checks: true,
         };
         let credential = match credential_end_user {
-            None => Credential::Presented(Some(&token)),
-            Some(end_user_id) => Credential::Resolved {
-                key: Keyed {
+            None => KeySource::Presented(Some(&token)),
+            Some(end_user_id) => KeySource::Resolved {
+                key: Box::new(Keyed {
                     record: virtual_key(),
                     row: "mapped".to_owned(),
-                },
+                }),
                 end_user_id: Some(end_user_id),
             },
         };
@@ -552,21 +545,36 @@ mod tests {
             db: Some(KeyRecord {
                 user_id: Some("u".to_owned()),
                 team_id: Some("t".to_owned()),
+                org_id: Some("o".to_owned()),
                 project_id: Some("p".to_owned()),
                 ..virtual_key()
             }),
             key_owner: Some(false),
             key_team_found: true,
+            orgs: [(
+                "o",
+                crate::identity::jwt::Org {
+                    organization_id: "o".to_owned(),
+                    row: "organization o".to_owned(),
+                },
+            )]
+            .into(),
             ..ScriptedHost::default()
         };
         assert_eq!(
             context(run(&host, "sk-1", "/chat/completions", &settings).await),
             KeyContext {
                 key: "db+prepared".to_owned(),
+                affiliation: Affiliation {
+                    holder: Holder::Member {
+                        user: Named::Stored("owner u".to_owned()),
+                        team: Team::Row("team t".to_owned()),
+                        membership: Some("membership u t".to_owned()),
+                    },
+                    org: Some(Named::Stored("organization o".to_owned())),
+                    project: Some(Named::Stored("project p".to_owned())),
+                },
                 end_user: "end-user".to_owned(),
-                owner: Some("owner u".to_owned()),
-                team: TeamGrant::Loaded("team t".to_owned()),
-                project: Some("project p".to_owned()),
             }
         );
         assert_eq!(
@@ -579,6 +587,8 @@ mod tests {
                 "prefetch db end-user",
                 "key_owner u",
                 "key_team t",
+                "org o",
+                "membership u t",
                 "project p",
                 "temp_budget db",
                 "normalize db+prepared",
@@ -748,19 +758,36 @@ mod tests {
         );
     }
 
+    fn copy(team_id: &str, object_permission: Option<&str>) -> Team<Labels> {
+        Team::KeyCopy(TeamCopy {
+            team_id: team_id.to_owned(),
+            object_permission: object_permission.map(str::to_owned),
+        })
+    }
+
     #[rstest]
-    #[case::no_team(None, None, true, TeamGrant::NoTeam)]
-    #[case::ui_team(Some("litellm-dashboard"), None, true, TeamGrant::KeyCopy(None))]
-    #[case::unresolvable_team(Some("t"), None, false, TeamGrant::KeyCopy(None))]
-    #[case::unresolvable_team_with_permission(Some("t"), Some("op"), false, TeamGrant::KeyCopy(Some("permission op".to_owned())))]
-    #[case::resolved_team(Some("t"), Some("op"), true, TeamGrant::Loaded("team t".to_owned()))]
+    #[case::no_team(None, None, true, None)]
+    #[case::ui_team(
+        Some("litellm-dashboard"),
+        None,
+        true,
+        Some(copy("litellm-dashboard", None))
+    )]
+    #[case::unresolvable_team(Some("t"), None, false, Some(copy("t", None)))]
+    #[case::unresolvable_team_with_permission(
+        Some("t"),
+        Some("op"),
+        false,
+        Some(copy("t", Some("permission op")))
+    )]
+    #[case::resolved_team(Some("t"), Some("op"), true, Some(Team::Row("team t".to_owned())))]
     #[tokio::test]
     async fn team_falls_back_to_the_key_copy(
         settings: KeySettings,
         #[case] team_id: Option<&str>,
         #[case] team_object_permission_id: Option<&str>,
         #[case] key_team_found: bool,
-        #[case] expected: TeamGrant<Labels>,
+        #[case] expected: Option<Team<Labels>>,
     ) {
         let host = ScriptedHost {
             cached: Some(KeyRecord {
@@ -772,8 +799,11 @@ mod tests {
             ..ScriptedHost::default()
         };
         assert_eq!(
-            context(run(&host, "sk-1", "/chat/completions", &settings).await).team,
-            expected
+            context(run(&host, "sk-1", "/chat/completions", &settings).await)
+                .affiliation
+                .holder
+                .team(),
+            expected.as_ref()
         );
     }
 
@@ -867,7 +897,8 @@ mod tests {
             ..ScriptedHost::default()
         };
         let context = context(run(&host, "sk-1", "/chat/completions", &settings).await);
-        assert_eq!((context.key.as_str(), context.owner), (key, None));
+        let owner = context.affiliation.holder.user().and_then(Named::as_stored);
+        assert_eq!((context.key.as_str(), owner), (key, None));
     }
 
     #[rstest]
@@ -887,12 +918,12 @@ mod tests {
                 ..virtual_key()
             }),
             team_refreshed_at: Some(at(2)),
-            failing: HashMap::from([(declining, Error::HostDeclined)]),
+            failing: HashMap::from([(declining, Error::NeedsPython)]),
             ..ScriptedHost::default()
         };
         assert_eq!(
             run(&host, "sk-1", "/chat/completions", &settings).await,
-            Err(Error::HostDeclined)
+            Err(Error::NeedsPython)
         );
     }
 
@@ -941,6 +972,22 @@ mod tests {
                 "normalize mapped+prepared"
             ]
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_resolved_key_refused_for_its_end_users_budget_is_a_key_budget_refusal(
+        settings: KeySettings,
+    ) {
+        let host = ScriptedHost {
+            end_user_over_budget: Some(over_budget()),
+            ..ScriptedHost::default()
+        };
+        let refused = run_resolved(&host, virtual_key(), &settings)
+            .await
+            .unwrap_err();
+        assert_eq!(*refused.error, Error::BudgetExceeded(over_budget()));
+        assert_eq!(refused.key.as_deref(), Some("mapped"));
     }
 
     #[rstest]

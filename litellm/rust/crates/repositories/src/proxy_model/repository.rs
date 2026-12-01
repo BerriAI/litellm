@@ -24,7 +24,7 @@ impl ProxyModelRepository {
     /// Every stored deployment, in no particular order. Read from the writer, so a model another pod just
     /// added is never missing and one it just deleted never lingers, unless the writer is down, when the replica
     /// keeps a boot during a writer outage loading models, like Python's `get_models_from_db`.
-    pub async fn all(&self) -> Result<Vec<ProxyModel>, litellm_db::Error> {
+    pub async fn find_all(&self) -> Result<Vec<ProxyModel>, litellm_db::Error> {
         self.database
             .run(FIND_PROXY_MODELS, || async {
                 let mut session = self.database.writer_preferred_session().await?;

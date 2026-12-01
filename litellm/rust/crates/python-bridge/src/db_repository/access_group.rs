@@ -3,7 +3,7 @@ use std::sync::Arc;
 use litellm_repositories::AccessGroupRepository;
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The access group repository. `find_by_access_group_id` answers an access group as JSON text, or `None`.
 #[pyclass(frozen)]
@@ -12,7 +12,7 @@ pub(crate) struct RustAccessGroupRepository(Arc<AccessGroupRepository>);
 #[pymethods]
 impl RustAccessGroupRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(AccessGroupRepository::new(
             database.repository_database()?,
         ))))

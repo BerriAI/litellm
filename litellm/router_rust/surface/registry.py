@@ -64,7 +64,13 @@ from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.cost_calculator import base_model_for_pricing, bedrock_profile_pricing, cost_map_key_declared_prices
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, without
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    prompt_management_callback_names,
+    set_item,
+    subscript,
+    without,
+)
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
@@ -150,7 +156,7 @@ if TYPE_CHECKING:
     from litellm.router_rust.steps.callbacks import OptionalChecks
     from litellm.router_rust.steps.prerouting import PreRoutingStrategies
     from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
     from litellm.types.utils import ModelInfo as ModelMapInfo
 
 # The PTU share teams and the team ceilings read so far.
@@ -1375,7 +1381,7 @@ class HostRegistry(HostModelInfo):
                 deployment.model_info["supported_environments"],
             )
             return None
-        for pattern in deployment.litellm_params.get("tag_regex") or []:
+        for pattern in deployment.litellm_params.tag_regex or []:
             try:
                 re.compile(pattern)
             except re.error as exc:
@@ -1421,7 +1427,9 @@ class HostRegistry(HostModelInfo):
                 deployment.litellm_params.drop_params,
             )
         dynamic: Final = self._host.dynamic()
-        if "/" in litellm_model and litellm_model.split("/")[0] in dynamic.known_custom_logger_compatible_callbacks:
+        if "/" in litellm_model and litellm_model.split("/", 1)[0] in prompt_management_callback_names(
+            dynamic.known_custom_logger_compatible_callbacks
+        ):
             return None
         if declared_authenticating_provider(litellm_model, deployment.litellm_params.custom_llm_provider) is not None:
             _, provider = self._model_group_llm_provider(deployment.litellm_params)
@@ -1539,7 +1547,7 @@ class HostRegistry(HostModelInfo):
                 self._live_info.pop(model_id, None)
         data_sources: Final = deployment.litellm_params.get("dataSources", []) or []
         for source, key, value in data_source_values:
-            data_sources[source]["parameters"][key] = value
+            set_item(subscript(subscript(data_sources, source), "parameters"), key, value)
         if custom_llm_provider is not None:
             self._initialize_deployment_for_pass_through(deployment, custom_llm_provider)
         if self.strategies is not None:
@@ -2195,12 +2203,12 @@ class HostRegistry(HostModelInfo):
             if deployment is not None and deployment.model_name:
                 return deployment.model_name
             return model_id
-        listed, serving, raw = handle.lookup_name_serving(model_id, self._list_scope(None))
+        serving, raw = handle.lookup_name_serving(model_id, self._list_scope(None))
         self._raise_at(raw)
-        if not listed:
+        if not serving.listed:
             return None
-        if serving is not None:
-            return serving
+        if serving.name is not None:
+            return serving.name
         if self._core_is_recognized_model(model_id):
             return model_id
         if custom_llm_provider is None:

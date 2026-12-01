@@ -85,7 +85,7 @@ impl StoredReservation {
         }
     }
 
-    fn restored(self, reserved_at: f64) -> EnqueuedReservation {
+    fn into_reservation(self, reserved_at: f64) -> EnqueuedReservation {
         EnqueuedReservation {
             tokens: self.tokens,
             scopes: self.scopes.into_iter().chain(self.project_scopes).collect(),
@@ -328,7 +328,7 @@ impl EnqueuedTokens {
         let reserved_at = reservation
             .reserved_at_monotonic
             .unwrap_or_else(|| self.now());
-        let serialized = serialized(reservation);
+        let serialized = serialize_reservation(reservation);
         let elapsed = self.now() - reserved_at;
         let ttl_seconds = (ENQUEUED_TTL_SECONDS - elapsed.ceil() as i64).max(1);
         let key = record_key(batch_id);
@@ -378,7 +378,7 @@ impl EnqueuedTokens {
             Local::Number(_) | Local::Slots(_) => None,
         };
         match parsed {
-            Some(stored) => Some(stored.restored(self.now())),
+            Some(stored) => Some(stored.into_reservation(self.now())),
             None => {
                 tracing::warn!(
                     batch_id,
@@ -399,7 +399,7 @@ impl EnqueuedTokens {
     }
 }
 
-pub fn serialized(reservation: &EnqueuedReservation) -> String {
+pub fn serialize_reservation(reservation: &EnqueuedReservation) -> String {
     serde_json::to_string(&StoredReservation::of(reservation)).unwrap_or_default()
 }
 
@@ -463,7 +463,7 @@ mod tests {
             panic!("fits");
         };
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&serialized(&granted)).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&serialize_reservation(&granted)).unwrap(),
             json!({"tokens": 10, "scopes": [{"key": "api_key", "value": "v", "limit": 100, "tokens": null}],
                    "backend": "memory", "owner": store.owner, "project_scopes": []})
         );
@@ -518,7 +518,8 @@ mod tests {
         else {
             panic!("fits");
         };
-        let stored: serde_json::Value = serde_json::from_str(&serialized(&granted)).unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_str(&serialize_reservation(&granted)).unwrap();
         assert_eq!(
             stored["scopes"],
             json!([{"key": "team", "value": "v", "limit": 100, "tokens": null}])

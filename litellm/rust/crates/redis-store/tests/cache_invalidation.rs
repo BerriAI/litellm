@@ -134,10 +134,8 @@ async fn arrived<T>(received: &mut BoxStream<'static, T>) -> Option<T> {
         .flatten()
 }
 
-// `Cache` assigns `cache_params.namespace` to the `RedisCache` after building it, so the native
-// client carries none, while main read the channel's prefix off the `RedisCache`
 #[tokio::test]
-async fn a_namespace_the_client_does_not_carry_prefixes_the_channel_on_the_wire() {
+async fn the_namespace_it_is_given_prefixes_the_channel_on_the_wire() {
     const PREFIXED: &str = "prod:litellm_proxy.auth_cache_invalidation";
     let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
     let client = connect(&deployment);
@@ -175,7 +173,7 @@ async fn a_namespace_the_client_does_not_carry_prefixes_the_channel_on_the_wire(
     assert_eq!(from_another_worker, evict("k"));
 }
 
-// The breaker opens during a Redis outage and stays open for its recovery timeout. main published
+// The breaker opens during a Redis outage and stays open for its recovery timeout. Python published
 // through redis-py's pub/sub client, outside the breaker, so a block reached the other workers as
 // soon as Redis was back
 #[tokio::test]
@@ -201,7 +199,7 @@ async fn an_open_breaker_does_not_hold_back_an_invalidation() {
         arrived(&mut received).await
     })
     .await;
-    breaker.failed(Failure::Hard, Instant::now());
+    breaker.record_failure(Failure::Hard, Instant::now());
 
     assert!(publisher.publish(&evict("team_id:t1")));
     let single = eventually(async || {
@@ -259,7 +257,7 @@ async fn a_redis_that_never_answers_drops_publishes_past_the_waiting_cap_and_bou
 
 #[rstest]
 #[case::an_auth_object("team_id:t1")]
-#[case::a_spend_floor("spend_db_floor:spend:key:abc")]
+#[case::a_floor_of_no_spend_counter("spend_db_floor:spend:unknown:x")]
 #[case::an_unknown_spend_entity("spend:unknown:x")]
 #[tokio::test]
 async fn a_set_for_a_key_that_is_no_spend_counter_writes_nothing(#[case] outside: &str) {
@@ -280,6 +278,42 @@ async fn a_set_for_a_key_that_is_no_spend_counter_writes_nothing(#[case] outside
     assert_eq!(
         auth_cache.get_local(&team).unwrap(),
         Some(Value::from("cached"))
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_spend_reset_sets_the_floor_a_counter_is_repaired_to_and_an_eviction_drops_it() {
+    let auth_cache = AuthCache::new(None, Settings::default());
+    let spend_counters = SpendCounters::new(None);
+    let counter = SpendCounter::Team {
+        team_id: "t".to_owned(),
+        window: None,
+    };
+
+    cache_invalidation::apply(
+        &set(
+            "spend_db_floor:spend:team:t",
+            Number::Float(0.5),
+            Some(Number::Int(5)),
+        ),
+        &auth_cache,
+        &spend_counters,
+    );
+    let set = spend_counters.floor(&counter).unwrap();
+    cache_invalidation::apply(
+        &evict("spend_db_floor:spend:team:t"),
+        &auth_cache,
+        &spend_counters,
+    );
+
+    assert_eq!(
+        (
+            set,
+            spend_counters.floor(&counter).unwrap(),
+            spend_counters.get_local(&counter).unwrap()
+        ),
+        (Some(Number::Float(0.5)), None, None)
     );
 }
 

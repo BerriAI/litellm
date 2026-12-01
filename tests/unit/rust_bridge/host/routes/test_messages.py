@@ -44,7 +44,8 @@ from litellm.llms.custom_httpx.http_handler import (
     exclude_rsa_key_exchange_and_chacha20,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params dict is untyped
 )
-from litellm.rust_bridge import _native
+from litellm.rust_bridge import _rust
+from litellm.rust_bridge._rust import StsFailure
 from litellm.rust_bridge.host import callbacks_legacy_python
 from litellm.rust_bridge.host.routes import messages as messages_host
 from litellm.rust_bridge.host.routes.messages import response
@@ -526,7 +527,7 @@ def test_body_params_keep_a_call_param_and_an_unknown_key_out_of_the_body() -> N
 
 
 def test_the_rust_route_reads_the_params_the_python_handler_keeps() -> None:
-    assert frozenset(_native.messages_optional_params()) == anthropic_messages_optional_param_keys()
+    assert frozenset(_rust.messages_optional_params()) == anthropic_messages_optional_param_keys()
 
 
 def _marked(phase: str | None = None, *args: object) -> ValueError:
@@ -1800,6 +1801,77 @@ async def test_pre_request_hooks_keep_the_callers_provider_over_the_hook(monkeyp
     assert hooked["custom_llm_provider"] == "anthropic"
 
 
+def _tool_round(tool_use_id: str) -> list[dict[str, object]]:
+    return [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": tool_use_id, "name": "Bash", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": "ok"}]},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "api_base", "base_env", "sent_id"),
+    [
+        pytest.param("anthropic/kimi-k2", "http://kimi.test", None, "functions.Bash:0", id="other-model-custom-base"),
+        pytest.param("anthropic/sonnet-prod", "http://gateway.test", None, "functions.Bash:0", id="alias-gateway-base"),
+        pytest.param(
+            "anthropic/claude-sonnet-4-5", "http://kimi.test", None, "functions.Bash:0", id="claude-name-custom-base"
+        ),
+        pytest.param("anthropic/kimi-k2", None, "ANTHROPIC_API_BASE", "functions.Bash:0", id="anthropic-api-base-env"),
+        pytest.param("anthropic/kimi-k2", None, None, "functions_Bash_0", id="anthropics-own-api"),
+        pytest.param(
+            "anthropic/my-sonnet",
+            "https://example.services.ai.azure.com/anthropic",
+            None,
+            "functions_Bash_0",
+            id="foundry",
+        ),
+        pytest.param("deepseek/deepseek-chat", None, None, "functions_Bash_0", id="other-native-provider"),
+        pytest.param("kimi-k2", "http://kimi.test", None, "functions_Bash_0", id="unresolved-provider"),
+    ],
+)
+async def test_pre_request_hooks_rewrite_tool_use_ids_only_for_an_upstream_that_enforces_anthropics_pattern(
+    monkeypatch: pytest.MonkeyPatch, model: str, api_base: str | None, base_env: str | None, sent_id: str
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_hook({})])
+    monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    if base_env is not None:
+        monkeypatch.setenv(base_env, "http://kimi.test")
+
+    hooked: Final = await messages_host.pre_request_hooks(
+        _hook_request(model=model, api_base=api_base, messages=_tool_round("functions.Bash:0"))
+    )
+
+    assert hooked["messages"] == _tool_round(sent_id)
+
+
+@pytest.mark.parametrize("asynchronous", [True, False])
+@pytest.mark.parametrize(
+    ("model", "sent_id"),
+    [
+        pytest.param("anthropic/kimi-k2", "functions.Bash:0", id="other-model"),
+        pytest.param("anthropic/claude-sonnet-4-5", "functions.Bash:0", id="claude-name"),
+    ],
+)
+def test_body_params_keep_tool_use_ids_for_a_custom_anthropic_base_whatever_the_model_name(
+    monkeypatch: pytest.MonkeyPatch, asynchronous: bool, model: str, sent_id: str
+) -> None:
+    monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", False)
+
+    fields: Final = messages_host.body_params(
+        {
+            "model": model,
+            "api_base": "http://kimi.test",
+            "messages": _tool_round("functions.Bash:0"),
+            "cache_control_injection_points": [{"location": "message", "role": "system"}],
+        },
+        asynchronous=asynchronous,
+    )
+
+    assert fields["messages"] == _tool_round(sent_id)
+
+
 def test_body_params_hand_hooked_messages_on_as_already_sanitized() -> None:
     hooked: Final = [{"role": "user", "content": [{"type": "text", "text": ""}]}]
 
@@ -2100,7 +2172,7 @@ async def test_answer_hands_the_interceptor_the_call_as_the_handler_does() -> No
         "litellm_call_id": "call-1",
     }
 
-    handed: Final = await messages_host.answer(owner, request, stream=False, hooked=False)
+    handed: Final = await messages_host.respond(owner, request, stream=False, hooked=False)
 
     assert isinstance(handed, dict)
     assert handed["messages"] == [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
@@ -2134,7 +2206,7 @@ async def test_answer_hands_a_hooked_call_on_with_the_callers_stream(
         **({"_websearch_interception_converted_stream": True} if converted else {}),
     }
 
-    handed: Final = await messages_host.answer(_Claims("anthropic"), request, stream=stream, hooked=True)
+    handed: Final = await messages_host.respond(_Claims("anthropic"), request, stream=stream, hooked=True)
 
     assert isinstance(handed, dict)
     assert handed["messages"] is hooked_messages
@@ -2264,12 +2336,12 @@ def test_sync_answer_serves_the_gateway_after_a_mock(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(mcp_handler, "anthropic_messages_with_mcp", run)
 
-    served: Final = messages_host.sync_answer(_gateway_request())
-    mocked: Final = messages_host.sync_answer({**_gateway_request(), "mock_response": "hi"})
+    served: Final = messages_host.sync_respond(_gateway_request())
+    mocked: Final = messages_host.sync_respond({**_gateway_request(), "mock_response": "hi"})
 
     assert served is not None and served.value is sentinel
     assert mocked is not None and isinstance(mocked.value, dict)
-    assert messages_host.sync_answer({**_CALL, "model": "anthropic/claude-sonnet-4-5"}) is None
+    assert messages_host.sync_respond({**_CALL, "model": "anthropic/claude-sonnet-4-5"}) is None
 
 
 @pytest.mark.parametrize(
@@ -3192,21 +3264,26 @@ def test_a_bedrock_sso_profile_without_a_usable_token_answers_401(
     ("sts_failure", "raised", "status"),
     (
         pytest.param(
-            ("rejected", "AssumeRole", "AccessDenied", "denied"), "ClientError", None, id="assume-role-denied"
+            StsFailure("rejected", "AssumeRole", "AccessDenied", "denied"),
+            "ClientError",
+            None,
+            id="assume-role-denied",
         ),
         pytest.param(
-            ("rejected", "AssumeRoleWithWebIdentity", "ExpiredTokenException", "expired"),
+            StsFailure("rejected", "AssumeRoleWithWebIdentity", "ExpiredTokenException", "expired"),
             "ClientError",
             None,
             id="expired-token",
         ),
-        pytest.param(("invalid_web_identity_token", "", "", "bad"), "AwsAuthError", 401, id="invalid-web-identity"),
-        pytest.param(("unreachable", "", "", ""), "EndpointConnectionError", None, id="sts-unreachable"),
+        pytest.param(
+            StsFailure("invalid_web_identity_token", "", "", "bad"), "AwsAuthError", 401, id="invalid-web-identity"
+        ),
+        pytest.param(StsFailure("unreachable", "", "", ""), "EndpointConnectionError", None, id="sts-unreachable"),
         pytest.param(None, "AuthenticationError", 401, id="no-sts-call"),
     ),
 )
 def test_a_bedrock_mantle_sts_failure_raises_the_class_the_mantle_signer_lets_through(
-    sts_failure: tuple[str, str, str, str] | None, raised: str, status: int | None
+    sts_failure: StsFailure | None, raised: str, status: int | None
 ) -> None:
     from botocore.exceptions import ClientError
 
@@ -3222,8 +3299,8 @@ def test_a_bedrock_mantle_sts_failure_raises_the_class_the_mantle_signer_lets_th
     assert mapped.__traceback__ is not None
     if isinstance(mapped, ClientError):
         assert sts_failure is not None
-        assert mapped.response.get("Error", {}).get("Code") == sts_failure[2]
-        assert mapped.operation_name == sts_failure[1]
+        assert mapped.response.get("Error", {}).get("Code") == sts_failure.code
+        assert mapped.operation_name == sts_failure.operation
 
 
 @pytest.mark.usefixtures("no_aws_credentials")
@@ -3859,12 +3936,14 @@ def test_a_mantle_route_credential_failure_logs_the_model_id_rust_names() -> Non
     ("sts_failure", "raised"),
     (
         pytest.param(None, "AuthenticationError", id="no-credentials"),
-        pytest.param(("rejected", "AssumeRole", "AccessDenied", "denied"), "ClientError", id="assume-role-denied"),
-        pytest.param(("unreachable", "", "", ""), "EndpointConnectionError", id="sts-unreachable"),
+        pytest.param(
+            StsFailure("rejected", "AssumeRole", "AccessDenied", "denied"), "ClientError", id="assume-role-denied"
+        ),
+        pytest.param(StsFailure("unreachable", "", "", ""), "EndpointConnectionError", id="sts-unreachable"),
     ),
 )
 def test_a_mantle_route_credential_failure_maps_the_kind_rust_names(
-    sts_failure: tuple[str, str, str, str] | None, raised: str
+    sts_failure: StsFailure | None, raised: str
 ) -> None:
     rust_error: Final = _credential_failure("unavailable")
     rust_error.messages_sts_failure = sts_failure  # pyright: ignore[reportAttributeAccessIssue]  # set by the Rust host

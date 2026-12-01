@@ -34,7 +34,10 @@ pub struct ActiveTeams {
 /// Oldest first, so a member seen under two classes in one window keeps its newest one, and the
 /// caller last, so it is listed under the class it just sent with whatever another pod's clock
 /// last saw it in.
-fn listed(seen: impl IntoIterator<Item = ActiveMember>, caller: ActiveMember) -> Vec<ActiveMember> {
+fn merge_members(
+    seen: impl IntoIterator<Item = ActiveMember>,
+    caller: ActiveMember,
+) -> Vec<ActiveMember> {
     let mut positions: HashMap<String, usize> = HashMap::new();
     let mut members: Vec<ActiveMember> = Vec::new();
     for active in seen.into_iter().chain([caller]) {
@@ -99,7 +102,7 @@ impl ActiveTeams {
                 ],
             ))
             .await?;
-        Ok(listed(
+        Ok(merge_members(
             seen.iter().filter_map(|member| ActiveMember::read(member)),
             caller,
         ))
@@ -134,12 +137,17 @@ impl ActiveTeams {
         }
         let mut oldest_first = members.clone();
         oldest_first.sort_by(|(_, earlier), (_, later)| earlier.total_cmp(later));
-        listed(
+        merge_members(
             oldest_first
                 .iter()
                 .filter_map(|(member, _)| ActiveMember::read(member)),
             caller,
         )
+    }
+
+    /// Drops everything this process holds in memory and leaves Redis alone.
+    pub fn flush_local(&self) {
+        self.local.lock().clear();
     }
 }
 
@@ -244,6 +252,6 @@ mod tests {
             .iter()
             .map(|(member, priority_class)| active(member, priority_class))
             .collect();
-        assert_eq!(listed(seen, caller), expected);
+        assert_eq!(merge_members(seen, caller), expected);
     }
 }

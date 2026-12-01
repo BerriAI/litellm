@@ -52,7 +52,7 @@ build/
 litellm/ui/litellm-dashboard/.next
 litellm/ui/litellm-dashboard/out
 litellm/rust/target/
-litellm/rust_bridge/_native*.so
+litellm/rust_bridge/_rust*.so
 *.log
 .env
 .env.local

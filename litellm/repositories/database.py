@@ -16,7 +16,7 @@ from litellm.proxy.db.native_database import (
     writer_token_rotation,
 )
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import DatabaseEndpoint, NativeDatabase, NativeDatabaseFailure
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustDatabaseFailure
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -31,10 +31,10 @@ def _token_refresh(
     return (asyncio.create_task(keep_token_fresh(install, rotation, current)),)
 
 
-async def _warn_if_unreachable(native: NativeDatabase) -> None:
+async def _warn_if_unreachable(native: RustDatabase) -> None:
     try:
         await native.health_check()
-    except NativeDatabaseFailure as error:
+    except RustDatabaseFailure as error:
         verbose_proxy_logger.warning(
             "Native database pool cannot reach the database, so operations ported to it will fail until it"
             " connects. Prisma is checked separately. Cause: %s",
@@ -45,7 +45,7 @@ async def _warn_if_unreachable(native: NativeDatabase) -> None:
 @dataclass(frozen=True, slots=True)
 class Database:
     prisma: "PrismaClient"
-    native: NativeDatabase | None
+    native: RustDatabase | None
     tasks: "tuple[asyncio.Task[None], ...]" = ()
     boot_probe: "asyncio.Task[None] | None" = None
 
@@ -72,7 +72,7 @@ class Database:
                     reader_url, reader_connections, replica=True, client_identity=client_identity(reader_url)
                 )
             )
-            native: Final = await NativeDatabase.connect(
+            native: Final = await RustDatabase.connect(
                 ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=proxy_service_logging),
                 writer,
                 reader,

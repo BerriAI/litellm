@@ -10,8 +10,8 @@ use crate::{
     proxy::EnvironmentProxies,
     settings::{HttpSettings, SslVerify, TcpKeepalive},
     tls::{
-        CipherSelection, KeyExchangeGroup, Tls12CipherSuite, Unsupported, approved, unapproved,
-        without_chacha20,
+        CipherSelection, KeyExchangeGroup, Tls12CipherSuite, Unsupported, fips_approved_suites,
+        fips_unsupported_settings, without_chacha20,
     },
 };
 
@@ -100,9 +100,9 @@ impl From<&HttpSettings> for Resolution {
             .err()
             .into_iter()
             .chain(ciphers.unsupported)
-            .chain(unapproved(&config))
+            .chain(fips_unsupported_settings(&config))
             .collect();
-        config.tls12_cipher_suites = approved(config.tls12_cipher_suites);
+        config.tls12_cipher_suites = fips_approved_suites(config.tls12_cipher_suites);
         Self {
             unsupported,
             config,

@@ -57,7 +57,14 @@ RESPONSE_CACHE_TARGET: Final = "llm_response"
 _IN_MEMORY_TIER_CACHE_TYPES: Final = (LiteLLMCacheType.LOCAL, LiteLLMCacheType.REDIS)
 _REQUEST_TTL_TYPES: Final = (int, float, str)
 _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
-    {"continuation_token", "return_token_ids", "responseFormat", "generationConfig", "generation_config"}
+    {
+        "continuation_token",
+        "return_prompt_text",
+        "return_token_ids",
+        "responseFormat",
+        "generationConfig",
+        "generation_config",
+    }
 )
 _DECODED_LITERAL: Final = TypeAdapter(object)
 _REDIS_STARTUP_NODES_ADAPTER: Final = TypeAdapter(
@@ -536,6 +543,7 @@ class Cache:
                     "port": port,
                     "password": password,
                     "redis_flush_size": redis_flush_size,
+                    "namespace": namespace,
                     "startup_nodes": redis_startup_nodes,
                     **kwargs,
                 }
@@ -551,6 +559,7 @@ class Cache:
                     port=port,
                     password=password,
                     redis_flush_size=redis_flush_size,
+                    namespace=namespace,
                     **kwargs,
                 )
         elif type == LiteLLMCacheType.REDIS_SEMANTIC:
@@ -655,9 +664,6 @@ class Cache:
             or self.type == LiteLLMCacheType.VALKEY_SEMANTIC
         ) and default_in_redis_ttl is not None:
             self.ttl = default_in_redis_ttl
-
-        if self.namespace is not None and isinstance(self.cache, RedisCache):
-            self.cache.namespace = self.namespace
 
     # Params whose values carry prompt content. Excluded from semantic-cache
     # scope keys so differently worded prompts share a bucket and match via

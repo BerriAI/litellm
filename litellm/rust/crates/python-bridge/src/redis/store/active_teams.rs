@@ -7,7 +7,7 @@ use litellm_redis_store::{
 use pyo3::prelude::*;
 
 use super::{kind_error, python_clock, redis_async, remote};
-use crate::redis::client::NativeRedisClient;
+use crate::redis::client::PyRedisClient;
 
 /// One caller active on a model and the priority class it last sent with.
 #[pyclass(frozen, get_all, name = "ActiveMember")]
@@ -32,14 +32,14 @@ fn members(listed: Vec<ActiveMember>) -> Vec<PyActiveMember> {
 }
 
 /// The callers active on each model, behind `ActiveTeamStore`.
-#[pyclass(frozen, name = "NativeActiveTeams")]
-pub(crate) struct NativeActiveTeams(Arc<ActiveTeams>);
+#[pyclass(frozen, name = "ActiveTeams")]
+pub(crate) struct PyActiveTeams(Arc<ActiveTeams>);
 
 #[pymethods]
-impl NativeActiveTeams {
+impl PyActiveTeams {
     #[new]
     #[pyo3(signature = (client, clock=None))]
-    fn new(client: Option<PyRef<'_, NativeRedisClient>>, clock: Option<Py<PyAny>>) -> Self {
+    fn new(client: Option<PyRef<'_, PyRedisClient>>, clock: Option<Py<PyAny>>) -> Self {
         Self(Arc::new(ActiveTeams::with_clock(
             client.map(|client| remote(&client)),
             clock.map_or_else(system_clock, python_clock),
@@ -83,5 +83,9 @@ impl NativeActiveTeams {
             priority_class,
             Duration::from_secs(window_seconds),
         ))
+    }
+
+    fn flush_local(&self) {
+        self.0.flush_local();
     }
 }

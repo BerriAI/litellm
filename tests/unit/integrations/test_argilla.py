@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+from typing import Final
 
 import httpx
 import pytest
@@ -108,3 +109,30 @@ def test_argilla_logger_refuses_to_start_without_a_supported_field_mapping(
 
     with pytest.raises(Exception, match=re.escape(message)):
         ArgillaLogger(argilla_api_key="argilla-key")
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param({"choices": ["it ships tomorrow"]}, id="first-choice-is-text"),
+        pytest.param({"choices": [{"message": "it ships tomorrow"}]}, id="message-is-text"),
+        pytest.param({"choices": "it ships tomorrow"}, id="choices-is-text"),
+        pytest.param({"choices": []}, id="no-choices"),
+    ],
+)
+async def test_argilla_logger_names_the_response_it_cannot_read_a_completion_from(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, response: object
+) -> None:
+    monkeypatch.setattr(litellm, "argilla_transformation_object", {"answer": "response"})
+    respx_mock.get(f"{ARGILLA_BASE_URL}/api/v1/me/datasets", params={"name": "support-chats"}).mock(
+        return_value=httpx.Response(200, json={"items": [{"id": "dataset-403"}]})
+    )
+    logger: Final = ArgillaLogger(
+        argilla_api_key="argilla-key", argilla_dataset_name="support-chats", argilla_base_url=ARGILLA_BASE_URL
+    )
+
+    try:
+        with pytest.raises(Exception, match=re.escape(f"Invalid response format: {response}")):
+            logger.get_str_response({"response": response})
+    finally:
+        await _cancel_background_tasks()

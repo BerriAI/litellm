@@ -11,7 +11,7 @@ from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.caching.redis_cache import RedisCache
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
-from litellm.rust_bridge._native import NativeRedisClient
+from litellm.rust_bridge._rust import RedisClient
 from litellm.types.utils import ModelResponse
 from tests.unit.caching.redis_batch_double import FakeNatives, fake_send
 
@@ -30,7 +30,7 @@ class FakeUsage:
     counts: dict[UsageCounter, float] = field(default_factory=dict)
     calls: list[tuple[str, object, str | None]] = field(default_factory=list)
 
-    def attach(self, client: NativeRedisClient, /) -> bool:
+    def attach(self, client: RedisClient, /) -> bool:
         attached: Final = not self.has_redis
         self.has_redis = True
         return attached
