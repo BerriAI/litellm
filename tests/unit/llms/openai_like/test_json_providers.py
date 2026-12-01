@@ -352,7 +352,7 @@ def _create_realtime_transcription_session(model: str) -> object:
     return asyncio.run(litellm.acreate_realtime_transcription_session(model=model))
 
 
-@pytest.mark.parametrize("provider", ("resetdata", "parasail"))
+@pytest.mark.parametrize("provider", ("resetdata", "parasail", "primalabs"))
 @pytest.mark.parametrize(
     "call",
     (

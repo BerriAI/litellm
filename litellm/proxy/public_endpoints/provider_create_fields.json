@@ -4666,6 +4666,34 @@
     "default_model_placeholder": "zerogpu/gpt-oss-120b"
   },
   {
+    "provider": "PrimaLabs",
+    "provider_display_name": "PrimaLabs",
+    "litellm_provider": "primalabs",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.primalabs.ai/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "primalabs/primalabs-ai/Kimi-K3.1-Pro"
+  },
+  {
     "provider": "CURSOR",
     "provider_display_name": "Cursor",
     "litellm_provider": "cursor",
