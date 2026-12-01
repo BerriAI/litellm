@@ -1,10 +1,14 @@
+from __future__ import annotations
+
 import logging
 import re
 from collections.abc import Mapping
-from typing import Annotated, Final
+from typing import TYPE_CHECKING, Annotated, Final
 
 from pydantic import Field, SecretStr, StrictStr, TypeAdapter, ValidationError
-from starlette.requests import Request
+
+if TYPE_CHECKING:
+    from starlette.requests import Request
 
 TOKEN_HEADER_PREFIX: Final = "X-Amzn-Bedrock-AgentCore-Runtime-Custom-Gateway-Token-"
 _RUNTIME_ARN: Final = r"^arn:aws(?:-[a-z0-9-]+)?:bedrock-agentcore:[a-z0-9-]+:[0-9]{12}:runtime/[A-Za-z0-9_-]+$"
@@ -25,7 +29,7 @@ def validate_runtime_arns(value: object) -> frozenset[str]:
 
 def set_agentcore_caller_token(request: Request, token: SecretStr) -> None:
     """Supply a bearer credential after custom_auth verifies it for this request."""
-    request.state.agentcore_caller_token = token
+    request.state.agentcore_caller_token = token  # rebind-ok: attach the verified credential to this request
 
 
 class CallerTokenParams(dict[str, object]):
@@ -38,8 +42,11 @@ class CallerTokenParams(dict[str, object]):
 
 
 def bind_caller_token(
-    request: Request, params: dict[str, object], authenticated_by_custom_auth: bool, allowed: frozenset[str]
-) -> dict[str, object]:
+    request: Request,
+    params: dict[str, object],  # mutable-ok: preserve the original SDK params on ordinary calls
+    authenticated_by_custom_auth: bool,
+    allowed: frozenset[str],
+) -> dict[str, object]:  # mutable-ok: the A2A SDK accepts a dict
     if not allowed or not authenticated_by_custom_auth or params.get("custom_llm_provider") != "bedrock":
         return params
     model: Final = params.get("model")
@@ -60,7 +67,7 @@ class _CanonicalRequestFilter(logging.Filter):
 _CANONICAL_FILTER: Final = _CanonicalRequestFilter()
 
 
-def token_headers(token: SecretStr) -> dict[str, str]:
+def token_headers(token: SecretStr) -> Mapping[str, str]:
     value: Final = token.get_secret_value()
     if len(value) > 32_000 or not _BEARER.fullmatch(value):
         raise ValueError("AgentCore caller token must be a valid bearer token of at most 32000 characters")

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from contextlib import ExitStack
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, Final, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -330,17 +330,18 @@ async def test_proxy_streaming_serves_1_0_envelopes():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("approved", [True, False])
 @pytest.mark.parametrize("method", ["message/send", "message/stream"])
-async def test_agentcore_only_receives_verified_token_for_allowed_runtime(approved, method, monkeypatch):
+async def test_agentcore_only_receives_verified_token_for_allowed_runtime(
+    approved: bool, method: str, monkeypatch: pytest.MonkeyPatch, httpx_transport: None
+) -> None:
     from pydantic import SecretStr
 
     from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import set_agentcore_caller_token
-    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.proxy import proxy_server
     from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
 
     monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
-    arn = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
-    agent = _make_agent(protocol_version="0.3")
+    arn: Final = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
+    agent: Final = _make_agent(protocol_version="0.3")
     agent.litellm_params = {
         "custom_llm_provider": "bedrock",
         "model": "bedrock/agentcore/" + arn,
@@ -348,30 +349,30 @@ async def test_agentcore_only_receives_verified_token_for_allowed_runtime(approv
         "aws_access_key_id": "test-access",
         "aws_secret_access_key": "test-material",
     }
-    request = _make_request(method, _wire_send_params())
-    marker = "synthetic" * 800
+    request: Final = _make_request(method, _wire_send_params())
+    marker: Final = "synthetic" * 800
     set_agentcore_caller_token(request, SecretStr(marker))
-    auth = UserAPIKeyAuth(api_key="shared", user_id="test-user")
+    auth: Final = UserAPIKeyAuth(api_key="shared", user_id="test-user")
     auth.authenticated_by_custom_auth = True
-    parts_received = []
+    import respx
 
     def record(outbound: httpx.Request) -> httpx.Response:
-        parts_received.append([value for name, value in outbound.headers.items()
-                               if name.startswith("x-amzn-bedrock-agentcore-runtime-custom-gateway-token-")])
+        parts: Final = tuple(
+            value
+            for name, value in outbound.headers.items()
+            if name.startswith("x-amzn-bedrock-agentcore-runtime-custom-gateway-token-")
+        )
+        assert parts == ((marker[:4000], marker[4000:]) if approved else ())
         return httpx.Response(200, json=_message_result("req-1"))
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(record)) as client:
+    with respx.mock(assert_all_called=True) as router:
+        router.post(url__regex=r".*/invocations.*").mock(side_effect=record)
         with ExitStack() as stack:
             for item in _proxy_patches(agent):
                 stack.enter_context(item)
             proxy_server.proxy_config.agentcore_caller_token_runtime_arns = frozenset([arn] if approved else [])
-            stack.enter_context(patch(
-                "litellm.a2a_protocol.providers.bedrock_agentcore.handler.get_async_httpx_client",
-                return_value=AsyncHTTPHandler(client=client),
-            ))
-            response = await invoke_agent_a2a("test-agent", request, MagicMock(), auth)
+            response: Final = await invoke_agent_a2a("test-agent", request, MagicMock(), auth)
             if method == "message/stream":
                 assert any([chunk async for chunk in response.body_iterator])
             else:
                 assert "result" in json.loads(response.body)
-    assert parts_received == ([[marker[:4000], marker[4000:]]] if approved else [[]])

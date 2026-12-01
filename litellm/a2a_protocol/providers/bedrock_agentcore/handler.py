@@ -27,31 +27,27 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 
 async def _post_to_runtime(
-    url: str, headers: dict[str, object], body: bytes, params: dict[str, object], *, stream: bool
+    url: str, headers: Mapping[str, object], body: bytes, params: Mapping[str, object], *, stream: bool
 ) -> httpx.Response:
-    if not isinstance(params, CallerTokenParams):
-        client = get_async_httpx_client(llm_provider=httpxSpecialProvider.A2AProvider)
-        response = await client.post(url, headers=headers, data=body, stream=stream)
-        response.raise_for_status()
-        return response
-
-    client = get_async_httpx_client(
+    credentialed: Final = isinstance(params, CallerTokenParams)
+    client: Final = get_async_httpx_client(
         llm_provider=httpxSpecialProvider.A2AProvider,
-        params={"follow_redirects": False, "timeout": default_cached_client_timeout()},
+        params={"follow_redirects": False, "timeout": default_cached_client_timeout()} if credentialed else None,
     )
     try:
-        response = await client.post(url, headers=headers, data=body, stream=stream)
+        response: Final = await client.post(url, headers=headers, data=body, stream=stream)
         response.raise_for_status()
-    except httpx.HTTPStatusError as error:
-        status = error.response.status_code
-        await error.response.aclose()
-    except (Timeout, httpx.TimeoutException):
-        status = 504
-    except httpx.RequestError:
-        status = 502
+    except (httpx.HTTPError, Timeout) as error:
+        if not credentialed:
+            raise
+        if isinstance(error, httpx.HTTPStatusError):
+            await error.response.aclose()
+        reason: Final = (
+            f"HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else type(error).__name__
+        )
     else:
         return response
-    raise RuntimeError(f"AgentCore invocation failed (HTTP {status})")
+    raise RuntimeError(f"AgentCore invocation failed ({reason})")
 
 
 class BedrockAgentCoreA2AHandler:
