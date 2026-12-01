@@ -146,7 +146,6 @@ use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
 use litellm_ports::session::SocketDialer;
-use litellm_ports::session_summary::NoSessionFallback;
 use litellm_ports::telemetry::{PlatformMetrics, PlatformStats, ServiceMetrics};
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
@@ -1174,7 +1173,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let tasks = TaskTracker::new();
     let sessions = Arc::new(SessionSummaries::new(
         Arc::new(RedisSessionSummaries::new(redis.clone(), keys.clone())),
-        Arc::new(NoSessionFallback),
+        Arc::new(litellm_infra_postgres::request_log::PgSessionFallback::new(pools)),
         Arc::clone(&service_metrics),
         tasks.clone(),
     ));
@@ -1277,6 +1276,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             Arc::new(GuardrailTranscriptionCheck::new(p8.guardrails())),
         ),
         agents: None,
+        request_log: None,
     };
     let a2a = p9_wiring::a2a_routes(p9_wiring::A2aParts {
         cfg,

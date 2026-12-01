@@ -112,6 +112,7 @@ pub(super) fn edge(
         shutdown: CancellationToken::new(),
         realtime: RealtimeEdge::new(Arc::new(PgAuditSink::new(rig.pools()))),
         agents: None,
+        request_log: None,
     }
 }
 
@@ -169,6 +170,27 @@ impl Site {
         }
     }
 
+    /// A router over the same services whose request log hook is `hook`.
+    pub(super) fn app_with_request_log(
+        &self,
+        hook: Arc<litellm_app::request_log::RequestLogHook>,
+    ) -> Router {
+        router(
+            self.rig.services(),
+            Edge {
+                request_log: Some(hook),
+                ..edge(
+                    &self.rig,
+                    Arc::clone(&self.gate),
+                    Arc::clone(&self.shared),
+                    DrainState::new(),
+                    None,
+                    Duration::from_secs(1),
+                )
+            },
+        )
+    }
+
     /// A router over the same services with `realtime` as the realtime edge.
     pub(super) fn app_with_realtime(&self, realtime: RealtimeEdge) -> Router {
         router(
@@ -193,6 +215,7 @@ impl Site {
             self.rig.services(),
             Edge {
                 agents: Some(agents),
+                request_log: None,
                 ..edge(
                     &self.rig,
                     Arc::clone(&self.gate),
