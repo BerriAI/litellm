@@ -27,7 +27,7 @@ impl Example {
             manifest: Manifest {
                 selection: Selection {
                     activation: Activation::Required,
-                    ..Selection::named("rust_example")
+                    ..Selection::with_name("rust_example")
                 },
                 subscriptions: vec![
                     Subscription {
@@ -200,7 +200,7 @@ impl Callback for Panicking {
 #[rstest::rstest]
 fn a_panicking_rust_callback_raises_a_runtime_error_python_can_contain() {
     let panicking = Arc::new(Panicking(Manifest {
-        selection: Selection::named("rust_panicking"),
+        selection: Selection::with_name("rust_panicking"),
         subscriptions: vec![Subscription {
             reads: FieldSet::of(&[Field::Usage]),
             ..Subscription::on(Hook::AttemptEnded)

@@ -5759,6 +5759,12 @@
           "label": "启用聊天页面（页面将刷新）",
           "description": "启用后，在 UI 侧边栏显示聊天页面，用户可与 LLM 对话，并通过 OAuth 连接自己的 MCP 服务器凭据。"
         },
+        "enableMoyai": {
+          "ariaLabel": "启用 Moyai",
+          "label": "[BETA] 启用 Moyai",
+          "description": "启用 Moyai 页面和管理设置中的连接链接。",
+          "managedByConfig": "此设置由配置文件中的 general_settings.enable_moyai_ui 管理。请在配置文件中修改。"
+        },
         "disableAgents": {
           "label": "禁止内部用户使用智能体"
         },
@@ -5782,6 +5788,7 @@
       },
       "moyai": {
         "connectedTo": "已连接到 {{url}}",
+        "disabled": "已禁用",
         "notConnected": "未连接",
         "disconnect": "断开连接",
         "connectLink": "前往 Moyai 页面连接"

@@ -75,7 +75,7 @@ from litellm.utils import get_utc_datetime, is_generalized_model_info
 
 if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import GroupCounters
-    from litellm.rust_bridge._native import (
+    from litellm.rust_bridge._rust import (
         RouterCall,
         RouterCoreHandle,
         _ModelInfoSteps,  # pyright: ignore[reportPrivateUsage]  # the stub's step shapes

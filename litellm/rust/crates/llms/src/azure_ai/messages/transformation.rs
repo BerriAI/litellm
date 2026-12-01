@@ -1549,7 +1549,7 @@ mod tests {
             body.params
                 .temperature
                 .as_ref()
-                .and_then(litellm_llms_types::recognized::Recognized::known)
+                .and_then(litellm_llms_types::recognized::Recognized::as_known)
                 .copied(),
             temperature
         );

@@ -14,7 +14,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_LOG_QUEUE_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
-from litellm.rust_bridge._native import NativeDatabase, NativeDatabaseFailure, RustSpendLogWriter
+from litellm.rust_bridge._rust import RustDatabase, RustDatabaseFailure, RustSpendLogWriter
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient, ProxyLogging
@@ -116,7 +116,7 @@ async def flush_in_rust(
             disable_spend_logs=disable_spend_logs,
             disable_error_logs=current_general_settings().get("disable_error_logs") is True,
         )
-    except NativeDatabaseFailure as e:
+    except RustDatabaseFailure as e:
         await _park_failed_pass(writer, prisma_client, proxy_logging_obj, getattr(e, "failed_spend_log_pass", None))
         raise_failed_update_spend_exception(e=e, start_time=start_time, proxy_logging_obj=proxy_logging_obj)
     try:
@@ -139,7 +139,7 @@ def _request_flush_from_any_thread(loop: asyncio.AbstractEventLoop, prisma_clien
 
 async def install_rust_spend_log_writer(
     prisma_client: "PrismaClient",
-    database: NativeDatabase,
+    database: RustDatabase,
     general_settings: Mapping[str, object],
 ) -> RustSpendLogWriter | None:
     if not spend_log_writer_runs_in_rust(general_settings):
