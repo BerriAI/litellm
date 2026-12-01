@@ -18,8 +18,8 @@ use litellm_infra_providers_core::quirks::QuirkRegistry;
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, ChatProvider, CompletionProvider, CostBoundProvider,
     DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest, ListedModel,
-    ModelListingProvider, Outcome, Provider, ProviderId, ProviderPorts, ResolvedCredentials,
-    ResponsesProvider, StreamItem, UpstreamError, upstream_model_of,
+    ModelListingProvider, Outcome, Protocol, Provider, ProviderId, ProviderPorts,
+    ResolvedCredentials, ResponsesProvider, StreamItem, UpstreamError, upstream_model_of,
 };
 use litellm_protocol::{Nullable, chat, completions, embeddings, responses};
 use litellm_util::secret::SecretValue;
@@ -207,9 +207,13 @@ impl<S: Scheme> Provider for Adapter<S> {
     }
 
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
+        let inner = self.inner.capabilities(d);
         Capabilities {
             tokenizer: tokenizer_for(&upstream_model_of(d.row, d.captured_model)),
-            ..self.inner.capabilities(d)
+            // The assistants port is a family of its own, not a spec protocol: a streamed run is a
+            // call this adapter serves natively.
+            native: inner.native.with(Protocol::AssistantsRuns),
+            ..inner
         }
     }
 

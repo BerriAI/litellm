@@ -130,7 +130,10 @@ impl SpecCostBound {
             FrozenBody::Chat(body) => self.requested_cap(body),
             FrozenBody::Completions(body) => self.requested_cap(body),
             FrozenBody::Responses(body) => self.requested_cap(body),
-            FrozenBody::GenerateContent(_) | FrozenBody::Interactions(_) | FrozenBody::Media(_) => {
+            FrozenBody::GenerateContent(_)
+            | FrozenBody::Interactions(_)
+            | FrozenBody::Media(_)
+            | FrozenBody::AssistantsRun(_) => {
                 return Err(fail("output_text", "protocol_not_served"));
             }
         };
@@ -406,7 +409,8 @@ impl Exposure {
             | FrozenBody::Embeddings(_)
             | FrozenBody::GenerateContent(_)
             | FrozenBody::Interactions(_)
-            | FrozenBody::Media(_) => 1,
+            | FrozenBody::Media(_)
+            | FrozenBody::AssistantsRun(_) => 1,
         };
         Exposure {
             choices,
@@ -461,7 +465,8 @@ fn reasoning_on(body: &FrozenBody) -> bool {
         | FrozenBody::Embeddings(_)
         | FrozenBody::GenerateContent(_)
         | FrozenBody::Interactions(_)
-        | FrozenBody::Media(_) => false,
+        | FrozenBody::Media(_)
+        | FrozenBody::AssistantsRun(_) => false,
     }
 }
 
@@ -479,7 +484,8 @@ fn stored_content(body: &FrozenBody) -> bool {
         | FrozenBody::Embeddings(_)
         | FrozenBody::GenerateContent(_)
         | FrozenBody::Interactions(_)
-        | FrozenBody::Media(_) => false,
+        | FrozenBody::Media(_)
+        | FrozenBody::AssistantsRun(_) => false,
     }
 }
 
@@ -502,7 +508,8 @@ fn server_tool(body: &FrozenBody) -> bool {
         | FrozenBody::Embeddings(_)
         | FrozenBody::GenerateContent(_)
         | FrozenBody::Interactions(_)
-        | FrozenBody::Media(_) => false,
+        | FrozenBody::Media(_)
+        | FrozenBody::AssistantsRun(_) => false,
     }
 }
 
@@ -576,7 +583,8 @@ fn has_files(body: &FrozenBody) -> Result<bool, Unboundable> {
         | FrozenBody::Embeddings(_)
         | FrozenBody::GenerateContent(_)
         | FrozenBody::Interactions(_)
-        | FrozenBody::Media(_) => Ok(false),
+        | FrozenBody::Media(_)
+        | FrozenBody::AssistantsRun(_) => Ok(false),
     };
     found.map_err(|_| UNREADABLE)
 }
@@ -602,7 +610,8 @@ fn requested_tier(body: &FrozenBody) -> ServiceTier {
         | FrozenBody::Embeddings(_)
         | FrozenBody::GenerateContent(_)
         | FrozenBody::Interactions(_)
-        | FrozenBody::Media(_) => None,
+        | FrozenBody::Media(_)
+        | FrozenBody::AssistantsRun(_) => None,
     };
     match raw {
         Some("priority" | "fast" | "auto") => ServiceTier::Priority,

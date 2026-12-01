@@ -623,6 +623,18 @@ pub trait PromptRepo: Send + Sync {
 
     fn list_all(&self) -> impl Future<Output = Result<Vec<Prompt>, PromptRepoError>> + Send;
 
+    /// The organization of each live team among `teams`; a missing team is absent, so a caller never
+    /// takes a team's role into an organization the team does not belong to.
+    fn team_orgs(
+        &self,
+        teams: &[litellm_domain::ids::TeamId],
+    ) -> impl Future<
+        Output = Result<
+            std::collections::BTreeMap<litellm_domain::ids::TeamId, OrgId>,
+            PromptRepoError,
+        >,
+    > + Send;
+
     /// The live prompts owned by `scope.org` and the global ones granted to its organization, team
     /// or project.
     fn list_visible(

@@ -1,6 +1,7 @@
 pub(crate) mod attached;
 mod audio;
 mod bridged;
+mod completions_fanout;
 mod continuation;
 mod controls;
 mod count_tokens;

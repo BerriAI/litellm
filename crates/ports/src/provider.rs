@@ -301,6 +301,9 @@ pub enum FrozenBody {
     Responses(responses::Request),
     GenerateContent(generate_content::Invocation),
     Interactions(interactions::CreateRequest),
+    /// A streamed assistants run; the pipeline bounds it itself from the assistant's context
+    /// capacity and the run's output cap, so no adapter prices it.
+    AssistantsRun(assistants::CreateRunRequest),
     Media(MediaBody),
 }
 
@@ -314,6 +317,7 @@ impl FrozenBody {
             FrozenBody::Responses(_) => Protocol::Responses,
             FrozenBody::GenerateContent(_) => Protocol::GenerateContent,
             FrozenBody::Interactions(_) => Protocol::Interactions,
+            FrozenBody::AssistantsRun(_) => Protocol::AssistantsRuns,
             FrozenBody::Media(body) => body.protocol(),
         }
     }
@@ -597,6 +601,9 @@ impl ProviderResourceRef {
     }
 }
 
+/// Separates the parent from the child in a nested job reference.
+pub const NESTED_SEPARATOR: char = ':';
+
 /// The upstream reference of an asynchronous job, held under the same rules as
 /// [`ProviderResourceRef`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -605,6 +612,12 @@ pub struct ProviderJobRef(SecretValue);
 impl ProviderJobRef {
     pub fn new(reference: impl Into<String>) -> ProviderJobRef {
         ProviderJobRef(SecretValue::new(reference))
+    }
+
+    /// The reference of a job that lives under a parent (a run under its thread): `{parent}:{child}`.
+    /// The upstream ids never contain `:`.
+    pub fn nested(parent: &str, child: &str) -> ProviderJobRef {
+        ProviderJobRef::new(format!("{parent}{NESTED_SEPARATOR}{child}"))
     }
 
     pub fn expose(&self) -> &str {

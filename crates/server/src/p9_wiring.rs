@@ -7,6 +7,7 @@ use std::sync::Arc;
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
 use litellm_api_http::admin::{mcp_settings, policies, prompts, sandbox, search_tools};
+use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::harness::{self, HarnessApi};
 use litellm_api_http::search::{self, SearchApi};
@@ -161,7 +162,9 @@ pub(crate) struct A2aParts<'a, A: ApiAuthentication, S> {
 /// The A2A data plane: the card of a registered agent and the JSON-RPC forward to it, for the
 /// agents the caller may reach. The cards name `server.public_base_url`, so without it the routes
 /// are not mounted (a card with a guessed address would send clients to the wrong place).
-pub(crate) fn a2a_routes<A, S>(parts: A2aParts<'_, A, S>) -> Option<Router>
+pub(crate) fn a2a_routes<A, S>(
+    parts: A2aParts<'_, A, S>,
+) -> Option<(Router, Arc<dyn AgentChatEntry>)>
 where
     A: ApiAuthentication + Clone + 'static,
     S: ChunkSealer + 'static,
@@ -198,9 +201,10 @@ where
         tasks: services.tasks.clone(),
         cfg: cfg.a2a.call_config(),
     });
-    Some(a2a::router(A2aApi {
+    let caller = Arc::new(caller);
+    let router = a2a::router(A2aApi {
         auth: Arc::new(services.auth.clone()),
-        service: Arc::new(caller),
+        service: Arc::clone(&caller),
         trusted_proxies: edge.trusted_proxies.clone(),
         identity_header_names: edge.auth_headers.identity(),
         webhook_header_names: edge.auth_headers.webhook(),
@@ -209,7 +213,8 @@ where
         sse_keepalive: Some(cfg.a2a.sse_keepalive),
         tasks: services.tasks.clone(),
         shutdown: edge.shutdown.clone(),
-    }))
+    });
+    Some((router, caller))
 }
 
 /// What the P9 management routes are assembled from.

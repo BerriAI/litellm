@@ -21,7 +21,9 @@ use axum::http::{HeaderMap, Request, StatusCode, header};
 use futures_util::StreamExt;
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inbound::{InboundConfig, Plane, apply};
-use litellm_api_http::inference::{AuthHeaderNames, EVENT_LOGGING_MAX_BYTES, Edge, router};
+use litellm_api_http::inference::{
+    AgentChatEntry, AuthHeaderNames, EVENT_LOGGING_MAX_BYTES, Edge, router,
+};
 use litellm_api_http::ops::DrainState;
 use litellm_api_http::realtime::RealtimeEdge;
 use litellm_app::SystemClock;
@@ -109,6 +111,7 @@ pub(super) fn edge(
         drain_timeout: shutdown_grace,
         shutdown: CancellationToken::new(),
         realtime: RealtimeEdge::new(Arc::new(PgAuditSink::new(rig.pools()))),
+        agents: None,
     }
 }
 
@@ -172,6 +175,24 @@ impl Site {
             self.rig.services(),
             Edge {
                 realtime,
+                ..edge(
+                    &self.rig,
+                    Arc::clone(&self.gate),
+                    Arc::clone(&self.shared),
+                    DrainState::new(),
+                    None,
+                    Duration::from_secs(1),
+                )
+            },
+        )
+    }
+
+    /// A router over the same services whose chat route hands `a2a/<agent>` models to `agents`.
+    pub(super) fn app_with_agents(&self, agents: Arc<dyn AgentChatEntry>) -> Router {
+        router(
+            self.rig.services(),
+            Edge {
+                agents: Some(agents),
                 ..edge(
                     &self.rig,
                     Arc::clone(&self.gate),
