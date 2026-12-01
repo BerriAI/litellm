@@ -252,8 +252,9 @@ async def _authorize_hosted_caller(
 
     try:
         resolved: Final = await _resolve_request_auth(request)
+        identity: Final[UserAPIKeyAuth]
         if isinstance(resolved, proxy_jwt.JwtIdentity):
-            auth = UserAPIKeyAuth(
+            identity = UserAPIKeyAuth(
                 user_id=resolved.user_id,
                 agent_id=resolved.agent_id,
                 token=hash_token(credential),
@@ -266,14 +267,16 @@ async def _authorize_hosted_caller(
                 ),
             )
         elif isinstance(resolved, UserAPIKeyAuth):
-            auth = resolved
+            identity = resolved
         else:
             raise AdminError("Gateway could not validate the bearer credential.", 401)
-        principal: Final = _resolve_request_principal(request, auth)
+        principal: Final = _resolve_request_principal(request, identity)
         if not principal.subject:
             raise AdminError("Hosted MCP requires an authenticated identity.", 401)
         row: Final = (
-            await prisma_client.get_data(user_id=auth.user_id) if auth.user_id and prisma_client is not None else None
+            await prisma_client.get_data(user_id=identity.user_id)
+            if identity.user_id and prisma_client is not None
+            else None
         )
         stored: Final = (
             LiteLLM_UserTable.model_validate(row.model_dump() if isinstance(row, BaseModel) else row)
@@ -282,8 +285,13 @@ async def _authorize_hosted_caller(
         )
         if stored and _SETTINGS.validate_python(getattr(stored, "metadata", None) or {}).get("scim_active") is False:
             raise AdminError("Gateway user is blocked.", 403)
-        if auth.user_role is None:
-            auth = auth.model_copy(update={"user_role": stored.user_role if stored else LitellmUserRoles.INTERNAL_USER})
+        auth: Final = (
+            identity
+            if identity.user_role is not None
+            else identity.model_copy(
+                update={"user_role": stored.user_role if stored else LitellmUserRoles.INTERNAL_USER}
+            )
+        )
         is_org_admin: Final = bool(
             stored
             and any(
