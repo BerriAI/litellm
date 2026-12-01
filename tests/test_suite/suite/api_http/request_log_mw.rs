@@ -356,3 +356,244 @@ async fn bodies_are_stored_only_under_a_policy_that_keeps_them_and_a_masked_only
     })
     .await;
 }
+
+struct NoAlerts;
+
+impl litellm_ports::alerting::OpsAlertWriter for NoAlerts {
+    fn emit<'a>(
+        &'a self,
+        _: &'a litellm_ports::alerting::OpsAlert,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), litellm_ports::alerting::AlertWriteError>>
+    {
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_real_team_sealer_seals_a_served_calls_bodies_and_opens_them_again() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use litellm_app::secrets::TeamSealer;
+    use litellm_domain::admin::settings::BodyMode;
+    use litellm_domain::request_log::RetentionPolicy;
+    use litellm_infra_postgres::ids::from_uuid;
+    use litellm_infra_postgres::request_log::{RequestLogWriter, WriterConfig};
+    use litellm_infra_postgres::team_deks::PgTeamDekRepo;
+    use litellm_infra_secrets::KeyRing;
+    use litellm_ports::blob::ChunkSealer;
+    use litellm_ports::secrets::KekId;
+    use litellm_util::secret::SecretValue;
+    use rand::RngCore;
+    bounded(async {
+        let site = Site::open("rl_mw_real_sealer", Setup::default(), 100).await;
+        let mut material = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut material);
+        let ring = KeyRing::from_material(
+            KekId("responses-kek".to_owned()),
+            SecretValue::new(STANDARD.encode(material)),
+        )
+        .unwrap();
+        let sealer = Arc::new(TeamSealer::new(
+            ring,
+            PgTeamDekRepo::new(site.rig.pools()),
+            site.rig.services().snapshot.clone(),
+            Duration::from_secs(60),
+            16,
+        ));
+        let rollups = Arc::new(RollupAccumulator::new());
+        let (sink, rx) = RequestLogQueue::new(100, Arc::new(Counting::default()), rollups.clone());
+        let writer = RequestLogWriter::new(
+            site.rig.pools().logging().clone(),
+            sealer.clone(),
+            Arc::new(Counting::default()),
+            rollups,
+            Arc::new(NoAlerts),
+        );
+        let stop = tokio_util::sync::CancellationToken::new();
+        let cfg = WriterConfig {
+            batch_interval: Duration::from_millis(50),
+            batch_rows: 1,
+            rollup_interval: Duration::from_secs(3_600),
+            statement_timeout: Duration::from_secs(5),
+            retries: 1,
+            backoff_base: Duration::from_millis(20),
+            alert_after: Duration::from_secs(60),
+            shutdown_grace: Duration::from_secs(5),
+        };
+        let task = tokio::spawn(writer.run(rx, cfg, stop.clone()));
+        let policy = RetentionPolicy {
+            body_mode: BodyMode::All,
+            ..RetentionPolicy::default()
+        };
+        let resp = site
+            .app_with_request_log(hook_with_policy(Arc::new(sink), policy))
+            .oneshot(post_json(CHAT, Some(site.key()), &chat("alpha")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let pool = site.rig.pools().admin().clone();
+        let mut stored = None;
+        for _ in 0..100 {
+            stored = sqlx::query!(
+                r#"SELECT b.request_id, b.team_id, b.request_body, b.response_body
+                     FROM request_log_bodies b"#
+            )
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+            if stored.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let stored = stored.expect("the writer stored the sealed body");
+        let team = litellm_domain::ids::TeamId::new(from_uuid(stored.team_id));
+        let sealed = stored.request_body.expect("a request body");
+        assert!(
+            !String::from_utf8_lossy(&sealed).contains("alpha"),
+            "what the table holds is not the plaintext"
+        );
+        let aad = format!("request_log:{}:request", stored.request_id);
+        let plain = ChunkSealer::open(&*sealer, team, aad.as_bytes(), &sealed).await.unwrap();
+        assert!(String::from_utf8_lossy(&plain).contains("alpha"));
+        let wrong = format!("request_log:{}:response", stored.request_id);
+        assert!(
+            ChunkSealer::open(&*sealer, team, wrong.as_bytes(), &sealed).await.is_err(),
+            "a body is bound to its request id and part"
+        );
+        stop.cancel();
+        task.await.unwrap();
+        site.close().await;
+    })
+    .await;
+}
+
+async fn the_only_record(sink: &Recorder, status: StatusCode, resp: axum::response::Response) -> RequestLogRecord {
+    assert_eq!(resp.status(), status);
+    to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let seen = records(sink, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(sink.0.lock().unwrap().len(), 1, "exactly one record for the request");
+    seen[0].clone()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_forbidden_a_budget_refusal_and_an_unavailable_limiter_each_leave_one_record_with_their_outcome() {
+    use crate::app::admission::e2e::{RedisChoice, policy, rates};
+    use crate::infra_postgres::billing::monthly;
+    use litellm_domain::limits::LimitPolicy;
+    use litellm_domain::resource::ResourceRef;
+    bounded(async {
+        // 403: a harness session key is confined to the harness routes, so inference refuses it
+        // after it authenticated.
+        let mut site = Site::open("rl_mw_class_403", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        let harness = site.rig.session_key("harness", false).await;
+        let sink = Arc::new(Recorder::default());
+        let app = site.app_with_request_log(hook(sink.clone(), 20));
+        let resp = app
+            .oneshot(post_json(CHAT, Some(harness.expose()), &chat("alpha")))
+            .await
+            .unwrap();
+        let record = the_only_record(&sink, StatusCode::FORBIDDEN, resp).await;
+        assert_eq!(record.outcome, Outcome::RejectedForbidden);
+        assert!(record.key_id.is_some() && record.org_id.is_some(), "it authenticated, so the principal is recorded");
+        site.close().await;
+
+        // 402: the bound of the call is above what the model budget has left.
+        let mut site = Site::open("rl_mw_class_402", Setup::default(), 100).await;
+        let group = site.stub_group("alpha").await;
+        site.rig
+            .stack
+            .set_team(
+                &LimitPolicy {
+                    resource_budgets: [(ResourceRef::ModelGroup(group), monthly("0.005"))].into(),
+                    ..LimitPolicy::default()
+                },
+                None,
+            )
+            .await;
+        let sink = Arc::new(Recorder::default());
+        let app = site.app_with_request_log(hook(sink.clone(), 20));
+        let resp = app
+            .oneshot(post_json(CHAT, Some(site.key()), &chat("alpha")))
+            .await
+            .unwrap();
+        let record = the_only_record(&sink, StatusCode::PAYMENT_REQUIRED, resp).await;
+        assert_eq!(record.outcome, Outcome::RejectedBudget);
+        assert_eq!(record.error_code.as_deref(), Some("budget_exceeded"));
+        site.close().await;
+
+        // 503: the rate limiter's store is down and the default is to refuse.
+        let setup = Setup {
+            redis: RedisChoice::Unreachable,
+            team_policy: Some(policy(None, Some(rates(Some(10), None, None)))),
+            ..Setup::default()
+        };
+        let mut site = Site::open("rl_mw_class_503", setup, 100).await;
+        site.stub_group("alpha").await;
+        let sink = Arc::new(Recorder::default());
+        let app = site.app_with_request_log(hook(sink.clone(), 20));
+        let resp = app
+            .oneshot(post_json(CHAT, Some(site.key()), &chat("alpha")))
+            .await
+            .unwrap();
+        let record = the_only_record(&sink, StatusCode::SERVICE_UNAVAILABLE, resp).await;
+        assert_eq!(record.outcome, Outcome::Unavailable);
+        assert_eq!(record.error_code.as_deref(), Some("ratelimit_unavailable"));
+        site.close().await;
+    })
+    .await;
+}
+
+#[derive(Default)]
+struct Stamped(Mutex<Vec<(RequestLogRecord, jiff::Timestamp)>>);
+
+impl RequestLogSink for Stamped {
+    fn try_record(&self, record: RequestLogRecord, _: Option<BodyPayload>) {
+        self.0.lock().unwrap().push((record, jiff::Timestamp::now()));
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_record_is_enqueued_after_the_ledger_settled_the_call() {
+    bounded(async {
+        let site = Site::open("rl_mw_step_order", Setup::default(), 100).await;
+        let sink = Arc::new(Stamped::default());
+        let app = site.app_with_request_log(hook(sink.clone(), 20));
+        let resp = app
+            .oneshot(post_json(CHAT, Some(site.key()), &chat("alpha")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let mut seen = None;
+        for _ in 0..100 {
+            seen = sink.0.lock().unwrap().first().cloned();
+            if seen.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (record, enqueued_at) = seen.expect("the record was enqueued");
+        let settled_us = sqlx::query_scalar!(
+            r#"SELECT (extract(epoch FROM max(event_at)) * 1000000)::bigint AS "us!"
+                 FROM spend_events WHERE request_id = $1"#,
+            litellm_infra_postgres::ids::to_uuid(record.request_id.ulid())
+        )
+        .fetch_one(site.rig.pools().admin())
+        .await
+        .unwrap();
+        assert!(
+            i64::try_from(enqueued_at.as_microsecond()).unwrap() >= settled_us,
+            "step 10 comes after settlement: the ledger line is older than the enqueue"
+        );
+        assert!(record.ended_at >= record.started_at);
+        site.close().await;
+    })
+    .await;
+}

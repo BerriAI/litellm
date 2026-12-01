@@ -114,7 +114,7 @@ report!(cache, "/admin/v1/analytics/cache", "analytics_cache", |st, actor, d| {
 });
 
 report!(prompt_caching, "/admin/v1/analytics/prompt-caching", "analytics_prompt_caching", |st, actor, d| {
-    series(&st.service.cache(actor, d).await?)
+    series(&st.service.prompt_caching(actor, d).await?)
 });
 
 report!(leaky_keys, "/admin/v1/analytics/prompt-caching/leaky-keys", "analytics_leaky_keys", |st, actor, d| {

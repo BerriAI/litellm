@@ -393,6 +393,17 @@ pub struct LeakyKey {
     pub requests: i64,
 }
 
+/// One day of prompt-cache traffic: the metered input tokens by how the cache treated them. Detail
+/// rows are sampled on success, so every sum is weighted by `sample_weight`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DailyCacheTokens {
+    pub day: String,
+    pub requests: i64,
+    pub input_uncached_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+}
+
 pub trait AnalyticsQuery: Send + Sync {
     fn requests(
         &self,
@@ -445,6 +456,13 @@ pub trait AnalyticsQuery: Send + Sync {
         scope: &VisibleScope,
         w: DayWindow,
     ) -> impl Future<Output = Result<Vec<LeakyKey>, RequestLogError>> + Send;
+
+    /// Per UTC day, the cache read, cache write and uncached input tokens of the window.
+    fn prompt_caching(
+        &self,
+        scope: &VisibleScope,
+        w: DayWindow,
+    ) -> impl Future<Output = Result<Vec<DailyCacheTokens>, RequestLogError>> + Send;
 }
 
 /// An erasure request that still has work to do.

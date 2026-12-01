@@ -6,7 +6,7 @@ use jiff::ToSpan;
 use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::AdminResource;
 use litellm_ports::request_log::{
-    CacheRate, ClientActivity, ClientUser, DailyCount, DayWindow, ErrorReport, GuardrailStat,
+    CacheRate, ClientActivity, ClientUser, DailyCacheTokens, DailyCount, DayWindow, ErrorReport, GuardrailStat,
     Insight, LeakyKey, RequestLogError, ToolStat,
 };
 
@@ -167,6 +167,20 @@ impl<A: AnalyticsQuery> AnalyticsAdmin<A> {
         let scope = Self::scope(actor)?;
         self.query
             .leaky_keys(&scope, window(d, MAX_LEAKY_WINDOW_DAYS)?)
+            .await
+            .map_err(fail)
+    }
+
+    /// The per-day cache read, cache write and uncached input tokens, from the detail rows, so the
+    /// window is the one of the leak report.
+    pub async fn prompt_caching(
+        &self,
+        actor: &Actor,
+        d: Days,
+    ) -> Result<Vec<DailyCacheTokens>, AdminFailure> {
+        let scope = Self::scope(actor)?;
+        self.query
+            .prompt_caching(&scope, window(d, MAX_LEAKY_WINDOW_DAYS)?)
             .await
             .map_err(fail)
     }
