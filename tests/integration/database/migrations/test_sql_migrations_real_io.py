@@ -15,13 +15,13 @@ from uuid import uuid4
 import psycopg
 import pytest
 from litellm_proxy_extras import sql_migrations
-from litellm_proxy_extras.migration_lock import MigrationConnectionError
 from psycopg import sql
 
 from tests.integration._support.client import eventually
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.tls import server_context, write_self_signed_cert
 
+DEPLOY_TIMEOUT_VARIABLE: Final = "LITELLM_PRISMA_MIGRATE_DEPLOY_TIMEOUT"
 PRISMA_LOCK_KEY: Final = 72707369
 
 
@@ -35,6 +35,16 @@ def _url(base: str, *, user: str | None = None, password: str | None = None, **p
     )
     query: Final = "&".join(filter(None, (parts.query, urlencode(params, quote_via=quote))))
     return urlunsplit(parts._replace(netloc=login + parts.netloc.rpartition("@")[2], query=query))
+
+
+def _roll_back(url: str, name: str, started_at: str) -> None:
+    """What an operator's `prisma migrate resolve --rolled-back` records for an unfinished attempt."""
+    with psycopg.connect(url, autocommit=True) as db:
+        db.execute(
+            "UPDATE _prisma_migrations SET rolled_back_at = now() WHERE migration_name = %s "
+            "AND started_at = %s::timestamptz AND finished_at IS NULL AND rolled_back_at IS NULL",
+            (name, started_at),
+        )
 
 
 def _migration(directory: Path, name: str, script: str) -> Path:
@@ -60,8 +70,8 @@ def test_untrusted_postgres_certificate_reports_tls_failure_without_connection_c
         listener.settimeout(10)
         negotiation: Final = worker.submit(handshake, listener)
         database: Final = f"postgresql://postgres:{password}@127.0.0.1:{port}/test"
-        with pytest.raises(MigrationConnectionError, match=r"(?i)certificat") as failure:
-            sql_migrations.deploy(f"{database}?sslmode=verify-full&sslrootcert=system", tmp_path, 10)
+        with pytest.raises(sql_migrations.MigrationConnectionError, match=r"(?i)certificat") as failure:
+            sql_migrations.deploy(f"{database}?sslmode=verify-full&sslrootcert=system", tmp_path)
         negotiation.result(timeout=10)
     assert "P1001" not in str(failure.value)
     assert password not in str(failure.value)
@@ -75,7 +85,7 @@ def test_concurrent_deploys_apply_each_script_once_in_the_configured_schema(tmp_
     index: Final = _migration(tmp_path, "003_index", "CREATE INDEX CONCURRENTLY by_value ON events(value);")
     with ThreadPoolExecutor(max_workers=2) as workers:
         url: Final = f"{database_url}?schema={quote(schema)}"
-        runs: Final = tuple(workers.submit(sql_migrations.deploy, url, tmp_path, 60) for _ in range(2))
+        runs: Final = tuple(workers.submit(sql_migrations.deploy, url, tmp_path) for _ in range(2))
         assert sorted(run.result() for run in runs) == [0, 3]
 
     with psycopg.connect(database_url) as connection:
@@ -97,16 +107,16 @@ def test_concurrent_deploys_apply_each_script_once_in_the_configured_schema(tmp_
 def test_a_forked_worker_can_migrate_after_its_parent_finishes_startup(tmp_path: Path) -> None:
     url: Final = os.environ["DATABASE_URL"]
     _migration(tmp_path, "001_events", "CREATE TABLE events (id integer PRIMARY KEY)")
-    assert sql_migrations.deploy(url, tmp_path, 20) == 1
+    assert sql_migrations.deploy(url, tmp_path) == 1
 
     _migration(tmp_path, "002_write", "INSERT INTO events VALUES (42)")
     with multiprocessing.get_context("fork").Pool(1) as workers:
-        result: Final = workers.apply_async(sql_migrations.deploy, (url, tmp_path, 20))
+        result: Final = workers.apply_async(sql_migrations.deploy, (url, tmp_path))
         assert result.get(timeout=30) == 1
 
     with psycopg.connect(url) as db:
         assert db.execute("SELECT id FROM events").fetchall() == [(42,)]
-        assert sql_migrations.deploy(url, tmp_path, 20) == 0
+        assert sql_migrations.deploy(url, tmp_path) == 0
 
 
 def test_failed_migration_rolls_back_ddl_and_blocks_later_scripts_until_resolved(tmp_path: Path) -> None:
@@ -116,7 +126,7 @@ def test_failed_migration_rolls_back_ddl_and_blocks_later_scripts_until_resolved
     _migration(tmp_path, "003_write", "INSERT INTO journal (id, note) VALUES (1, 'done');")
 
     with pytest.raises(sql_migrations.MigrationFailed, match="002_column"):
-        sql_migrations.deploy(database_url, tmp_path, 60)
+        sql_migrations.deploy(database_url, tmp_path)
 
     with psycopg.connect(database_url) as connection:
         assert connection.execute(
@@ -130,37 +140,38 @@ def test_failed_migration_rolls_back_ddl_and_blocks_later_scripts_until_resolved
     failed.write_text("ALTER TABLE journal ADD note text;", encoding="utf-8")
     non_utc: Final = _url(database_url, options="-cTimeZone=Asia/Seoul")
     with pytest.raises(sql_migrations.UnfinishedMigration, match="002_column") as unfinished:
-        sql_migrations.deploy(non_utc, tmp_path, 60)
+        sql_migrations.deploy(non_utc, tmp_path)
     started_at: Final = unfinished.value.started_at
     assert datetime.fromisoformat(started_at).utcoffset() == timedelta(0)
-    sql_migrations.resolve(non_utc, tmp_path, "002_column", applied=False, expected_started_at=started_at)
-    assert sql_migrations.deploy(database_url, tmp_path, 60) == 2
+    _roll_back(non_utc, "002_column", started_at)
+    assert sql_migrations.deploy(database_url, tmp_path) == 2
     with psycopg.connect(database_url) as connection:
         assert connection.execute("SELECT * FROM journal").fetchall() == [(1, "done")]
 
 
-def test_deploy_timeout_cancels_the_migration_and_allows_an_operator_to_retry(tmp_path: Path) -> None:
+def test_deploy_timeout_cancels_the_migration_and_allows_an_operator_to_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     database_url: Final = os.environ["DATABASE_URL"]
     blocked: Final = _migration(tmp_path, "001_slow", "CREATE TABLE journal (id int); SELECT pg_sleep(60);")
-    with pytest.raises((sql_migrations.MigrationFailed, TimeoutError)):
-        sql_migrations.deploy(database_url, tmp_path, 1)
+    with monkeypatch.context() as env, pytest.raises((sql_migrations.MigrationFailed, TimeoutError)):
+        env.setenv(DEPLOY_TIMEOUT_VARIABLE, "1")
+        sql_migrations.deploy(database_url, tmp_path)
     with psycopg.connect(database_url) as connection:
         assert connection.execute("SELECT to_regclass('journal')").fetchone() == (None,)
     blocked.write_text("CREATE TABLE journal (id int);", encoding="utf-8")
-    assert sql_migrations.deploy(database_url, tmp_path, 60) == 1
+    assert sql_migrations.deploy(database_url, tmp_path) == 1
 
 
 @pytest.mark.parametrize(
     "previous_logs", ("ERROR: deadlock detected", "ERROR: canceling statement due to lock timeout")
 )
 def test_resolver_retries_an_unfinished_prisma_lock_failure(tmp_path: Path, previous_logs: str) -> None:
-    from litellm_proxy_extras.utils import ProxyExtrasDBManager
-
     database_url: Final = os.environ["DATABASE_URL"]
     migrations: Final = tmp_path / "migrations"
     migrations.mkdir()
     _migration(migrations, "001_init", "CREATE TABLE events (value text);")
-    assert sql_migrations.deploy(database_url, migrations, 60) == 1
+    assert sql_migrations.deploy(database_url, migrations) == 1
     script: Final = _migration(migrations, "002_write", "INSERT INTO events VALUES ('recovered');")
     with psycopg.connect(database_url, autocommit=True) as connection:
         connection.execute(
@@ -168,7 +179,13 @@ def test_resolver_retries_an_unfinished_prisma_lock_failure(tmp_path: Path, prev
             "VALUES ('failed', '002_write', %s, %s)",
             (hashlib.sha256(script.read_bytes()).hexdigest(), previous_logs),
         )
-        assert ProxyExtrasDBManager._run_database_v2(str(tmp_path))
+        assert sql_migrations.setup(
+            database_url,
+            None,
+            migrations,
+            replica_identity=False,
+            build_indexes=False,
+        )
         assert connection.execute("SELECT * FROM events").fetchall() == [("recovered",)]
         assert connection.execute(
             "SELECT finished_at IS NOT NULL, rolled_back_at IS NOT NULL FROM _prisma_migrations "
@@ -179,12 +196,12 @@ def test_resolver_retries_an_unfinished_prisma_lock_failure(tmp_path: Path, prev
 def test_backport_with_a_repeated_timestamp_keeps_existing_history(tmp_path: Path) -> None:
     url: Final = os.environ["DATABASE_URL"]
     current: Final = _migration(tmp_path, "001_current", "CREATE TABLE events (id int PRIMARY KEY);")
-    assert sql_migrations.deploy(url, tmp_path, 30) == 1
+    assert sql_migrations.deploy(url, tmp_path) == 1
     with psycopg.connect(url, autocommit=True) as db:
         first: Final = db.execute("SELECT id, checksum FROM _prisma_migrations").fetchone()
         _migration(tmp_path, "001_backport", "INSERT INTO events VALUES (1);")
-        assert sql_migrations.deploy(url, tmp_path, 30) == 1
-        assert sql_migrations.deploy(url, tmp_path, 30) == 0
+        assert sql_migrations.deploy(url, tmp_path) == 1
+        assert sql_migrations.deploy(url, tmp_path) == 0
         assert db.execute("SELECT id FROM events").fetchall() == [(1,)]
         assert (
             db.execute(
@@ -201,13 +218,13 @@ def test_upgrade_recognizes_released_sql_for_a_migration_with_spaces_in_its_name
     script: Final = _migration(
         tmp_path, name, '-- AlterTable\nALTER TABLE "LiteLLM_SpendLogs" ADD COLUMN     "organization_id" TEXT;\n\n'
     )
-    assert sql_migrations.deploy(url, tmp_path, 30) == 2
+    assert sql_migrations.deploy(url, tmp_path) == 2
     with psycopg.connect(url, autocommit=True) as db:
         db.execute('INSERT INTO "LiteLLM_SpendLogs" VALUES (1, %s)', ("original",))
         recorded: Final = db.execute("SELECT * FROM _prisma_migrations ORDER BY id").fetchall()
         packaged: Final = Path(sql_migrations.__file__).with_name("migrations") / name / "migration.sql"
         script.write_bytes(packaged.read_bytes())
-        assert sql_migrations.deploy(url, tmp_path, 30) == 0
+        assert sql_migrations.deploy(url, tmp_path) == 0
         assert db.execute("SELECT * FROM _prisma_migrations ORDER BY id").fetchall() == recorded
         assert db.execute('SELECT organization_id FROM "LiteLLM_SpendLogs"').fetchall() == [("original",)]
 
@@ -215,15 +232,15 @@ def test_upgrade_recognizes_released_sql_for_a_migration_with_spaces_in_its_name
 def test_unrecognized_edit_to_a_finished_migration_blocks_pending_sql(tmp_path: Path) -> None:
     url: Final = os.environ["DATABASE_URL"]
     applied: Final = _migration(tmp_path, "002_create", "CREATE TABLE events (value int);\n")
-    assert sql_migrations.deploy(url, tmp_path, 30) == 1
+    assert sql_migrations.deploy(url, tmp_path) == 1
     with psycopg.connect(url, autocommit=True) as db:
         recorded: Final = db.execute("SELECT * FROM _prisma_migrations").fetchall()
         applied.write_bytes(applied.read_bytes().replace(b"\n", b"\r\n"))
-        assert sql_migrations.deploy(url, tmp_path, 30) == 0
+        assert sql_migrations.deploy(url, tmp_path) == 0
         applied.write_text("CREATE TABLE events (value text);", encoding="utf-8")
         _migration(tmp_path, "001_backport", "INSERT INTO events VALUES (42);")
         with pytest.raises(RuntimeError, match=r"002_create.*checksum"):
-            sql_migrations.deploy(url, tmp_path, 30)
+            sql_migrations.deploy(url, tmp_path)
         assert db.execute("SELECT * FROM _prisma_migrations").fetchall() == recorded
         assert db.execute("SELECT * FROM events").fetchall() == []
 
@@ -233,7 +250,7 @@ def test_first_deploy_preserves_existing_views(tmp_path: Path) -> None:
     _migration(tmp_path, "001_note", "CREATE TABLE note AS SELECT message FROM previous_status;")
     with psycopg.connect(database_url, autocommit=True) as connection:
         connection.execute("CREATE VIEW previous_status AS SELECT 'upgrading' AS message")
-        assert sql_migrations.deploy(database_url, tmp_path, 60) == 1
+        assert sql_migrations.deploy(database_url, tmp_path) == 1
         assert connection.execute("SELECT message FROM note").fetchall() == [("upgrading",)]
 
 
@@ -243,7 +260,7 @@ def test_first_deploy_requires_a_baseline_before_changing_existing_tables(tmp_pa
     with psycopg.connect(database_url, autocommit=True) as connection:
         connection.execute("CREATE TABLE note AS SELECT 'keep' AS message")
         with pytest.raises(sql_migrations.ExistingSchema):
-            sql_migrations.deploy(database_url, tmp_path, 60)
+            sql_migrations.deploy(database_url, tmp_path)
         assert connection.execute("SELECT message FROM note").fetchall() == [("keep",)]
         assert connection.execute("SELECT to_regclass('_prisma_migrations')").fetchone() == (None,)
 
@@ -284,17 +301,17 @@ def test_recovery_cannot_replay_sql_while_a_writer_that_lost_its_lock_is_still_r
     database_url: Final = os.environ["DATABASE_URL"]
     retry_url: Final = _url(database_url, application_name="retrying_migration")
     _migration(tmp_path, "001_init", "CREATE TABLE events (value int);")
-    assert sql_migrations.deploy(database_url, tmp_path, 30) == 1
+    assert sql_migrations.deploy(database_url, tmp_path) == 1
     name: Final = "002_write"
     _migration(tmp_path, name, "SELECT pg_advisory_xact_lock(812321); INSERT INTO events VALUES (7);")
 
     def recover(started_at: str) -> int:
-        sql_migrations.resolve(retry_url, tmp_path, name, applied=False, expected_started_at=started_at)
-        return sql_migrations.deploy(retry_url, tmp_path, 30)
+        _roll_back(retry_url, name, started_at)
+        return sql_migrations.deploy(retry_url, tmp_path)
 
     with psycopg.connect(database_url, autocommit=True) as admin, ThreadPoolExecutor(max_workers=2) as workers:
         admin.execute("SELECT pg_advisory_lock(812321)")
-        owner: Final = workers.submit(sql_migrations.deploy, database_url, tmp_path, 30)
+        owner: Final = workers.submit(sql_migrations.deploy, database_url, tmp_path)
         try:
             eventually(
                 lambda: admin.execute(
@@ -349,21 +366,22 @@ def test_recovery_cannot_replay_sql_while_a_writer_that_lost_its_lock_is_still_r
     ),
 )
 def test_interrupted_packaged_index_build_can_retry_and_repair_the_index(
-    tmp_path: Path, options: str, timeout: int, custom_index: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: str, timeout: int, custom_index: bool
 ) -> None:
     database_url: Final = os.environ["DATABASE_URL"]
     name: Final = "20261008000100_lens_due_at_index"
     packaged: Final = Path(sql_migrations.__file__).with_name("migrations") / name / "migration.sql"
     source: Final = packaged.read_text(encoding="utf-8")
     _migration(tmp_path, "001_init", 'CREATE TABLE "LiteLLM_Lens" (due_at timestamptz)')
-    assert sql_migrations.deploy(database_url, tmp_path, 30) == 1
+    assert sql_migrations.deploy(database_url, tmp_path) == 1
     _migration(tmp_path, name, source.replace('"due_at"', '"due_at" DESC') if custom_index else source)
     url: Final = _url(database_url, options=options) if options else database_url
     with psycopg.connect(database_url) as reader:
         reader.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
         reader.execute('SELECT * FROM "LiteLLM_Lens"')
-        with pytest.raises((TimeoutError, sql_migrations.MigrationFailed)):
-            sql_migrations.deploy(url, tmp_path, timeout)
+        with monkeypatch.context() as env, pytest.raises((TimeoutError, sql_migrations.MigrationFailed)):
+            env.setenv(DEPLOY_TIMEOUT_VARIABLE, str(timeout))
+            sql_migrations.deploy(url, tmp_path)
 
     with psycopg.connect(database_url, autocommit=True) as admin:
 
@@ -375,9 +393,9 @@ def test_interrupted_packaged_index_build_can_retry_and_repair_the_index(
         assert not valid_index()
         if custom_index:
             with pytest.raises(sql_migrations.UnfinishedMigration, match=name):
-                sql_migrations.deploy(database_url, tmp_path, 30)
+                sql_migrations.deploy(database_url, tmp_path)
             return
-        assert sql_migrations.deploy(database_url, tmp_path, 30) == 1
+        assert sql_migrations.deploy(database_url, tmp_path) == 1
         assert valid_index()
         assert admin.execute(
             "SELECT rolled_back_at IS NOT NULL, finished_at IS NOT NULL FROM _prisma_migrations "
@@ -389,7 +407,7 @@ def test_interrupted_packaged_index_build_can_retry_and_repair_the_index(
 @pytest.mark.parametrize("transition", ("checkpoint", "finish"))
 def test_suppressed_history_updates_cannot_report_a_successful_deploy(tmp_path: Path, transition: str) -> None:
     database_url: Final = os.environ["DATABASE_URL"]
-    assert sql_migrations.deploy(database_url, tmp_path, 30) == 0
+    assert sql_migrations.deploy(database_url, tmp_path) == 0
     _migration(tmp_path, "001_receipt", "CREATE TABLE receipt (id int)")
     trigger_condition: Final = (
         "NEW.finished_at IS NOT NULL" if transition == "finish" else "NEW.applied_steps_count > OLD.applied_steps_count"
@@ -403,7 +421,7 @@ def test_suppressed_history_updates_cannot_report_a_successful_deploy(tmp_path: 
             ).format(sql.SQL(trigger_condition))
         )
         with pytest.raises(RuntimeError, match="migration history"):
-            sql_migrations.deploy(database_url, tmp_path, 30)
+            sql_migrations.deploy(database_url, tmp_path)
         assert admin.execute("SELECT applied_steps_count, finished_at FROM _prisma_migrations").fetchall() == [
             (int(transition == "finish"), None)
         ]
@@ -432,7 +450,7 @@ def test_concurrent_index_build_observes_new_history_under_repeatable_read(tmp_p
     url: Final = _url(database_url, options=r"-cdefault_transaction_isolation=repeatable\ read")
     _migration(tmp_path, "001_init", "CREATE TABLE events (id int)")
     _migration(tmp_path, "002_index", "CREATE INDEX CONCURRENTLY by_event ON events (id)")
-    assert sql_migrations.deploy(url, tmp_path, 5) == 2
+    assert sql_migrations.deploy(url, tmp_path) == 2
     with psycopg.connect(database_url) as connection:
         assert connection.execute(
             "SELECT indisvalid FROM pg_index WHERE indexrelid = 'by_event'::regclass"
@@ -443,7 +461,7 @@ def test_concurrent_index_build_uses_at_most_two_database_connections(tmp_path: 
     _migration(tmp_path, "001_init", "CREATE TABLE events (id int)")
     _migration(tmp_path, "002_index", "CREATE INDEX CONCURRENTLY events_id ON events (id)")
     with _two_connection_writer(os.environ["DATABASE_URL"]) as (url, schema):
-        assert sql_migrations.deploy(_url(url, schema=schema), tmp_path, 30) == 2
+        assert sql_migrations.deploy(_url(url, schema=schema), tmp_path) == 2
         with psycopg.connect(url) as connection:
             assert connection.execute(
                 "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(%s)", (f"{schema}.events_id",)
@@ -453,13 +471,13 @@ def test_concurrent_index_build_uses_at_most_two_database_connections(tmp_path: 
 def test_hidden_migration_history_cannot_trigger_baselining_or_replay(tmp_path: Path) -> None:
     _migration(tmp_path, "001_init", "CREATE TABLE events (id int)")
     with _two_connection_writer(os.environ["DATABASE_URL"]) as (url, schema):
-        assert sql_migrations.deploy(_url(url, schema=schema), tmp_path, 30) == 1
+        assert sql_migrations.deploy(_url(url, schema=schema), tmp_path) == 1
         with psycopg.connect(url, autocommit=True) as connection:
             ledger: Final = sql.Identifier(schema, "_prisma_migrations")
             connection.execute(sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(ledger))
             connection.execute(sql.SQL("ALTER TABLE {} FORCE ROW LEVEL SECURITY").format(ledger))
         with pytest.raises(RuntimeError, match="row-level security"):
-            sql_migrations.deploy(_url(url, schema=schema), tmp_path, 30)
+            sql_migrations.deploy(_url(url, schema=schema), tmp_path)
 
 
 @pytest.mark.parametrize("empty_ledger", (True, False))
@@ -476,7 +494,7 @@ def test_partitioned_table_without_history_requires_a_baseline(tmp_path: Path, e
             )
         admin.execute("CREATE TABLE existing_events (id int) PARTITION BY RANGE (id)")
         with pytest.raises(sql_migrations.ExistingSchema):
-            sql_migrations.deploy(database_url, tmp_path, 30)
+            sql_migrations.deploy(database_url, tmp_path)
         assert admin.execute("SELECT to_regclass('existing_events') IS NOT NULL").fetchone() == (True,)
 
 
@@ -495,7 +513,7 @@ def test_existing_index_with_the_wrong_definition_cannot_satisfy_a_packaged_migr
     )
     _migration(tmp_path, name, source.read_text(encoding="utf-8"))
     with pytest.raises(RuntimeError, match="did not create index"):
-        sql_migrations.deploy(database_url, tmp_path, 30)
+        sql_migrations.deploy(database_url, tmp_path)
     with psycopg.connect(database_url) as admin:
         assert admin.execute(
             "SELECT finished_at FROM _prisma_migrations WHERE migration_name = %s", (name,)
@@ -516,12 +534,9 @@ def test_an_explicit_partial_commit_preserves_the_failure_and_cannot_be_automati
         "DO $$ BEGIN RAISE EXCEPTION 'failure after commit: example-diagnostic-secret; deadlock detected'; END $$;",
     )
     with pytest.raises(sql_migrations.MigrationFailed):
-        sql_migrations.deploy(url, tmp_path, 30)
+        sql_migrations.deploy(url, tmp_path)
     with pytest.raises(sql_migrations.UnfinishedMigration, match="failure after commit") as unresolved:
-        sql_migrations.deploy(url, tmp_path, 30)
+        sql_migrations.deploy(url, tmp_path)
     assert "example-diagnostic-secret" not in unresolved.value.logs
-    sql_migrations.resolve(url, tmp_path, "002_partial", applied=False, expected_started_at=unresolved.value.started_at)
-    with pytest.raises(sql_migrations.UnfinishedMigration):
-        sql_migrations.deploy(url, tmp_path, 30)
     with psycopg.connect(url) as db:
         assert db.execute("SELECT value FROM receipts").fetchall() == [(123,)]

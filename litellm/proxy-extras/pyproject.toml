@@ -4,12 +4,7 @@ version = "0.4.123"
 description = "Additional files for the LiteLLM Proxy. Reduces the size of the main litellm package."
 readme = "README.md"
 requires-python = ">=3.9"
-dependencies = [
-    "cryptography>=49.0.0,<51.0",
-    "psycopg>=3.2,<4.0",
-    "psycopg-binary>=3.2,<4.0",
-    "pydantic-core>=2,<3",
-]
+dependencies = []
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [

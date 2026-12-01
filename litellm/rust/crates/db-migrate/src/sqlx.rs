@@ -7,7 +7,7 @@ use sqlx::{
     postgres::PgConnectOptions,
 };
 
-use crate::{Connector, DbError, Row, Session, WriterRoute};
+use crate::{Connector, DbError, Maintenance, Row, Session, WriterRoute};
 
 /// Opens sessions with the connect options a host resolved, such as `litellm_db::Endpoint::connect_options`.
 #[derive(Clone, Debug)]
@@ -35,6 +35,18 @@ impl Connector for SqlxConnector {
             .application_name(&route.application_name)
             .options([("search_path", route.search_path.as_str())]);
         connect(&options).await
+    }
+}
+
+impl Maintenance for SqlxConnector {
+    fn database(&self) -> &str {
+        self.options
+            .get_database()
+            .unwrap_or_else(|| self.options.get_username())
+    }
+
+    async fn maintenance(&self, database: &str) -> Result<SqlxSession, DbError> {
+        connect(&self.options.clone().database(database)).await
     }
 }
 

@@ -11,11 +11,8 @@ use crate::{
     conn::{self, Conn, Fault},
     ledger::fields,
     session::identifier,
+    timeouts::DATA_CHECK_TIMEOUT_VARIABLE,
 };
-
-/// The variable a host reads the scan timeout from, named in the report when a scan runs out of time.
-pub const DATA_CHECK_TIMEOUT_VARIABLE: &str = "LITELLM_MIGRATION_DATA_CHECK_TIMEOUT";
-pub const DEFAULT_DATA_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 
 const REFUSAL: &str = "Existing rows would make a pending schema change fail:";
 const SOURCE: &str = "request-log index";

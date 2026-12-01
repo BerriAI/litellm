@@ -24,7 +24,7 @@ def test_sql_migrations_wait_for_a_prisma_deploy_but_can_run_alongside_other_pro
     with scratch_database() as database_url, psycopg.connect(database_url, autocommit=True) as peer:
         peer.execute("SELECT pg_advisory_lock(%s)", (PRISMA_ADVISORY_LOCK_KEY,))
         with pytest.raises(RuntimeError, match="(?i)timed out"):
-            sql_migrations.deploy(database_url, tmp_path, 60)
+            sql_migrations.deploy(database_url, tmp_path)
         assert peer.execute("SELECT to_regclass('events'), to_regclass('_prisma_migrations')").fetchone() == (
             None,
             None,
@@ -32,7 +32,7 @@ def test_sql_migrations_wait_for_a_prisma_deploy_but_can_run_alongside_other_pro
         peer.execute("SELECT pg_advisory_unlock(%s)", (PRISMA_ADVISORY_LOCK_KEY,))
 
         peer.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
-        assert sql_migrations.deploy(database_url, tmp_path, 60) == 1
+        assert sql_migrations.deploy(database_url, tmp_path) == 1
         assert peer.execute("SELECT pg_try_advisory_lock(%s)", (PRISMA_ADVISORY_LOCK_KEY,)).fetchone() == (True,)
         assert peer.execute(
             "SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL"

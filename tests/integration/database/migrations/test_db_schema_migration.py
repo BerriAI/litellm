@@ -8,7 +8,6 @@ from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 from litellm_proxy_extras import sql_migrations
-from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout
 
 from litellm.rust_bridge._native import migration_request_log_indexes
 
@@ -75,7 +74,7 @@ def test_schema_migration_in_sync():
     db_url: Final = os.environ["DATABASE_URL"]
     migrations: Final = Path("litellm/proxy-extras/litellm_proxy_extras/migrations")
     schema_path: Final = Path("litellm/schema.prisma")
-    assert sql_migrations.deploy(db_url, migrations, prisma_migrate_deploy_timeout()) > 0
+    assert sql_migrations.deploy(db_url, migrations) > 0
 
     diff = subprocess.run(
         [
@@ -115,17 +114,16 @@ def _journal_history(directory: Path) -> None:
     schema: Final = 'datasource db {\n provider = "postgresql"\n url = env("DATABASE_URL")\n}\n'
     (directory / "schema.prisma").write_text(schema + "model journal {\n id Int @id\n}\n", encoding="utf-8")
     _migration(directory, "001_init", "CREATE TABLE journal(id integer PRIMARY KEY);")
-    sql_migrations.deploy(os.environ["DATABASE_URL"], directory / "migrations", 60)
+    sql_migrations.deploy(os.environ["DATABASE_URL"], directory / "migrations")
 
 
 def test_duplicate_object_does_not_mark_later_statements_applied(tmp_path: Path) -> None:
     import psycopg
-    from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
     _journal_history(tmp_path)
     _migration(tmp_path, "002_insert", "CREATE TABLE journal(id integer PRIMARY KEY); INSERT INTO journal VALUES (5)")
     with pytest.raises(sql_migrations.MigrationFailed, match="002_insert"):
-        ProxyExtrasDBManager._deploy_sql_migrations(str(tmp_path))
+        sql_migrations.deploy(os.environ["DATABASE_URL"], tmp_path / "migrations")
     with psycopg.connect(os.environ["DATABASE_URL"]) as connection:
         assert connection.execute("SELECT id FROM journal").fetchall() == []
         assert connection.execute(
@@ -156,7 +154,6 @@ def test_permission_denial_after_a_commit_preserves_the_unfinished_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import psycopg
-    from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
     from tests.integration.database.test_migration_error_logging import owned_database
 
@@ -168,10 +165,20 @@ def test_permission_denial_after_a_commit_preserves_the_unfinished_history(
             _journal_history(tmp_path)
             connection.execute("CREATE TABLE restricted_table(id integer)")
             _migration(tmp_path, "002_partial", "INSERT INTO journal VALUES(5); COMMIT; DELETE FROM restricted_table;")
+
+            def setup() -> bool:
+                return sql_migrations.setup(
+                    role_url,
+                    None,
+                    tmp_path / "migrations",
+                    replica_identity=False,
+                    build_indexes=False,
+                )
+
             with pytest.raises(RuntimeError, match="insufficient permissions"):
-                ProxyExtrasDBManager._run_database_v2(str(tmp_path))
+                setup()
             with pytest.raises(RuntimeError, match="could not be verified"):
-                ProxyExtrasDBManager._run_database_v2(str(tmp_path))
+                setup()
             assert connection.execute("SELECT id FROM journal").fetchall() == [(5,)]
             assert connection.execute(
                 "SELECT finished_at, rolled_back_at FROM _prisma_migrations WHERE migration_name = '002_partial'"
