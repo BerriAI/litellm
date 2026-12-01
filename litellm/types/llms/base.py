@@ -139,8 +139,6 @@ class OutputTextLogprob(TypedDict):
 
 
 class CarriesOutputTextLogprobs(BaseLiteLLMOpenAIResponseObject):  # frozen-ok: guardrails rewrite these in place
-    """A Responses text payload carries ``logprobs`` only when the chat choice behind it sent them."""
-
     logprobs: Sequence[OutputTextLogprob] | None = None
 
     @model_serializer(mode="wrap")
