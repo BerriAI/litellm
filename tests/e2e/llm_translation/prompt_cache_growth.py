@@ -41,21 +41,14 @@ class Backend:
     registry_route: str
     provider: Provider
     litellm_params: LiteLLMParamsBody
-    skip_reason: str | None = None
 
 
-SKIP_REASONS: Final = MappingProxyType(
-    {
-        "azure-gpt-6.2-sol": "The stage Azure resource is in East US 2, where Azure does not offer gpt-6.2-sol",
-        "bedrock_mantle-gpt-6.2-sol": "Stage IAM lacks aws-marketplace:Subscribe for Mantle openai.gpt-6.2-sol",
-    }
-)
+AZURE_ENV_PREFIXES: Final = MappingProxyType({"gpt-6.2-sol": "AZURE_EASTUS"})
 
 
 def _openai(model: str, api: str = "") -> Backend:
-    return _backend(
-        "openai",
-        model,
+    return Backend(
+        f"openai-{model}",
         "openai",
         Provider.OPENAI,
         LiteLLMParamsBody(model=f"openai/{api}{model}", api_key="os.environ/OPENAI_API_KEY"),
@@ -63,32 +56,24 @@ def _openai(model: str, api: str = "") -> Backend:
 
 
 def _azure(model: str, api: str = "") -> Backend:
-    return _backend(
-        "azure",
-        model,
+    env: Final = AZURE_ENV_PREFIXES.get(model, "AZURE")
+    return Backend(
+        f"azure-{model}",
         "azure_openai",
         Provider.AZURE,
         LiteLLMParamsBody(
-            model=f"azure/{api}{model}", api_base="os.environ/AZURE_API_BASE", api_key="os.environ/AZURE_API_KEY"
+            model=f"azure/{api}{model}", api_base=f"os.environ/{env}_API_BASE", api_key=f"os.environ/{env}_API_KEY"
         ),
     )
 
 
 def _bedrock_mantle(model: str) -> Backend:
-    return _backend(
-        "bedrock_mantle",
-        model,
+    return Backend(
+        f"bedrock_mantle-{model}",
         "bedrock_mantle",
         Provider.BEDROCK_MANTLE,
         LiteLLMParamsBody(model=f"bedrock_mantle/openai.{model}", aws_region_name="us-east-1"),
     )
-
-
-def _backend(
-    prefix: str, model: str, registry_route: str, provider: Provider, litellm_params: LiteLLMParamsBody
-) -> Backend:
-    backend_id: Final = f"{prefix}-{model}"
-    return Backend(backend_id, registry_route, provider, litellm_params, skip_reason=SKIP_REASONS.get(backend_id))
 
 
 BACKENDS: Final = tuple(
@@ -118,7 +103,6 @@ def backends(surface: Surface, assertion: str, among: tuple[Backend, ...] = BACK
                         mode=Mode.NONSTREAM,
                     )
                 ),
-                *((pytest.mark.skip(reason=backend.skip_reason),) if backend.skip_reason else ()),
             ),
         )
         for backend in among
