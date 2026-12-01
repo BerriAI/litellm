@@ -82,6 +82,40 @@ def test_speech_forwards_speed_unchanged(speed: float):
     assert _sent_body(route)["speed"] == speed
 
 
+@pytest.mark.parametrize(
+    ("model", "speed", "sent"),
+    [
+        ("gnani/timbre-v3.0", 1.0, True),
+        ("gnani/timbre-v3.0", 1.18, True),
+        ("gnani/timbre-v2.5", 1.18, False),
+        ("gnani/timbre-v3.0", 4.0, False),
+        ("gnani/timbre-v3.0", 0.25, False),
+        ("gnani/timbre-v4.0", 1.18, True),
+        ("gnani/timbre-v3.0", "fast", False),
+    ],
+)
+@respx.mock
+def test_speech_drops_a_speed_outside_the_model_range_when_drop_params_is_set(model: str, speed: object, sent: bool):
+    route: Final = respx.post(_URL).mock(
+        return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "audio/mpeg"})
+    )
+
+    _speak(model=model, speed=speed, drop_params=True)
+
+    assert _sent_body(route).get("speed") == (speed if sent else None)
+
+
+@respx.mock
+def test_speech_forwards_an_out_of_range_speed_for_gnani_to_reject_without_drop_params():
+    route: Final = respx.post(_URL).mock(
+        return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "audio/mpeg"})
+    )
+
+    _speak(speed=4.0)
+
+    assert _sent_body(route)["speed"] == 4.0
+
+
 @respx.mock
 def test_speech_forwards_language_and_merges_native_audio_config_over_the_mapped_format():
     route: Final = respx.post(_URL).mock(

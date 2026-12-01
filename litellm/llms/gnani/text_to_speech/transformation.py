@@ -65,6 +65,8 @@ _OPENAI_VOICES_BY_MODEL: Final = MappingProxyType(
         ),
     }
 )
+_TIMBRE_V3_SPEED_RANGE: Final = (0.8, 1.2)
+_SPEED_RANGES_BY_MODEL: Final = MappingProxyType({"timbre-v2.5": (0.85, 1.15)})
 _CALLER_FIELDS: Final = ("language", "audio_config")
 _KEY_HEADER: Final = "X-API-Key-ID"
 _RAW_AUDIO: Final = "application/octet-stream"
@@ -88,6 +90,11 @@ def _audio_config(model: str, response_format: str, caller_config: object) -> Ma
 def _gnani_voice(model: str, voice: str) -> str:
     openai_voices: Final = _OPENAI_VOICES_BY_MODEL.get(model.removeprefix("gnani/"), _TIMBRE_V3_OPENAI_VOICES)
     return openai_voices.get(voice.lower(), voice)
+
+
+def _speed_in_range(model: str, speed: object) -> bool:
+    low, high = _SPEED_RANGES_BY_MODEL.get(model.removeprefix("gnani/"), _TIMBRE_V3_SPEED_RANGE)
+    return isinstance(speed, int | float) and not isinstance(speed, bool) and low <= speed <= high
 
 
 def _media_type(raw_response: httpx.Response) -> str:
@@ -139,6 +146,7 @@ class GnaniTextToSpeechConfig(BaseTextToSpeechConfig):
             )
         fields: Final = _caller_fields(caller_kwargs)
         speed: Final = optional_params.get("speed")
+        sends_speed: Final = speed is not None and (not drops_unsupported or _speed_in_range(model, speed))
         return _gnani_voice(model, voice), {
             **({"language": fields["language"]} if "language" in fields else {}),
             "audio_config": _audio_config(
@@ -146,7 +154,7 @@ class GnaniTextToSpeechConfig(BaseTextToSpeechConfig):
                 response_format if isinstance(response_format, str) and supported_format else _DEFAULT_RESPONSE_FORMAT,
                 fields.get("audio_config"),
             ),
-            **({"speed": speed} if speed is not None else {}),
+            **({"speed": speed} if sends_speed else {}),
         }
 
     def validate_environment(
