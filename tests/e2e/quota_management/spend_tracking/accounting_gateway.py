@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,7 +64,7 @@ def _config(*, logs_enabled: bool, redis_host: str, redis_port: int, redis_passw
 
 @step("Boot a dedicated source-built proxy with detailed spend logs enabled={logs_enabled}")
 @contextmanager
-def accounting_gateway(directory: Path, *, logs_enabled: bool) -> Iterator[AccountingGateway]:
+def accounting_gateway(directory: Path, *, logs_enabled: bool) -> Generator[AccountingGateway]:
     database_url: Final = os.environ.get("DATABASE_URL")
     master_key: Final = os.environ.get("LITELLM_MASTER_KEY")
     redis_host: Final = os.environ.get("E2E_ACCOUNTING_REDIS_HOST")

@@ -276,7 +276,7 @@ def daily_totals(page: DailySpendPage) -> Daily:
 def read_ledger(database: LedgerDatabase, accounts: Accounts, request_ids: frozenset[str]) -> LedgerSnapshot:
     import psycopg
     from psycopg import sql
-    from psycopg.rows import dict_row
+    from psycopg.rows import DictRow, dict_row
 
     ids: Final = MappingProxyType({"request_ids": sorted(request_ids), "token": accounts.owner.token})
     owners: Final = MappingProxyType(
@@ -289,7 +289,7 @@ def read_ledger(database: LedgerDatabase, accounts: Accounts, request_ids: froze
             "unrelated_team_id": accounts.unrelated_team_id,
         }
     )
-    with psycopg.connect(database.url, row_factory=dict_row, connect_timeout=10) as connection:
+    with psycopg.Connection[DictRow].connect(database.url, row_factory=dict_row, connect_timeout=10) as connection:
         with connection.transaction():
             _ = connection.execute(_SNAPSHOT)
             _ = connection.execute(_STATEMENT_TIMEOUT)
