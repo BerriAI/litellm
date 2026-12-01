@@ -444,7 +444,7 @@ async fn python_answers_what_the_native_app_would_not_answer_the_same(
     #[case] path: &str,
     #[case] authorization: &str,
     #[case] body: &'static str,
-    #[case] answered_by: &str,
+    #[case] served_by: &str,
 ) {
     let (python, mut received) = python().await;
     let provider = provider().await;
@@ -452,7 +452,7 @@ async fn python_answers_what_the_native_app_would_not_answer_the_same(
 
     let response = post(gateway, path, authorization, body).await;
 
-    assert_eq!(response.headers()[SERVED_BY_HEADER], answered_by);
+    assert_eq!(response.headers()[SERVED_BY_HEADER], served_by);
     let received = received.recv().await.unwrap();
     assert_eq!(
         (received.path.as_str(), &received.body[..]),
@@ -566,7 +566,7 @@ async fn milestone_call(
             .get(name)
             .map(|value| value.to_str().unwrap().to_owned())
     };
-    let (status, answered_by, group, fallbacks) = (
+    let (status, served_by, group, fallbacks) = (
         response.status().as_u16(),
         text(SERVED_BY_HEADER).unwrap(),
         text("x-litellm-model-group"),
@@ -575,7 +575,7 @@ async fn milestone_call(
     let body = response.into_body().collect().await.unwrap().to_bytes();
     (
         status,
-        answered_by,
+        served_by,
         group,
         fallbacks,
         String::from_utf8(body.to_vec()).unwrap(),
@@ -610,13 +610,13 @@ async fn the_milestone_config_is_answered_natively(
     let (python, mut received) = python().await;
     let (gateway, _provider) = milestone_gateway(python).await;
 
-    let (answered, answered_by, group, fallbacks, body) =
+    let (status_code, served_by, group, fallbacks, body) =
         milestone_call(gateway, model, stream).await;
 
     assert_eq!(
         (
-            answered,
-            answered_by.as_str(),
+            status_code,
+            served_by.as_str(),
             group.as_deref().zip(fallbacks.as_deref())
         ),
         (status, "rust", routed)
