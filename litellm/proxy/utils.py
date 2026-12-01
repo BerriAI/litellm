@@ -218,7 +218,6 @@ from litellm.litellm_core_utils.litellm_logging import (
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
-from litellm.litellm_core_utils.reasoning_effort_capability import model_group_from_metadata
 from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,
@@ -1725,9 +1724,10 @@ def _estimated_input_cost(
 def _routed_deployment_pricing_details(
     model_call_details: Mapping[str, object], deployment_id: str | None
 ) -> Mapping[str, object]:
-    """The failure handler logs the model group as the model, so price the deployment the router picked,
-    a wildcard deployment at the model the request's model group names through it, under the provider a call
-    to it resolves. A logged model other than the model group is the attempt's own and is priced as logged."""
+    """The failure handler logs the requested model group as the model, so price the deployment the router
+    picked, a wildcard deployment at the model the request's model group names through it, under the provider a
+    call to it resolves. After a fallback the model group is the one that took over and the requested group is
+    the original one. A logged model other than either group is the attempt's own and is priced as logged."""
     from litellm.proxy.proxy_server import llm_router
 
     deployment: Final = (
@@ -1736,8 +1736,9 @@ def _routed_deployment_pricing_details(
     if deployment is None:
         return model_call_details
     logged_model: Final = model_call_details.get("model")
-    model_group: Final = _requested_model_group(model_call_details)
-    if model_group is not None and model_group != logged_model:
+    model_group: Final = _request_metadata_name(model_call_details, "model_group")
+    request_groups: Final = (model_group, _request_metadata_name(model_call_details, "original_model_group"))
+    if model_group is not None and logged_model not in request_groups:
         return model_call_details
     routed_params: Final = _as_str_mapping(for_requested_model(deployment, model_group).get("litellm_params"))
     routed_model: Final = routed_params.get("model")
@@ -1762,9 +1763,11 @@ def _deployment_provider(model: str, litellm_params: Mapping[str, object]) -> st
         return declared_provider
 
 
-def _requested_model_group(model_call_details: Mapping[str, object]) -> str | None:
+def _request_metadata_name(model_call_details: Mapping[str, object], key: str) -> str | None:
     litellm_params: Final = _as_str_mapping(model_call_details.get("litellm_params"))
-    return model_group_from_metadata(litellm_params.get("litellm_metadata"), litellm_params.get("metadata"))
+    buckets: Final = (_as_str_mapping(litellm_params.get(bucket)) for bucket in ("litellm_metadata", "metadata"))
+    names: Final = (bucket.get(key) for bucket in buckets)
+    return next((name for name in names if isinstance(name, str)), None)
 
 
 def _input_cost_per_query(
