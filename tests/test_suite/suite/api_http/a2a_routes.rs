@@ -435,3 +435,75 @@ async fn a_chat_for_an_agent_model_enters_the_agent_path_on_the_shared_chat_rout
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_chat_for_an_agent_is_admitted_as_a_call_to_the_a2a_route() {
+    bounded(async {
+        let mut site = Site::open("http_a2a_chat_acl", Setup::default(), 100).await;
+        let chat_only = site
+            .rig
+            .routed_key("chat-only", &["/v1/chat/completions"])
+            .await;
+        let both = site
+            .rig
+            .routed_key("chat-and-agents", &["/v1/chat/completions", "/a2a"])
+            .await;
+        let harness = site.rig.session_key("harness", false).await;
+        let service = stub(Next::Json(200, json!({})));
+        let entry: Arc<dyn AgentChatEntry> = Arc::clone(&service) as Arc<dyn AgentChatEntry>;
+        let app = site.app_with_agents(entry);
+        let agent_chat =
+            json!({"model": "a2a/planner", "messages": [{"role": "user", "content": "hi"}]});
+
+        let (status, _, _) = send(
+            &app,
+            post_json(
+                "/v1/chat/completions",
+                Some(chat_only.expose()),
+                &agent_chat,
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a key whose route ACL leaves out /a2a may not call an agent through the chat route"
+        );
+        let (status, _, _) = send(
+            &app,
+            post_json("/v1/chat/completions", Some(harness.expose()), &agent_chat),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a harness session key never reaches an agent"
+        );
+        assert!(
+            service.chats.lock().unwrap().is_empty(),
+            "no refused call reached the agent"
+        );
+
+        let (status, _, _) = send(
+            &app,
+            post_json("/v1/chat/completions", Some(both.expose()), &agent_chat),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a key allowed on both routes still works"
+        );
+        assert_eq!(service.chats.lock().unwrap().clone(), ["a2a/planner"]);
+
+        let (status, _, _) = send(
+            &app,
+            post_json("/v1/chat/completions", Some(site.key()), &agent_chat),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "an unrestricted key works");
+        site.close().await;
+    })
+    .await;
+}
