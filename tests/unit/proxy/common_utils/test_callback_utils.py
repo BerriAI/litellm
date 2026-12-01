@@ -31,6 +31,7 @@ from litellm.proxy.common_utils.callback_utils import (
     strip_callback_config,
 )
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CredentialItem
@@ -815,7 +816,7 @@ def test_initialize_callbacks_on_proxy_loads_a_non_str_path_that_supports_str_me
 @pytest.mark.parametrize("as_list", [False, True], ids=["string_value", "list_value"])
 def test_initialize_callbacks_on_proxy_keeps_previously_registered_callbacks(probe_config_path: str, as_list: bool):
     entry: Final = f"{_PROBE_MODULE_NAME}.proxy_handler_instance"
-    internal_callback: Final = CustomLogger()
+    internal_callback: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
     litellm.callbacks.append(internal_callback)
 
     _load_callbacks([entry] if as_list else entry, probe_config_path)
