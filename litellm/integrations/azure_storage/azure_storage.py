@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import os
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -42,6 +43,7 @@ _ADLS_SAFE_NAME: Final = str.maketrans("/", "_", "=")
 _DOT_OR_EMPTY_SEGMENTS: Final = frozenset(("", ".", ".."))
 AZURE_STORAGE_LOG_READ_TIMEOUT_SECONDS: Final = 5.0
 _LOG_FOLDER_DAY_OFFSETS: Final = (0, 1, -1)
+_READ_CLIENT_CLOSE_TIMEOUT_SECONDS: Final = 1.0
 _FILE_NOT_FOUND: Final = 404
 _LOG_FILE_PAYLOAD: Final = TypeAdapter(dict[str, object])
 
@@ -414,14 +416,9 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
         if not self.azure_storage_account_key:
             return await _first_found(self._download_bytes_with_azure_ad, file_paths)
 
-        from azure.storage.filedatalake.aio import DataLakeServiceClient
-
         # a read gets its own client: the uploader closes and replaces the shared one when it gets old, and
         # sharing it would let an upload close it under a read, or a read under an upload
-        service_client: Final[_DataLakeServiceClient] = DataLakeServiceClient(
-            account_url=self.azure_storage_dfs_endpoint,
-            credential=self.azure_storage_account_key,
-        )
+        service_client: Final = self._new_service_client()
         file_system_client: Final = service_client.get_file_system_client(file_system=self.azure_storage_file_system)
 
         async def download(file_path: str) -> bytes | None:
@@ -436,7 +433,9 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
         try:
             return await _first_found(download, file_paths)
         finally:
-            await service_client.close()
+            # a slow or failing close must not cost the caller a log it already has, or the read its time limit
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(service_client.close(), timeout=_READ_CLIENT_CLOSE_TIMEOUT_SECONDS)
 
     async def _download_bytes_with_azure_ad(self, file_path: str) -> bytes | None:
         """The file's bytes, or None when the file system has no file at `file_path`"""
@@ -535,18 +534,21 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
                 f"AzureBlobStorageLogger is only available for premium users. {CommonProxyErrors.not_premium_user}"
             )
 
-    async def get_service_client(self) -> _DataLakeServiceClient:
+    def _new_service_client(self) -> _DataLakeServiceClient:
         from azure.storage.filedatalake.aio import DataLakeServiceClient
 
+        return DataLakeServiceClient(
+            account_url=self.azure_storage_dfs_endpoint,
+            credential=self.azure_storage_account_key,
+        )
+
+    async def get_service_client(self) -> _DataLakeServiceClient:
         # expire old clients to recover from connection issues
         if self._service_client_timeout and self._service_client and self._service_client_timeout <= self._clock():
             await self._service_client.close()
             self._service_client = None
         if not self._service_client:
-            service_client: Final = DataLakeServiceClient(
-                account_url=self.azure_storage_dfs_endpoint,
-                credential=self.azure_storage_account_key,
-            )
+            service_client: Final = self._new_service_client()
             self._service_client = service_client
             self._service_client_timeout = self._clock() + _DEFAULT_TTL_FOR_HTTPX_CLIENTS
             return service_client

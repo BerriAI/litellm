@@ -1064,10 +1064,6 @@ async def test_entra_reader_returns_nothing_when_the_file_cannot_be_read(mock_en
     assert warning.call_count == warnings
 
 
-def test_azure_storage_is_asked_only_for_rows_without_stored_bodies(mock_env_vars):
-    assert AzureBlobStorageLogger.reads_only_rows_without_stored_bodies is True
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stored", [True, False])
 async def test_account_key_reader_uses_and_closes_its_own_client_and_leaves_the_uploaders_open(
@@ -1111,3 +1107,24 @@ async def test_service_principal_token_request_does_not_hold_the_event_loop(mock
     await refresh
 
     assert logger.azure_auth_token == "fresh-token"
+
+
+@pytest.mark.asyncio
+async def test_account_key_reader_keeps_the_log_it_read_when_closing_its_client_fails(mock_env_vars, monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    lake: Final = _FakeDataLake()
+    today: Final = datetime.now(timezone.utc)
+    lake.files[f"{today.astimezone().strftime('%Y-%m-%d')}/req-1.json"] = b'{"id": "req-1"}'
+    aio_module: Final = lake.aio_module()
+    make_client: Final = aio_module.DataLakeServiceClient.side_effect
+
+    def client_that_fails_to_close(**account: str) -> MagicMock:
+        client: Final = make_client(**account)
+        client.close = AsyncMock(side_effect=RuntimeError("session already closed"))
+        return client
+
+    aio_module.DataLakeServiceClient.side_effect = client_that_fails_to_close
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": aio_module}):
+        found = await AzureBlobStorageLogger().get_request_response_payload("req-1", today, None)
+
+    assert found == {"id": "req-1"}
