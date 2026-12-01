@@ -186,7 +186,9 @@ class TestHostedVLLMRerankTransform:
         assert completion_cost == 0.0
 
     @pytest.mark.parametrize("usage", [{}, {"usage": {"total_tokens": 0}}])
-    def test_transformed_response_without_a_token_count_bills_the_query_price(self, usage: dict) -> None:
+    def test_transformed_response_without_a_token_count_bills_the_query_price(
+        self, usage: dict[str, dict[str, int]]
+    ) -> None:
         response: Final = self.config._transform_response({"results": [{"index": 0, "relevance_score": 0.9}], **usage})
 
         assert self.config.calculate_rerank_cost(
