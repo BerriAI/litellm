@@ -637,3 +637,12 @@ impl RedisClient {
             .map_err(|error| self.fail(&error, generation))
     }
 }
+
+impl RedisClient {
+    /// `DEL key`: how many keys went (0 or 1).
+    pub async fn del(&self, key: &str) -> Result<u64, RedisError> {
+        let (mut connection, generation) = self.connection()?;
+        let reply: RedisResult<u64> = redis::cmd("DEL").arg(key).query_async(&mut connection).await;
+        reply.map_err(|error| self.fail(&error, generation))
+    }
+}

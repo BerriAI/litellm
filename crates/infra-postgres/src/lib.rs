@@ -51,6 +51,7 @@ pub mod policies;
 pub mod pools;
 pub mod pricing;
 pub mod prompts;
+pub mod provider_connections;
 pub mod system_admin;
 pub mod health_checks;
 pub mod resources;
