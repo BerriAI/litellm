@@ -5,8 +5,11 @@ surface and the server-span + shared-provider behavior it produces.
 """
 
 
+import asyncio
 import contextvars
+from contextlib import nullcontext
 from datetime import datetime, timezone
+from typing import Final
 
 import pytest
 
@@ -16,9 +19,11 @@ pytest.importorskip("opentelemetry.instrumentation.fastapi")
 fastapi = pytest.importorskip("fastapi")
 
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi import FastAPI, HTTPException, Request, Response  # noqa: E402  # optional dependencies are skipped first
 from fastapi.responses import StreamingResponse  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from starlette.routing import Route  # noqa: E402
+from starlette.types import ASGIApp, Receive, Scope, Send  # noqa: E402
 import httpx  # noqa: E402
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor  # noqa: E402
 from opentelemetry.instrumentation.propagators import (  # noqa: E402
@@ -33,9 +38,10 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E4
 )
 from opentelemetry import trace  # noqa: E402
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF  # noqa: E402
-from opentelemetry.trace import SpanKind  # noqa: E402
+from opentelemetry.trace import SpanKind, StatusCode  # noqa: E402
 
 from litellm.constants import LITELLM_UI_ALLOW_HEADERS  # noqa: E402
+from litellm.types.services import ServiceLoggerPayload, ServiceTypes  # noqa: E402  # optional dependencies are skipped first
 
 from litellm.integrations.otel.model.config import (  # noqa: E402
     OpenTelemetryV2Config,
@@ -369,6 +375,102 @@ def _server_spans_by_route(exporter):
     return {(s.attributes or {})["http.route"]: s for s in exporter.get_finished_spans() if s.kind is SpanKind.SERVER}
 
 
+class _OuterTracer:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        self.paths: Final[list[str]] = []
+        self.ran_inside_a_server_span: Final[list[bool]] = []
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            self.paths.append(scope["path"])
+            self.ran_inside_a_server_span.append(trace.get_current_span().get_span_context().is_valid)
+        await self.app(scope, receive, send)
+
+
+class _AppWrappedByAnotherTracer(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        self.outer_tracer = _OuterTracer(super().build_middleware_stack())
+        return self.outer_tracer
+
+
+class _AppWrappedByAnOpaqueCallable(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        stack: Final = super().build_middleware_stack()
+
+        async def opaque(scope: Scope, receive: Receive, send: Send) -> None:
+            await stack(scope, receive, send)
+
+        return opaque
+
+
+def _app_with_error_handler(
+    monkeypatch: pytest.MonkeyPatch, app: FastAPI, provider: TracerProvider
+) -> tuple[TestClient, list[str]]:
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    is_otel_v2_enabled.cache_clear()
+    handled: Final[list[str]] = []
+
+    async def on_error(request: Request, exc: Exception) -> Response:
+        handled.append(request.url.path)
+        return Response(status_code=500)
+
+    app.add_exception_handler(Exception, on_error)
+
+    @app.get("/ok")
+    async def ok() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app.get("/crash")
+    async def crash() -> None:
+        raise RuntimeError("unhandled")
+
+    instrument_fastapi_app(app, tracer_provider=provider)
+    return TestClient(app, raise_server_exceptions=False), handled
+
+
+def test_server_spans_survive_another_tracer_wrapping_the_middleware_stack(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, exporter = _exporting_provider()
+    app: Final = _AppWrappedByAnotherTracer()
+    client, handled = _app_with_error_handler(monkeypatch, app, provider)
+
+    assert client.get("/ok").status_code == 200
+    assert client.get("/crash").status_code == 500
+
+    server_spans: Final = [span for span in exporter.get_finished_spans() if span.kind is SpanKind.SERVER]
+    assert sorted((span.attributes or {})["http.route"] for span in server_spans) == ["/crash", "/ok"]
+    crashed: Final = _server_spans_by_route(exporter)["/crash"]
+    assert crashed.status.status_code is StatusCode.ERROR
+    assert [event.name for event in crashed.events] == ["exception"]
+    assert app.outer_tracer.paths == ["/ok", "/crash"]
+    assert app.outer_tracer.ran_inside_a_server_span == [False, False]
+    assert handled == ["/crash"]
+
+
+def test_a_wrapper_that_hides_the_middleware_stack_keeps_serving_without_server_spans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, exporter = _exporting_provider()
+    client, handled = _app_with_error_handler(monkeypatch, _AppWrappedByAnOpaqueCallable(), provider)
+
+    assert client.get("/ok").status_code == 200
+    assert client.get("/crash").status_code == 500
+
+    assert [span for span in exporter.get_finished_spans() if span.kind is SpanKind.SERVER] == []
+    assert handled == ["/crash"]
+
+
+def test_an_unhandled_error_is_recorded_on_the_server_span_of_an_unwrapped_app(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, exporter = _exporting_provider()
+    client, handled = _app_with_error_handler(monkeypatch, FastAPI(), provider)
+
+    assert client.get("/crash").status_code == 500
+
+    crashed: Final = _server_spans_by_route(exporter)["/crash"]
+    assert [event.name for event in crashed.events] == ["exception"]
+    assert handled == ["/crash"]
+
+
 def test_every_traced_response_names_its_own_server_span(monkeypatch):
     provider, exporter = _exporting_provider()
     client = TestClient(_traced_app(monkeypatch, provider), raise_server_exceptions=False)
@@ -382,7 +484,9 @@ def test_every_traced_response_names_its_own_server_span(monkeypatch):
     assert responses["/stream"].text == "data: first\n\ndata: [DONE]\n\n"
     for path, response in responses.items():
         context = server_spans[path].context
-        assert response.headers.get_list("traceresponse") == [f"00-{context.trace_id:032x}-{context.span_id:016x}-01"]
+        assert response.headers.get_list("traceresponse") == [
+            f"00-{context.trace_id:032x}-{context.span_id:016x}-{context.trace_flags:02x}"
+        ]
 
 
 @pytest.mark.parametrize("path", ["/relayed", "/relayed/health"])
@@ -545,4 +649,140 @@ def test_the_unhandled_error_helper_names_the_span_it_is_given_in_any_context(mo
 
     headers = contextvars.Context().run(trace_response_headers, span)
 
-    assert headers["traceresponse"] == f"00-{context.trace_id:032x}-{context.span_id:016x}-01"
+    assert headers["traceresponse"] == f"00-{context.trace_id:032x}-{context.span_id:016x}-{context.trace_flags:02x}"
+
+
+@pytest.mark.parametrize(
+    ("excluded_urls", "path", "root_path", "status", "excluded"),
+    [
+        ("/health,/model/info", "/model/info", "", 200, True),
+        ("/model/info", "/model/info", "", 401, True),
+        ("/model/info", "/v1/models", "", 200, False),
+        (None, "/health/readiness", "", 200, True),
+        (None, "/model/info", "", 200, False),
+        ("", "/health/readiness", "", 200, False),
+        (r"^http://testserver/proxy/model/info$", "/model/info", "/proxy", 200, True),
+        (r"^http://other/model/info$", "/model/info", "", 200, False),
+    ],
+)
+@pytest.mark.parametrize("active_parent", [False, True])
+def test_url_exclusions_cover_auth_and_service_spans(
+    monkeypatch: pytest.MonkeyPatch, excluded_urls: str | None, path: str,
+    root_path: str, status: int, excluded: bool, active_parent: bool,
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    if excluded_urls is None:
+        monkeypatch.delenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", raising=False)
+    else:
+        monkeypatch.setenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", excluded_urls)
+    app: Final = FastAPI(root_path=root_path)
+    logger: Final = OpenTelemetryV2(config=OpenTelemetryV2Config(exporter="in_memory"))
+    exporter: Final = InMemorySpanExporter()
+    logger.tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    @app.get(path)
+    async def endpoint() -> Response:
+        with logger.start_phase_span(f"auth {path}"), logger.tracer.start_as_current_span("direct SDK span"):
+            await logger.async_service_success_hook(
+                payload=ServiceLoggerPayload(
+                    is_error=False, service=ServiceTypes.DB, duration=1,
+                    call_type="get_data", event_metadata=None,
+                ),
+                start_time=1, end_time=2,
+            )
+            if status == 401:
+                raise HTTPException(status_code=status)
+        return Response(status_code=status)
+
+    instrument_fastapi_app(app, tracer_provider=logger.tracer_provider)
+    with (
+        logger.tracer.start_as_current_span("caller") if active_parent else nullcontext(),
+        TestClient(app) as client,
+    ):
+        response: Final = client.get(f"{root_path}{path}?poll=1")
+
+    names: Final = tuple(span.name for span in exporter.get_finished_spans())
+    expected_request: Final = () if excluded else (
+        "postgres get_data", "direct SDK span", f"auth {path}", f"GET {path}",
+    )
+    assert response.status_code == status
+    assert names == expected_request + (("caller",) if active_parent else ())
+
+
+async def test_exclusion_survives_deferred_work_without_suppressing_other_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", "/model/info")
+    app: Final = FastAPI()
+    logger: Final = OpenTelemetryV2(config=OpenTelemetryV2Config(exporter="in_memory"))
+    exporter: Final = InMemorySpanExporter()
+    logger.tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    finish: Final = asyncio.Event()
+    deferred: Final[asyncio.Queue[asyncio.Task[None]]] = asyncio.Queue()
+
+    async def after_response(path: str) -> None:
+        await finish.wait()
+        with logger.start_phase_span(f"deferred {path}"):
+            pass
+
+    @app.get("/{path:path}")
+    async def endpoint(path: str) -> Response:
+        with logger.start_phase_span(f"auth {path}"):
+            if path == "model/info":
+                entered.set()
+                await release.wait()
+        await deferred.put(asyncio.create_task(after_response(path)))
+        return Response(status_code=200)
+
+    instrument_fastapi_app(app, tracer_provider=logger.tracer_provider)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://testserver") as client:
+        excluded: Final = asyncio.create_task(client.get("/model/info"))
+        await entered.wait()
+        included: Final = await client.get("/v1/models")
+        release.set()
+        assert (await excluded).status_code == included.status_code == 200
+        finish.set()
+        await asyncio.gather(await deferred.get(), await deferred.get())
+    with logger.start_phase_span("independent SDK work"):
+        pass
+
+    assert sorted(span.name for span in exporter.get_finished_spans()) == [
+        "GET /{path:path}", "auth v1/models", "deferred v1/models", "independent SDK work",
+    ]
+
+
+@pytest.mark.parametrize("path", ["/excluded", "/included"])
+def test_url_exclusions_cover_unhandled_error_handlers_after_repeated_mount(
+    monkeypatch: pytest.MonkeyPatch, path: str,
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", "/excluded")
+    app: Final = FastAPI()
+    logger: Final = OpenTelemetryV2(config=OpenTelemetryV2Config(exporter="in_memory"))
+    exporter: Final = InMemorySpanExporter()
+    logger.tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    async def error_handler(_request: Request, _exc: Exception) -> Response:
+        with logger.start_phase_span("error handler"), logger.tracer.start_as_current_span("error SDK span"):
+            return Response("handled", status_code=500)
+
+    app.add_exception_handler(Exception, error_handler)
+
+    @app.get(path)
+    async def endpoint() -> None:
+        with logger.start_phase_span("auth"):
+            raise ValueError("unhandled")
+
+    instrument_fastapi_app(app, tracer_provider=logger.tracer_provider)
+    instrument_fastapi_app(app, tracer_provider=logger.tracer_provider)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response: Final = client.get(path)
+
+    assert response.status_code == 500
+    assert response.text == "handled"
+    assert tuple(span.name for span in exporter.get_finished_spans()) == (
+        () if path == "/excluded" else ("auth", "error SDK span", "error handler", "GET /included")
+    )

@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from types import MappingProxyType
 from typing import Final, TypeVar
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_jsonable_python
 
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
@@ -17,6 +17,7 @@ _PER_REQUEST_KEYS: Final = frozenset({"discount_percent", "margin_percent", "mar
 _TOTALS_WITH_FIXED_MARGIN: Final = ("total_cost", "margin_total_amount")
 _COST_BREAKDOWN: Final = TypeAdapter(CostBreakdown)
 _STR_KEYED: Final = TypeAdapter(Mapping[str, object])
+_JSONABLE_USAGE: Final = TypeAdapter(object)
 
 _Round = TypeVar("_Round", ResponsesAPIResponse, ModelResponse)
 
@@ -46,15 +47,20 @@ def _summed_mapping(first: Mapping[str, object], final: Mapping[str, object]) ->
     return MappingProxyType({key: _summed_entry(key, first, final) for key in keys})
 
 
+def _summed_usage(first: BaseModel, final: BaseModel) -> object:
+    return _JSONABLE_USAGE.validate_python(
+        to_jsonable_python(_summed_mapping(first.model_dump(), final.model_dump()), fallback=dict)
+    )
+
+
 def merged_round_usage(first: ResponseAPIUsage | None, final: ResponseAPIUsage | None) -> ResponseAPIUsage | None:
     if first is None or final is None:
         return final if first is None else first
-    return ResponseAPIUsage.model_validate(_summed_mapping(first.model_dump(), final.model_dump()))
+    return ResponseAPIUsage.model_validate(_summed_usage(first, final))
 
 
-def _merged_chat_usage(first: Usage, final: Usage) -> Usage:
-    summed: Final = _summed_mapping(first.model_dump(), final.model_dump())
-    return Usage.model_validate(to_jsonable_python(summed, fallback=dict))
+def merged_chat_usage(first: Usage, final: Usage) -> Usage:
+    return Usage.model_validate(_summed_usage(first, final))
 
 
 def _chat_usage(round_response: ResponsesAPIResponse | ModelResponse) -> Usage | None:
@@ -73,6 +79,16 @@ def _response_cost(round_response: ResponsesAPIResponse | ModelResponse) -> obje
     return None if hidden_params is None else hidden_params.get("response_cost")
 
 
+def has_billed_cost(round_response: ResponsesAPIResponse | ModelResponse) -> bool:
+    return isinstance(_response_cost(round_response), (int, float))
+
+
+def billed_nothing(round_response: _Round) -> _Round:
+    billed: Final = round_response.model_copy()
+    set_hidden_params(billed, {**(get_hidden_params(round_response) or {}), "response_cost": 0.0})
+    return billed
+
+
 def _usage_of_both_rounds(
     first: ResponsesAPIResponse | ModelResponse, final: ResponsesAPIResponse | ModelResponse
 ) -> ResponseAPIUsage | Usage | None:
@@ -82,10 +98,10 @@ def _usage_of_both_rounds(
     final_usage: Final = _chat_usage(final)
     if first_usage is None or final_usage is None:
         return final_usage if first_usage is None else first_usage
-    return _merged_chat_usage(first_usage, final_usage)
+    return merged_chat_usage(first_usage, final_usage)
 
 
-def _repeated_fixed_margin(
+def _first_round_fixed_margin(
     first: ResponsesAPIResponse | ModelResponse,
     first_breakdown: CostBreakdown | None,
     final: ResponsesAPIResponse | ModelResponse,
@@ -95,7 +111,7 @@ def _repeated_fixed_margin(
         return 0.0
     if served_from_cache(first) or served_from_cache(final):
         return 0.0
-    return min(first_breakdown.get("margin_fixed_amount", 0.0), final_breakdown.get("margin_fixed_amount", 0.0))
+    return first_breakdown.get("margin_fixed_amount", 0.0)
 
 
 def _less_repeated_fixed_margin(summed: Mapping[str, object], repeated: float) -> Mapping[str, object]:
@@ -103,6 +119,14 @@ def _less_repeated_fixed_margin(summed: Mapping[str, object], repeated: float) -
         {key: total - repeated for key in _TOTALS_WITH_FIXED_MARGIN if isinstance(total := summed.get(key), float)}
     )
     return MappingProxyType({**summed, **charged_once})
+
+
+def breakdown_less_repeated_fixed_margin(
+    breakdown: CostBreakdown | None, repeated_fixed_margin: float
+) -> CostBreakdown | None:
+    if breakdown is None:
+        return None
+    return _COST_BREAKDOWN.validate_python(_less_repeated_fixed_margin(breakdown, repeated_fixed_margin))
 
 
 def summed_cost_breakdown(
@@ -124,7 +148,7 @@ def summed_cost_breakdown(
     return _COST_BREAKDOWN.validate_python(
         _less_repeated_fixed_margin(
             _summed_mapping(first_breakdown, final_breakdown),
-            _repeated_fixed_margin(first, first_breakdown, final, final_breakdown),
+            _first_round_fixed_margin(first, first_breakdown, final, final_breakdown),
         )
     )
 
@@ -139,12 +163,13 @@ def billed_for_every_round(
 
     Costs are summed per round rather than repriced from the summed usage, because a round's price can depend on its
     own size (tiered rates) or on charges the usage does not show (built-in tools, provider-reported costs). The fixed
-    margin both rounds added is charged once, since it is a per-request fee.
+    margin is charged once, at the final round's fee, since it is a per-request fee and the breakdown shows the final
+    round's.
     """
     first_cost: Final = _response_cost(first)
     final_cost: Final = _response_cost(final)
     total_cost: Final = (
-        first_cost + final_cost - _repeated_fixed_margin(first, first_breakdown, final, final_breakdown)
+        first_cost + final_cost - _first_round_fixed_margin(first, first_breakdown, final, final_breakdown)
         if isinstance(first_cost, (int, float)) and isinstance(final_cost, (int, float))
         else None
     )

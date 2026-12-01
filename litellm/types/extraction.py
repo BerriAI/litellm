@@ -13,9 +13,10 @@ from pydantic import (
     model_validator,
     with_config,
 )
+from pydantic.fields import FieldInfo
 from typing_extensions import ReadOnly, Required, Self, TypedDict
 
-from litellm.types.llms.base import LiteLLMPydanticObjectBase
+from litellm.types.llms.base import LiteLLMPydanticObjectBase, StrAsGiven
 
 ExtractionFieldType: TypeAlias = Literal[
     "text", "number", "date", "time", "datetime", "duration", "list", "estimate", "forecast"
@@ -30,7 +31,7 @@ def _is_none(value: object) -> bool:
     return value is None
 
 
-_OMITTED_WHEN_NONE: Final = Field(exclude_if=_is_none)
+_OMITTED_WHEN_NONE: Final = FieldInfo.from_field(exclude_if=_is_none)
 OptionalJson: TypeAlias = Annotated[JsonValue, _OMITTED_WHEN_NONE]
 OptionalFloat: TypeAlias = Annotated[float | None, _OMITTED_WHEN_NONE]
 OptionalInt: TypeAlias = Annotated[int | None, _OMITTED_WHEN_NONE]
@@ -155,7 +156,7 @@ class ExtractionCallParams(TypedDict, total=False):
     fields: Required[ReadOnly[Mapping[str, Mapping[str, object]]]]
     images: ReadOnly[Sequence[str | Mapping[str, object]] | None]
     reference_date: ReadOnly[str | None]
-    api_key: ReadOnly[str | None]
+    api_key: ReadOnly[StrAsGiven | None]
     api_base: ReadOnly[str | None]
     timeout: ReadOnly[float | None]
     custom_llm_provider: ReadOnly[str | None]

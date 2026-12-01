@@ -11,6 +11,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.search.transformation import (
     BaseSearchConfig,
     SearchResponse,
@@ -62,11 +63,11 @@ class ExaAISearchConfig(BaseSearchConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-        **kwargs,
-    ) -> dict:
+        **kwargs: object,
+    ) -> dict[str, object]:
         """
         Validate environment and return headers.
         """
@@ -86,25 +87,21 @@ class ExaAISearchConfig(BaseSearchConfig):
     def get_complete_url(
         self,
         api_base: str | None,
-        optional_params: dict,
-        data: dict | list[dict] | None = None,
-        **kwargs,
+        optional_params: object,
+        data: object = None,
+        **kwargs: object,
     ) -> str:
         """
         Get complete URL for Search endpoint.
         """
-        resolved_api_base: Final = api_base or get_secret_str("EXA_API_BASE") or self.EXA_AI_API_BASE
-        clean_api_base: Final = resolved_api_base.rstrip("/")
-        if clean_api_base.endswith("/search"):
-            return clean_api_base
-        return f"{clean_api_base}/search"
+        return ensure_api_route(api_base or get_secret_str("EXA_API_BASE") or self.EXA_AI_API_BASE, "search")
 
     def transform_search_request(
         self,
         query: str | list[str],
         optional_params: dict,
-        **kwargs,
-    ) -> dict:
+        **kwargs: object,
+    ) -> dict[str, object]:
         """
         Transform Search request to Exa AI API format.
 
@@ -161,7 +158,7 @@ class ExaAISearchConfig(BaseSearchConfig):
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
-        **kwargs,
+        **kwargs: object,
     ) -> SearchResponse:
         """
         Transform Exa AI API response to LiteLLM unified SearchResponse format.
@@ -188,10 +185,8 @@ class ExaAISearchConfig(BaseSearchConfig):
         response_json: Final = _JSON_OBJECT.validate_python(raw_response.json())
 
         # Transform results to SearchResult objects
-        results: Final = []
-        for raw_result in _JSON_VALUES.validate_python(response_json.get("results", [])):
-            result = _JSON_OBJECT.validate_python(raw_result)
-            search_result = SearchResult.model_validate(
+        results: Final = [
+            SearchResult.model_validate(
                 {
                     "title": result.get("title", ""),
                     "url": result.get("url", ""),
@@ -204,7 +199,11 @@ class ExaAISearchConfig(BaseSearchConfig):
                     **{field: result[key] for key, field in _RESULT_EXTRAS if key in result},
                 }
             )
-            results.append(search_result)
+            for result in (
+                _JSON_OBJECT.validate_python(raw_result)
+                for raw_result in _JSON_VALUES.validate_python(response_json.get("results", []))
+            )
+        ]
 
         return SearchResponse.model_validate(
             {
