@@ -78,7 +78,7 @@ mod _native {
     use crate::cost::billable_service_tier;
     #[pymodule_export]
     use crate::cost::{
-        NativeCallContext, NativePriced, NativePrices, NativeQuote, NativeRateCard,
+        AdjustedCost, NativeCallContext, NativePriced, NativePrices, NativeQuote, NativeRateCard,
         NativeTokenUsage,
     };
     #[pymodule_export]
@@ -100,7 +100,9 @@ mod _native {
         gil_stats, process_state_started, reserve_process_for_forking, rust_log_lines_delivered,
     };
     #[pymodule_export]
-    use crate::errors::{RustBridgeDeclined, RustDocumentFetchError, RustUpstreamError};
+    use crate::errors::{
+        RustBridgeDeclined, RustDocumentFetchError, RustUpstreamError, StsFailure,
+    };
     #[pymodule_export]
     use crate::http::unsupported_tls_settings;
     #[pymodule_export]
@@ -154,7 +156,7 @@ mod _native {
         NativePending, NativeRedisStoreError, router_cooldowns::NativeRouterCooldowns,
     };
     #[pymodule_export]
-    use crate::router::{AttemptShape, RouterCall, RouterCoreHandle};
+    use crate::router::{AttemptShape, NameServing, RouterCall, RouterCoreHandle, SelectorKey};
     #[pymodule_export]
     use crate::routes::audio_transcription::{atranscription, transcription};
     #[pymodule_export]
@@ -231,6 +233,7 @@ mod tests {
                 "RustBridgeDeclined",
                 "RustUpstreamError",
                 "RustDocumentFetchError",
+                "StsFailure",
                 "ForkedAfterNativeRuntimeStarted",
                 "ProcessReservedForForking",
                 "ocr",
@@ -318,6 +321,7 @@ mod tests {
                 "NativeReceipt",
                 "NativeBilledRates",
                 "NativeRateCard",
+                "AdjustedCost",
                 "NativeModelCostMapState",
                 "NativeInstalled",
                 "NativeRejected",
@@ -336,6 +340,8 @@ mod tests {
                 "RouterCoreHandle",
                 "RouterCall",
                 "AttemptShape",
+                "SelectorKey",
+                "NameServing",
                 "gil_stats",
                 "rust_log_lines_delivered",
                 "process_state_started",

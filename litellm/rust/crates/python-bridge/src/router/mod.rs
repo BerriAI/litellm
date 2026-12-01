@@ -645,19 +645,24 @@ impl RouterCoreHandle {
         }
     }
 
-    /// Whether the whole list lists any row, and the name of its first row whose litellm model
-    /// is `model_id` (or ends in `/model_id` or `:model_id`); or the row the read raises at.
+    /// The name serving `model_id` in the whole list, or the row the read raises at.
     fn lookup_name_serving<'py>(
         &self,
         py: Python<'py>,
         model_id: &str,
         scope: &Bound<'_, PyAny>,
-    ) -> PyResult<(bool, Option<String>, Option<Bound<'py, PyAny>>)> {
+    ) -> PyResult<(NameServing, Option<Bound<'py, PyAny>>)> {
         let scope = list_scope(scope)?;
         let registry = self.router.registry();
         match Lookup::new(&registry).name_serving(model_id, &scope) {
-            Ok((listed, name)) => Ok((listed, name, None)),
-            Err(raw) => Ok((false, None, Some(row_to_py(py, &raw)?))),
+            Ok((listed, name)) => Ok((NameServing { listed, name }, None)),
+            Err(raw) => Ok((
+                NameServing {
+                    listed: false,
+                    name: None,
+                },
+                Some(row_to_py(py, &raw)?),
+            )),
         }
     }
 
@@ -954,15 +959,10 @@ impl RouterCoreHandle {
         PyList::new(py, records)
     }
 
-    /// `_get_routing_context` for a pick of `model`: `(strategy, scope, group)`, spelled as a
-    /// strategy select step spells them. A name that resolves to nothing reads its routing group
-    /// membership as is.
+    /// `_get_routing_context` for a pick of `model`, spelled as a strategy select step spells it.
+    /// A name that resolves to nothing reads its routing group membership as is.
     #[pyo3(signature = (model, routing_strategy=None))]
-    fn routing_context(
-        &self,
-        model: &str,
-        routing_strategy: Option<&str>,
-    ) -> (String, &'static str, Option<String>) {
+    fn routing_context(&self, model: &str, routing_strategy: Option<&str>) -> SelectorKey {
         let registry = self.router.registry();
         let settings = self.router.settings();
         let (kind, group) = registry
@@ -978,7 +978,11 @@ impl RouterCoreHandle {
             &group,
         );
         let (scope, group) = scope.wire();
-        (strategy.to_string(), scope, group.map(str::to_owned))
+        SelectorKey {
+            strategy: strategy.to_string(),
+            scope,
+            group: group.map(str::to_owned),
+        }
     }
 
     fn retire(&self) {
@@ -1750,6 +1754,23 @@ impl From<litellm_router_core::shape::AttemptShape> for AttemptShape {
             drops_mock_timeout: shape.drops_mock_timeout,
         }
     }
+}
+
+/// Which selector a pick uses: the routing strategy, whether its settings come from the router,
+/// the model group or a per-call override, and the group when they come from the group.
+#[pyclass(frozen, get_all, name = "SelectorKey")]
+pub(crate) struct SelectorKey {
+    strategy: String,
+    scope: &'static str,
+    group: Option<String>,
+}
+
+/// Whether the whole list lists any row, and the name of its first row whose litellm model is the
+/// model id asked about (or ends in `/<id>` or `:<id>`).
+#[pyclass(frozen, get_all, name = "NameServing")]
+pub(crate) struct NameServing {
+    listed: bool,
+    name: Option<String>,
 }
 
 fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> PyResult<()> {

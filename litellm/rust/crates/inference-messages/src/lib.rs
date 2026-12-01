@@ -195,14 +195,18 @@ impl MessagesRoute {
             let call = match &self.pre_request_hooks {
                 None => call,
                 Some(hooks) => {
-                    let (config, model, _) = Self::provider(&call)?;
+                    let ResolvedProvider { config, model, .. } = Self::provider(&call)?;
                     if let Some(output) = handler::cached(self, config, &model, &context).await? {
                         return Ok(output);
                     }
                     hooks.run(call).await?
                 }
             };
-            let (config, model, provider) = Self::provider(&call)?;
+            let ResolvedProvider {
+                config,
+                model,
+                provider,
+            } = Self::provider(&call)?;
             litellm_inference::diagnostic::provider(&model, provider);
             if self.pre_request_hooks.is_none()
                 && let Some(output) = handler::cached(self, config, &model, &context).await?
@@ -247,9 +251,7 @@ impl MessagesRoute {
         .await
     }
 
-    fn provider(
-        call: &MessagesCall,
-    ) -> Result<(common_utils::MessagesProvider, String, &'static str), Error> {
+    fn provider(call: &MessagesCall) -> Result<ResolvedProvider, Error> {
         let provider = resolve_llm_provider(
             &call.body.model,
             call.custom_llm_provider.as_deref(),
@@ -257,12 +259,18 @@ impl MessagesRoute {
         )?;
         let config = messages_provider(provider.provider, provider.model)
             .ok_or_else(|| Error::InvalidProvider(<&str>::from(provider.provider).to_string()))?;
-        Ok((
+        Ok(ResolvedProvider {
             config,
-            provider.model.to_owned(),
-            <&'static str>::from(provider.provider),
-        ))
+            model: provider.model.to_owned(),
+            provider: <&'static str>::from(provider.provider),
+        })
     }
+}
+
+struct ResolvedProvider {
+    config: common_utils::MessagesProvider,
+    model: String,
+    provider: &'static str,
 }
 
 /// Whether this route serves `model` of `custom_llm_provider` itself, as Python's
