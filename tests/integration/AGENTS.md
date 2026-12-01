@@ -4,40 +4,12 @@ Real proxy, Postgres, Redis, scripted upstream. `README.md` has shards and CI wi
 
 ## What good looks like
 
-The root example is from here. The spend row lands async: poll, never sleep
+New or changed CI integration tests must wait for explicit readiness and completion events from the
+system or test harness before asserting on test-owned state. Use timeouts only to fail when an event
+is missing
 
-```python
-rows = eventually(
-    lambda: read_rows('SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id=%s', (body["id"],)),
-    lambda values: len(values) == 1,
-    seconds=70,
-)
-assert float(rows[0]["spend"]) == pytest.approx(10 * 0.001 + 5 * 0.0001 + 7 * 0.002 + 4 * 0.002)
-```
-
-`sleep(3)` fails on a slow runner and taxes every fast one. Assert the outbound body in the upstream
-handler. A leaked field is invisible from the response. `monkeypatch.setenv` is fine. Patching our own
-function in a full stack is not
-
-## Prevent timing-dependent CI failures
-
-New or changed integration tests that run in CI must have the same expected result regardless of
-runner speed, test order, worker assignment, or when unrelated background jobs run.
-
-Wait for observable readiness and completion using bounded waits such as `eventually` on a
-test-owned result. For concurrency, release requests at explicit checkpoints in the fixture or
-scripted upstream. Drive time-based behavior with a controlled clock, seeded timestamps, or an
-explicit trigger supported by the harness. For absence assertions, wait for the work that could
-produce the result to finish before checking. Fixed sleeps, test retries, and wider timeouts do
-not establish ordering.
-
-Scope queries, fixtures, and metrics to the test's requests or resources. When a measurement is
-only available as a shared counter, use an isolated service instance and turn off unrelated writers
-and readers that affect it. For example, a database-wide user-row counter also includes scheduled
-budget sweeps during a member-update test.
-
-For tests that share state with other cases or exercise concurrent work, run the affected cases
-together with parallel workers and more than one `--order-seed` value before submitting the change.
+Assert the outbound body in the upstream handler. A leaked field is invisible from the response.
+`monkeypatch.setenv` is fine. Patching our own function in a full stack is not
 
 ## Where it goes
 
