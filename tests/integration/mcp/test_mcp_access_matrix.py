@@ -12,7 +12,7 @@ import httpx
 import pytest
 import yaml
 from integration._support.client import JSON_OBJECT, Gateway, gateway_from_environment, object_value, string_value
-from integration._support.database import read_rows, scratch_database
+from integration._support.database import read_rows, scratch_database, write_rows
 from integration._support.mcp import (
     ENTRY_POINTS,
     EntryPoint,
@@ -35,6 +35,71 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 
 CALLABLE: Final = {"add": {"a": 1, "b": 2}, "multiply": {"a": 2, "b": 3}}
 RESULTS: Final = {"add": "3", "multiply": "6"}
+
+
+def test_strict_mcp_audit_insert_failure_rolls_back_server_create(gateway: Gateway, tmp_path: Path) -> None:
+    config: Final = JSON_OBJECT.validate_python(
+        yaml.safe_load((Path(__file__).resolve().parents[1] / "proxy_config.yaml").read_text())
+    )
+    path: Final = tmp_path / "mcp-audit.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                **config,
+                "general_settings": {
+                    **object_value(config["general_settings"]),
+                    "enable_mcp_management_rbac": True,
+                },
+            }
+        )
+    )
+    with (
+        peer_of("http") as peer,
+        scratch_database("mcp_audit") as database_url,
+        owned_proxy(
+            gateway,
+            tmp_path,
+            {"DATABASE_URL": database_url},
+            config=path,
+            remove_environment=("DATABASE_URL_READ_REPLICA",),
+        ) as candidate,
+    ):
+        payload: Final = {
+            **JSON_OBJECT.validate_python(peer.registration()),
+            "server_id": str(uuid.uuid4()),
+            "alias": "strict_audit",
+        }
+        write_rows(
+            """ALTER TABLE "LiteLLM_AuditLog" ADD CONSTRAINT reject_mcp_audit
+            CHECK (table_name <> 'LiteLLM_MCPServerTable')""",
+            (),
+            database_url=database_url,
+        )
+        failed: Final = candidate.request("POST", "/v1/mcp/server", payload)
+        assert failed.status_code == 500, failed.text
+        assert (
+            read_rows(
+                'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE alias = %s',
+                ("strict_audit",),
+                database_url=database_url,
+            )
+            == []
+        )
+
+        write_rows('ALTER TABLE "LiteLLM_AuditLog" DROP CONSTRAINT reject_mcp_audit', (), database_url=database_url)
+        succeeded: Final = candidate.request("POST", "/v1/mcp/server", payload)
+        assert succeeded.status_code == 201, succeeded.text
+        server_id: Final = string_value(JSON_OBJECT.validate_json(succeeded.content)["server_id"])
+        assert read_rows(
+            'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE alias = %s',
+            ("strict_audit",),
+            database_url=database_url,
+        ) == [{"server_id": server_id}]
+        assert read_rows(
+            'SELECT action, table_name FROM "LiteLLM_AuditLog" WHERE object_id = %s',
+            (server_id,),
+            database_url=database_url,
+        ) == [{"action": "created", "table_name": "LiteLLM_MCPServerTable"}]
 
 
 class TextBlock(BaseModel):

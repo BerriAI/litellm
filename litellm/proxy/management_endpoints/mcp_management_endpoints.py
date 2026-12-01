@@ -263,6 +263,7 @@ if MCP_AVAILABLE:
     from litellm.proxy.mcp_server.management_audit import (
         MCPAuditEvent,
         MCPAuditPage,
+        MCPAuditPrincipal,
         get_mcp_audit_event,
         list_mcp_audit_events,
     )
@@ -1192,13 +1193,20 @@ if MCP_AVAILABLE:
             for server in (config_servers[server_id] for server_id in config_ids)
         )
 
+    class _ManagementCapabilities(TypedDict):
+        enabled: ReadOnly[bool]
+        scoped: ReadOnly[bool]
+        permissions: ReadOnly[tuple[str, ...]]
+
     @router.get("/management-capabilities", description="Get the current session's MCP management permissions")
-    async def management_capabilities(user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth)):
+    async def management_capabilities(
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    ) -> _ManagementCapabilities:
         permissions: Final = _management_permissions(user_api_key_dict, MCPManagementPermission.WORKSPACE_READ)
         return {
             "enabled": mcp_management_rbac_enabled(),
             "scoped": permissions is not None,
-            "permissions": sorted(permission.value for permission in permissions or ()),
+            "permissions": tuple(sorted(permission.value for permission in permissions or ())),
         }
 
     def _require_mcp_audit_access(auth: UserAPIKeyAuth) -> None:
@@ -1208,21 +1216,30 @@ if MCP_AVAILABLE:
         if permissions is None and auth.user_role != LitellmUserRoles.PROXY_ADMIN:
             raise HTTPException(status_code=403, detail="MCP management access denied")
 
-    @router.get("/audit", description="List MCP change events")
+    class _RegistryAuditArgs(TypedDict, total=False):
+        audit: ReadOnly[MCPAuditPrincipal]
+
+    def _registry_audit_args(auth: UserAPIKeyAuth) -> _RegistryAuditArgs:
+        if not mcp_management_rbac_enabled():
+            return {}
+        subject: Final = auth.user_id or LITELLM_PROXY_ADMIN_NAME
+        return {"audit": MCPAuditPrincipal(actor=auth.impersonated_by or subject, subject=subject)}
+
+    @router.get("/audit", description="List MCP change events", response_model_exclude_none=True)
     async def list_mcp_audit(
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
         offset: Annotated[int, Query(ge=0, le=10000)] = 0,
-        user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     ) -> MCPAuditPage:
         _require_mcp_audit_access(user_api_key_dict)
         return await list_mcp_audit_events(
             get_prisma_client_or_throw("Database not connected"), limit=limit, offset=offset
         )
 
-    @router.get("/audit/{event_id}", description="Get an MCP change event")
+    @router.get("/audit/{event_id}", description="Get an MCP change event", response_model_exclude_none=True)
     async def fetch_mcp_audit(
         event_id: str,
-        user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     ) -> MCPAuditEvent:
         _require_mcp_audit_access(user_api_key_dict)
         event: Final = await get_mcp_audit_event(get_prisma_client_or_throw("Database not connected"), event_id)
@@ -1807,6 +1824,7 @@ if MCP_AVAILABLE:
                 prisma_client,
                 payload,
                 touched_by=user_api_key_dict.user_id or user_api_key_dict.team_id,
+                **_registry_audit_args(user_api_key_dict),
             )
         except Exception as e:
             verbose_proxy_logger.exception("Error registering mcp server: %s", e)
@@ -2041,9 +2059,15 @@ if MCP_AVAILABLE:
             prisma_client,
             server_id,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+            **_registry_audit_args(user_api_key_dict),
         )
-        await global_mcp_server_manager.invalidate_byom_submitted_servers_cache(approved.submitted_by)
-        await global_mcp_server_manager.reload_servers_from_database()
+        try:
+            await global_mcp_server_manager.invalidate_byom_submitted_servers_cache(approved.submitted_by)
+            await global_mcp_server_manager.reload_servers_from_database()
+        except Exception:
+            if not mcp_management_rbac_enabled():
+                raise
+            verbose_proxy_logger.warning("MCP approval committed but registry refresh failed")
 
         return _redact_mcp_credentials(approved)
 
@@ -2076,7 +2100,7 @@ if MCP_AVAILABLE:
             )
             try:
                 await global_mcp_server_manager.invalidate_byom_submitted_servers_cache(submitted_by)
-            except Exception:
+            except Exception:  # noqa: BLE001  # cache invalidation cannot roll back the committed review
                 verbose_proxy_logger.warning("MCP submission rejection committed but BYOM cache invalidation failed")
             return JSONResponse({"server_id": server_id, "approval_status": "rejected"})
         if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
@@ -2105,10 +2129,16 @@ if MCP_AVAILABLE:
             server_id,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             review_notes=payload.review_notes,
+            **_registry_audit_args(user_api_key_dict),
         )
         # Only evict from the runtime registry if the server was previously active
         if was_active:
-            await global_mcp_server_manager.reload_servers_from_database()
+            try:
+                await global_mcp_server_manager.reload_servers_from_database()
+            except Exception:
+                if not mcp_management_rbac_enabled():
+                    raise
+                verbose_proxy_logger.warning("MCP rejection committed but registry refresh failed")
         return _redact_mcp_credentials(rejected)
 
     @router.get(
@@ -2284,6 +2314,7 @@ if MCP_AVAILABLE:
                 prisma_client,
                 payload,
                 touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+                **_registry_audit_args(user_api_key_dict),
             )
         except Exception as e:
             verbose_proxy_logger.exception("Error creating mcp server: %s", e)
@@ -2380,6 +2411,7 @@ if MCP_AVAILABLE:
                     prisma_client,
                     conversion.request,
                     touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+                    **_registry_audit_args(user_api_key_dict),
                 )
             except Exception as e:  # noqa: BLE001  # any create failure must become a per-entry error, not a 500
                 verbose_proxy_logger.exception("Error importing mcp server %s: %s", conversion.name, e)
@@ -2826,17 +2858,22 @@ if MCP_AVAILABLE:
             )
 
         # try to delete the mcp server
-        mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
+        mcp_server_record_deleted: Final = await delete_mcp_server(
+            prisma_client, server_id, **_registry_audit_args(user_api_key_dict)
+        )
 
         if mcp_server_record_deleted is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"MCP Server not found, passed server_id={server_id}"},
             )
-        global_mcp_server_manager.remove_server(mcp_server_record_deleted)
-
-        # Ensure registry is up to date by reloading from database
-        await global_mcp_server_manager.reload_servers_from_database()
+        try:
+            global_mcp_server_manager.remove_server(mcp_server_record_deleted)
+            await global_mcp_server_manager.reload_servers_from_database()
+        except Exception:
+            if not mcp_management_rbac_enabled():
+                raise
+            verbose_proxy_logger.warning("MCP server deletion committed but registry refresh failed")
 
         # TODO: Enterprise: Finish audit log trail
         if is_audit_logging_enabled():
@@ -3519,6 +3556,7 @@ if MCP_AVAILABLE:
             payload,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
+            **_registry_audit_args(user_api_key_dict),
         )
 
         if isinstance(mcp_server_record_updated, McpIdentifierConflict):
@@ -3530,10 +3568,13 @@ if MCP_AVAILABLE:
                 detail={"error": f"MCP Server not found, passed server_id={payload.server_id}"},
             )
         warn_if_id_jag_server_outruns_sso(mcp_server_record_updated.server_id, mcp_server_record_updated.auth_type)
-        await global_mcp_server_manager.update_server(mcp_server_record_updated)
-
-        # Ensure registry is up to date by reloading from database
-        await global_mcp_server_manager.reload_servers_from_database()
+        try:
+            await global_mcp_server_manager.update_server(mcp_server_record_updated)
+            await global_mcp_server_manager.reload_servers_from_database()
+        except Exception:
+            if not mcp_management_rbac_enabled():
+                raise
+            verbose_proxy_logger.warning("MCP server update committed but registry refresh failed")
 
         # If a field that determines which upstream OAuth token gets minted changed (url/audience, OAuth
         # mode/grant, authorization-server endpoints, or the OAuth client + scopes), every stored per-user

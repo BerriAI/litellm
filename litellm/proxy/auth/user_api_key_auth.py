@@ -2238,17 +2238,11 @@ async def _authorize_mcp_identity(
     current_scoped: Final = current_role in MCP_MANAGEMENT_ROLES
     if not (minted_scoped or claimed_scoped or current_scoped):
         return auth
-    if (
-        not enabled
-        or not minted_scoped
-        or not current_scoped
-        or minted_role != current_role
-        or minted is None
-        or minted.user_id != auth.user_id
-        or minted.is_session_token
-        or current_role is None
-        or IMPERSONATE_USER_HEADER in request.headers
-    ):
+    if not enabled or minted is None or current_role is None:
+        raise HTTPException(status_code=403, detail="MCP management access denied")
+    if not minted_scoped or not current_scoped or minted_role != current_role:
+        raise HTTPException(status_code=403, detail="MCP management access denied")
+    if minted.user_id != auth.user_id or minted.is_session_token or IMPERSONATE_USER_HEADER in request.headers:
         raise HTTPException(status_code=403, detail="MCP management access denied")
     verified: Final = auth.model_copy(update={"user_role": current_role}).with_verified_mcp_management_session(
         current_role

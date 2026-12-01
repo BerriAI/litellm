@@ -94,9 +94,9 @@ def authorize_mcp_management_route(
     if (
         not enabled
         or auth.verified_mcp_management_session is not auth.user_role
-        or (current_role is not None and current_role != auth.user_role)
-        or permission is None
-        or auth.user_role not in PERMISSION_ROLES[permission]
+        or current_role not in (None, auth.user_role)
     ):
+        raise HTTPException(status_code=403, detail="MCP management access denied")
+    if permission is None or auth.user_role not in PERMISSION_ROLES[permission]:
         raise HTTPException(status_code=403, detail="MCP management access denied")
     return True

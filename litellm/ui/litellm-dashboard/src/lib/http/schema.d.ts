@@ -33350,6 +33350,11 @@ export interface components {
              */
             enable_claude_code_gateway?: boolean | null;
             /**
+             * Enable Mcp Management Rbac
+             * @default false
+             */
+            enable_mcp_management_rbac: boolean;
+            /**
              * Enable Openai Websocket Passthrough
              * @description Serve the OpenAI pass-through WebSocket route, which relays frames to OpenAI under the proxy's own provider credential without reading them. Off by default.
              */
@@ -41474,7 +41479,7 @@ export interface components {
          *     CUSTOMER: External users -> these are customers
          * @enum {string}
          */
-        LitellmUserRoles: "proxy_admin" | "proxy_admin_viewer" | "org_admin" | "internal_user" | "internal_user_viewer" | "team" | "customer";
+        LitellmUserRoles: "proxy_admin" | "proxy_admin_viewer" | "org_admin" | "internal_user" | "internal_user_viewer" | "team" | "customer" | "mcp_admin" | "mcp_operator" | "mcp_security_reviewer" | "mcp_auditor";
         /** LocalEnvironment */
         LocalEnvironment: {
             /** Skills */

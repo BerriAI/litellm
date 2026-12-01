@@ -18,9 +18,12 @@ class MCPAuditTransition(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     approval_status: Literal["active", "approved", "pending_review", "rejected"] | None = None
+    transport: Literal["http", "sse", "stdio"] | None = None
 
 
 class MCPAuditEvent(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     id: str
     updated_at: datetime
     actor: str
@@ -35,8 +38,17 @@ class MCPAuditEvent(BaseModel):
 
 
 class MCPAuditPage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     events: tuple[MCPAuditEvent, ...]
     total: int
+
+
+class MCPAuditPrincipal(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    actor: str
+    subject: str
 
 
 def _transition(value: object) -> MCPAuditTransition | None:
@@ -48,7 +60,7 @@ def _transition(value: object) -> MCPAuditTransition | None:
         )
     except ValidationError:
         return None
-    return parsed if parsed.approval_status is not None else None
+    return parsed if parsed.approval_status is not None or parsed.transport is not None else None
 
 
 def _event(row: "LiteLLM_AuditLog") -> MCPAuditEvent:
@@ -58,14 +70,42 @@ def _event(row: "LiteLLM_AuditLog") -> MCPAuditEvent:
         id=row.id,
         updated_at=row.updated_at,
         actor=row.changed_by,
-        effective_subject=row.changed_by,
+        effective_subject=_effective_subject(row.updated_values)
+        or _effective_subject(row.before_value)
+        or row.changed_by,
         table_name=row.table_name,
         object_id=row.object_id,
         action="created" if row.action == "created" else "deleted" if row.action == "deleted" else "updated",
         before=before,
         after=after,
-        changed_fields=("approval_status",) if before != after and (before is not None or after is not None) else (),
+        changed_fields=tuple(
+            field
+            for field in ("approval_status", "transport")
+            if getattr(before, field, None) != getattr(after, field, None)
+        ),
     )
+
+
+def _effective_subject(value: object) -> str | None:
+    try:
+        record: Final = (
+            _AuditStoredValue.model_validate_json(value)
+            if isinstance(value, str)
+            else _AuditStoredValue.model_validate(value)
+        )
+    except ValidationError:
+        return None
+    return record.effective_subject
+
+
+class _AuditStoredValue(MCPAuditTransition):
+    effective_subject: str | None = None
+
+
+def audit_snapshot(snapshot: MCPAuditTransition, principal: MCPAuditPrincipal) -> str:
+    return _AuditStoredValue(
+        approval_status=snapshot.approval_status, transport=snapshot.transport, effective_subject=principal.subject
+    ).model_dump_json(exclude_none=True)
 
 
 async def list_mcp_audit_events(prisma: "PrismaClient", *, limit: int, offset: int) -> MCPAuditPage:

@@ -2,12 +2,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Final, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from litellm.types.mcp_server.mcp_toolset import MCPToolset, MCPToolsetTool
 
 
 class MCPManagementToolset(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     toolset_id: str
     toolset_name: str
     description: str | None = None
@@ -24,6 +26,8 @@ def management_toolset(toolset: MCPToolset) -> MCPManagementToolset:
 
 
 class MCPManagementConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     origin: str | None = None
     allowed_tools: tuple[str, ...] = ()
     timeout: float | None = None
@@ -32,12 +36,16 @@ class MCPManagementConfig(BaseModel):
 
 
 class MCPManagementHealth(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     server_id: str
     status: Literal["healthy", "unhealthy", "reachable", "unknown", "stale"]
     last_health_check: datetime | None = None
 
 
 class MCPManagementServer(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     server_id: str
     server_name: str | None = None
     description: str | None = None
@@ -48,6 +56,8 @@ class MCPManagementServer(BaseModel):
 
 
 class MCPManagementSubmissions(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     total: int
     pending_review: int
     rejected: int
