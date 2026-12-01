@@ -132,6 +132,7 @@ from litellm.types.router import (
     validate_litellm_params_strictly,
 )
 from litellm.types.utils import (
+    ABOVE_THRESHOLD_COST_KEY_PATTERN,
     DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS,
     SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS,
     CustomPricingLiteLLMParams,
@@ -472,8 +473,9 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
     declared: Final = dict(_MODEL_INFO_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True)))
     custom_pricing: Final = {
         field: value
-        for field in CustomPricingLiteLLMParams.model_fields
-        if (value := deployment.litellm_params.get(field)) is not None
+        for field, value in deployment.litellm_params.model_dump(exclude_none=True).items()
+        if field in CustomPricingLiteLLMParams.model_fields
+        or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field) is not None
     }
     backend_model: Final = cost_map_backend_model(deployment)
     provider: Final = deployment.model_info.pricing_provider or deployment.litellm_params.custom_llm_provider

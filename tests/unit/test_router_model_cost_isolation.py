@@ -4430,6 +4430,54 @@ def test_deployment_model_cost_payload_folds_in_litellm_params_pricing():
         _restore_model_cost_entries(model_keys)
 
 
+def test_undeclared_above_threshold_custom_pricing_is_registered_and_billed():
+    """
+    A litellm_params context-tier rate whose threshold is not a declared
+    CustomPricingLiteLLMParams field must still reach the deployment cost-map
+    entry and bill above that threshold (issue #55406).
+    """
+    model_id: Final = "above-threshold-custom-pricing"
+    rates: Final = {
+        "input_cost_per_token": 5e-07,
+        "output_cost_per_token": 3e-06,
+        "input_cost_per_token_above_256k_tokens": 2e-06,
+        "output_cost_per_token_above_256k_tokens": 6e-06,
+    }
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (model_id, "openai/qwen3.6-plus", "qwen3.6-plus")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "qwen3.6-plus",
+                    "litellm_params": {"model": "openai/qwen3.6-plus", "api_key": "sk-test", **rates},
+                    "model_info": {"id": model_id},
+                }
+            ]
+        )
+        registered: Final = litellm.model_cost[model_id]
+        assert {key: registered[key] for key in rates} == rates
+
+        response: Final = router.completion(
+            model="qwen3.6-plus",
+            messages=[{"role": "user", "content": "x"}],
+            mock_response=litellm.ModelResponse(
+                model="qwen3.6-plus",
+                choices=[{"message": {"role": "assistant", "content": "ok"}, "index": 0}],
+                usage=litellm.Usage(prompt_tokens=300_000, completion_tokens=1_000, total_tokens=301_000),
+            ),
+        )
+        assert isinstance(response, litellm.ModelResponse)
+        assert response._hidden_params["response_cost"] == pytest.approx(
+            300_000 * rates["input_cost_per_token_above_256k_tokens"]
+            + 1_000 * rates["output_cost_per_token_above_256k_tokens"]
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
 def test_deployment_model_cost_payload_includes_builtin_service_tier_pricing() -> None:
     model_id: Final = "tier-priced-payload"
     model_cost_entries: Final = {
