@@ -949,8 +949,10 @@ CREATE TABLE export_requests (
 );
 
 CREATE TABLE plugins (
-  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), kind text NOT NULL, enabled boolean NOT NULL DEFAULT true,
-  position integer NOT NULL, params jsonb NOT NULL DEFAULT '{}', credential_id uuid REFERENCES credentials (id)
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), kind text NOT NULL CHECK (kind ~ '^[a-z][a-z0-9_]*$'), enabled boolean NOT NULL DEFAULT true,
+  position integer NOT NULL CHECK (position >= 0), params jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(params) = 'object'), credential_id uuid REFERENCES credentials (id),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)   -- P10: plugin instance configuration is edited with If-Match
 );
 CREATE TABLE plugin_consents (
   org_id uuid NOT NULL REFERENCES organizations (id),

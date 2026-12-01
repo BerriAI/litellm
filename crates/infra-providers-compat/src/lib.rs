@@ -9,6 +9,7 @@ pub use litellm_infra_providers_core::{adapter, bound, params, spec};
 pub mod quirks;
 pub mod services;
 pub mod spec_loader;
+pub mod spec_source;
 pub mod validate;
 
 /// The built-in specs as `(id, TOML)`, compiled in (§7.4.1) and pinned with each activated price
