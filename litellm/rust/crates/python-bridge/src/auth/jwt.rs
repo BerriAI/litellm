@@ -13,7 +13,7 @@ use super::settings::jwt_auth;
     frozen,
     get_all,
     name = "RustMappedClaims",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct MappedClaimsView {
     /// `get_user_id`, falling back to the email.

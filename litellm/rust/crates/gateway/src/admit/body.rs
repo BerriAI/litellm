@@ -9,7 +9,7 @@ use http_body_util::BodyExt;
 use serde_json::{Map, Value};
 
 /// `read` followed by `rest`, as one body.
-fn replayed(
+fn replay_body(
     read: Vec<Bytes>,
     rest: impl Stream<Item = Result<Bytes, axum::Error>> + Send + 'static,
 ) -> Body {
@@ -39,7 +39,7 @@ pub(super) async fn read(request: &Parts, mut body: Body, limit: usize) -> (Body
             Ok(Err(_trailers)) => continue,
             Err(broke) => {
                 return (
-                    replayed(read, stream::once(future::ready(Err(broke)))),
+                    replay_body(read, stream::once(future::ready(Err(broke)))),
                     None,
                 );
             }
@@ -47,16 +47,16 @@ pub(super) async fn read(request: &Parts, mut body: Body, limit: usize) -> (Body
         size += data.len();
         read.push(data);
         if size > limit {
-            return (replayed(read, body.into_data_stream()), None);
+            return (replay_body(read, body.into_data_stream()), None);
         }
     }
     let whole = Bytes::from(read.concat());
     (Body::from(whole.clone()), Some(whole))
 }
 
-/// [`read`], with the bytes parsed as the JSON object a native route takes. A body that is not
+/// [`read`], with the bytes parsed as the JSON object a Rust route takes. A body that is not
 /// one is sent on as the client sent it.
-pub(super) async fn parsed(
+pub(super) async fn read_json_fields(
     request: &Parts,
     body: Body,
     limit: usize,
@@ -111,7 +111,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn a_body_larger_than_the_native_route_reads_is_sent_on_whole() {
+    async fn a_body_larger_than_the_rust_route_reads_is_sent_on_whole() {
         let chunk = Bytes::from(vec![b' '; 1024 * 1024]);
         let chunks = MAX_BODY_BYTES / chunk.len() + 2;
         let sent = Body::from_stream(stream::iter(
@@ -128,7 +128,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn a_body_that_says_it_is_larger_than_the_native_route_reads_is_not_read() {
+    async fn a_body_that_says_it_is_larger_than_the_rust_route_reads_is_not_read() {
         let (body, whole) = read(
             &parts(Some(MAX_BODY_BYTES + 1)),
             Body::from("{}"),

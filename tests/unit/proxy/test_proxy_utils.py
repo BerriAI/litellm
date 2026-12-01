@@ -3719,6 +3719,23 @@ async def test_query_raw_within_statement_timeout_reports_a_cancelled_read_as_50
 
 
 @pytest.mark.asyncio
+async def test_query_raw_within_statement_timeout_reports_prisma_giving_up_first_as_the_same_503() -> None:
+    import httpx
+
+    from litellm.proxy.utils import query_raw_within_statement_timeout
+    from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_reads
+
+    prisma: Final = MagicMock()
+    statement_timeout_reads(prisma, AsyncMock(side_effect=httpx.ReadTimeout("")))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await query_raw_within_statement_timeout(prisma, "SELECT 1", what="Spend per user")
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == {"error": "Spend per user took longer than 30s. Pick a shorter date range"}
+
+
+@pytest.mark.asyncio
 async def test_query_raw_within_statement_timeout_leaves_other_database_errors_alone() -> None:
     from prisma.errors import DataError
 

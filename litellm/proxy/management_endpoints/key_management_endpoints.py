@@ -235,6 +235,7 @@ from litellm.repositories.budget_limits_repository import (
     rebase_budget_limits_update,
 )
 from litellm.repositories.budget_repository import BudgetRepository
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigParam, ConfigRepository
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.model_repository import ModelRepository
@@ -254,14 +255,22 @@ from litellm.secret_managers.base_secret_manager import raise_if_unsafe_secret_n
 from litellm.secret_managers.main import get_secret
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.management_endpoints.key_management_endpoints import (
+    BULK_GENERATE_TEAM_ID_PLACEHOLDER,
+    BULK_GENERATE_USER_ID_PLACEHOLDER,
+    BulkGeneratedTeamKey,
+    BulkGenerateTeamKeysRequest,
+    BulkGenerateTeamKeysResponse,
     BulkUpdateKeyRequest,
     BulkUpdateKeyResponse,
     BulkUpdateTeamKeysRequest,
     CustomKeyPolicyRequest,
     FailedKeyUpdate,
+    FailedTeamKeyMember,
     KeySearchWhere,
+    SkippedTeamKeyMember,
     SuccessfulKeyUpdate,
 )
+from litellm.types.proxy.management_endpoints.ui_sso import LiteLLM_UpperboundKeyGenerateParams
 from litellm.types.router import Deployment
 from litellm.types.utils import (
     BudgetConfig,
@@ -396,6 +405,15 @@ def _writer_project_table(
     return cast(  # cast-ok: writer_db exposes generated Prisma tables through a dynamic wrapper
         "TableActions[prisma_models.LiteLLM_ProjectTable]",
         prisma_client.writer_db.litellm_projecttable,
+    )
+
+
+def _writer_verification_token_table(
+    prisma_client: PrismaClient,
+) -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
+    return cast(  # cast-ok: writer_db exposes generated Prisma tables through a dynamic wrapper
+        "TableActions[prisma_models.LiteLLM_VerificationToken]",
+        prisma_client.writer_db.litellm_verificationtoken,
     )
 
 
@@ -1474,6 +1492,7 @@ async def validate_team_id_used_in_service_account_request(
 def _enforce_upperbound_key_params(
     data: GenerateKeyRequest | UpdateKeyRequest,
     fill_defaults: bool = True,
+    existing_key_row: LiteLLM_VerificationToken | None = None,
 ) -> None:
     """
     Enforce upperbound limits on key parameters.
@@ -1505,6 +1524,8 @@ def _enforce_upperbound_key_params(
     if upperbound is None:
         return
 
+    if existing_key_row is not None:
+        _reject_removing_capped_limit(data, upperbound, existing_key_row)
     _enforce_duration_upperbound(data, "duration", data.duration, upperbound.duration, fill_defaults=fill_defaults)
     _enforce_numeric_upperbound(data, "max_budget", data.max_budget, upperbound.max_budget, fill_defaults=fill_defaults)
     _enforce_numeric_upperbound(
@@ -1518,6 +1539,40 @@ def _enforce_upperbound_key_params(
     _enforce_numeric_upperbound(data, "rpm_limit", data.rpm_limit, upperbound.rpm_limit, fill_defaults=fill_defaults)
     _enforce_duration_upperbound(
         data, "budget_duration", data.budget_duration, upperbound.budget_duration, fill_defaults=fill_defaults
+    )
+
+
+def _reject_removing_capped_limit(
+    data: GenerateKeyRequest | UpdateKeyRequest,
+    upperbound: LiteLLM_UpperboundKeyGenerateParams,
+    existing_key_row: LiteLLM_VerificationToken,
+) -> None:
+    capped_fields: Final = (
+        ("duration", data.duration, upperbound.duration, existing_key_row.expires),
+        ("max_budget", data.max_budget, upperbound.max_budget, existing_key_row.max_budget),
+        (
+            "max_parallel_requests",
+            data.max_parallel_requests,
+            upperbound.max_parallel_requests,
+            existing_key_row.max_parallel_requests,
+        ),
+        ("tpm_limit", data.tpm_limit, upperbound.tpm_limit, existing_key_row.tpm_limit),
+        ("rpm_limit", data.rpm_limit, upperbound.rpm_limit, existing_key_row.rpm_limit),
+        ("budget_duration", data.budget_duration, upperbound.budget_duration, existing_key_row.budget_duration),
+    )
+    removed: Final = next(
+        (
+            (key, cap)
+            for key, value, cap, stored in capped_fields
+            if value is None and cap is not None and stored is not None and key in data.model_fields_set
+        ),
+        None,
+    )
+    if removed is None:
+        return
+    raise HTTPException(
+        status_code=400,
+        detail={"error": f"{removed[0]} cannot be removed, max limit set in config - max_value={removed[1]}"},
     )
 
 
@@ -3817,7 +3872,7 @@ async def _process_single_key_update(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=message)
 
     # Enforce upperbound key params on update (don't fill defaults)
-    _enforce_upperbound_key_params(update_key_request, fill_defaults=False)
+    _enforce_upperbound_key_params(update_key_request, fill_defaults=False, existing_key_row=existing_key_row)
 
     # Get team object and check team limits if team_id is provided
     team_obj: LiteLLM_TeamTableCachedObj | None = None
@@ -4118,6 +4173,46 @@ async def _acting_as_team_admin_for_key_update(
     return True
 
 
+def _caller_created_and_owns_key(key_row: LiteLLM_VerificationToken, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    """
+    Personal-key bypass: the caller both created the key AND still owns it. Checking only created_by would let a
+    demoted admin who created a key for another user keep editing it without admin rights after it was reassigned.
+    """
+    return (
+        user_api_key_dict.user_id is not None
+        and key_row.created_by == user_api_key_dict.user_id
+        and key_row.user_id == user_api_key_dict.user_id
+    )
+
+
+async def _require_regenerate_budget_change_rights(
+    update_request: UpdateKeyRequest,
+    key_in_db: LiteLLM_VerificationToken,
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+) -> None:
+    budget_change: Final = classify_key_budget_change(data=update_request, existing=key_in_db)
+    if isinstance(budget_change, KeyBudgetUnchanged):
+        return
+    if _caller_created_and_owns_key(key_in_db, user_api_key_dict) and await _owner_may_change_key_budget(
+        budget_change=budget_change,
+        data=update_request,
+        existing_key_row=key_in_db,
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+    ):
+        return
+    await _check_key_admin_access(
+        user_api_key_dict=user_api_key_dict,
+        hashed_token=key_in_db.token,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        route="/key/regenerate (max_budget/spend)",
+    )
+
+
 async def _owner_may_change_key_budget(
     budget_change: KeyBudgetChange,
     data: UpdateKeyRequest,
@@ -4316,15 +4411,7 @@ async def _validate_update_key_data(
         entity="key",
     )
 
-    # Personal-key bypass: the caller both created the key AND still owns it
-    # (user_id == caller).  Checking only created_by would let a demoted admin
-    # who originally created a key for another user continue editing it without
-    # admin authorization after the key was reassigned.
-    caller_is_creator: Final = (
-        user_api_key_dict.user_id is not None
-        and getattr(existing_key_row, "created_by", None) == user_api_key_dict.user_id
-        and getattr(existing_key_row, "user_id", None) == user_api_key_dict.user_id
-    )
+    caller_is_creator: Final = _caller_created_and_owns_key(existing_key_row, user_api_key_dict)
     # Team keys: can_team_member_execute_key_management_endpoint (called above)
     # already validated team membership + /key/update permission and would have
     # raised if the caller lacked it.  Reaching this point on a team key for a
@@ -4628,7 +4715,7 @@ async def update_key_fn(
         await _enforce_custom_key_update_policy(hook=_custom_key_update_hook(proxy_server), data=data)
 
         # Enforce upperbound key params on update (don't fill defaults)
-        _enforce_upperbound_key_params(data, fill_defaults=False)
+        _enforce_upperbound_key_params(data, fill_defaults=False, existing_key_row=existing_key_row)
         non_default_values: Final = await prepare_key_update_data(
             data=data,
             existing_key_row=existing_key_row,
@@ -4978,6 +5065,271 @@ def _build_failed_team_key_update(
             key_info.pop("token", None)
 
     return FailedKeyUpdate(key=token, key_info=key_info, failed_reason=error_message)
+
+
+BULK_GENERATE_MAX_BATCH_SIZE: Final = 500
+
+
+async def _key_created_email_status(
+    response: GenerateKeyResponse,
+) -> tuple[Literal["sent", "not_sent"], str | None]:
+    try:
+        handed_off: Final = await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True)
+    except Exception as e:  # noqa: BLE001  # any sender failure is reported as not_sent, the key already exists
+        verbose_proxy_logger.warning("Failed to send key created email to user_id=%s: %s", response.user_id, e)
+        return "not_sent", f"Sending the email failed: {e}"
+    if not handed_off:
+        return "not_sent", "Email is not configured on this proxy"
+    return "sent", None
+
+
+async def _release_alias_from_inactive_keys(
+    prisma_client: PrismaClient, team_id: str, user_id: str, key_alias: str
+) -> int:
+    return await _writer_verification_token_table(prisma_client).update_many(
+        where={
+            "key_alias": key_alias,
+            "team_id": team_id,
+            "user_id": user_id,
+            "OR": [{"blocked": True}, {"expires": {"lte": datetime.now(timezone.utc)}}],
+        },
+        data={"key_alias": None},
+    )
+
+
+async def _generate_team_member_key(
+    data: BulkGenerateTeamKeysRequest,
+    user_id: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    litellm_changed_by: str | None,
+    prisma_client: PrismaClient,
+) -> BulkGeneratedTeamKey | FailedTeamKeyMember:
+    key_alias: Final = (
+        None
+        if data.key_alias_template is None
+        else data.key_alias_template.replace(BULK_GENERATE_USER_ID_PLACEHOLDER, user_id).replace(
+            BULK_GENERATE_TEAM_ID_PLACEHOLDER, data.team_id
+        )
+    )
+    request: Final = GenerateKeyRequest.model_validate(
+        {
+            **data.key_fields.model_dump(exclude_unset=True),
+            "team_id": data.team_id,
+            "user_id": user_id,
+            "key_alias": key_alias,
+        }
+    )
+
+    async def generate() -> GenerateKeyResponse:
+        return await generate_key_fn(
+            data=request.model_copy(deep=True),
+            user_api_key_dict=user_api_key_dict,
+            litellm_changed_by=litellm_changed_by,
+            key_writer=None,
+        )
+
+    async def generate_after_freeing_alias() -> GenerateKeyResponse:
+        try:
+            return await generate()
+        except KeyAliasConflictError:
+            # the conflict is raised after every permission check, so only an allowed caller frees the alias
+            if key_alias is None or not await _release_alias_from_inactive_keys(
+                prisma_client, data.team_id, user_id, key_alias
+            ):
+                raise
+            return await generate()
+
+    try:
+        response: Final = await generate_after_freeing_alias()
+    except Exception as e:  # noqa: BLE001  # one member failing must not stop the rest of the batch
+        return FailedTeamKeyMember(
+            user_id=user_id,
+            failed_reason=e.message if isinstance(e, ProxyException) else str(e),
+        )
+    email_status, email_not_sent_reason = (
+        await _key_created_email_status(response) if data.send_invite_email else ("not_requested", None)
+    )
+    return BulkGeneratedTeamKey(
+        user_id=user_id,
+        key=response.key,
+        token_id=response.token_id,
+        key_alias=response.key_alias,
+        expires=response.expires,
+        email_status=email_status,
+        email_not_sent_reason=email_not_sent_reason,
+    )
+
+
+@router.post(
+    "/team/key/bulk_generate",
+    tags=["key management"],
+    dependencies=[Depends(user_api_key_auth)],
+    response_model=BulkGenerateTeamKeysResponse,
+)
+@management_endpoint_wrapper
+async def bulk_generate_team_keys(
+    data: BulkGenerateTeamKeysRequest,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    litellm_changed_by: Annotated[
+        str | None,
+        Header(
+            description="The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability"
+        ),
+    ] = None,
+) -> BulkGenerateTeamKeysResponse:
+    """
+    Create one key for each member of a team, each owned by that member.
+
+    Pass `team_id` plus either `user_ids` or `all_members_without_key=True`. `key_fields` is applied to every key, and
+    `key_alias_template` names them, e.g. `"eng-{user_id}"`. Every member goes through the same checks as
+    `/key/generate`, and one member failing does not stop the others.
+
+    `all_members_without_key=True` leaves out `default_user_id`, the member the master key adds when it creates a
+    team, and reports a member who has an email but no `user_id` as failed. A member who already owns a key in the
+    team that is neither blocked nor expired is skipped, so the call can be repeated once the previous call has
+    finished. Two calls that overlap can each create a key for the same member. A blocked or expired key
+    of that member gives up its alias when the new key needs it. At most 500 members are handled per call. With
+    `all_members_without_key=True` on a larger team, `members_remaining` says how many are left, and calling again
+    continues with them.
+
+    With `send_invite_email=True` each member is emailed their own key, and `email_status` reports the outcome per
+    member. The key is created and returned even when the email cannot be sent.
+
+    Callable by proxy admins, or by team admins when a proxy admin has added `create_member_keys` to
+    `team_admin_editable_team_fields`.
+
+    Example:
+    ```bash
+    curl --location 'http://0.0.0.0:4000/team/key/bulk_generate' \
+    --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
+    --header 'Content-Type: application/json' \
+    --data '{
+        "team_id": "my-team",
+        "all_members_without_key": true,
+        "key_fields": {"duration": "90d", "rpm_limit": 100},
+        "key_alias_template": "my-team-{user_id}",
+        "send_invite_email": true
+    }'
+    ```
+    """
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    if prisma_client is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error": CommonProxyErrors.db_not_connected_error.value},
+        )
+    if data.user_ids is not None and len(data.user_ids) > BULK_GENERATE_MAX_BATCH_SIZE:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": f"Maximum {BULK_GENERATE_MAX_BATCH_SIZE} members can be given keys at once. Found {len(data.user_ids)} user_ids."
+            },
+        )
+
+    try:
+        team_table: Final = await get_team_object(
+            team_id=data.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            check_db_only=True,
+        )
+    except Exception as e:
+        verbose_proxy_logger.debug("Error getting team object in `/team/key/bulk_generate`: %s", e)
+        if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "Only proxy admins and admins of this team can create keys for its members."},
+            ) from e
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail={"error": f"Team not found for team_id={data.team_id}"}
+        ) from e
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value and not is_team_admin(
+        user_api_key_dict=user_api_key_dict, team_obj=team_table
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "Only proxy admins and admins of this team can create keys for its members."},
+        )
+
+    member_ids: Final = tuple(
+        dict.fromkeys(member.user_id for member in team_table.members_with_roles if member.user_id is not None)
+    )
+    requested_ids: Final = (
+        tuple(user_id for user_id in member_ids if user_id != SpecialProxyStrings.default_user_id.value)
+        if data.all_members_without_key
+        else tuple(dict.fromkeys(data.user_ids or ()))
+    )
+    emails_without_user_id: Final = (
+        tuple(
+            dict.fromkeys(
+                member.user_email
+                for member in team_table.members_with_roles
+                if member.user_id is None and member.user_email is not None
+            )
+        )
+        if data.all_members_without_key
+        else ()
+    )
+    non_members: Final = frozenset(requested_ids) - frozenset(member_ids)
+
+    now: Final = datetime.now(timezone.utc)
+    active_keys: Final = await find_many_in(
+        _writer_verification_token_table(prisma_client),
+        "user_id",
+        (user_id for user_id in requested_ids if user_id not in non_members),
+        where={
+            "team_id": data.team_id,
+            "AND": [
+                {"OR": [{"blocked": False}, {"blocked": None}]},
+                {"OR": [{"expires": None}, {"expires": {"gt": now}}]},
+            ],
+        },
+    )
+    members_with_key: Final = frozenset(row.user_id for row in active_keys)
+
+    without_key: Final = tuple(
+        user_id for user_id in requested_ids if user_id not in non_members and user_id not in members_with_key
+    )
+    results: Final = [
+        await _generate_team_member_key(
+            data=data,
+            user_id=user_id,
+            user_api_key_dict=user_api_key_dict,
+            litellm_changed_by=litellm_changed_by,
+            prisma_client=prisma_client,
+        )
+        for user_id in without_key[:BULK_GENERATE_MAX_BATCH_SIZE]
+    ]
+
+    return BulkGenerateTeamKeysResponse(
+        total_requested=len(requested_ids) + len(emails_without_user_id),
+        created_keys=tuple(result for result in results if isinstance(result, BulkGeneratedTeamKey)),
+        skipped_members=tuple(
+            SkippedTeamKeyMember(user_id=user_id, reason="Member already has an active key in this team")
+            for user_id in requested_ids
+            if user_id in members_with_key
+        ),
+        failed_members=(
+            *(
+                FailedTeamKeyMember(user_id=user_id, failed_reason=f"User is not a member of team {data.team_id}")
+                for user_id in requested_ids
+                if user_id in non_members
+            ),
+            *(
+                FailedTeamKeyMember(
+                    user_id=None,
+                    user_email=user_email,
+                    failed_reason="Member has no user_id on this team, so a key cannot be owned by them",
+                )
+                for user_email in emails_without_user_id
+            ),
+            *(result for result in results if isinstance(result, FailedTeamKeyMember)),
+        ),
+        members_remaining=max(len(without_key) - BULK_GENERATE_MAX_BATCH_SIZE, 0),
+    )
 
 
 @router.post(
@@ -6843,8 +7195,15 @@ async def _execute_virtual_key_regeneration(
         update_request: Final = _regenerate_request_as_update_request(key=hashed_api_key, data=data)
         if update_request is not None:
             await _enforce_custom_key_update_policy(hook=_custom_key_update_hook(proxy_server), data=update_request)
+            await _require_regenerate_budget_change_rights(
+                update_request=update_request,
+                key_in_db=key_in_db,
+                user_api_key_dict=user_api_key_dict,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+            )
         # Enforce upperbound key params on regenerate (don't fill defaults)
-        _enforce_upperbound_key_params(data, fill_defaults=False)
+        _enforce_upperbound_key_params(data, fill_defaults=False, existing_key_row=key_in_db)
         non_default_values = await prepare_key_update_data(
             data=data,
             existing_key_row=key_in_db,
