@@ -6408,6 +6408,11 @@ def _user_unique_conflict_message(error: _UniqueConflictMetadata, user_id: objec
             return f"User with id {user_id} already exists"
         case {"target": ["sso_user_id"]}:
             return "User with this sso_user_id already exists"
+        case (
+            {"target": ["user_email"] | "litellm_usertable_user_email_lower_key"}
+            | {"target": ["litellm_usertable_user_email_lower_key"]}
+        ):
+            return "User with this user_email already exists"
         case _:
             return "User conflicts with an existing unique value"
 
@@ -7304,7 +7309,8 @@ class PrismaClient:
         Exception,  # base exception to catch for the backoff
         max_tries=3,  # maximum number of retries
         max_time=10,  # maximum total time to retry for
-        on_backoff=on_backoff,  # specifying the function to call on backoff
+        on_backoff=on_backoff,  # specifying the function to call when we backoff
+        giveup=lambda exc: isinstance(exc, HTTPException) and exc.status_code == 409,
     )
     @log_db_metrics
     async def update_data(
@@ -7351,6 +7357,8 @@ class PrismaClient:
                 """
                 If data['spend'] + data['user'], update the user table with spend info as well
                 """
+                from prisma.errors import UniqueViolationError
+
                 if user_id is None:
                     user_id = cast("str", db_data["user_id"])  # cast-ok: the user table's user_id column is a str
                 if update_key_values is None:
@@ -7358,13 +7366,19 @@ class PrismaClient:
                         update_key_values = update_key_values_custom_query
                     else:
                         update_key_values = db_data
-                update_user_row: Final = await UserRepository(self).table.upsert(
-                    where={"user_id": user_id},
-                    data={
-                        "create": {**db_data},
-                        "update": {**update_key_values},  # just update user-specified values, if it already exists
-                    },
-                )
+                try:
+                    update_user_row: Final = await UserRepository(self).table.upsert(
+                        where={"user_id": user_id},
+                        data={
+                            "create": {**db_data},
+                            "update": {**update_key_values},  # just update user-specified values, if it already exists
+                        },
+                    )
+                except UniqueViolationError as e:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={"error": _user_unique_conflict_message(e, user_id)},
+                    ) from e
                 verbose_proxy_logger.info(
                     "\033[91m" + f"DB User Table - update succeeded {update_user_row}" + "\033[0m"
                 )
