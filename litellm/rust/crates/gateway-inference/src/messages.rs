@@ -197,6 +197,7 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
                 <Self as Endpoint>::streamed(&self.body),
                 shaping.settings.request_timeout(),
             ),
+            extra_headers: self.gateway.forwarded_client_headers(self.headers),
             ..project(
                 deployment,
                 shaping,

@@ -234,7 +234,11 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the native app
-/// cannot resolve as Python does.
+/// cannot resolve as Python does. `forward_client_headers_to_llm_api` is
+/// `litellm_gateway_inference::client_headers`, Python's rule while `litellm_key_header_name`,
+/// `forward_llm_provider_auth_headers` and `add_user_information_to_llm_headers` stay unset, which
+/// this check and [`litellm`] hold them to, and `head::unsendable_forwarded_header` names a header
+/// Python fails the call over.
 fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
         master_key: _,
@@ -282,7 +286,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         store_prompts_in_spend_logs,
         maximum_spend_logs_retention_period,
         maximum_spend_logs_retention_interval,
-        forward_client_headers_to_llm_api,
+        forward_client_headers_to_llm_api: _,
         cancel_on_disconnect,
         infer_model_from_keys,
         dangerously_permit_weak_or_unset_master_key,
@@ -335,7 +339,6 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         ],
         on: [
             background_health_checks,
-            forward_client_headers_to_llm_api,
             cancel_on_disconnect,
             infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
@@ -666,8 +669,28 @@ mod tests {
         "general_settings.maximum_spend_logs_retention_interval"
     )]
     #[case::a_flag_the_proxy_defaults_off(
-        "general_settings:\n  forward_client_headers_to_llm_api: true\n",
-        "general_settings.forward_client_headers_to_llm_api"
+        "general_settings:\n  cancel_on_disconnect: true\n",
+        "general_settings.cancel_on_disconnect"
+    )]
+    #[case::forwarding_provider_auth_headers_beside_client_headers(
+        "general_settings:\n  forward_client_headers_to_llm_api: true\n  forward_llm_provider_auth_headers: true\n",
+        "general_settings.forward_llm_provider_auth_headers"
+    )]
+    #[case::forwarding_provider_auth_headers_from_litellm_settings(
+        "general_settings:\n  forward_client_headers_to_llm_api: true\nlitellm_settings:\n  forward_llm_provider_auth_headers: true\n",
+        "litellm_settings.forward_llm_provider_auth_headers"
+    )]
+    #[case::a_custom_litellm_key_header_beside_client_headers(
+        "general_settings:\n  forward_client_headers_to_llm_api: true\n  litellm_key_header_name: x-my-key\n",
+        "general_settings.litellm_key_header_name"
+    )]
+    #[case::user_information_headers_beside_client_headers(
+        "general_settings:\n  forward_client_headers_to_llm_api: true\nlitellm_settings:\n  add_user_information_to_llm_headers: true\n",
+        "litellm_settings.add_user_information_to_llm_headers"
+    )]
+    #[case::client_headers_forwarded_by_model_group(
+        "litellm_settings:\n  model_group_settings:\n    forward_client_headers_to_llm_api: [claude]\n",
+        "litellm_settings.model_group_settings"
     )]
     #[case::a_flag_the_config_spells_as_text(
         "litellm_settings:\n  modify_params: \"true\"\n",
@@ -756,6 +779,12 @@ mod tests {
     #[case::the_routers_timeout_alone("router_settings:\n  timeout: 10\n")]
     #[case::a_request_timeout_beside_the_routers_timeout(
         "litellm_settings:\n  request_timeout: 30\nrouter_settings:\n  timeout: 10\n"
+    )]
+    #[case::client_headers_forwarded(
+        "general_settings:\n  forward_client_headers_to_llm_api: true\n"
+    )]
+    #[case::client_headers_left_unforwarded(
+        "general_settings:\n  forward_client_headers_to_llm_api: false\n"
     )]
     #[case::s3_v2_alone("litellm_settings:\n  callbacks: [s3_v2]\n")]
     #[case::s3_v2_beside_the_dynamic_rate_limiter(

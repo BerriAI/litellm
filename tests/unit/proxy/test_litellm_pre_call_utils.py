@@ -6,6 +6,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from collections.abc import Mapping
 from typing import Final
@@ -49,6 +50,7 @@ from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
 from litellm.proxy._types import AddTeamCallback, ProxyException, TeamCallbackMetadata, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.litellm_pre_call_utils import (
+    UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS,
     KeyAndTeamLoggingSettings,
     LiteLLMProxyRequestSetup,
     _add_otel_traceparent_to_data,
@@ -75,6 +77,7 @@ from litellm.proxy.pricing_currency import ReferenceRateLookup
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.types.caching import LiteLLMCacheType
 from litellm.types.litellm_params import AGENTIC_LOOP_KWARG_NAMES, PROMPT_MANAGEMENT_APPLIED_FIELD
+from litellm.types.proxy.auth.special_headers import SpecialHeaders
 from litellm.types.utils import CredentialItem
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -12567,3 +12570,104 @@ async def test_add_litellm_data_to_request_stamps_only_the_client_headers_it_for
     stamp: Final = updated["proxy_server_request"].get("forwarded_client_headers")
     assert (_forwarded_x_app_stamp(stamp), updated.get("headers")) == (expected_stamp, expected_headers)
     assert "cli-secret" not in json.dumps(stamp)
+
+
+FORWARDED_CLIENT_HEADERS_FIXTURE: Final = (
+    Path(__file__).parents[3] / "litellm/rust/crates/gateway-inference/tests/fixtures/forwarded_client_headers.json"
+)
+FORWARDING_REQUESTS: Final = (
+    (
+        "every_credential_and_control_header_beside_forwarded_ones",
+        (
+            ("x-litellm-api-key", "sk-litellm-key"),
+            ("authorization", "Bearer sk-litellm-key"),
+            ("x-api-key", "sk-ant-api03-caller"),
+            ("api-key", "caller-azure-key"),
+            ("x-goog-api-key", "AIza-caller"),
+            ("ocp-apim-subscription-key", "caller-apim-key"),
+            ("x-mcp-auth", "Bearer mcp-token"),
+            ("x-mcp-servers", "github"),
+            ("x-mcp-access-groups", "dev"),
+            ("x-stainless-os", "Linux"),
+            ("x-stainless-lang", "js"),
+            ("litellm-disable-message-redaction", "true"),
+            ("x-app", "cli"),
+            ("x-claude-code-session-id", "abc"),
+            ("anthropic-beta", "interleaved-thinking-2025-05-14"),
+            ("anthropic-version", "2023-06-01"),
+            ("user-agent", "claude-cli/2.1.0"),
+            ("content-type", "application/json"),
+        ),
+    ),
+    (
+        "an_anthropic_oauth_token_beside_the_litellm_key",
+        (("x-litellm-api-key", "sk-litellm-key"), ("authorization", "Bearer sk-ant-oat01-caller"), ("x-app", "cli")),
+    ),
+    ("the_litellm_key_as_x_api_key", (("x-api-key", "sk-litellm-key"), ("x-request-id", "req-1"))),
+    ("a_repeated_header", (("authorization", "Bearer sk-litellm-key"), ("x-app", "first"), ("x-app", "last"))),
+    (
+        "names_sharing_a_forwarded_prefix",
+        (
+            ("authorization", "Bearer sk-litellm-key"),
+            ("x-stainless", "bare"),
+            ("x-stainlessly", "on"),
+            ("anthropic-beta-extra", "on"),
+            ("anthropic-betas", "on"),
+            ("xapp", "no-dash"),
+            ("x-litellm-call-id", "call-1"),
+            ("x-forwarded-for", "203.0.113.9"),
+        ),
+    ),
+    ("nothing_forwarded", (("authorization", "Bearer sk-litellm-key"), ("content-type", "application/json"))),
+)
+
+
+async def _headers_forwarded_by_the_proxy(request_headers: tuple[tuple[str, str], ...]) -> object:
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.__str__.return_value = "http://localhost/v1/messages"
+    request_mock.url.path = "/v1/messages"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = Headers(raw=[(name.encode(), value.encode()) for name, value in request_headers])
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "claude", "max_tokens": 16, "messages": [{"role": "user", "content": "hello"}]},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="test-user"),
+        proxy_config=MagicMock(),
+        general_settings={"forward_client_headers_to_llm_api": True},
+        version="test-version",
+    )
+    return updated.get("headers", {})
+
+
+async def _forwarded_client_headers_document() -> str:
+    cases: Final = [
+        {
+            "name": name,
+            "request": [list(header) for header in request_headers],
+            "forwarded": await _headers_forwarded_by_the_proxy(request_headers),
+        }
+        for name, request_headers in FORWARDING_REQUESTS
+    ]
+    document: Final = {
+        "special_headers": sorted(str(header.value).lower() for header in SpecialHeaders),
+        "untrusted_request_header_controls": sorted(UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS),
+        "cases": cases,
+    }
+    return json.dumps(document, indent=2, sort_keys=True) + "\n"
+
+
+@pytest.mark.asyncio
+async def test_forwarding_client_headers_keeps_the_headers_the_rust_gateway_is_pinned_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "add_user_information_to_llm_headers", None)
+
+    rendered: Final = await _forwarded_client_headers_document()
+
+    assert rendered == FORWARDED_CLIENT_HEADERS_FIXTURE.read_text(), (
+        f"regenerate {FORWARDED_CLIENT_HEADERS_FIXTURE} from _forwarded_client_headers_document()"
+    )

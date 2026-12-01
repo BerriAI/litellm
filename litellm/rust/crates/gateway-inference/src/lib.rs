@@ -7,6 +7,7 @@
 mod asked;
 mod caching;
 mod checked;
+pub mod client_headers;
 mod error;
 mod group_usage;
 mod headers;
@@ -77,6 +78,9 @@ pub struct Gateway<H> {
     /// `MAX_BASE64_LENGTH_FOR_LOGGING`, the longest base64 payload a call logs whole, 0 for no
     /// limit.
     max_base64_length_for_logging: usize,
+    /// `general_settings.forward_client_headers_to_llm_api is True`, which sends the client
+    /// headers [`client_headers::forwarded`] keeps on to the provider.
+    forward_client_headers_to_llm_api: bool,
 }
 
 impl<H: Host> Gateway<H> {
@@ -89,6 +93,23 @@ impl<H: Host> Gateway<H> {
             use_x_forwarded_for,
             ..self
         }
+    }
+
+    pub fn with_forward_client_headers_to_llm_api(self, forward: bool) -> Self {
+        Self {
+            forward_client_headers_to_llm_api: forward,
+            ..self
+        }
+    }
+
+    /// The client headers a call sends on to the provider.
+    fn forwarded_client_headers(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.forward_client_headers_to_llm_api
+            .then(|| client_headers::forwarded(headers))
+            .flatten()
     }
 
     /// `configured` being the `MAX_BASE64_LENGTH_FOR_LOGGING` the environment sets, its default
@@ -201,6 +222,7 @@ impl<H: Host> Gateway<H> {
             body_check: BodyCheck::new(&litellm_config::GeneralSettings::default()),
             use_x_forwarded_for: false,
             max_base64_length_for_logging: litellm_standard_logging::MAX_BASE64_LENGTH_FOR_LOGGING,
+            forward_client_headers_to_llm_api: false,
         })
     }
 }

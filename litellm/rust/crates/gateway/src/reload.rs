@@ -914,7 +914,7 @@ mod tests {
         );
     }
 
-    const FORWARD_HEADERS: &str = r#"{"forward_client_headers_to_llm_api": true}"#;
+    const FORWARD_HEADERS: &str = r#"{"forward_llm_provider_auth_headers": true}"#;
 
     #[rstest]
     #[tokio::test]
@@ -936,11 +936,28 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                &["ui_settings.forward_client_headers_to_llm_api"]
+                &["ui_settings.forward_llm_provider_auth_headers"]
             )
         );
         assert_eq!(reloaded, Reloaded::Swapped);
         assert_eq!(refused_for(&live, "a").await, Some("settings"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn forwarding_client_headers_turned_on_through_the_ui_stays_served() {
+        let (live, mut reading) = booted(&serving(&[("a", "key-1")])).await;
+        let now = Rows {
+            ui_settings: Ok(Some(r#"{"forward_client_headers_to_llm_api": true}"#)),
+            ..serving(&[("a", "key-1")])
+        };
+
+        let reloaded = reading.reload(&now, &live, &rebuild).await;
+
+        assert_eq!(
+            (reloaded, refused_for(&live, "a").await),
+            (Reloaded::Swapped, None)
+        );
     }
 
     #[rstest]

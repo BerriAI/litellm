@@ -952,7 +952,7 @@ mod tests {
     #[tokio::test]
     async fn a_ui_settings_flag_python_honors_sends_requests_to_python() {
         let rows = Rows {
-            ui_settings: Ok(Some(FORWARD_HEADERS)),
+            ui_settings: Ok(Some(r#"{"forward_llm_provider_auth_headers": true}"#)),
             ..rows_with(None, true, true)
         };
         let loaded = layered_over(FILE, &rows, &[]).await;
@@ -971,7 +971,7 @@ mod tests {
 
         assert_eq!(
             refused.as_deref(),
-            Some("general_settings.forward_client_headers_to_llm_api")
+            Some("general_settings.forward_llm_provider_auth_headers")
         );
     }
 

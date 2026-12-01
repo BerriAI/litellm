@@ -210,6 +210,9 @@ pub(crate) async fn inference_over(
         &config.general_settings,
     ))
     .with_use_x_forwarded_for(config.general_settings.use_x_forwarded_for)
+    .with_forward_client_headers_to_llm_api(
+        config.general_settings.forward_client_headers_to_llm_api == Some(true),
+    )
     .with_max_base64_length_for_logging(variables.max_base64_length_for_logging)
     .with_cost_config(CostConfig {
         discounts: Discounts::new(config.litellm_settings.cost_discount_config.iter().cloned()),
