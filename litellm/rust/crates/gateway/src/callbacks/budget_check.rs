@@ -202,7 +202,7 @@ fn held_budgets(identity: &Authenticated<RustRows>) -> Budgeted {
 }
 
 /// Python's `BudgetExceededError` for an over-budget caller, as an abort.
-fn over_budget(fields: Map<String, Value>) -> Abort {
+pub(crate) fn over_budget(fields: Map<String, Value>) -> Abort {
     let message = fields
         .get("message")
         .and_then(Value::as_str)

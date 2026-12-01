@@ -7,6 +7,7 @@
 //! to builds the payload once from the record, for every such callback on it ([`payloads`]).
 
 pub mod budget_check;
+pub mod budget_reservation;
 pub(crate) mod budgets;
 mod fields;
 pub mod flushing;
@@ -250,13 +251,17 @@ pub struct Call {
 
 /// The exception Python raises for `abort`: its `ProxyRateLimitError` for a limiter's refusal,
 /// with the headers in the order the limiter lists them, its budget error for an over-budget
-/// caller, and the abort's own status and words for any other.
+/// caller, its auth error for a reservation it could not take, and the abort's own status and
+/// words for any other.
 fn refusal(abort: Abort) -> Refusal {
     if let Some(limited) = parallel_request_limiter::rate_limited(&abort) {
         return limited.into();
     }
     if let Some(over_budget) = budget_check::refusal(&abort) {
         return over_budget;
+    }
+    if let Some(unreserved) = budget_reservation::refusal(&abort) {
+        return unreserved;
     }
     Refusal {
         headers: abort.headers.into_iter().collect(),
@@ -377,7 +382,12 @@ impl CallHooks for Call {
             .or(unheld)
             .unwrap_or_default();
         if ran.is_ok() {
-            record::write(|entries| entries.api_call_start = Some(std::time::SystemTime::now()));
+            record::write(|entries| {
+                entries.api_call_start = Some(std::time::SystemTime::now());
+                if let Some(held) = &entries.budget_reservation {
+                    held.bind();
+                }
+            });
         }
         ran.map(|()| body)
     }
