@@ -15499,6 +15499,34 @@ async def test_connect_is_absent_while_a_refused_scope_waits_until_the_grant_is_
     assert await endpoints._vendor_credential_state("owner", "server") == "present"
 
 
+@pytest.mark.asyncio
+async def test_refreshed_token_that_lost_to_a_newer_sign_in_is_neither_saved_nor_cached(
+    credentials_prisma: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._experimental.mcp_server import db
+    from litellm.proxy._experimental.mcp_server import discoverable_endpoints as endpoints
+    from litellm.proxy._experimental.mcp_server.oauth2_token_cache import mcp_per_user_token_cache
+
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
+    server: Final = _cimd_oauth_server()
+    await db.store_user_oauth_credential(
+        credentials_prisma, "owner", server.server_id, "signed-in", refresh_token="rt-new"
+    )
+
+    await endpoints._store_per_user_token_server_side(
+        server,
+        "owner",
+        {"access_token": "rotated", "refresh_token": "rt-rotated", "expires_in": 3600},
+        refreshed_from="rt-old",
+    )
+
+    saved: Final = await db.get_user_oauth_credential(credentials_prisma, "owner", server.server_id)
+    assert saved is not None and (saved["access_token"], saved.get("refresh_token")) == ("signed-in", "rt-new")
+    assert await mcp_per_user_token_cache.get("owner", server.server_id) is None
+
+
 @pytest.mark.parametrize(
     ("header", "expected"),
     [
