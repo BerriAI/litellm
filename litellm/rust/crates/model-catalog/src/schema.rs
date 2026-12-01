@@ -196,6 +196,11 @@ fn decorate_model_entry(schema: &mut Value) {
     }
     definitions["ScheduledPriceChange"]["patternProperties"] =
         json!({FLAT_KEY_PATTERN: {"type": ["number", "null"], "minimum": 0}});
+    for block in ["tiered_pricing", "search_context_cost_per_query"] {
+        let written = definitions["ScheduledPriceChange"]["properties"][block].take();
+        definitions["ScheduledPriceChange"]["properties"][block] =
+            json!({"anyOf": [written, {"type": "null"}]});
+    }
     definitions["ScheduledPriceChange"]["additionalProperties"] = Value::Bool(false);
     definitions["ScheduledPriceChange"]["minProperties"] = json!(2);
     definitions["ScheduledPriceChange"]["properties"]["effective_at"]["pattern"] =
@@ -240,6 +245,11 @@ mod tests {
         "effective_at": "2026-12-01", "source": "https://example.com", "input_cost_per_token": null,
         "tiered_pricing": [{"range": [0, 1000], "input_cost_per_token": 1e-6}]
     }), true)]
+    #[case::a_removed_tier_block(serde_json::json!({"effective_at": "2026-12-01", "tiered_pricing": null}), true)]
+    #[case::a_removed_search_block(
+        serde_json::json!({"effective_at": "2026-12-01", "search_context_cost_per_query": null}),
+        true
+    )]
     #[case::no_price(serde_json::json!({"effective_at": "2026-12-01"}), false)]
     #[case::no_date(serde_json::json!({"input_cost_per_token": 1e-6}), false)]
     #[case::not_a_price(serde_json::json!({"effective_at": "2026-12-01", "max_tokens": 5}), false)]

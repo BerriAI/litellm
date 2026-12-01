@@ -137,7 +137,7 @@ def _entry(key: str) -> Mapping[str, object] | None:
     raw_entry: Final[object] = litellm.model_cost.get(key)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # global catalog is untyped
     if not isinstance(raw_entry, Mapping):
         return None
-    return priced_now(_OBJECT_MAP.validate_python(raw_entry))
+    return _OBJECT_MAP.validate_python(priced_now(raw_entry))
 
 
 def _resolution_key(resolution: object) -> str | None:

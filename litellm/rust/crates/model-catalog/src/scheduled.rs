@@ -26,6 +26,13 @@ pub(crate) fn is_price_key(key: &str) -> bool {
     PRICE_BLOCKS.contains(&key) || FlatKey::parse(key).is_some()
 }
 
+/// A flat price is `null` or a number that is not negative, as the row's own key of that name is
+fn is_price(key: &str, value: &Value) -> bool {
+    PRICE_BLOCKS.contains(&key)
+        || value.is_null()
+        || value.as_f64().is_some_and(|price| price >= 0.0)
+}
+
 /// A calendar date with no hour is midnight UTC. Anything else needs its own UTC offset
 pub fn effective_at(written: &str) -> Option<Timestamp> {
     if written.len() != CALENDAR_DATE.len() {
@@ -51,7 +58,7 @@ pub fn changes_at(scheduled: &Value, at: Timestamp) -> Fields {
     due.sort_by_key(|(from, _)| *from);
     due.into_iter()
         .flat_map(|(_, entry)| entry)
-        .filter(|(key, _)| is_price_key(key))
+        .filter(|(key, value)| is_price_key(key) && is_price(key, value))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }
@@ -335,5 +342,21 @@ mod tests {
             at("2030-01-01T00:00:00Z"),
         );
         assert_eq!(changes["tiered_pricing"], tiers);
+    }
+
+    #[rstest]
+    #[case::negative(json!(-1e-6))]
+    #[case::text(json!("free"))]
+    fn a_scheduled_value_that_is_no_price_leaves_the_price_before_it(#[case] written: Value) {
+        let scheduled = json!([
+            {"effective_at": "2027-01-01", "input_cost_per_token": written, "output_cost_per_token": 5e-6},
+        ]);
+
+        let changes = changes_at(&scheduled, at("2027-01-02T00:00:00Z"));
+
+        assert_eq!(
+            Value::Object(changes),
+            json!({"output_cost_per_token": 5e-6})
+        );
     }
 }

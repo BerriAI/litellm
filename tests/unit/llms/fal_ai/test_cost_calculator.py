@@ -1,11 +1,14 @@
+from datetime import datetime, timezone
 from typing import Final
 
 import pytest
 
 import litellm
+from litellm._internal_context import pinned_billing_time
 from litellm.cost_calculator import default_video_cost_calculator
 from litellm.litellm_core_utils.core_helpers import set_provider_response_headers_in_hidden_params
 from litellm.litellm_core_utils.llm_cost_calc.utils import CostCalculatorUtils
+from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.fal_ai.cost_calculator import FAL_BILLABLE_UNITS_HEADER, cost_calculator, fal_ai_passthrough_cost
 from litellm.llms.openai.cost_calculation import video_generation_cost
 from litellm.types.utils import ImageObject, ImageResponse
@@ -517,3 +520,15 @@ def test_deployment_unit_price_replaces_the_catalog_unit_price(
 def test_passthrough_does_not_price_a_submission_billed_by_reported_units(model: str, body: dict[str, object]) -> None:
     assert litellm.model_cost[f"fal_ai/{model}"]["output_cost_per_image"] > 0
     assert fal_ai_passthrough_cost(model, body) is None
+
+
+def test_a_registered_video_price_wins_over_the_cost_map_schedule_once_it_takes_effect() -> None:
+    model: Final = "fal_ai/test-scheduled-clip"
+    scheduled: Final = [{"effective_at": "2026-12-01", "output_cost_per_video": 9.0}]
+    publish({**litellm.model_cost, model: {"output_cost_per_video": 1.0, "scheduled_pricing": scheduled}})
+    litellm.register_model({model: {"output_cost_per_video": 4.0}})
+
+    with pinned_billing_time(datetime(2026, 12, 2, tzinfo=timezone.utc)):
+        cost: Final = fal_ai_passthrough_cost("test-scheduled-clip", {})
+
+    assert cost == 4.0
