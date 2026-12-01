@@ -1407,16 +1407,34 @@ STRICT_TOOL_SCHEMAS_COHERE_REFUSES: Final = [
         _object_schema({"place": {"type": "object", "properties": {"zone": {"type": "string"}}}}),
         id="nested-optional-only-object",
     ),
-    pytest.param(_nested_schema(65, {"type": "string"}), id="nested-past-the-check"),
+    pytest.param(_object_schema({"place": {"type": "object", "required": ["city"]}}), id="object-without-properties"),
     pytest.param(_object_schema({"place": {"$ref": "https://example.com/place.json"}}), id="remote-ref"),
+    pytest.param(
+        _place_schema({"$ref": "https://example.com/schemas/Place"}), id="remote-ref-ending-in-a-definition-name"
+    ),
+    pytest.param(
+        _place_schema({"$ref": "#/properties/other/Place"}), id="ref-to-another-path-ending-in-a-definition-name"
+    ),
+    pytest.param(
+        _place_schema({"$ref": "#/$defs/Place", "enum": [{"city": "Paris"}]}), id="ref-with-a-constraint-beside-it"
+    ),
+    pytest.param(
+        {
+            **_object_schema(
+                {"place": {**_object_schema({"inner": {"$ref": "#/$defs/Place"}}), "$defs": {"Place": {}}}}
+            ),
+            "$defs": {"Place": CITY_PARAMETERS},
+        },
+        id="nested-defs-shadowing-a-top-level-one",
+    ),
     pytest.param(_place_schema({"$ref": "#/$defs/Region"}), id="ref-to-a-missing-definition"),
     pytest.param(
         {**_object_schema({"place": {"$ref": "#/$defs/Place"}}), "$defs": {"Place": 1}},
         id="ref-to-a-definition-that-is-not-a-schema",
     ),
     pytest.param(
-        {**_nested_schema(300, {"type": "string"}), "$defs": {"Place": CITY_PARAMETERS}},
-        id="nested-too-deep-to-inline",
+        _place_schema({"$ref": "#/$defs/Place", "deep": _nested_schema(300, {"type": "string"})}),
+        id="ref-beside-a-schema-nested-too-deep-to-inline",
     ),
     pytest.param(
         {
@@ -1581,6 +1599,15 @@ STRICT_TOOLS_VIA: Final = pytest.mark.parametrize("via", ["kwarg", "extra_body"]
             CITY_PARAMETERS,
             id="some-tools-strict",
         ),
+        pytest.param(
+            _strict_tools(CITY_PARAMETERS, strict="true"), False, CITY_PARAMETERS, id="strict-flag-cohere-cannot-take"
+        ),
+        pytest.param(
+            _tools_without_strict(_nested_schema(65, {"type": "string"})),
+            True,
+            _nested_schema(65, {"type": "string"}),
+            id="schema-nested-past-the-check",
+        ),
     ],
 )
 def test_cohere_v2_callers_own_strict_tools_wins_over_tool_strict(
@@ -1713,6 +1740,23 @@ def test_cohere_v2_strict_flag_cohere_cannot_take_reaches_cohere_without_strict(
     )
 
     assert body == _cohere_v2_body(TOOL_CHOICE_MODEL, {"tools": _tools_without_strict(CITY_PARAMETERS)})
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+def test_cohere_v2_strict_flag_cohere_cannot_take_is_dropped_alone_with_drop_params(
+    respx_mock: respx.MockRouter,
+) -> None:
+    tools: Final = [
+        _tool("get_weather", CITY_PARAMETERS, strict=True),
+        _tool("get_time", CITY_PARAMETERS, strict="true"),
+    ]
+
+    body: Final = _cohere_v2_request_body(respx_mock, TOOL_CHOICE_MODEL, {"tools": tools, "drop_params": True})
+
+    assert body == _cohere_v2_body(
+        TOOL_CHOICE_MODEL, {"tools": _tools_without_strict(CITY_PARAMETERS), "strict_tools": True}
+    )
 
 
 WEATHER_CALL: Final = {
