@@ -143,7 +143,7 @@ ignored_function_names = [
     "_opens_message_start",  # Tested through every live message_start retry test in test_router.py
     "_whole_frames_by_read",  # Tested through every live message_start retry test in test_router.py
     "_goes_out_live_while_held",  # Tested through the live and held message_start tests in test_router.py
-    "_is_whole_message_start",  # Tested through the last retry cut inside its message_start test in test_router.py
+    "_is_whole_message_start",  # Tested through the first attempt cut inside its message_start test in test_router.py
     "_message_start_id",  # Tested through the retry tests that log the message id the client saw in test_router.py
     "_anthropic_stream_logging",  # Tested through the retry tests that log the message id the client saw in test_router.py
     "_keep_client_message_id",  # Tested through the retry tests that log the message id the client saw in test_router.py

@@ -17817,6 +17817,211 @@ async def test_anthropic_messages_retry_answering_without_streaming_after_a_live
     assert len(provider.calls) == 2
 
 
+_ANTHROPIC_MESSAGES_DATA_ONLY_PING: Final = b'data: {"type": "ping"}\n\n'
+
+
+def _anthropic_messages_retry_answers_a():
+    return _anthropic_messages_answers(
+        _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START, _anthropic_messages_content_chunk("A"), _ANTHROPIC_MESSAGES_MESSAGE_STOP
+    )
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_first_attempt_cut_inside_its_message_start_sends_the_client_only_the_retrys_message_start():
+    provider = _AnthropicMessagesScriptedProvider(
+        lambda: _AnthropicMessagesRaisingByteStream(
+            [_anthropic_messages_message_start_chunk()[:30]],
+            litellm.InternalServerError(message="cut", llm_provider="anthropic", model="glm"),
+        ),
+        _anthropic_messages_retry_answers_a(),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+
+    assert [chunk async for chunk in stream] == [
+        _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START,
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router_arguments", [{}, {"fallbacks": [{"glm": ["fb"]}]}], ids=["retry-only", "with-a-fallback"])
+async def test_anthropic_messages_content_delta_split_across_reads_reaches_the_client_before_the_next_read(
+    router_arguments: Mapping[str, object],
+):
+    received: list[bytes] = []
+    reads: list[tuple[bytes, ...]] = []
+    split_at: Final = len(b"event: content_bl")
+    frames: Final = (
+        _anthropic_messages_message_start_chunk() + _ANTHROPIC_MESSAGES_THINKING_START,
+        _ANTHROPIC_MESSAGES_SIGNATURE_DELTA[:split_at],
+        _ANTHROPIC_MESSAGES_SIGNATURE_DELTA[split_at:],
+        _ANTHROPIC_MESSAGES_BLOCK_STOP,
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    )
+    through_the_delta: Final = (
+        _anthropic_messages_message_start_chunk() + _ANTHROPIC_MESSAGES_THINKING_START + _ANTHROPIC_MESSAGES_SIGNATURE_DELTA
+    )
+    router = _anthropic_messages_group_router(router_arguments)
+    provider = _AnthropicMessagesScriptedProvider(_anthropic_messages_recording_stream(received, reads, *frames))
+
+    await _anthropic_messages_read_into(await _anthropic_messages_stream_through_router(router, provider), received)
+
+    assert b"".join(reads[frames.index(_ANTHROPIC_MESSAGES_BLOCK_STOP)]) == through_the_delta
+    assert b"".join(received) == through_the_delta + _ANTHROPIC_MESSAGES_BLOCK_STOP + _ANTHROPIC_MESSAGES_MESSAGE_STOP
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_attempt", "expected"),
+    [
+        (
+            (_ANTHROPIC_MESSAGES_DATA_ONLY_PING, _anthropic_messages_message_start_chunk()),
+            [
+                _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START,
+                _anthropic_messages_content_chunk("A"),
+                _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+            ],
+        ),
+        (
+            (_anthropic_messages_message_start_chunk(), _ANTHROPIC_MESSAGES_DATA_ONLY_PING),
+            [
+                _anthropic_messages_message_start_chunk(),
+                _anthropic_messages_content_chunk("A"),
+                _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+            ],
+        ),
+    ],
+    ids=["before-message-start", "after-message-start"],
+)
+async def test_anthropic_messages_unrecognized_frame_before_content_is_held_and_leaves_the_retry_available(
+    first_attempt: tuple[bytes, ...], expected: list[bytes]
+):
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(*first_attempt, _anthropic_messages_overloaded_error_chunk()),
+        _anthropic_messages_retry_answers_a(),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+
+    assert [chunk async for chunk in stream] == expected
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_split_error_frame_after_a_live_message_start_is_retried():
+    error: Final = _anthropic_messages_overloaded_error_chunk()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(_anthropic_messages_message_start_chunk(), error[:30], error[30:]),
+        _anthropic_messages_retry_answers_a(),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=2), provider)
+
+    assert [chunk async for chunk in stream] == [
+        _anthropic_messages_message_start_chunk(),
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_second_retry_after_a_live_message_start_reaches_the_client_with_a_single_message_start():
+    shared_logging: Final = _anthropic_messages_request_logging()
+    error: Final = _anthropic_messages_overloaded_error_chunk()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(_anthropic_messages_message_start_chunk(), error),
+        _anthropic_messages_answers(_ANTHROPIC_MESSAGES_RETRY_MESSAGE_START, error),
+        _anthropic_messages_retry_answers_a(),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(
+        _anthropic_messages_retry_router(num_retries=2), provider, litellm_logging_obj=shared_logging
+    )
+
+    assert [chunk async for chunk in stream] == [
+        _anthropic_messages_message_start_chunk(),
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert len(provider.calls) == 3
+    assert shared_logging.streamed_anthropic_message_id == "msg_1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_arguments", "live", "held"),
+    [
+        (
+            {},
+            _anthropic_messages_message_start_chunk(),
+            _ANTHROPIC_MESSAGES_THINKING_START + _anthropic_messages_ping_chunk(),
+        ),
+        (
+            {"fallbacks": [{"glm": ["fb"]}]},
+            b"",
+            _anthropic_messages_message_start_chunk()
+            + _ANTHROPIC_MESSAGES_THINKING_START
+            + _anthropic_messages_ping_chunk(),
+        ),
+    ],
+    ids=["retry-only", "with-a-fallback"],
+)
+async def test_anthropic_messages_ping_sharing_a_read_with_message_start_goes_out_before_content_only_with_message_start(
+    router_arguments: Mapping[str, object], live: bytes, held: bytes
+):
+    received: list[bytes] = []
+    reads: list[tuple[bytes, ...]] = []
+    frames: Final = (
+        _anthropic_messages_message_start_chunk() + _ANTHROPIC_MESSAGES_THINKING_START + _anthropic_messages_ping_chunk(),
+        _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+        _ANTHROPIC_MESSAGES_BLOCK_STOP,
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    )
+    router = _anthropic_messages_group_router(router_arguments)
+    provider = _AnthropicMessagesScriptedProvider(_anthropic_messages_recording_stream(received, reads, *frames))
+
+    await _anthropic_messages_read_into(await _anthropic_messages_stream_through_router(router, provider), received)
+
+    assert b"".join(reads[frames.index(_ANTHROPIC_MESSAGES_SIGNATURE_DELTA)]) == live
+    assert b"".join(received) == (
+        live + held + _ANTHROPIC_MESSAGES_SIGNATURE_DELTA + _ANTHROPIC_MESSAGES_BLOCK_STOP + _ANTHROPIC_MESSAGES_MESSAGE_STOP
+    )
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_retry_after_a_live_message_start_keeps_a_ping_that_shares_a_read_with_a_held_block_start():
+    ping: Final = _anthropic_messages_ping_chunk()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk() + _ANTHROPIC_MESSAGES_THINKING_START + ping,
+            _anthropic_messages_overloaded_error_chunk(),
+        ),
+        _anthropic_messages_answers(
+            _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START + _ANTHROPIC_MESSAGES_THINKING_START + ping,
+            _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+            _ANTHROPIC_MESSAGES_BLOCK_STOP,
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+    body = b"".join([chunk async for chunk in stream])
+
+    assert body == (
+        _anthropic_messages_message_start_chunk()
+        + _ANTHROPIC_MESSAGES_THINKING_START
+        + ping
+        + _ANTHROPIC_MESSAGES_SIGNATURE_DELTA
+        + _ANTHROPIC_MESSAGES_BLOCK_STOP
+        + _ANTHROPIC_MESSAGES_MESSAGE_STOP
+    )
+    assert len(provider.calls) == 2
+
+
 @pytest.mark.asyncio
 async def test_anthropic_messages_attempt_strips_the_controls_carrier_and_wraps_every_hop_stream():
     """Each attempt of the chain, not only the primary's, comes back wrapped for mid-stream
