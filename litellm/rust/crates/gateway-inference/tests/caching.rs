@@ -15,7 +15,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 #[case::complete(false)]
 #[case::stream(true)]
 #[tokio::test]
-async fn messages_share_native_cache(
+async fn messages_share_rust_cache(
     #[case] stream: bool,
     #[values("s-maxage", "s-max-age")] max_age: &str,
 ) {

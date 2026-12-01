@@ -6,7 +6,7 @@
 
 use std::sync::LazyLock;
 
-use litellm_python_compat::{format::fixed, pystr};
+use litellm_python_compat::{format::format_fixed, pystr};
 use regex::{Captures, Regex};
 use serde_json::{Map, Value, json};
 
@@ -145,9 +145,9 @@ fn truncate_data_uris(text: &mut String, max_length: usize) {
 fn base64_size(chars: usize) -> String {
     let bytes = (chars as f64) * 3.0 / 4.0;
     if bytes >= BYTES_PER_MIB {
-        format!("{}MB", fixed(bytes / BYTES_PER_MIB, 2))
+        format!("{}MB", format_fixed(bytes / BYTES_PER_MIB, 2))
     } else if bytes >= BYTES_PER_KIB {
-        format!("{}KB", fixed(bytes / BYTES_PER_KIB, 1))
+        format!("{}KB", format_fixed(bytes / BYTES_PER_KIB, 1))
     } else {
         format!("{}B", chars * 3 / 4)
     }

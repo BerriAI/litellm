@@ -16,7 +16,7 @@ use futures_util::{
 };
 use litellm_callbacks::{
     CallbackError, ErasedCallback, HookInput, HookOutput, Host, HostCallError, HostException,
-    HostFault, HostReply, HostRequest, Hosted, RequestState, hosted,
+    HostFault, HostReply, HostRequest, Hosted, RequestState, hosted_coroutine,
 };
 use litellm_coroutine::{CoroutineState, Reply, ResumeError};
 use litellm_host_python::{
@@ -82,8 +82,8 @@ pub(crate) fn callback_error(error: CallbackError) -> PyErr {
     }
 }
 
-fn host_reply(py: Python<'_>, answer: PyResult<Py<PyAny>>) -> HostReply {
-    match answer {
+fn host_reply(py: Python<'_>, result: PyResult<Py<PyAny>>) -> HostReply {
+    match result {
         Ok(value) => {
             json_from_py(value.bind(py)).map_err(|error| HostFault::Malformed(error.to_string()))
         }
@@ -113,7 +113,7 @@ where
     C: Send + 'static,
     F: Future<Output = C> + Send + 'static,
 {
-    let body = hosted(move |host| AssertUnwindSafe(run(host)).catch_unwind());
+    let body = hosted_coroutine(move |host| AssertUnwindSafe(run(host)).catch_unwind());
     Execution::new(
         HostedExecution::new(
             body,
@@ -149,7 +149,7 @@ pub(crate) fn callback_execution(
     render_loop: Option<Arc<Py<PyAny>>>,
     host: Py<PyAny>,
 ) -> HostedExecution<Handled> {
-    let body = hosted(move |host| async move {
+    let body = hosted_coroutine(move |host| async move {
         payload::on_render_loop(
             render_loop,
             AssertUnwindSafe(async { callback.handle_hosted(&input, state.as_ref(), host).await })
@@ -185,7 +185,7 @@ impl<C: Send + 'static> HostedExecution<C> {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn landed(&self) -> PyResult<Outcome<C>> {
+    fn take_outcome(&self) -> PyResult<Outcome<C>> {
         self.slot().outcome.take().ok_or_else(out_of_order)
     }
 
@@ -229,7 +229,7 @@ impl<C: Send + 'static> HostedExecution<C> {
                 Some(outcome) => outcome,
                 None => match self.poll(py)? {
                     Some(step) => return Ok(step),
-                    None => self.landed()?,
+                    None => self.take_outcome()?,
                 },
             };
             if let Next::Step(step) = self.settle(py, outcome)? {
@@ -255,7 +255,7 @@ impl<C: Send + 'static> HostedExecution<C> {
                         ))))
                     }
                     returned => {
-                        self.answer(py, reply, returned.map(Bound::unbind))?;
+                        self.send_reply(py, reply, returned.map(Bound::unbind))?;
                         Ok(Next::Again)
                     }
                 }
@@ -268,20 +268,20 @@ impl<C: Send + 'static> HostedExecution<C> {
         }
     }
 
-    fn answer(
+    fn send_reply(
         &mut self,
         py: Python<'_>,
         reply: Reply<HostReply>,
-        answer: PyResult<Py<PyAny>>,
+        result: PyResult<Py<PyAny>>,
     ) -> PyResult<()> {
-        match answer {
+        match result {
             Err(error) if !error.is_instance_of::<PyException>(py) => {
                 drop(reply);
                 self.cancel();
                 Err(error)
             }
-            answer => {
-                reply.send(host_reply(py, answer));
+            result => {
+                reply.send(host_reply(py, result));
                 Ok(())
             }
         }
@@ -293,12 +293,12 @@ impl<C: Send + 'static> ExecutionBody for HostedExecution<C> {
         Python::attach(
             |py| match (mem::replace(&mut self.waiting, Waiting::Nothing), result) {
                 (Waiting::Nothing, None) => self.run(py, None),
-                (Waiting::Host(reply), Some(answer)) => {
-                    self.answer(py, reply, answer)?;
+                (Waiting::Host(reply), Some(result)) => {
+                    self.send_reply(py, reply, result)?;
                     self.run(py, None)
                 }
                 (Waiting::Rust(_), Some(Ok(_))) => {
-                    let outcome = self.landed()?;
+                    let outcome = self.take_outcome()?;
                     self.run(py, Some(outcome))
                 }
                 (Waiting::Rust(abort), Some(Err(error))) => {

@@ -23,7 +23,7 @@ impl CredentialRepository {
 
     /// Every stored credential, in no particular order, read from the writer unless it is down, like Python's
     /// `get_credentials`.
-    pub async fn all(&self) -> Result<Vec<Credential>, litellm_db::Error> {
+    pub async fn find_all(&self) -> Result<Vec<Credential>, litellm_db::Error> {
         self.database
             .run(FIND_CREDENTIALS, || async {
                 let mut session = self.database.writer_preferred_session().await?;

@@ -57,9 +57,9 @@ use serde_json::{Map, Value, json};
 
 use super::{Registered, logged_fields};
 use crate::{
-    host::NativeRows,
+    host::RustRows,
     middleware::{
-        gzip::{gzipped, is_gzip_accepted},
+        gzip::{gzip_bytes, is_gzip_accepted},
         redirect_slashes, request_allowlist,
     },
 };
@@ -75,7 +75,7 @@ struct Logged;
 
 impl LogSink for Logged {
     fn log(&self, line: &LogLine) {
-        let message = formatted(line);
+        let message = format_log_line(line);
         match line.level {
             Level::Debug => tracing::debug!(callback = NAME, "{message}"),
             Level::Error => tracing::error!(callback = NAME, "{message}"),
@@ -84,7 +84,7 @@ impl LogSink for Logged {
 }
 
 /// `format % args` for the `%s` placeholders the logger writes.
-fn formatted(line: &LogLine) -> String {
+fn format_log_line(line: &LogLine) -> String {
     let mut args = line.args.iter();
     let mut parts = line.format.split("%s");
     let mut text = parts.next().unwrap_or_default().to_owned();
@@ -137,7 +137,7 @@ impl Metrics {
             manifest: Manifest {
                 selection: Selection {
                     activation: Activation::Required,
-                    ..Selection::named(NAME)
+                    ..Selection::with_name(NAME)
                 },
                 subscriptions: vec![
                     Subscription {
@@ -160,7 +160,7 @@ impl Metrics {
     }
 
     /// The logger as a callback of a config whose model names `router` recognizes.
-    pub(crate) fn registered(self: &Arc<Self>, router: Router) -> Registered {
+    pub(crate) fn to_registered(self: &Arc<Self>, router: Router) -> Registered {
         let recording = Recording {
             metrics: self.clone(),
             is_recognized: Box::new(move |name| is_recognized(&router, name)),
@@ -267,8 +267,8 @@ impl Metrics {
                     Value::from(""),
                     Value::from(""),
                     Value::from(""),
-                    or_empty(&bounded(requested, is_recognized)),
-                    bounded(model_group, is_recognized),
+                    or_empty(&bounded_requested_model_label(requested, is_recognized)),
+                    bounded_requested_model_label(model_group, is_recognized),
                 ]
             }
         };
@@ -333,7 +333,7 @@ impl Metrics {
             "team_alias": metadata["user_api_key_team_alias"],
             "org_id": metadata["user_api_key_org_id"],
             "org_alias": metadata["user_api_key_org_alias"],
-            "requested_model": bounded(&requested, is_recognized),
+            "requested_model": bounded_requested_model_label(&requested, is_recognized),
             "status_code": status,
             "exception_status": status,
             "exception_class": exception_class(information),
@@ -399,7 +399,7 @@ type Recognized = Box<dyn Fn(&str) -> bool + Send + Sync>;
 /// `_bounded_requested_model_label`: a model the router recognizes, by a model group, an alias,
 /// a routing group, a deployment id or a wildcard route, or a team's public name for a model, is
 /// kept, and any other the client named is counted as `other`.
-fn bounded(requested: &Value, is_recognized: &Recognized) -> Value {
+fn bounded_requested_model_label(requested: &Value, is_recognized: &Recognized) -> Value {
     match requested {
         Value::Null => Value::Null,
         Value::String(name) if name.is_empty() || is_recognized(name) => requested.clone(),
@@ -506,11 +506,7 @@ impl Callback for Recording {
 /// scrape unless `require_auth_for_metrics_endpoint` is `false`. The app is mounted at
 /// `/metrics/`, so Starlette redirects `/metrics` there. Mounted in both modes when the config
 /// registers the logger, and `admit` decides whether this app answers a scrape.
-pub(crate) fn router(
-    metrics: Arc<Metrics>,
-    auth: Auth<NativeRows>,
-    config: &Config,
-) -> axum::Router {
+pub(crate) fn router(metrics: Arc<Metrics>, auth: Auth<RustRows>, config: &Config) -> axum::Router {
     let router = axum::Router::new()
         .route("/metrics", get(redirect_slashes::with_slash))
         .route("/metrics/", get(scrape))
@@ -524,7 +520,7 @@ pub(crate) fn router(
     };
     router.route_layer(axum::middleware::from_fn_with_state(
         scrape_auth,
-        authorized,
+        authorize_scrape,
     ))
 }
 
@@ -541,7 +537,7 @@ pub(crate) fn is_open(config: &Config) -> bool {
 /// caller's credential.
 #[derive(Clone)]
 struct ScrapeAuth {
-    auth: Auth<NativeRows>,
+    auth: Auth<RustRows>,
     allowlists: Arc<Allowlists>,
 }
 
@@ -550,13 +546,13 @@ struct ScrapeAuth {
 /// credential is read, as `pre_db_read_auth_checks` refuses it, on the path without its root
 /// path. A key that is no proxy admin is refused, as the proxy's route checks refuse it a route
 /// that is no LLM route.
-async fn authorized(
+async fn authorize_scrape(
     State(ScrapeAuth { auth, allowlists }): State<ScrapeAuth>,
     request: Request,
     next: Next,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    let listed = request_allowlist::checked(
+    let listed = request_allowlist::check_allowlists(
         &allowlists,
         parts.uri.path(),
         &parts.headers,
@@ -593,7 +589,7 @@ async fn scrape(State(metrics): State<Arc<Metrics>>, uri: Uri, headers: HeaderMa
     let is_gzip = is_gzip_accepted(&headers);
     let written = tokio::task::spawn_blocking(move || {
         let text = metrics.scrape(names).into_bytes();
-        if is_gzip { gzipped(&text) } else { Ok(text) }
+        if is_gzip { gzip_bytes(&text) } else { Ok(text) }
     })
     .await;
     let Ok(Ok(body)) = written else {
@@ -953,6 +949,6 @@ mod tests {
             format,
             args.into_iter().map(str::to_owned).collect(),
         );
-        assert_eq!(formatted(&line), expected);
+        assert_eq!(format_log_line(&line), expected);
     }
 }

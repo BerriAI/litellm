@@ -1062,7 +1062,7 @@ pub fn map_messages(
     map_known_runs(messages, known)
         .into_iter()
         .filter_map(|message| match message {
-            Recognized::Unrecognized(message) => raw(message).map(reparsed),
+            Recognized::Unrecognized(message) => raw(message).map(parse_message),
             known => Some(known),
         })
         .collect()
@@ -1083,7 +1083,7 @@ pub fn map_messages_rejecting_emptied(
     Ok(kept)
 }
 
-fn reparsed(message: Value) -> Recognized<Message> {
+fn parse_message(message: Value) -> Recognized<Message> {
     match Message::deserialize(&message) {
         Ok(parsed) => Recognized::Known(parsed),
         Err(_) => Recognized::Unrecognized(message),
@@ -1340,16 +1340,16 @@ pub fn strip_raw_advisor_blocks(message: Value) -> Option<Value> {
             .filter_map(|block| block.get("id").and_then(Value::as_str))
             .filter(|id| !id.is_empty())
             .collect();
-        let answers_advisor = |id: Option<&Value>| {
+        let matches_advisor = |id: Option<&Value>| {
             id.and_then(Value::as_str)
                 .is_some_and(|id| advisor_ids.contains(id))
         };
         let kept = blocks
             .iter()
             .filter(|block| {
-                let advisor_use = is_raw_advisor_use(block) && answers_advisor(block.get("id"));
+                let advisor_use = is_raw_advisor_use(block) && matches_advisor(block.get("id"));
                 let advisor_result = raw_block_type(block) == Some("advisor_tool_result")
-                    && answers_advisor(block.get("tool_use_id"));
+                    && matches_advisor(block.get("tool_use_id"));
                 !advisor_use && !advisor_result
             })
             .cloned()

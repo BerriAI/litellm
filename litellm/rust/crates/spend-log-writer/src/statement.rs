@@ -83,14 +83,14 @@ fn json_column(
                 },
             )
         })
-        .map(|value| retained(value, retention))
+        .map(|value| apply_retention(value, retention))
         .and_then(|value| json::dumps_compact(&value))
         .ok()
         .and_then(|text| JsonText::new(text).ok())
         .ok_or(RowError::InvalidJson(column))
 }
 
-fn retained(value: Value, retention: Option<&Retention>) -> Value {
+fn apply_retention(value: Value, retention: Option<&Retention>) -> Value {
     match (value, retention) {
         (Value::Dict(fields), Some(retention)) => Value::Dict(
             fields

@@ -101,7 +101,7 @@ impl Budgets {
         }
     }
 
-    async fn logged<T>(&self, future: impl Future<Output = T>) -> T {
+    async fn instrument<T>(&self, future: impl Future<Output = T>) -> T {
         match &self.logger {
             Some(logger) => logger.instrument(future).await,
             None => future.await,
@@ -109,7 +109,7 @@ impl Budgets {
     }
 
     pub async fn settle(&self, request: &Settle<'_>) -> Result<Settlement, EngineError> {
-        self.logged(engine::settle(&self.store, request, &Moment::now()))
+        self.instrument(engine::settle(&self.store, request, &Moment::now()))
             .await
     }
 
@@ -121,7 +121,7 @@ impl Budgets {
         step: &CounterStep,
         reservation: Option<&BudgetReservation>,
     ) -> CounterOutcome {
-        self.logged(charge::charge_counters(
+        self.instrument(charge::charge_counters(
             &self.store,
             host,
             request,
@@ -139,7 +139,7 @@ impl Budgets {
         let plan = Plan::try_from(plan).map_err(|error| error.to_string())?;
         Ok(
             match self
-                .logged(engine::reserve(&self.store, &plan, observed))
+                .instrument(engine::reserve(&self.store, &plan, observed))
                 .await
             {
                 Ok(None) => Admission::Skipped,

@@ -51,7 +51,7 @@ impl RefusalWatch {
         })
     }
 
-    async fn refused(&self) -> io::Error {
+    async fn wait_for_refusal(&self) -> io::Error {
         loop {
             tokio::time::sleep(REFUSAL_CHECK_AFTER).await;
             if self.refuses().await {
@@ -90,7 +90,7 @@ impl FailFastPool {
         tokio::select! {
             biased;
             acquired = self.pool.acquire() => acquired,
-            refused = watch.refused() => Err(sqlx::Error::Io(refused)),
+            refused = watch.wait_for_refusal() => Err(sqlx::Error::Io(refused)),
         }
     }
 }
@@ -136,11 +136,11 @@ impl Side {
         let admission = self.breaker.admit(Instant::now()).ok()?;
         match self.pool.acquire().await {
             Ok(connection) => {
-                admission.succeeded();
+                admission.record_success();
                 Some(connection)
             }
             Err(_) => {
-                admission.failed(Failure::Hard, Instant::now());
+                admission.record_failure(Failure::Hard, Instant::now());
                 None
             }
         }
@@ -149,7 +149,7 @@ impl Side {
     async fn acquire(&self) -> Result<Connection, Error> {
         let result = self.pool.acquire().await;
         if result.is_err() {
-            self.breaker.failed(Failure::Hard, Instant::now());
+            self.breaker.record_failure(Failure::Hard, Instant::now());
         }
         Ok(result?)
     }
@@ -539,7 +539,7 @@ mod tests {
         let port = listener.local_addr()?.port();
         let watch = RefusalWatch::of(&local_endpoint(port)).ok_or("a TCP endpoint has a watch")?;
         let started = Instant::now();
-        let waiter = tokio::spawn(async move { watch.refused().await });
+        let waiter = tokio::spawn(async move { watch.wait_for_refusal().await });
 
         tokio::time::sleep(Duration::from_millis(300)).await;
         drop(listener);

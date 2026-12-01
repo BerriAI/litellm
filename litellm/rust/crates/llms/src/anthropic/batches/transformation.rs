@@ -347,17 +347,17 @@ mod tests {
         let error = ANTHROPIC_BATCHES_TRANSFORMATION
             .transform_create_batch_request()
             .unwrap_err();
-        assert!(!error.dispatched());
+        assert!(!error.may_have_reached_provider());
         assert_eq!(
-            error.declined().map(|decline| decline.reason),
+            error.as_declined().map(|decline| decline.reason),
             Some("Anthropic message batch creation")
         );
         let response: AnthropicMessageBatch = serde_json::from_value(json!({})).unwrap();
         let error = ANTHROPIC_BATCHES_TRANSFORMATION
             .transform_create_batch_response(response, 0)
             .unwrap_err();
-        assert!(error.dispatched());
+        assert!(error.may_have_reached_provider());
         assert!(error.is_response());
-        assert!(error.declined().is_none());
+        assert!(error.as_declined().is_none());
     }
 }

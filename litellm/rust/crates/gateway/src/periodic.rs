@@ -64,7 +64,7 @@ impl PeriodicJob {
 
 /// `proxy_batch_write_at`, which `general_settings.proxy_batch_write_at` sets over
 /// `PROXY_BATCH_WRITE_AT`. Python reads both once at startup, so a reloaded config keeps the
-/// interval boot read. A configured value that is not [`schedulable`] refuses native, so it
+/// interval boot read. A configured value that is not [`schedulable`] refuses Rust, so it
 /// falls back here.
 pub(crate) fn batch_write_at(settings: &GeneralSettings, environment: &Environment) -> Duration {
     settings

@@ -191,7 +191,11 @@ fn fit_budget_to_python_number(
 }
 
 fn known_thinking(request: &MessagesRequest) -> Option<&ThinkingConfig> {
-    request.params.thinking.as_ref().and_then(Recognized::known)
+    request
+        .params
+        .thinking
+        .as_ref()
+        .and_then(Recognized::as_known)
 }
 
 fn known_effort(request: &MessagesRequest) -> Option<&Recognized<EffortLevel>> {
@@ -199,7 +203,7 @@ fn known_effort(request: &MessagesRequest) -> Option<&Recognized<EffortLevel>> {
         .params
         .output_config
         .as_ref()
-        .and_then(Recognized::known)
+        .and_then(Recognized::as_known)
         .and_then(|config| config.effort.as_ref())
         .filter(|effort| !matches!(effort, Recognized::Unrecognized(Value::Null)))
 }
@@ -372,13 +376,13 @@ fn numeric_budget_tokens(budget: &Recognized<u64>) -> Option<i64> {
         Value::Number(number) => number
             .as_i64()
             .or_else(|| number.as_f64().map(|float| float.trunc() as i64)),
-        Value::String(text) => python_int(text),
+        Value::String(text) => saturating_int(text),
         Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
     }
 }
 
 /// Python's `int(str)`, saturating at the `i64` bounds.
-fn python_int(text: &str) -> Option<i64> {
+fn saturating_int(text: &str) -> Option<i64> {
     let value = number::int(text)?;
     Some(i64::try_from(&value).unwrap_or(if value < BigInt::from(0) {
         i64::MIN

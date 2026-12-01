@@ -136,7 +136,7 @@ impl TeamMembershipRepository {
     ) -> Result<Option<TeamMembership>, litellm_db::Error> {
         self.database
             .run(FIND_TEAM_MEMBERSHIP, || async {
-                let mut session = self.database.session(side).await?;
+                let mut session = self.database.open_session(side).await?;
                 queries::find_team_membership(session.executor(), user_id, team_id).await
             })
             .await
