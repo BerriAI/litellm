@@ -660,6 +660,7 @@ async fn utc_pools(env: &Env) -> PgPools {
             admin: 2,
             jobs: 4,
             analytics: 2,
+            logging: 1,
         },
         acquire_timeout: Duration::from_secs(10),
         analytics_statement_timeout: Duration::from_secs(30),

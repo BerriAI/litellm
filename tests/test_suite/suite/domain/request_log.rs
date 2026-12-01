@@ -5,6 +5,7 @@ use litellm_domain::admin::settings::BodyMode;
 use litellm_domain::ids::{OrgId, RequestId, TeamId};
 use litellm_domain::request_log::redaction::{BodyRedactor, redact_error_message};
 use litellm_domain::request_log::retention::{check_patterns, stricter_mode};
+use litellm_domain::request_log::PatternLimits;
 use litellm_domain::request_log::{
     AuthFailureDetailLimiter, BodyDecision, ClientKind, GuardrailEffect, Outcome, OutcomeInput,
     RequestLogRecord, RetentionPolicy, RollupKey, RouteFamily, SampleDecision, Stage, Surface,
@@ -196,25 +197,25 @@ fn tighten_never_loosens() {
 #[test]
 fn retention_validation_bounds() {
     let mut p = RetentionPolicy::default();
-    assert!(p.validate(30).is_ok());
+    assert!(p.validate(30, &PatternLimits::default()).is_ok());
     p.body_retention_days = 0;
-    assert!(p.validate(30).is_err());
+    assert!(p.validate(30, &PatternLimits::default()).is_err());
     p.body_retention_days = 31;
-    assert!(p.validate(30).is_err());
+    assert!(p.validate(30, &PatternLimits::default()).is_err());
     p.body_retention_days = 30;
-    assert!(p.validate(30).is_ok());
+    assert!(p.validate(30, &PatternLimits::default()).is_ok());
 }
 
 #[test]
 fn extra_patterns_over_count_length_or_compile_size_are_rejected() {
-    assert!(check_patterns(&vec!["a".to_owned(); 20]).is_ok());
-    assert!(check_patterns(&vec!["a".to_owned(); 21]).is_err());
-    assert!(check_patterns(&["a".repeat(257)]).is_err());
-    assert!(check_patterns(&["(".to_owned()]).is_err());
-    assert!(check_patterns(&["(a{1000}){1000}".to_owned()]).is_err(), "over the compile size limit");
+    assert!(check_patterns(&vec!["a".to_owned(); 50], &PatternLimits::default()).is_ok());
+    assert!(check_patterns(&vec!["a".to_owned(); 51], &PatternLimits::default()).is_err());
+    assert!(check_patterns(&["a".repeat(501)], &PatternLimits::default()).is_err());
+    assert!(check_patterns(&["(".to_owned()], &PatternLimits::default()).is_err());
+    assert!(check_patterns(&["(a{1000}){1000}".to_owned()], &PatternLimits::default()).is_err(), "over the compile size limit");
     let mut p = RetentionPolicy::default();
     p.redaction.extra_patterns = vec!["(a{1000}){1000}".to_owned()];
-    assert!(p.validate(30).is_err());
+    assert!(p.validate(30, &PatternLimits::default()).is_err());
 }
 
 #[test]

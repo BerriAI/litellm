@@ -186,12 +186,17 @@ impl RequestLogMaintenance for PgRequestLogMaintenance {
         let step = sqlx::query!(
             r#"WITH hit AS (
                  SELECT started_at, request_id FROM request_logs
-                  WHERE (($1::uuid IS NOT NULL AND user_id = $1) OR ($2::uuid IS NOT NULL AND end_user_id = $2))
+                  WHERE (($1::uuid IS NOT NULL AND (user_id = $1
+                          OR key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $1)))
+                         OR ($2::uuid IS NOT NULL AND end_user_id = $2))
                     AND ($3::uuid IS NULL OR org_id = $3)
                   LIMIT $4),
                upd AS (
                  UPDATE request_logs r
                     SET user_id = NULL, end_user_id = NULL, client_ip = NULL, user_agent = NULL,
+                        session_id = NULL, trace_id = NULL, tags = NULL, error_message = NULL,
+                        key_id = CASE WHEN r.key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $1)
+                                      THEN NULL ELSE r.key_id END,
                         body_stored = false
                    FROM hit WHERE r.started_at = hit.started_at AND r.request_id = hit.request_id
                  RETURNING r.started_at, r.request_id),
@@ -230,6 +235,7 @@ impl RequestLogMaintenance for PgRequestLogMaintenance {
     ) -> Result<(), JobError> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         fence(&mut tx, lease).await?;
+        scrub_rollups(&mut tx, work).await.map_err(db)?;
         let rows = sqlx::query_scalar!(
             r#"UPDATE request_log_erasures SET state = 'done', finished_at = now() WHERE id = $1
                RETURNING rows_done"#,
@@ -254,4 +260,67 @@ impl RequestLogMaintenance for PgRequestLogMaintenance {
         .map_err(db)?;
         tx.commit().await.map_err(db)
     }
+}
+
+/// Removes the subject from `request_rollups` (`tool_call_rollups` has no user dimension): the
+/// rows that carry the user, the end user or a key the user owns are moved to the same key without
+/// that dimension, their counts added to the row already there (design §8.26.2: the rollup is
+/// exact, so the counts stay and only the identity goes). Limited to the requested organization.
+async fn scrub_rollups(
+    conn: &mut sqlx::PgConnection,
+    work: &ErasureWork,
+) -> Result<(), sqlx::Error> {
+    let (user, end_user): (Option<Uuid>, Option<Uuid>) = match work.subject {
+        ErasureSubject::User(u) => (Some(to_uuid(u)), None),
+        ErasureSubject::EndUser(e) => (None, Some(to_uuid(e))),
+    };
+    sqlx::query!(
+        r#"WITH moved AS (
+             DELETE FROM request_rollups
+              WHERE ($3::uuid IS NULL OR org_id = $3)
+                AND (($1::uuid IS NOT NULL AND (user_id = $1
+                        OR key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $1)))
+                     OR ($2::uuid IS NOT NULL AND end_user_id = $2))
+              RETURNING *),
+           renamed AS (
+             SELECT day, org_id, team_id, project_id,
+                    CASE WHEN key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $1) THEN NULL ELSE key_id END AS key_id,
+                    CASE WHEN user_id = $1 THEN NULL ELSE user_id END AS user_id,
+                    CASE WHEN end_user_id = $2 THEN NULL ELSE end_user_id END AS end_user_id,
+                    agent_id, served_group_id, provider, deployment_id, route_family, http_status, cache_hit,
+                    client_kind, requests, errors, sampled_logs, duration_ms_sum, ttft_ms_sum, ttft_count,
+                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+               FROM moved)
+           INSERT INTO request_rollups (day, org_id, team_id, project_id, key_id, user_id, end_user_id, agent_id,
+                 served_group_id, provider, deployment_id, route_family, http_status, cache_hit, client_kind,
+                 requests, errors, sampled_logs, duration_ms_sum, ttft_ms_sum, ttft_count, input_tokens,
+                 output_tokens, cache_read_tokens, cache_write_tokens)
+           SELECT day, org_id, team_id, project_id, key_id, user_id, end_user_id, agent_id, served_group_id,
+                  provider, deployment_id, route_family, http_status, cache_hit, client_kind,
+                  sum(requests)::bigint, sum(errors)::bigint, sum(sampled_logs)::bigint,
+                  sum(duration_ms_sum)::bigint, sum(ttft_ms_sum)::bigint, sum(ttft_count)::bigint,
+                  sum(input_tokens)::bigint, sum(output_tokens)::bigint, sum(cache_read_tokens)::bigint,
+                  sum(cache_write_tokens)::bigint
+             FROM renamed
+            GROUP BY day, org_id, team_id, project_id, key_id, user_id, end_user_id, agent_id, served_group_id,
+                     provider, deployment_id, route_family, http_status, cache_hit, client_kind
+           ON CONFLICT (day, org_id, team_id, project_id, key_id, user_id, end_user_id, agent_id, served_group_id,
+                        provider, deployment_id, route_family, http_status, cache_hit, client_kind)
+           DO UPDATE SET requests = request_rollups.requests + EXCLUDED.requests,
+                         errors = request_rollups.errors + EXCLUDED.errors,
+                         sampled_logs = request_rollups.sampled_logs + EXCLUDED.sampled_logs,
+                         duration_ms_sum = request_rollups.duration_ms_sum + EXCLUDED.duration_ms_sum,
+                         ttft_ms_sum = request_rollups.ttft_ms_sum + EXCLUDED.ttft_ms_sum,
+                         ttft_count = request_rollups.ttft_count + EXCLUDED.ttft_count,
+                         input_tokens = request_rollups.input_tokens + EXCLUDED.input_tokens,
+                         output_tokens = request_rollups.output_tokens + EXCLUDED.output_tokens,
+                         cache_read_tokens = request_rollups.cache_read_tokens + EXCLUDED.cache_read_tokens,
+                         cache_write_tokens = request_rollups.cache_write_tokens + EXCLUDED.cache_write_tokens"#,
+        user,
+        end_user,
+        work.org.map(|o| to_uuid(o.ulid()))
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }

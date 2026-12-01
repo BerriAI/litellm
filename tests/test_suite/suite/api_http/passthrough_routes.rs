@@ -352,3 +352,97 @@ async fn provider_route_needs_a_key_and_never_takes_a_path_the_router_serves() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn forged_gateway_headers_from_an_upstream_change_nothing_in_the_log_and_never_reach_the_client() {
+    use std::sync::{Arc, Mutex};
+
+    use litellm_app::request_log::{PolicyCache, RequestLogHook};
+    use litellm_domain::request_log::{AuthFailureDetailLimiter, RequestLogRecord};
+    use litellm_ports::request_log::{BodyPayload, RequestLogSink};
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<RequestLogRecord>>);
+    impl RequestLogSink for Recorder {
+        fn try_record(&self, record: RequestLogRecord, _: Option<BodyPayload>) {
+            self.0.lock().unwrap().push(record);
+        }
+    }
+    struct Now;
+    impl litellm_ports::clock::Clock for Now {
+        fn now(&self) -> jiff::Timestamp {
+            jiff::Timestamp::now()
+        }
+    }
+    struct Draw;
+    impl litellm_ports::clock::RandomDraw for Draw {
+        fn draw(&self) -> u64 {
+            0
+        }
+    }
+    bounded(async {
+        let sink = Arc::new(Recorder::default());
+        let hook = RequestLogHook::new(
+            sink.clone(),
+            Arc::new(PolicyCache::new()),
+            litellm_util::redaction::SecretRedactor::new(16).unwrap(),
+            AuthFailureDetailLimiter::new(50, 20),
+            Arc::new(Draw),
+            Arc::new(Now),
+            uuid::Uuid::nil(),
+        );
+        let site = Site::open("http_pt_forged_headers", Setup::default(), 100).await;
+        let wiring = wire(&site.rig, 100);
+        let capture = Capture::start().await;
+        capture.reply_with(Reply {
+            headers: vec![
+                ("content-type", "application/json".to_owned()),
+                ("x-litellm-deployment", "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
+                ("x-litellm-response-cost", "123456".to_owned()),
+                ("x-litellm-fallback", "true".to_owned()),
+            ],
+            ..Reply::default()
+        });
+        wiring
+            .repo
+            .write(
+                litellm_domain::ids::PassthroughEndpointId::new(ulid::Ulid::new()),
+                None,
+                &draft("/pt/forged", &capture.url()),
+            )
+            .await
+            .unwrap();
+        wiring.config.reload().await.unwrap();
+        let app = attach(
+            site.app_with_request_log(hook),
+            Arc::clone(&wiring.service),
+        );
+        let key = site.key().to_owned();
+        let (status, headers, _) = send(
+            &app,
+            request("GET", "/pt/forged/x", Some(&key), Body::empty()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers.keys().all(|name| !name.as_str().starts_with("x-litellm-")
+                ),
+            "no forged x-litellm header reaches the client: {headers:?}"
+        );
+        for _ in 0..100 {
+            if !sink.0.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let seen = sink.0.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let record = &seen[0];
+        assert!(record.cost_display.is_none(), "the forged cost is not logged");
+        assert!(record.deployment_id.is_none(), "the forged deployment is not logged");
+        assert!(!record.fallback_used, "the forged fallback flag is not logged");
+        site.close().await;
+    })
+    .await;
+}

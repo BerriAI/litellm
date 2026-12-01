@@ -139,7 +139,7 @@ fn routing_request_logging_and_websearch_shapes_refuse_unknown_keys_and_bad_boun
         (defaults.body_retention_days, defaults.max_body_bytes),
         (7, 65_536)
     );
-    assert!(defaults.validate(30).is_ok());
+    assert!(defaults.validate(30, &Default::default()).is_ok());
     assert!(
         serde_json::from_value::<RequestLoggingSettings>(json!({"body_mode": "everything"}))
             .is_err()
@@ -148,7 +148,7 @@ fn routing_request_logging_and_websearch_shapes_refuse_unknown_keys_and_bad_boun
     let with = |f: fn(&mut RequestLoggingSettings)| {
         let mut s = RequestLoggingSettings::default();
         f(&mut s);
-        s.validate(30)
+        s.validate(30, &Default::default())
     };
     assert!(with(|s| s.body_retention_days = 0).is_err());
     assert!(with(|s| s.body_retention_days = 31).is_err());

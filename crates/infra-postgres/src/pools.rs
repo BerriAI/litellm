@@ -24,6 +24,8 @@ pub struct PoolSizes {
     pub admin: u32,
     pub jobs: u32,
     pub analytics: u32,
+    /// The request log writer's pool (`postgres.pools.logging`, design §8.26.3).
+    pub logging: u32,
 }
 
 impl Default for PoolSizes {
@@ -34,14 +36,10 @@ impl Default for PoolSizes {
             admin: 8,
             jobs: 4,
             analytics: 4,
+            logging: 4,
         }
     }
 }
-
-/// Connections of the request log writer pool (`postgres.pools.logging`, design §8.26.3); the writer
-/// has its own pool so a saturated admission pool never delays it and it never takes a connection
-/// from admission. The size is not yet a configuration key (recorded in the ledger).
-pub const LOGGING_POOL_SIZE: u32 = 4;
 
 /// Connection settings shared by all pools.
 #[derive(Debug, Clone)]
@@ -110,7 +108,7 @@ impl PgPools {
             admin: open(&primary, cfg.sizes.admin).await?,
             jobs: open(&primary, cfg.sizes.jobs).await?,
             analytics: open(&analytics_opts, cfg.sizes.analytics).await?,
-            logging: open(&primary, LOGGING_POOL_SIZE).await?,
+            logging: open(&primary, cfg.sizes.logging).await?,
         })
     }
 

@@ -166,6 +166,7 @@ pub fn test_pool_sizes() -> PoolSizes {
         admin: 1,
         jobs: 1,
         analytics: 1,
+        logging: 1,
     }
 }
 

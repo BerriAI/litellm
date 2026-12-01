@@ -11,10 +11,24 @@ use crate::admin::settings::RequestLoggingSettings;
 /// The policy of one request log; the single definition is the `request-logging` settings shape.
 pub type RetentionPolicy = RequestLoggingSettings;
 
-/// Most extra redaction patterns a policy may carry.
-pub const MAX_EXTRA_PATTERNS: usize = 20;
-/// Longest extra pattern, in bytes.
-pub const MAX_PATTERN_BYTES: usize = 256;
+/// How many extra redaction patterns a policy may carry and how long each may be. The design
+/// (§8.26.4) names the patterns but sets no limit; the defaults are the ones of the settings shape
+/// (50 patterns of 500 characters) and `[request_log]` overrides them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PatternLimits {
+    pub max_patterns: usize,
+    pub max_pattern_chars: usize,
+}
+
+impl Default for PatternLimits {
+    fn default() -> PatternLimits {
+        PatternLimits {
+            max_patterns: 50,
+            max_pattern_chars: 500,
+        }
+    }
+}
+
 /// Compiled size limit of one pattern.
 const PATTERN_SIZE_LIMIT: usize = 64 * 1024;
 const PATTERN_NEST_LIMIT: u32 = 20;
@@ -43,9 +57,6 @@ pub fn stricter_mode(a: BodyMode, b: BodyMode) -> BodyMode {
 /// Compiles an extra pattern under the size and nesting limits; the `regex` engine runs in linear
 /// time, so no accepted pattern can backtrack.
 pub fn compile_pattern(pattern: &str) -> Result<regex::Regex, RetentionError> {
-    if pattern.is_empty() || pattern.len() > MAX_PATTERN_BYTES {
-        return Err(RetentionError::Pattern("a pattern is 1 to 256 bytes"));
-    }
     RegexBuilder::new(pattern)
         .size_limit(PATTERN_SIZE_LIMIT)
         .nest_limit(PATTERN_NEST_LIMIT)
@@ -54,11 +65,19 @@ pub fn compile_pattern(pattern: &str) -> Result<regex::Regex, RetentionError> {
 }
 
 /// Checks the extra patterns of a policy: count, length and compilation.
-pub fn check_patterns(patterns: &[String]) -> Result<(), RetentionError> {
-    if patterns.len() > MAX_EXTRA_PATTERNS {
-        return Err(RetentionError::Pattern("at most 20 patterns"));
+pub fn check_patterns(
+    patterns: &[String],
+    limits: &PatternLimits,
+) -> Result<(), RetentionError> {
+    if patterns.len() > limits.max_patterns {
+        return Err(RetentionError::Pattern("too many patterns"));
     }
-    patterns.iter().try_for_each(|p| compile_pattern(p).map(|_| ()))
+    patterns.iter().try_for_each(|p| {
+        if p.is_empty() || p.chars().count() > limits.max_pattern_chars {
+            return Err(RetentionError::Pattern("a pattern is too short or too long"));
+        }
+        compile_pattern(p).map(|_| ())
+    })
 }
 
 impl RequestLoggingSettings {

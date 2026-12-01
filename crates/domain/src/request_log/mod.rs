@@ -16,6 +16,6 @@ pub use redaction::{
     BodyDecision, BodyRedactor, GuardrailEffect, body_decision, redact_error_message,
     stored_headers, truncate_body,
 };
-pub use retention::{RetentionError, RetentionPolicy};
+pub use retention::{PatternLimits, RetentionError, RetentionPolicy};
 pub use rollup::{Drained, RollupAccumulator, RollupCounts, ToolCounts, ToolRollupKey};
 pub use sampling::{AuthFailureDetailLimiter, SampleDecision, decide_sample};

@@ -1372,6 +1372,11 @@ pub(crate) fn success<E: CallEndpoint>(
             protocol,
         );
     };
+    let facts = litellm_app::request_log::ResponseFacts {
+        deployment: response.headers.deployment,
+        fallback: response.headers.fallback,
+        cost: response.headers.response_cost,
+    };
     let mut headers = gateway_headers(&response.headers);
     let body = match response.body {
         ResponseBody::Complete(complete) => match E::raw_body(&complete) {
@@ -1409,6 +1414,7 @@ pub(crate) fn success<E: CallEndpoint>(
     let mut out = Response::new(body);
     *out.status_mut() = status;
     *out.headers_mut() = headers;
+    out.extensions_mut().insert(facts);
     out
 }
 
