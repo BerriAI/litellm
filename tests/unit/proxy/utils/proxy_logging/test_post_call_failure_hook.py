@@ -1270,6 +1270,7 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
             id="independent-evaluator-with-same-name",
         ),
         pytest.param(False, None, "clear", [("local-block", 2, 2)], id="clear-verdicts"),
+        pytest.param(False, None, "opaque-response", [("local-block", 2, 2)], id="opaque-verdict-response"),
     ],
 )
 async def test_failure_callback_preserves_monitor_blocks(
@@ -1331,6 +1332,10 @@ async def test_failure_callback_preserves_monitor_blocks(
             if enable_error_logs:
                 proxy_server.general_settings["disable_error_logs"] = False
 
+    class OpaqueResponseDetail:
+        def __deepcopy__(self, memo):
+            raise RuntimeError("response detail cannot be copied")
+
     monkeypatch.setattr(proxy_server, "general_settings", {"disable_error_logs": True, "use_spend_logs_ledger": False})
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
     prisma = MagicMock()
@@ -1359,6 +1364,7 @@ async def test_failure_callback_preserves_monitor_blocks(
             guardrail_json_response={
                 "source": "guardrail",
                 **({"detail": "second verdict"} if callback == "reverse-annotated-verdicts" and index else {}),
+                **({"detail": OpaqueResponseDetail()} if callback == "opaque-response" else {}),
             },
             request_data=request,
             guardrail_status="success"

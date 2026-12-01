@@ -592,6 +592,14 @@ def spend_log_guardrail_actions(payload: Mapping[str, object]) -> tuple[tuple[st
     return _guardrail_metric_actions(_parse_guardrail_info_from_payload(payload))
 
 
+def _snapshot_guardrail_response(response: object) -> object:
+    try:
+        return deepcopy(response)
+    except Exception:
+        # Opaque response details can still be matched by evaluation identity.
+        return object()
+
+
 def guardrail_metric_snapshots(
     entries: Sequence[Mapping[str, object]],
 ) -> tuple[GuardrailMetricSnapshot, ...]:
@@ -606,7 +614,7 @@ def guardrail_metric_snapshots(
                 entry.get("start_time"),
                 entry.get("end_time"),
             ),
-            deepcopy(entry.get("guardrail_response")),
+            _snapshot_guardrail_response(entry.get("guardrail_response")),
         )
         for entry, guardrail_id, action, _ in _guardrail_evaluations(entries)
         if action != "not_run"

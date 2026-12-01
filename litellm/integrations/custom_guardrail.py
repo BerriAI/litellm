@@ -147,7 +147,7 @@ class GuardrailEvaluationMatches:
         return False
 
     def _assign_path(self, original: int, visited: Mapping[int, int]) -> None:
-        available: int | None = original
+        available: int | None = original  # rebind-ok: walk the alternating path back to its start
         while available is not None:
             evaluation: Final = visited[available]
             previous: Final = self._originals.get(evaluation)

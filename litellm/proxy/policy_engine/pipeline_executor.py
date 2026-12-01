@@ -847,9 +847,7 @@ def merge_guardrail_evaluation_copies(
     allow_response_annotation: bool = False,
 ) -> tuple[StandardLoggingGuardrailInformation, ...]:
     unmatched: Final = dict(enumerate(original))
-    remaining: Final[
-        list[StandardLoggingGuardrailInformation]
-    ] = []  # mutable-ok: collect entries without identity matches
+    remaining: Final[list[StandardLoggingGuardrailInformation]] = []  # mutable-ok: collect unmatched entries
     for entry in copy:
         identity = guardrail_evaluation_identity(entry)
         index = next(
