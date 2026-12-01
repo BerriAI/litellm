@@ -74,6 +74,7 @@ litellm-infra-providers-anthropic.workspace = true
 litellm-infra-providers-compat.workspace = true
 litellm-infra-providers-google.workspace = true
 litellm-infra-providers-native.workspace = true
+litellm-infra-providers-agents.workspace = true
 litellm-infra-providers-aws.workspace = true
 litellm-infra-providers-openai.workspace = true
 litellm-infra-providers-azure-ai.workspace = true

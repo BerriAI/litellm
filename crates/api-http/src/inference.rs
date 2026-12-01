@@ -21,7 +21,9 @@ use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
 use bytes::BytesMut;
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use litellm_app::agents::{AGENT_MODEL_PREFIX, AgentCalls, AgentChatRequest, AgentChatResponse};
 use litellm_app::auth::{AuthError, Principal};
 use litellm_app::error::AppError;
 use litellm_app::guardrails::resolver::policy_header_values;
@@ -41,6 +43,7 @@ use litellm_domain::identity::network::{
 };
 use litellm_domain::ids::RequestId;
 use litellm_domain::usage::event::TraceRef;
+use litellm_protocol::chat;
 use litellm_protocol::utils::{CountMethod, TokenCounterResponse};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
@@ -63,6 +66,7 @@ const X_REQUEST_ID: &str = "x-request-id";
 const TRACEPARENT: &str = "traceparent";
 const TRACESTATE: &str = "tracestate";
 const EVENT_LOGGING_PATH: &str = "/api/event_logging/batch";
+const CHAT_PATH: &str = "/v1/chat/completions";
 const MODELS_PATH: &str = "/v1/models";
 const MODEL_PATH: &str = "/v1/models/{id}";
 const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
@@ -86,6 +90,27 @@ pub trait AuthHeaderNames: Send + Sync {
     fn identity(&self) -> Vec<String>;
 
     fn webhook(&self) -> Vec<String>;
+}
+
+/// The agent path a chat request reaches when its `model` is `a2a/<agent>`: the lookup,
+/// authorization, admission and settlement of a call to a registered agent. Without one, such a
+/// model is looked up as a model group and is not found.
+pub trait AgentChatEntry: Send + Sync {
+    fn chat<'a>(
+        &'a self,
+        principal: &'a Principal,
+        request: AgentChatRequest,
+    ) -> BoxFuture<'a, Result<AgentChatResponse, AppError>>;
+}
+
+impl<S: AgentCalls> AgentChatEntry for S {
+    fn chat<'a>(
+        &'a self,
+        principal: &'a Principal,
+        request: AgentChatRequest,
+    ) -> BoxFuture<'a, Result<AgentChatResponse, AppError>> {
+        Box::pin(AgentCalls::chat(self, principal, request))
+    }
 }
 
 /// What the HTTP edge needs besides the pipeline's services.
@@ -114,6 +139,8 @@ pub struct Edge {
     pub shutdown: CancellationToken,
     /// The WebSocket routes and realtime helpers (§8.18.3).
     pub realtime: RealtimeEdge,
+    /// Where a chat request for `a2a/<agent>` goes; `None` serves no agent on this route.
+    pub agents: Option<Arc<dyn AgentChatEntry>>,
 }
 
 pub(crate) struct Http<A: ApiAuthentication> {
@@ -175,8 +202,8 @@ pub fn router<A: ApiAuthentication + 'static>(
     });
     Router::new()
         .route(
-            "/v1/chat/completions",
-            call_route::<ChatEndpoint, A>(ErrorProtocol::OpenAi, "/v1/chat/completions"),
+            CHAT_PATH,
+            call_route::<ChatEndpoint, A>(ErrorProtocol::OpenAi, CHAT_PATH),
         )
         .route(
             "/v1/completions",
@@ -793,6 +820,54 @@ pub(crate) async fn detached<T: Send + 'static>(
         .map_err(|_| AppError::Internal("the call task failed"))
 }
 
+/// Whether `body` is a chat completion request whose model names an agent (`a2a/<agent>`). Only
+/// the chat endpoint carries one; any other endpoint looks the name up as a model group.
+fn chat_for_agent<E: CallEndpoint>(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Named {
+        model: Option<String>,
+    }
+    std::any::TypeId::of::<E>() == std::any::TypeId::of::<ChatEndpoint>()
+        && serde_json::from_slice::<Named>(body)
+            .ok()
+            .and_then(|named| named.model)
+            .is_some_and(|model| model.starts_with(AGENT_MODEL_PREFIX))
+}
+
+/// The chat for an agent, run to its end on the instance's task tracker like any call.
+async fn chat_agent<A: ApiAuthentication + 'static>(
+    http: &Arc<Http<A>>,
+    agents: &Arc<dyn AgentChatEntry>,
+    parts: &Parts,
+    inbound: Inbound,
+) -> Result<AgentChatResponse, AppError> {
+    // The call is a call to an agent, so it is admitted as one: the key's route allowlist, the
+    // admin-only routes and the harness rule are judged against the A2A route again, exactly as the
+    // `/a2a` routes do, and a refusal is the same refusal.
+    let ctx = http.context(parts, crate::a2a::ROUTE)?;
+    let principal = http
+        .svc
+        .auth
+        .authenticate_inference(inbound.creds.as_ref(), &ctx)
+        .await?;
+    let request = serde_json::from_slice::<chat::Request>(&inbound.body).map_err(|_| {
+        AppError::InvalidRequest {
+            reason: "the body is not a chat completion request".to_owned(),
+        }
+    })?;
+    let request = AgentChatRequest {
+        request,
+        headers: inbound.headers,
+        request_id: inbound.request_id,
+        cancel: inbound.cancel,
+    };
+    let agents = Arc::clone(agents);
+    detached(&http.svc.tasks, async move {
+        agents.chat(&principal, request).await
+    })
+    .await?
+}
+
 async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
     http: &Arc<Http<A>>,
     entry: Arc<Entry>,
@@ -801,6 +876,7 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
     parts: &Parts,
     body: Body,
 ) -> Response {
+    let bound = path_model.is_some();
     let Arrival {
         inbound,
         in_flight,
@@ -809,6 +885,20 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
         Ok(arrival) => arrival,
         Err(error) => return fail(&error, route.protocol),
     };
+    if let Some(agents) = http
+        .edge
+        .agents
+        .as_ref()
+        .filter(|_| route.pattern == CHAT_PATH && !bound && chat_for_agent::<E>(&inbound.body))
+    {
+        let finished = chat_agent(http, agents, parts, inbound).await;
+        drop(client_gone.disarm());
+        drop(in_flight);
+        return match finished {
+            Ok(response) => crate::a2a::rpc::render_chat(response),
+            Err(error) => fail(&error, route.protocol),
+        };
+    }
     let pipeline = CallPipeline::<E, A>::new(Arc::clone(&http.svc));
     let drain = Arc::clone(&http.edge.drain);
     let finished = detached(&http.svc.tasks, async move {

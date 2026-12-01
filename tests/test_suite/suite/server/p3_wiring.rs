@@ -41,7 +41,8 @@ const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
 const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
 pub(crate) const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
-const NATIVE_PROVIDERS: [&str; 22] = [
+const NATIVE_PROVIDERS: [&str; 23] = [
+    "a2a",
     "ollama",
     "anthropic",
     "openai",

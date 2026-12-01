@@ -551,8 +551,13 @@ fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target)
         }
         Role::TeamAdmin => team_admin_allows(action),
         Role::ProjectAdmin => project_admin_allows(action),
+        // A prompt belongs to an organization, not to a user: a member's read of one is bounded by
+        // the target's team (the caller builds it from the team's own organization), never by an
+        // owner. Every other member action stays on the member's own objects.
         Role::Member => {
-            matches!((me, target.owner_user), (Some(a), Some(b)) if a == b) && member_allows(action)
+            (matches!((me, target.owner_user), (Some(a), Some(b)) if a == b)
+                || matches!(action, Action::Read(AdminResource::Prompts)))
+                && member_allows(action)
         }
         Role::Viewer => viewer_allows(action),
     }
@@ -834,7 +839,10 @@ fn project_admin_allows(action: &Action) -> bool {
 
 fn member_allows(action: &Action) -> bool {
     match action {
-        Action::Read(r) => matches!(r, AdminResource::Keys | AdminResource::Spend),
+        Action::Read(r) => matches!(
+            r,
+            AdminResource::Keys | AdminResource::Spend | AdminResource::Prompts
+        ),
         Action::Write(r) => matches!(r, AdminResource::Keys),
         // Only on the member's own keys (`role_allows` checks the owner): the owner claims (D27-a).
         Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
@@ -869,6 +877,8 @@ fn viewer_allows(action: &Action) -> bool {
                 | AdminResource::Keys
                 | AdminResource::Spend
                 | AdminResource::Limits
+                // Metadata only: the use case withholds the template from a viewer.
+                | AdminResource::Prompts
         ),
         Action::Inference
         | Action::Mcp
