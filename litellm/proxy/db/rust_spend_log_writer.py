@@ -101,6 +101,7 @@ async def flush_in_rust(
     """Write one pass from the Rust queue, park a failed pass in Redis when the buffer is on, and run the
     guardrail usage rollup on the written logs."""
     from litellm.proxy.guardrails.usage_tracking import (
+        pending_guardrail_metrics_count,
         process_spend_logs_guardrail_usage,
         retry_pending_guardrail_usage,
     )
@@ -122,7 +123,7 @@ async def flush_in_rust(
     try:
         if written:
             await process_spend_logs_guardrail_usage(prisma_client=prisma_client, logs_to_process=written)
-        elif taken:
+        elif taken or pending_guardrail_metrics_count():
             await retry_pending_guardrail_usage(prisma_client)
     except Exception as guardrail_tracking_err:  # noqa: BLE001  # the rollup never fails the spend log job
         verbose_proxy_logger.warning(

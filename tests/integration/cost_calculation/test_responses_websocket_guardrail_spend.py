@@ -8,6 +8,7 @@ import json
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final
 
@@ -15,7 +16,7 @@ import pytest
 import websockets
 import yaml
 from integration._support.client import Gateway, eventually, gateway_from_environment
-from integration._support.database import read_rows
+from integration._support.database import read_rows, scratch_database
 from integration._support.process import graceful_stop_seconds, owned_proxy
 from integration._support.responses_ws_peer import PROVIDER_MODEL, USAGE, create, responses_peer, turn
 from integration._support.tls import write_self_signed_cert
@@ -57,9 +58,21 @@ class _Rig:
     cert: tuple[Path, Path]
 
 
-def _config(directory: Path) -> Path:
+def _config(directory: Path, *, peer_url: str | None = None) -> Path:
     (directory / "turn_guardrail.py").write_text(_GUARDRAIL_MODULE)
     configuration: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    if peer_url is not None:
+        configuration["general_settings"]["disable_error_logs"] = True
+        configuration["model_list"] = [
+            {
+                "model_name": PROVIDER_MODEL,
+                "litellm_params": {
+                    "model": f"openai/{PROVIDER_MODEL}",
+                    "api_base": peer_url,
+                    "api_key": "synthetic-responses-key",
+                },
+            }
+        ]
     configuration["guardrails"] = [
         {
             "guardrail_name": "turn-guardrail",
@@ -166,3 +179,34 @@ def test_every_turn_runs_the_pre_call_guardrail_and_bills_only_its_own_guardrail
         assert eventually(
             lambda: _key_spend(key), lambda spend: abs(spend - total) < 1e-6, seconds=70
         ) == pytest.approx(total)
+
+
+def test_rejected_turn_updates_guardrail_metrics_with_error_logs_disabled(tmp_path: Path) -> None:
+    cert: Final = write_self_signed_cert(tmp_path)
+    today: Final = datetime.now(timezone.utc).date()
+    window: Final = {
+        "start_date": (today - timedelta(days=1)).isoformat(),
+        "end_date": (today + timedelta(days=1)).isoformat(),
+    }
+    with (
+        gateway_from_environment() as gateway,
+        scratch_database("ws_guardrail_metrics") as database_url,
+        responses_peer(cert) as peer,
+        owned_proxy(
+            gateway,
+            tmp_path,
+            {"SSL_CERT_FILE": str(cert[0]), "DATABASE_URL": database_url},
+            config=_config(tmp_path, peer_url=peer.url),
+        ) as proxy,
+    ):
+        (rejected,) = asyncio.run(
+            _session(str(proxy.client.base_url), proxy.key, PROVIDER_MODEL, (create(PROVIDER_MODEL, _BLOCKED_WORD),))
+        )
+        assert rejected[-1]["type"] == "error" and "blocked" in str(rejected[-1]["error"]), rejected
+        overview: Final = eventually(
+            lambda: proxy.get("/guardrails/usage/overview", window),
+            lambda body: body["totalBlocked"] == 1,
+            seconds=35,
+        )
+        assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (1, 1, 0.0), overview
+        assert read_rows('SELECT request_id FROM "LiteLLM_SpendLogs"', (), database_url=database_url) == []

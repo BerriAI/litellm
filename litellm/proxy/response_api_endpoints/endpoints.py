@@ -118,6 +118,7 @@ from litellm.proxy.utils import (
     FAILURE_ROW_ALREADY_WRITTEN_KEY,
     count_request_input_tokens,
     handle_exception_on_proxy,
+    queue_suppressed_failure_guardrail_metrics,
 )
 from litellm.responses.input_items_query import INPUT_ITEMS_QUERY_KEYS
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
@@ -2749,6 +2750,9 @@ async def _bill_rejected_frame(
     """Only the spend logger sees a rejected frame; the other failure hooks (the rate limiter's release of the
     connection's slot and TPM reservation, alerting) belong to the live connection, which stays open. Billing never
     replaces the guardrail's own error."""
+    start_time: Final = frame_data.get("start_time")
+    if isinstance(start_time, datetime):
+        await queue_suppressed_failure_guardrail_metrics(frame_data, start_time, exception)
     for callback in litellm.callbacks:
         if isinstance(callback, ProxyDBLogger):
             try:

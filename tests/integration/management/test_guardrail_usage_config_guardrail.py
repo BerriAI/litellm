@@ -10,7 +10,7 @@ import yaml
 from pydantic import JsonValue
 
 from tests.integration._support.client import Gateway, eventually, object_value, string_value
-from tests.integration._support.database import scratch_database
+from tests.integration._support.database import read_rows, scratch_database
 from tests.integration._support.process import owned_proxy
 from tests.integration._support.wire import Reply, Request, wire_server
 
@@ -193,3 +193,90 @@ def test_usage_detail_serves_the_stored_runs_of_a_guardrail_removed_from_config(
             assert (outside_window["requestsEvaluated"], outside_window["time_series"]) == (0, []), outside_window
             missing: Final = after.request("GET", f"/guardrails/usage/detail/{uuid.uuid4()}", params=window)
             assert missing.status_code == 404, missing.text
+
+
+@pytest.mark.parametrize("disable_error_logs", [True, False])
+@pytest.mark.parametrize("use_spend_logs_ledger", [True, False], ids=["rust-writer", "python-writer"])
+def test_blocked_guardrails_are_counted_with_or_without_error_logs(
+    gateway: Gateway, tmp_path: Path, disable_error_logs: bool, use_spend_logs_ledger: bool
+) -> None:
+    reply: Final = Reply(
+        body=json.dumps(
+            {
+                "id": "chatcmpl-guardrail-usage",
+                "object": "chat.completion",
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "rejectoutput"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10},
+            }
+        ).encode()
+    )
+    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config["general_settings"]["disable_error_logs"] = disable_error_logs
+    config["general_settings"]["use_spend_logs_ledger"] = use_spend_logs_ledger
+    config["litellm_settings"]["cache"] = False
+    config["guardrails"] = [
+        {
+            "guardrail_name": name,
+            "litellm_params": {
+                "guardrail": "litellm_content_filter",
+                "mode": mode,
+                "default_on": True,
+                "blocked_words": [{"keyword": keyword, "action": "BLOCK"}],
+            },
+        }
+        for name, mode, keyword in (
+            ("input-filter", "pre_call", "rejectinput"),
+            ("output-filter", "post_call", "rejectoutput"),
+        )
+    ]
+    path: Final = tmp_path / "blocked.yaml"
+    today: Final = datetime.now(timezone.utc).date()
+    window: Final = {
+        "start_date": (today - timedelta(days=1)).isoformat(),
+        "end_date": (today + timedelta(days=1)).isoformat(),
+    }
+    with wire_server(lambda _: reply) as upstream, scratch_database("blocked_guardrails") as database_url:
+        model: Final = "guardrail-usage-model"
+        config["model_list"] = [
+            {
+                "model_name": model,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"{upstream.url}/v1",
+                    "api_key": "synthetic-model-key",
+                },
+            }
+        ]
+        path.write_text(yaml.safe_dump(config))
+        with owned_proxy(gateway, tmp_path, {"DATABASE_URL": database_url}, config=path) as proxy:
+            for prompt, guardrail in (("rejectinput", "input-filter"), ("hello", "output-filter")):
+                response: Final = proxy.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": model, "messages": [{"role": "user", "content": prompt}]},
+                )
+                assert response.status_code == 400 and guardrail in response.text, response.text
+
+            overview: Final = eventually(
+                lambda: proxy.get("/guardrails/usage/overview", window),
+                lambda body: body["totalBlocked"] == 2,
+                seconds=35,
+            )
+            assert (overview["totalRequests"], overview["totalBlocked"], overview["passRate"]) == (3, 2, 33.3)
+            assert len(upstream.drain()) == 1
+            logs: Final = read_rows(
+                'SELECT status FROM "LiteLLM_SpendLogs" WHERE model_group = %s',
+                (model,),
+                database_url=database_url,
+            )
+            assert logs == ([] if disable_error_logs else [{"status": "failure"}] * 2)
+            output_id: Final = string_value(listed_guardrail(proxy, "output-filter")["guardrail_id"])
+            indexed: Final = proxy.get("/guardrails/usage/logs", {"guardrail_id": output_id})
+            assert indexed["total"] == (0 if disable_error_logs else 1), indexed

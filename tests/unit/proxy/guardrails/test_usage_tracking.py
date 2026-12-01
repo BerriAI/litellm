@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import datetime, timezone
 from typing import Any
@@ -12,6 +13,7 @@ from litellm.proxy.guardrails.usage_tracking import (
     PendingRollups,
     _capped,
     process_spend_logs_guardrail_usage,
+    queue_unlogged_guardrail_metrics,
 )
 
 
@@ -127,6 +129,38 @@ async def test_flagged_status_counts_as_flagged_not_passed_or_blocked():
     )
 
 
+@pytest.mark.asyncio
+async def test_guardrail_evaluations_flush_without_spend_logs():
+    prisma = _prisma()
+    pending = PendingRollups()
+    start_time = datetime(2026, 8, 17, 12, 0, tzinfo=timezone.utc)
+    await queue_unlogged_guardrail_metrics(
+        [
+            {"guardrail_id": "filter", "guardrail_status": "success"},
+            {"guardrail_id": "filter", "guardrail_status": "guardrail_intervened", "guardrail_usage": {"units": 1}},
+            {"guardrail_id": "filter", "guardrail_status": "not_run"},
+        ],
+        start_time,
+        pending,
+    )
+
+    await process_spend_logs_guardrail_usage(prisma, (), pending=pending)
+    await process_spend_logs_guardrail_usage(prisma, (), pending=pending)
+
+    upsert = prisma.db.litellm_dailyguardrailmetrics.upsert
+    assert upsert.await_count == 1
+    assert upsert.call_args.kwargs["data"]["create"] == {
+        "guardrail_id": "filter",
+        "date": "2026-08-17",
+        "requests_evaluated": 2,
+        "passed_count": 1,
+        "blocked_count": 1,
+        "flagged_count": 0,
+    }
+    prisma.db.litellm_spendlogguardrailindex.create_many.assert_not_awaited()
+    prisma.db.litellm_dailyguardrailusageunits.upsert.assert_not_awaited()
+
+
 def _fake_sleep() -> tuple[AsyncMock, list[float]]:
     delays: list[float] = []
     sleep = AsyncMock(side_effect=lambda delay: delays.append(delay))
@@ -179,6 +213,35 @@ async def test_transient_upsert_failure_is_retried_with_backoff_for_failed_rows_
     assert len(calls) == 3
     assert calls[2].kwargs["where"] == calls[0].kwargs["where"]
     assert delays == [1]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_retry_preserves_unlogged_counts_after_a_pool_timeout():
+    from prisma.errors import DataError
+
+    pending = PendingRollups()
+    down = _prisma()
+    down.db.litellm_dailyguardrailmetrics.upsert.side_effect = DataError(
+        data={"user_facing_error": {"error_code": "P2024"}, "error": "Timed out acquiring a connection"}
+    )
+    await queue_unlogged_guardrail_metrics(
+        [{"guardrail_id": "local-filter", "guardrail_status": "guardrail_intervened"}],
+        datetime(2026, 8, 17, tzinfo=timezone.utc),
+        pending=pending,
+    )
+
+    async def interrupted_backoff(_delay: float) -> None:
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await process_spend_logs_guardrail_usage(down, [], sleep=interrupted_backoff, pending=pending)
+
+    recovered = _prisma()
+    await process_spend_logs_guardrail_usage(recovered, [], pending=pending)
+
+    upsert = recovered.db.litellm_dailyguardrailmetrics.upsert
+    upsert.assert_awaited_once()
+    assert upsert.await_args.kwargs["data"]["create"]["blocked_count"] == 1
 
 
 @pytest.mark.asyncio

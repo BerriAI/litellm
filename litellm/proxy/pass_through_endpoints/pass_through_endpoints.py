@@ -185,7 +185,7 @@ from litellm.proxy.route_priority import (
     shadowed_by_builtin_claim,
 )
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
-from litellm.proxy.utils import normalize_route_for_root_path
+from litellm.proxy.utils import normalize_route_for_root_path, queue_suppressed_failure_guardrail_metrics
 from litellm.repositories.team_repository import TeamRepository
 from litellm.secret_managers.main import get_secret_str
 from litellm.types import utils as types_utils
@@ -2511,17 +2511,22 @@ async def pass_through_request(
             str(e.message or "")[:200],
         )
         try:
+            modified_response_payload: Final = _build_passthrough_failure_request_payload(
+                parsed_body=e.request_data,
+                kwargs={"call_type": CallTypes.pass_through.value, "litellm_call_id": litellm_call_id},
+                logging_obj=None,
+                custom_llm_provider=custom_llm_provider,
+                url=url,
+                builtin_provider_route=builtin_provider_route,
+            )
+            if logging_obj is not None:
+                await queue_suppressed_failure_guardrail_metrics(
+                    post_call_guardrail_data or modified_response_payload, logging_obj.start_time, e
+                )
             await proxy_logging_obj.post_call_failure_hook(
                 user_api_key_dict=user_api_key_dict,
                 original_exception=e,
-                request_data=_build_passthrough_failure_request_payload(
-                    parsed_body=e.request_data,
-                    kwargs={"call_type": CallTypes.pass_through.value, "litellm_call_id": litellm_call_id},
-                    logging_obj=None,
-                    custom_llm_provider=custom_llm_provider,
-                    url=url,
-                    builtin_provider_route=builtin_provider_route,
-                ),
+                request_data=modified_response_payload,
             )
         except Exception:
             verbose_proxy_logger.warning(

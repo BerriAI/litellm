@@ -5,7 +5,6 @@ insert into SpendLogGuardrailIndex when spend logs are written.
 
 import asyncio
 import json
-from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
@@ -20,7 +19,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import billed_guardrail_cost_by_unit
-from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES
+from litellm.proxy.db.exception_handler import db_write_never_sent
 from litellm.proxy.db.spend_log_batching import spend_log_write_batches
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.prisma_protocols import TableActions
@@ -37,6 +36,10 @@ if TYPE_CHECKING:
 _UPSERT_RETRY_TIMES: Final = 3
 _MAX_PENDING_ROWS: Final = 10_000
 _DECODED_METADATA: Final = TypeAdapter(object)
+_GUARDRAIL_ENTRIES: Final = TypeAdapter(list[Mapping[str, object]])
+_EMPTY_EVALUATION_COUNTS: Final = MappingProxyType(
+    {"requests_evaluated": 0, "passed_count": 0, "blocked_count": 0, "flagged_count": 0}
+)
 
 _RowKey = TypeVar("_RowKey")
 _RowValue = TypeVar("_RowValue")
@@ -86,12 +89,15 @@ class _UsageUnitWhereUnique(TypedDict):
 
 
 class PendingRollups:
-    """Rollup rows whose connection-error retries exhausted, held for the next flush."""
+    """Guardrail counts without spend logs and rollup rows awaiting retry."""
 
     def __init__(self) -> None:
         self.lock: Final = asyncio.Lock()
         self.metrics: Mapping[_MetricsKey, Mapping[str, int]] = MappingProxyType({})
         self.units: Mapping[UsageUnitKey, UsageUnitIncrement] = MappingProxyType({})
+
+    def merge_metrics(self, metrics: Mapping[_MetricsKey, Mapping[str, int]]) -> None:
+        self.metrics = _capped(_merged_metric_rows(self.metrics, metrics), "daily metrics")
 
 
 _PENDING_ROLLUPS: Final = PendingRollups()
@@ -168,11 +174,13 @@ async def _upsert_rows_with_retry(
     label: str,
     sleep: Callable[[float], Awaitable[None]],
     retries_left: int = _UPSERT_RETRY_TIMES,
+    *,
+    requeue_on_cancel: Callable[[Mapping[_RowKey, _RowValue]], Awaitable[None]] | None = None,
 ) -> Mapping[_RowKey, _RowValue]:
     """Returns the rows still failing with connection errors once retries exhaust, for requeueing."""
     outcomes: Final = {key: await _attempt_upsert(upsert_row, key, value) for key, value in rows.items()}
     for key, error in outcomes.items():
-        if error is not None and not isinstance(error, DB_RETRY_SAFE_ERROR_TYPES):
+        if error is not None and not db_write_never_sent(error):
             verbose_proxy_logger.warning(
                 "Guardrail usage tracking: %s upsert failed for %s and is not safe to retry (non-fatal): %s",
                 label,
@@ -180,7 +188,7 @@ async def _upsert_rows_with_retry(
                 error,
             )
     retryable: Final = MappingProxyType(
-        {key: rows[key] for key, error in outcomes.items() if isinstance(error, DB_RETRY_SAFE_ERROR_TYPES)}
+        {key: rows[key] for key, error in outcomes.items() if error is not None and db_write_never_sent(error)}
     )
     if not retryable:
         return MappingProxyType({})
@@ -195,8 +203,15 @@ async def _upsert_rows_with_retry(
                 outcomes[key],
             )
         return retryable
-    await sleep(2.0 ** (_UPSERT_RETRY_TIMES - retries_left))
-    return await _upsert_rows_with_retry(retryable, upsert_row, label, sleep, retries_left - 1)
+    try:
+        await sleep(2.0 ** (_UPSERT_RETRY_TIMES - retries_left))
+    except asyncio.CancelledError:
+        if requeue_on_cancel is not None:
+            await requeue_on_cancel(retryable)
+        raise
+    return await _upsert_rows_with_retry(
+        retryable, upsert_row, label, sleep, retries_left - 1, requeue_on_cancel=requeue_on_cancel
+    )
 
 
 class _GuardrailStatusText(Protocol):
@@ -369,7 +384,7 @@ async def process_spend_logs_guardrail_usage(
     After spend logs are written: update DailyGuardrailMetrics and insert
     SpendLogGuardrailIndex rows from guardrail_information in each payload.
     """
-    if not logs_to_process:
+    if not logs_to_process and not pending.metrics and not pending.units:
         return
     await _record_guardrail_usage(prisma_client, logs_to_process, sleep, pending)
 
@@ -381,7 +396,48 @@ async def retry_pending_guardrail_usage(
 ) -> None:
     """Retry the daily metrics and usage units a failed rollup left pending, after a spend log pass
     whose written logs carried no guardrail results."""
-    await _record_guardrail_usage(prisma_client, (), sleep, pending)
+    await process_spend_logs_guardrail_usage(prisma_client, (), sleep, pending)
+
+
+def pending_guardrail_metrics_count() -> int:
+    return len(_PENDING_ROLLUPS.metrics)
+
+
+def _guardrail_evaluations(
+    entries: Sequence[Mapping[str, object]],
+) -> Iterator[tuple[str, str, object]]:
+    ids_by_name: Final = {
+        e["guardrail_name"]: e["guardrail_id"]
+        for e in entries
+        if e.get("guardrail_id") and isinstance(e.get("guardrail_name"), str) and e["guardrail_name"]
+    }
+    for entry in entries:
+        raw_name = entry.get("guardrail_name")
+        guardrail_name = raw_name if isinstance(raw_name, str) else ""
+        guardrail_id = entry.get("guardrail_id") or ids_by_name.get(guardrail_name) or guardrail_name
+        if isinstance(guardrail_id, str) and guardrail_id:
+            yield guardrail_id, guardrail_status_to_action(entry.get("guardrail_status")), entry.get("policy_id")
+
+
+def _count_evaluation(counters: Mapping[str, int], action: str) -> Mapping[str, int]:
+    column: Final = f"{action}_count"
+    return {**counters, "requests_evaluated": counters["requests_evaluated"] + 1, column: counters[column] + 1}
+
+
+async def queue_unlogged_guardrail_metrics(
+    guardrail_information: object, start_time: datetime, pending: PendingRollups = _PENDING_ROLLUPS
+) -> None:
+    if not guardrail_information:
+        return
+    date: Final = _date_str(start_time)
+    counts: Final = dict[_MetricsKey, Mapping[str, int]]()
+    for guardrail_id, action, _ in _guardrail_evaluations(_GUARDRAIL_ENTRIES.validate_python(guardrail_information)):
+        if action != "not_run":
+            key = _MetricsKey(guardrail_id, date)
+            counts[key] = _count_evaluation(counts.get(key, _EMPTY_EVALUATION_COUNTS), action)
+    if counts:
+        async with pending.lock:
+            pending.merge_metrics(counts)
 
 
 async def _record_guardrail_usage(
@@ -391,14 +447,7 @@ async def _record_guardrail_usage(
     pending: PendingRollups,
 ) -> None:
     # Aggregate daily metrics by (guardrail_id, date). Latency/score metrics dropped.
-    daily_guardrail: Final[dict[_MetricsKey, dict[str, int]]] = defaultdict(
-        lambda: {
-            "requests_evaluated": 0,
-            "passed_count": 0,
-            "blocked_count": 0,
-            "flagged_count": 0,
-        }
-    )
+    daily_guardrail: Final = dict[_MetricsKey, Mapping[str, int]]()
     index_rows_by_key: Final[dict[tuple[str, str], dict[str, object]]] = {}
 
     for payload in (row for row in logs_to_process if row.get("accounting_log_disabled") is not True):
@@ -408,31 +457,10 @@ async def _record_guardrail_usage(
             continue
         date_key = _date_str(start_time)
 
-        entries = _parse_guardrail_info_from_payload(payload)
-        ids_by_name = MappingProxyType(
-            {
-                e["guardrail_name"]: e["guardrail_id"]
-                for e in entries
-                if e.get("guardrail_id") and isinstance(e.get("guardrail_name"), str) and e["guardrail_name"]
-            }
-        )
-        for entry in entries:
-            raw_name = entry.get("guardrail_name")
-            guardrail_name = raw_name if isinstance(raw_name, str) else ""
-            guardrail_id = entry.get("guardrail_id") or ids_by_name.get(guardrail_name) or guardrail_name
-            if not isinstance(guardrail_id, str) or not guardrail_id:
-                continue
-            action = guardrail_status_to_action(entry.get("guardrail_status"))
+        for guardrail_id, action, policy_id in _guardrail_evaluations(_parse_guardrail_info_from_payload(payload)):
             if action != "not_run":
                 key = _MetricsKey(guardrail_id, date_key)
-                daily_guardrail[key]["requests_evaluated"] += 1
-                if action == "passed":
-                    daily_guardrail[key]["passed_count"] += 1
-                elif action == "blocked":
-                    daily_guardrail[key]["blocked_count"] += 1
-                else:
-                    daily_guardrail[key]["flagged_count"] += 1
-            policy_id = entry.get("policy_id")
+                daily_guardrail[key] = _count_evaluation(daily_guardrail.get(key, _EMPTY_EVALUATION_COUNTS), action)
             prior = index_rows_by_key.get((request_id, guardrail_id))
             if prior is None or (prior["policy_id"] is None and policy_id is not None):
                 index_rows_by_key[(request_id, guardrail_id)] = {
@@ -462,6 +490,10 @@ async def _record_guardrail_usage(
     if not metrics_rows and not index_rows and not unit_rows:
         return
 
+    async def requeue_metrics(rows: Mapping[_MetricsKey, Mapping[str, int]]) -> None:
+        async with pending.lock:
+            pending.merge_metrics(rows)
+
     try:
         index_table: Final = SpendLogGuardrailIndexRepository(prisma_client).table
         for statement_rows in spend_log_write_batches(
@@ -473,14 +505,19 @@ async def _record_guardrail_usage(
                 verbose_proxy_logger.debug("Guardrail usage tracking: index create_many skipped: %s", e)
 
         failed_metrics: Final = await _upsert_rows_with_retry(
-            metrics_rows, partial(_upsert_metrics_row, prisma_client), "daily metrics", sleep
+            metrics_rows,
+            partial(_upsert_metrics_row, prisma_client),
+            "daily metrics",
+            sleep,
+            requeue_on_cancel=requeue_metrics,
         )
+        if failed_metrics:
+            await requeue_metrics(failed_metrics)
         failed_units: Final = await _upsert_rows_with_retry(
             unit_rows, partial(upsert_usage_unit_row, prisma_client), "usage unit", sleep
         )
-        if failed_metrics or failed_units:
+        if failed_units:
             async with pending.lock:
-                pending.metrics = _capped(_merged_metric_rows(pending.metrics, failed_metrics), "daily metrics")
                 pending.units = _capped(_merged_unit_rows(pending.units, failed_units), "usage unit")
     except Exception as e:
         verbose_proxy_logger.warning("Guardrail usage tracking failed (non-fatal): %s", e)

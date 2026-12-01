@@ -455,6 +455,25 @@ async def test_drain_spend_logs_queue_gives_up_after_max_passes(
 
 
 @pytest.mark.asyncio
+async def test_shutdown_attempts_pending_guardrail_metrics_once_when_no_spend_rows_remain(
+    mock_prisma_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import utils as proxy_utils
+    from litellm.proxy.guardrails import usage_tracking
+
+    full_flush = AsyncMock()
+    metrics_flush = AsyncMock()
+    monkeypatch.setattr(proxy_utils, "_run_spend_logs_job", full_flush)
+    monkeypatch.setattr(usage_tracking, "pending_guardrail_metrics_count", lambda: 1)
+    monkeypatch.setattr(usage_tracking, "retry_pending_guardrail_usage", metrics_flush)
+
+    await drain_spend_logs_queue(mock_prisma_client, None, MagicMock())
+
+    full_flush.assert_not_awaited()
+    metrics_flush.assert_awaited_once_with(mock_prisma_client)
+
+
+@pytest.mark.asyncio
 async def test_monitor_spend_logs_queue_invokes_job_when_queue_nonempty(
     mock_prisma_client: Any,
     make_spend_log_row: Any,

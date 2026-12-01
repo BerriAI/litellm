@@ -196,6 +196,7 @@ from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_fo
 from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     coerce_token_limit,
+    get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
     has_attributes,
     independent_snapshot,
@@ -2086,6 +2087,28 @@ def _as_str_mapping(value: object) -> Mapping[str, object]:
     return cast(  # cast-ok: the runtime Mapping check validates the container shape
         Mapping[str, object], value
     )
+
+
+async def queue_suppressed_failure_guardrail_metrics(
+    request: Mapping[str, object], start_time: datetime, original_exception: Exception
+) -> None:
+    from litellm.proxy.auth.auth_utils import is_authentication_failure
+    from litellm.proxy.guardrails.usage_tracking import queue_unlogged_guardrail_metrics
+    from litellm.proxy.proxy_server import current_general_settings, disable_spend_logs, prisma_client
+
+    if prisma_client is None or disable_spend_logs or current_general_settings().get("disable_error_logs") is not True:
+        return
+    if (
+        is_authentication_failure(original_exception)
+        or request.get(FAILURE_ROW_ALREADY_WRITTEN_KEY) is FAILURE_ROW_ALREADY_WRITTEN
+    ):
+        return
+    metadata: Final = _as_str_mapping(request.get(get_metadata_variable_name_from_kwargs(request)))
+    entries: Final = metadata.get("standard_logging_guardrail_information")
+    try:
+        await queue_unlogged_guardrail_metrics(entries, start_time)
+    except (AttributeError, TypeError, ValueError):
+        verbose_proxy_logger.warning("Skipped malformed guardrail evaluations for the Guardrails Monitor")
 
 
 def _proxy_only_error_logged_metadata_keys(*, authenticated: bool, past_pre_call: bool) -> frozenset[str]:
@@ -4739,6 +4762,13 @@ class ProxyLogging:
                 answered_without_an_image=is_answer_without_an_image(original_exception),
             )
         )
+
+        if isinstance(logging_obj, Logging) and not reply_logs_success and error_type != ProxyErrorTypes.auth_error:
+            await queue_suppressed_failure_guardrail_metrics(
+                cast(Mapping[str, object], request_data),  # cast-ok: proxy request bodies have string keys
+                logging_obj.start_time,
+                original_exception,
+            )
 
         # Remove before callbacks iterate — not serialisable
         request_data.pop("litellm_logging_obj", None)
@@ -9590,7 +9620,9 @@ async def recover_parked_spend_logs(
     return len(rows)
 
 
-async def _total_queued_spend_transactions(prisma_client: PrismaClient) -> int:
+async def _total_queued_spend_transactions(
+    prisma_client: PrismaClient, *, include_guardrail_metrics: bool = True
+) -> int:
     """Pending entries across every request-time spend queue, sized under each queue's
     lock. Every drain trigger reads this one owner, so a queue added later joins the
     direct path, the batch job's emptiness check and the monitor at once."""
@@ -9603,6 +9635,7 @@ async def _total_queued_spend_transactions(prisma_client: PrismaClient) -> int:
     async with prisma_client._autorouter_turn_transactions_lock:
         autorouter_queue_size: Final = len(prisma_client.autorouter_turn_transactions)
     from litellm.proxy.db.shadow_eval_funnel import pending_shadow_eval_funnel_events
+    from litellm.proxy.guardrails.usage_tracking import pending_guardrail_metrics_count
 
     async with prisma_client.baseline_accounting_lock:
         baseline_queue_size: Final = len(prisma_client.baseline_accounting_transactions)
@@ -9614,6 +9647,7 @@ async def _total_queued_spend_transactions(prisma_client: PrismaClient) -> int:
         + autorouter_queue_size
         + baseline_queue_size
         + pending_shadow_eval_funnel_events()
+        + (pending_guardrail_metrics_count() if include_guardrail_metrics else 0)
     )
 
 
@@ -9884,6 +9918,8 @@ async def drain_spend_logs_queue(
     db_writer_client: "AsyncHTTPHandler | None",
     proxy_logging_obj: ProxyLogging,
 ) -> None:
+    from litellm.proxy.guardrails.usage_tracking import pending_guardrail_metrics_count, retry_pending_guardrail_usage
+
     monitor_task: Final = prisma_client.spend_logs_queue_monitor_task
     if monitor_task is not None:
         monitor_task.cancel()
@@ -9898,6 +9934,12 @@ async def drain_spend_logs_queue(
             await _drain_spend_logs_queue_to_db(prisma_client, db_writer_client, proxy_logging_obj)
         finally:
             await _park_remaining_spend_logs(prisma_client, proxy_logging_obj)
+        if pending_guardrail_metrics_count():
+            try:
+                async with asyncio.timeout(5):
+                    await retry_pending_guardrail_usage(prisma_client)
+            except TimeoutError:
+                verbose_proxy_logger.warning("Guardrail metrics flush timed out during shutdown")
 
 
 async def _drain_spend_logs_queue_to_db(
@@ -9906,11 +9948,11 @@ async def _drain_spend_logs_queue_to_db(
     proxy_logging_obj: ProxyLogging,
 ) -> None:
     for _ in range(MAX_SPEND_LOG_DRAIN_ITERATIONS):
-        if await _total_queued_spend_transactions(prisma_client) == 0:
+        if await _total_queued_spend_transactions(prisma_client, include_guardrail_metrics=False) == 0:
             return
         await _run_spend_logs_job(prisma_client, db_writer_client, proxy_logging_obj)
 
-    remaining: Final = await _total_queued_spend_transactions(prisma_client)
+    remaining: Final = await _total_queued_spend_transactions(prisma_client, include_guardrail_metrics=False)
     if remaining > 0:
         spend_log_error(
             "Spend tracking - %d spend log rows still queued after %d drain passes",
