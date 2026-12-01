@@ -9283,6 +9283,7 @@ class TestTeamMemberAutoRouterWrites:
         self, monkeypatch: pytest.MonkeyPatch, endpoint: str, change_config: bool
     ) -> None:
         monkeypatch.setenv("SAVED_JEV_KEY", "synthetic-saved-jev-key")
+        monkeypatch.setenv("SAVED_JEV_BASE", "https://classifier.example")
         connection: Final = {"api_key": "os.environ/SAVED_JEV_KEY", "api_base": "os.environ/SAVED_JEV_BASE"}
         stored_config: Final = self._classifier_config(connection, True)
         row: Final = self._row().model_copy(update={"litellm_params": {
