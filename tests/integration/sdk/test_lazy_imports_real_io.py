@@ -68,3 +68,19 @@ def test_oci_chat_config_loads_its_module_on_first_access():
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[-1] == "False True"
+
+
+def test_router_loads_its_modules_on_first_access():
+    result: Final = run_child_interpreter(
+        "import sys, litellm\n"
+        "loaded_at_import = sorted(name for name in sys.modules if name.startswith('litellm.router'))\n"
+        "from litellm import Router\n"
+        "import litellm.router\n"
+        "router = Router(model_list=[{'model_name': 'm', 'litellm_params': {'model': 'openai/m', 'api_key': 'k'}}])\n"
+        "print(loaded_at_import, Router is litellm.router.Router, router.get_model_names())\n",
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "[] True ['m']"
