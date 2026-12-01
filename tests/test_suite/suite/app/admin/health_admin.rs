@@ -22,7 +22,7 @@ use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::health_checks::PgHealthChecks;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::ids::to_uuid;
-use litellm_infra_redis::{KeySpace, RedisHealthStore};
+use litellm_infra_redis::{KeySpace, RedisHealthStore, RedisManualCheckGate};
 use litellm_ports::health::HealthStore;
 use litellm_ports::health_log::{
     CheckSource, DeploymentProbe, HealthCheckEntry, HealthCheckLog, MAX_ERROR_MESSAGE_BYTES,
@@ -95,7 +95,7 @@ type Service = HealthAdmin<
     PgBillingRepo,
     PgIdempotencyRepo,
     Arc<FakePods>,
-    TestClock,
+    RedisManualCheckGate,
 >;
 
 impl DeploymentProbe for Arc<FakeProbe> {
@@ -143,7 +143,7 @@ async fn rig(case: &str) -> Rig {
         ),
         idempotency: PgIdempotencyRepo::new(&fx.h.pools),
         pods: Arc::clone(&pods),
-        clock: fx.clock.clone(),
+        limiter: RedisManualCheckGate::new(client.clone(), KeySpace::new(redis.prefix())),
         redactor: SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap(),
     });
     Rig {
@@ -265,8 +265,49 @@ async fn manual_check_is_limited_to_once_per_minute_per_deployment() {
             .manual_check(&rig.fx.h.root, other)
             .await
             .expect("the limit is per deployment");
-        rig.fx.clock.advance(SignedDuration::from_secs(61));
-        rig.service.manual_check(&rig.fx.h.root, id).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_manual_check_window_holds_across_instances_sharing_redis() {
+    bounded(async {
+        let first = rig("health_manual_two_instances").await;
+        let id = deployment(&first, None, URL_ENDPOINT).await;
+        let client = connect(&first._redis).await;
+        let second = HealthAdmin::new(HealthParts {
+            reads: first.log.clone(),
+            probe: Arc::clone(&first.probe),
+            store: Arc::new(RedisHealthStore::new(
+                client.clone(),
+                KeySpace::new(first._redis.prefix()),
+            )) as Arc<dyn HealthStore>,
+            billing: PgBillingRepo::new(
+                &first.fx.h.pools,
+                BillingConfig {
+                    lease_ttl: Duration::from_secs(600),
+                    accrual_lookback_days: 7,
+                },
+                Arc::new(UlidGen),
+            ),
+            idempotency: PgIdempotencyRepo::new(&first.fx.h.pools),
+            pods: Arc::clone(&first.pods),
+            limiter: RedisManualCheckGate::new(client, KeySpace::new(first._redis.prefix())),
+            redactor: SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap(),
+        });
+        let root = &first.fx.h.root;
+        let (a, b) = tokio::join!(
+            first.service.manual_check(root, id),
+            second.manual_check(root, id)
+        );
+        assert!(
+            a.is_ok() ^ b.is_ok(),
+            "exactly one instance starts the check: {a:?} {b:?}"
+        );
+        let refused = a.err().or(b.err()).unwrap();
+        assert!(matches!(refused, AdminFailure::RateLimited { retry_after } if (1..=60).contains(&retry_after)));
+        assert_eq!(first.probe.requested_by.lock().unwrap().len(), 1);
     })
     .await;
 }

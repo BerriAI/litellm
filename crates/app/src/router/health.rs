@@ -159,6 +159,11 @@ impl HealthView {
         self
     }
 
+    /// Writes the `half_open` circuit row of a deployment whose probe right this instance took.
+    pub async fn record_half_open(&self, key: &HealthKey) {
+        self.record_circuit(key, "half_open").await;
+    }
+
     async fn record_circuit(&self, key: &HealthKey, status: &str) {
         let Some((log, instance)) = &self.history else {
             return;

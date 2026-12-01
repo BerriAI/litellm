@@ -31,7 +31,7 @@ use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::system_admin::PgSystemRepo;
-use litellm_infra_redis::{KeySpace, RedisCacheAdmin, RedisClient};
+use litellm_infra_redis::{KeySpace, RedisCacheAdmin, RedisClient, RedisManualCheckGate};
 use litellm_ports::health::HealthStore;
 use litellm_ports::provider::ProviderRegistry;
 use litellm_ports::secrets::KekId;
@@ -248,7 +248,7 @@ pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
             billing,
             idempotency: PgIdempotencyRepo::new(pools),
             pods: K8sPods(http),
-            clock: SystemClock,
+            limiter: RedisManualCheckGate::new(redis.clone(), keys.clone()),
             redactor,
         })),
         identity.edge(),

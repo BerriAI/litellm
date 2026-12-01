@@ -7,10 +7,9 @@
 //! any. A deployment that does not exist is `NotFound` only to a caller who could see every
 //! deployment, `Forbidden` to everyone else, so ids are not probed across tenants.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
@@ -19,11 +18,10 @@ use litellm_domain::ids::{DeploymentId, OrgId};
 use litellm_domain::router::health::HealthState;
 use litellm_domain::router::policy::K8sEndpoint;
 use litellm_ports::billing::BillingRepo;
-use litellm_ports::clock::Clock;
 use litellm_ports::health::{HealthKey, HealthStore};
 pub use litellm_ports::health_log::{CheckSource, HealthCheckEntry, StoredHealthCheck};
 use litellm_ports::health_log::{
-    DeploymentFacts, DeploymentProbe, HealthCheckReads, HealthHistoryQuery, HealthLogError,
+    DeploymentFacts, DeploymentProbe, HealthCheckReads, ManualCheckGate, HealthHistoryQuery, HealthLogError,
     MAX_ERROR_MESSAGE_BYTES, ManualCheckError,
 };
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey, IdempotencyLedger, RequiredPolicy};
@@ -128,28 +126,24 @@ pub struct HistoryRequest {
 }
 
 /// What the health use cases are built from.
-pub struct HealthParts<R, P, B, I, K, C> {
+pub struct HealthParts<R, P, B, I, K, L> {
     pub reads: R,
     pub probe: P,
     pub store: Arc<dyn HealthStore>,
     pub billing: B,
     pub idempotency: I,
     pub pods: K,
-    pub clock: C,
+    pub limiter: L,
     pub redactor: SecretRedactor,
 }
 
-pub struct HealthAdmin<R, P, B, I, K, C> {
-    parts: HealthParts<R, P, B, I, K, C>,
-    last_manual: Mutex<HashMap<DeploymentId, Timestamp>>,
+pub struct HealthAdmin<R, P, B, I, K, L> {
+    parts: HealthParts<R, P, B, I, K, L>,
 }
 
-impl<R, P, B, I, K, C> HealthAdmin<R, P, B, I, K, C> {
-    pub fn new(parts: HealthParts<R, P, B, I, K, C>) -> Self {
-        HealthAdmin {
-            parts,
-            last_manual: Mutex::new(HashMap::new()),
-        }
+impl<R, P, B, I, K, L> HealthAdmin<R, P, B, I, K, L> {
+    pub fn new(parts: HealthParts<R, P, B, I, K, L>) -> Self {
+        HealthAdmin { parts }
     }
 }
 
@@ -181,14 +175,14 @@ fn me(actor: &Actor) -> Option<litellm_domain::ids::UserId> {
     }
 }
 
-impl<R, P, B, I, K, C> HealthAdmin<R, P, B, I, K, C>
+impl<R, P, B, I, K, L> HealthAdmin<R, P, B, I, K, L>
 where
     R: HealthCheckReads,
     P: DeploymentProbe,
     B: BillingRepo,
     I: IdempotencyLedger,
     K: PodLookup,
-    C: Clock,
+    L: ManualCheckGate,
 {
     /// The deployment with the answer to whether `action` is allowed on it.
     async fn facts_for(
@@ -242,41 +236,24 @@ where
             .map_err(log_failure)
     }
 
-    /// A real call against the deployment, at most once a minute each. The window is checked
-    /// against the stored rows and against what this instance started, so concurrent requests to
-    /// one instance cannot both pass; instances racing within the same instant can, by one call
-    /// each (recorded as live-acceptance debt).
+    /// A real call against the deployment, at most once a minute each. The window is one atomic
+    /// `SET NX PX` in the shared store, so it holds across instances; when the store cannot
+    /// answer, the check is refused (fail closed: a check is a billed upstream call).
     pub async fn manual_check(
         &self,
         actor: &Actor,
         id: DeploymentId,
     ) -> Result<HealthCheckEntry, AdminFailure> {
         self.facts_for(actor, id, &Action::RunHealthCheck).await?;
-        let now = self.parts.clock.now();
-        let stored = self
+        match self
             .parts
-            .reads
-            .last_manual_at(id)
+            .limiter
+            .try_acquire(id, MANUAL_CHECK_INTERVAL)
             .await
-            .map_err(log_failure)?;
+            .map_err(log_failure)?
         {
-            let mut recent = self
-                .last_manual
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let last = [stored, recent.get(&id).copied()]
-                .into_iter()
-                .flatten()
-                .max();
-            if let Some(last) = last
-                && now.duration_since(last) < MANUAL_CHECK_INTERVAL
-            {
-                let wait = MANUAL_CHECK_INTERVAL.as_secs() - now.duration_since(last).as_secs();
-                return Err(AdminFailure::RateLimited {
-                    retry_after: u64::try_from(wait.max(1)).unwrap_or(1),
-                });
-            }
-            recent.insert(id, now);
+            None => {}
+            Some(retry_after) => return Err(AdminFailure::RateLimited { retry_after }),
         }
         self.parts.probe
             .check(id, actor.audit_id.clone())
@@ -453,14 +430,14 @@ where
     }
 }
 
-impl<R, P, B, I, K, C> HealthFlows for HealthAdmin<R, P, B, I, K, C>
+impl<R, P, B, I, K, L> HealthFlows for HealthAdmin<R, P, B, I, K, L>
 where
     R: HealthCheckReads + 'static,
     P: DeploymentProbe + 'static,
     B: BillingRepo + 'static,
     I: IdempotencyLedger + 'static,
     K: PodLookup + 'static,
-    C: Clock + 'static,
+    L: ManualCheckGate + 'static,
 {
     async fn history(
         &self,
