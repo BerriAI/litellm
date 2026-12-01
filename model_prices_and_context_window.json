@@ -49281,6 +49281,15 @@
         "litellm_provider": "parallel_ai",
         "mode": "search"
     },
+    "piris/z-ai/glm-5.3": {
+        "litellm_provider": "piris",
+        "mode": "chat",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "input_cost_per_token": 1.4e-06,
+        "cache_read_input_token_cost": 1.4e-07,
+        "output_cost_per_token": 4.4e-06
+    },
     "perplexity/codellama-34b-instruct": {
         "input_cost_per_token": 3.5e-07,
         "litellm_provider": "perplexity",
@@ -127823,15 +127832,6 @@
         "mode": "video_generation",
         "output_cost_per_second": 0.025,
         "source": "https://replicate.com/prunaai/p-video-2-pro-lipsync"
-    },
-    "piris/z-ai/glm-5.3": {
-        "litellm_provider": "piris",
-        "mode": "chat",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 131072,
-        "input_cost_per_token": 1.4e-06,
-        "cache_read_input_token_cost": 1.4e-07,
-        "output_cost_per_token": 4.4e-06
     },
     "global.amazon.ergo-1.0": {
         "cache_creation_input_token_cost": 1.25e-06,
