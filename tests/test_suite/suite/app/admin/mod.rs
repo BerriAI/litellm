@@ -1,6 +1,8 @@
 //! Management use-case helpers (plan P10).
 
 mod audit;
+
+mod billing_ops;
 mod budget_scope;
 mod end_users_admin;
 mod grants_admin;
