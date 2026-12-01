@@ -142,7 +142,7 @@ pub fn overlay(document: Value, rows: &SettingsRows) -> Overlaid {
     for &section in <Section as strum::VariantArray>::VARIANTS {
         let name = Value::String(<&str>::from(section).to_owned());
         let file = document.remove(&name);
-        let (merged, keys) = layered(section, file, rows.stored(section));
+        let (merged, keys) = merge_stored_section(section, file, rows.section_values(section));
         shadowed.extend(keys.into_iter().map(|key| Shadowed { section, key }));
         if let Some(merged) = merged {
             document.insert(name, merged);
@@ -157,18 +157,18 @@ pub fn overlay(document: Value, rows: &SettingsRows) -> Overlaid {
 
 impl SettingsRows {
     /// The non-null stored values the proxy applies to `section`.
-    fn stored(&self, section: Section) -> Mapping {
+    fn section_values(&self, section: Section) -> Mapping {
         match section {
             Section::GeneralSettings => {
                 let ui = |key: &str| keys::UI_SETTINGS.binary_search(&key).is_ok();
-                let mut stored = applied(&self.general_settings, |key| {
+                let mut stored = to_applied_mapping(&self.general_settings, |key| {
                     keys::MANAGED_GENERAL_SETTINGS.binary_search(&key).is_ok() && !ui(key)
                 });
-                stored.extend(applied(&self.ui_settings.0, ui));
+                stored.extend(to_applied_mapping(&self.ui_settings.0, ui));
                 stored
             }
-            Section::RouterSettings => applied(&self.router_settings, |_| true),
-            Section::LitellmSettings => applied(&self.litellm_settings, |key| {
+            Section::RouterSettings => to_applied_mapping(&self.router_settings, |_| true),
+            Section::LitellmSettings => to_applied_mapping(&self.litellm_settings, |key| {
                 keys::STORED_LITELLM_SETTINGS.binary_search(&key).is_ok()
             }),
             Section::EnvironmentVariables => self.environment(),
@@ -196,7 +196,7 @@ impl SettingsRows {
     }
 }
 
-fn applied(row: &Object, applies: impl Fn(&str) -> bool) -> Mapping {
+fn to_applied_mapping(row: &Object, applies: impl Fn(&str) -> bool) -> Mapping {
     row.iter()
         .filter(|(key, value)| !value.is_null() && applies(key))
         .map(|(key, value)| (Value::String(key.clone()), value.clone()))
@@ -205,7 +205,7 @@ fn applied(row: &Object, applies: impl Fn(&str) -> bool) -> Mapping {
 
 /// The file's `section` with `stored` under it, `None` when the document should not have the
 /// section, and the keys the file shadows.
-fn layered(
+fn merge_stored_section(
     section: Section,
     file: Option<Value>,
     mut stored: Mapping,

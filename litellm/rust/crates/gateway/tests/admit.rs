@@ -326,6 +326,7 @@ impl Sent {
 #[case::fallback_shapes("fallback_shapes")]
 #[case::drop_params_set("drop_params_set")]
 #[case::database("database")]
+#[case::mcp_key_access("mcp_key_access")]
 #[case::store_model_in_db("store_model_in_db")]
 #[case::store_model_in_db_unread("store_model_in_db_unread")]
 #[case::ui_settings_unread("ui_settings_unread")]
@@ -440,7 +441,7 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
         stored_config(scenario.stored, scenario.held),
     ));
 
-    let mut answered = Vec::with_capacity(scenario.requests.len());
+    let mut responses = Vec::with_capacity(scenario.requests.len());
     for sent in &scenario.requests {
         if let Some(table) = sent.unavailable {
             held.as_ref().unwrap().execute(table.unavailable()).await;
@@ -453,7 +454,7 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
                 Some(String::from(reason.over)),
             ),
         };
-        answered.push((
+        responses.push((
             sent.name.as_str(),
             who,
             reason,
@@ -492,7 +493,7 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
             )
         })
         .collect();
-    assert_eq!((answered, users_after), (expected, scenario.users_after));
+    assert_eq!((responses, users_after), (expected, scenario.users_after));
 }
 
 #[tokio::test(flavor = "multi_thread")]

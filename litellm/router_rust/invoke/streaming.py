@@ -231,7 +231,7 @@ class StreamAttempt:
             },
         }
 
-    def _failure_logged(self, error: BaseException) -> dict[str, object]:  # mutable-ok: litellm's logging kwargs
+    def failure_logged(self, error: BaseException) -> dict[str, object]:  # mutable-ok: litellm's logging kwargs
         return {**logged_call(self.op, self.kwargs), **self.logged(), "exception": provider_error(error)}
 
     def _callbacks(self, *, sync: bool) -> Mapping[str, bool]:
@@ -267,7 +267,7 @@ class StreamAttempt:
         if self._claim() and "async_failure" not in self.failure_logged_before:
             self.failure_recording = _record_in_background(
                 self.core.report_stream_failure(
-                    self._failure_logged(error), self._callbacks(sync=False), sent=self.request
+                    self.failure_logged(error), self._callbacks(sync=False), sent=self.request
                 )
             )
 
@@ -282,7 +282,7 @@ class StreamAttempt:
         a task of its own, so the record reads the error as the router left it by then, with its
         routing note when no real suspension came first. The attempt checked the logging object."""
         _record_in_background(
-            self.core.report_stream_failure(self._failure_logged(error), self._callbacks(sync=False), sent=self.request)
+            self.core.report_stream_failure(self.failure_logged(error), self._callbacks(sync=False), sent=self.request)
         )
 
     def report_success_sync(self) -> None:
@@ -293,7 +293,7 @@ class StreamAttempt:
     def report_failure_sync(self, error: BaseException) -> None:
         """A sync stream failed after it opened: counted and cooled down, with no request counted."""
         if self._claim() and "sync_failure" not in self.failure_logged_before:
-            logged: Final = self._failure_logged(error)
+            logged: Final = self.failure_logged(error)
             _record_now(
                 lambda: self.core.report_stream_failure_sync(logged, self._callbacks(sync=True), sent=self.request)
             )
@@ -1001,10 +1001,45 @@ def _chat_wrapper_init(
 
 
 class _AsyncChatStream(FallbackAwareStreamWrapper):
-    def __init__(self, generator: AsyncGenerator[object, None], model_response: CustomStreamWrapper) -> None:  # pyright: ignore[reportMissingSuperCall]  # _chat_wrapper_init calls it
+    def __init__(  # pyright: ignore[reportMissingSuperCall]  # _chat_wrapper_init calls it
+        self,
+        generator: AsyncGenerator[object, None],
+        model_response: CustomStreamWrapper,
+        attempt: StreamAttempt,
+        close_attempt: Callable[[], Awaitable[None]],
+    ) -> None:
         _chat_wrapper_init(self, generator, model_response)
         self._source_stream = model_response
         self._async_generator: Final = generator
+        self._attempt: Final = attempt
+        self._close_attempt: Final = close_attempt
+
+    def arm_disconnect_drain(self) -> None:
+        super().arm_disconnect_drain()
+        self._source_stream.arm_disconnect_drain()
+
+    def disconnect_drain_target(self) -> CustomStreamWrapper | None:
+        return None if self.fallback_headers_adopted else self._source_stream.disconnect_drain_target()
+
+    def report_disconnect_drain(self, last: object, error: Exception | None = None) -> None:
+        if error is not None:
+            self._attempt.report_failure(error)
+        else:
+            # a drain that began after the last chunk was returned reaches the end without an item,
+            # and one stopped early has only the usage its partial spend was billed on
+            self._attempt.report_success(
+                _chat_total_tokens(last)
+                or _usage_total_tokens(self._source_stream.final_usage())
+                or _usage_total_tokens(
+                    self._source_stream.logging_obj.model_call_details.get("standard_logging_object")
+                ),
+                last,
+            )
+
+    async def aclose(self) -> None:
+        await super().aclose()
+        with anyio.CancelScope(shield=True):
+            await self._close_attempt()
 
     def __aiter__(self) -> "_AsyncChatStream":  # pyright: ignore[reportIncompatibleMethodOverride]  # iterates the generator
         return self
@@ -1055,6 +1090,10 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
             await model_response.aclose()
         except BaseException as e:  # noqa: BLE001  # closing is best-effort
             verbose_router_logger.debug("stream_with_fallbacks: error closing model_response: %s", e)
+
+    async def close_attempt() -> None:
+        await close_model_response()
+        slot.close()
 
     async def stream_with_fallbacks() -> AsyncGenerator[object, None]:
         fallback_response: object = None  # rebind-ok: tracked for cleanup
@@ -1120,9 +1159,14 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                 verbose_router_logger.error("Fallback also failed: %s", fallback_error)
                 _raise_fallback_failure(fallback_error)
         finally:
+            # An attempt the proxy can still drain after a client disconnect stays open.
+            # The wrapper's aclose closes it once the drain is done.
+            keeps_attempt_open: Final = (
+                fallback_response is None and model_response.disconnect_drain_target() is not None
+            )
             with anyio.CancelScope(shield=True):
-                await close_model_response()
-                slot.close()
+                if not keeps_attempt_open:
+                    await close_attempt()
                 if fallback_response is not None and hasattr(fallback_response, "aclose"):
                     try:
                         await fallback_response.aclose()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # checked above
@@ -1131,7 +1175,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                             "stream_with_fallbacks: error closing fallback_response: %s", close_error
                         )
 
-    wrapped_response: Final = _AsyncChatStream(stream_with_fallbacks(), model_response)
+    wrapped_response: Final = _AsyncChatStream(stream_with_fallbacks(), model_response, attempt, close_attempt)
     # weak, so the generator closing over it does not keep the wrapper alive
     wrapper_ref: Final[weakref.ref[FallbackAwareStreamWrapper]] = weakref.ref(wrapped_response)
     return wrapped_response

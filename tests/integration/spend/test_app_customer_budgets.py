@@ -3,7 +3,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, time, timedelta, timezone
 from itertools import product
 from math import isclose
 from pathlib import Path
@@ -417,6 +417,14 @@ def _budget_headers(response: httpx.Response, level: str) -> dict[str, str]:
     return {name.removeprefix(prefix): value for name, value in response.headers.items() if name.startswith(prefix)}
 
 
+def _next_utc_day(moment: datetime) -> datetime:
+    return datetime.combine(moment.date() + timedelta(days=1), time(0), timezone.utc)
+
+
+def _next_utc_month(moment: datetime) -> datetime:
+    return datetime(moment.year + moment.month // 12, moment.month % 12 + 1, 1, tzinfo=timezone.utc)
+
+
 def test_responses_report_each_app_customer_budget_window_before_and_at_the_cap(app_gateway: Gateway) -> None:
     with wire_server(_streamed) as wire, app_gateway.scenario() as scenario:
         model: Final = scenario.model(
@@ -426,6 +434,7 @@ def test_responses_report_each_app_customer_budget_window_before_and_at_the_cap(
         )
         customer: Final = _customer(scenario)
         app_id, key = _app(scenario, model, "headers")
+        started: Final = datetime.now(timezone.utc)
         configured: Final = app_gateway.request(
             "PUT",
             f"{_APPS}/{app_id}/customer_organizations/{customer.organization}",
@@ -495,9 +504,13 @@ def test_responses_report_each_app_customer_budget_window_before_and_at_the_cap(
         _blocked(refused)
         assert windows(refused) == pytest.approx(expected(2 * _COST))
         assert float(_budget_headers(refused, "member")["spend"]) == pytest.approx(2 * _COST)
-        assert datetime.fromisoformat(_budget_headers(refused, "org")["budget-reset-at-1d"]) < datetime.fromisoformat(
-            _budget_headers(refused, "org")["budget-reset-at-30d"]
-        )
+        finished: Final = datetime.now(timezone.utc)
+        resets: Final = {
+            duration: datetime.fromisoformat(_budget_headers(refused, "org")[f"budget-reset-at-{duration}"])
+            for duration in ("1d", "30d")
+        }
+        assert resets["1d"] in {_next_utc_day(started), _next_utc_day(finished)}, resets
+        assert resets["30d"] in {_next_utc_month(started), _next_utc_month(finished)}, resets
 
 
 def test_member_override_blocks_only_that_member_within_its_app(
