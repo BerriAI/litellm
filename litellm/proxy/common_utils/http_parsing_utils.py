@@ -207,15 +207,18 @@ def coerce_numeric_form_fields(
     }
 
 
-_ASCII_DIGIT_MASK: Final = bytes(48 <= byte <= 57 for byte in range(256))
-_DIGIT_RUN_OF_AN_INTEGER_ORJSON_ROUNDS: Final = b"\x01" * 19
+_DIGITS_AND_MINUS_MASK: Final = bytes(1 if 48 <= byte <= 57 else 2 if byte == 45 else 0 for byte in range(256))
+_INTEGER_ABOVE_ORJSON_RANGE: Final = b"\x01" * 20
+_INTEGER_BELOW_ORJSON_RANGE: Final = b"\x02" + b"\x01" * 19
 
 
 def _decode_json(body: bytes) -> object:
-    """``orjson`` reads an integer below -2**63 or above 2**64-1 as a float. Such a literal has at least 19 digits
-    in a row, so only a body holding a run that long is decoded a second time, by the exact stdlib parser."""
+    """``orjson`` reads an integer above 2**64-1 or below -2**63 as a float. The first has at least 20 digits in a
+    row and the second a minus sign then at least 19, so only a body holding such a run is decoded a second time,
+    by the exact stdlib parser."""
     decoded: Final[object] = orjson.loads(body)
-    if _DIGIT_RUN_OF_AN_INTEGER_ORJSON_ROUNDS not in body.translate(_ASCII_DIGIT_MASK):
+    mask: Final = body.translate(_DIGITS_AND_MINUS_MASK)
+    if _INTEGER_ABOVE_ORJSON_RANGE not in mask and _INTEGER_BELOW_ORJSON_RANGE not in mask:
         return decoded
     try:
         exact: Final[object] = json.loads(body)

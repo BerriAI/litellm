@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use litellm_callbacks::{BudgetReservation, Host, Scalar};
 use litellm_callbacks_budgets::{CounterStep, CustomerWindow, Failure as Failed, post_call};
-use litellm_python_compat::json;
+use litellm_python_compat::scalar::python_value;
 use litellm_redis_store::{RequestRedis, spend_counters::SpendCounter};
 use litellm_spend_log_row::{
     LedgerColumns, LedgerInput, RowConfig, RowInput, SpendLogRow, SpendLogRowBuilder,
@@ -668,7 +668,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             RowConfig::from(&settings.row_config),
             std::sync::Arc::clone(&self.tokens),
         );
-        Ok(builder.build_row(&RowInput::from_value(&json::from_json(input))?)?)
+        Ok(builder.build_row(&RowInput::from_value(&python_value(&input))?)?)
     }
 
     /// The ledger columns, the record, then the post-write host call. Returns whether the

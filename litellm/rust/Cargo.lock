@@ -4011,6 +4011,7 @@ dependencies = [
  "litellm-callbacks-budgets",
  "litellm-coroutine",
  "litellm-db",
+ "litellm-host",
  "litellm-python-compat",
  "litellm-redaction",
  "litellm-redis-client",

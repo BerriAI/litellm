@@ -710,6 +710,39 @@ async fn a_failed_attempt_is_left_to_the_fallback(golden: (Json, Json)) {
 }
 
 #[rstest]
+#[case::above_u64("12345678901234567890123")]
+#[case::below_i64("-9223372036854775809")]
+#[tokio::test]
+async fn an_integer_beyond_64_bits_in_the_request_body_is_stored_as_the_number_the_caller_sent(
+    golden: (Json, Json),
+    #[case] digits: &str,
+) {
+    let (config, mut row) = golden;
+    row["stores_prompts"] = json!(true);
+    row["litellm_params"]["proxy_server_request"] =
+        json!({"body": {"count": litellm_host::raw_json::encode(digits)}});
+    let harness = harness(Store::default());
+
+    run(
+        &harness,
+        input(
+            Hook::AttemptEnded,
+            success(&config, row),
+            priced(0.25),
+            None,
+        ),
+        false,
+    )
+    .await;
+
+    let stored = row_json(&queued(&harness)[0])["proxy_server_request"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(stored, format!("{{\"count\": {digits}}}"));
+}
+
+#[rstest]
 #[tokio::test]
 async fn enrichment_fills_the_row_metadata_the_key_left_empty(golden: (Json, Json)) {
     let (config, mut row) = golden;
