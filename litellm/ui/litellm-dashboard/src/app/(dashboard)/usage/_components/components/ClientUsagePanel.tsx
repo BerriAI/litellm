@@ -149,6 +149,7 @@ export default function ClientUsagePanel({
   const canFilterPerson = canChooseUser && !teamId && !accessError;
   const canRetry = !accessError && (scopedRequest || canChooseUser);
   const ready = !pending && !error;
+  const showToolFilter = onClearFilters && teamLabel && !accessError;
   const retryModels = () => {
     void summaryQuery.refetch();
     onRetry?.();
@@ -176,7 +177,7 @@ export default function ClientUsagePanel({
               </SheetDescription>
             </div>
           </div>
-          {onClearFilters && teamLabel && !accessError && (
+          {showToolFilter && (
             <div className="mt-3 flex items-center justify-between gap-3 rounded-md bg-muted px-3 py-2 text-xs">
               <p>
                 {userId
