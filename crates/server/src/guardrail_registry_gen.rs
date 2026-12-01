@@ -250,5 +250,29 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["straiker"],
         Arc::new(litellm_infra_guardrails_saas::straiker::StraikerDriver::new()),
     )?;
+    let registry = registry.register(
+        &["javelin"],
+        Arc::new(litellm_infra_guardrails_saas::javelin::JavelinDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["aim"],
+        Arc::new(litellm_infra_guardrails_saas::aim::AimDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["cato_networks"],
+        Arc::new(litellm_infra_guardrails_saas::cato_networks::CatoNetworksDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["llm_shield_proxy"],
+        Arc::new(litellm_infra_guardrails_saas::llm_shield_proxy::LlmShieldProxyDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["pangea"],
+        Arc::new(litellm_infra_guardrails_saas::pangea::PangeaDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["crowdstrike_aidr"],
+        Arc::new(litellm_infra_guardrails_saas::crowdstrike_aidr::CrowdStrikeAidrDriver::new()),
+    )?;
     Ok(registry)
 }
