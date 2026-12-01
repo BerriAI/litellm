@@ -313,7 +313,6 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             max_parallel_requests,
             global_max_parallel_requests,
             max_response_size_mb,
-            proxy_batch_write_at,
             disable_error_logs,
             store_prompts_in_spend_logs,
             maximum_spend_logs_retention_period,
@@ -339,7 +338,8 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             cancel_on_disconnect,
             infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
-        ]
+        ],
+        by: [proxy_batch_write_at => unschedulable]
     )
     .chain(other(
         "general_settings.",
@@ -347,6 +347,12 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         &HONORED_GENERAL_SETTINGS,
     ))
     .map(|key| spelled(config, key))
+}
+
+/// A `proxy_batch_write_at` Python cannot schedule: `null`, which fails its startup, or a negative
+/// or non-finite number of seconds.
+fn unschedulable(set: &Option<Option<f64>>) -> bool {
+    set.is_some_and(|seconds| seconds.and_then(crate::periodic::schedulable).is_none())
 }
 
 /// The settings router-core never reads. It reads every other one as Python's router does, and
@@ -613,12 +619,16 @@ mod tests {
         "general_settings:\n  required_customer_headers: [X-Tenant-ID]\n",
         "general_settings.required_customer_headers"
     )]
-    #[case::proxy_batch_write_at_is_zero(
-        "general_settings:\n  proxy_batch_write_at: 0\n",
+    #[case::proxy_batch_write_at_is_null(
+        "general_settings:\n  proxy_batch_write_at: null\n",
         "general_settings.proxy_batch_write_at"
     )]
-    #[case::proxy_batch_write_at_is_fractional(
-        "general_settings:\n  proxy_batch_write_at: 60.5\n",
+    #[case::proxy_batch_write_at_is_negative(
+        "general_settings:\n  proxy_batch_write_at: -1\n",
+        "general_settings.proxy_batch_write_at"
+    )]
+    #[case::proxy_batch_write_at_is_infinite(
+        "general_settings:\n  proxy_batch_write_at: .inf\n",
         "general_settings.proxy_batch_write_at"
     )]
     #[case::disable_error_logs_is_false(
@@ -766,6 +776,19 @@ mod tests {
     )]
     fn a_messages_setting_the_native_call_reads_as_python_does_is_not_named(#[case] yaml: &str) {
         assert_eq!(written(yaml), Vec::<String>::new());
+    }
+
+    #[rstest]
+    #[case::whole_seconds("60")]
+    #[case::fractional_seconds("0.5")]
+    #[case::zero("0")]
+    fn a_batch_write_interval_python_schedules_is_not_named(#[case] seconds: &str) {
+        assert_eq!(
+            written(&format!(
+                "general_settings:\n  proxy_batch_write_at: {seconds}\n"
+            )),
+            Vec::<String>::new()
+        );
     }
 
     #[rstest]

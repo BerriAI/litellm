@@ -99,11 +99,13 @@ impl AppState {
         let database_unread = matches!(connected, db::Connected::Unread);
         let connected = connected.pools();
         let auth_cache = Arc::new(auth_cache(config, &redis, system_clock()));
+        let batch_write_at = periodic::batch_write_at(&config.general_settings, environment);
         let spend_logs = connected.as_ref().map(|(_, repositories)| {
             Arc::new(SpendLog::start(
                 repositories,
                 &redis,
                 &variables,
+                batch_write_at,
                 auth_cache.clone(),
             ))
         });
@@ -142,7 +144,7 @@ impl AppState {
                 let flush = gateway_requests_flush(
                     requests.clone(),
                     GatewayRequestRepository::new(repositories.clone()),
-                    environment,
+                    batch_write_at,
                 );
                 let spend_counters = spend_logs.spend_counters().clone();
                 let auth_store =
@@ -260,10 +262,10 @@ impl AppState {
 fn gateway_requests_flush(
     requests: Arc<GatewayRequests>,
     repository: GatewayRequestRepository,
-    environment: &Environment,
+    batch_write_at: Duration,
 ) -> PeriodicJob {
     let repository = Arc::new(repository);
-    PeriodicJob::start(periodic::batch_write_interval(environment), move || {
+    PeriodicJob::start(periodic::batch_write_interval(batch_write_at), move || {
         let (requests, repository) = (requests.clone(), repository.clone());
         async move { requests.flush(&repository).await }
     })
