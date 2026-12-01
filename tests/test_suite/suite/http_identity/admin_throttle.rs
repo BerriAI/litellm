@@ -100,6 +100,28 @@ async fn expensive_routes_use_the_stricter_counter() {
 }
 
 #[tokio::test]
+async fn invitation_resend_uses_the_stricter_counter() {
+    let rig = AdminRig::with_throttle("admin_throttle_resend", limits(1000, 1000, 1)).await;
+    let who = admin(&rig, "a@example.test").await;
+    let resend = |who: &Browser| {
+        who.write(
+            Method::POST,
+            "/admin/v1/invitations/01JZZZZZZZZZZZZZZZZZZZZZZZ/resend",
+        )
+        .json(&json!({}))
+        .send(&rig.app)
+    };
+    assert_ne!(resend(&who).await.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        resend(&who).await.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "the second resend in the minute"
+    );
+    // An ordinary write is counted in its own class and still passes.
+    assert_ne!(counted_write(&rig, &who).await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
 async fn counters_are_per_principal() {
     let rig = AdminRig::with_throttle("admin_throttle_principal", limits(1000, 1, 1000)).await;
     let first = admin(&rig, "a@example.test").await;

@@ -1,0 +1,146 @@
+# Integration notes (2026-12-01)
+
+Branch `feature/integration`, cut from `main` 98dc110af2. Branches merged with `git merge --no-ff`
+in the planned main order; `rerere` recorded every resolution below. Nothing was compiled, no
+cargo command was run: everything here is read-and-edit only.
+
+## Merge order and conflicts
+
+| # | Branch | Conflicting files | Notes |
+|---|---|---|---|
+| 1 | mcp-assembly | 0 | |
+| 2 | p12-replay | 0 | |
+| 3 | a2a-followups | 0 | |
+| 4 | p10-tenancy | 3 | `api-http/Cargo.toml`, `api-http/src/admin/mod.rs`, `domain/src/ids.rs` |
+| 5 | p10-pages | 2 | ledger, register |
+| 6 | p10-spend | 7 | |
+| 7 | p10-ops | 12 | |
+| 8 | p10-reqlogs | 15 | |
+| 9 | guardrails-batch | 1 | register |
+| 10 | p10-maintenance | 8 | |
+| 11 | p10-models | 17 | |
+| 12 | mcp-oauth | 3 | |
+| 13 | openapi-types | NOT MERGED | see "Unmerged: openapi-types" |
+| 14 | p10-pages-data | 0 | same head as p10-pages (d8e1f2591a), already contained |
+
+Fix-up commits on top of the merges (these are NOT conflict resolutions, so `rerere` will not
+replay them when each branch is merged into main one by one; merge `feature/integration` itself,
+or re-apply them): the last six commits of the branch, `fix(integration)` and the Task 46 commit.
+
+## Resolutions (branch pair, file, what was kept)
+
+Appended lists were kept from both sides (modules, `TABLE_ROUTES` rows, `utoipa` paths and
+schema lists, ledger sections, register sections, matrix fixtures). Notable ones:
+
+- p10-tenancy x mcp-assembly, `domain/src/ids.rs`: both define `AccessGroupId`. One definition
+  kept, next to `ToolId` and `LimitTemplateId`. `api-http/Cargo.toml`: `rmcp`, `rand`, `base64` all kept.
+- p10-pages / p10-ops / p10-reqlogs / guardrails-batch / mcp-oauth, register: sections numbered
+  98 (pages), 99 (ops), 100 (request log chain), 101 (old guardrail names), 102 (MCP authorization
+  server) after 97. The ledger sections of every track were kept in order of merge.
+- p10-spend x p10-tenancy, `server/identity_wiring.rs`, `startup.rs`: `IdentityParts` carries
+  `login_capture`, `instance` and `logout_hook`; all three are filled in `startup.rs`.
+- p10-ops, `api-http/src/admin/openapi.rs`: the `TABLE_ROUTES` rows of spend/billing-operations ended in a
+  tuple that was opened in one side and closed in the other; the closing `),` was restored.
+- p10-ops, `server/config.rs`: `[system]` field gets `#[serde(default)]` (the attribute was lost in the
+  textual merge); `[admin]` and `[system]` checks both run.
+- p10-ops x p10-spend/tenancy, `identity_wiring.rs`: the second `AdminAuth::new` of p10-ops was
+  dropped (the throttled one of p10-tenancy stays), `license_api` and `me_routes` of p10-ops kept.
+- p10-reqlogs x p10-tenancy, `app/admin/settings.rs`, `ports/settings.rs`, `api-http/admin/settings.rs`:
+  `get_defaults/put_defaults` (tenancy, `?org_id=`) and `get_override/put_override` (request log
+  policy, `?org_id=&team_id=`) coexist. `store` now takes `(org, team)` and both `put` and
+  `put_override` go through it (the tail of `put_override` was a copy of it); `SettingsAdmin::new`
+  takes `pattern_limits`; `put_defaults` validates with the same `pattern_limits`. `ports::SettingsRepo`
+  keeps both `org_bounds` and `team_org`.
+- p10-reqlogs, `server/config.rs`: `AdminSection` and `RequestLogSection` text was interleaved by git; both
+  structs rebuilt in full.
+- p10-reqlogs, `infra_postgres/request_log_schema.rs` (add/add): same prefix on both sides; the two
+  extra tests of p10-reqlogs kept.
+- p10-maintenance, `http_identity/admin_identity.rs`: `AdminRig::build(case, creation, throttle, maintenance)`
+  with constructors `with_invitations`, `with_throttle`, `in_maintenance`.
+- p10-models x p10-reqlogs/tenancy, `app/admin/settings.rs`: `SettingsAdmin` holds both
+  `pattern_limits` and `global_groups` (`with_global_groups`); the routing defaults check runs in `put`
+  before `store`. `identity_wiring.rs`: `.with_global_groups(..)` chained after `pattern_limits`; the
+  tenancy routes replace `team_routes`, pricing and passthrough wiring appended.
+- p10-models, `tests/app/jobs_p3.rs`: p10-ops tests (health log, manual check) and p10-models tests
+  (margin pricing of the probe) interleaved; all kept.
+- mcp-oauth, `startup.rs`: `mcp_gateway::admin(..).await?` (now async) followed by ops and model wiring.
+
+## Task 46 (server assembly)
+
+The assembly pieces already exist in the merged tree (`identity_wiring` mounts the management
+routers of identity/tenancy/spend/settings/pricing/passthrough, `ops_wiring`, `models_wiring`,
+`mcp_gateway`, `mcp_wiring`, `p9_wiring`, `request_log_routes`; `http_listen` mounts all of them and
+the console for `Role::All | Role::Admin` only). So no `admin_wiring.rs` or `request_log_wiring.rs`
+was created (the plan listed them; creating them would only move code). Changes made:
+
+- `request_log_services` takes the role: the queue, the writer task, the policy refresh and the hook
+  exist on `All | DataPlane` only (log event `request_log_writer_started`); the four leader-elected
+  request log jobs are registered on every role (the scheduler elects what the role runs).
+  The old code returned before registering the jobs when the redactor could not be built.
+- `/admin/v1/access-groups` is mounted once (tenancy router); the MCP access group router is no
+  longer mounted (semantic conflict 1).
+- `[admin.limits]` is one struct (`bulk_max_items`, `export_max_rows`); `[billing] import_max_items`
+  removed, the billing import uses `[admin.limits] bulk_max_items` (plan Task 46b). The example
+  config gains `[postgres.pools] logging`, `[console]`, `[request_log]`, `export_max_rows`.
+- `POST /system/kek` invalid transition returns 409 `state_conflict` (`AdminFailure::StateConflict`).
+- `resend` is an `Expensive` throttle class (`EXPENSIVE_SEGMENTS`), with a test.
+- Tests: `tests/test_suite/suite/server/p10_wiring.rs` (9 of the 10 planned; see below).
+
+Not done: `p10_wiring::rbac_capabilities_replace_the_platform_table` and the `RbacCapabilities`
+replacement of `PlatformCapabilities`: no branch contains the Task 3 `RbacCapabilities` (grep finds no
+such type), so the test has nothing to run against.
+
+## Unmerged: openapi-types
+
+The branch rewrites `TABLE_ROUTES` from 4-tuples to 6-tuples with `Request::{None, Free, Schema(..)}`
+and `Reply::..` for every row, and a test (`no_admin_operation_has_an_untyped_json_body_off_the_allowlist`)
+keeps them typed. The merged tree has 362 table rows against the 218 of the branch's base: 144 rows
+added by p10-tenancy (organizations, teams, projects, users, end-users, tags, service accounts,
+limit templates, access groups, grants, tenant defaults, memberships), p10-spend (spend, exports,
+billing operations), p10-ops (health, system, cache, provider connections, invitations), p10-models
+(model groups, deployments, credentials, routing, meta) have no request body or reply type. That
+needs a typing pass (and `ToSchema` types for those routes) by the owner of openapi-types, on top of
+this branch; a text merge cannot invent it. Its other conflicts are plain appends (`invitations.rs`,
+`mcp_settings.rs` structs after the new handlers; the schema list in `openapi.rs`; `openapi_doc.rs`
+tests next to the legacy-route tests). Also needed once, at GO: regenerate the committed OpenAPI
+documents and run `xtask sqlx-prepare` (many branches added `sqlx::query!` calls).
+
+## Semantic conflicts a text merge does not show
+
+1. **Two `/admin/v1/access-groups` surfaces** (mcp-assembly `mcp_catalog::access_groups_router`,
+   `ports::mcp_catalog::AccessGroupRow`, `app::mcp::access::AccessGroupService`, servers as members,
+   `PUT {id}` replaces the server set; p10-tenancy `tenant_objects`, `ports::tenancy::AccessGroupRow`,
+   `GrantAdmin`, `PATCH {id}`, `PUT {id}/members` writes model group members). Mounted together,
+   axum panics at startup on the overlapping GET/POST/GET{id}/DELETE routes. Both write
+   `access_group_members`, each leaving the other's member kind untouched. Done in Task 46: only the
+   tenancy router is mounted. Recommended: extend the tenancy `PUT {id}/members` body with
+   `mcp_servers` (reusing the MCP catalog validation), delete the MCP access group router, service
+   and tests, and keep one `AccessGroupRow`.
+2. **Duplicate `AdminSection`/`AdminLimitsSection`** (p10-spend and p10-tenancy both defined them in
+   `server/config.rs`, in different places, so git merged both). Fixed, one definition.
+3. **Bulk bound named twice** (`[billing] import_max_items`, `[admin.limits] bulk_max_items`). Fixed to
+   the plan's `bulk_max_items`.
+4. **Writes sealed under a KEK while it rotates.** `AdminFailure::KekRotating` (p10-models) is produced only
+   by credential writes (`CredentialRepoError::StaleKek`). Other writers that seal under the KEK
+   (p10-ops provider connection tokens, MCP credentials of mcp-assembly and mcp-oauth) were not checked
+   for the same stale-KEK answer; to verify, and map them to `KekRotating` where they can fail the same
+   way.
+5. **Access to `me/provider-connections`** (p10-ops: only `member` and platform roles hold
+   `ProviderConnections`; team and org administrators do not) must match what the p10-pages
+   `chat-credentials` page shows to a team or organization administrator when that page is wired to it.
+6. **p10-pages "not available" pages**: the routes of p10-tenancy, p10-ops, p10-spend, p10-reqlogs and
+   p10-models now exist; the pages still render "unavailable" and the follow-up list in the p10-pages
+   ledger entry (4) is the wiring to do on this branch.
+7. **Request log writer drain.** `RequestLogWriter::fill` waits up to `batch_interval` for more
+   records and does not watch the shutdown token, so a `batch_interval` longer than the shutdown
+   grace loses the batch in flight. Recommended: validate `request_log.batch_interval <=
+   request_log.shutdown_grace` (and the server `shutdown_grace`) in `RequestLogSection::check`, or
+   select on the token in `fill`. The p10_wiring test uses 3 s against a 5 s grace.
+8. **`ActiveProbe` and `HealthView` health log** is wired twice (`startup.rs` for the probe and the
+   router, `ops_wiring.rs` for the manual check); both use `PgHealthChecks`, no conflict, but the
+   manual check and the circuit rows share one writer type and one table; keep it that way.
+9. **Route parameter names** at the same position differ (`/admin/v1/sessions/{id}` and
+   `/admin/v1/sessions/{session_id}/request-logs`): fine with matchit 0.8 (remapped), recorded so
+   nobody downgrades it.
+10. **Register numbers**: `main` already repeats 55 to 63 (pre-existing); the numbers added here are
+    98 to 102.

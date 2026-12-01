@@ -774,6 +774,7 @@ async fn start(
         Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
         p8_core.ops(),
         instance,
+        role,
         &mut jobs,
         life.tasks(),
     )
@@ -3017,10 +3018,11 @@ impl PlatformExport {
     }
 }
 
-/// The request log (design §8.26.3): the queue and its single writer task, the policy refresh, the
-/// hook the edge opens a context with, and the four leader-elected jobs. `None` when
-/// `[request_log] enabled` is false. A policy that cannot be read at start is logged and the
-/// platform default (no body kept) applies until a refresh succeeds.
+/// The request log (design §8.26.3): on the roles that admit requests the queue and its single
+/// writer task, the policy refresh and the hook the edge opens a context with; on every role the
+/// four leader-elected jobs. `None` when `[request_log] enabled` is false or the role admits no
+/// request. A policy that cannot be read at start is logged and the platform default (no body
+/// kept) applies until a refresh succeeds.
 #[allow(clippy::too_many_arguments)] // the pieces the log is wired from
 async fn request_log_services(
     cfg: &BootstrapConfig,
@@ -3029,6 +3031,7 @@ async fn request_log_services(
     metrics: Arc<dyn ServiceMetrics>,
     ops: Arc<dyn OpsAlertWriter>,
     instance: InstanceId,
+    role: Role,
     jobs: &mut JobScheduler<PgJobLock, PgJobRunRepo, SystemClock>,
     tasks: Tasks<'_>,
 ) -> Option<Arc<litellm_app::request_log::RequestLogHook>> {
@@ -3036,53 +3039,12 @@ async fn request_log_services(
         RequestLogErasure, RequestLogPartitions, RequestLogRetention, RequestLogRetentionJob,
         RequestLogShortRetention,
     };
-    use litellm_app::request_log::{
-        PolicyCache, RequestLogHook, RequestLogQueue, ServiceLogMetrics,
-    };
-    use litellm_infra_postgres::request_log::{
-        PgRequestLogMaintenance, PgRequestLogPolicyRepo, RequestLogWriter,
-    };
+    use litellm_infra_postgres::request_log::PgRequestLogMaintenance;
     let section = &cfg.request_log;
     if !section.enabled {
         tracing::info!(event = "request_log_disabled");
         return None;
     }
-    let log_metrics: Arc<dyn litellm_ports::request_log::RequestLogMetrics> =
-        Arc::new(ServiceLogMetrics(metrics));
-    let rollups = Arc::new(litellm_domain::request_log::RollupAccumulator::new());
-    let (sink, receiver) = RequestLogQueue::new(
-        section.queue_capacity,
-        Arc::clone(&log_metrics),
-        Arc::clone(&rollups),
-    );
-    let writer = RequestLogWriter::new(
-        pools.logging().clone(),
-        Arc::clone(sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
-        log_metrics,
-        rollups,
-        ops,
-    );
-    let Tasks { stop, set } = tasks;
-    set.spawn(writer.run(receiver, section.writer(), stop.clone()));
-    let policy = PolicyCache::new();
-    let policy_repo = PgRequestLogPolicyRepo::new(pools);
-    if let Err(error) = policy.refresh(&policy_repo).await {
-        tracing::warn!(event = "request_log_policy_load_failed", %error);
-    }
-    set.spawn(
-        policy
-            .clone()
-            .run(policy_repo, section.policy_refresh, stop.clone()),
-    );
-    let redactor = match litellm_util::redaction::SecretRedactor::new(
-        litellm_util::redaction::DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH,
-    ) {
-        Ok(redactor) => redactor,
-        Err(error) => {
-            tracing::error!(event = "request_log_redactor_failed", %error);
-            return None;
-        }
-    };
     let retention = RequestLogRetention {
         details_days: cfg.retention.request_log_days,
         bodies_days: cfg.retention.body_retention_cap_days,
@@ -3107,6 +3069,65 @@ async fn request_log_services(
         repo: PgRequestLogMaintenance::new(pools),
         ids: UlidGen,
     }));
+    if !matches!(role, Role::All | Role::DataPlane) {
+        return None;
+    }
+    request_log_hook(cfg, pools, sealer, metrics, ops, instance, tasks).await
+}
+
+/// The queue, the writer task, the policy refresh and the hook of an instance that admits
+/// requests; `None` when the redaction of the log cannot be built.
+async fn request_log_hook(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    sealer: &Arc<PgTeamSealer>,
+    metrics: Arc<dyn ServiceMetrics>,
+    ops: Arc<dyn OpsAlertWriter>,
+    instance: InstanceId,
+    tasks: Tasks<'_>,
+) -> Option<Arc<litellm_app::request_log::RequestLogHook>> {
+    use litellm_app::request_log::{
+        PolicyCache, RequestLogHook, RequestLogQueue, ServiceLogMetrics,
+    };
+    use litellm_infra_postgres::request_log::{PgRequestLogPolicyRepo, RequestLogWriter};
+    let section = &cfg.request_log;
+    let log_metrics: Arc<dyn litellm_ports::request_log::RequestLogMetrics> =
+        Arc::new(ServiceLogMetrics(metrics));
+    let rollups = Arc::new(litellm_domain::request_log::RollupAccumulator::new());
+    let (sink, receiver) = RequestLogQueue::new(
+        section.queue_capacity,
+        Arc::clone(&log_metrics),
+        Arc::clone(&rollups),
+    );
+    let writer = RequestLogWriter::new(
+        pools.logging().clone(),
+        Arc::clone(sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+        log_metrics,
+        rollups,
+        ops,
+    );
+    let Tasks { stop, set } = tasks;
+    set.spawn(writer.run(receiver, section.writer(), stop.clone()));
+    tracing::info!(event = "request_log_writer_started");
+    let policy = PolicyCache::new();
+    let policy_repo = PgRequestLogPolicyRepo::new(pools);
+    if let Err(error) = policy.refresh(&policy_repo).await {
+        tracing::warn!(event = "request_log_policy_load_failed", %error);
+    }
+    set.spawn(
+        policy
+            .clone()
+            .run(policy_repo, section.policy_refresh, stop.clone()),
+    );
+    let redactor = match litellm_util::redaction::SecretRedactor::new(
+        litellm_util::redaction::DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH,
+    ) {
+        Ok(redactor) => redactor,
+        Err(error) => {
+            tracing::error!(event = "request_log_redactor_failed", %error);
+            return None;
+        }
+    };
     Some(RequestLogHook::new(
         Arc::new(sink),
         Arc::new(policy),

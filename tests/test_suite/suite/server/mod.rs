@@ -13,6 +13,7 @@ mod mcp_assembly;
 mod mcp_wiring;
 mod p9_wiring;
 mod p10_maintenance;
+mod p10_wiring;
 mod roles;
 mod seed;
 mod startup;
