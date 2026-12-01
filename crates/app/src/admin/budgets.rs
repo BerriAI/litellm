@@ -110,7 +110,7 @@ fn self_read_reach(actor: &Actor) -> Result<BalanceReach, AdminFailure> {
     Ok(reach)
 }
 
-fn acting_user(actor: &Actor) -> Result<UserId, AdminFailure> {
+pub(super) fn acting_user(actor: &Actor) -> Result<UserId, AdminFailure> {
     match actor.subject.caller {
         Caller::Session { user }
         | Caller::Key {

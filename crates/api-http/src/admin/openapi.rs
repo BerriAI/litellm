@@ -1326,6 +1326,30 @@ const TABLE_ROUTES: &[(&str, &str, &str, &str)] = &[
         "users",
         "set_allowance",
     ),
+    ("GET", "/admin/v1/spend", "spend", "query"),
+    ("GET", "/admin/v1/spend/events", "spend", "events"),
+    ("GET", "/admin/v1/spend/capture-rate", "spend", "capture_rate"),
+    ("POST", "/admin/v1/spend/exports", "spend-exports", "create_export"),
+    ("GET", "/admin/v1/spend/exports/{id}", "spend-exports", "read_export"),
+    (
+        "GET",
+        "/admin/v1/spend/exports/{id}/download",
+        "spend-exports",
+        "download_export",
+    ),
+    ("GET", "/admin/v1/billing-operations", "billing-operations", "list_operations"),
+    (
+        "GET",
+        "/admin/v1/billing-operations/{id}",
+        "billing-operations",
+        "read_operation",
+    ),
+    (
+        "POST",
+        "/admin/v1/billing-operations/{id}/resolve",
+        "billing-operations",
+        "resolve_operation",
+    ),
 ];
 
 /// The document, as pretty JSON with a trailing newline (the committed file's exact form).

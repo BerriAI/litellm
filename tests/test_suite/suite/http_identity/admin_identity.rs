@@ -404,6 +404,43 @@ impl AdminRig {
             )),
             public_edge.clone(),
         );
+        let spend_routes = litellm_api_http::admin::spend::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::spend::SpendAdmin::new(
+                litellm_infra_postgres::spend_admin::PgSpendReadRepo::new(&base.pools),
+                PgTenancyRepo::new(&base.pools),
+            )),
+            public_edge.clone(),
+        )
+        .merge(litellm_api_http::admin::exports::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::exports::ExportAdmin::new(
+                litellm_infra_postgres::spend_exports::PgSpendExports::new(&base.pools),
+                UlidGen,
+            )),
+            public_edge.clone(),
+        ))
+        .merge(litellm_api_http::admin::billing_ops::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::billing_ops::BillingOpsAdmin::new(
+                litellm_infra_postgres::billing_ops::PgBillingOpsRepo::new(&base.pools),
+                litellm_app::billing::ManualResolution::new(
+                    litellm_infra_postgres::billing::PgBillingRepo::new(
+                        &base.pools,
+                        litellm_infra_postgres::billing::BillingConfig {
+                            lease_ttl: Duration::from_secs(600),
+                            accrual_lookback_days: 7,
+                        },
+                        Arc::new(UlidGen),
+                    ),
+                    litellm_domain::ids::InstanceId::new(Ulid::new()),
+                ),
+                PgIdempotencyRepo::new(&base.pools),
+                UlidGen,
+                litellm_util::redaction::SecretRedactor::new(16).unwrap(),
+            )),
+            public_edge.clone(),
+        ));
         let app = admin_router(state)
             .merge(playground_router(
                 admin_auth,
@@ -417,6 +454,7 @@ impl AdminRig {
             ))
             .merge(settings_routes)
             .merge(budget_routes)
+            .merge(spend_routes)
             .merge(key_view_routes)
             .merge(team_routes)
             .merge(ui_config_routes)
