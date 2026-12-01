@@ -7,6 +7,7 @@ pub mod alerting;
 pub mod async_jobs;
 pub mod audit;
 pub mod auth;
+pub mod admin_audit;
 pub mod admin_keys;
 pub mod billing;
 pub mod budgets;

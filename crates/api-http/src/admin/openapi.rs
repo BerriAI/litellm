@@ -208,6 +208,8 @@ pub struct AdminApi;
 /// The admin routes whose handlers carry no `#[utoipa::path]` of their own: `(method, path, tag,
 /// handler)`. A route test keeps this table and the routers equal.
 const TABLE_ROUTES: &[(&str, &str, &str, &str)] = &[
+    ("GET", "/admin/v1/audit-logs", "audit-logs", "list"),
+    ("GET", "/admin/v1/audit-logs/{id}", "audit-logs", "read"),
     ("GET", "/admin/v1/agents", "agents", "list"),
     ("POST", "/admin/v1/agents", "agents", "create"),
     ("POST", "/admin/v1/agents/discover", "agents", "discover"),
