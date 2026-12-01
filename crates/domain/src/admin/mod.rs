@@ -1,5 +1,6 @@
 //! Management-API rules that are pure functions of who is asking (design §8.11; plan P10 Task 8).
 
+pub mod fallback_graph;
 pub mod settings;
 
 use std::collections::BTreeSet;
