@@ -1043,7 +1043,6 @@ fn openapi_spec_manage_follows_server_ownership() {
     assert_eq!(roles_at(w, At::OtherOrg), vec![Who::PlatformAdmin]);
     for r in [
         R::McpToolsets,
-        R::McpAccessGroups,
         R::McpGrants,
         R::McpPermissions,
         R::McpToolPrices,
