@@ -20,8 +20,6 @@ from openai.types.responses import ResponseInputParam
 from proxy_client import ProxyClient
 from sdk_clients import NO_PROXY_CACHE, SdkClients
 
-pytestmark = [pytest.mark.e2e, pytest.mark.provider_live]
-
 MODELS: Final = ("gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol")
 CONVERSATION_ATTEMPTS: Final = 3
 SECONDS_BETWEEN_TURNS: Final = 3.0
@@ -96,7 +94,7 @@ BACKENDS: Final = tuple(
 )
 
 
-def _backends(surface: Surface, assertion: str) -> tuple[ParameterSet, ...]:
+def backends(surface: Surface, assertion: str) -> tuple[ParameterSet, ...]:
     return tuple(
         pytest.param(
             backend,
@@ -180,7 +178,7 @@ def _responses_input(prompt: str, turns: tuple[Turn, ...]) -> ResponseInputParam
     return [{"role": "system", "content": prompt}, *earlier, {"role": "user", "content": _question(len(turns))}]
 
 
-def _chat_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
+def chat_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
     client: Final = sdk.openai(key)
 
     def send(prompt: str, turns: tuple[Turn, ...]) -> Turn:
@@ -201,7 +199,7 @@ def _chat_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
     return send
 
 
-def _messages_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
+def messages_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
     client: Final = sdk.anthropic(key)
 
     def send(prompt: str, turns: tuple[Turn, ...]) -> Turn:
@@ -237,7 +235,7 @@ def _responses_turn(client: OpenAI, model: str, request_input: ResponseInputPara
     )
 
 
-def _responses_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
+def responses_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
     client: Final = sdk.openai(key)
 
     def send(prompt: str, turns: tuple[Turn, ...]) -> Turn:
@@ -246,7 +244,7 @@ def _responses_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
     return send
 
 
-def _chained_responses_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
+def chained_responses_sender(sdk: SdkClients, key: str, model: str) -> TurnSender:
     client: Final = sdk.openai(key)
 
     def send(prompt: str, turns: tuple[Turn, ...]) -> Turn:
@@ -271,55 +269,30 @@ def _reads_more_cached_tokens_every_turn(turns: tuple[Turn, ...]) -> bool:
     return all(earlier.cached_tokens < later.cached_tokens for earlier, later in itertools.pairwise(turns))
 
 
-def _converse_until_the_cache_grows(send: TurnSender, attempts: int) -> tuple[Turn, ...]:
+def _conversations_until_the_cache_grows(send: TurnSender, attempts: int) -> tuple[tuple[Turn, ...], ...]:
     turns: Final = _continue(send, _system_prompt(unique_marker()), ())
     if _reads_more_cached_tokens_every_turn(turns) or attempts <= 1:
-        return turns
-    return _converse_until_the_cache_grows(send, attempts - 1)
+        return (turns,)
+    return (turns, *_conversations_until_the_cache_grows(send, attempts - 1))
 
 
-def _register(proxy: ProxyClient, resources: ResourceManager, backend: Backend) -> str:
+def register(proxy: ProxyClient, resources: ResourceManager, backend: Backend) -> str:
     model: Final = f"e2e-prompt-cache-growth-{backend.id}-{unique_marker()}"
     model_id: Final = proxy.create_model(model, backend.litellm_params)
     resources.defer(lambda: proxy.delete_model(model_id))
     return model
 
 
-def _assert_cached_tokens_grow_every_turn(send: TurnSender) -> None:
-    turns: Final = _converse_until_the_cache_grows(send, CONVERSATION_ATTEMPTS)
+def _cached_tokens(turns: tuple[Turn, ...]) -> list[int]:
+    return [turn.cached_tokens for turn in turns]
+
+
+def assert_cached_tokens_grow_every_turn(send: TurnSender) -> None:
+    conversations: Final = _conversations_until_the_cache_grows(send, CONVERSATION_ATTEMPTS)
+    turns: Final = conversations[-1]
 
     assert all(turn.text for turn in turns), turns
     assert _reads_more_cached_tokens_every_turn(turns), (
-        f"cached input tokens per turn were {[turn.cached_tokens for turn in turns]} "
-        f"in the best of {CONVERSATION_ATTEMPTS} conversations, every turn should read more than the one before it"
+        f"cached input tokens per turn were {[_cached_tokens(conversation) for conversation in conversations]} "
+        f"across {len(conversations)} conversations, one of them should read more on every turn than the turn before"
     )
-
-
-class TestPromptCacheGrowsEveryTurn:
-    @pytest.mark.parametrize("backend", _backends("chat_completions", "cached_tokens_grow_every_turn"))
-    def test_chat_completions_conversation_reads_more_cached_tokens_every_turn(
-        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, backend: Backend
-    ) -> None:
-        key: Final = resources.key()
-        _assert_cached_tokens_grow_every_turn(_chat_sender(sdk, key, _register(proxy, resources, backend)))
-
-    @pytest.mark.parametrize("backend", _backends("messages", "cached_tokens_grow_every_turn"))
-    def test_messages_conversation_reads_more_cached_tokens_every_turn(
-        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, backend: Backend
-    ) -> None:
-        key: Final = resources.key()
-        _assert_cached_tokens_grow_every_turn(_messages_sender(sdk, key, _register(proxy, resources, backend)))
-
-    @pytest.mark.parametrize("backend", _backends("responses", "cached_tokens_grow_every_turn"))
-    def test_responses_conversation_reads_more_cached_tokens_every_turn(
-        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, backend: Backend
-    ) -> None:
-        key: Final = resources.key()
-        _assert_cached_tokens_grow_every_turn(_responses_sender(sdk, key, _register(proxy, resources, backend)))
-
-    @pytest.mark.parametrize("backend", _backends("responses", "cached_tokens_grow_with_previous_response_id"))
-    def test_responses_conversation_continued_by_previous_response_id_reads_more_cached_tokens_every_turn(
-        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, backend: Backend
-    ) -> None:
-        key: Final = resources.key()
-        _assert_cached_tokens_grow_every_turn(_chained_responses_sender(sdk, key, _register(proxy, resources, backend)))
