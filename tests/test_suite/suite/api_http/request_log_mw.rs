@@ -22,7 +22,7 @@ use crate::app::inference::rig::chat;
 use crate::support::bounded;
 
 #[derive(Default)]
-struct Recorder(Mutex<Vec<RequestLogRecord>>);
+pub(super) struct Recorder(pub(super) Mutex<Vec<RequestLogRecord>>);
 
 impl RequestLogSink for Recorder {
     fn try_record(&self, record: RequestLogRecord, _: Option<BodyPayload>) {
@@ -44,7 +44,7 @@ impl RandomDraw for Draw {
     }
 }
 
-fn hook(sink: Arc<dyn RequestLogSink>, per_ip_per_min: u32) -> Arc<RequestLogHook> {
+pub(super) fn hook(sink: Arc<dyn RequestLogSink>, per_ip_per_min: u32) -> Arc<RequestLogHook> {
     RequestLogHook::new(
         sink,
         Arc::new(PolicyCache::new()),
@@ -56,7 +56,7 @@ fn hook(sink: Arc<dyn RequestLogSink>, per_ip_per_min: u32) -> Arc<RequestLogHoo
     )
 }
 
-async fn records(sink: &Recorder, n: usize) -> Vec<RequestLogRecord> {
+pub(super) async fn records(sink: &Recorder, n: usize) -> Vec<RequestLogRecord> {
     for _ in 0..100 {
         {
             let seen = sink.0.lock().unwrap();
@@ -187,6 +187,171 @@ async fn flood_of_bad_keys_increments_rollups_and_caps_detail_rows() {
         seen.iter().for_each(|r| counted.add(r));
         let total: i64 = counted.drain().requests.iter().map(|(_, c)| c.requests).sum();
         assert_eq!(total, 8, "the rollup counts every request");
+        site.close().await;
+    })
+    .await;
+}
+
+fn streamed(model: &str) -> serde_json::Value {
+    let mut body = chat(model);
+    body["stream"] = json!(true);
+    body
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_completed_stream_records_route_usage_and_cost_from_its_settlement() {
+    bounded(async {
+        let mut site = Site::open("rl_mw_stream_done", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        let sink = Arc::new(Recorder::default());
+        let app = site.app_with_request_log(hook(sink.clone(), 20));
+        let resp = app
+            .oneshot(post_json(CHAT, Some(site.key()), &streamed("alpha")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let seen = records(&sink, 1).await;
+        assert_eq!(seen.len(), 1);
+        let record = &seen[0];
+        assert_eq!(record.outcome, Outcome::Success);
+        assert!(record.stream, "the record says it was a stream");
+        assert!(
+            record.served_group_id.is_some() && record.deployment_id.is_some(),
+            "the settlement on the stream's own task reached the record"
+        );
+        assert!(record.usage_summary.is_some() && record.cost_display.is_some());
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stream_the_client_cuts_is_recorded_as_cancelled_after_it_settled() {
+    bounded(async {
+        let mut site = Site::open("rl_mw_stream_cut", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        site.rig.stall_next_stream();
+        let sink = Arc::new(Recorder::default());
+        let app = site.app_with_request_log(hook(sink.clone(), 20));
+        let resp = app
+            .oneshot(post_json(CHAT, Some(site.key()), &streamed("alpha")))
+            .await
+            .unwrap();
+        let mut frames = resp.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(10), futures_util::StreamExt::next(&mut frames))
+            .await
+            .unwrap();
+        assert!(first.is_some());
+        drop(frames);
+        let seen = records(&sink, 1).await;
+        let record = &seen[0];
+        assert_eq!(record.outcome, Outcome::ClientCancelled);
+        assert!(record.stream);
+        assert!(
+            record.served_group_id.is_some() && record.deployment_id.is_some(),
+            "a cut stream still names what served it: the record waited for the settlement"
+        );
+        assert!(record.usage_summary.is_some());
+        site.close().await;
+    })
+    .await;
+}
+
+#[derive(Default)]
+struct Bodies(Mutex<Vec<(RequestLogRecord, Option<BodyPayload>)>>);
+
+impl RequestLogSink for Bodies {
+    fn try_record(&self, record: RequestLogRecord, body: Option<BodyPayload>) {
+        self.0.lock().unwrap().push((record, body));
+    }
+}
+
+fn hook_with_policy(
+    sink: Arc<dyn RequestLogSink>,
+    policy: litellm_domain::request_log::RetentionPolicy,
+) -> Arc<RequestLogHook> {
+    let policies = PolicyCache::new();
+    policies.apply(litellm_ports::request_log::PolicyRows {
+        platform: Some(policy),
+        orgs: Vec::new(),
+        teams: Vec::new(),
+    });
+    RequestLogHook::new(
+        sink,
+        Arc::new(policies),
+        SecretRedactor::new(16).unwrap(),
+        AuthFailureDetailLimiter::new(50, 20),
+        Arc::new(Draw),
+        Arc::new(Now),
+        uuid::Uuid::nil(),
+    )
+}
+
+async fn one_call_with(
+    site: &Site,
+    hook: Arc<RequestLogHook>,
+    sink: &Bodies,
+) -> (RequestLogRecord, Option<BodyPayload>) {
+    let resp = site
+        .app_with_request_log(hook)
+        .oneshot(post_json(CHAT, Some(site.key()), &chat("alpha")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    for _ in 0..100 {
+        if let Some(found) = sink.0.lock().unwrap().pop() {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no record arrived");
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn bodies_are_stored_only_under_a_policy_that_keeps_them_and_a_masked_only_policy_without_a_masked_version_keeps_none()
+ {
+    use litellm_domain::admin::settings::BodyMode;
+    use litellm_domain::request_log::RetentionPolicy;
+    bounded(async {
+        let site = Site::open("rl_mw_bodies", Setup::default(), 100).await;
+        let sink = Arc::new(Bodies::default());
+        let off = one_call_with(
+            &site,
+            hook_with_policy(sink.clone(), RetentionPolicy::default()),
+            &sink,
+        )
+        .await;
+        assert!(off.1.is_none() && !off.0.body_stored, "the default policy keeps no body");
+
+        let all = RetentionPolicy {
+            body_mode: BodyMode::All,
+            ..RetentionPolicy::default()
+        };
+        let (record, payload) =
+            one_call_with(&site, hook_with_policy(sink.clone(), all.clone()), &sink).await;
+        let payload = payload.expect("the body policy keeps the bodies");
+        assert!(record.body_stored);
+        assert!(String::from_utf8_lossy(&payload.request).contains("alpha"));
+        assert!(!payload.response.is_empty());
+
+        let masked_only = RetentionPolicy {
+            redaction: litellm_domain::admin::settings::RedactionSettings {
+                use_guardrail_mask: true,
+                ..all.redaction.clone()
+            },
+            ..all
+        };
+        let (record, payload) =
+            one_call_with(&site, hook_with_policy(sink.clone(), masked_only), &sink).await;
+        assert!(
+            payload.is_none() && !record.body_stored,
+            "no masked version was handed over: nothing is kept"
+        );
         site.close().await;
     })
     .await;

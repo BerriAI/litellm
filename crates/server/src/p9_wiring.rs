@@ -213,6 +213,7 @@ where
         sse_keepalive: Some(cfg.a2a.sse_keepalive),
         tasks: services.tasks.clone(),
         shutdown: edge.shutdown.clone(),
+        request_log: edge.request_log.clone(),
     });
     Some((router, caller))
 }

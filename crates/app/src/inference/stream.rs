@@ -1063,9 +1063,26 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Err(error) => return Err(Box::pin(self.refuse_opening(run, error)).await),
         }
         let pipeline = CallPipeline::<E, A>::new(Arc::clone(&self.svc));
+        // The settlement at the end of the stream runs on a task of its own, outside the request's
+        // task-locals: it carries the request log context and holds the record open until the
+        // stream has settled, a cut one included.
+        let log = crate::request_log::RequestLogContext::current();
+        if let Some(log) = &log {
+            log.set_stream(true);
+        }
+        let hold = log
+            .as_ref()
+            .map(crate::request_log::RequestLogContext::hold_end);
         self.svc.tasks.spawn(
-            async move { pipeline.carry(run, Vec::new()).await }
-                .instrument(tracing::Span::current()),
+            async move {
+                let work = pipeline.carry(run, Vec::new());
+                match log {
+                    Some(log) => log.scope(work).await,
+                    None => work.await,
+                }
+                drop(hold);
+            }
+            .instrument(tracing::Span::current()),
         );
         Ok(CallResponse {
             status: 200,
@@ -1690,6 +1707,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         billed: Result<Billed, AppError>,
     ) {
         let settled = billed.is_ok();
+        if let Some(error) = &ended.error {
+            let fields = ErrorFields::of(error);
+            crate::request_log::RequestLogContext::with_current(|log| {
+                log.set_error(&fields.code, &fields.message);
+            });
+        }
         let closing = match (&ended.error, &billed) {
             (Some(error), _) => post_commit_error_frames(E::PROTOCOL, error),
             (None, Ok(_)) if ended.completed => ended

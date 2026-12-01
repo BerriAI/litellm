@@ -14,14 +14,12 @@ use axum::middleware::Next;
 use axum::response::Response;
 use http_body::{Frame, SizeHint};
 use litellm_app::error::AppError;
-use litellm_app::identity::api_auth::ApiAuthentication;
-use litellm_app::request_log::{RequestLogContext, ResponseEnd, ResponseFacts};
+use litellm_app::request_log::{RequestLogContext, RequestLogHook, ResponseEnd, ResponseFacts};
 use litellm_domain::ids::RequestId;
 use litellm_domain::request_log::{RouteFamily, Surface};
 
-use crate::client_ip::request_context;
+use crate::client_ip::{TrustedProxies, request_context};
 use crate::error::status_and_code;
-use crate::inference::Http;
 
 const X_REQUEST_ID: &str = "x-request-id";
 
@@ -42,7 +40,7 @@ impl LoggedError {
 }
 
 /// The protocol or endpoint family of a path, and the surface it belongs to.
-fn classify(path: &str) -> (Surface, &'static str) {
+pub(crate) fn classify(path: &str) -> (Surface, &'static str) {
     let p = path.trim_end_matches('/');
     let family = if p.ends_with("/chat/completions") {
         "chat"
@@ -65,20 +63,37 @@ fn classify(path: &str) -> (Surface, &'static str) {
     } else {
         "other"
     };
-    let surface = if p.contains("/realtime") {
-        Surface::Realtime
-    } else if p.starts_with("/a2a") {
-        Surface::A2a
+    let a2a = p.starts_with("/a2a") || p.starts_with("/v1/a2a");
+    let mcp = p == "/mcp" || p.starts_with("/mcp/");
+    let (surface, family) = if p.contains("/realtime") {
+        (Surface::Realtime, family)
+    } else if a2a {
+        (Surface::A2a, "a2a")
+    } else if mcp {
+        (Surface::Mcp, "mcp")
     } else {
-        Surface::Inference
+        (Surface::Inference, family)
     };
     (surface, family)
 }
 
-fn client_ip<A: ApiAuthentication + 'static>(
-    http: &Http<A>,
-    req: &Request,
-) -> Option<IpAddr> {
+/// What the log layer needs of the edge: the hook and the proxies that vouch for a forwarded address.
+#[derive(Clone)]
+pub struct LogEdge {
+    hook: Arc<RequestLogHook>,
+    trusted_proxies: TrustedProxies,
+}
+
+impl LogEdge {
+    pub fn new(hook: Arc<RequestLogHook>, trusted_proxies: TrustedProxies) -> LogEdge {
+        LogEdge {
+            hook,
+            trusted_proxies,
+        }
+    }
+}
+
+fn client_ip(edge: &LogEdge, req: &Request) -> Option<IpAddr> {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>()?.0;
     let (parts, _) = http::Request::new(()).into_parts();
     let mut parts = parts;
@@ -88,7 +103,7 @@ fn client_ip<A: ApiAuthentication + 'static>(
         request_context(
             &parts,
             peer,
-            &http.edge.trusted_proxies,
+            &edge.trusted_proxies,
             req.uri().path(),
             &[],
             &[],
@@ -99,15 +114,9 @@ fn client_ip<A: ApiAuthentication + 'static>(
 
 /// The middleware: opens the context, runs the request, and wraps the response body so the
 /// record is made when the body ends or is dropped.
-pub(crate) async fn log<A: ApiAuthentication + 'static>(
-    State(http): State<Arc<Http<A>>>,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    let Some(hook) = http.edge.request_log.clone() else {
-        return next.run(req).await;
-    };
-    let Some(ip) = client_ip(&http, &req) else {
+pub(crate) async fn log(State(edge): State<LogEdge>, mut req: Request, next: Next) -> Response {
+    let hook = Arc::clone(&edge.hook);
+    let Some(ip) = client_ip(&edge, &req) else {
         return next.run(req).await;
     };
     let (surface, family) = classify(req.uri().path());
@@ -190,11 +199,11 @@ impl LogOnEnd {
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(async move {
-                    ctx.finish(end);
+                    ctx.end_response(end);
                 });
             }
             Err(_) => {
-                ctx.finish(end);
+                ctx.end_response(end);
             }
         }
     }
@@ -239,5 +248,74 @@ impl Drop for LogOnEnd {
     fn drop(&mut self) {
         let complete = http_body::Body::is_end_stream(&self.inner);
         self.end(!complete);
+    }
+}
+
+/// Puts the log layer around `router`; without an edge the router is left as it is.
+pub(crate) fn attach(router: axum::Router, edge: Option<LogEdge>) -> axum::Router {
+    match edge {
+        Some(edge) => router.layer(axum::middleware::from_fn_with_state(edge, log)),
+        None => router,
+    }
+}
+
+/// The request's log context, when the request is logged.
+pub(crate) fn context_of(extensions: &http::Extensions) -> Option<Arc<RequestLogContext>> {
+    extensions.get::<Arc<RequestLogContext>>().cloned()
+}
+
+/// Names what served a request the log layer could only classify by path: the surface and family
+/// are those of the endpoint that took the request.
+pub(crate) fn claim(log: Option<&Arc<RequestLogContext>>, surface: Surface, family: &str) {
+    if let (Some(log), Some(family)) = (log, RouteFamily::new(family)) {
+        log.set_class(surface, family);
+    }
+}
+
+/// How a WebSocket ended, as far as its record is concerned.
+pub(crate) enum SocketClosing<'a> {
+    ClientClosed,
+    ClientFailed,
+    FrameTooLarge,
+    UpstreamEnded,
+    LimitReached,
+    FrameRejected,
+    Shutdown,
+    /// The task that ran the session did not report an end.
+    SessionLost,
+    Failed(&'a AppError),
+}
+
+/// Records how a socket ended: a socket is accepted with 101, so its record shows the status the
+/// close maps to, and a client that closed first leaves a plain success.
+pub(crate) fn note_socket_close(
+    hold: &litellm_app::request_log::EndHold,
+    closing: &SocketClosing<'_>,
+) {
+    match closing {
+        SocketClosing::ClientClosed => {}
+        SocketClosing::ClientFailed => hold.client_gone(),
+        SocketClosing::FrameTooLarge => {
+            hold.ended_with(413, "frame_too_large", "a frame was too large")
+        }
+        SocketClosing::UpstreamEnded => {
+            hold.ended_with(502, "upstream_closed", "the upstream closed the session")
+        }
+        SocketClosing::LimitReached => {
+            hold.ended_with(429, "session_limit_reached", "the session reached a limit")
+        }
+        SocketClosing::FrameRejected => {
+            hold.ended_with(400, "frame_rejected", "a frame of the client was refused")
+        }
+        SocketClosing::Shutdown => {
+            hold.ended_with(503, "shutting_down", "the gateway is shutting down")
+        }
+        SocketClosing::SessionLost => {
+            hold.ended_with(500, "internal_error", "the session task failed");
+        }
+        SocketClosing::Failed(error) => {
+            let (status, code) = status_and_code(error);
+            hold.ended_with(status.as_u16(), code, &error.to_string());
+        }
     }
 }
