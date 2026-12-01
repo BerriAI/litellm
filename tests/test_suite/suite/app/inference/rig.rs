@@ -434,6 +434,19 @@ impl CallAdmission for Admission {
             .continue_async_job(p, op, job, phase, deadline_at, first_poll_in)
     }
 
+    fn accept_stopped_run<'a>(
+        &'a self,
+        t: Ticket,
+        key: &'a OperationKey,
+        run: litellm_ports::async_jobs::StreamedRun,
+        abandon_at: jiff::Timestamp,
+        observed_usage: Option<serde_json::Value>,
+        actual_tokens: u64,
+    ) -> BoxFuture<'a, Result<litellm_domain::managed::ManagedId, AdmissionFailure>> {
+        self.inner
+            .accept_stopped_run(t, key, run, abandon_at, observed_usage, actual_tokens)
+    }
+
     fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()> {
         self.inner.abandon(t)
     }
@@ -937,6 +950,7 @@ impl Rig {
             stream_write_timeout,
             embeddings_max_inputs: 2048,
             part_concurrency: std::num::NonZeroUsize::new(8).unwrap_or(std::num::NonZeroUsize::MIN),
+            part_buffer: std::num::NonZeroUsize::new(256).unwrap_or(std::num::NonZeroUsize::MIN),
             settle_retries: 3,
         };
         tune(&mut cfg);

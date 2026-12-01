@@ -12,9 +12,9 @@ Run "LiteLLM: Refresh Models" after the gateway adds or removes models.
 
 ## Building the package
 
-From this directory run `sh scripts/package.sh`. It installs the locked dependencies without running install scripts, compiles the extension and writes `litellm-vscode-<version>.vsix` into `dist/` at the repository root. Set `LITELLM_VSIX_OUT` to write it somewhere else.
+From this directory run `sh scripts/package.sh`. It installs the locked dependencies without running install scripts, compiles the extension and writes `litellm-vscode-<version>.vsix` into `dist/` at the repository root. Pass a directory as the first argument to write it somewhere else.
 
-The script needs `@vscode/vsce` as an exact devDependency in `package.json` and `package-lock.json`. It stops with a message when that is missing. It never publishes. Publishing to a marketplace is a separate step that needs your own account and token.
+The script uses `@vscode/vsce`, locked as an exact devDependency in `package.json` and `package-lock.json`, and stops with a message when it is missing. It never publishes. Publishing to a marketplace is a separate step that needs your own account and token.
 
 ## Tests
 

@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 version="$(node -p "require('./package.json').version")"
-out_dir="${LITELLM_VSIX_OUT:-../../dist}"
+out_dir="${1:-../../dist}"
 vsce="node_modules/.bin/vsce"
 
 npm ci --ignore-scripts --no-audit --no-fund

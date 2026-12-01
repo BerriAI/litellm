@@ -306,6 +306,8 @@ per_scope_headers = true
 embeddings_max_inputs = 2048
 # Parts of one fanned-out call that run at once (1 to 64).
 part_concurrency = 8
+# Chunks a streamed part may run ahead of the one the client reads before the stream ends (>= 1).
+part_buffer = 256
 # Ledger writes PostgreSQL did not confirm are retried this many times (0 to 10).
 settle_retries = 3
 # A write to a client stream that stays blocked this long counts the client as gone.
