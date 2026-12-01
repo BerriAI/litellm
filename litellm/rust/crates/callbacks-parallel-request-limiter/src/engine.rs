@@ -1,6 +1,10 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use futures_util::future::join_all;
+use litellm_python_compat::{
+    BigInt,
+    number::{self, PyNumber},
+};
 use litellm_redis_client::{CallTag, current_tag, tagged};
 use litellm_redis_store::{
     Number, Pending, RequestRedis, Send as RedisSend, UpdateLock,
@@ -132,25 +136,27 @@ fn seconds(ttl: i64) -> Option<Duration> {
     Some(Duration::from_secs(u64::try_from(ttl).unwrap_or(0)))
 }
 
-fn python_int(text: &str) -> Option<i64> {
-    text.trim()
-        .parse::<i64>()
-        .ok()
-        .or_else(|| text.trim().parse::<f64>().ok().map(|f| f.trunc() as i64))
+fn redis_int(text: &str) -> Option<i64> {
+    let value = number::int(text).or_else(|| number::int_of_float_text(text))?;
+    Some(i64::try_from(&value).unwrap_or(if value < BigInt::from(0) {
+        i64::MIN
+    } else {
+        i64::MAX
+    }))
 }
 
 fn python_str(number: Number) -> String {
     match number {
-        Number::Int(value) => value.to_string(),
-        Number::Float(value) if value.fract() == 0.0 && value.abs() < 1e16 => format!("{value:.1}"),
-        Number::Float(value) => value.to_string(),
+        Number::Int(value) => PyNumber::Int(value),
+        Number::Float(value) => PyNumber::Float(value),
     }
+    .text()
 }
 
 fn scalar_int(local: &Local) -> Option<i64> {
     match local {
         Local::Number(number) => Some(number.truncate()),
-        Local::Text(text) => python_int(text),
+        Local::Text(text) => redis_int(text),
         Local::Slots(_) => None,
     }
 }
@@ -561,7 +567,7 @@ impl Engine {
                                 .cloned()
                                 .flatten()
                                 .as_deref()
-                                .and_then(python_int),
+                                .and_then(redis_int),
                         };
                     }
                 }
@@ -682,7 +688,7 @@ impl Engine {
             .iter()
             .zip(states)
             .filter_map(|(counter, state)| {
-                let start = state.window.as_deref().and_then(python_int)?;
+                let start = state.window.as_deref().and_then(redis_int)?;
                 Some(Refund {
                     counter: counter.clone(),
                     window_start: start.to_string(),

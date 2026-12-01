@@ -142,13 +142,13 @@ pub struct Resolved {
     pub policy: PolicyFacts,
 }
 
-fn truthy(value: Option<&Value>) -> bool {
-    value.is_some_and(json_truthy)
-}
-
 /// Python's `first or second`.
 fn either<'a>(first: Option<&'a Value>, second: Option<&'a Value>) -> Option<&'a Value> {
-    if truthy(first) { first } else { second }
+    if first.is_some_and(json_truthy) {
+        first
+    } else {
+        second
+    }
 }
 
 /// A Python `int`, a `bool` among them; a count that is not one counts nothing.
@@ -165,7 +165,7 @@ fn count(value: Option<&Value>) -> i64 {
 
 /// `f"{value}"` of a truthy scalar, else None.
 fn text(value: Option<&Value>) -> Option<String> {
-    if !truthy(value) {
+    if !value.is_some_and(json_truthy) {
         return None;
     }
     match value? {
@@ -243,7 +243,7 @@ pub fn aggregate_only(usage: Option<&UsageObject>) -> i64 {
         ),
         Some(UsageObject::Other) | None => return 0,
     };
-    if truthy(prompt) || truthy(completion) {
+    if prompt.is_some_and(json_truthy) || completion.is_some_and(json_truthy) {
         return 0;
     }
     count(total)
@@ -279,7 +279,7 @@ pub fn reconciled(usage: Option<&UsageObject>) -> Option<Usage> {
             ));
             let cache_reads = count(members.get("cache_read_input_tokens"));
             let cache_writes = count(members.get("cache_creation_input_tokens"));
-            let anthropic_shaped = !truthy(members.get("prompt_tokens"))
+            let anthropic_shaped = !members.get("prompt_tokens").is_some_and(json_truthy)
                 && detailed.is_none()
                 && (cache_reads != 0 || cache_writes != 0);
             if anthropic_shaped {
@@ -409,7 +409,7 @@ impl LoggedCall {
     /// Background evaluations are exempt from the caller's token limits; foreground compaction is
     /// caller traffic and is charged.
     fn exempt(&self) -> bool {
-        truthy(Some(&self.origin)) && self.origin.as_str() != Some(COMPACTION_ORIGIN)
+        json_truthy(&self.origin) && self.origin.as_str() != Some(COMPACTION_ORIGIN)
     }
 
     fn targets(&self) -> TargetFacts {
