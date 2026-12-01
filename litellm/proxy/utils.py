@@ -6009,7 +6009,9 @@ class ProxyLogging:
             from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-                async_coroutine=ProxyLogging._fail_refused_stream_after_disconnect(billing, fail_request)
+                async_coroutine=ProxyLogging._finish_detached_failure_report(
+                    asyncio.ensure_future(ProxyLogging._fail_refused_stream_after_disconnect(billing, fail_request))
+                )
             )
             raise
         return True
@@ -6064,7 +6066,7 @@ class ProxyLogging:
             raise
 
     @staticmethod
-    async def _finish_detached_failure_report(reported: "asyncio.Future[HTTPException | None]") -> None:
+    async def _finish_detached_failure_report(reported: "asyncio.Task[object]") -> None:
         await asyncio.wait((reported,))
         reported.result()
 
