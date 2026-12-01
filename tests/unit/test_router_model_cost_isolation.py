@@ -4520,6 +4520,43 @@ def test_router_registration_keeps_ultrafast_long_context_deployment_pricing() -
         _restore_model_cost_entries(model_cost_entries)
 
 
+def test_router_registration_keeps_undeclared_context_tier_rates() -> None:
+    """
+    Context-tier rates at thresholds the cost map has no declared field for are
+    configured on litellm_params and still have to land in the deployment's
+    cost-map entry, since the cost calculator reads them by pattern. They must
+    not leak onto the shared backend key, where they would price sibling
+    deployments that never configured them.
+    """
+    model_id: Final = "undeclared-tier-pricing-id"
+    backend_key: Final = "hosted_vllm/undeclared-tier-backend"
+    rates: Final = {
+        "input_cost_per_token_above_256k_tokens": 0.00012,
+        "output_cost_per_token_above_256k_tokens": 0.00045,
+        "cache_read_input_token_cost_above_32k_tokens": 1.2e-05,
+        "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 0.00015,
+    }
+    model_cost_entries: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (model_id, backend_key)
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "undeclared-tier-pricing",
+                    "litellm_params": {"model": backend_key, **rates},
+                    "model_info": {"id": model_id, "max_input_tokens": 4242},
+                }
+            ]
+        )
+
+        assert {key: litellm.model_cost[model_id][key] for key in rates} == rates
+        assert litellm.model_cost[backend_key]["max_input_tokens"] == 4242
+        assert all(key not in litellm.model_cost[backend_key] for key in rates)
+    finally:
+        _restore_model_cost_entries(model_cost_entries)
+
+
 def test_reload_keeps_custom_pricing_configured_on_litellm_params_for_a_db_model():
     """
     A deployment added at runtime, which is what /model/new does, configures its
