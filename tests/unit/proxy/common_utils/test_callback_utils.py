@@ -843,6 +843,28 @@ def test_initialize_callbacks_on_proxy_loads_a_single_string_like_a_one_item_lis
     assert _loaded_callback_names() == expected
 
 
+def _metrics_mounts() -> int:
+    from starlette.routing import Mount
+
+    from litellm.proxy.proxy_server import app
+
+    return sum(1 for route in app.routes if isinstance(route, Mount) and route.path == "/metrics")
+
+
+@pytest.mark.parametrize("value", ["prometheus", ["prometheus"]], ids=["string_value", "list_value"])
+def test_initialize_callbacks_on_proxy_mounts_the_metrics_endpoint_for_prometheus(
+    probe_config_path: str, monkeypatch: pytest.MonkeyPatch, value: str | list[str]
+):
+    from litellm.proxy.proxy_server import app
+
+    monkeypatch.setattr(app.router, "routes", list(app.routes))
+    mounts_before: Final = _metrics_mounts()
+
+    _load_callbacks(value, probe_config_path)
+
+    assert _metrics_mounts() == mounts_before + 1
+
+
 def _credential(name: str, values: dict[str, object]) -> CredentialItem:
     return CredentialItem(credential_name=name, credential_values=values, credential_info={})
 
