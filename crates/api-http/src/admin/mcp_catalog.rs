@@ -19,12 +19,12 @@ use litellm_domain::ids::{
 };
 use litellm_domain::mcp::permission::{McpPermissionSet, TriState};
 use rust_decimal::Decimal;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
-use super::{created, no_content, ok, parsed, path_id, query_param};
+use super::{created, no_content, ok, parsed, path_id, query_param, shape};
 
 impl From<CatalogAdminError> for AdminError {
     fn from(error: CatalogAdminError) -> AdminError {
@@ -126,9 +126,10 @@ fn server_set(raw: &[String], field: &str) -> Result<BTreeSet<McpServerId>, Admi
 // ---------------------------------------------------------------------------------------------
 
 /// The resource and grantee a grant body names; each side names exactly one.
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct GrantBody {
+#[schema(as = McpGrantBody)]
+pub(super) struct GrantBody {
     #[serde(default)]
     mcp_server_id: Option<String>,
     #[serde(default)]
@@ -196,6 +197,24 @@ fn grantee_of(
     )
 }
 
+/// What a grant names on either side: `kind` is `mcp_server`, `mcp_toolset` or `access_group` for
+/// a resource, `org`, `team` or `project` for a grantee.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpGrantTargetView {
+    pub kind: String,
+    pub id: String,
+}
+
+/// A grant of an MCP server, toolset or access group to an organization, team or project.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpGrantView {
+    pub id: String,
+    pub resource: McpGrantTargetView,
+    pub grantee: McpGrantTargetView,
+    pub grantee_org: String,
+    pub resource_owner: Option<String>,
+}
+
 fn grant_json(row: &GrantRow) -> Value {
     let (resource_kind, resource_id) = match row.resource {
         GrantResource::Server(id) => ("mcp_server", id.to_string()),
@@ -207,12 +226,18 @@ fn grant_json(row: &GrantRow) -> Value {
         Grantee::Team(id) => ("team", id.to_string()),
         Grantee::Project(id) => ("project", id.to_string()),
     };
-    json!({
-        "id": row.id.to_string(),
-        "resource": {"kind": resource_kind, "id": resource_id},
-        "grantee": {"kind": grantee_kind, "id": grantee_id},
-        "grantee_org": row.grantee_org.to_string(),
-        "resource_owner": row.resource_owner.map(|org| org.to_string()),
+    shape(&McpGrantView {
+        id: row.id.to_string(),
+        resource: McpGrantTargetView {
+            kind: resource_kind.to_owned(),
+            id: resource_id,
+        },
+        grantee: McpGrantTargetView {
+            kind: grantee_kind.to_owned(),
+            id: grantee_id,
+        },
+        grantee_org: row.grantee_org.to_string(),
+        resource_owner: row.resource_owner.map(|org| org.to_string()),
     })
 }
 
@@ -271,17 +296,20 @@ async fn remove_grant<Au: AdminAuthority, S: GrantFlows>(
 // Permissions
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+/// A tool of a server that is blocked.
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct BlockedToolBody {
-    server: String,
-    tool: String,
+pub struct McpBlockedTool {
+    pub server: String,
+    pub tool: String,
 }
 
-/// A permission row as written: an absent or null whitelist inherits the layer above.
-#[derive(Deserialize)]
+/// A permission row as written: an absent or null whitelist inherits the layer above. `tool_allow`
+/// maps a server id to its allowed tool names; `tool_search` is on, off or (absent) inherited.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PermissionsBody {
+#[schema(as = McpPermissionsBody)]
+pub(super) struct PermissionsBody {
     #[serde(default)]
     servers: Option<Vec<String>>,
     #[serde(default)]
@@ -289,9 +317,20 @@ struct PermissionsBody {
     #[serde(default)]
     tool_allow: Option<BTreeMap<String, BTreeSet<String>>>,
     #[serde(default)]
-    tool_block: Vec<BlockedToolBody>,
+    tool_block: Vec<McpBlockedTool>,
     #[serde(default)]
     tool_search: Option<bool>,
+}
+
+/// A permission row as stored; `null` members inherit the layer above.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpPermissionsView {
+    pub servers: Option<Vec<String>>,
+    pub toolsets: Option<Vec<String>>,
+    pub tool_allow: Option<BTreeMap<String, BTreeSet<String>>>,
+    pub tool_block: Vec<McpBlockedTool>,
+    pub tool_search: Option<bool>,
+    pub version: u64,
 }
 
 fn subject_of(kind: &str, id: &str) -> Result<SubjectRef, AdminError> {
@@ -325,7 +364,7 @@ fn permission_set_of(body: PermissionsBody) -> Result<McpPermissionSet, AdminErr
         tool_block: body
             .tool_block
             .into_iter()
-            .map(|blocked| {
+            .map(|blocked: McpBlockedTool| {
                 Ok((
                     parsed::<McpServerId>(&blocked.server, "tool_block")?,
                     blocked.tool,
@@ -342,27 +381,34 @@ fn permission_set_of(body: PermissionsBody) -> Result<McpPermissionSet, AdminErr
 
 fn permissions_json(row: &StoredPermissions) -> Value {
     let set = &row.set;
-    let tool_allow: Option<BTreeMap<String, &BTreeSet<String>>> =
-        set.tool_allow.as_ref().map(|map| {
+    shape(&McpPermissionsView {
+        servers: set
+            .servers
+            .as_ref()
+            .map(|s| s.iter().map(ToString::to_string).collect()),
+        toolsets: set
+            .toolsets
+            .as_ref()
+            .map(|s| s.iter().map(ToString::to_string).collect()),
+        tool_allow: set.tool_allow.as_ref().map(|map| {
             map.iter()
-                .map(|(server, tools)| (server.to_string(), tools))
+                .map(|(server, tools)| (server.to_string(), tools.clone()))
                 .collect()
-        });
-    json!({
-        "servers": set.servers.as_ref()
-            .map(|s| s.iter().map(ToString::to_string).collect::<Vec<_>>()),
-        "toolsets": set.toolsets.as_ref()
-            .map(|s| s.iter().map(ToString::to_string).collect::<Vec<_>>()),
-        "tool_allow": tool_allow,
-        "tool_block": set.tool_block.iter()
-            .map(|(server, tool)| json!({"server": server.to_string(), "tool": tool}))
-            .collect::<Vec<_>>(),
-        "tool_search": match set.tool_search {
-            TriState::Inherit => Value::Null,
-            TriState::On => Value::Bool(true),
-            TriState::Off => Value::Bool(false),
+        }),
+        tool_block: set
+            .tool_block
+            .iter()
+            .map(|(server, tool)| McpBlockedTool {
+                server: server.to_string(),
+                tool: tool.clone(),
+            })
+            .collect(),
+        tool_search: match set.tool_search {
+            TriState::Inherit => None,
+            TriState::On => Some(true),
+            TriState::Off => Some(false),
         },
-        "version": row.version,
+        version: row.version,
     })
 }
 
@@ -415,20 +461,30 @@ async fn remove_permissions<Au: AdminAuthority, S: PermissionFlows>(
 // Tool prices
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+/// The price of one call of a tool (`*` names every tool of the server without its own price).
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PriceBody {
+#[schema(as = McpToolPriceBody)]
+pub(super) struct PriceBody {
     server_id: String,
     tool: String,
     /// The price of one call as a decimal string, so no precision is lost.
     unit_price: String,
 }
 
+/// A tool price; the amount is a decimal string.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct McpToolPriceView {
+    pub server_id: String,
+    pub tool: String,
+    pub unit_price: String,
+}
+
 fn price_json(row: &ToolPriceRow) -> Value {
-    json!({
-        "server_id": row.server.to_string(),
-        "tool": row.tool,
-        "unit_price": row.unit_price.amount().to_string(),
+    shape(&McpToolPriceView {
+        server_id: row.server.to_string(),
+        tool: row.tool.clone(),
+        unit_price: row.unit_price.amount().to_string(),
     })
 }
 

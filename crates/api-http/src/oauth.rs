@@ -34,9 +34,11 @@ use litellm_domain::ids::{McpServerId, TeamId, UserId};
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::oauth::client::RegistrationRequest;
 use litellm_util::secret::SecretValue;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::admin::extract::AdminAuthority;
+use crate::admin::shape;
 use crate::mcp::public::IpLimiter;
 use crate::session::{CookieConfig, PublicEdge, public_context, read_cookies};
 use crate::session::{form_pairs, only};
@@ -46,6 +48,271 @@ const BODY_LIMIT: usize = 64 * 1024;
 /// The path of the BYOK page flow, which is an authorization server of its own.
 const BYOK_BASE: &str = "v1/mcp/oauth";
 const PAGE_CSP: &str = "default-src 'none'; form-action 'self'; style-src 'unsafe-inline'";
+
+// The shapes below are the documents the routes answer, and the OpenAPI document of the data plane
+// describes them: each reply is built from its struct. The form and request structs only describe
+// what the handlers read from the request by name (they have no `Serialize`, nothing builds them).
+
+/// An RFC 6749 error body. The description is a fixed sentence, never upstream text; `slow_down`
+/// (`429`) carries none.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct OAuthErrorBody {
+    pub error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_description: Option<String>,
+}
+
+/// The authorization server metadata of the gateway (RFC 8414), or of one relayed server's issuer.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct AuthorizationServerMetadata {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub registration_endpoint: String,
+    pub revocation_endpoint: String,
+    pub introspection_endpoint: String,
+    pub device_authorization_endpoint: String,
+    pub jwks_uri: String,
+    pub response_types_supported: Vec<String>,
+    pub grant_types_supported: Vec<String>,
+    pub code_challenge_methods_supported: Vec<String>,
+    pub token_endpoint_auth_methods_supported: Vec<String>,
+    pub authorization_response_iss_parameter_supported: bool,
+    pub client_id_metadata_document_supported: bool,
+}
+
+/// What `GET /.well-known/oauth-authorization-server/{rest}` answers: the metadata of the gateway
+/// or of one relayed server, or, for `v1/mcp/oauth`, that of the BYOK page flow.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+pub enum AuthorizationServerDocument {
+    Gateway(AuthorizationServerMetadata),
+    Byok(ByokAuthorizationServerMetadata),
+}
+
+/// The authorization server metadata of the BYOK page flow: its own issuer, authorization code
+/// with S256 PKCE only.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ByokAuthorizationServerMetadata {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub response_types_supported: Vec<String>,
+    pub grant_types_supported: Vec<String>,
+    pub code_challenge_methods_supported: Vec<String>,
+    pub token_endpoint_auth_methods_supported: Vec<String>,
+    pub authorization_response_iss_parameter_supported: bool,
+}
+
+/// Protected resource metadata (RFC 9728). A pass-through server serves the upstream's own
+/// document with `resource` set to the gateway's resource URL, so it may carry further members.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ProtectedResourceMetadata {
+    pub resource: String,
+    pub authorization_servers: Vec<String>,
+    pub bearer_methods_supported: Vec<String>,
+}
+
+/// The client metadata document the gateway publishes as a client of upstream authorization
+/// servers; `client_id` is this document's URL.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ClientMetadataDocument {
+    pub client_id: String,
+    pub client_name: String,
+    pub client_uri: String,
+    pub redirect_uris: Vec<String>,
+    pub grant_types: Vec<String>,
+    pub response_types: Vec<String>,
+    pub token_endpoint_auth_method: String,
+}
+
+/// What a command line client needs to log in: the endpoints of the gateway's authorization server.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct CliAuthContract {
+    pub contract_version: u32,
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub device_authorization_endpoint: String,
+    pub revocation_endpoint: String,
+    pub code_challenge_methods_supported: Vec<String>,
+}
+
+/// One public key of the gateway's token signing keys (Ed25519, RFC 8037).
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct JsonWebKey {
+    pub kty: String,
+    pub crv: String,
+    pub x: String,
+    pub kid: String,
+    pub alg: String,
+    #[serde(rename = "use")]
+    pub use_: String,
+}
+
+/// The public keys the gateway signs its tokens with (a JWK Set). The authorization service builds
+/// the document; this shape names what it holds.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct JwksDocument {
+    pub keys: Vec<JsonWebKey>,
+}
+
+/// The body of a dynamic client registration (RFC 7591); the handler reads the three members
+/// leniently, so a member of another type is ignored.
+#[derive(utoipa::ToSchema)]
+pub struct ClientRegistrationRequest {
+    pub redirect_uris: Vec<String>,
+    pub client_name: Option<String>,
+    pub software_id: Option<String>,
+}
+
+/// The registered client (RFC 7591): a public client that uses the authorization code and refresh
+/// token grants.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ClientRegistrationReply {
+    pub client_id: String,
+    pub redirect_uris: Vec<String>,
+    pub client_name: Option<String>,
+    pub token_endpoint_auth_method: String,
+    pub grant_types: Vec<String>,
+    pub response_types: Vec<String>,
+}
+
+/// The form of `POST /token`: `grant_type` picks the members that are read. `authorization_code`
+/// takes `code`, `code_verifier`, `redirect_uri`; `refresh_token` takes `refresh_token`;
+/// `urn:ietf:params:oauth:grant-type:device_code` takes `device_code`;
+/// `urn:ietf:params:oauth:grant-type:jwt-bearer` takes `assertion`;
+/// `urn:ietf:params:oauth:grant-type:token-exchange` takes `subject_token` and
+/// `subject_token_type`. The two assertion grants authenticate the client with HTTP Basic or with
+/// `client_id` and `client_secret`.
+#[derive(utoipa::ToSchema)]
+pub struct TokenRequestForm {
+    pub grant_type: String,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub code: Option<String>,
+    pub code_verifier: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub refresh_token: Option<String>,
+    pub device_code: Option<String>,
+    pub assertion: Option<String>,
+    pub subject_token: Option<String>,
+    pub subject_token_type: Option<String>,
+    pub scope: Option<String>,
+}
+
+/// A token response (RFC 6749 section 5.1). A bridged authorization omits `refresh_token` when the
+/// upstream issued none and `scope` when it is empty; only a token exchange carries
+/// `issued_token_type` (RFC 8693).
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct TokenReply {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issued_token_type: Option<String>,
+}
+
+/// The form of `POST /oauth/device_authorization` (RFC 8628).
+#[derive(utoipa::ToSchema)]
+pub struct DeviceAuthorizationForm {
+    pub client_id: String,
+    pub scope: Option<String>,
+}
+
+/// The device authorization response (RFC 8628 section 3.2).
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct DeviceAuthorizationReply {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+/// The form of `POST /revoke` (RFC 7009).
+#[derive(utoipa::ToSchema)]
+pub struct TokenRevocationForm {
+    pub token: String,
+}
+
+/// The form of `POST /introspect` (RFC 7662).
+#[derive(utoipa::ToSchema)]
+pub struct TokenIntrospectionForm {
+    pub token: String,
+}
+
+/// The introspection of an active token.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ActiveIntrospection {
+    pub active: bool,
+    pub token_type: String,
+    pub sub: Option<String>,
+    pub client_id: Option<String>,
+    pub scope: Option<String>,
+    pub exp: Option<i64>,
+}
+
+/// The introspection of a token that is not active, unknown or not the caller's to see.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct InactiveIntrospection {
+    pub active: bool,
+}
+
+/// The introspection answer (RFC 7662): an active token with its claims, or `{"active": false}`.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+pub enum IntrospectionReply {
+    Active(ActiveIntrospection),
+    Inactive(InactiveIntrospection),
+}
+
+/// The form of the connection step of the authorization page flow: the server to connect.
+#[derive(utoipa::ToSchema)]
+pub struct AuthorizeConnectForm {
+    pub csrf: String,
+    pub server: String,
+}
+
+/// The form that completes the authorization page flow; `team` picks the team when the user has
+/// several.
+#[derive(utoipa::ToSchema)]
+pub struct AuthorizeCompleteForm {
+    pub csrf: String,
+    pub team: Option<String>,
+}
+
+/// The form of the device verification page: `decision` is `approve` or `deny`.
+#[derive(utoipa::ToSchema)]
+pub struct DeviceDecisionForm {
+    pub csrf: String,
+    pub user_code: String,
+    pub team: Option<String>,
+    pub decision: String,
+}
+
+/// The form of the BYOK key page: the key the user types and the authorization request it belongs
+/// to (the request parameters of `GET /v1/mcp/oauth/authorize`).
+#[derive(utoipa::ToSchema)]
+pub struct ByokAuthorizeForm {
+    pub csrf: String,
+    pub server_id: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub code_challenge: String,
+    pub code_challenge_method: String,
+    pub state: Option<String>,
+    pub api_key: String,
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| (*item).to_owned()).collect()
+}
 
 struct OAuthState<S, A> {
     service: Arc<S>,
@@ -145,16 +412,25 @@ impl<S: Send + Sync + 'static, A: Send + Sync + 'static> FromRequestParts<OAuthS
         if state.limiter.admit(ctx.client_ip, Instant::now()) {
             Ok(Admitted(ctx))
         } else {
-            Err(no_store(
-                (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    [(CONTENT_TYPE, "application/json")],
-                    json!({"error": "slow_down"}).to_string(),
-                )
-                    .into_response(),
-            ))
+            Err(slow_down())
         }
     }
+}
+
+/// The `429` of a client address over its limit.
+fn slow_down() -> Response {
+    no_store(
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(CONTENT_TYPE, "application/json")],
+            shape(&OAuthErrorBody {
+                error: "slow_down".to_owned(),
+                error_description: None,
+            })
+            .to_string(),
+        )
+            .into_response(),
+    )
 }
 
 fn no_store(mut response: Response) -> Response {
@@ -181,7 +457,11 @@ fn error_body(error: &OAuthError) -> Response {
         (
             error.kind.status(),
             [(CONTENT_TYPE, "application/json")],
-            json!({"error": error.kind.code(), "error_description": error.description}).to_string(),
+            shape(&OAuthErrorBody {
+                error: error.kind.code().to_owned(),
+                error_description: Some(error.description.to_owned()),
+            })
+            .to_string(),
         )
             .into_response(),
     );
@@ -277,25 +557,25 @@ async fn authorization_server<S: OAuthFlows, A: SessionFlows>(
     } else {
         url("").trim_end_matches('/').to_owned()
     };
-    json_ok(&json!({
-        "issuer": issuer,
-        "authorization_endpoint": url("authorize"),
-        "token_endpoint": url("token"),
-        "registration_endpoint": url("register"),
-        "revocation_endpoint": cfg.url("revoke"),
-        "introspection_endpoint": cfg.url("introspect"),
-        "device_authorization_endpoint": cfg.url("oauth/device_authorization"),
-        "jwks_uri": cfg.url(".well-known/jwks.json"),
-        "response_types_supported": ["code"],
-        "grant_types_supported": [
+    json_ok(&shape(&AuthorizationServerMetadata {
+        issuer,
+        authorization_endpoint: url("authorize"),
+        token_endpoint: url("token"),
+        registration_endpoint: url("register"),
+        revocation_endpoint: cfg.url("revoke"),
+        introspection_endpoint: cfg.url("introspect"),
+        device_authorization_endpoint: cfg.url("oauth/device_authorization"),
+        jwks_uri: cfg.url(".well-known/jwks.json"),
+        response_types_supported: strings(&["code"]),
+        grant_types_supported: strings(&[
             "authorization_code",
             "refresh_token",
-            "urn:ietf:params:oauth:grant-type:device_code"
-        ],
-        "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none"],
-        "authorization_response_iss_parameter_supported": true,
-        "client_id_metadata_document_supported": true,
+            "urn:ietf:params:oauth:grant-type:device_code",
+        ]),
+        code_challenge_methods_supported: strings(&["S256"]),
+        token_endpoint_auth_methods_supported: strings(&["none"]),
+        authorization_response_iss_parameter_supported: true,
+        client_id_metadata_document_supported: true,
     }))
 }
 
@@ -343,17 +623,16 @@ async fn protected_resource<S: OAuthFlows, A: SessionFlows>(
         RouteScope::Server(name) => cfg.url(name),
         RouteScope::Aggregate | RouteScope::Proxy | RouteScope::Toolset(_) => cfg.issuer(),
     };
+    let describe = |resource: String, issuer: String| {
+        json_ok(&shape(&ProtectedResourceMetadata {
+            resource,
+            authorization_servers: vec![issuer],
+            bearer_methods_supported: strings(&["header"]),
+        }))
+    };
     match st.service.resource_auth(&scope) {
-        ResourceAuth::Gateway => json_ok(&json!({
-            "resource": resource,
-            "authorization_servers": [cfg.issuer()],
-            "bearer_methods_supported": ["header"],
-        })),
-        ResourceAuth::Relay => json_ok(&json!({
-            "resource": resource,
-            "authorization_servers": [relay_issuer(&scope)],
-            "bearer_methods_supported": ["header"],
-        })),
+        ResourceAuth::Gateway => describe(resource, cfg.issuer()),
+        ResourceAuth::Relay => describe(resource, relay_issuer(&scope)),
         ResourceAuth::Passthrough { metadata, org } => {
             match st.service.passthrough_document(&metadata, org).await {
                 Ok(Value::Object(mut document)) => {
@@ -380,14 +659,14 @@ async fn client_metadata<S: OAuthFlows, A: SessionFlows>(
     if cfg.public_base.scheme() != "https" {
         return no_store(StatusCode::SERVICE_UNAVAILABLE.into_response());
     }
-    json_ok(&json!({
-        "client_id": cfg.url("oauth/client-metadata.json"),
-        "client_name": "LiteLLM Gateway",
-        "client_uri": cfg.issuer(),
-        "redirect_uris": [cfg.callback_url()],
-        "grant_types": ["authorization_code", "refresh_token"],
-        "response_types": ["code"],
-        "token_endpoint_auth_method": "none",
+    json_ok(&shape(&ClientMetadataDocument {
+        client_id: cfg.url("oauth/client-metadata.json"),
+        client_name: "LiteLLM Gateway".to_owned(),
+        client_uri: cfg.issuer(),
+        redirect_uris: vec![cfg.callback_url()],
+        grant_types: strings(&["authorization_code", "refresh_token"]),
+        response_types: strings(&["code"]),
+        token_endpoint_auth_method: "none".to_owned(),
     }))
 }
 
@@ -406,14 +685,14 @@ async fn cli_contract<S: OAuthFlows, A: SessionFlows>(
         return response;
     }
     let cfg = st.service.config();
-    json_ok(&json!({
-        "contract_version": 1,
-        "issuer": cfg.issuer(),
-        "authorization_endpoint": cfg.url("authorize"),
-        "token_endpoint": cfg.url("token"),
-        "device_authorization_endpoint": cfg.url("oauth/device_authorization"),
-        "revocation_endpoint": cfg.url("revoke"),
-        "code_challenge_methods_supported": ["S256"],
+    json_ok(&shape(&CliAuthContract {
+        contract_version: 1,
+        issuer: cfg.issuer(),
+        authorization_endpoint: cfg.url("authorize"),
+        token_endpoint: cfg.url("token"),
+        device_authorization_endpoint: cfg.url("oauth/device_authorization"),
+        revocation_endpoint: cfg.url("revoke"),
+        code_challenge_methods_supported: strings(&["S256"]),
     }))
 }
 
@@ -455,13 +734,13 @@ async fn register<S: OAuthFlows, A: SessionFlows>(
         .await
     {
         Ok(client) => {
-            let mut response = json_ok(&json!({
-                "client_id": client.client_id.to_string(),
-                "redirect_uris": client.redirect_uris,
-                "client_name": client.client_name,
-                "token_endpoint_auth_method": "none",
-                "grant_types": ["authorization_code", "refresh_token"],
-                "response_types": ["code"],
+            let mut response = json_ok(&shape(&ClientRegistrationReply {
+                client_id: client.client_id.to_string(),
+                redirect_uris: client.redirect_uris,
+                client_name: client.client_name,
+                token_endpoint_auth_method: "none".to_owned(),
+                grant_types: strings(&["authorization_code", "refresh_token"]),
+                response_types: strings(&["code"]),
             }));
             *response.status_mut() = StatusCode::CREATED;
             response
@@ -730,38 +1009,36 @@ async fn complete<S: OAuthFlows, A: SessionFlows>(
     }
 }
 
-fn token_value(tokens: &IssuedTokens) -> Value {
-    json!({
-        "access_token": tokens.access_token.expose(),
-        "token_type": "Bearer",
-        "expires_in": tokens.expires_in.as_secs(),
-        "refresh_token": tokens.refresh_token.expose(),
-        "scope": tokens.scope,
-    })
+fn token_value(tokens: &IssuedTokens) -> TokenReply {
+    TokenReply {
+        access_token: tokens.access_token.expose().to_owned(),
+        token_type: "Bearer".to_owned(),
+        expires_in: tokens.expires_in.as_secs(),
+        refresh_token: Some(tokens.refresh_token.expose().to_owned()),
+        scope: Some(tokens.scope.clone()),
+        issued_token_type: None,
+    }
 }
 
 fn token_json(tokens: &IssuedTokens) -> Response {
-    json_ok(&token_value(tokens))
+    json_ok(&shape(&token_value(tokens)))
 }
 
 /// The envelopes of a bridged authorization: the refresh envelope is there only when the upstream
 /// issued a refresh token.
 fn bridged_json(result: Result<BridgedTokens, OAuthError>) -> Response {
     match result {
-        Ok(tokens) => {
-            let mut body = json!({
-                "access_token": tokens.access_token.expose(),
-                "token_type": "Bearer",
-                "expires_in": tokens.expires_in.as_secs(),
-            });
-            if let Some(refresh) = &tokens.refresh_token {
-                body["refresh_token"] = json!(refresh.expose());
-            }
-            if !tokens.scope.is_empty() {
-                body["scope"] = json!(tokens.scope);
-            }
-            json_ok(&body)
-        }
+        Ok(tokens) => json_ok(&shape(&TokenReply {
+            access_token: tokens.access_token.expose().to_owned(),
+            token_type: "Bearer".to_owned(),
+            expires_in: tokens.expires_in.as_secs(),
+            refresh_token: tokens
+                .refresh_token
+                .as_ref()
+                .map(|refresh| refresh.expose().to_owned()),
+            scope: (!tokens.scope.is_empty()).then(|| tokens.scope.clone()),
+            issued_token_type: None,
+        })),
         Err(error) => error_body(&error),
     }
 }
@@ -817,8 +1094,9 @@ async fn assertion_grant<S: OAuthFlows, A: SessionFlows>(
     {
         Ok(tokens) => {
             let mut body = token_value(&tokens);
-            body["issued_token_type"] = json!("urn:ietf:params:oauth:token-type:access_token");
-            json_ok(&body)
+            body.issued_token_type =
+                Some("urn:ietf:params:oauth:token-type:access_token".to_owned());
+            json_ok(&shape(&body))
         }
         Err(error) => error_body(&error),
     }
@@ -924,13 +1202,13 @@ async fn device_start<S: OAuthFlows, A: SessionFlows>(
         .device_start(client_id, only(&form, "scope"))
         .await
     {
-        Ok(start) => json_ok(&json!({
-            "device_code": start.device_code.expose(),
-            "user_code": start.user_code,
-            "verification_uri": start.verification_uri,
-            "verification_uri_complete": start.verification_uri_complete,
-            "expires_in": start.expires_in.as_secs(),
-            "interval": start.interval.as_secs(),
+        Ok(start) => json_ok(&shape(&DeviceAuthorizationReply {
+            device_code: start.device_code.expose().to_owned(),
+            user_code: start.user_code,
+            verification_uri: start.verification_uri,
+            verification_uri_complete: start.verification_uri_complete,
+            expires_in: start.expires_in.as_secs(),
+            interval: start.interval.as_secs(),
         })),
         Err(error) => error_body(&error),
     }
@@ -1063,14 +1341,7 @@ async fn introspect<S: OAuthFlows, Au: AdminAuthority>(
         Err(early) => return *early,
     };
     if !st.limiter.admit(ctx.client_ip, Instant::now()) {
-        return no_store(
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                [(CONTENT_TYPE, "application/json")],
-                json!({"error": "slow_down"}).to_string(),
-            )
-                .into_response(),
-        );
+        return slow_down();
     }
     let Ok(caller) = st.auth.authenticate(&parts).await else {
         return error_body(&OAuthError::invalid_client(
@@ -1094,15 +1365,19 @@ async fn introspect<S: OAuthFlows, Au: AdminAuthority>(
         )
         .await;
     match answer {
-        Ok(found) if found.active => json_ok(&json!({
-            "active": true,
-            "token_type": "Bearer",
-            "sub": found.sub.map(|user| user.to_string()),
-            "client_id": found.client_id,
-            "scope": found.scope,
-            "exp": found.exp.map(|exp| exp.as_second()),
-        })),
-        Ok(_) => json_ok(&json!({"active": false})),
+        Ok(found) if found.active => {
+            json_ok(&shape(&IntrospectionReply::Active(ActiveIntrospection {
+                active: true,
+                token_type: "Bearer".to_owned(),
+                sub: found.sub.map(|user| user.to_string()),
+                client_id: found.client_id,
+                scope: found.scope,
+                exp: found.exp.map(|exp| exp.as_second()),
+            })))
+        }
+        Ok(_) => json_ok(&shape(&IntrospectionReply::Inactive(
+            InactiveIntrospection { active: false },
+        ))),
         Err(error) => error_body(&error),
     }
 }
@@ -1111,15 +1386,15 @@ async fn introspect<S: OAuthFlows, Au: AdminAuthority>(
 /// with S256 PKCE only.
 fn byok_metadata(cfg: &litellm_app::oauth::OAuthConfig) -> Value {
     let url = |tail: &str| cfg.url(&format!("{BYOK_BASE}/{tail}"));
-    json!({
-        "issuer": cfg.url(BYOK_BASE),
-        "authorization_endpoint": url("authorize"),
-        "token_endpoint": url("token"),
-        "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code"],
-        "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none"],
-        "authorization_response_iss_parameter_supported": true,
+    shape(&ByokAuthorizationServerMetadata {
+        issuer: cfg.url(BYOK_BASE),
+        authorization_endpoint: url("authorize"),
+        token_endpoint: url("token"),
+        response_types_supported: strings(&["code"]),
+        grant_types_supported: strings(&["authorization_code"]),
+        code_challenge_methods_supported: strings(&["S256"]),
+        token_endpoint_auth_methods_supported: strings(&["none"]),
+        authorization_response_iss_parameter_supported: true,
     })
 }
 
@@ -1131,10 +1406,10 @@ async fn byok_resource<S: OAuthFlows, A: SessionFlows>(
         return response;
     }
     let cfg = st.service.config();
-    json_ok(&json!({
-        "resource": cfg.url(BYOK_BASE),
-        "authorization_servers": [cfg.url(BYOK_BASE)],
-        "bearer_methods_supported": ["header"],
+    json_ok(&shape(&ProtectedResourceMetadata {
+        resource: cfg.url(BYOK_BASE),
+        authorization_servers: vec![cfg.url(BYOK_BASE)],
+        bearer_methods_supported: strings(&["header"]),
     }))
 }
 
