@@ -1027,3 +1027,102 @@ default_api_base = "https://api.prod.straiker.ai"
 secrets = ["api_key"]
 request_overridable = []
 data_categories = ["content"]
+
+[[driver]]
+id = "javelin"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "javelin::JavelinDriver"
+supported_modes = ["pre_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "JavelinConfig"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "aim"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "aim::AimDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "AimConfig"
+default_api_base = "https://api.aim.security"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "cato_networks"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "cato_networks::CatoNetworksDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "CatoNetworksConfig"
+default_api_base = "https://api.aisec.catonetworks.com"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "llm_shield_proxy"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "llm_shield_proxy::LlmShieldProxyDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["modify"]
+cost_units = []
+config_schema = "LlmShieldProxyConfig"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "pangea"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "pangea::PangeaDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify"]
+cost_units = []
+config_schema = "PangeaConfig"
+default_api_base = "https://ai-guard.aws.us.pangea.cloud"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "crowdstrike_aidr"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "crowdstrike_aidr::CrowdStrikeAidrDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify"]
+cost_units = []
+config_schema = "CrowdStrikeAidrConfig"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
