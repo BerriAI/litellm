@@ -18,6 +18,8 @@ mod ocr;
 mod pricing;
 mod rate_limited;
 pub mod record;
+mod registered;
+mod registrations;
 mod request;
 pub mod routing;
 mod routing_cache;
@@ -40,6 +42,7 @@ use litellm_inference_messages::{MessagesRoute, MessagesSettings};
 use litellm_inference_ocr::OcrRoute;
 use litellm_llms::base_llm::ocr::{handler::OcrClient, settings::OcrSettings};
 use litellm_model_catalog::CostMap;
+use litellm_router_core::registry::DeploymentFilter;
 use litellm_secrets::source::SecretSource;
 
 pub use asked::call_type;
@@ -105,7 +108,7 @@ impl<H: Host> Gateway<H> {
 
     /// The config's discounts and margins, which adjust every call priced from now on.
     pub fn with_cost_config(self, config: CostConfig) -> Self {
-        let pricing = Arc::new(pricing::CostMapPricing::new(self.cost_map.clone(), config));
+        let pricing = Arc::new(self.pricing.with_config(config));
         Self {
             messages: self.messages.with_pricing(pricing.clone()),
             pricing,
@@ -173,9 +176,12 @@ impl<H: Host> Gateway<H> {
         let provider = resources.pool.client(&http, ClientVariant::Provider)?;
         let auth = resources.auth.clone();
         let cost_map = Arc::new(ArcSwap::from_pointee(CostMap::bundled()));
+        let deployments = router.registry().deployments(&DeploymentFilter::default());
         let pricing = Arc::new(pricing::CostMapPricing::new(
             cost_map.clone(),
             CostConfig::default(),
+            Arc::new(registrations::DeploymentRegistrations),
+            deployments,
         ));
         Ok(Self {
             host,

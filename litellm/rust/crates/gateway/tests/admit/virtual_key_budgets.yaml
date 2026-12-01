@@ -2,8 +2,8 @@
 # (`callbacks/budget_check.rs`), so a key that holds `max_budget`, `budget_duration` or
 # `budget_reset_at` is served. `admit` lets a key over its budget through, since the native app
 # refuses it with Python's error. Every other budget a key can hold still goes to Python. A budgeted
-# key is charged what the native route prices its call at, so a call the route cannot price goes to
-# Python: a model group, its fallbacks' included, with a deployment the cost map does not price.
+# key is charged what the native route prices its call at. A model the cost map does not name is
+# priced at nothing from the row the router registers for it, as Python prices it, so it stays native.
 # Thinking and the web search server tool are priced natively, but a body offering web search to a
 # deployment whose row has no search price goes to Python, since the route leaves a call that
 # searched there unpriced. A call the route leaves unpriced records no cost, so it goes to Python
@@ -107,26 +107,20 @@ requests:
     reason: credential
     over: not_native
 
-  - name: a key with a max budget calling a model the gateway cannot price
+  - name: a key with a max budget calling a model the cost map does not name
     headers: {authorization: Bearer sk-budget}
     body: {model: unpriced, max_tokens: 16, messages: []}
-    expect: python
-    reason: model
-    over: unpriced model_list.litellm_params.model anthropic/claude-unlisted-9
+    expect: rust
 
-  - name: a key over its max budget calling a model the gateway cannot price
+  - name: a key over its max budget calling a model the cost map does not name
     headers: {authorization: Bearer sk-spent}
     body: {model: unpriced, max_tokens: 16, messages: []}
-    expect: python
-    reason: model
-    over: unpriced model_list.litellm_params.model anthropic/claude-unlisted-9
+    expect: rust
 
-  - name: a key with a max budget calling a group that falls back to a model the gateway cannot price
+  - name: a key with a max budget calling a group that falls back to a model the cost map does not name
     headers: {authorization: Bearer sk-budget}
     body: {model: haiku-then-unpriced, max_tokens: 16, messages: []}
-    expect: python
-    reason: model
-    over: unpriced model_list.litellm_params.model anthropic/claude-unlisted-9
+    expect: rust
 
   - name: a key with a max budget asking for the web search server tool
     headers: {authorization: Bearer sk-budget}
@@ -199,16 +193,12 @@ requests:
     body: {model: claude-haiku-5-5, max_tokens: 16, messages: [], tools: [{type: web_search_20250305, name: web_search}]}
     expect: rust
 
-  - name: a key without a budget calling a group that falls back to a model the gateway cannot price
+  - name: a key without a budget calling a group that falls back to a model the cost map does not name
     headers: {authorization: Bearer sk-plain}
     body: {model: haiku-then-unpriced, max_tokens: 16, messages: []}
-    expect: python
-    reason: model
-    over: unpriced model_list.litellm_params.model anthropic/claude-unlisted-9
+    expect: rust
 
-  - name: a key without a budget calling a model the gateway cannot price
+  - name: a key without a budget calling a model the cost map does not name
     headers: {authorization: Bearer sk-plain}
     body: {model: unpriced, max_tokens: 16, messages: []}
-    expect: python
-    reason: model
-    over: unpriced model_list.litellm_params.model anthropic/claude-unlisted-9
+    expect: rust
