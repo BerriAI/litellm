@@ -128,20 +128,19 @@ def _token_count(value: object) -> int:
     return int(value) if isinstance(value, (int, float, str)) and value else 0
 
 
-def _details(value: object) -> dict[str, object] | None:
-    return value if is_str_keyed_dict(value) else None
-
-
 def openai_stream_usage(usage: Mapping[str, object]) -> Usage:
     prompt_tokens: Final = _token_count(usage.get("prompt_tokens"))
     completion_tokens: Final = _token_count(usage.get("completion_tokens"))
+    completion_details: Final = usage.get("completion_tokens_details")
+    prompt_details: Final = usage.get("prompt_tokens_details")
+    server_tool_use: Final = usage.get("server_tool_use")
     return Usage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=_token_count(usage.get("total_tokens")) or (prompt_tokens + completion_tokens),
-        completion_tokens_details=_details(usage.get("completion_tokens_details")),
-        prompt_tokens_details=_details(usage.get("prompt_tokens_details")),
-        server_tool_use=_details(usage.get("server_tool_use")),
+        completion_tokens_details=completion_details if is_str_keyed_dict(completion_details) else None,
+        prompt_tokens_details=prompt_details if is_str_keyed_dict(prompt_details) else None,
+        server_tool_use=server_tool_use if is_str_keyed_dict(server_tool_use) else None,
     )
 
 
