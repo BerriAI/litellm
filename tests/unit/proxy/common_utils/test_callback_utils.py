@@ -208,6 +208,7 @@ def test_sanitize_openai_provider_metadata_strips_internal_tracking_fields():
         "customer_id": "cust-123",
         "applied_policies": ["global-baseline"],
         "applied_guardrails": ["pii_blocker"],
+        "_session_deployment_affinity_declined": "deployment-A",
         "note": 42,
     }
 

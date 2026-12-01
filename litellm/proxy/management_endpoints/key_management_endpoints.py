@@ -5013,11 +5013,26 @@ async def _key_created_email_status(
     return "sent", None
 
 
+async def _release_alias_from_inactive_keys(
+    prisma_client: PrismaClient, team_id: str, user_id: str, key_alias: str
+) -> int:
+    return await _writer_verification_token_table(prisma_client).update_many(
+        where={
+            "key_alias": key_alias,
+            "team_id": team_id,
+            "user_id": user_id,
+            "OR": [{"blocked": True}, {"expires": {"lte": datetime.now(timezone.utc)}}],
+        },
+        data={"key_alias": None},
+    )
+
+
 async def _generate_team_member_key(
     data: BulkGenerateTeamKeysRequest,
     user_id: str,
     user_api_key_dict: UserAPIKeyAuth,
     litellm_changed_by: str | None,
+    prisma_client: PrismaClient,
 ) -> BulkGeneratedTeamKey | FailedTeamKeyMember:
     key_alias: Final = (
         None
@@ -5026,20 +5041,36 @@ async def _generate_team_member_key(
             BULK_GENERATE_TEAM_ID_PLACEHOLDER, data.team_id
         )
     )
-    try:
-        response: Final = await generate_key_fn(
-            data=GenerateKeyRequest.model_validate(
-                {
-                    **data.key_fields.model_dump(exclude_unset=True),
-                    "team_id": data.team_id,
-                    "user_id": user_id,
-                    "key_alias": key_alias,
-                }
-            ),
+    request: Final = GenerateKeyRequest.model_validate(
+        {
+            **data.key_fields.model_dump(exclude_unset=True),
+            "team_id": data.team_id,
+            "user_id": user_id,
+            "key_alias": key_alias,
+        }
+    )
+
+    async def generate() -> GenerateKeyResponse:
+        return await generate_key_fn(
+            data=request.model_copy(deep=True),
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=litellm_changed_by,
             key_writer=None,
         )
+
+    async def generate_after_freeing_alias() -> GenerateKeyResponse:
+        try:
+            return await generate()
+        except KeyAliasConflictError:
+            # the conflict is raised after every permission check, so only an allowed caller frees the alias
+            if key_alias is None or not await _release_alias_from_inactive_keys(
+                prisma_client, data.team_id, user_id, key_alias
+            ):
+                raise
+            return await generate()
+
+    try:
+        response: Final = await generate_after_freeing_alias()
     except Exception as e:  # noqa: BLE001  # one member failing must not stop the rest of the batch
         return FailedTeamKeyMember(
             user_id=user_id,
@@ -5084,9 +5115,11 @@ async def bulk_generate_team_keys(
     `/key/generate`, and one member failing does not stop the others.
 
     `all_members_without_key=True` leaves out `default_user_id`, the member the master key adds when it creates a
-    team. A member who already owns a key in the team that is neither blocked nor expired is skipped, so the call can be
-    repeated safely. At most 500 members are handled per call. With `all_members_without_key=True` on a larger team,
-    `members_remaining` says how many are left, and calling again continues with them.
+    team, and reports a member who has an email but no `user_id` as failed. A member who already owns a key in the
+    team that is neither blocked nor expired is skipped, so the call can be repeated safely. A blocked or expired key
+    of that member gives up its alias when the new key needs it. At most 500 members are handled per call. With
+    `all_members_without_key=True` on a larger team, `members_remaining` says how many are left, and calling again
+    continues with them.
 
     With `send_invite_email=True` each member is emailed their own key, and `email_status` reports the outcome per
     member. The key is created and returned even when the email cannot be sent.
@@ -5155,8 +5188,19 @@ async def bulk_generate_team_keys(
     )
     requested_ids: Final = (
         tuple(user_id for user_id in member_ids if user_id != SpecialProxyStrings.default_user_id.value)
-        if data.user_ids is None
-        else tuple(dict.fromkeys(data.user_ids))
+        if data.all_members_without_key
+        else tuple(dict.fromkeys(data.user_ids or ()))
+    )
+    emails_without_user_id: Final = (
+        tuple(
+            dict.fromkeys(
+                member.user_email
+                for member in team_table.members_with_roles
+                if member.user_id is None and member.user_email is not None
+            )
+        )
+        if data.all_members_without_key
+        else ()
     )
     non_members: Final = frozenset(requested_ids) - frozenset(member_ids)
 
@@ -5184,12 +5228,13 @@ async def bulk_generate_team_keys(
             user_id=user_id,
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=litellm_changed_by,
+            prisma_client=prisma_client,
         )
         for user_id in without_key[:BULK_GENERATE_MAX_BATCH_SIZE]
     ]
 
     return BulkGenerateTeamKeysResponse(
-        total_requested=len(requested_ids),
+        total_requested=len(requested_ids) + len(emails_without_user_id),
         created_keys=tuple(result for result in results if isinstance(result, BulkGeneratedTeamKey)),
         skipped_members=tuple(
             SkippedTeamKeyMember(user_id=user_id, reason="Member already has an active key in this team")
@@ -5201,6 +5246,14 @@ async def bulk_generate_team_keys(
                 FailedTeamKeyMember(user_id=user_id, failed_reason=f"User is not a member of team {data.team_id}")
                 for user_id in requested_ids
                 if user_id in non_members
+            ),
+            *(
+                FailedTeamKeyMember(
+                    user_id=None,
+                    user_email=user_email,
+                    failed_reason="Member has no user_id on this team, so a key cannot be owned by them",
+                )
+                for user_email in emails_without_user_id
             ),
             *(result for result in results if isinstance(result, FailedTeamKeyMember)),
         ),

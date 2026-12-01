@@ -171,9 +171,7 @@ FROM builder-deps-${FLAVOR} AS builder-source
 # Copy full source tree
 COPY . .
 
-# Replace the committed UI bundle with the one built from this exact source.
-# Clearing first drops the committed bundle's content-hashed chunks that COPY
-# would otherwise leave behind alongside the fresh ones.
+# Clear any local UI export from the build context before copying the fresh build.
 RUN rm -rf litellm/proxy/_experimental/out
 COPY --from=ui-builder /ui/out/. litellm/proxy/_experimental/out/
 

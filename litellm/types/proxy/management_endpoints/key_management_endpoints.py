@@ -210,7 +210,8 @@ class SkippedTeamKeyMember(LiteLLMBaseModel):
 class FailedTeamKeyMember(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
-    user_id: str
+    user_id: str | None
+    user_email: str | None = None
     failed_reason: str
 
 

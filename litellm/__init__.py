@@ -1629,7 +1629,6 @@ from .tool_loop import ToolLoopMaxRoundsExceeded, arun_tool_loop, run_tool_loop
 from .search.main import *
 from .responses.main import _aresponses_websocket
 
-from .fine_tuning.main import *
 from .files.main import *
 from .vector_store_files.main import (
     acreate as avector_store_file_create,
@@ -1709,7 +1708,25 @@ def set_global_gitlab_config(config: Mapping[str, object]) -> None:
 
 
 if TYPE_CHECKING:
+    from . import fine_tuning as fine_tuning
     from . import guardrails as guardrails
+    from .fine_tuning.main import (
+        acancel_fine_tuning_job as acancel_fine_tuning_job,
+        acreate_fine_tuning_job as acreate_fine_tuning_job,
+        alist_fine_tuning_jobs as alist_fine_tuning_jobs,
+        aretrieve_fine_tuning_job as aretrieve_fine_tuning_job,
+        cancel_fine_tuning_job as cancel_fine_tuning_job,
+        create_fine_tuning_job as create_fine_tuning_job,
+        list_fine_tuning_jobs as list_fine_tuning_jobs,
+        retrieve_fine_tuning_job as retrieve_fine_tuning_job,
+        azure_fine_tuning_apis_instance as azure_fine_tuning_apis_instance,
+        openai_fine_tuning_apis_instance as openai_fine_tuning_apis_instance,
+        vertex_fine_tuning_apis_instance as vertex_fine_tuning_apis_instance,
+        AzureOpenAIFineTuningAPI as AzureOpenAIFineTuningAPI,
+        OpenAIFineTuningAPI as OpenAIFineTuningAPI,
+        VertexFineTuningAPI as VertexFineTuningAPI,
+        LiteLLMFineTuningJob as LiteLLMFineTuningJob,
+    )
     from .realtime_api.main import (
         _arealtime as _arealtime,
         acreate_realtime_client_secret as acreate_realtime_client_secret,

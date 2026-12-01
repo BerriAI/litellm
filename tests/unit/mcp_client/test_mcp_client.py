@@ -936,37 +936,46 @@ class TestExecuteSessionOperationSurfacesTransportError:
         assert caught.value is signal
         transport.__aexit__.assert_awaited_once()
 
-    @pytest.mark.asyncio
     @patch("litellm.mcp_client.client.ClientSession")
-    async def test_session_and_termination_share_one_cleanup_deadline(self, session_class):
+    def test_session_and_termination_share_one_cleanup_deadline(self, session_class):
         self._make_session(session_class, AsyncMock(return_value=_initialized()))
-        deleting: Final = asyncio.Event()
+        loop: Final = AutojumpClockLoop()
 
-        async def close_session(*args):
-            await anyio.sleep(1)
+        async def scenario() -> None:
+            deleting: Final = asyncio.Event()
 
-        async def respond(request: httpx2.Request) -> httpx2.Response:
-            deleting.set()
-            await anyio.sleep_forever()
-            raise AssertionError("termination unexpectedly resumed")
+            async def close_session(*args):
+                await anyio.sleep(1)
 
-        client: Final = MCPClient(server_url="https://example.com/mcp")
-        http_client: Final = client._create_httpx_client_factory(transport=httpx2.MockTransport(respond))()
-        session_class.return_value.__aexit__ = AsyncMock(side_effect=close_session)
+            async def respond(request: httpx2.Request) -> httpx2.Response:
+                deleting.set()
+                await anyio.sleep_forever()
+                raise AssertionError("termination unexpectedly resumed")
 
-        async def close_transport(*args):
-            await http_client.delete(client.server_url)
+            client: Final = MCPClient(server_url="https://example.com/mcp")
+            http_client: Final = client._create_httpx_client_factory(transport=httpx2.MockTransport(respond))()
+            session_class.return_value.__aexit__ = AsyncMock(side_effect=close_session)
 
-        before: Final = anyio.current_time()
+            async def close_transport(*args):
+                await http_client.delete(client.server_url)
+
+            before: Final = anyio.current_time()
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await client._execute_session_operation(
+                        self._make_transport(close_transport),
+                        AsyncMock(return_value="completed"),
+                        http_client=http_client,
+                    )
+                assert deleting.is_set()
+                assert anyio.current_time() - before == pytest.approx(5)
+            finally:
+                await http_client.aclose()
+
         try:
-            with pytest.raises(asyncio.CancelledError):
-                await client._execute_session_operation(
-                    self._make_transport(close_transport), AsyncMock(return_value="completed"), http_client=http_client
-                )
-            assert deleting.is_set()
-            assert 4.8 <= anyio.current_time() - before < 5.8
+            loop.run_until_complete(scenario())
         finally:
-            await http_client.aclose()
+            loop.close()
 
 
 class TestMCPClientResolvedAuth:

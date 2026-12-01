@@ -11880,7 +11880,7 @@ class TestAzureBaseModelFallbackLogging:
     "model,provider,expected",
     [
         ("anthropic/claude-opus-5", None, True),
-        ("claude-opus-4-8", None, True),
+        ("claude-opus-5-5", None, True),
         ("anthropic/claude-opus-4-7", None, False),
         ("anthropic/claude-opus-4-6", None, False),
         ("anthropic/claude-sonnet-5", None, False),
@@ -11940,7 +11940,7 @@ def test_model_group_info_fast_mode_fails_closed_without_explicit_boolean(
 @pytest.mark.parametrize(
     "other_model,expected",
     [
-        ("anthropic/claude-opus-4-8", True),
+        ("anthropic/claude-opus-5-5", True),
         ("anthropic/claude-opus-4-7", False),
         ("anthropic/off-map-opus", False),
         ("vertex_ai/claude-opus-5", False),
