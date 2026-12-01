@@ -17,7 +17,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyMapping};
 
-use crate::cost::{self, NativeRateCard};
+use crate::cost::{self, AdjustedCost, NativeRateCard};
 use litellm_callbacks_legacy_python::NativeReceipt;
 
 pub(crate) use fetch::{NativeCostMapSource, NativeFetchFailed, NativeFetchPolicy, NativeFetched};
@@ -480,7 +480,7 @@ impl NativeModelCostMap {
         provider: Option<&str>,
         model: Option<&str>,
         region: Option<&str>,
-    ) -> PyResult<(f64, f64, f64, f64, f64, f64)> {
+    ) -> PyResult<AdjustedCost> {
         Ok(cost::adjust(
             self.cost_snapshot(py)?.config(),
             cost,

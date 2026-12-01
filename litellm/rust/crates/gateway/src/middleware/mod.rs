@@ -175,7 +175,7 @@ mod tests {
         assert_shell_headers(response.headers());
     }
 
-    async fn answered(response: axum::response::Response) -> (StatusCode, Value) {
+    async fn status_and_body(response: axum::response::Response) -> (StatusCode, Value) {
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
@@ -191,7 +191,7 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(
-            answered(app(1.0).oneshot(request).await.unwrap()).await,
+            status_and_body(app(1.0).oneshot(request).await.unwrap()).await,
             (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"error": "Request size is too large. Max size is 1 MB"})
@@ -214,7 +214,7 @@ mod tests {
         );
         let request = Request::post("/v1/messages").body(Body::empty()).unwrap();
         assert_eq!(
-            answered(app.oneshot(request).await.unwrap()).await,
+            status_and_body(app.oneshot(request).await.unwrap()).await,
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"error": {"message": "Internal server error", "type": "internal_server_error"}})
@@ -244,7 +244,7 @@ mod tests {
         let request = || Request::post("/v1/messages").body(Body::empty()).unwrap();
         let _unfinished = app.clone().oneshot(request()).await.unwrap();
         assert_eq!(
-            answered(app.oneshot(request()).await.unwrap()).await,
+            status_and_body(app.oneshot(request()).await.unwrap()).await,
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error": {

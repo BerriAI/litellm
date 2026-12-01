@@ -64,7 +64,7 @@ pub struct LegacyLogging {
     cache_key: Option<String>,
     /// When the provider request went out, until its window is recorded (Messages only).
     api_started: Option<f64>,
-    host_answered: bool,
+    host_responded: bool,
     /// Whether the call's stream starts only on its first read, as Python's Messages iterator
     /// does.
     stream_starts_on_first_read: bool,
@@ -135,7 +135,7 @@ impl LegacyLogging {
             internal: false,
             cache_key: None,
             api_started: None,
-            host_answered: false,
+            host_responded: false,
             stream_starts_on_first_read: false,
             logged_call_params: Vec::new(),
             stream_meter: None,
@@ -380,7 +380,7 @@ impl LegacyLogging {
         if self.operation != LoggingOperation::Messages
             || self.request.is_some()
             || self.cache_key.is_some()
-            || self.host_answered
+            || self.host_responded
         {
             return Ok(());
         }
@@ -788,7 +788,7 @@ impl LegacyLogging {
             ResultSource::Provider => None,
             ResultSource::Cache { key } => Some(key.clone()),
             ResultSource::Host => {
-                self.host_answered = true;
+                self.host_responded = true;
                 return Ok(HookStep::Ready(()));
             }
         };

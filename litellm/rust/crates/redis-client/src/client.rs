@@ -331,13 +331,13 @@ fn settle(admission: Option<Admission>, error: Option<&Error>) {
             admission.failed(Failure::Timeout, Instant::now())
         }
         Some(Error::Transport(_)) => admission.failed(Failure::Hard, Instant::now()),
-        Some(Error::Server(error)) if proves_redis_answers(error) => admission.succeeded(),
+        Some(Error::Server(error)) if proves_redis_responds(error) => admission.succeeded(),
         Some(Error::Server(_) | Error::Decode(_) | Error::BreakerOpen) => drop(admission),
     }
 }
 
 // A replica refusing a write is the old primary mid-failover, which must not reset a run of failures
-fn proves_redis_answers(error: &RedisError) -> bool {
+fn proves_redis_responds(error: &RedisError) -> bool {
     !matches!(
         error.kind(),
         ErrorKind::InvalidClientConfig | ErrorKind::Server(ServerErrorKind::ReadOnly)

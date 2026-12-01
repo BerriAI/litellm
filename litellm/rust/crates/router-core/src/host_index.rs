@@ -156,7 +156,7 @@ impl HostIndexes {
         if let (Some(team_id), Some(Value::String(public))) = (team_id, public)
             && public.contains('*')
         {
-            let team = python_str(team_id);
+            let team = id_text(team_id);
             let router = match self.team_patterns.iter_mut().find(|(t, _)| *t == team) {
                 Some((_, router)) => router,
                 None => {
@@ -168,7 +168,7 @@ impl HostIndexes {
         }
         let position = Value::from(position);
         if let Some(id) = id {
-            self.id_map.insert(python_str(id), position.clone());
+            self.id_map.insert(id_text(id), position.clone());
         }
         if let Some(name) = model_name.filter(|name| !name.is_empty()) {
             push_position(
@@ -189,7 +189,7 @@ impl HostIndexes {
             && json_truthy(team_id)
             && json_truthy(public)
         {
-            let (team, public) = (python_str(team_id), python_str(public));
+            let (team, public) = (id_text(team_id), id_text(public));
             if !self.team_public_model_names.contains(&public) {
                 self.team_public_model_names.push(public.clone());
             }
@@ -553,8 +553,9 @@ fn push_position(held: &mut Value, position: &Value) {
     }
 }
 
-/// Python's `str()` for an id or team id.
-pub(crate) fn python_str(value: &Value) -> String {
+/// An id, team id or public name as the registry keys it (`Deployment::from_spec`): text as is,
+/// `True`, `False`, `None`, and anything else in its JSON form.
+pub(crate) fn id_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Bool(true) => "True".to_owned(),

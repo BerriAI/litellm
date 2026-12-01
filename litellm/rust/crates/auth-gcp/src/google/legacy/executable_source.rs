@@ -464,7 +464,7 @@ mod tests {
         );
     }
 
-    fn cached_answer(extra: serde_json::Value) -> serde_json::Value {
+    fn cached_response(extra: serde_json::Value) -> serde_json::Value {
         json!({"version": 1, "success": true, "token_type": JWT, "id_token": "cached"})
             .as_object()
             .unwrap()
@@ -487,7 +487,7 @@ mod tests {
     ) {
         let script = scratch.script(PRINT_FRESH);
         let output = scratch.output_file();
-        std::fs::write(&output, cached_answer(extra).to_string()).unwrap();
+        std::fs::write(&output, cached_response(extra).to_string()).unwrap();
         let helper = helper(&info(false), &source(quoted(&script), Some(&output)), true).unwrap();
 
         assert_eq!(helper.run().await.unwrap(), expected);

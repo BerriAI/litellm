@@ -21,7 +21,7 @@ pub use error::Error;
 pub(crate) use error::NotForwarded;
 use forward::Forward;
 pub use input::input_closed;
-pub use rewrite::{ANSWERED_BY_HEADER, PEER_HEADER};
+pub use rewrite::{PEER_HEADER, SERVED_BY_HEADER};
 pub use settings::{Settings, Upstream};
 
 /// Binds the public listener and serves `native` in front of Python until `shutdown` resolves,

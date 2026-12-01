@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-use litellm_python_compat::truthy::json_truthy;
+use litellm_python_compat::scalar::value_type_name;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -14,7 +14,7 @@ use crate::{
         TEAM_OTPM, python_text,
     },
     ptu::Ceiling,
-    python::{hash_error, stringified, type_name},
+    python::{hash_error, truthy},
     state::RateLimitedModel,
 };
 
@@ -133,13 +133,6 @@ pub struct Built {
     pub ptu_ceiling: Option<Ceiling>,
 }
 
-fn truthy(value: &Value) -> bool {
-    if let Some(found) = stringified(value) {
-        return found.truthy;
-    }
-    json_truthy(value)
-}
-
 fn text(value: &Value) -> String {
     python_text(value).unwrap_or_else(|| value.to_string())
 }
@@ -151,7 +144,7 @@ fn limit_in(limits: &Value, model: &RateLimitedModel) -> Result<Value, BuildErro
         other => {
             return Err(BuildError::Python {
                 exception: "AttributeError".to_owned(),
-                message: format!("'{}' object has no attribute 'get'", type_name(other)),
+                message: format!("'{}' object has no attribute 'get'", value_type_name(other)),
             });
         }
     };
@@ -964,7 +957,7 @@ fn member(limits: &Value, name: &str) -> Result<Value, BuildError> {
         Value::Object(limits) => Ok(limits.get(name).cloned().unwrap_or(Value::Null)),
         other => Err(raised(
             "AttributeError",
-            format!("'{}' object has no attribute 'get'", type_name(other)),
+            format!("'{}' object has no attribute 'get'", value_type_name(other)),
         )),
     }
 }

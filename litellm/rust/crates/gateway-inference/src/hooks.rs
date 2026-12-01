@@ -250,7 +250,7 @@ pub(crate) struct PostCall {
 }
 
 impl PostCall {
-    pub(crate) fn answer(self, response: Response) -> HookResponse {
+    pub(crate) fn respond(self, response: Response) -> HookResponse {
         HookResponse {
             response,
             success_log: self.success_log,
@@ -491,7 +491,7 @@ fn watch_stream<E: Endpoint, K: CallHooks>(
     let reporter = stream_outcome::stream_reporter(
         stream_outcome::broke,
         move |failure: StreamFailure<'_, _>| match failure {
-            StreamFailure::Event { status, answer } => CallFailure::error_event(status, answer),
+            StreamFailure::Event { status, data } => CallFailure::error_event(status, data),
             StreamFailure::Broke(error) => {
                 let timeout = record::read(|entries| {
                     entries

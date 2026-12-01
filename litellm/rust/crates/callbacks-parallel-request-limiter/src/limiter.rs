@@ -21,7 +21,7 @@ use crate::{
     batch::{self, BatchFacts},
     builder::{AuthMetadata, BuildError, Lookups, Request, RequestFacts},
     descriptor::{Descriptor, ITPM_KEYS, OTPM_KEYS, PTU_TEAM},
-    engine::{Ctx, Engine, Now, Op, Policy, Settlement, SlotAcquisition, Unverifiable},
+    engine::{Ctx, Engine, Now, Op, Policy, ReservedIo, Settlement, SlotAcquisition, Unverifiable},
     enqueued::{EnqueuedOutcome, EnqueuedTokens, process_monotonic},
     hosted::Reservation,
     ptu::{Ceiling, Usage, settlement_tokens},
@@ -534,7 +534,7 @@ pub struct ParallelRequestLimiter {
     cap: CapSettings,
 }
 
-fn truthy(value: &Option<String>) -> Option<&str> {
+fn non_empty_str(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|value| !value.is_empty())
 }
 
@@ -961,7 +961,11 @@ impl ParallelRequestLimiter {
         } else {
             estimate.output_tokens.max(1)
         };
-        let (response, itpm_reserved, otpm_reserved) = self
+        let ReservedIo {
+            response,
+            input_tokens: itpm_reserved,
+            output_tokens: otpm_reserved,
+        } = self
             .engine
             .reserve_io_tokens(&descriptors, input_tokens, output_tokens, ctx)
             .await?;
@@ -1135,15 +1139,15 @@ impl ParallelRequestLimiter {
         self.refund_batch_reservations(state, ctx).await;
         let settlements = {
             let mut stash = state.stash();
-            let (reserved, itpm, otpm) = Self::open_reservations(&stash);
-            if reserved <= 0 && itpm <= 0 && otpm <= 0 {
+            let open = Self::open_reservations(&stash);
+            if !open.any() {
                 return;
             }
             let settlements = self.failure_settlements(
                 &stash,
                 (facts.tpm_actual, facts.cached_tokens_left_out),
                 facts.partial_usage.as_ref(),
-                (reserved, itpm, otpm),
+                open,
             );
             stash.mark_reservation_released();
             settlements
@@ -1199,10 +1203,15 @@ impl ParallelRequestLimiter {
         self.refund_batch_reservations(state, ctx).await;
         let settlements = {
             let mut stash = state.stash();
-            let (reserved, itpm, otpm) = Self::open_reservations(&stash);
-            if reserved <= 0 && itpm <= 0 && otpm <= 0 {
+            let open = Self::open_reservations(&stash);
+            if !open.any() {
                 return;
             }
+            let OpenReservations {
+                reserved,
+                itpm,
+                otpm,
+            } = open;
             let targets: Vec<(String, String)> = stash
                 .reserved_scopes
                 .iter()
@@ -1239,7 +1248,7 @@ impl ParallelRequestLimiter {
         }
     }
 
-    fn open_reservations(stash: &Stash) -> (i64, i64, i64) {
+    fn open_reservations(stash: &Stash) -> OpenReservations {
         let reserved = if stash.reservation_released {
             0
         } else {
@@ -1250,7 +1259,11 @@ impl ParallelRequestLimiter {
         } else {
             (stash.itpm.tokens, stash.otpm.tokens)
         };
-        (reserved, itpm, otpm)
+        OpenReservations {
+            reserved,
+            itpm,
+            otpm,
+        }
     }
 
     fn tpm_settlement_targets(stash: &Stash) -> (Scopes, Scopes) {
@@ -1267,7 +1280,11 @@ impl ParallelRequestLimiter {
         stash: &Stash,
         (tpm_actual, cached_tokens_left_out): (i64, i64),
         partial_usage: Option<&Usage>,
-        (reserved, itpm, otpm): (i64, i64, i64),
+        OpenReservations {
+            reserved,
+            itpm,
+            otpm,
+        }: OpenReservations,
     ) -> Vec<Settlement> {
         let combined = if reserved > 0 {
             let (with_cached, targets) = Self::tpm_settlement_targets(stash);
@@ -1410,7 +1427,7 @@ impl ParallelRequestLimiter {
                 facts.partial_usage.as_ref(),
                 open,
             );
-            if open.0 > 0 || open.1 > 0 || open.2 > 0 {
+            if open.any() {
                 stash.mark_reservation_released();
             }
             settlements
@@ -1604,7 +1621,7 @@ impl ParallelRequestLimiter {
                 self.settle_failure(state, call.failure_facts(kind), request)
                     .await;
             }
-            _ if !turn || call.recovered(kind).0 <= 0 => {}
+            _ if !turn || call.post_call_failure_facts(kind).tpm_actual <= 0 => {}
             Some(connection) => {
                 let facts = call.success_facts(resolved, kind, true);
                 self.settle_turn(connection, facts, request).await;
@@ -1830,7 +1847,7 @@ impl ParallelRequestLimiter {
             ));
             return operations;
         }
-        let team = truthy(&facts.targets.user_api_key_team_id);
+        let team = non_empty_str(&facts.targets.user_api_key_team_id);
         let ptu = match (&stash.ptu_ceiling, team, reconcile) {
             (Some(ceiling), Some(team), Some(_)) => Some((
                 format!("{team}:{}", ceiling.model_group),
@@ -2283,14 +2300,14 @@ fn collect_targets(
     model_groups: &[String],
     tags: &BTreeSet<String>,
 ) -> Vec<(String, String)> {
-    let key = truthy(&facts.user_api_key_hash);
-    let user = truthy(&facts.user_api_key_user_id);
-    let team = truthy(&facts.user_api_key_team_id);
-    let organization = truthy(&facts.user_api_key_org_id);
-    let project = truthy(&facts.user_api_key_project_id);
-    let end_user = truthy(&facts.end_user_id);
-    let agent = truthy(&facts.agent_id);
-    let session = truthy(&facts.session_id);
+    let key = non_empty_str(&facts.user_api_key_hash);
+    let user = non_empty_str(&facts.user_api_key_user_id);
+    let team = non_empty_str(&facts.user_api_key_team_id);
+    let organization = non_empty_str(&facts.user_api_key_org_id);
+    let project = non_empty_str(&facts.user_api_key_project_id);
+    let end_user = non_empty_str(&facts.end_user_id);
+    let agent = non_empty_str(&facts.agent_id);
+    let session = non_empty_str(&facts.session_id);
     let mut targets: Vec<(String, String)> = Vec::new();
     let mut push = |key: &str, value: String| targets.push((key.to_owned(), value));
     if let Some(key) = key {
@@ -2311,23 +2328,23 @@ fn collect_targets(
     if let Some(organization) = organization {
         push("organization", organization.to_owned());
     }
-    let app_org = truthy(&facts.app_id)
-        .zip(truthy(&facts.customer_org_id))
+    let app_org = non_empty_str(&facts.app_id)
+        .zip(non_empty_str(&facts.customer_org_id))
         .map(|(app, customer)| format!("{app}:{customer}"));
-    let app_member = truthy(&facts.app_id)
-        .zip(truthy(&facts.customer_member_id))
+    let app_member = non_empty_str(&facts.app_id)
+        .zip(non_empty_str(&facts.customer_member_id))
         .map(|(app, customer)| format!("{app}:{customer}"));
-    let group_org = truthy(&facts.app_group_id)
-        .zip(truthy(&facts.customer_org_id))
+    let group_org = non_empty_str(&facts.app_group_id)
+        .zip(non_empty_str(&facts.customer_org_id))
         .map(|(group, customer)| format!("{group}:{customer}"));
     let customers = [
-        ("customer_org", truthy(&facts.customer_org_id)),
-        ("customer_team", truthy(&facts.customer_team_id)),
-        ("customer_member", truthy(&facts.customer_member_id)),
-        ("app", truthy(&facts.app_id)),
+        ("customer_org", non_empty_str(&facts.customer_org_id)),
+        ("customer_team", non_empty_str(&facts.customer_team_id)),
+        ("customer_member", non_empty_str(&facts.customer_member_id)),
+        ("app", non_empty_str(&facts.app_id)),
         ("app_customer_org", app_org.as_deref()),
         ("app_customer_member", app_member.as_deref()),
-        ("app_group", truthy(&facts.app_group_id)),
+        ("app_group", non_empty_str(&facts.app_group_id)),
         ("app_group_customer_org", group_org.as_deref()),
     ];
     for (scope, owner) in customers {
@@ -2407,6 +2424,21 @@ impl Callback for ParallelRequestLimiter {
         host: Host,
     ) -> BoxFuture<'a, HookOutput> {
         Box::pin(self.handle_hosted_with(input, state, Value::Null, None, host))
+    }
+}
+
+/// The tokens a call still holds reserved: the combined TPM reservation and the input and output
+/// token reservations, each 0 once released.
+#[derive(Clone, Copy, Debug)]
+struct OpenReservations {
+    reserved: i64,
+    itpm: i64,
+    otpm: i64,
+}
+
+impl OpenReservations {
+    fn any(&self) -> bool {
+        self.reserved > 0 || self.itpm > 0 || self.otpm > 0
     }
 }
 
