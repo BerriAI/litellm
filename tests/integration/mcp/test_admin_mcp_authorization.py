@@ -129,6 +129,18 @@ def test_scoped_team_tool_returns_the_same_resource_as_the_native_api(gateway: G
             candidate.post("/team/new", {"members_with_roles": [{"user_id": user, "role": "admin"}]})["team_id"]
         )
         other: Final = str(candidate.post("/team/new", {})["team_id"])
+        unrestricted_service: Final = str(candidate.post("/key/service-account/generate", {"team_id": own})["key"])
+        listed: Final = candidate.request(
+            "POST",
+            "/admin/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            key=unrestricted_service,
+            headers={"Accept": "application/json, text/event-stream"},
+        )
+        assert listed.status_code == 200
+        names: Final = {tool["name"] for tool in listed.json()["result"]["tools"]}
+        assert "create_key" in names
+        assert "block_key" not in names
         grant: Final = {"team_id": own, "allowed_routes": ["/team/info"]}
         service: Final = str(candidate.post("/key/service-account/generate", grant)["key"])
         personal: Final = str(candidate.post("/key/generate", {**grant, "user_id": user})["key"])
