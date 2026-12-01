@@ -49,6 +49,7 @@ mod guardrail_errors;
 mod guardrail_lists;
 mod guardrails;
 mod inference;
+mod legacy_route_parity;
 mod integrations;
 mod ops;
 mod platform_errors;
