@@ -26,6 +26,7 @@ mod key_storage;
 mod keys;
 mod license;
 pub(crate) mod mcp;
+pub(crate) mod oauth;
 mod models;
 mod p4_ports;
 mod request_log;

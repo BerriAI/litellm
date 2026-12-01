@@ -716,6 +716,7 @@ where
             principal_ref: None,
             deadline: row.timeout,
             cancel: upstream_cancel.clone(),
+            caller: p.caller_scope(),
         };
         let connected = tokio::select! {
             biased;

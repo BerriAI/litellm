@@ -24,7 +24,9 @@ use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef};
 use litellm_domain::mcp::session::RouteScope;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::McpServerRow;
-use litellm_ports::mcp::{CallContext, McpCatalogRepo, ResolvedCredential, UpstreamConnector};
+use litellm_ports::mcp::{
+    CallContext, CallerScope, McpCatalogRepo, ResolvedCredential, UpstreamConnector,
+};
 use litellm_ports::mcp_catalog::ToolPolicy;
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
 use moka::future::Cache;
@@ -792,6 +794,7 @@ where
             principal_ref: None,
             deadline: row.timeout,
             cancel: cancel.clone(),
+            caller: CallerScope::default(),
         };
         let work = async {
             let client = self

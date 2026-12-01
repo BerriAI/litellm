@@ -20,6 +20,7 @@ use litellm_ports::mcp::{
     TOKEN_TYPE_REFRESH_TOKEN, TokenLock, UpstreamCredentialStore, UserCredentialError,
     UserCredentialKind, UserOAuth, UserOAuthError, UserVariableStore,
 };
+use litellm_ports::tenancy::AuditEntry;
 use litellm_util::secret::SecretValue;
 use moka::future::Cache;
 use url::Url;
@@ -242,6 +243,7 @@ where
         user: &CredentialUser,
         server: &ServerCredentials<'_>,
         key: SecretValue,
+        audit: &AuditEntry,
     ) -> Result<(), CredError> {
         if !matches!(server.auth, UpstreamAuth::Byok { .. }) {
             return Err(CredError::NotByok);
@@ -251,18 +253,21 @@ where
             return Err(CredError::InvalidKey);
         }
         self.credentials
-            .put(&NewUserCredential {
-                user: user.id,
-                org: user.org,
-                server: server.id,
-                kind: UserCredentialKind::ApiKey,
-                secret: key,
-                expires_at: None,
-                scopes: Vec::new(),
-                issuer: None,
-                subject: None,
-                binding_proof: None,
-            })
+            .put(
+                &NewUserCredential {
+                    user: user.id,
+                    org: user.org,
+                    server: server.id,
+                    kind: UserCredentialKind::ApiKey,
+                    secret: key,
+                    expires_at: None,
+                    scopes: Vec::new(),
+                    issuer: None,
+                    subject: None,
+                    binding_proof: None,
+                },
+                audit,
+            )
             .await
             .map_err(store_failure)?;
         self.changed(user, server.id).await
@@ -270,14 +275,16 @@ where
 
     /// Removes the user's key or authorization for the server. A failing invalidation is
     /// reported although the row is gone, so the caller retries until every cache is dropped.
+    /// `audit` mints one audit entry per removed credential kind: each is its own `audit_log` row.
     pub async fn revoke(
         &self,
         user: &CredentialUser,
         server: McpServerId,
+        audit: &impl Fn() -> AuditEntry,
     ) -> Result<(), CredError> {
         for kind in [UserCredentialKind::ApiKey, UserCredentialKind::OAuth] {
             self.credentials
-                .delete(user.id, server, kind)
+                .delete(user.id, server, kind, &audit())
                 .await
                 .map_err(store_failure)?;
         }
@@ -291,6 +298,7 @@ where
         user: &CredentialUser,
         server: &ServerCredentials<'_>,
         values: Resolved,
+        audit: &AuditEntry,
     ) -> Result<(), CredError> {
         if let Some(name) = values
             .keys()
@@ -304,12 +312,12 @@ where
             .collect();
         if kept.is_empty() {
             self.variables
-                .delete(user.id, server.id)
+                .delete(user.id, server.id, audit)
                 .await
                 .map_err(store_failure)?;
         } else {
             self.variables
-                .put(user.id, user.org, server.id, &kept)
+                .put(user.id, user.org, server.id, &kept, audit)
                 .await
                 .map_err(store_failure)?;
         }
@@ -320,9 +328,10 @@ where
         &self,
         user: &CredentialUser,
         server: McpServerId,
+        audit: &AuditEntry,
     ) -> Result<(), CredError> {
         self.variables
-            .delete(user.id, server)
+            .delete(user.id, server, audit)
             .await
             .map_err(store_failure)?;
         self.changed(user, server).await

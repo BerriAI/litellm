@@ -380,6 +380,31 @@ pub struct CallContext {
     pub principal_ref: Option<String>,
     pub deadline: Duration,
     pub cancel: CancellationToken,
+    /// Who the call is made for, which the launch of a stdio server depends on.
+    pub caller: CallerScope,
+}
+
+/// Who a call is made for, as far as the launch of a stdio server depends on it: the organization
+/// the runner accounts the instance to, the user (per user variables and instance), the gateway
+/// session (per session instance) and the downstream request headers a `request_header` entry
+/// reads, by lower case name and without the headers that carried gateway credentials.
+#[derive(Clone, Default)]
+pub struct CallerScope {
+    pub org: Option<OrgId>,
+    pub user: Option<UserId>,
+    pub session: Option<String>,
+    pub headers: BTreeMap<String, SecretValue>,
+}
+
+impl fmt::Debug for CallerScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallerScope")
+            .field("org", &self.org)
+            .field("user", &self.user)
+            .field("session", &self.session)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 /// Header names and values for an upstream request. `Debug` shows names only.
@@ -711,25 +736,30 @@ pub trait UpstreamCredentialStore: Send + Sync {
         kind: UserCredentialKind,
     ) -> impl Future<Output = Result<Option<StoredUserCredential>, UserCredentialError>> + Send;
 
-    /// Inserts or replaces the row and returns its new version.
+    /// Inserts or replaces the row and returns its new version. The audit row of the write is
+    /// stored in the same transaction.
     fn put(
         &self,
         credential: &NewUserCredential,
+        audit: &AuditEntry,
     ) -> impl Future<Output = Result<u64, UserCredentialError>> + Send;
 
     /// Replaces the row only if it still has `expected_version` (one `UPDATE .. WHERE version`),
-    /// so of two concurrent refreshers exactly one stores.
+    /// so of two concurrent refreshers exactly one stores. A refresh rotation is a system write,
+    /// not an administrative event, and carries no audit row.
     fn put_if_version(
         &self,
         credential: &NewUserCredential,
         expected_version: u64,
     ) -> impl Future<Output = Result<PutOutcome, UserCredentialError>> + Send;
 
+    /// Deletes the row; when a row existed its audit row is stored in the same transaction.
     fn delete(
         &self,
         user: UserId,
         server: McpServerId,
         kind: UserCredentialKind,
+        audit: &AuditEntry,
     ) -> impl Future<Output = Result<bool, UserCredentialError>> + Send;
 
     fn list_for_server(
@@ -758,19 +788,23 @@ pub trait UserVariableStore: Send + Sync {
         server: McpServerId,
     ) -> impl Future<Output = Result<Option<StoredUserVariables>, UserCredentialError>> + Send;
 
-    /// Replaces the user's whole set and returns the new version.
+    /// Replaces the user's whole set and returns the new version. The audit row of the write is
+    /// stored in the same transaction.
     fn put(
         &self,
         user: UserId,
         org: OrgId,
         server: McpServerId,
         values: &Resolved,
+        audit: &AuditEntry,
     ) -> impl Future<Output = Result<u64, UserCredentialError>> + Send;
 
+    /// Deletes the set; when one existed its audit row is stored in the same transaction.
     fn delete(
         &self,
         user: UserId,
         server: McpServerId,
+        audit: &AuditEntry,
     ) -> impl Future<Output = Result<bool, UserCredentialError>> + Send;
 }
 

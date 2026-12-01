@@ -1101,8 +1101,10 @@ impl IdentityRepo for PgIdentityRepo {
     async fn mapped_key(&self, key: ApiKeyId) -> Result<MappedKey, IdentityRepoError> {
         let mut conn = self.pool.acquire().await.map_err(persistence)?;
         let k = sqlx::query!(
-            "SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id
-               FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
+            r#"SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id,
+                      (state IN ('active', 'rotating')
+                       AND (expires_at IS NULL OR expires_at > now())) AS "active!"
+               FROM api_keys WHERE id = $1 AND deleted_at IS NULL"#,
             to_uuid(key.ulid())
         )
         .fetch_optional(&mut *conn)
@@ -1119,6 +1121,8 @@ impl IdentityRepo for PgIdentityRepo {
         };
         Ok(MappedKey {
             org,
+            team: TeamId::new(from_uuid(k.team_id)),
+            active: k.active,
             owner_user: k.owner_user_id.map(|u| UserId::new(from_uuid(u))),
             held,
         })

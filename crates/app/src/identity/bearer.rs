@@ -274,43 +274,7 @@ where
         claims: &Map<String, Value>,
         user: UserId,
     ) -> Result<Selected, AuthError> {
-        let claimed: Vec<String> = [&cfg.claim_map.team_id, &cfg.claim_map.team_ids]
-            .into_iter()
-            .flatten()
-            .flat_map(|name| claim_values(claims, name))
-            .collect();
-        if claimed.is_empty() {
-            return Ok(match cfg.unregistered_behavior {
-                Unregistered::Reject => Selected::User {
-                    user,
-                    team: None,
-                    email: None,
-                },
-                Unregistered::DefaultTeam(team) => Selected::DefaultTeam { user, team },
-            });
-        }
-        let teams: Vec<TeamId> = claimed.iter().filter_map(|t| t.parse().ok()).collect();
-        let orgs = self
-            .directory
-            .repo()
-            .team_orgs(&teams)
-            .await
-            .map_err(repo_unavailable)?;
-        let team = teams.into_iter().find(|t| {
-            orgs.get(t)
-                .is_some_and(|org| provider.row.owner_org.is_none_or(|owner| owner == *org))
-        });
-        match team {
-            Some(team) => Ok(Selected::User {
-                user,
-                team: Some(team),
-                email: None,
-            }),
-            None => {
-                tracing::info!(event = "auth_rejected", reason = "jwt_team_scope", provider = %provider.row.id);
-                Err(AuthError::Unauthenticated)
-            }
-        }
+        jwt_team(self.directory.repo(), provider, cfg, claims, user).await
     }
 
     async fn select_introspected(
@@ -434,7 +398,7 @@ fn repo_unavailable(error: IdentityRepoError) -> AuthError {
 
 /// The scalar values of a claim: a string, or the strings, numbers and booleans of an array. A
 /// string claim is also split on spaces, the OAuth form of a scope list.
-fn claim_values(claims: &Map<String, Value>, name: &str) -> Vec<String> {
+pub(crate) fn claim_values(claims: &Map<String, Value>, name: &str) -> Vec<String> {
     let clipped = |s: &str| s.chars().take(MAX_CLAIM_VALUE_CHARS).collect::<String>();
     match claims.get(name) {
         Some(Value::String(one)) => vec![clipped(one)],
@@ -467,7 +431,7 @@ fn first_claim(claims: &Map<String, Value>, name: Option<&str>) -> Option<String
     claim_values(claims, name?).into_iter().next()
 }
 
-fn assertion(
+pub(crate) fn assertion(
     provider: &LoadedProvider,
     verified: &VerifiedJwt,
     cfg: &JwtConfig,
@@ -559,4 +523,48 @@ fn introspected_entity(
         team,
         email: None,
     })
+}
+
+/// The team a verified JWT acts in: the first team its claims name that lies in the provider's
+/// scope, else the provider's `unregistered_behavior`. A claimed team outside the scope is
+/// refused rather than replaced by the default.
+pub(crate) async fn jwt_team<R: IdentityRepo>(
+    repo: &R,
+    provider: &LoadedProvider,
+    cfg: &JwtConfig,
+    claims: &Map<String, Value>,
+    user: UserId,
+) -> Result<Selected, AuthError> {
+    let claimed: Vec<String> = [&cfg.claim_map.team_id, &cfg.claim_map.team_ids]
+        .into_iter()
+        .flatten()
+        .flat_map(|name| claim_values(claims, name))
+        .collect();
+    if claimed.is_empty() {
+        return Ok(match cfg.unregistered_behavior {
+            Unregistered::Reject => Selected::User {
+                user,
+                team: None,
+                email: None,
+            },
+            Unregistered::DefaultTeam(team) => Selected::DefaultTeam { user, team },
+        });
+    }
+    let teams: Vec<TeamId> = claimed.iter().filter_map(|t| t.parse().ok()).collect();
+    let orgs = repo.team_orgs(&teams).await.map_err(repo_unavailable)?;
+    let team = teams.into_iter().find(|t| {
+        orgs.get(t)
+            .is_some_and(|org| provider.row.owner_org.is_none_or(|owner| owner == *org))
+    });
+    match team {
+        Some(team) => Ok(Selected::User {
+            user,
+            team: Some(team),
+            email: None,
+        }),
+        None => {
+            tracing::info!(event = "auth_rejected", reason = "jwt_team_scope", provider = %provider.row.id);
+            Err(AuthError::Unauthenticated)
+        }
+    }
 }

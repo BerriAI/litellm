@@ -253,6 +253,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) harness: HarnessSection,
     #[serde(default)]
+    pub(crate) sandbox_client: SandboxClientSection,
+    #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
     #[serde(default)]
     pub(crate) guardrails: GuardrailsSection,
@@ -391,7 +393,9 @@ impl BootstrapConfig {
         self.prompts.check()?;
         self.a2a.check()?;
         self.harness.check(self.server.public_base_url())?;
+        self.sandbox_client.check()?;
         self.mcp.check()?;
+        self.oauth.check()?;
         if self.http.record.is_some() {
             return Err(invalid(
                 "http.record",
@@ -2143,7 +2147,10 @@ impl Default for ProvidersSection {
     }
 }
 
-/// `[oauth]` (plan P5 Task 16): the leader-elected refresh of provider OAuth access tokens.
+/// `[oauth]`: the leader-elected refresh of provider OAuth access tokens (plan P5 Task 16) and the
+/// gateway as OAuth authorization server (design §8.10.12, plan P7 Tasks 25 to 28b). The
+/// authorization server is served when `server.public_base_url` is set and `signing_keys` is not
+/// empty; without either its routes answer 503.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct OauthSection {
@@ -2151,6 +2158,31 @@ pub(crate) struct OauthSection {
     pub(crate) refresh: bool,
     /// Where a GitHub token is exchanged for a Copilot token; GitHub.com when unset.
     pub(crate) copilot_token_url: Option<Url>,
+    /// Ed25519 keys the gateway signs its tokens with, oldest first: the last signs, all verify.
+    pub(crate) signing_keys: Vec<OauthSigningKey>,
+    /// `host[:port]` or `*.suffix[:port]` of https origins a downstream client may redirect to.
+    pub(crate) trusted_redirect_origins: Vec<String>,
+    /// Custom scheme callbacks of native clients, compared byte for byte.
+    pub(crate) native_callbacks: Vec<String>,
+    /// Applications that may present ID-JAG assertions and token exchange subject tokens.
+    pub(crate) idjag_apps: Vec<OauthIdJagApp>,
+}
+
+/// One entry of `oauth.signing_keys`: the key id and the reference of the PEM private key.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OauthSigningKey {
+    pub(crate) kid: String,
+    pub(crate) secret_ref: SecretRef,
+}
+
+/// One entry of `oauth.idjag_apps`: a registered client id, and the reference of its secret when
+/// it authenticates with one.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OauthIdJagApp {
+    pub(crate) client_id: String,
+    pub(crate) secret_ref: Option<SecretRef>,
 }
 
 impl Default for OauthSection {
@@ -2158,7 +2190,57 @@ impl Default for OauthSection {
         OauthSection {
             refresh: true,
             copilot_token_url: None,
+            signing_keys: Vec::new(),
+            trusted_redirect_origins: Vec::new(),
+            native_callbacks: Vec::new(),
+            idjag_apps: Vec::new(),
         }
+    }
+}
+
+impl OauthSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        let mut kids = BTreeSet::new();
+        for key in &self.signing_keys {
+            if key.kid.trim().is_empty() || !kids.insert(key.kid.as_str()) {
+                return Err(invalid(
+                    "oauth.signing_keys",
+                    "key ids must be non-empty and unique",
+                ));
+            }
+        }
+        if self
+            .trusted_redirect_origins
+            .iter()
+            .any(|origin| litellm_domain::oauth::redirect::OriginPattern::parse(origin).is_none())
+        {
+            return Err(invalid(
+                "oauth.trusted_redirect_origins",
+                "must be `host[:port]` or `*.suffix[:port]`",
+            ));
+        }
+        if self
+            .native_callbacks
+            .iter()
+            .any(|uri| uri.trim().is_empty())
+        {
+            return Err(invalid(
+                "oauth.native_callbacks",
+                "must not hold an empty entry",
+            ));
+        }
+        let mut apps = BTreeSet::new();
+        if self
+            .idjag_apps
+            .iter()
+            .any(|app| app.client_id.trim().is_empty() || !apps.insert(app.client_id.as_str()))
+        {
+            return Err(invalid(
+                "oauth.idjag_apps",
+                "client ids must be non-empty and unique",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -2730,6 +2812,173 @@ const MIN_HARNESS_SECONDS: u64 = 5;
 const MAX_HARNESS_REQUEST_SECONDS: u64 = 3600;
 const MIN_HARNESS_TTL_SECONDS: u64 = 60;
 const MAX_HARNESS_TTL_SECONDS: u64 = 7 * 24 * 3600;
+
+/// `[sandbox_client]` (plan P7 Task 36, design §8.10.13): how the gateway reaches the sandbox
+/// runner for stdio MCP servers. Without `runner_url` stdio servers cannot start: their
+/// `transport_available` is false and a call answers 503 `stdio_runner_unavailable`; the gateway
+/// never runs a process itself. The connection is mTLS plus a signed request token, like the
+/// harness runner's.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SandboxClientSection {
+    #[serde(deserialize_with = "de_opt_http_url")]
+    runner_url: Option<Url>,
+    #[serde(deserialize_with = "de_empty_path")]
+    runner_ca_file: Option<PathBuf>,
+    #[serde(deserialize_with = "de_empty_path")]
+    client_cert_file: Option<PathBuf>,
+    client_key: Option<SecretField>,
+    signing_key: Option<SecretField>,
+    signing_key_id: Option<String>,
+    #[serde(deserialize_with = "de_empty_path")]
+    envelope_public_key_file: Option<PathBuf>,
+    #[serde(deserialize_with = "de_duration")]
+    request_timeout: Duration,
+    /// How many stdio instance connections the gateway keeps, and how long an unused one lives.
+    max_pooled: u64,
+    #[serde(deserialize_with = "de_duration")]
+    idle_ttl: Duration,
+    /// What a stdio spec may name: the commands it may run (none by default, so no spec is
+    /// accepted) and the ceilings of the resources it may ask for.
+    allowed_commands: Vec<String>,
+    max_cpu_millis: u32,
+    max_memory_mib: u32,
+    max_pids: u32,
+    max_tmp_disk_mib: u32,
+    #[serde(deserialize_with = "de_duration")]
+    max_lifetime: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    max_idle_ttl: Duration,
+}
+
+impl Default for SandboxClientSection {
+    fn default() -> Self {
+        SandboxClientSection {
+            runner_url: None,
+            runner_ca_file: None,
+            client_cert_file: None,
+            client_key: None,
+            signing_key: None,
+            signing_key_id: None,
+            envelope_public_key_file: None,
+            request_timeout: Duration::from_secs(30),
+            max_pooled: 256,
+            idle_ttl: Duration::from_secs(300),
+            allowed_commands: Vec::new(),
+            max_cpu_millis: 2000,
+            max_memory_mib: 1024,
+            max_pids: 256,
+            max_tmp_disk_mib: 512,
+            max_lifetime: Duration::from_secs(24 * 3600),
+            max_idle_ttl: Duration::from_secs(3600),
+        }
+    }
+}
+
+const MAX_SANDBOX_POOLED: u64 = 100_000;
+
+impl SandboxClientSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        let Some(url) = &self.runner_url else {
+            return Ok(());
+        };
+        if url.scheme() != "https" {
+            return Err(invalid(
+                "sandbox_client.runner_url",
+                "the runner is reached over mTLS, so the scheme must be https",
+            ));
+        }
+        let required = [
+            (
+                "sandbox_client.runner_ca_file",
+                self.runner_ca_file.is_some(),
+            ),
+            (
+                "sandbox_client.client_cert_file",
+                self.client_cert_file.is_some(),
+            ),
+            ("sandbox_client.client_key", self.client_key.is_some()),
+            ("sandbox_client.signing_key", self.signing_key.is_some()),
+            (
+                "sandbox_client.envelope_public_key_file",
+                self.envelope_public_key_file.is_some(),
+            ),
+        ];
+        if let Some((key, _)) = required.into_iter().find(|(_, set)| !set) {
+            return Err(invalid(key, "is required with sandbox_client.runner_url"));
+        }
+        within(
+            "sandbox_client.request_timeout",
+            self.request_timeout.as_secs(),
+            MIN_HARNESS_SECONDS,
+            MAX_HARNESS_REQUEST_SECONDS,
+        )?;
+        within(
+            "sandbox_client.max_pooled",
+            self.max_pooled,
+            1,
+            MAX_SANDBOX_POOLED,
+        )?;
+        within(
+            "sandbox_client.idle_ttl",
+            self.idle_ttl.as_secs(),
+            MIN_HARNESS_SECONDS,
+            MAX_HARNESS_TTL_SECONDS,
+        )?;
+        if self
+            .allowed_commands
+            .iter()
+            .any(|command| command.trim().is_empty())
+        {
+            return Err(invalid(
+                "sandbox_client.allowed_commands",
+                "must not hold an empty entry",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The runner connection settings; `None` without `sandbox_client.runner_url`.
+    pub(crate) fn runner(&self) -> Option<RunnerSettings<'_>> {
+        Some(RunnerSettings {
+            url: self.runner_url.as_ref()?,
+            ca_file: self.runner_ca_file.as_deref()?,
+            cert_file: self.client_cert_file.as_deref()?,
+            client_key: self.client_key.as_ref()?,
+            signing_key: self.signing_key.as_ref()?,
+            signing_key_id: self.signing_key_id.as_deref(),
+            envelope_public_key_file: self.envelope_public_key_file.as_deref()?,
+            request_timeout: self.request_timeout,
+        })
+    }
+
+    pub(crate) fn max_pooled(&self) -> u64 {
+        self.max_pooled
+    }
+
+    /// The commands and resource ceilings a stdio spec is checked against when it is created.
+    pub(crate) fn spec_limits(&self) -> litellm_app::mcp::stdio_specs::StdioSpecLimits {
+        litellm_app::mcp::stdio_specs::StdioSpecLimits {
+            allowed_commands: self.allowed_commands.clone(),
+            max_resources: litellm_domain::mcp::stdio::Resources {
+                cpu_millis: self.max_cpu_millis,
+                memory_mib: self.max_memory_mib,
+                pids: self.max_pids,
+                tmp_disk_mib: self.max_tmp_disk_mib,
+                max_lifetime: self.max_lifetime,
+                idle_ttl: self.max_idle_ttl,
+            },
+        }
+    }
+
+    pub(crate) fn idle_ttl(&self) -> Duration {
+        self.idle_ttl
+    }
+
+    pub(crate) fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+}
 
 /// `[rag]` (plan P9 Task 54, design §8.23.8): how PDF text is extracted for a RAG ingest.
 /// `pdf_worker_path` names the `litellm-pdf-worker` program; with it a parse runs in a child that

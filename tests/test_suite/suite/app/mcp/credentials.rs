@@ -8,7 +8,7 @@ use litellm_app::mcp::credentials::{
     CredError, CredentialConfig, ServerCredentials, SetupLinks, TokenOutcome,
     UserCredentialService,
 };
-use litellm_domain::ids::{McpServerId, OrgId, UserId};
+use litellm_domain::ids::{EventId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::auth::{DcrMode, DiscoveryMode, StaticScheme, UpstreamAuth};
 use litellm_domain::mcp::variable::{McpVariable, Resolved, VarScope};
 use litellm_ports::mcp::{
@@ -17,6 +17,7 @@ use litellm_ports::mcp::{
     UserCredentialError, UserCredentialKind, UserCredentialMeta, UserOAuth, UserOAuthError,
     UserVariableStore,
 };
+use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_test_suite::spans::set_thread_default;
 use litellm_util::secret::SecretValue;
 use tokio::sync::Notify;
@@ -49,7 +50,11 @@ impl UpstreamCredentialStore for MemCreds {
         Ok(self.0.lock().unwrap().get(&(user, server, kind.name())).cloned())
     }
 
-    async fn put(&self, credential: &NewUserCredential) -> Result<u64, UserCredentialError> {
+    async fn put(
+        &self,
+        credential: &NewUserCredential,
+        _: &AuditEntry,
+    ) -> Result<u64, UserCredentialError> {
         let key = (credential.user, credential.server, credential.kind.name());
         let mut rows = self.0.lock().unwrap();
         let version = rows.get(&key).map_or(1, |row| row.version + 1);
@@ -85,6 +90,7 @@ impl UpstreamCredentialStore for MemCreds {
         user: UserId,
         server: McpServerId,
         kind: UserCredentialKind,
+        _: &AuditEntry,
     ) -> Result<bool, UserCredentialError> {
         Ok(self
             .0
@@ -161,6 +167,7 @@ impl UserVariableStore for MemVars {
         _: OrgId,
         server: McpServerId,
         values: &Resolved,
+        _: &AuditEntry,
     ) -> Result<u64, UserCredentialError> {
         let mut rows = self.rows.lock().unwrap();
         let version = rows.get(&(user, server)).map_or(1, |row| row.version + 1);
@@ -174,7 +181,12 @@ impl UserVariableStore for MemVars {
         Ok(version)
     }
 
-    async fn delete(&self, user: UserId, server: McpServerId) -> Result<bool, UserCredentialError> {
+    async fn delete(
+        &self,
+        user: UserId,
+        server: McpServerId,
+        _: &AuditEntry,
+    ) -> Result<bool, UserCredentialError> {
         Ok(self.rows.lock().unwrap().remove(&(user, server)).is_some())
     }
 }
@@ -324,6 +336,14 @@ fn resolved(values: &[(&str, &str)]) -> Resolved {
         .collect()
 }
 
+fn audit() -> AuditEntry {
+    AuditEntry {
+        id: EventId::new(Ulid::new()),
+        actor_kind: AuditActorKind::User,
+        actor_id: "credential-test".to_owned(),
+    }
+}
+
 fn var(name: &str, scope: VarScope) -> McpVariable {
     McpVariable {
         name: name.to_owned(),
@@ -384,7 +404,7 @@ async fn byok_missing_returns_setup_required_without_dispatch() {
     assert_eq!(rig.oauth.calls.load(Ordering::SeqCst), 0);
 
     rig.service
-        .store_byok(&alice, &server, SecretValue::new("key-1".to_owned()))
+        .store_byok(&alice, &server, SecretValue::new("key-1".to_owned()), &audit())
         .await
         .unwrap();
     let TokenOutcome::Token(token) = rig.service.get_token(&alice, &server).await.unwrap() else {
@@ -404,7 +424,7 @@ async fn unreadable_byok_row_asks_for_setup_again() {
     let (alice, id, auth, global) = (user(), server_id(), byok(), Resolved::new());
     let server = spec(id, &auth, &[], &global);
     rig.service
-        .store_byok(&alice, &server, SecretValue::new("key".to_owned()))
+        .store_byok(&alice, &server, SecretValue::new("key".to_owned()), &audit())
         .await
         .unwrap();
     rig.creds.corrupt();
@@ -422,14 +442,14 @@ async fn byok_is_only_accepted_for_byok_servers_and_sane_keys() {
     let key = |text: &str| SecretValue::new(text.to_owned());
     assert_eq!(
         rig.service
-            .store_byok(&alice, &spec(server_id(), &static_auth, &[], &global), key("k"))
+            .store_byok(&alice, &spec(server_id(), &static_auth, &[], &global), key("k"), &audit())
             .await,
         Err(CredError::NotByok)
     );
     let server = spec(server_id(), &byok_auth, &[], &global);
     for bad in ["", "line\nbreak", &"k".repeat(9000)] {
         assert_eq!(
-            rig.service.store_byok(&alice, &server, key(bad)).await,
+            rig.service.store_byok(&alice, &server, key(bad), &audit()).await,
             Err(CredError::InvalidKey)
         );
     }
@@ -507,7 +527,7 @@ async fn user_variable_missing_lists_names_and_setup_url() {
     assert_eq!((status[0].server, status[0].names.clone()), (id, vec!["TENANT".to_owned()]));
 
     rig.service
-        .store_variables(&alice, &server, resolved(&[("TEAM", "red"), ("TENANT", "t1")]))
+        .store_variables(&alice, &server, resolved(&[("TEAM", "red"), ("TENANT", "t1")]), &audit())
         .await
         .unwrap();
     assert!(matches!(
@@ -569,7 +589,7 @@ async fn variables_are_replaced_whole_and_undeclared_names_are_refused() {
     for undeclared in ["REGION", "OTHER"] {
         assert_eq!(
             rig.service
-                .store_variables(&alice, &server, resolved(&[("TEAM", "a"), (undeclared, "b")]))
+                .store_variables(&alice, &server, resolved(&[("TEAM", "a"), (undeclared, "b")]), &audit())
                 .await,
             Err(CredError::UndeclaredVariable(undeclared.to_owned()))
         );
@@ -577,11 +597,11 @@ async fn variables_are_replaced_whole_and_undeclared_names_are_refused() {
     assert!(rig.vars.rows.lock().unwrap().is_empty());
 
     rig.service
-        .store_variables(&alice, &server, resolved(&[("TEAM", "a")]))
+        .store_variables(&alice, &server, resolved(&[("TEAM", "a")]), &audit())
         .await
         .unwrap();
     rig.service
-        .store_variables(&alice, &server, resolved(&[("TEAM", "")]))
+        .store_variables(&alice, &server, resolved(&[("TEAM", "")]), &audit())
         .await
         .unwrap();
     assert!(rig.vars.rows.lock().unwrap().is_empty());
@@ -602,7 +622,7 @@ async fn user_variable_cache_is_evicted_on_write_via_revision() {
     assert_eq!(rig.vars.reads.load(Ordering::SeqCst), reads);
 
     rig.service
-        .store_variables(&alice, &server, resolved(&[("TEAM", "blue")]))
+        .store_variables(&alice, &server, resolved(&[("TEAM", "blue")]), &audit())
         .await
         .unwrap();
     assert_eq!(other.resolve_variables(&alice, &server).await.unwrap()["TEAM"].expose(), "blue");
@@ -628,7 +648,7 @@ async fn a_read_overtaken_by_a_write_does_not_leave_the_old_value_cached() {
     };
     gate.reached.notified().await;
     rig.service
-        .store_variables(&alice, &server, resolved(&[("TEAM", "blue")]))
+        .store_variables(&alice, &server, resolved(&[("TEAM", "blue")]), &audit())
         .await
         .unwrap();
     gate.release.notify_one();
@@ -645,15 +665,15 @@ async fn credential_write_revokes_redis_token_cache() {
     let byok_server = spec(id, &byok_auth, &[], &global);
     let var_server = spec(id, &none, &declared, &global);
     rig.service
-        .store_byok(&alice, &byok_server, SecretValue::new("k".to_owned()))
+        .store_byok(&alice, &byok_server, SecretValue::new("k".to_owned()), &audit())
         .await
         .unwrap();
     rig.service
-        .store_variables(&alice, &var_server, resolved(&[("TEAM", "a")]))
+        .store_variables(&alice, &var_server, resolved(&[("TEAM", "a")]), &audit())
         .await
         .unwrap();
-    rig.service.clear_variables(&alice, id).await.unwrap();
-    rig.service.revoke(&alice, id).await.unwrap();
+    rig.service.clear_variables(&alice, id, &audit()).await.unwrap();
+    rig.service.revoke(&alice, id, &audit).await.unwrap();
     assert_eq!(rig.bus.published(), vec![(alice.id, id); 4]);
     assert_eq!(rig.creds.rows(), 0);
 }
@@ -664,15 +684,15 @@ async fn failed_invalidation_is_reported_even_though_the_row_is_gone() {
     let (alice, id, auth, global) = (user(), server_id(), byok(), Resolved::new());
     let server = spec(id, &auth, &[], &global);
     rig.service
-        .store_byok(&alice, &server, SecretValue::new("k".to_owned()))
+        .store_byok(&alice, &server, SecretValue::new("k".to_owned()), &audit())
         .await
         .unwrap();
     rig.bus.break_channel();
-    assert_eq!(rig.service.revoke(&alice, id).await, Err(CredError::Unavailable));
+    assert_eq!(rig.service.revoke(&alice, id, &audit).await, Err(CredError::Unavailable));
     assert_eq!(rig.creds.rows(), 0);
     assert_eq!(
         rig.service
-            .store_byok(&alice, &server, SecretValue::new("k2".to_owned()))
+            .store_byok(&alice, &server, SecretValue::new("k2".to_owned()), &audit())
             .await,
         Err(CredError::Unavailable)
     );
@@ -717,19 +737,19 @@ async fn byok_key_is_never_returned_logged_or_in_debug() {
     let (key, value) = ("byok-secret-7f3a", "variable-secret-91cd");
     rig.vars.seed(alice.id, id, &[("TEAM", value)]);
     rig.service
-        .store_byok(&alice, &server, SecretValue::new(key.to_owned()))
+        .store_byok(&alice, &server, SecretValue::new(key.to_owned()), &audit())
         .await
         .unwrap();
     let outcome = rig.service.get_token(&alice, &server).await.unwrap();
     let values = rig.service.resolve_variables(&alice, &server).await.unwrap();
     let invalid = rig
         .service
-        .store_byok(&alice, &server, SecretValue::new(format!("{key}\n")))
+        .store_byok(&alice, &server, SecretValue::new(format!("{key}\n")), &audit())
         .await
         .unwrap_err();
     let undeclared = rig
         .service
-        .store_variables(&alice, &server, resolved(&[("OTHER", value)]))
+        .store_variables(&alice, &server, resolved(&[("OTHER", value)]), &audit())
         .await
         .unwrap_err();
     let rendered = [

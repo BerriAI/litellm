@@ -25,8 +25,8 @@ use litellm_domain::mcp::variable::VarScope;
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::McpServerRow;
 use litellm_ports::mcp::{
-    CallContext, ConnectError, CredentialSource, McpServerRepo, NewUserCredential, OutboundHeaders,
-    ResolvedCredential, UpstreamConnector, UpstreamCredentialStore, UpstreamError,
+    CallContext, CallerScope, ConnectError, CredentialSource, McpServerRepo, NewUserCredential,
+    OutboundHeaders, ResolvedCredential, UpstreamConnector, UpstreamCredentialStore, UpstreamError,
     UserCredentialKind,
 };
 pub use litellm_ports::mcp_server_ops::DRAFT_TTL;
@@ -35,7 +35,7 @@ use litellm_ports::mcp_server_ops::{
 };
 use litellm_ports::sandbox::SandboxRunner;
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
-use litellm_ports::tenancy::Actor;
+use litellm_ports::tenancy::{Actor, AuditEntry};
 use litellm_util::secret::SecretValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -233,6 +233,7 @@ impl<Cr: ProbeCredentials, R: SandboxRunner> ConnectorProbe<Cr, R> {
             principal_ref: None,
             deadline: self.limits.timeout,
             cancel: cancel.clone(),
+            caller: CallerScope::default(),
         };
         let client = self
             .connector
@@ -299,6 +300,7 @@ pub trait DraftTokens: Send + Sync {
         org: OrgId,
         server: McpServerId,
         token: &'a DraftOAuthToken,
+        audit: &'a AuditEntry,
     ) -> BoxFuture<'a, Result<(), ServerAdminError>>;
 }
 
@@ -312,6 +314,7 @@ impl<S: UpstreamCredentialStore> DraftTokens for CredentialDraftTokens<S> {
         org: OrgId,
         server: McpServerId,
         token: &'a DraftOAuthToken,
+        audit: &'a AuditEntry,
     ) -> BoxFuture<'a, Result<(), ServerAdminError>> {
         Box::pin(async move {
             let credential = NewUserCredential {
@@ -326,10 +329,14 @@ impl<S: UpstreamCredentialStore> DraftTokens for CredentialDraftTokens<S> {
                 subject: token.subject.clone(),
                 binding_proof: None,
             };
-            self.0.put(&credential).await.map(drop).map_err(|error| {
-                tracing::error!(event = "mcp_draft_token_migration_failed", %error);
-                ServerAdminError::Unavailable
-            })
+            self.0
+                .put(&credential, audit)
+                .await
+                .map(drop)
+                .map_err(|error| {
+                    tracing::error!(event = "mcp_draft_token_migration_failed", %error);
+                    ServerAdminError::Unavailable
+                })
         })
     }
 }
@@ -1070,7 +1077,10 @@ where
                 issuer: token.issuer.clone(),
                 subject: token.subject.clone(),
             };
-            self.tokens.migrate(user, org, created, &token).await?;
+            let token_audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+            self.tokens
+                .migrate(user, org, created, &token, &token_audit)
+                .await?;
         }
         self.drafts
             .delete(id)

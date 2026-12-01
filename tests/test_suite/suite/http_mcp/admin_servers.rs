@@ -43,6 +43,7 @@ use litellm_ports::sandbox::{
 };
 use litellm_ports::secrets::EnvelopeError;
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
+use litellm_ports::tenancy::AuditEntry;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_test_suite::redis::TestRedis;
 use litellm_util::secret::SecretValue;
@@ -146,6 +147,7 @@ impl DraftTokens for FakeTokens {
         org: OrgId,
         server: McpServerId,
         token: &'a DraftOAuthToken,
+        _audit: &'a AuditEntry,
     ) -> BoxFuture<'a, Result<(), ServerAdminError>> {
         Box::pin(async move {
             lock(&self.0).push((user, org, server, token.secret.expose().to_owned()));

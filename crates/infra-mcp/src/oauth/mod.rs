@@ -28,7 +28,7 @@ mod token_cache;
 
 pub use authorization_code::{
     AuthCodeConfig, AuthorizationCodeClient, AuthorizeUrl, ExchangeError, GatewayUser,
-    InsufficientScope, Sources, UpstreamOAuth, UserToken,
+    InsufficientScope, Sources, UpstreamGrant, UpstreamOAuth, UserToken,
 };
 pub use client_auth::{Assertion, ClientAuthError, ClientCreds, apply};
 pub use client_credentials::{TokenError, TokenSource};
