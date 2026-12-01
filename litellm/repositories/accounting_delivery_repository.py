@@ -145,6 +145,12 @@ def _is_permanent_failure(error: Exception) -> bool:
     return isinstance(error, (ValueError, TypeError, KeyError)) or PrismaDBExceptionHandler.is_rejected_row_error(error)
 
 
+def _is_contention(error: Exception) -> bool:
+    from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+
+    return PrismaDBExceptionHandler.is_lock_timeout_error(error)
+
+
 class AccountingDeliveryRepository:
     def __init__(self, database: LedgerDatabase) -> None:
         self._database = database
@@ -206,6 +212,8 @@ class AccountingDeliveryRepository:
         except Exception as error:  # noqa: BLE001  # roll back all destinations before recording a retry
             if not claimed:
                 raise
+            if _is_contention(error):
+                return DeliveryBatchResult(error=type(error).__name__)
             return await self._record_failure(claimed, error, max_attempts)
 
     async def _record_failure(
