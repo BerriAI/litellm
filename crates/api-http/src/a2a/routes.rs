@@ -22,7 +22,7 @@ use crate::error::ErrorProtocol;
 use crate::inference::{detached, fail};
 use crate::ops::json_response;
 
-const ROUTE: &str = "/a2a";
+use super::ROUTE;
 
 fn refused(error: AppError) -> Response {
     fail(&error, ErrorProtocol::OpenAi)

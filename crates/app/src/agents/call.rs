@@ -37,6 +37,7 @@ use litellm_domain::platform::agent::rpc::{
 };
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::{ResourceRef, TargetRef};
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::event::AgentAttribution;
 use litellm_domain::usage::{Usage, UsageSource};
@@ -46,12 +47,18 @@ use litellm_ports::a2a::{
 use litellm_ports::billing::{AdmittedOp, EventMeta, OperationKey, SettleItem};
 use litellm_ports::passthrough::PassthroughCredentials;
 use litellm_ports::platform::{AgentRepo, AgentScope, NetworkScope};
-use litellm_ports::provider::ResolvedCredentials;
+use litellm_ports::provider::{ResolvedCredentials, UpstreamError};
+use litellm_protocol::a2a::{
+    FAILED_STATES, Unrepresentable, chat_request, message_of_chat, result_text, state_of,
+    unsent_params,
+};
+use litellm_protocol::chat;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use ulid::Ulid;
 use url::Url;
 
 use super::session;
@@ -174,6 +181,13 @@ pub trait AgentCalls: Send + Sync + 'static {
         agent: &str,
         request: AgentRequest,
     ) -> impl Future<Output = Result<AgentResponse, AppError>> + Send;
+
+    /// A chat completion request addressed to an agent by its model name (`a2a/<agent>`).
+    fn chat(
+        &self,
+        principal: &Principal,
+        request: AgentChatRequest,
+    ) -> impl Future<Output = Result<AgentChatResponse, AppError>> + Send;
 }
 
 pub struct AgentCaller<R> {
@@ -1213,6 +1227,178 @@ impl Drop for Relay {
     }
 }
 
+/// The model prefix that addresses a registered agent on a chat request (`a2a/<agent>`).
+pub const AGENT_MODEL_PREFIX: &str = "a2a/";
+
+/// A chat completion request addressed to a registered agent.
+pub struct AgentChatRequest {
+    pub request: chat::Request,
+    pub headers: Vec<(String, String)>,
+    pub request_id: RequestId,
+    pub cancel: CancellationToken,
+}
+
+/// What a chat to an agent answers with.
+#[derive(Debug)]
+pub enum AgentChatBody {
+    /// The chat completion object.
+    Complete(Value),
+    /// The frames of a chat completion stream, `[DONE]` last. An agent chat is always asked for
+    /// its whole answer, which a stream carries as one chunk: the stream starts after the agent
+    /// has answered, so nothing is ever sent that the settlement does not cover.
+    Frames(Vec<Bytes>),
+}
+
+pub struct AgentChatResponse {
+    pub ratelimit: Option<RateLimitHeaders>,
+    pub body: AgentChatBody,
+}
+
+impl std::fmt::Debug for AgentChatResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentChatResponse").finish_non_exhaustive()
+    }
+}
+
+fn agent_failure(status: u16) -> AppError {
+    let class = if status == 504 {
+        UpstreamErrorClass::Timeout
+    } else {
+        UpstreamErrorClass::Server
+    };
+    AppError::Upstream(UpstreamError {
+        class,
+        status: None,
+        provider_code: None,
+        retry_after: None,
+        sent: true,
+    })
+}
+
+fn invalid(reason: &str) -> AppError {
+    AppError::InvalidRequest {
+        reason: reason.to_owned(),
+    }
+}
+
+fn chat_frame(value: &Value) -> Bytes {
+    Bytes::from(format!("data: {value}\n\n"))
+}
+
+fn chat_chunk(id: &str, created: u64, model: &str, delta: Value, finish: Value) -> Value {
+    json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    })
+}
+
+impl<R: AgentRepo + 'static> AgentCaller<R> {
+    /// A chat to the agent `request.request.model` names (`a2a/<agent>`): the same lookup,
+    /// authorization, admission, dispatch and settlement as a `message/send` to it, with the
+    /// conversation as the message and the agent's answer as the completion. A parameter the
+    /// message cannot carry, a tool and a part that is not text or an inline image are refused
+    /// before anything is admitted.
+    pub async fn chat(
+        &self,
+        principal: &Principal,
+        request: AgentChatRequest,
+    ) -> Result<AgentChatResponse, AppError> {
+        let AgentChatRequest {
+            request: chat,
+            headers,
+            request_id,
+            cancel,
+        } = request;
+        let name = chat
+            .model
+            .strip_prefix(AGENT_MODEL_PREFIX)
+            .filter(|name| !name.is_empty())
+            .ok_or(AppError::ModelNotFound)?
+            .to_owned();
+        if !unsent_params(&chat).is_empty() {
+            return Err(invalid(
+                "an agent takes the conversation only, the request names a parameter it cannot carry",
+            ));
+        }
+        let id = request_id.to_string();
+        let message = message_of_chat(&chat.messages, &Ulid::new().to_string())
+            .map_err(|Unrepresentable| invalid("the conversation cannot be sent to an agent"))?;
+        let body = chat_request(message, false, &id);
+        let answered = self
+            .call(
+                principal,
+                &name,
+                AgentRequest {
+                    headers,
+                    body: Bytes::from(body.to_string()),
+                    gateway_url: String::new(),
+                    request_id,
+                    cancel,
+                },
+            )
+            .await?;
+        let AgentBody::Json { status, value } = answered.body else {
+            return Err(AppError::Internal("an agent chat was answered by a stream"));
+        };
+        if status == 400 {
+            return Err(invalid("the agent refused the request"));
+        }
+        if status != 200 || is_error_answer(&value) {
+            return Err(agent_failure(status));
+        }
+        let result = value
+            .get("result")
+            .and_then(Value::as_object)
+            .ok_or_else(|| agent_failure(502))?;
+        let text = result_text(result);
+        if text.is_empty() && state_of(result).is_some_and(|state| FAILED_STATES.contains(&state)) {
+            return Err(agent_failure(502));
+        }
+        let created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let completion = format!("chatcmpl-{id}");
+        let body = if chat.stream == Some(true) {
+            AgentChatBody::Frames(vec![
+                chat_frame(&chat_chunk(
+                    &completion,
+                    created,
+                    &chat.model,
+                    json!({"role": "assistant", "content": text}),
+                    Value::Null,
+                )),
+                chat_frame(&chat_chunk(
+                    &completion,
+                    created,
+                    &chat.model,
+                    json!({}),
+                    json!("stop"),
+                )),
+                Bytes::from_static(b"data: [DONE]\n\n"),
+            ])
+        } else {
+            AgentChatBody::Complete(json!({
+                "id": completion,
+                "object": "chat.completion",
+                "created": created,
+                "model": chat.model,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": "stop",
+                }],
+            }))
+        };
+        Ok(AgentChatResponse {
+            ratelimit: answered.ratelimit,
+            body,
+        })
+    }
+}
+
 impl<R: AgentRepo + 'static> AgentCalls for AgentCaller<R> {
     fn card(
         &self,
@@ -1231,5 +1417,13 @@ impl<R: AgentRepo + 'static> AgentCalls for AgentCaller<R> {
         request: AgentRequest,
     ) -> impl Future<Output = Result<AgentResponse, AppError>> + Send {
         AgentCaller::call(self, principal, agent, request)
+    }
+
+    fn chat(
+        &self,
+        principal: &Principal,
+        request: AgentChatRequest,
+    ) -> impl Future<Output = Result<AgentChatResponse, AppError>> + Send {
+        AgentCaller::chat(self, principal, request)
     }
 }

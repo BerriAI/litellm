@@ -4319,6 +4319,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-providers-agents"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "litellm-domain",
+ "litellm-infra-http",
+ "litellm-infra-providers-core",
+ "litellm-ports",
+ "litellm-protocol",
+ "litellm-util",
+ "serde_json",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "litellm-infra-providers-anthropic"
 version = "0.1.0"
 dependencies = [
@@ -4735,6 +4753,7 @@ dependencies = [
  "litellm-infra-license",
  "litellm-infra-postgres",
  "litellm-infra-prompt-sources",
+ "litellm-infra-providers-agents",
  "litellm-infra-providers-anthropic",
  "litellm-infra-providers-aws",
  "litellm-infra-providers-azure-ai",
@@ -4814,6 +4833,7 @@ dependencies = [
  "litellm-infra-mcp",
  "litellm-infra-postgres",
  "litellm-infra-prompt-sources",
+ "litellm-infra-providers-agents",
  "litellm-infra-providers-anthropic",
  "litellm-infra-providers-aws",
  "litellm-infra-providers-azure-ai",

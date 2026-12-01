@@ -1185,6 +1185,12 @@ gigachat 来自仓库当前 Python 实现（gigachat/chat/transformation.py、au
 
 第 91 节补记（测试缺口）：没有 TLS 测试夹具，`TrustRoots` 追加到 `TlsProfile::ExtraRoots` 之后，经自定义根证书完成真实 TLS 握手的路径没有自动化测试，只有 PEM 解析、大小上限与组织部署拒绝由测试覆盖。握手成功与证书不在额外根里时握手失败这两个分支由实机或后续带 TLS 夹具的测试补上。
 
+## 93. A2A chat 适配器与 `a2a/<agent>` 入口（2026-11-30，Python 参考，未录制）
+
+`a2a` 适配器（`infra-providers-agents::a2a`）来自仓库当前 Python 实现（`litellm/llms/a2a/chat/transformation.py`、`common_utils.py`、`chat/streaming_iterator.py`），没有对任何真实 A2A agent 的核对，只有本地 `RecordingServer` 回放自写的应答。线上方法名是 `message/send` 与 `message/stream`（A2A 0.3，与 Python 一致，`SendMessage` 只作网关自己 A2A 路由的入站别名）。缺实机的分支：真实 agent 对 `configuration.blocking` 的处理（有的 agent 忽略它而先回 `submitted` 任务，此时取不到文本，调用以空文本完成），`message/stream` 的真实事件序列（`status-update` 的 `final` 位与 `artifact-update` 的拼接方式），`input-required` 与 `auth-required` 状态下的行为（适配器把它们当作未结束，流在其后断开按截断处理），以及带内联图片的 file part 是否被各 agent 接受。缺的是一个可调用的 A2A agent 端点，不需要云账号。
+
+`model=a2a/<agent>` 入口（`app::agents::call::AgentCaller::chat`，由共享的 `/v1/chat/completions` 在 `Edge.agents` 装配时接入）同样只经本地回放验证。
+
 ## 92. P11 Task 27 vsix 打包登记（2026-12-01）
 
 `@vscode/vsce` 4.1.1 已按精确版本锁进 `clients/vscode/package.json` 与 `package-lock.json`（用户 2026-11-30 授权的一次 `npm install --save-exact --save-dev --ignore-scripts`），`scripts/package.sh` 的真实打包已在本机跑通：vsix 含 8 个文件（清单、package.json、readme、LICENSE、`dist/src/*.js`），不含 source map、测试、src 与 node_modules。`client::vscode_package` 里两个真实打包用例需要 node、npm、unzip 与 `LITELLM_TEST_NETWORK=1`（`npm ci` 要联网），默认本地模式下按缺依赖跳过，所以联网打包只在显式开网络的环境里被覆盖，由发布环境补跑。未授权：向 VS Code Marketplace 或 Open VSX 发布。`vsce publish`、`ovsx publish` 与 token 都没有使用，`script_does_not_publish` 静态钉住脚本不含发布命令；发布需要用户自己的发布者账号与 token，由用户决定后另行登记。

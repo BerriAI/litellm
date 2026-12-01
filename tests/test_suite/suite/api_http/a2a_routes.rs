@@ -17,7 +17,11 @@ use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
 use litellm_api_http::a2a::{A2aApi, router};
 use litellm_api_http::client_ip::TrustedProxies;
-use litellm_app::agents::{AgentBody, AgentCalls, AgentRequest, AgentResponse};
+use litellm_api_http::inference::AgentChatEntry;
+use litellm_app::agents::{
+    AgentBody, AgentCalls, AgentChatBody, AgentChatRequest, AgentChatResponse, AgentRequest,
+    AgentResponse,
+};
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use serde_json::{Value, json};
@@ -26,7 +30,7 @@ use tokio_util::task::TaskTracker;
 use url::Url;
 
 use super::agents_list_routes::ViaServices;
-use super::inference::{Site, header_of, json_of, request};
+use super::inference::{Site, header_of, json_of, post_json, request};
 use super::send;
 use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
@@ -45,6 +49,7 @@ struct Stub {
     next: Mutex<Next>,
     cards: Mutex<Vec<(String, String)>>,
     calls: Mutex<Vec<(String, String, Vec<u8>)>>,
+    chats: Mutex<Vec<String>>,
 }
 
 fn stream_of(
@@ -80,6 +85,33 @@ impl AgentCalls for Stub {
         {
             Next::NotFound => Err(AppError::NotFound),
             _ => Ok(json!({"name": "planner", "url": gateway_url})),
+        }
+    }
+
+    async fn chat(
+        &self,
+        _: &Principal,
+        request: AgentChatRequest,
+    ) -> Result<AgentChatResponse, AppError> {
+        self.chats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(request.request.model);
+        match self
+            .next
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            Next::NotFound => Err(AppError::NotFound),
+            _ => Ok(AgentChatResponse {
+                ratelimit: None,
+                body: AgentChatBody::Complete(json!({
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "from the agent"}}],
+                })),
+            }),
         }
     }
 
@@ -119,6 +151,7 @@ fn stub(next: Next) -> Arc<Stub> {
         next: Mutex::new(next),
         cards: Mutex::new(Vec::new()),
         calls: Mutex::new(Vec::new()),
+        chats: Mutex::new(Vec::new()),
     })
 }
 
@@ -318,6 +351,158 @@ async fn a_body_over_the_limit_is_413_and_never_reaches_the_service() {
         .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert!(service.calls.lock().unwrap().is_empty());
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_chat_for_an_agent_model_enters_the_agent_path_on_the_shared_chat_route() {
+    bounded(async {
+        let site = Site::open("http_a2a_chat_prefix", Setup::default(), 100).await;
+        let service = stub(Next::Json(200, json!({})));
+        let entry: Arc<dyn AgentChatEntry> = Arc::clone(&service) as Arc<dyn AgentChatEntry>;
+        let app = site.app_with_agents(entry);
+        let key = site.key().to_owned();
+        let agent_chat =
+            json!({"model": "a2a/planner", "messages": [{"role": "user", "content": "hi"}]});
+
+        let (status, _, _) = send(&app, post_json("/v1/chat/completions", None, &agent_chat)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            service.chats.lock().unwrap().is_empty(),
+            "never reached unauthenticated"
+        );
+
+        let (status, _, body) = send(
+            &app,
+            post_json("/v1/chat/completions", Some(&key), &agent_chat),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json_of(&body)["choices"][0]["message"]["content"],
+            "from the agent"
+        );
+        assert_eq!(service.chats.lock().unwrap().clone(), ["a2a/planner"]);
+
+        let other =
+            json!({"model": "no-such-group", "messages": [{"role": "user", "content": "hi"}]});
+        let (status, _, _) =
+            send(&app, post_json("/v1/chat/completions", Some(&key), &other)).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "an ordinary model is still a model group"
+        );
+        let (status, _, _) = send(&app, post_json("/v1/messages", Some(&key), &agent_chat)).await;
+        assert_ne!(
+            status,
+            StatusCode::OK,
+            "only the chat endpoint carries an agent"
+        );
+        assert_eq!(
+            service.chats.lock().unwrap().len(),
+            1,
+            "no other call reached the agent"
+        );
+
+        let (status, _, _) = send(
+            &site.app,
+            post_json("/v1/chat/completions", Some(&key), &agent_chat),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "without an agent entry the prefix is a model name"
+        );
+        assert_eq!(service.chats.lock().unwrap().len(), 1);
+
+        *service.next.lock().unwrap() = Next::NotFound;
+        let (status, _, _) = send(
+            &app,
+            post_json("/v1/chat/completions", Some(&key), &agent_chat),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "an agent the caller cannot reach is not found"
+        );
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_chat_for_an_agent_is_admitted_as_a_call_to_the_a2a_route() {
+    bounded(async {
+        let mut site = Site::open("http_a2a_chat_acl", Setup::default(), 100).await;
+        let chat_only = site
+            .rig
+            .routed_key("chat-only", &["/v1/chat/completions"])
+            .await;
+        let both = site
+            .rig
+            .routed_key("chat-and-agents", &["/v1/chat/completions", "/a2a"])
+            .await;
+        let harness = site.rig.session_key("harness", false).await;
+        let service = stub(Next::Json(200, json!({})));
+        let entry: Arc<dyn AgentChatEntry> = Arc::clone(&service) as Arc<dyn AgentChatEntry>;
+        let app = site.app_with_agents(entry);
+        let agent_chat =
+            json!({"model": "a2a/planner", "messages": [{"role": "user", "content": "hi"}]});
+
+        let (status, _, _) = send(
+            &app,
+            post_json(
+                "/v1/chat/completions",
+                Some(chat_only.expose()),
+                &agent_chat,
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a key whose route ACL leaves out /a2a may not call an agent through the chat route"
+        );
+        let (status, _, _) = send(
+            &app,
+            post_json("/v1/chat/completions", Some(harness.expose()), &agent_chat),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a harness session key never reaches an agent"
+        );
+        assert!(
+            service.chats.lock().unwrap().is_empty(),
+            "no refused call reached the agent"
+        );
+
+        let (status, _, _) = send(
+            &app,
+            post_json("/v1/chat/completions", Some(both.expose()), &agent_chat),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a key allowed on both routes still works"
+        );
+        assert_eq!(service.chats.lock().unwrap().clone(), ["a2a/planner"]);
+
+        let (status, _, _) = send(
+            &app,
+            post_json("/v1/chat/completions", Some(site.key()), &agent_chat),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "an unrestricted key works");
         site.close().await;
     })
     .await;
