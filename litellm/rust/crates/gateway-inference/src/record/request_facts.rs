@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, net::SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, Request},
-    http::header::USER_AGENT,
+    http::{Extensions, HeaderMap, HeaderName, HeaderValue, header::USER_AGENT},
 };
 use litellm_gateway_auth_core::client_address::{Origin, peer_address};
 use litellm_python_compat::unicode::decode_latin1;
@@ -64,18 +64,30 @@ impl RequestFacts {
 
 /// The visible ASCII headers of `request` as its client sent them.
 fn sent_headers(request: &Request) -> Vec<(String, String)> {
-    let sent_call_id = request.extensions().get::<SentCallId>();
-    let headers = request
-        .headers()
+    as_sent(request.headers(), request.extensions())
         .iter()
-        .filter(|(name, _)| sent_call_id.is_none() || name.as_str() != CALL_ID)
         .filter_map(|(name, value)| {
             Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
-        });
-    let sent = sent_call_id
-        .and_then(|SentCallId(sent)| sent.clone())
-        .map(|value| (CALL_ID.to_owned(), value));
-    headers.chain(sent).collect()
+        })
+        .collect()
+}
+
+/// `headers` as the client sent them: the `x-litellm-call-id` the call id layer kept, replaced or
+/// added is swapped back for the one the client sent, and dropped when it sent none.
+pub(crate) fn as_sent(headers: &HeaderMap, extensions: &Extensions) -> HeaderMap {
+    let Some(SentCallId(sent)) = extensions.get::<SentCallId>() else {
+        return headers.clone();
+    };
+    let sent = sent
+        .as_deref()
+        .and_then(|value| HeaderValue::from_str(value).ok())
+        .map(|value| (HeaderName::from_static(CALL_ID), value));
+    headers
+        .iter()
+        .filter(|(name, _)| name.as_str() != CALL_ID)
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .chain(sent)
+        .collect()
 }
 
 /// `_get_request_ip_address`, which `add_litellm_data_to_request` stamps as the requester's

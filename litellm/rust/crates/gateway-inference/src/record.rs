@@ -37,6 +37,7 @@ use tokio::task::futures::TaskLocalFuture;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use self::attempt::test_deployment;
+pub(crate) use self::request_facts::as_sent;
 pub use self::{
     attempt::{AttemptRecord, Recorder, ServedDeployment},
     entries::{CallState, Charged, Ended, ErrorResponse, HeadSent, unix},

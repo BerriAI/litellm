@@ -161,6 +161,51 @@ async fn forwarding_client_headers_sends_only_what_python_forwards_beside_the_de
 }
 
 #[rstest]
+#[case::the_client_sent_none(None)]
+#[case::the_client_sent_one(Some("client-call"))]
+#[tokio::test]
+async fn a_forwarded_call_id_is_the_one_the_client_sent(#[case] sent: Option<&str>) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(message_response())
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let mut request = Request::post("/v1/messages")
+        .header("content-type", "application/json")
+        .header("x-litellm-call-id", "gateway-made")
+        .body(Body::from(
+            messages_request("public/model", json!({"max_tokens": 16})).to_string(),
+        ))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(litellm_gateway_inference::record::SentCallId(
+            sent.map(str::to_owned),
+        ));
+
+    let response = support::app_forwarding_client_headers(
+        "anthropic/claude-test-model",
+        &upstream.uri(),
+        true,
+    )
+    .oneshot(request)
+    .await
+    .unwrap();
+
+    assert_eq!(response.status(), 200);
+    let sent_upstream = &upstream.received_requests().await.unwrap()[0];
+    assert_eq!(
+        sent_upstream
+            .headers
+            .get("x-litellm-call-id")
+            .map(|value| value.to_str().unwrap()),
+        sent
+    );
+}
+
+#[rstest]
 #[case::the_defaults_fill_what_the_client_omits(
     json!({}),
     json!({"temperature": 0.2, "top_p": 0.9, "top_k": 5, "max_tokens": 7, "stop_sequences": ["default"]}),
