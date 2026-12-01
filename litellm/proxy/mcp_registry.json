@@ -307,8 +307,8 @@
     },
     {
       "name": "grounder",
-      "title": "Grounder - Licensed Meta Grounding Service",
-      "description": "Smart, high-quality web routing for AI agents, from sources chosen by hand",
+      "title": "Grounder - The source in real time, delivered straight to your agent",
+      "description": "The source in real time, delivered straight to your agent, from high-quality sources chosen by hand",
       "icon_url": "https://grounder.net/brand/grounder-icon-256.png",
       "category": "Search",
       "registry_url": "https://registry.modelcontextprotocol.io/servers/net.grounder%2Fsearch",
