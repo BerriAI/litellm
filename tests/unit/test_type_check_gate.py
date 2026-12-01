@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Final
 
@@ -102,12 +103,39 @@ def _stub_env(tmp_path, script_body):
         (None, 64.0, 1),
     ],
 )
-def test_basedpyright_threads_fit_cpus_and_physical_memory(cpus, memory_gib, expected):
+def test_basedpyright_threads_fit_cpus_and_physical_memory(cpus: int | None, memory_gib: float, expected: int) -> None:
     assert gate.basedpyright_threads(cpus, int(memory_gib * 1024**3)) == expected
 
 
-def test_basedpyright_threads_fall_back_to_cpus_when_memory_is_unknown():
+def test_basedpyright_threads_fall_back_to_cpus_when_memory_is_unknown() -> None:
     assert gate.basedpyright_threads(8, None) == 4
+
+
+def test_physical_memory_is_page_count_times_page_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    sizes: Final = {"SC_PHYS_PAGES": 4_000_000, "SC_PAGE_SIZE": 4096}
+    monkeypatch.setattr(os, "sysconf", sizes.__getitem__)
+    assert gate.physical_memory_bytes() == 4_000_000 * 4096
+
+
+def test_physical_memory_is_unknown_when_the_platform_cannot_report_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unsupported(name: str) -> int:
+        raise ValueError(name)
+
+    monkeypatch.setattr(os, "sysconf", unsupported)
+    assert gate.physical_memory_bytes() is None
+
+
+def test_worker_count_is_sized_from_this_machines_cpus_and_memory() -> None:
+    assert gate.BASEDPYRIGHT_THREADS == gate.basedpyright_threads(os.cpu_count(), gate.physical_memory_bytes())
+
+
+def test_run_basedpyright_passes_the_sized_worker_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: Final = tmp_path / "argv.txt"
+    env_dir: Final = _stub_env(tmp_path, f'echo "$@" > "{captured}"\necho \'{{"generalDiagnostics": []}}\'')
+    monkeypatch.setattr(gate, "BASEDPYRIGHT_THREADS", 3)
+    gate.run_basedpyright(cwd=tmp_path, env_dir=env_dir)
+    argv: Final = captured.read_text().split()
+    assert argv[argv.index("--threads") + 1] == "3"
 
 
 def test_run_basedpyright_exports_the_raised_heap_to_the_child(tmp_path, monkeypatch):
