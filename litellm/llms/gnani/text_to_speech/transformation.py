@@ -83,10 +83,13 @@ class GnaniTextToSpeechConfig(BaseTextToSpeechConfig):
             if is_unsupported
         )
         if unsupported and not drops_unsupported:
+            format_hint: Final = (
+                "" if supported_format else f" Supported response_format values: {', '.join(_AUDIO_CONFIGS)}."
+            )
             raise UnsupportedParamsError(
                 message=(
-                    f"Gnani TTS does not support {', '.join(unsupported)}. Supported response_format values: "
-                    f"{', '.join(_AUDIO_CONFIGS)}. Set drop_params to true to drop them."
+                    f"Gnani TTS does not support {', '.join(unsupported)}.{format_hint} "
+                    "Set drop_params to true to drop unsupported params."
                 ),
                 model=model,
                 llm_provider="gnani",
