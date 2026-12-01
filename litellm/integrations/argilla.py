@@ -161,7 +161,7 @@ class ArgillaLogger(CustomBatchLogger):
         if isinstance(response, str):
             return response
         choices: Final = response.get("choices", [{}]) if isinstance(response, dict) else None
-        first_choice: Final = as_str_mapping(choices[0]) if isinstance(choices, list) else None
+        first_choice: Final = as_str_mapping(choices[0]) if isinstance(choices, list) and choices else None
         message: Final = as_str_mapping(first_choice.get("message", {})) if first_choice is not None else None
         if message is None:
             raise Exception(f"Invalid response format: {response}")

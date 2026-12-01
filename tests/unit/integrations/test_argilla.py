@@ -117,6 +117,7 @@ def test_argilla_logger_refuses_to_start_without_a_supported_field_mapping(
         pytest.param({"choices": ["it ships tomorrow"]}, id="first-choice-is-text"),
         pytest.param({"choices": [{"message": "it ships tomorrow"}]}, id="message-is-text"),
         pytest.param({"choices": "it ships tomorrow"}, id="choices-is-text"),
+        pytest.param({"choices": []}, id="no-choices"),
     ],
 )
 async def test_argilla_logger_names_the_response_it_cannot_read_a_completion_from(
