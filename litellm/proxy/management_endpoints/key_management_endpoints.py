@@ -5015,8 +5015,8 @@ async def _key_created_email_status(
 
 async def _release_alias_from_inactive_keys(
     prisma_client: PrismaClient, team_id: str, user_id: str, key_alias: str
-) -> None:
-    await _writer_verification_token_table(prisma_client).update_many(
+) -> int:
+    return await _writer_verification_token_table(prisma_client).update_many(
         where={
             "key_alias": key_alias,
             "team_id": team_id,
@@ -5041,22 +5041,36 @@ async def _generate_team_member_key(
             BULK_GENERATE_TEAM_ID_PLACEHOLDER, data.team_id
         )
     )
-    try:
-        if key_alias is not None:
-            await _release_alias_from_inactive_keys(prisma_client, data.team_id, user_id, key_alias)
-        response: Final = await generate_key_fn(
-            data=GenerateKeyRequest.model_validate(
-                {
-                    **data.key_fields.model_dump(exclude_unset=True),
-                    "team_id": data.team_id,
-                    "user_id": user_id,
-                    "key_alias": key_alias,
-                }
-            ),
+    request: Final = GenerateKeyRequest.model_validate(
+        {
+            **data.key_fields.model_dump(exclude_unset=True),
+            "team_id": data.team_id,
+            "user_id": user_id,
+            "key_alias": key_alias,
+        }
+    )
+
+    async def generate() -> GenerateKeyResponse:
+        return await generate_key_fn(
+            data=request.model_copy(deep=True),
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=litellm_changed_by,
             key_writer=None,
         )
+
+    async def generate_after_freeing_alias() -> GenerateKeyResponse:
+        try:
+            return await generate()
+        except KeyAliasConflictError:
+            # the conflict is raised after every permission check, so only an allowed caller frees the alias
+            if key_alias is None or not await _release_alias_from_inactive_keys(
+                prisma_client, data.team_id, user_id, key_alias
+            ):
+                raise
+            return await generate()
+
+    try:
+        response: Final = await generate_after_freeing_alias()
     except Exception as e:  # noqa: BLE001  # one member failing must not stop the rest of the batch
         return FailedTeamKeyMember(
             user_id=user_id,

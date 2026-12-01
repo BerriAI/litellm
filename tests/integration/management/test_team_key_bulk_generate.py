@@ -272,6 +272,35 @@ async def test_bulk_generate_team_admin_without_create_member_keys_only_gets_the
     assert await _team_key_owners(db, team_id) == [team_admin]
 
 
+async def test_bulk_generate_team_admin_without_create_member_keys_cannot_take_a_members_alias(
+    gateway_client, db, resources, actors
+):
+    team_id = resources.prefix
+    team_admin = actors.keys[Actor.INTERNAL_USER].user_id
+    owner = actors.keys[Actor.OWNER].user_id
+    admin = actors.keys[Actor.PROXY_ADMIN].cleartext
+    await create_scratch_team(
+        db, team_id, organization_id=actors.org_a_id, admin_user_ids=[team_admin], member_user_ids=[owner]
+    )
+    alias = f"{team_id}-{owner}"
+    blocked_key = await create_scratch_key(
+        gateway_client, admin, team_id, user_id=owner, team_id=team_id, key_alias=alias
+    )
+    await db.db.litellm_verificationtoken.update(where={"token": hash_token(blocked_key)}, data={"blocked": True})
+
+    resp = await gateway_client.post(
+        "/team/key/bulk_generate",
+        headers=_as(actors, Actor.INTERNAL_USER),
+        json={"team_id": team_id, "user_ids": [owner], "key_alias_template": f"{team_id}-{{user_id}}"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert [failed["user_id"] for failed in resp.json()["failed_members"]] == [owner], resp.text
+    blocked_row = await db.db.litellm_verificationtoken.find_unique(where={"token": hash_token(blocked_key)})
+    assert blocked_row is not None, "the member's blocked key must stay in the database"
+    assert blocked_row.key_alias == alias, "a refused caller must not change the alias on another member's key"
+
+
 async def test_bulk_generate_team_admin_with_create_member_keys_gets_a_key_for_every_member(
     gateway_client, db, resources, actors
 ):
