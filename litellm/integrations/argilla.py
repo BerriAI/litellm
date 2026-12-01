@@ -18,7 +18,6 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -27,6 +26,12 @@ from litellm.types.integrations.argilla import (
     SUPPORTED_PAYLOAD_FIELDS,
     ArgillaCredentialsObject,
     ArgillaItem,
+)
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedOtherResponse,
+    LoggedTextResponse,
+    parse_logged_response,
 )
 from litellm.types.utils import StandardLoggingPayload
 
@@ -158,14 +163,15 @@ class ArgillaLogger(CustomBatchLogger):
         if response is None:
             raise Exception("No response found in payload.")
 
-        if isinstance(response, str):
-            return response
-        choices: Final = response.get("choices", [{}]) if isinstance(response, dict) else None
-        first_choice: Final = as_str_mapping(choices[0]) if isinstance(choices, list) and choices else None
-        message: Final = as_str_mapping(first_choice.get("message", {})) if first_choice is not None else None
-        if message is None:
+        logged: Final = parse_logged_response(response)
+        if isinstance(logged, LoggedTextResponse):
+            return logged.text
+        if isinstance(logged, LoggedOtherResponse) and "choices" not in logged.extra:
+            return ""
+        first_choice: Final = logged.choices[0] if isinstance(logged, LoggedChatResponse) and logged.choices else None
+        if first_choice is None or "message" in first_choice.extra:
             raise Exception(f"Invalid response format: {response}")
-        return message.get("content", "")
+        return first_choice.message.get("content", "") if first_choice.message is not None else ""
 
     def _prepare_log_data(
         self, kwargs: _ArgillaLoggingKwargs, response_obj: object, start_time: object, end_time: object
