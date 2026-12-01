@@ -380,14 +380,15 @@ def test_get_logging_payload_stores_request_and_response_only_without_no_log(
     assert ("stored prompt" in error["error_message"]) is not no_log, error
 
 
-def test_spend_is_logged_when_model_map_information_is_excluded_with_the_ledger_off(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("excluded_field", ["model_map_information", "metadata"])
+def test_spend_is_logged_when_a_payload_field_is_excluded_with_the_ledger_off(
+    monkeypatch: pytest.MonkeyPatch, excluded_field: str
 ) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 
     monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": False})
-    monkeypatch.setattr(litellm, "standard_logging_payload_excluded_fields", ["model_map_information"])
+    monkeypatch.setattr(litellm, "standard_logging_payload_excluded_fields", [excluded_field])
     now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
     logger: Final = LiteLLMLoggingObj(
         model="gpt-4o-mini",
@@ -411,16 +412,18 @@ def test_spend_is_logged_when_model_map_information_is_excluded_with_the_ledger_
     callback_kwargs: Final = ProxyDBLogger().redact_standard_logging_payload_from_model_call_details(
         {
             **logger.model_call_details,
-            "litellm_params": {"metadata": {}},
+            "litellm_params": {"metadata": {"user_api_key_team_id": "team-1"}},
             "standard_logging_object": standard,
             "response_cost": 0.5,
         }
     )
+    assert excluded_field not in cast(dict, callback_kwargs["standard_logging_object"])
 
     payload: Final = get_logging_payload(kwargs=callback_kwargs, response_obj=response, start_time=now, end_time=now)
 
-    assert payload["spend"] == 0.5
-    assert json.loads(payload["metadata"])["model_map_information"] is None
+    assert (payload["spend"], payload["team_id"]) == (0.5, "team-1"), payload
+    stored_model_map: Final = json.loads(payload["metadata"])["model_map_information"]
+    assert (stored_model_map is None) is (excluded_field == "model_map_information"), stored_model_map
 
 
 @pytest.mark.parametrize("store_prompts,redact", [(True, False), (False, False), (True, True)])
