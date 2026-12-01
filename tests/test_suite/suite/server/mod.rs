@@ -10,6 +10,7 @@ mod p5_tokenizer_wiring;
 pub(crate) mod p6_wiring;
 mod p8_wiring;
 mod p9_wiring;
+mod p10_maintenance;
 mod roles;
 mod seed;
 mod startup;

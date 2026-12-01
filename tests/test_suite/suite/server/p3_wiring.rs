@@ -139,6 +139,11 @@ impl Upstream {
             .clone()
     }
 
+    /// How many calls reached the endpoint so far.
+    pub(crate) fn calls(&self) -> usize {
+        self.headers().len()
+    }
+
     pub(crate) async fn wait_for_calls(&self, calls: usize) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while self.headers().len() < calls {
@@ -443,6 +448,26 @@ impl Gateway {
 
     pub(crate) fn server(&self) -> &ServerProcess {
         &self.server
+    }
+
+    /// Stops the server and starts another over the same database with `tune` applied to the
+    /// configuration; the seed is not read again.
+    pub(crate) async fn restart(&mut self, case: &str, tune: fn(&mut toml::Table)) {
+        self.server.sigterm().unwrap();
+        let status = self.server.wait_exit(STARTUP).await.unwrap();
+        assert_eq!(status.code(), Some(0), "{}", self.server.output_text());
+        let mut config = self.fx.config();
+        set(
+            &mut config,
+            "http.egress.allow_private_cidrs",
+            toml::Value::Array(vec![text("127.0.0.0/8")]),
+        );
+        tune(&mut config);
+        self.server = self.fx.spawn(case, &config, &[]);
+        self.server
+            .wait_for_log(|line| is_step(line, "ready"), STARTUP)
+            .await
+            .unwrap();
     }
 
     /// Publishes the organization-scope configuration change just written to the database and

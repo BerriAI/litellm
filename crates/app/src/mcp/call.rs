@@ -170,6 +170,7 @@ fn admission_status(failure: &AdmissionFailure) -> u16 {
         | AdmissionFailure::RateLimiterUnavailable
         | AdmissionFailure::PersistenceUnavailable
         | AdmissionFailure::NotReady
+        | AdmissionFailure::Maintenance
         | AdmissionFailure::LeaseLost => 503,
         AdmissionFailure::InvalidPlan(_) => 500,
     }
