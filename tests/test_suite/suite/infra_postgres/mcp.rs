@@ -1830,3 +1830,34 @@ async fn snapshot_carries_a_global_variable_reference_and_isolates_the_servers_t
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_stale_kek_while_sealing_a_user_credential_is_stale_kek_and_stores_nothing() {
+    bounded(async {
+        let e = env("mcp_cred_stale_kek").await;
+        let org = e.org("acme").await;
+        let (user, server) = (
+            e.user("u@example.test").await,
+            e.server(None, "files").await,
+        );
+        // This instance believes k2 is the active KEK while the database still has k1: the
+        // organization key it must create is not the one the database accepts.
+        let behind = PgUpstreamCredentials::new(
+            &e.pools,
+            sealer(&e.pools, ring(&[(&k2(), &e.material2)]), &k2()).await,
+        );
+        assert_eq!(
+            behind
+                .put(&cred(user, org, server, API_KEY, "never-stored"), &audit())
+                .await,
+            Err(UserCredentialError::StaleKek)
+        );
+        let stored = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM mcp_user_credentials"#)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 0);
+        e.close().await;
+    })
+    .await;
+}
