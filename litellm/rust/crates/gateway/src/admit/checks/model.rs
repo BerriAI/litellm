@@ -60,7 +60,9 @@ pub(in crate::admit) fn model(
     admit: &Admit,
     fields: &Map<String, Value>,
     team_id: Option<&str>,
+    path: &str,
 ) -> Option<Reason> {
+    let decisions = super::head::is_decision_path(path);
     let model = fields.get("model").and_then(Value::as_str)?;
     let Some(reached) = admit.router.reach_for_team(model, team_id) else {
         return Some(Reason::new(Refused::Model, "unknown_model"));
@@ -72,8 +74,8 @@ pub(in crate::admit) fn model(
             let group = &reached.group;
             match (reached.served, hop) {
                 (false, _) => Some(format!("router_settings fallback to {group}").into()),
-                (true, 0) => unserved(admit, reached),
-                (true, _) => unserved(admit, reached)
+                (true, 0) => unserved(admit, reached, decisions),
+                (true, _) => unserved(admit, reached, decisions)
                     .map(|over| format!("router_settings fallback to {group}: {over}").into()),
             }
         })
@@ -82,7 +84,7 @@ pub(in crate::admit) fn model(
 
 /// What a router setting the native host does not serve for the group `reached`, or the first of
 /// its deployments the native app does not serve as Python does, is over.
-fn unserved(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
+fn unserved(admit: &Admit, reached: &Reached, decisions: bool) -> Option<Box<str>> {
     let group = reached.group.as_str();
     super::router::group(&admit.config.router_settings, group)
         .or_else(|| admit.host.unanswered(reached))
@@ -100,7 +102,9 @@ fn unserved(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
                 .iter()
                 .filter(|(deployed, _)| deployed == group)
                 .find_map(|(_, provider)| match provider {
-                    Ok(provider) if MESSAGES_PROVIDERS.contains(provider) => None,
+                    Ok(LlmProviders::Openai) if decisions => None,
+                    Ok(provider) if !decisions && MESSAGES_PROVIDERS.contains(provider) => None,
+                    Err(unlisted) if decisions && unlisted == "gemini" => None,
                     Ok(provider) => Some(of_provider(provider.into())),
                     Err(unlisted) => Some(of_provider(unlisted)),
                 })
@@ -115,17 +119,32 @@ fn unserved(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
                 })
                 .iter()
                 .find(|deployment| {
-                    !litellm_inference_messages::serves(
-                        &deployment.params.model,
-                        deployment.params.custom_llm_provider.as_deref(),
-                    )
+                    if decisions {
+                        !litellm_inference_decisions::serves(
+                            &deployment.params.model,
+                            deployment.params.custom_llm_provider.as_deref(),
+                        )
+                    } else {
+                        !litellm_inference_messages::serves(
+                            &deployment.params.model,
+                            deployment.params.custom_llm_provider.as_deref(),
+                        )
+                    }
                 })
                 .map(|deployment| {
-                    format!(
-                        "model_list.litellm_params.model {} is bridged to chat completions",
-                        deployment.params.model
-                    )
-                    .into()
+                    if decisions {
+                        format!(
+                            "model_list.litellm_params.model {} is not served by decisions",
+                            deployment.params.model
+                        )
+                        .into()
+                    } else {
+                        format!(
+                            "model_list.litellm_params.model {} is bridged to chat completions",
+                            deployment.params.model
+                        )
+                        .into()
+                    }
                 })
         })
         .or_else(|| {
@@ -341,7 +360,8 @@ mod tests {
 
     fn asking(admit: &Admit, name: &str) -> Option<String> {
         let fields = json!({"model": name, "messages": []});
-        model(admit, fields.as_object().unwrap(), None).map(|reason| reason.over.into())
+        model(admit, fields.as_object().unwrap(), None, "/v1/messages")
+            .map(|reason| reason.over.into())
     }
 
     fn anthropic(groups: &[&str]) -> Vec<Deployed> {

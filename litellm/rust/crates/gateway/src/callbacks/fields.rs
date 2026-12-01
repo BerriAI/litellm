@@ -129,6 +129,8 @@ pub(super) fn route(call_type: CallType) -> &'static str {
     match call_type {
         CallType::AnthropicMessages => "/v1/messages",
         CallType::Aocr => "/v1/ocr",
+        CallType::Decisions => "/v1/decisions",
+        CallType::SystemOne => "/v1/systemone",
     }
 }
 
@@ -512,6 +514,13 @@ mod tests {
 
     use super::*;
     use crate::{callbacks::payloads::LoggingPayloads, host::auth::UserRow};
+
+    #[rstest]
+    #[case::decisions(CallType::Decisions, "/v1/decisions")]
+    #[case::systemone(CallType::SystemOne, "/v1/systemone")]
+    fn records_the_public_decision_route(#[case] call_type: CallType, #[case] expected: &str) {
+        assert_eq!(route(call_type), expected);
+    }
 
     /// Runs `look` on a fresh record of a Messages call holding a body that names `claude`.
     fn on_a_call<R>(look: impl FnOnce(&mut CallState) -> R) -> R {

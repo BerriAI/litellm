@@ -58,6 +58,21 @@ impl Served {
         admitted.extensions_mut().insert(AdmittedBy(self));
         Ok(admitted)
     }
+
+    async fn admit_rust(
+        self: Arc<Self>,
+        request: Request,
+    ) -> Result<Request, (Box<Request>, Refused)> {
+        let Some(admit) = self.admit.clone() else {
+            return Err((Box::new(request), Refused::Configuration));
+        };
+        let mut admitted = admit
+            .admit_rust(request)
+            .await
+            .map_err(|(request, reason)| (request, reason.why))?;
+        admitted.extensions_mut().insert(AdmittedBy(self));
+        Ok(admitted)
+    }
 }
 
 /// The [`Served`] the gateway answers new requests from. A swap stores a whole new one, so its
@@ -105,6 +120,14 @@ impl Live {
         request: Request,
     ) -> Result<Request, (Box<Request>, Refused)> {
         self.current().admit(request).await
+    }
+
+    /// Admits decision routes when the standalone Rust host is answering requests.
+    pub async fn admitted_rust(
+        self: Arc<Self>,
+        request: Request,
+    ) -> Result<Request, (Box<Request>, Refused)> {
+        self.current().admit_rust(request).await
     }
 
     /// The native app of whatever admitted each request, or of the current [`Served`] for a

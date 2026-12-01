@@ -12,7 +12,7 @@ mod body;
 mod checks;
 mod claude_code;
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use axum::{body::Body, extract::Request, http::request::Parts};
 use litellm_config::{Config, Environment};
@@ -31,6 +31,9 @@ use crate::{
 };
 use checks::Fields;
 pub use checks::Reason;
+
+#[derive(Clone, Copy)]
+struct RustDecisionRoutes;
 
 /// Why the gateway does not serve a request the way the Python proxy would.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
@@ -345,13 +348,19 @@ impl Admit {
         request: Request,
     ) -> Result<Request, (Box<Request>, Reason)> {
         let (mut parts, body) = request.into_parts();
+        let rust_decisions = parts.extensions.remove::<RustDecisionRoutes>().is_some();
         if self.is_scrape(&parts) {
             return match checks::SCRAPE.iter().find_map(|check| check(&self, &parts)) {
                 Some(reason) => Err(refused(parts, body, reason)),
                 None => Ok(Request::from_parts(parts, body)),
             };
         }
-        if let Some(reason) = checks::HEAD.iter().find_map(|check| check(&self, &parts)) {
+        let head = if rust_decisions {
+            checks::HEAD_NATIVE
+        } else {
+            checks::HEAD
+        };
+        if let Some(reason) = head.iter().find_map(|check| check(&self, &parts)) {
             return Err(refused(parts, body, reason));
         }
         if request_allowlist::checked(
@@ -391,7 +400,9 @@ impl Admit {
                 Reason::new(Refused::Body, "unreadable"),
             ));
         };
-        if let Some(reason) = checks::body_fields(&self, &fields) {
+        if !(rust_decisions && checks::is_decision_path(parts.uri.path()))
+            && let Some(reason) = checks::body_fields(&self, &fields)
+        {
             return Err(refused(parts, body, reason));
         }
         let caller = authenticated.as_ref().ok();
@@ -408,7 +419,7 @@ impl Admit {
                 Reason::new(Refused::Credential, "team_owned_deployment"),
             ));
         }
-        if let Some(reason) = checks::model(&self, &fields, team_id) {
+        if let Some(reason) = checks::model(&self, &fields, team_id, parts.uri.path()) {
             return Err(refused(parts, body, reason));
         }
         let over_its_caller = caller.and_then(|caller| {
@@ -438,6 +449,15 @@ impl Admit {
         }
         parts.extensions.insert(JsonObject(fields));
         Ok(Request::from_parts(parts, body))
+    }
+
+    /// Admits the decisions routes for the standalone Rust host.
+    pub fn admit_rust(
+        self: Arc<Self>,
+        mut request: Request,
+    ) -> impl Future<Output = Result<Request, (Box<Request>, Reason)>> + Send + 'static {
+        request.extensions_mut().insert(RustDecisionRoutes);
+        self.admit(request)
     }
 }
 

@@ -7,6 +7,7 @@
 mod asked;
 mod caching;
 mod checked;
+mod decisions;
 mod error;
 mod group_usage;
 mod headers;
@@ -36,6 +37,7 @@ use axum::{Router, routing::post};
 use litellm_cost::adjust::CostConfig;
 use litellm_http::{ClientVariant, HttpClientConfig, media::UrlPolicy};
 use litellm_inference::resources::CoreResources;
+use litellm_inference_decisions::DecisionsRoute;
 use litellm_inference_messages::{MessagesRoute, MessagesSettings};
 use litellm_inference_ocr::OcrRoute;
 use litellm_llms::base_llm::ocr::{handler::OcrClient, settings::OcrSettings};
@@ -65,6 +67,7 @@ pub struct Gateway<H> {
     /// What `litellm_settings` sets for a messages call to any deployment.
     messages_settings: MessagesSettings,
     pub messages: MessagesRoute,
+    pub decisions: DecisionsRoute,
     pub ocr: OcrRoute,
     pub router: litellm_router_core::Router,
     pub secrets: Arc<dyn SecretSource>,
@@ -182,8 +185,9 @@ impl<H: Host> Gateway<H> {
             cache: None,
             routing: routing.into(),
             messages_settings,
-            messages: MessagesRoute::new(provider, auth.clone(), secrets.clone())
+            messages: MessagesRoute::new(provider.clone(), auth.clone(), secrets.clone())
                 .with_pricing(pricing.clone()),
+            decisions: DecisionsRoute::new(provider, auth.clone(), secrets.clone()),
             cost_map,
             pricing,
             ocr: OcrRoute::new(OcrClient::new(
@@ -208,6 +212,10 @@ impl<H: Host> Gateway<H> {
 pub fn router<H: Host>(gateway: Arc<Gateway<H>>) -> Router {
     Router::new()
         .route("/v1/messages", post(messages::create::<H>))
+        .route("/decisions", post(decisions::decisions::<H>))
+        .route("/v1/decisions", post(decisions::decisions::<H>))
+        .route("/systemone", post(decisions::systemone::<H>))
+        .route("/v1/systemone", post(decisions::systemone::<H>))
         .route("/ocr", post(ocr::create::<H>))
         .route("/v1/ocr", post(ocr::create::<H>))
         .layer(axum::extract::DefaultBodyLimit::max(

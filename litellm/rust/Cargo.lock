@@ -4267,6 +4267,7 @@ dependencies = [
  "litellm-host",
  "litellm-http",
  "litellm-inference",
+ "litellm-inference-decisions",
  "litellm-inference-messages",
  "litellm-license",
  "litellm-llms-types",
@@ -4414,6 +4415,7 @@ dependencies = [
  "litellm-host-http",
  "litellm-http",
  "litellm-inference",
+ "litellm-inference-decisions",
  "litellm-inference-messages",
  "litellm-inference-ocr",
  "litellm-llms",
@@ -4595,6 +4597,23 @@ dependencies = [
  "tokio",
  "tracing",
  "wiremock",
+]
+
+[[package]]
+name = "litellm-inference-decisions"
+version = "0.1.0"
+dependencies = [
+ "litellm-auth",
+ "litellm-core-utils",
+ "litellm-host",
+ "litellm-http",
+ "litellm-inference",
+ "litellm-llms",
+ "litellm-llms-types",
+ "litellm-secrets",
+ "rstest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
