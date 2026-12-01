@@ -640,78 +640,178 @@
         "analytics:read"
       ],
       "gated": [],
-      "functions": [],
-      "api": [],
+      "functions": [
+        "overview_cards",
+        "recent_requests",
+        "bundled_release_notes_without_network"
+      ],
+      "api": [
+        "/admin/v1/analytics/overview",
+        "/admin/v1/request-logs"
+      ],
       "depends": []
     },
     {
       "id": "usage",
       "path": "/usage",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "spend:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "cost_models_keys_users_mcp_endpoints_errors_tabs",
+        "entity_views_team_org_tag_customer_agent",
+        "user_agent_analytics",
+        "subscription_accounts",
+        "export_with_progress"
+      ],
+      "api": [
+        "/admin/v1/spend",
+        "/admin/v1/analytics/requests",
+        "/admin/v1/analytics/errors",
+        "/admin/v1/analytics/tools",
+        "/admin/v1/analytics/tags",
+        "/admin/v1/analytics/user-agents",
+        "/admin/v1/spend/exports",
+        "/admin/v1/spend/exports/{id}",
+        "/admin/v1/spend/exports/{id}/download"
+      ],
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "model-insights",
       "path": "/model-insights",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "analytics:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
+      "functions": [
+        "daily_weekly_share_and_change"
+      ],
+      "api": [
+        "/admin/v1/analytics/model-insights"
+      ],
       "depends": []
     },
     {
       "id": "logs",
       "path": "/logs",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "request_logs:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
+      "functions": [
+        "request_logs_filter_detail_session_body_permission",
+        "audit_logs",
+        "deleted_keys",
+        "deleted_teams",
+        "sampled_data_notice"
+      ],
+      "api": [
+        "/admin/v1/request-logs",
+        "/admin/v1/request-logs/{request_id}",
+        "/admin/v1/request-logs/{request_id}/body",
+        "/admin/v1/sessions/{session_id}/request-logs",
+        "/admin/v1/audit-logs",
+        "/admin/v1/keys",
+        "/admin/v1/teams"
+      ],
       "depends": []
     },
     {
       "id": "cost-optimization",
       "path": "/cost-optimization",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "analytics:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "usage_tab",
+        "prompt_caching_leaks",
+        "prompt_compression",
+        "router_benchmarks",
+        "shadow_eval"
+      ],
+      "api": [
+        "/admin/v1/analytics/model-insights",
+        "/admin/v1/analytics/prompt-caching",
+        "/admin/v1/analytics/prompt-caching/leaky-keys",
+        "/admin/v1/plugins",
+        "/admin/v1/plugins/{id}"
+      ],
+      "depends": [
+        "P9"
+      ]
     },
     {
       "id": "guardrails-monitor",
       "path": "/guardrails-monitor",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "analytics:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "overview",
+        "detail_and_distribution",
+        "log_drilldown",
+        "evaluation_settings",
+        "compliance_checks"
+      ],
+      "api": [
+        "/admin/v1/analytics/guardrails",
+        "/admin/v1/analytics/guardrails/{id}",
+        "/admin/v1/request-logs"
+      ],
+      "depends": [
+        "P8",
+        "P9"
+      ]
     },
     {
       "id": "tool-policies",
       "path": "/tool-policies",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "tools:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
-      "depends": []
+      "functions": [
+        "registry_and_default_policy",
+        "per_key_team_overrides",
+        "detail_logs_and_spend"
+      ],
+      "api": [
+        "/admin/v1/analytics/tools",
+        "/admin/v1/request-logs"
+      ],
+      "depends": [
+        "P7"
+      ]
     },
     {
       "id": "lens",
       "path": "/lens",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "request_logs:read"
+      ],
       "gated": [],
-      "functions": [],
-      "api": [],
+      "functions": [
+        "basic_trace_browser_by_trace_id_and_session",
+        "jump_to_own_otel_backend_via_template"
+      ],
+      "api": [
+        "/admin/v1/request-logs",
+        "/admin/v1/sessions/{session_id}/request-logs",
+        "/admin/v1/settings/observability"
+      ],
       "depends": []
     },
     {
