@@ -106,6 +106,61 @@ async def test_model_armor_masks_responses_input_without_changing_its_shape(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_input_text", (False, True), ids=("image_only", "preferred_input"))
+@pytest.mark.parametrize("blocked", (False, True), ids=("mask", "block"))
+async def test_model_armor_responses_mixed_body_text_selection(has_input_text: bool, blocked: bool) -> None:
+    image_input: Final = [
+        {"role": "user", "content": [{"type": "input_image", "image_url": "https://example.test/image.png"}]}
+    ]
+    messages: Final = [
+        {"role": "user", "content": "An earlier turn"},
+        {"role": "assistant", "content": "An earlier reply"},
+        {"role": "user", "content": "Hello Alice"},
+    ]
+    request_input: Final = "Hello Bob" if has_input_text else image_input
+    submitted: Final = "Hello Bob" if has_input_text else "Hello Alice"
+    sanitized: Final = "Hello [NAME]"
+    scans: Final[list[JsonValue]] = []
+
+    def sanitize(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith(":sanitizeUserPrompt")
+        scans.append(json.loads(request.content))
+        filter_result: Final = (
+            {"raiFilterResult": {"matchState": "MATCH_FOUND"}}
+            if blocked
+            else {"sdpFilterResult": {"deidentifyResult": {"matchState": "MATCH_FOUND", "data": {"text": sanitized}}}}
+        )
+        return httpx.Response(200, json={"sanitizationResult": {"filterResults": {"result": filter_result}}})
+
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        mask_request_content=True,
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(sanitize)),
+        access_token_provider=_async_token_provider,
+    )
+    data: Final = {"input": request_input, "messages": messages, "model": "test-model"}
+    auth: Final = UserAPIKeyAuth()
+    cache: Final = DualCache()
+    if blocked:
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_pre_call_hook(user_api_key_dict=auth, cache=cache, data=data, call_type="aresponses")
+        assert exc_info.value.status_code == 400
+    else:
+        await guardrail.async_pre_call_hook(user_api_key_dict=auth, cache=cache, data=data, call_type="aresponses")
+        assert data["input"] == (sanitized if has_input_text else image_input)
+        assert data["messages"] == (
+            messages if has_input_text else [*messages[:-1], {"role": "user", "content": sanitized}]
+        )
+
+    assert scans == [{"userPromptData": {"text": submitted}}]
+
+
+@pytest.mark.asyncio
 async def test_model_armor_pre_call_hook_sanitization():
     """Test Model Armor pre-call hook with content sanitization"""
     mock_user_api_key_dict = UserAPIKeyAuth()

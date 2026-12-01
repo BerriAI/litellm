@@ -889,9 +889,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         responses_text: Final = (
             responses_input if isinstance(responses_input, str) else "\n".join(text for _, _, text in targets)
         )
-        chat_text: Final = get_last_user_message(messages) if not is_responses and messages else None
-        content: Final = responses_text if is_responses else chat_text
-        if not content or (is_responses and not content.strip()):
+        use_responses_text: Final = is_responses and bool(responses_text.strip())
+        use_messages: Final = not use_responses_text and (not is_responses or isinstance(messages, list))
+        messages_text: Final = get_last_user_message(messages) if use_messages and messages else None
+        content: Final = responses_text if use_responses_text else messages_text
+        if not content:
             return data
 
         # Make Model Armor request
@@ -913,13 +915,13 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             replacement: Final = sanitized_content if sanitized_content != content else None
             rewritten_input: Final = (
                 _rewrite_responses_input(responses_input, targets, replacement)
-                if is_responses and replacement
+                if use_responses_text and replacement
                 else None
             )
             blocked: Final = self._should_block_content(
                 armor_response, allow_sanitization=self.mask_request_content
             ) or (
-                is_responses
+                use_responses_text
                 and self.mask_request_content
                 and self._has_deidentify_match(armor_response)
                 and rewritten_input is None
@@ -952,7 +954,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
             if rewritten_input is not None:
                 data["input"] = rewritten_input  # rebind-ok: pre-call hooks update the request before dispatch
-            if not is_responses and messages and replacement:
+            if use_messages and messages and replacement:
                 # Use the helper to set the last user message with sanitized content
                 from litellm.litellm_core_utils.prompt_templates.common_utils import (
                     set_last_user_message,
