@@ -228,10 +228,8 @@ fn thinking() -> Value {
 )]
 #[case::with_a_max_budget_asking_for_thinking(json!({"max_budget": 10.0, "spend": 9.5}), PRICED, thinking())]
 #[case::with_a_max_budget_asking_for_web_search(json!({"max_budget": 10.0, "spend": 9.5}), PRICED, web_search())]
-#[case::without_a_budget_on_a_model_the_cost_map_does_not_name(json!({}), UNKNOWN, json!({}))]
 #[case::without_a_budget_asking_for_web_search(json!({}), PRICED, web_search())]
 #[case::with_a_max_budget_on_a_model_without_a_search_price(json!({"max_budget": 10.0, "spend": 9.5}), NO_SEARCH_PRICE, json!({}))]
-#[case::without_a_budget_asking_a_model_without_a_search_price_for_web_search(json!({}), NO_SEARCH_PRICE, web_search())]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_under_its_budget_is_served_natively(
     #[case] columns: Value,
@@ -247,10 +245,11 @@ async fn a_key_under_its_budget_is_served_natively(
     );
 }
 
-/// A budgeted key's call to a model the native route does not price would charge it nothing, so it
-/// goes to Python before anything reaches the provider, whether or not the key is over its budget.
-/// So does a call offering web search to a model whose row has no search price.
+/// A call to a model the native route does not price would record no cost, so it goes to Python
+/// before anything reaches the provider, whether or not the key has a budget or is over it. So does
+/// a call offering web search to a model whose row has no search price.
 #[rstest]
+#[case::without_a_budget_on_a_model_the_cost_map_does_not_name(json!({}), UNKNOWN, json!({}), "model")]
 #[case::on_a_model_the_cost_map_does_not_name(json!({"max_budget": 10.0, "spend": 9.5}), UNKNOWN, json!({}), "model")]
 #[case::over_its_budget_on_a_model_the_cost_map_does_not_name(
     json!({"max_budget": 10.0, "spend": 12.5}),
@@ -264,8 +263,14 @@ async fn a_key_under_its_budget_is_served_natively(
     web_search(),
     "model"
 )]
+#[case::without_a_budget_asking_a_model_without_a_search_price_for_web_search(
+    json!({}),
+    NO_SEARCH_PRICE,
+    web_search(),
+    "model"
+)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_budgeted_keys_call_the_gateway_cannot_price_goes_to_python(
+async fn a_call_the_gateway_cannot_price_goes_to_python(
     #[case] columns: Value,
     #[case] model: &str,
     #[case] extra: Value,
