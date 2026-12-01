@@ -125,6 +125,19 @@ class _GrounderSearchResponse(LiteLLMBaseModel):
     usage: Mapping[str, object] | None = None
     no_topic: bool | None = None
     unread: tuple[Mapping[str, object], ...] = ()
+    closed: tuple[Mapping[str, object], ...] = ()
+    note: str | None = None
+
+
+def _closed_words(parsed: _GrounderSearchResponse) -> tuple[str, ...]:
+    """Each site the question named that its owner keeps Grounder from, with why, and the answer's note, in the Hermes plugin's words."""
+    closed: Final = tuple(
+        f"{entry['site']} is closed to Grounder: {entry['reason']}."
+        for entry in parsed.closed
+        if entry.get("site") and entry.get("reason")
+    )
+    note: Final = (parsed.note or "").strip()
+    return (*closed, note) if note else closed
 
 
 class _ErrorEnvelope(LiteLLMBaseModel):
@@ -257,15 +270,19 @@ class GrounderSearchConfig(BaseSearchConfig):
             )
 
         if parsed.no_topic:
+            said: Final = " ".join([_NO_TOPIC_NOTE, *_closed_words(parsed)])
             return SearchResponse.model_validate(
-                {"results": [], "object": "search", "provider_metadata": {"note": _NO_TOPIC_NOTE}}
+                {"results": [], "object": "search", "provider_metadata": {"note": said}}
             )
         results: Final = [result for result in parsed.results if result.url and result.url.strip()]
         unread: Final = None if results else _unread_note(_sent(raw_response), parsed.unread)
         notes: Final = [
-            str(note)
-            for note in (*(topic.get("note") for topic in parsed.topics), (parsed.direct or {}).get("note"), unread)
-            if note
+            *(
+                str(note)
+                for note in (*(topic.get("note") for topic in parsed.topics), (parsed.direct or {}).get("note"), unread)
+                if note
+            ),
+            *_closed_words(parsed),
         ]
         return SearchResponse.model_validate(
             {
