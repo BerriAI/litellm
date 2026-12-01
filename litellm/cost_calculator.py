@@ -1420,6 +1420,10 @@ def _extract_service_tier(source: object) -> str | None:
     return None
 
 
+def _no_usage(_key: str, /) -> None:
+    return None
+
+
 def get_usage_object(
     completion_response: object,
 ) -> Usage | None:
@@ -1428,7 +1432,7 @@ def get_usage_object(
         (
             completion_response.get("usage")
             if isinstance(completion_response, dict)
-            else getattr(completion_response, "get", lambda x: None)("usage")
+            else getattr(completion_response, "get", _no_usage)("usage")
         ),
     )
 
@@ -1450,7 +1454,9 @@ def get_usage_object(
         and ResponseAPILoggingUtils.is_response_api_usage(usage_obj)
     ):
         return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
-    elif TranscriptionUsageObjectTransformation.is_transcription_usage_object(usage_obj):
+    elif isinstance(usage_obj, BaseModel) and TranscriptionUsageObjectTransformation.is_transcription_usage_object(
+        usage_obj
+    ):
         return TranscriptionUsageObjectTransformation.transform_transcription_usage_object(
             cast(
                 TranscriptionUsageDurationObject | TranscriptionUsageTokensObject,
