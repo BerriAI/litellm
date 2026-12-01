@@ -1455,6 +1455,7 @@ async def get_spend_capture_rate(
             configured.gcp_billing_service_names,
             configured.gcp_billing_project_ids,
         ),
+        use_stored_bill=provider != "openai" or tuple(project_ids or ()) == tuple(configured.openai_project_ids),
     )
     match result:
         case ProviderBillingCredentialMissing(env_var=env_var):

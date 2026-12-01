@@ -420,6 +420,7 @@ async def test_can_team_member_view_log_none_team_id():
     # team_id=None should immediately return False
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -442,6 +443,7 @@ async def test_can_team_member_view_log_team_not_found(monkeypatch):
     # Non-existent team should return False
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -482,6 +484,7 @@ async def test_can_team_member_view_log_not_admin(monkeypatch):
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -521,6 +524,7 @@ async def test_can_team_member_view_log_admin(monkeypatch):
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -589,6 +593,7 @@ def _make_owner_lookup_prisma(rows):
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -1321,6 +1326,7 @@ async def test_ui_view_spend_logs_sort_by_and_sort_order(
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -1383,6 +1389,7 @@ async def test_ui_view_spend_logs_sort_validation_errors(client, monkeypatch, so
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -1460,6 +1467,7 @@ async def test_ui_view_spend_logs_sort_by_request_duration_ms(client, monkeypatc
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -1557,6 +1565,7 @@ async def test_ui_view_spend_logs_sort_by_model(client, monkeypatch, sort_order,
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -1670,6 +1679,7 @@ async def test_ui_view_spend_logs_sort_by_ttft_ms(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -2473,6 +2483,7 @@ async def test_ui_view_session_spend_logs_pagination(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
             self.db.litellm_spendlogs = self.db
@@ -2526,6 +2537,7 @@ async def test_ui_view_session_spend_logs_rehydrates_metadata_jsonb_text(client,
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
             self.db.litellm_spendlogs = self.db
@@ -2575,6 +2587,7 @@ async def test_ui_view_session_spend_logs_includes_permitted_team_logs(client, m
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
             self.db.litellm_spendlogs = self.db
@@ -3065,6 +3078,7 @@ async def test_ui_view_request_response_rejects_foreign_row_inserted_after_owner
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -3097,6 +3111,7 @@ async def test_ui_view_request_response_custom_logger_denies_foreign_payload_own
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -4416,6 +4431,7 @@ async def test_view_spend_logs_summarize_parameter(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -4512,6 +4528,7 @@ async def test_view_spend_logs_bounds_row_count(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -4636,6 +4653,7 @@ def _tag_query_prisma_client(assert_query_raw):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -4856,6 +4874,7 @@ async def test_view_spend_logs_with_date_range_summarized(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -4919,6 +4938,7 @@ async def test_view_spend_logs_summarize_groups_by_day_in_sql(client, monkeypatc
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -4985,6 +5005,7 @@ async def test_view_spend_logs_summarize_empty_rows(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -5025,6 +5046,7 @@ async def test_view_spend_logs_summarize_unhashed_api_key_without_padding(client
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MockDB()
 
@@ -5875,6 +5897,7 @@ async def test_can_team_member_view_log_with_spend_logs_permission(monkeypatch):
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -5912,6 +5935,7 @@ async def test_can_team_member_view_log_without_spend_logs_permission(monkeypatc
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -6370,7 +6394,9 @@ def test_org_admin_spend_logs_select_stored_organizations(
     )
 
     def filtered(where: Mapping[str, object]) -> list[dict[str, object]]:
-        organizations: Final = TypeAdapter(dict[str, tuple[str, ...]] | None).validate_python(where.get("organization_id"))
+        organizations: Final = TypeAdapter(dict[str, tuple[str, ...]] | None).validate_python(
+            where.get("organization_id")
+        )
         allowed: Final = organizations.get("in", ()) if organizations is not None else ("org-a", "org-b", None)
         own_org: Final = tuple(row for row in rows if row["organization_id"] in allowed)
         own_user: Final = tuple(row for row in own_org if where.get("user", row["user"]) == row["user"])
@@ -6964,6 +6990,7 @@ async def test_ui_view_spend_logs_rehydrates_metadata_jsonb_text(client, monkeyp
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -7049,6 +7076,7 @@ async def test_ui_view_spend_logs_metadata_invalid_json_falls_back_to_empty_dict
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
+
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -8570,7 +8598,9 @@ _FakeSpendLogRows: TypeAlias = Sequence[Mapping[str, object]]
 
 
 class _FakeRawQuery(Protocol):
-    def __call__(self, statement_timeout_set: bool, sql_query: str, /, *params: object) -> Awaitable[_FakeSpendLogRows]: ...
+    def __call__(
+        self, statement_timeout_set: bool, sql_query: str, /, *params: object
+    ) -> Awaitable[_FakeSpendLogRows]: ...
 
 
 def _started_at_or_after(row: Mapping[str, object], start: object) -> bool:
@@ -8905,7 +8935,9 @@ def test_capture_rate_is_admin_only(client, monkeypatch):
 
 
 def test_capture_rate_without_the_admin_key_is_503(client, monkeypatch):
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    prisma = MagicMock()
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
     monkeypatch.delenv("OPENAI_ADMIN_KEY", raising=False)
     app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
     try:
@@ -8951,6 +8983,7 @@ def test_capture_rate_rejects_a_range_over_the_maximum(client, monkeypatch):
         bedrock_scope=None,
         azure_scope=None,
         gcp_scope=None,
+        use_stored_bill=False,
     ):
         windows.append((start_date, end_date))
         return compute_capture_rate(
@@ -8982,6 +9015,49 @@ def test_capture_rate_rejects_a_range_over_the_maximum(client, monkeypatch):
     assert widest.status_code == 200
     assert windows == [(start, widest_end)]
     assert len(widest.json()["days"]) == SPEND_CAPTURE_RATE_MAX_RANGE_DAYS
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("provider=bedrock", True),
+        ("provider=openai", False),
+        ("provider=openai&project_ids=proj_a", True),
+        ("provider=openai&project_ids=proj_b", False),
+    ],
+)
+def test_capture_rate_uses_the_stored_bill_only_for_the_scope_the_scheduled_check_stores(
+    client, monkeypatch, query, expected
+):
+    from litellm.proxy.spend_tracking.spend_capture_rate import compute_capture_rate
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr(ps, "general_settings", {"spend_capture_rate_check": {"openai_project_ids": ["proj_a"]}})
+    seen = []
+
+    async def fake_report(prisma_client, *, provider, start_date, end_date, threshold, use_stored_bill, **scope):
+        seen.append(use_stored_bill)
+        return compute_capture_rate(
+            provider=provider,
+            start_date=start_date,
+            end_date=end_date,
+            captured_by_day={},
+            billed_by_day={},
+            threshold=threshold,
+        )
+
+    monkeypatch.setattr(spend_management_endpoints, "capture_rate_report", fake_report)
+    app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
+    try:
+        response = client.get(
+            f"/spend/capture_rate?start_date=2026-09-17&end_date=2026-09-18&{query}",
+            headers={"Authorization": "Bearer sk-test"},
+        )
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+    assert response.status_code == 200, response.text
+    assert seen == [expected]
 
 
 def test_capture_rate_returns_the_report_for_the_requested_window(client, monkeypatch):

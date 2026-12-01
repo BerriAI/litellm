@@ -1113,6 +1113,16 @@ model LiteLLM_DailyUserSpend {
   @@index([endpoint])
 }
 
+// One provider's bill for one UTC day, as the spend capture-rate check last read it
+model LiteLLM_ProviderDailyBilledSpend {
+  provider     String
+  date         String
+  billed_spend Float
+  fetched_at   DateTime @default(now())
+
+  @@id([provider, date])
+}
+
 // Key-free daily rollup of LiteLLM_DailyUserSpend, read by the global usage view
 model LiteLLM_DailyGlobalSpend {
   id                  String   @id @default(uuid())

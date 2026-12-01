@@ -25,6 +25,7 @@ from litellm.proxy.spend_tracking.spend_capture_rate import (
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
     alert_message,
+    capture_rate_report,
     compute_capture_rate,
     run_scheduled_spend_capture_rate_check,
     run_spend_capture_rate_check,
@@ -71,6 +72,35 @@ def _page(*buckets: dict[str, object], next_page: str | None = None) -> dict[str
 def _fake_prisma(rows: list[dict[str, object]]) -> MagicMock:
     prisma = MagicMock()
     prisma.db.query_raw = AsyncMock(return_value=rows)
+    return prisma
+
+
+class _FakeSpendDb:
+    """Serves LiteLLM's tracked spend from ``captured`` and keeps the stored bill in ``bill``, as the two tables do."""
+
+    def __init__(self, captured: Mapping[str, float], bill: Mapping[tuple[str, str], float] | None = None) -> None:
+        self.captured = dict(captured)
+        self.bill = dict(bill or {})
+
+    async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
+        if "LiteLLM_ProviderDailyBilledSpend" not in query:
+            return [{"date": day, "spend": spend} for day, spend in self.captured.items()]
+        provider, start, end = args
+        return [
+            {"date": day, "spend": spend}
+            for (stored_provider, day), spend in self.bill.items()
+            if stored_provider == provider and str(start) <= day <= str(end)
+        ]
+
+    async def execute_raw(self, query: str, provider: str, days: list[str], spends: list[float]) -> int:
+        assert "LiteLLM_ProviderDailyBilledSpend" in query, query
+        self.bill.update({(provider, day): spend for day, spend in zip(days, spends, strict=True)})
+        return len(days)
+
+
+def _spend_prisma(db: _FakeSpendDb) -> MagicMock:
+    prisma = MagicMock()
+    prisma.db = db
     return prisma
 
 
@@ -458,6 +488,124 @@ async def test_check_leaves_out_the_latest_three_days_by_default(monkeypatch):
 
     assert isinstance(report, CaptureRateReport)
     assert (report.start_date, report.end_date) == ("2026-09-20", "2026-09-20")
+
+
+@pytest.mark.asyncio
+async def test_check_stores_every_day_of_the_bill_it_read_including_days_with_no_charge(monkeypatch):
+    monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
+    db = _FakeSpendDb({"2026-09-20": 90.0}, bill={("openai", "2026-09-20"): 1.0})
+
+    await run_spend_capture_rate_check(
+        _spend_prisma(db),
+        SpendCaptureRateCheckSettings(lookback_days=2, settle_days=1),
+        alert=AsyncMock(),
+        publish=MagicMock(),
+        today=date(2026, 9, 21),
+        http_get=_FakeCostsApi(_page(_bucket("2026-09-20", 100.0))),
+    )
+
+    assert db.bill == {("openai", "2026-09-19"): 0.0, ("openai", "2026-09-20"): 100.0}
+
+
+@pytest.mark.asyncio
+async def test_check_stores_nothing_when_the_bill_cannot_be_read(monkeypatch):
+    monkeypatch.delenv(OPENAI_ADMIN_KEY_ENV_VAR, raising=False)
+    db = _FakeSpendDb({"2026-09-20": 90.0})
+
+    await run_spend_capture_rate_check(
+        _spend_prisma(db),
+        SpendCaptureRateCheckSettings(lookback_days=1, settle_days=1),
+        alert=AsyncMock(),
+        publish=MagicMock(),
+        today=date(2026, 9, 21),
+        http_get=_FakeCostsApi(),
+    )
+
+    assert db.bill == {}
+
+
+@pytest.mark.asyncio
+async def test_check_still_alerts_when_the_bill_cannot_be_stored(monkeypatch):
+    monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
+    prisma = _fake_prisma([{"date": "2026-09-20", "spend": 10.0}])
+    prisma.db.execute_raw = AsyncMock(side_effect=RuntimeError("relation does not exist"))
+    alert = AsyncMock()
+
+    await run_spend_capture_rate_check(
+        prisma,
+        SpendCaptureRateCheckSettings(lookback_days=1, settle_days=1),
+        alert=alert,
+        publish=MagicMock(),
+        today=date(2026, 9, 21),
+        http_get=_FakeCostsApi(_page(_bucket("2026-09-20", 100.0))),
+    )
+
+    assert alert.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_report_reads_a_fully_stored_bill_without_asking_the_provider(monkeypatch):
+    monkeypatch.delenv(OPENAI_ADMIN_KEY_ENV_VAR, raising=False)
+    db = _FakeSpendDb(
+        {"2026-09-19": 45.0, "2026-09-20": 90.0},
+        bill={("openai", "2026-09-19"): 50.0, ("openai", "2026-09-20"): 100.0, ("azure", "2026-09-20"): 7.0},
+    )
+    costs_api = _FakeCostsApi()
+
+    report = await capture_rate_report(
+        _spend_prisma(db),
+        provider="openai",
+        start_date=date(2026, 9, 19),
+        end_date=date(2026, 9, 20),
+        threshold=0.9,
+        http_get=costs_api,
+        use_stored_bill=True,
+    )
+
+    assert isinstance(report, CaptureRateReport)
+    assert [(day.date, day.provider_spend) for day in report.days] == [("2026-09-19", 50.0), ("2026-09-20", 100.0)]
+    assert costs_api.calls == []
+
+
+@pytest.mark.asyncio
+async def test_report_asks_the_provider_only_for_the_days_not_stored_yet(monkeypatch):
+    monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
+    db = _FakeSpendDb({}, bill={("openai", "2026-09-19"): 50.0})
+    costs_api = _FakeCostsApi(_page(_bucket("2026-09-20", 100.0), _bucket("2026-09-21", 30.0)))
+
+    report = await capture_rate_report(
+        _spend_prisma(db),
+        provider="openai",
+        start_date=date(2026, 9, 19),
+        end_date=date(2026, 9, 21),
+        threshold=0.9,
+        http_get=costs_api,
+        use_stored_bill=True,
+    )
+
+    assert isinstance(report, CaptureRateReport)
+    assert [day.provider_spend for day in report.days] == [50.0, 100.0, 30.0]
+    ((_, params, _),) = costs_api.calls
+    assert (params["start_time"], params["end_time"]) == (_utc_midnight("2026-09-20"), _utc_midnight("2026-09-22"))
+    assert db.bill == {("openai", "2026-09-19"): 50.0}
+
+
+@pytest.mark.asyncio
+async def test_report_ignores_the_stored_bill_unless_asked_to_use_it(monkeypatch):
+    monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
+    db = _FakeSpendDb({}, bill={("openai", "2026-09-20"): 50.0})
+
+    report = await capture_rate_report(
+        _spend_prisma(db),
+        provider="openai",
+        start_date=date(2026, 9, 20),
+        end_date=date(2026, 9, 20),
+        threshold=0.9,
+        http_get=_FakeCostsApi(_page(_bucket("2026-09-20", 100.0))),
+    )
+
+    assert isinstance(report, CaptureRateReport)
+    assert report.provider_spend == 100.0
 
 
 @pytest.mark.asyncio
