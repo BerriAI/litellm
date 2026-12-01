@@ -1,0 +1,5 @@
+tests/unit/proxy/_experimental/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_listing_refused_for_a_scope_notes_it_on_the_callers_grant[False-note0-False] PASSED [ 25%]
+tests/unit/proxy/_experimental/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_listing_refused_for_a_scope_notes_it_on_the_callers_grant[False-note0-True] PASSED [ 50%]
+tests/unit/proxy/_experimental/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_listing_refused_for_a_scope_notes_it_on_the_callers_grant[True-None-False] PASSED [ 75%]
+tests/unit/proxy/_experimental/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_listing_refused_for_a_scope_notes_it_on_the_callers_grant[True-None-True] PASSED [100%]
+====================== 4 passed, 1430 deselected in 3.58s ======================

@@ -1,0 +1,18 @@
+{
+ "page_text": "\ud83c\udf11 | v1.108.21 | AI Gateway | Docs | Blog | DE | Account |  | Allow http://localhost:62534 to use atlassian_mcp |  | Click Finish connecting to give http://localhost:62534 access to atlassian_mcp as you. |  | Finish connectingCancel | My client is on a remote or SSH machine",
+ "atlassian_request": {},
+ "hops": [
+  "302 GET <gateway>/_start",
+  "303 GET <gateway>/authorize/mcp-session",
+  "303 GET <gateway>/sso/key/generate",
+  "303 GET <gateway>/authorize/mcp-session",
+  "307 GET <gateway>/ui/connect",
+  "301 GET <gateway>/ui/connect/",
+  "200 GET <gateway>/ui/connect/",
+  "200 GET <gateway>/management/v1/users/me",
+  "200 HEAD <gateway>/ui/",
+  "200 GET <gateway>/authorize/flow",
+  "200 POST <gateway>/authorize/complete"
+ ]
+}
+cookie_names ['mcp_connect', 'token']

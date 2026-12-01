@@ -1,0 +1,2 @@
+query-engine ac9d7041ed77bcc8a8dbd2ab6616b39013829574
+mode clear needs_scopes now None scope_count 35 has_refresh False

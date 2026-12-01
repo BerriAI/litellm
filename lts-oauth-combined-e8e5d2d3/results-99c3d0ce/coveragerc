@@ -1,0 +1,4 @@
+[run]
+branch = True
+relative_files = True
+include = litellm/proxy/_experimental/mcp_server/db.py,litellm/proxy/_experimental/mcp_server/discoverable_endpoints.py,litellm/proxy/_experimental/mcp_server/gateway_dcr_flow.py,litellm/proxy/_experimental/mcp_server/mcp_server_manager.py,litellm/proxy/_experimental/mcp_server/oauth_utils.py

@@ -1,0 +1,9 @@
+Name                                                               Stmts   Miss Branch BrPart  Cover
+----------------------------------------------------------------------------------------------------
+litellm/proxy/_experimental/mcp_server/db.py                         928    336    342     49    60%
+litellm/proxy/_experimental/mcp_server/discoverable_endpoints.py    1221    119    418     38    88%
+litellm/proxy/_experimental/mcp_server/gateway_dcr_flow.py           862     41    310     20    94%
+litellm/proxy/_experimental/mcp_server/mcp_server_manager.py        2765    309    958    102    87%
+litellm/proxy/_experimental/mcp_server/oauth_utils.py                373     65    160     24    79%
+----------------------------------------------------------------------------------------------------
+TOTAL                                                               6149    870   2188    233    84%

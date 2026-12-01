@@ -1,0 +1,45 @@
+
+tests/unit/proxy/_experimental/mcp_server/test_mcp_server_manager.py:11668: Failed
+_ TestMCPToolsListAuthSurfacing.test_managed_listing_refused_for_a_scope_notes_it_on_the_callers_grant[True-None-False] _
+
+self = <tests.unit.proxy._experimental.mcp_server.test_mcp_server_manager.TestMCPToolsListAuthSurfacing object at 0x7840dbcc1580>
+credentials_prisma = namespace(db=namespace(litellm_mcpusercredentials=<tests.unit.proxy._experimental.mcp_server.conftest._UserCredentialsTable object at 0x7840d8aac260>))
+delegated = True, note = None, paginated = False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("paginated", [False, True])
+    @pytest.mark.parametrize(("delegated", "note"), [(False, ["read:tools"]), (True, None)])
+    async def test_managed_listing_refused_for_a_scope_notes_it_on_the_callers_grant(
+        self, credentials_prisma: SimpleNamespace, delegated: bool, note: list[str] | None, paginated: bool
+    ) -> None:
+        from mcp.types import PaginatedRequestParams
+    
+        from litellm.proxy._experimental.mcp_server import db
+        from litellm.proxy._experimental.mcp_server.exceptions import MCPUpstreamAuthError
+    
+        await db.store_user_oauth_credential(credentials_prisma, "alice", "managed-list", "vendor-token")
+        server: Final = MCPServer(
+            server_id="managed-list",
+            name="managed-list",
+            url="https://up.example.com/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="authorization_code",
+            delegate_auth_to_upstream=delegated,
+        )
+        challenge: Final = 'Bearer error="insufficient_scope", scope="read:tools"'
+        client: Final = AsyncMock()
+        client.list_tools_result = AsyncMock(side_effect=_upstream_status_error(403, challenge))
+        client.list_tools_page = AsyncMock(side_effect=_upstream_status_error(403, challenge))
+        manager: Final = MCPServerManager()
+        manager.create_mcp_client = AsyncMock(return_value=client)
+    
+>       with pytest.raises(MCPUpstreamAuthError) as exc_info:
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE <class 'litellm.proxy._experimental.mcp_server.exceptions.MCPUpstreamAuthError'>
+
+tests/unit/proxy/_experimental/mcp_server/test_mcp_server_manager.py:11668: Failed
+=========================== short test summary info ============================
+FAILED tests/unit/proxy/_experimental/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_listing_refused_for_a_scope_notes_it_on_the_callers_grant[False-note0-False]
+FAILED tests/unit/proxy/_experimental/mcp_server/test_mcp_server_manager.py::TestMCPToolsListAuthSurfacing::test_managed_listing_refused_for_a_scope_notes_it_on_the_callers_grant[True-None-False]
+2 failed, 2 passed, 1430 deselected in 3.45s

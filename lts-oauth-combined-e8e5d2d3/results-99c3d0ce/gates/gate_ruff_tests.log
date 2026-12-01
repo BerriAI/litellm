@@ -1,0 +1,4 @@
+### ruff_tests: ruff check --config ruff-tests.toml tests
+warning: Invalid `# noqa` directive on tests/unit/proxy/common_utils/test_user_api_key_cache.py:49: expected a comma-separated list of codes (e.g., `# noqa: F401, F841`).
+All checks passed!
+ruff_tests EXIT 0
