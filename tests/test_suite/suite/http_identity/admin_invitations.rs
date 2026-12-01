@@ -156,3 +156,88 @@ async fn withheld_creation_mounts_no_invite_route_and_sends_nothing() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn resend_answers_id_and_expiry_only_and_replaces_the_link() {
+    bounded(async {
+        let rig = AdminRig::new("admin_invitations_resend").await;
+        rig.bootstrap().await;
+        let created = body_json(
+            rig.key(Method::POST, "/admin/v1/invitations")
+                .json(&json!({
+                    "org_id": rig.base.org.to_string(), "team_id": rig.base.team.to_string(),
+                    "email": "again@example.test", "role": "member",
+                }))
+                .send(&rig.app)
+                .await,
+        )
+        .await;
+        let id = created["id"].as_str().unwrap().to_owned();
+        let first = rig.delivery.link_to("again@example.test");
+        let resent = rig
+            .key(Method::POST, &format!("/admin/v1/invitations/{id}/resend"))
+            .send(&rig.app)
+            .await;
+        assert_eq!(resent.status(), StatusCode::OK);
+        let text = String::from_utf8(body_bytes(resent).await).unwrap();
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["id"], json!(id));
+        assert!(body["expires_at"].is_string());
+        assert_eq!(body.as_object().unwrap().len(), 2, "no link, no address");
+        let second = rig.delivery.link_to("again@example.test");
+        assert_ne!(first.expose(), second.expose());
+        assert!(!text.contains(second.expose()));
+        let unknown = rig
+            .key(
+                Method::POST,
+                "/admin/v1/invitations/01J00000000000000000000000/resend",
+            )
+            .send(&rig.app)
+            .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn accept_without_a_verified_single_sign_on_session_is_404_invalid_token() {
+    bounded(async {
+        let rig = AdminRig::new("admin_invitations_accept").await;
+        rig.bootstrap().await;
+        rig.key(Method::POST, "/admin/v1/invitations")
+            .json(&json!({
+                "org_id": rig.base.org.to_string(), "team_id": rig.base.team.to_string(),
+                "email": "member@example.test", "role": "member",
+            }))
+            .send(&rig.app)
+            .await;
+        let link = rig.delivery.link_to("member@example.test");
+        let token = url::Url::parse(link.expose())
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "invite")
+            .unwrap()
+            .1
+            .into_owned();
+        rig.base
+            .user_with_password("member@example.test", PASSWORD)
+            .await;
+        let browser = rig.login("member@example.test", PASSWORD).await;
+        let refused = browser
+            .write(Method::POST, "/admin/v1/me/invitations/accept")
+            .json(&json!({"invitation_link": token}))
+            .send(&rig.app)
+            .await;
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+        assert_eq!(code(&body_json(refused).await), "invalid_token");
+        let by_key = rig
+            .key(Method::POST, "/admin/v1/me/invitations/accept")
+            .json(&json!({"invitation_link": token}))
+            .send(&rig.app)
+            .await;
+        assert_eq!(by_key.status(), StatusCode::FORBIDDEN);
+    })
+    .await;
+}

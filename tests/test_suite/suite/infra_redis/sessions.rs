@@ -50,6 +50,7 @@ fn record(user_id: UserId, provider: bool) -> SessionRecord {
         absolute_expires_at: ms(now + 3_600_000),
         csrf_sha256: rand::thread_rng().r#gen(),
         client_ip: "2001:db8::7".parse().unwrap(),
+        sso_verified_email: provider.then(|| "verified@example.test".to_owned()),
     }
 }
 
