@@ -7,16 +7,19 @@ use std::collections::BTreeSet;
 use litellm_domain::admin::VisibleScope;
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{MembershipId, OrgId, ProjectId, TeamId, UserId};
+use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey};
 use litellm_ports::tenancy::{
-    AuditEntry, MemberRow, OrgPatch, OrgRow, ProjectPatch, ProjectRow, TeamDetail, TeamJoinRepo,
-    TeamPatch, TeamRow, TenancyAdminRepo, TenancyError, TenancyReadRepo,
+    AuditEntry, BulkFailure, BulkMembersOutcome, BulkNewMember, MemberRow, OrgPatch, OrgRow,
+    ProjectPatch, ProjectRow, TeamDetail, TeamJoinRepo, TeamPatch, TeamRow, TenancyAdminRepo,
+    TenancyError, TenancyReadRepo,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::idempotency::{claim, finish};
 use crate::ids::{from_uuid, to_uuid};
 use crate::pools::PgPools;
-use crate::tenancy::{Audited, bump_org, persistence, record};
+use crate::tenancy::{Audited, bump_org, insert_membership, persistence, record};
 
 /// Tenancy updates through the admin pool.
 #[derive(Debug, Clone)]
@@ -57,6 +60,43 @@ pub(crate) fn stale_or_missing(exists: bool, version: u64) -> TenancyError {
 }
 
 impl TenancyAdminRepo for PgTenancyAdminRepo {
+    async fn add_members_bulk(
+        &self,
+        idem: &IdempotencyKey,
+        items: &[BulkNewMember],
+        reply: &serde_json::Value,
+    ) -> Result<BulkMembersOutcome, BulkFailure> {
+        let whole = |error| BulkFailure { index: 0, error };
+        let mut tx = self.pool.begin().await.map_err(|e| whole(persistence(e)))?;
+        match claim(&mut tx, idem)
+            .await
+            .map_err(|e| whole(persistence(e)))?
+        {
+            IdemOutcome::Fresh => {}
+            IdemOutcome::Mismatch => return Ok(BulkMembersOutcome::Mismatch),
+            IdemOutcome::Replay {
+                status,
+                body: Some(body),
+                ..
+            } if status != 0 => return Ok(BulkMembersOutcome::Replayed(body)),
+            IdemOutcome::Replay { .. } => {
+                return Err(whole(TenancyError::Persistence(
+                    "the idempotency record has no stored reply".to_owned(),
+                )));
+            }
+        }
+        for (index, item) in items.iter().enumerate() {
+            insert_membership(&mut tx, &item.audit, &item.membership, item.id)
+                .await
+                .map_err(|error| BulkFailure { index, error })?;
+        }
+        finish(&mut tx, idem, None, 201, Some(reply))
+            .await
+            .map_err(|e| whole(persistence(e)))?;
+        tx.commit().await.map_err(|e| whole(persistence(e)))?;
+        Ok(BulkMembersOutcome::Applied)
+    }
+
     async fn update_org(
         &self,
         audit: &AuditEntry,

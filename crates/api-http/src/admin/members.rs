@@ -7,7 +7,8 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::Response;
-use axum::routing::{get, patch};
+use axum::routing::{get, patch, post};
+use litellm_app::admin::tenancy::MEMBER_BULK_MAX;
 use litellm_app::admin::tenancy::TenancyFlows;
 use litellm_app::admin::types::{MemberRow, NewMembership};
 use litellm_domain::authz::Role;
@@ -17,7 +18,9 @@ use serde_json::{Value, json};
 
 use super::error::AdminError;
 use super::etag::with_etag;
-use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
+use super::extract::{
+    AdminAuthority, AdminCaller, Group, IdempotencyKey, IfMatch, Page, json_body,
+};
 use super::paging::{decode_cursor, encode_cursor, paged};
 use super::{created, ok, parsed, path_id, query_param, tenancy_error};
 use crate::session::PublicEdge;
@@ -40,6 +43,10 @@ where
         .route(
             "/admin/v1/teams/{id}/members",
             get(list_team::<Au, T>).post(add_team::<Au, T>),
+        )
+        .route(
+            "/admin/v1/teams/{id}/members/bulk",
+            post(bulk_add_team::<Au, T>),
         )
         .route(
             "/admin/v1/teams/{id}/members/{membership_id}",
@@ -181,6 +188,46 @@ async fn add_team<Au: AdminAuthority, T: TenancyFlows>(
         .await
         .map_err(tenancy_error)?;
     Ok(created(&json!({"id": id})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkBody {
+    members: Vec<AddBody>,
+}
+
+/// Adds up to 100 users to the team in one transaction (`Idempotency-Key` required): one member
+/// the caller may not add refuses the whole request and nothing is written.
+async fn bulk_add_team<Au: AdminAuthority, T: TenancyFlows>(
+    State(st): State<Group<Au, T>>,
+    caller: AdminCaller,
+    idem: IdempotencyKey,
+    Path(team): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let idem = idem.require()?;
+    let team: TeamId = path_id(&team)?;
+    let (parts, body) = req.into_parts();
+    let raw: Value = json_body(&parts.headers, body).await?;
+    let body: BulkBody = serde_json::from_value(raw.clone())
+        .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
+    if body.members.is_empty() || body.members.len() > MEMBER_BULK_MAX {
+        return Err(AdminError::bad_request(&format!(
+            "`members` holds 1 to {MEMBER_BULK_MAX} entries"
+        )));
+    }
+    let mut members = Vec::with_capacity(body.members.len());
+    for member in &body.members {
+        members.push((
+            parsed::<UserId>(&member.user_id, "user_id")?,
+            parsed::<Role>(&member.role, "role")?,
+        ));
+    }
+    let reply = st
+        .service
+        .add_team_members_bulk(&caller.actor, team, members, &idem, &raw)
+        .await?;
+    Ok(created(&reply))
 }
 
 #[derive(Deserialize)]
