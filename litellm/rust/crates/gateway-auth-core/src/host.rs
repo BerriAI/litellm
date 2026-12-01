@@ -1,20 +1,22 @@
 use std::{fmt::Debug, future::Future, time::Duration};
 
+use jiff::Timestamp;
 use litellm_config::LitellmRole;
 use serde_json::Value;
 
 use crate::{
     AgentIdentityFailure, Error, KeyHash, Token,
     authn::{
-        jwt::{KeyMappingRow, KeyMappingWrite, MappedKey},
-        key::{CachedTeam, Keyed},
+        jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedKey},
+        key::Keyed,
     },
+    body::Params,
     identity::{
         jwt::{
-            AliasRead, DelegatedTeam, FinishedJwt, IdentityRead, ManagedAgent, ModelAccess, Org,
-            RegisteredAgent, TeamRead, UserLookup, UserRead,
+            AliasRead, DelegatedTeam, IdentityRead, ManagedAgent, ModelAccess, Org,
+            RegisteredAgent, Team, TeamRead, UserLookup, UserRead,
         },
-        key::Owner,
+        key::{KeyTeam, Owner},
     },
 };
 
@@ -37,6 +39,13 @@ pub trait Rows: Row {
     type Agent: Row;
 }
 
+/// A host's row with when the host last refreshed it, if it recorded that.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refreshed<T> {
+    pub at: Option<Timestamp>,
+    pub row: T,
+}
+
 pub type KeyRow<H> = <<H as AuthHost>::Rows as Rows>::Key;
 pub type UserRow<H> = <<H as AuthHost>::Rows as Rows>::User;
 pub type TeamRow<H> = <<H as AuthHost>::Rows as Rows>::Team;
@@ -45,6 +54,12 @@ pub type ObjectPermissionRow<H> = <<H as AuthHost>::Rows as Rows>::ObjectPermiss
 pub type ProjectRow<H> = <<H as AuthHost>::Rows as Rows>::Project;
 pub type MembershipRow<H> = <<H as AuthHost>::Rows as Rows>::Membership;
 pub type OrgRow<H> = <<H as AuthHost>::Rows as Rows>::Org;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AffiliationRead {
+    Key,
+    Jwt,
+}
 pub type AgentRow<H> = <<H as AuthHost>::Rows as Rows>::Agent;
 
 /// Code the operator wrote, which only a host that embeds their Python can run.
@@ -60,6 +75,7 @@ pub trait OperatorHooks: Send + Sync {
 /// A method that a second host could only answer by re-implementing a rule is a decision, however
 /// it is named, and carries a TODO naming what has to reach Rust first.
 pub trait AuthHost: Send + Sync {
+    const READ_KEY_AFFILIATIONS: bool = true;
     type Rows: Rows;
 
     // Credential: whether the presented credential is genuine and which key or claims it stands for.
@@ -129,19 +145,39 @@ pub trait AuthHost: Send + Sync {
         token: &Token,
     ) -> impl Future<Output = Result<Option<Value>, Error>> + Send;
 
-    /// `user_api_key_cache.async_get_cache`
-    fn cached_json(&self, key: &str) -> impl Future<Output = Result<Option<Value>, Error>> + Send;
+    /// A JWKS, OIDC discovery or UserInfo document cached under `key`, or the marker beside one
+    /// that says when it went stale or that its URL was unreachable. These never share a cache
+    /// with the auth objects, which management endpoints evict.
+    fn cached_document(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<Option<Value>, Error>> + Send;
 
-    /// `user_api_key_cache.async_set_cache`
-    fn cache_json(
+    fn cache_document(
         &self,
         key: &str,
         value: &Value,
         ttl: Duration,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
-    /// `user_api_key_cache.async_delete_cache`
-    fn forget_json(&self, key: &str) -> impl Future<Output = Result<(), Error>> + Send;
+    /// What the auth cache holds for `claim`: the hash of the key it maps to, or a sentinel.
+    /// Management endpoints evict it under the key the host caches the claim by.
+    fn cached_key_mapping(
+        &self,
+        claim: MappedClaim<'_>,
+    ) -> impl Future<Output = Result<Option<Value>, Error>> + Send;
+
+    fn cache_key_mapping(
+        &self,
+        claim: MappedClaim<'_>,
+        value: &Value,
+        ttl: Duration,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    fn forget_key_mapping(
+        &self,
+        claim: MappedClaim<'_>,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 
     /// The operator's own code, or `None` on a host that cannot run it. Such a host hands a request
     /// planned as [`Plan::JwtWithOperatorCode`](crate::plan::Plan::JwtWithOperatorCode) to one
@@ -200,13 +236,13 @@ pub trait AuthHost: Send + Sync {
     fn cached_team(
         &self,
         team_id: &str,
-    ) -> impl Future<Output = Result<Option<CachedTeam<TeamRow<Self>>>, Error>> + Send;
+    ) -> impl Future<Output = Result<Option<Refreshed<TeamRow<Self>>>, Error>> + Send;
 
     /// `get_team_object`, `None` when it reports no team.
     fn key_team(
         &self,
         team_id: &str,
-    ) -> impl Future<Output = Result<Option<TeamRow<Self>>, Error>> + Send;
+    ) -> impl Future<Output = Result<Option<KeyTeam<TeamRow<Self>>>, Error>> + Send;
 
     /// `get_team_object`, with the team's facts and its pass-through grants beside the row.
     fn team(
@@ -227,16 +263,27 @@ pub trait AuthHost: Send + Sync {
         alias: &str,
     ) -> impl Future<Output = Result<AliasRead<TeamRow<Self>>, Error>> + Send;
 
+    /// Project the effective user's member from the team already read by this request.
+    fn bind_team_member(
+        &self,
+        team: Team<TeamRow<Self>>,
+        _user_id: &str,
+    ) -> impl Future<Output = Result<Team<TeamRow<Self>>, Error>> + Send {
+        std::future::ready(Ok(team))
+    }
+
     /// `get_team_membership`
     fn load_team_membership(
         &self,
         user_id: &str,
         team_id: &str,
+        read: AffiliationRead,
     ) -> impl Future<Output = Result<Option<MembershipRow<Self>>, Error>> + Send;
 
     fn org(
         &self,
         org_id: &str,
+        read: AffiliationRead,
     ) -> impl Future<Output = Result<Option<Org<OrgRow<Self>>>, Error>> + Send;
 
     fn org_by_alias(
@@ -366,6 +413,15 @@ pub trait AuthHost: Send + Sync {
         runs_inference_checks: bool,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
+    // TODO: decided by the host until the user per-model budget and its spend counter move to Rust
+    /// The per-model budget of the user a JWT acts as, in `team_id`, unless the request is free.
+    fn jwt_user_model_budget(
+        &self,
+        user: &UserRow<Self>,
+        user_id: &str,
+        team_id: Option<&str>,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
     // TODO: the host reads the global spend and skips the alert without one, until that is a read
     // of the spend and an alert the core asks for
     /// Sends the proxy budget alert with the proxy's global spend.
@@ -401,15 +457,6 @@ pub trait AuthHost: Send + Sync {
 
     // Finish: rows the host rebuilds from what the core decided.
 
-    // TODO: decided by the host until the user per-model budget moves to Rust and the project read
-    // uses `project`
-    /// Builds the request's token from the identity and its rows, then runs the JWT path's project
-    /// lookup and per-model user budget check on it, and returns the token.
-    fn finish_jwt(
-        &self,
-        finished: FinishedJwt<'_, Self::Rows>,
-    ) -> impl Future<Output = Result<KeyRow<Self>, Error>> + Send;
-
     // TODO: rebuilt by the host until the core returns the fresher team beside the key
     /// The key with the `team_*` values of a fresher cached team.
     fn with_team(
@@ -417,4 +464,10 @@ pub trait AuthHost: Send + Sync {
         key: &KeyRow<Self>,
         team: &TeamRow<Self>,
     ) -> impl Future<Output = Result<KeyRow<Self>, Error>> + Send;
+
+    // Request body: what the body check reads before it decides.
+
+    /// The values stored under a `litellm_credential_name`, `None` when no credential has that
+    /// name.
+    fn credential(&self, name: &str) -> impl Future<Output = Result<Option<Params>, Error>> + Send;
 }

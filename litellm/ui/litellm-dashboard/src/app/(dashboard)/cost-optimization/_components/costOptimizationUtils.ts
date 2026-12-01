@@ -2,6 +2,12 @@ import type { TFunction } from "i18next";
 import i18n from "@/i18n/i18n";
 import type { KeySpendActivityRow } from "@/components/UsagePage/dailyActivityApi";
 import { DailyData, SpendMetrics } from "@/components/UsagePage/types";
+import {
+  cacheHitRatio,
+  netCacheSavingsRate,
+  positiveCacheSavingsRate,
+  uncachedPromptTokens,
+} from "@/components/UsagePage/cacheMetrics";
 import { ToolSpendDailyEntry, ToolSpendEntry } from "@/components/networking";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
 
@@ -26,8 +32,8 @@ export const classificationRatePer1kTurns = (
 
 export const pct = (ratio: number): string => `${formatNumberWithCommas(ratio * 100, 1)}%`;
 
-export const shortDate = (iso: string): string =>
-  new Date(`${iso}T00:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+export const shortDate = (iso: string, language = i18n.language): string =>
+  new Date(`${iso}T00:00:00`).toLocaleDateString(language, { month: "short", day: "numeric" });
 
 export const compressionOf = (m: SpendMetrics): number => m.compression_savings_spend ?? 0;
 export const cachingOf = (m: SpendMetrics): number => m.prompt_caching_savings_spend ?? 0;
@@ -116,8 +122,7 @@ export const netSavingsPerCachedToken = (results: readonly DailyData[]): number 
     }),
     { cachedTokens: 0, realizedCachingSavings: 0 },
   );
-  const rate = totals.cachedTokens > 0 ? totals.realizedCachingSavings / totals.cachedTokens : null;
-  return rate != null && rate > 0 ? rate : null;
+  return positiveCacheSavingsRate(totals.cachedTokens, totals.realizedCachingSavings);
 };
 
 const toLeakageRow = (
@@ -132,14 +137,14 @@ const toLeakageRow = (
   rate: number | null,
   dimension: CacheLeakageDimension,
 ): CacheLeakageRow => {
-  const uncachedPromptTokens = Math.max(0, a.promptTokens - a.cacheReadTokens - a.cacheCreationTokens);
+  const uncachedTokens = uncachedPromptTokens(a.promptTokens, a.cacheReadTokens, a.cacheCreationTokens);
   return {
     id,
     label: dimension === "model" ? id : a.alias ?? `${id.slice(0, 8)}...`,
     sublabel: dimension === "model" ? null : a.teamId,
-    uncachedPromptTokens,
-    cacheHitRatio: a.promptTokens > 0 ? a.cacheReadTokens / a.promptTokens : 0,
-    potentialSavings: rate != null ? uncachedPromptTokens * rate : null,
+    uncachedPromptTokens: uncachedTokens,
+    cacheHitRatio: cacheHitRatio(a.promptTokens, a.cacheReadTokens),
+    potentialSavings: rate != null ? uncachedTokens * rate : null,
   };
 };
 
@@ -187,13 +192,8 @@ export const computeCacheLeakage = (
     }),
     { cachedTokens: 0, realizedCachingSavings: 0 },
   );
-  // prompt_caching_savings_spend is net of the cache-write premium, so the rate has to
-  // divide by every token that took the cache path -- a key that starts caching pays
-  // those write premiums too. Dividing by reads alone overstates it and, on write-heavy
-  // traffic where the net is negative, would flip the sign of a real loss into a saving
-  const netSavingsPerCachedToken = totals.cachedTokens > 0 ? totals.realizedCachingSavings / totals.cachedTokens : null;
-  // A non-positive rate prices no leakage: there is no saving to extrapolate from
-  const rate = netSavingsPerCachedToken != null && netSavingsPerCachedToken > 0 ? netSavingsPerCachedToken : null;
+  const netSavingsPerCachedToken = netCacheSavingsRate(totals.cachedTokens, totals.realizedCachingSavings);
+  const rate = positiveCacheSavingsRate(totals.cachedTokens, totals.realizedCachingSavings);
 
   const rows = sortAndLimit(
     [...byEntity.entries()].map(([id, a]) => toLeakageRow(id, a, rate, dimension)),
@@ -276,11 +276,11 @@ export const sumOverDays = (results: readonly DailyData[], of: (m: SpendMetrics)
  * total from the same driver list is what keeps a tile, a timeline and the
  * donut from quietly plotting different metrics for the same driver name.
  */
-export const savingsSeriesOf = (results: readonly DailyData[]): SavingsPoint[] =>
+export const savingsSeriesOf = (results: readonly DailyData[], language = i18n.language): SavingsPoint[] =>
   [...results]
     .sort((a, b) => a.date.localeCompare(b.date))
     .map((d) => ({
-      date: shortDate(d.date),
+      date: shortDate(d.date, language),
       ...(Object.fromEntries(SAVINGS_DRIVERS.map(({ name, of }) => [name, of(d.metrics)])) as Record<
         SavingsDriverName,
         number
@@ -319,9 +319,9 @@ export const withStartAnchor = (cumulative: readonly SavingsPoint[], startLabel:
     : [{ date: startLabel, Compression: 0, "Prompt caching": 0, "Auto-router": 0 }, ...cumulative];
 
 /** "Jul 16 – Jul 23", collapsing to a single date when the range is one day. */
-export const formatRangeLabel = (from: Date | undefined, to: Date | undefined): string => {
+export const formatRangeLabel = (from: Date | undefined, to: Date | undefined, language = i18n.language): string => {
   if (!from || !to) return "";
-  const short = (d: Date) => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  const short = (d: Date) => d.toLocaleDateString(language, { month: "short", day: "numeric" });
   const start = short(from);
   const end = short(to);
   return start === end ? start : `${start} – ${end}`;

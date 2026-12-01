@@ -4,7 +4,7 @@ use litellm_config::ClaimPath;
 
 use super::claims;
 use crate::{
-    AuthHost, Error, Rows, TeamDenial,
+    AffiliationRead, AuthHost, Error, Model, Rows, TeamDenial,
     authn::jwt::{Claims, JwtRequest, JwtSettings},
     authz::{TeamEligibility, Verdict as Eligibility},
     host::{MembershipRow, TeamRow},
@@ -103,7 +103,7 @@ pub struct HeaderTeam {
 
 /// What one of the token's teams contributes to `find_team_with_model_access`.
 enum Verdict<R> {
-    /// The team did not load.
+    /// The proxy has no such team, or could not hand it back.
     Unresolved,
     /// Loaded, but it neither qualifies nor explains a denial.
     NoAccess,
@@ -119,52 +119,54 @@ async fn check_team<H: AuthHost>(
     team_id: &str,
     model: Option<&str>,
     eligibility: &TeamEligibility<'_>,
-) -> Verdict<TeamRow<H>> {
-    let read = host.team(team_id, false).await.ok();
-    let Some(team) = read.and_then(TeamRead::found) else {
-        return Verdict::Unresolved;
+) -> Result<Verdict<TeamRow<H>>, Error> {
+    let Some(team) = host.team(team_id, false).await?.found() else {
+        return Ok(Verdict::Unresolved);
     };
     if team.models.is_none() {
-        return Verdict::NoAccess;
+        return Ok(Verdict::NoAccess);
     }
     let has_model = match model {
         None => true,
-        Some(model) => matches!(
-            host.team_model_access(&team.row, model).await,
-            Ok(ModelAccess::Allowed)
-        ),
+        Some(model) => match host.team_model_access(&team.row, model).await {
+            Err(Error::HostDeclined) => return Err(Error::HostDeclined),
+            answer => answer == Ok(ModelAccess::Allowed),
+        },
     };
-    match eligibility.verdict(&team.passthrough, has_model) {
+    Ok(match eligibility.verdict(&team.passthrough, has_model) {
         Eligibility::Selected => Verdict::Selected(team),
         Eligibility::Fallback => Verdict::Fallback(team),
         Eligibility::RouteDenied => Verdict::RouteDenied,
         Eligibility::PassthroughDenied(denied_route) => Verdict::PassthroughDenied(denied_route),
         Eligibility::NoAccess => Verdict::NoAccess,
-    }
+    })
 }
 
-/// `find_team_with_model_access`
+/// `find_team_with_model_access`. A team the host fails to read ends the selection as that host
+/// failure, so an unreachable database is never reported as a team without access. A model answer
+/// the host fails counts as no access, as Python reads one, and one it declines ends the
+/// selection, so no team is picked on an answer the host did not give.
 pub(crate) async fn select_team<H: AuthHost>(
     host: &H,
     team_ids: &BTreeSet<String>,
-    model: Option<&str>,
+    model: Model<'_>,
     eligibility: &TeamEligibility<'_>,
     settings: TeamSettings,
-) -> Result<Option<HostTeam<H>>, TeamDenial> {
-    let model = model.filter(|text| !text.is_empty());
+) -> Result<Option<HostTeam<H>>, Error> {
     let route = eligibility.route();
     if team_ids.is_empty() {
         if settings.enforce_team_based_model_access && !settings.fallback_to_db_teams {
-            return Err(TeamDenial::NoTeamsInToken);
+            return Err(TeamDenial::NoTeamsInToken.into());
         }
         return Ok(None);
     }
+    let model = model.read()?.filter(|text| !text.is_empty());
     let mut any_resolved = false;
     let mut fallback = None;
     let mut route_denied = None;
     let mut passthrough_denied = None;
     for team_id in team_ids {
-        let verdict = check_team(host, team_id, model, eligibility).await;
+        let verdict = check_team(host, team_id, model, eligibility).await?;
         any_resolved |= !matches!(verdict, Verdict::Unresolved);
         match verdict {
             Verdict::Selected(team) => return Ok(Some(team)),
@@ -181,7 +183,8 @@ pub(crate) async fn select_team<H: AuthHost>(
         return Err(TeamDenial::PassthroughRouteDenied {
             route: route.to_owned(),
             denied_route,
-        });
+        }
+        .into());
     }
     match model {
         Some(model) if any_resolved || !settings.team_claim_fallback => Err(match route_denied {
@@ -194,7 +197,8 @@ pub(crate) async fn select_team<H: AuthHost>(
                 model: model.to_owned(),
                 team_ids: team_ids.clone(),
             },
-        }),
+        }
+        .into()),
         _ => Ok(None),
     }
 }
@@ -315,18 +319,22 @@ pub async fn load_header_team<H: AuthHost>(
     }
 }
 
-/// `_attach_team_from_header_for_admin`: the header team to attach, if it loads.
+/// `_attach_team_from_header_for_admin`: the header team to attach, if it loads. A team the host
+/// declines to hand back ends the call, so the admin is never served without it.
 pub async fn admin_header_team<H: AuthHost>(
     host: &H,
     header_value: Option<&str>,
     runs_inference_checks: bool,
     upsert: bool,
-) -> Option<HostTeam<H>> {
-    let header_value = header_value.filter(|text| !text.is_empty())?;
+) -> Result<Option<HostTeam<H>>, Error> {
+    let Some(header_value) = header_value.filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
     if !runs_inference_checks {
-        return None;
+        return Ok(None);
     }
-    host.team(header_value, upsert).await.ok()?.found()
+    let read = host.team(header_value, upsert).await.map(TeamRead::found);
+    Error::absent_unless_declined(read)
 }
 
 /// The team with the user's membership in it, read when there is a user.
@@ -336,7 +344,10 @@ async fn join<H: AuthHost>(
     team: HostTeam<H>,
 ) -> Result<Joined<H::Rows>, Error> {
     let membership: Option<MembershipRow<H>> = match user_id.filter(|text| !text.is_empty()) {
-        Some(user_id) => host.load_team_membership(user_id, &team.team_id).await?,
+        Some(user_id) => {
+            host.load_team_membership(user_id, &team.team_id, AffiliationRead::Jwt)
+                .await?
+        }
         None => None,
     };
     Ok(Joined { team, membership })
@@ -363,12 +374,15 @@ pub(crate) async fn db_team_fallback<H: AuthHost>(
     host: &H,
     user_team_ids: &[String],
     user_id: Option<&str>,
-    model: Option<&str>,
+    model: Model<'_>,
     eligibility: &TeamEligibility<'_>,
     upsert: bool,
     settings: TeamSettings,
 ) -> Result<Option<Joined<H::Rows>>, Error> {
-    let model = model.filter(|text| !text.is_empty());
+    let model = match user_team_ids.is_empty() {
+        true => None,
+        false => model.read()?.filter(|text| !text.is_empty()),
+    };
     let mut any_resolved = false;
     let mut fallback = None;
     for team_id in user_team_ids {
@@ -583,25 +597,17 @@ mod tests {
     }
 
     /// `ROUTE` as an `auth: true` pass-through endpoint that forwards it unchanged.
-    fn enforced_route(forwarded: &[String]) -> PassthroughRequest<'_> {
-        PassthroughRequest {
-            route: ROUTE,
-            auth_enforced: true,
-            forwarded_routes: ForwardedRoutes(forwarded),
-            jwt_team_allowed_routes: None,
-        }
-    }
-
-    /// Team eligibility on `ROUTE`, which `team_allowed_routes` lists or not.
-    fn eligibility(
-        forwarded: &[String],
-        route_listed: bool,
-        route_allowed: bool,
-    ) -> TeamEligibility<'_> {
+    /// Team eligibility on `ROUTE`: an `auth: true` pass-through route, which every team may use
+    /// and its own grants gate, or a route `team_allowed_routes` does not list.
+    fn eligibility(forwarded: &[String], pass_through: bool) -> TeamEligibility<'_> {
         TeamEligibility {
-            route_listed,
-            route_allowed,
-            passthrough: enforced_route(forwarded),
+            route_allowed: pass_through,
+            passthrough: PassthroughRequest {
+                route: ROUTE,
+                auth_enforced: pass_through,
+                forwarded_routes: ForwardedRoutes(forwarded),
+                jwt_team_allowed_routes: None,
+            },
         }
     }
 
@@ -637,15 +643,15 @@ mod tests {
         host: &ScriptedHost,
         team_ids: &[&str],
         model: Option<&str>,
-        route_allowed: bool,
+        pass_through: bool,
         settings: TeamSettings,
-    ) -> Result<Option<String>, TeamDenial> {
+    ) -> Result<Option<String>, Error> {
         let forwarded = forwarded();
         select_team(
             host,
             &ids(team_ids),
-            model,
-            &eligibility(&forwarded, route_allowed, false),
+            Model::Named(model),
+            &eligibility(&forwarded, pass_through),
             settings,
         )
         .await
@@ -653,14 +659,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::enforced(true, false, Err(TeamDenial::NoTeamsInToken))]
+    #[case::enforced(true, false, Err(TeamDenial::NoTeamsInToken.into()))]
     #[case::db_fallback(true, true, Ok(None))]
     #[case::not_enforced(false, false, Ok(None))]
     #[tokio::test]
     async fn token_without_teams(
         #[case] enforce_team_based_model_access: bool,
         #[case] fallback_to_db_teams: bool,
-        #[case] expected: Result<Option<String>, TeamDenial>,
+        #[case] expected: Result<Option<String>, Error>,
     ) {
         let settings = TeamSettings {
             enforce_team_based_model_access,
@@ -672,6 +678,56 @@ mod tests {
             select(&host, &[], Some("gpt"), true, settings).await,
             expected
         );
+        assert!(host.calls().is_empty());
+    }
+
+    #[rstest]
+    #[case::claimed(&["a"], Err(Error::HostDeclined))]
+    #[case::none_claimed(&[], Ok(None))]
+    #[tokio::test]
+    async fn a_model_the_host_has_not_read_declines_only_a_token_that_claims_teams(
+        #[case] team_ids: &[&str],
+        #[case] expected: Result<Option<String>, Error>,
+    ) {
+        let host = ScriptedHost {
+            teams: HashMap::from([("a", granted("a"))]),
+            ..ScriptedHost::default()
+        };
+        let forwarded = forwarded();
+        let picked = select_team(
+            &host,
+            &ids(team_ids),
+            Model::Unread,
+            &eligibility(&forwarded, true),
+            TeamSettings::default(),
+        )
+        .await
+        .map(id);
+        assert_eq!(picked, expected);
+        assert!(host.calls().is_empty());
+    }
+
+    #[rstest]
+    #[case::listed(&["b"], Err(Error::HostDeclined))]
+    #[case::none_listed(&[], Ok(None))]
+    #[tokio::test]
+    async fn db_fallback_declines_a_model_the_host_has_not_read_only_with_teams_to_pick_from(
+        #[case] user_team_ids: &[&str],
+        #[case] expected: Result<Option<String>, Error>,
+    ) {
+        let (host, forwarded) = (db_host(), forwarded());
+        let picked = db_team_fallback(
+            &host,
+            &owned(user_team_ids),
+            None,
+            Model::Unread,
+            &eligibility(&forwarded, true),
+            false,
+            TeamSettings::default(),
+        )
+        .await
+        .map(joined_id);
+        assert_eq!(picked, expected);
         assert!(host.calls().is_empty());
     }
 
@@ -690,6 +746,26 @@ mod tests {
         assert_eq!(
             host.calls(),
             ["team a", "team b", "model b gpt", "team c", "model c gpt"]
+        );
+    }
+
+    #[rstest]
+    #[case::declined(Error::HostDeclined, Err(Error::HostDeclined))]
+    #[case::failed(Error::HostFailed, Ok(Some("a".to_owned())))]
+    #[tokio::test]
+    async fn only_a_declined_model_answer_ends_the_selection(
+        enforced: TeamSettings,
+        #[case] answer: Error,
+        #[case] expected: Result<Option<String>, Error>,
+    ) {
+        let host = ScriptedHost {
+            teams: HashMap::from([("a", granted("a"))]),
+            failing: HashMap::from([("team_model_access", answer)]),
+            ..ScriptedHost::default()
+        };
+        assert_eq!(
+            select(&host, &["a"], Some("gpt"), true, enforced).await,
+            expected
         );
     }
 
@@ -725,7 +801,8 @@ mod tests {
             Err(TeamDenial::PassthroughRouteDenied {
                 route: ROUTE.to_owned(),
                 denied_route: denied_route.map(str::to_owned),
-            })
+            }
+            .into())
         );
     }
 
@@ -743,27 +820,28 @@ mod tests {
                 team_id: "a".to_owned(),
                 model: "gpt".to_owned(),
                 route: ROUTE.to_owned(),
-            })
+            }
+            .into())
         );
     }
 
     #[rstest]
     #[case::resolved_team(
         found("a"), true,
-        Err(TeamDenial::NoModelAccess { model: "gpt".to_owned(), team_ids: ids(&["a"]) })
+        Err(TeamDenial::NoModelAccess { model: "gpt".to_owned(), team_ids: ids(&["a"]) }.into())
     )]
     #[case::unresolved_without_claim_fallback(
         Ok(TeamRead::Absent), false,
-        Err(TeamDenial::NoModelAccess { model: "gpt".to_owned(), team_ids: ids(&["a"]) })
+        Err(TeamDenial::NoModelAccess { model: "gpt".to_owned(), team_ids: ids(&["a"]) }.into())
     )]
     #[case::unresolved_with_claim_fallback(Ok(TeamRead::Absent), true, Ok(None))]
     #[case::unreadable_with_claim_fallback(Ok(TeamRead::Unreadable), true, Ok(None))]
-    #[case::lookup_failure_with_claim_fallback(Err(Error::HostFailed), true, Ok(None))]
+    #[case::host_failure_with_claim_fallback(Err(Error::HostFailed), true, Err(Error::HostFailed))]
     #[tokio::test]
     async fn no_team_has_the_model(
         #[case] team: Result<TeamRead<String>, Error>,
         #[case] team_claim_fallback: bool,
-        #[case] expected: Result<Option<String>, TeamDenial>,
+        #[case] expected: Result<Option<String>, Error>,
     ) {
         let host = ScriptedHost {
             teams: HashMap::from([("a", team)]),
@@ -1037,17 +1115,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case::llm_route(Some("a"), true, Some("a".to_owned()), &["team a upsert"])]
-    #[case::management_route(Some("a"), false, None, &[])]
-    #[case::no_header(None, true, None, &[])]
-    #[case::absent(Some("x"), true, None, &["team x upsert"])]
-    #[case::unreadable(Some("u"), true, None, &["team u upsert"])]
-    #[case::lookup_fails(Some("down"), true, None, &["team down upsert"])]
+    #[case::llm_route(Some("a"), true, Ok(Some("a".to_owned())), &["team a upsert"])]
+    #[case::management_route(Some("a"), false, Ok(None), &[])]
+    #[case::no_header(None, true, Ok(None), &[])]
+    #[case::absent(Some("x"), true, Ok(None), &["team x upsert"])]
+    #[case::unreadable(Some("u"), true, Ok(None), &["team u upsert"])]
+    #[case::lookup_fails(Some("down"), true, Ok(None), &["team down upsert"])]
+    #[case::declined(Some("held"), true, Err(Error::HostDeclined), &["team held upsert"])]
     #[tokio::test]
     async fn attaches_an_admin_header_team(
         #[case] header_value: Option<&str>,
         #[case] runs_inference_checks: bool,
-        #[case] expected: Option<String>,
+        #[case] expected: Result<Option<String>, Error>,
         #[case] calls: &[&str],
     ) {
         let host = ScriptedHost {
@@ -1055,11 +1134,14 @@ mod tests {
                 ("a", found("a")),
                 ("u", Ok(TeamRead::Unreadable)),
                 ("down", Err(Error::HostFailed)),
+                ("held", Err(Error::HostDeclined)),
             ]),
             ..ScriptedHost::default()
         };
         assert_eq!(
-            id(admin_header_team(&host, header_value, runs_inference_checks, true).await),
+            admin_header_team(&host, header_value, runs_inference_checks, true)
+                .await
+                .map(id),
             expected
         );
         assert_eq!(host.calls(), calls);
@@ -1161,8 +1243,8 @@ mod tests {
                 &host,
                 &owned(user_team_ids),
                 Some("u"),
-                model,
-                &eligibility(&forwarded, false, team_route_allowed),
+                Model::Named(model),
+                &eligibility(&forwarded, team_route_allowed),
                 false,
                 enforced
             )
@@ -1182,8 +1264,8 @@ mod tests {
                 &host,
                 &owned(&["b"]),
                 None,
-                Some("gpt"),
-                &eligibility(&forwarded, false, false),
+                Model::Named(Some("gpt")),
+                &eligibility(&forwarded, false),
                 true,
                 TeamSettings::default()
             )

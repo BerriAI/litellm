@@ -314,6 +314,9 @@ async def test_proxy_shutdown_without_a_database_drains_audit_callbacks_before_t
     monkeypatch.setattr(
         ps, "drain_post_call_redis_batches", AsyncMock(side_effect=lambda: calls.append("redis")), raising=False
     )
+    monkeypatch.setattr(
+        ps, "drain_rust_log_lines", AsyncMock(side_effect=lambda _timeout: calls.append("logs")), raising=False
+    )
 
     fake_jwt = MagicMock()
     fake_jwt.close = AsyncMock()
@@ -332,7 +335,7 @@ async def test_proxy_shutdown_without_a_database_drains_audit_callbacks_before_t
     track_audit_task(asyncio.create_task(_audit_callback_still_sending()))
     await asyncio.wait_for(proxy_shutdown_event(), timeout=2.0)
 
-    assert calls == ["audit", "redis"]
+    assert calls == ["audit", "redis", "logs"]
 
 
 @pytest.mark.asyncio
@@ -1489,3 +1492,20 @@ async def test_prometheus_fallback_stats_job_runs_when_the_lock_is_free_or_absen
     await jobs["prometheus_fallback_stats_job"]()
 
     assert send_fallback_stats.await_count == 2
+
+
+@pytest.mark.parametrize("database_url", ["", "   "])
+@pytest.mark.asyncio
+async def test_a_blank_database_url_boots_the_proxy_as_one_with_no_database(
+    monkeypatch: pytest.MonkeyPatch, database_url: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "database_url_configured", True)
+    clean_env: Final = {k: v for k, v in os.environ.items() if k not in ("DIRECT_URL", "WORKER_CONFIG")} | {
+        "DATABASE_URL": database_url,
+        "LITELLM_MASTER_KEY": "sk-blank-database-url-Zx8mPq4LrT7v",
+    }
+    with patch.dict(os.environ, clean_env, clear=True):
+        async with proxy_startup_event(app=None):
+            assert (proxy_server.prisma_client, proxy_server.database_url_configured) == (None, False)

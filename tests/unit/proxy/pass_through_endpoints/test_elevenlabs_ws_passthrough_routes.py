@@ -12,9 +12,9 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import litellm
-from litellm.caching.dual_cache import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import cache_key_object
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     _websocket_relay,
     elevenlabs_tts_multi_stream_input_websocket_route,
@@ -24,6 +24,7 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import WebsocketFramePolicy
 from litellm.proxy.utils import hash_token
 from litellm.types.passthrough_endpoints.pass_through_endpoints import ForwardedClientText, RefusedClientText
+from tests.unit.proxy._prisma import prisma_with_empty_config
 
 GET_CREDENTIALS: Final = (
     "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router.get_credentials"
@@ -375,8 +376,8 @@ def test_the_browser_subprotocol_carrying_the_litellm_key_is_echoed(monkeypatch:
     assert [call.custom_headers for call in relay.calls] == [PROVIDER_HEADERS]
 
 
-async def _cache_restricted_key(virtual_key: str, models: Sequence[str]) -> DualCache:
-    cache: Final = DualCache()
+async def _cache_restricted_key(virtual_key: str, models: Sequence[str]) -> UserApiKeyCache:
+    cache: Final = UserApiKeyCache()
     await cache_key_object(
         hashed_token=hash_token(virtual_key),
         user_api_key_obj=UserAPIKeyAuth(token=hash_token(virtual_key), models=list(models)),
@@ -426,7 +427,7 @@ def test_key_model_access_is_checked_against_the_model_sent_upstream(
         patch.multiple(  # test-quality-ok: the real key auth path reads these proxy_server globals and has no injection seam
             "litellm.proxy.proxy_server",
             master_key="sk-master",
-            prisma_client=MagicMock(),
+            prisma_client=prisma_with_empty_config(),
             user_api_key_cache=cache,
             llm_model_list=None,
             llm_router=None,

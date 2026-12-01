@@ -14,8 +14,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     limiter::{
-        Candidate, FailureFacts, IoUsage, ModelFacts, PolicyFacts, PostCallFailureFacts, PtuFacts,
-        SuccessFacts, TargetFacts,
+        Candidate, EMBEDDING_CALL_TYPES, FailureFacts, IoUsage, ModelFacts, PolicyFacts,
+        PostCallFailureFacts, PtuFacts, SuccessFacts, TargetFacts,
     },
     ptu::{Ceiling, Usage, settlement_tokens},
     settings::TokenRateLimitType,
@@ -113,6 +113,8 @@ pub struct LoggedCall {
     /// The callback's `combined_usage_object`.
     #[serde(default)]
     pub combined: LoggedObject,
+    #[serde(default)]
+    pub provider_billed: bool,
     /// Whether a non-streamed round ended before a nested call reused the request's slot, so the
     /// slot is now that call's to release.
     #[serde(default)]
@@ -177,6 +179,21 @@ fn text(value: Option<&Value>) -> Option<String> {
 /// `_get_total_tokens_from_usage`: the tokens a usage charges under the rate limit type, cache
 /// reads left out of input and total. Only litellm's `Usage` and plain dicts report them.
 pub fn charged_tokens(usage: Option<&UsageObject>, kind: TokenRateLimitType) -> i64 {
+    let (charged, cached) = counted_and_cached(usage, kind);
+    if cached > 0 {
+        charged.saturating_sub(cached).max(0)
+    } else {
+        charged
+    }
+}
+
+/// The cache-read prompt tokens `charged_tokens` leaves out of a usage's input or total.
+pub fn cached_tokens_left_out(usage: Option<&UsageObject>, kind: TokenRateLimitType) -> i64 {
+    let (charged, cached) = counted_and_cached(usage, kind);
+    cached.clamp(0, charged.max(0))
+}
+
+fn counted_and_cached(usage: Option<&UsageObject>, kind: TokenRateLimitType) -> (i64, i64) {
     let (members, cached) = match usage {
         Some(UsageObject::Chat { members }) => (members, count(members.get("cached_tokens"))),
         Some(UsageObject::Mapping { members, .. }) => {
@@ -186,17 +203,19 @@ pub fn charged_tokens(usage: Option<&UsageObject>, kind: TokenRateLimitType) -> 
             };
             (members, cached)
         }
-        _ => return 0,
+        _ => return (0, 0),
     };
-    let (charged, cached) = match kind {
+    match kind {
         TokenRateLimitType::Output => (count(members.get("completion_tokens")), 0),
         TokenRateLimitType::Input => (count(members.get("prompt_tokens")), cached),
         TokenRateLimitType::Total => (count(members.get("total_tokens")), cached),
-    };
-    if cached > 0 {
-        charged.saturating_sub(cached).max(0)
-    } else {
-        charged
+    }
+}
+
+fn reported_tokens(usage: Option<&UsageObject>, kind: TokenRateLimitType) -> i64 {
+    match charged_tokens(usage, kind) {
+        0 => aggregate_only(usage),
+        charged => charged,
     }
 }
 
@@ -232,6 +251,8 @@ pub fn aggregate_only(usage: Option<&UsageObject>) -> i64 {
 
 /// `resolve_reconciled_usage` of a usage object: its prompt, completion and cache-read counts,
 /// cache reads still inside the prompt, or None when it reports neither prompt nor completion.
+/// A dict in Anthropic's own shape reports `input_tokens` without its cache reads and cache
+/// writes, so its prompt is the sum of the three.
 pub fn reconciled(usage: Option<&UsageObject>) -> Option<Usage> {
     let (prompt_tokens, completion_tokens, cached_tokens) = match usage? {
         UsageObject::Chat { members } => (
@@ -252,17 +273,33 @@ pub fn reconciled(usage: Option<&UsageObject>) -> Option<Usage> {
                 Some(Value::Object(details)) => details.get("cached_tokens"),
                 _ => None,
             };
-            (
-                count(either(
-                    members.get("prompt_tokens"),
-                    members.get("input_tokens"),
-                )),
-                count(either(
-                    members.get("completion_tokens"),
-                    members.get("output_tokens"),
-                )),
-                count(either(detailed, members.get("cache_read_input_tokens"))),
-            )
+            let completion_tokens = count(either(
+                members.get("completion_tokens"),
+                members.get("output_tokens"),
+            ));
+            let cache_reads = count(members.get("cache_read_input_tokens"));
+            let cache_writes = count(members.get("cache_creation_input_tokens"));
+            let anthropic_shaped = !truthy(members.get("prompt_tokens"))
+                && detailed.is_none()
+                && (cache_reads != 0 || cache_writes != 0);
+            if anthropic_shaped {
+                (
+                    count(members.get("input_tokens"))
+                        .saturating_add(cache_writes)
+                        .saturating_add(cache_reads),
+                    completion_tokens,
+                    cache_reads,
+                )
+            } else {
+                (
+                    count(either(
+                        members.get("prompt_tokens"),
+                        members.get("input_tokens"),
+                    )),
+                    completion_tokens,
+                    count(either(detailed, members.get("cache_read_input_tokens"))),
+                )
+            }
         }
         UsageObject::Other => return None,
     };
@@ -359,6 +396,12 @@ impl LoggedCall {
         }
     }
 
+    fn embedding(&self) -> bool {
+        self.call_type
+            .as_deref()
+            .is_some_and(|call_type| EMBEDDING_CALL_TYPES.contains(&call_type))
+    }
+
     fn socket(&self) -> bool {
         self.call_type.as_deref() == Some(RESPONSES_WEBSOCKET_CALL_TYPE)
     }
@@ -373,6 +416,8 @@ impl LoggedCall {
         let metadata = &self.metadata;
         let member = |name: &str| text(metadata.get(name));
         TargetFacts {
+            app_id: member("user_api_key_app_id"),
+            app_group_id: member("user_api_key_app_group_id"),
             user_api_key_hash: member("user_api_key_hash"),
             user_api_key_user_id: member("user_api_key_user_id"),
             user_api_key_team_id: member("user_api_key_team_id"),
@@ -402,30 +447,42 @@ impl LoggedCall {
 
     /// `recovered_partial_usage_tokens`: the usage a failed stream recovered before it broke,
     /// charged under the rate limit type, and its reconciled split.
-    pub fn recovered(&self, kind: TokenRateLimitType) -> (i64, Option<Usage>) {
+    pub fn recovered(&self, kind: TokenRateLimitType) -> (i64, i64, Option<Usage>) {
         match self.combined_usage() {
             Some(usage @ UsageObject::Chat { members })
-                if count(members.get("completion_tokens")) > 0 =>
+                if self.provider_billed || count(members.get("completion_tokens")) > 0 =>
             {
-                (charged_tokens(Some(usage), kind), reconciled(Some(usage)))
+                (
+                    charged_tokens(Some(usage), kind),
+                    cached_tokens_left_out(Some(usage), kind),
+                    reconciled(Some(usage)),
+                )
             }
-            _ => (0, None),
+            _ => (0, 0, None),
         }
     }
 
+    pub fn billed_with_usage(&self) -> bool {
+        self.provider_billed
+            && reconciled(self.combined_usage())
+                .is_some_and(|usage| usage.prompt_tokens > 0 || usage.completion_tokens > 0)
+    }
+
     pub fn failure_facts(&self, kind: TokenRateLimitType) -> FailureFacts {
-        let (tpm_actual, partial_usage) = self.recovered(kind);
+        let (tpm_actual, cached_tokens_left_out, partial_usage) = self.recovered(kind);
         FailureFacts {
             call_id: self.call_id.clone(),
             tpm_actual,
+            cached_tokens_left_out,
             partial_usage,
         }
     }
 
     pub fn post_call_failure_facts(&self, kind: TokenRateLimitType) -> PostCallFailureFacts {
-        let (tpm_actual, partial_usage) = self.recovered(kind);
+        let (tpm_actual, cached_tokens_left_out, partial_usage) = self.recovered(kind);
         PostCallFailureFacts {
             tpm_actual,
+            cached_tokens_left_out,
             partial_usage,
         }
     }
@@ -438,10 +495,15 @@ impl LoggedCall {
         keep_slot: bool,
     ) -> SuccessFacts {
         let usage = self.success_usage();
-        let total_tokens = match charged_tokens(usage, kind) {
-            0 => aggregate_only(usage),
-            charged => charged,
+        let total_tokens = match reported_tokens(usage, kind) {
+            0 if self.embedding() && kind == TokenRateLimitType::Total => {
+                reported_tokens(usage, TokenRateLimitType::Input)
+            }
+            tokens => tokens,
         };
+        let embedding_reported_no_tokens = self.embedding()
+            && reported_tokens(usage, TokenRateLimitType::Total) == 0
+            && reported_tokens(usage, TokenRateLimitType::Input) == 0;
         let settled = match usage {
             Some(usage) => reconciled(source(usage)),
             None => self.response.reconciled(),
@@ -482,6 +544,10 @@ impl LoggedCall {
             call_id: self.call_id.clone(),
             exempt: self.exempt(),
             total_tokens,
+            cached_tokens_left_out: cached_tokens_left_out(usage, kind),
+            settles_at_reservation: embedding_reported_no_tokens
+                && kind != TokenRateLimitType::Output,
+            embedding_reported_no_tokens,
             team_label: self.team_label(),
             targets,
             served_model: resolved.served_model.clone(),
@@ -535,6 +601,29 @@ mod tests {
         assert_eq!(charged_tokens(Some(&usage), kind), expected);
     }
 
+    #[rstest]
+    #[case::output_reads_no_cache(TokenRateLimitType::Output, 0)]
+    #[case::input(TokenRateLimitType::Input, 30)]
+    #[case::total(TokenRateLimitType::Total, 30)]
+    fn the_cached_tokens_left_out_are_what_charging_subtracts(
+        #[case] kind: TokenRateLimitType,
+        #[case] expected: i64,
+    ) {
+        let usage = chat(json!({
+            "prompt_tokens": 50, "completion_tokens": 50, "total_tokens": 100, "cached_tokens": 30,
+        }));
+        assert_eq!(cached_tokens_left_out(Some(&usage), kind), expected);
+    }
+
+    #[rstest]
+    fn cache_reads_above_the_prompt_leave_out_only_the_prompt() {
+        let usage = chat(json!({"prompt_tokens": 10, "cached_tokens": 30}));
+        assert_eq!(
+            cached_tokens_left_out(Some(&usage), TokenRateLimitType::Input),
+            10
+        );
+    }
+
     #[test]
     fn a_responses_usage_charges_only_through_its_aggregate() {
         let split = UsageObject::Responses {
@@ -573,6 +662,48 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::anthropic_shape_adds_cache_writes_and_reads_to_the_prompt(
+        json!({
+            "input_tokens": 40, "output_tokens": 25,
+            "cache_creation_input_tokens": 60, "cache_read_input_tokens": 900,
+        }),
+        (1000, 25, 900, 100)
+    )]
+    #[case::anthropic_shape_with_cache_writes_only(
+        json!({"input_tokens": 40, "output_tokens": 25, "cache_creation_input_tokens": 60}),
+        (100, 25, 0, 100)
+    )]
+    #[case::prompt_tokens_already_hold_the_cache_reads(
+        json!({"prompt_tokens": 100, "completion_tokens": 25, "cache_read_input_tokens": 30}),
+        (100, 25, 30, 70)
+    )]
+    #[case::input_tokens_details_already_hold_the_cache_reads(
+        json!({
+            "input_tokens": 100, "output_tokens": 25,
+            "input_tokens_details": {"cached_tokens": 30}, "cache_creation_input_tokens": 60,
+        }),
+        (100, 25, 30, 70)
+    )]
+    fn a_plain_dict_reconciles_its_billable_input(
+        #[case] usage: Value,
+        #[case] expected: (i64, i64, i64, i64),
+    ) {
+        let resolved = reconciled(Some(&UsageObject::Mapping {
+            members: members(usage),
+            nested: None,
+        }));
+        assert_eq!(
+            resolved.map(|usage| (
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.cached_tokens,
+                usage.billable_input_tokens(),
+            )),
+            Some(expected)
+        );
+    }
+
     #[test]
     fn a_rerank_reconciles_its_billed_units() {
         let response = LoggedObject::Rerank {
@@ -598,14 +729,43 @@ mod tests {
             },
             ..LoggedCall::default()
         };
-        assert_eq!(partial(0).recovered(TokenRateLimitType::Total), (0, None));
+        assert_eq!(
+            partial(0).recovered(TokenRateLimitType::Total),
+            (0, 0, None)
+        );
         assert_eq!(
             partial(5).recovered(TokenRateLimitType::Total),
             (
                 15,
+                0,
                 Some(Usage {
                     prompt_tokens: 10,
                     completion_tokens: 5,
+                    cached_tokens: 0,
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn a_failure_the_provider_billed_settles_at_its_usage_without_output() {
+        let call = LoggedCall {
+            combined: LoggedObject::Usage {
+                usage: chat(
+                    json!({"prompt_tokens": 777, "completion_tokens": 0, "total_tokens": 777}),
+                ),
+            },
+            provider_billed: true,
+            ..LoggedCall::default()
+        };
+        assert_eq!(
+            call.recovered(TokenRateLimitType::Total),
+            (
+                777,
+                0,
+                Some(Usage {
+                    prompt_tokens: 777,
+                    completion_tokens: 0,
                     cached_tokens: 0,
                 })
             )

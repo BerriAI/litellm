@@ -18,6 +18,8 @@ pub struct KeySettings {
     pub master_key: Option<MasterKey>,
     /// [`HostFacts::has_db`](crate::HostFacts::has_db)
     pub has_db: bool,
+    /// [`HostFacts::db_configured`](crate::HostFacts::db_configured)
+    pub db_configured: bool,
     /// [`general_settings.allow_user_auth`](litellm_config::GeneralSettings::allow_user_auth)
     pub allow_user_auth: bool,
     /// [`HostFacts::ui_login`](crate::HostFacts::ui_login)
@@ -45,11 +47,15 @@ pub struct KeyRequest<'a> {
 
 /// What the key path authenticates.
 #[derive(Debug)]
-pub enum Credential<'a, K> {
+pub enum KeySource<'a, K> {
     /// The token the request presented, if it presented one.
     Presented(Option<&'a Token>),
-    /// A key the caller already read, which a JWT mapped to that key authenticates as.
-    Resolved(Keyed<K>),
+    /// A key the caller already read, which a JWT mapped to that key authenticates as. The end user
+    /// that JWT names wins over the request's.
+    Resolved {
+        key: Box<Keyed<K>>,
+        end_user_id: Option<&'a str>,
+    },
 }
 
 /// The key fields the core decides on.
@@ -62,9 +68,8 @@ pub struct KeyRecord {
     pub user_id: Option<String>,
     pub team_id: Option<String>,
     pub team_object_permission_id: Option<String>,
+    pub org_id: Option<String>,
     pub project_id: Option<String>,
-    /// The end user the key itself names, which wins over the request's.
-    pub end_user_id: Option<String>,
     pub last_refreshed_at: Option<Timestamp>,
 }
 
@@ -73,12 +78,6 @@ pub struct KeyRecord {
 pub struct Keyed<K> {
     pub record: KeyRecord,
     pub row: K,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct CachedTeam<T> {
-    pub refreshed_at: Option<Timestamp>,
-    pub row: T,
 }
 
 /// What the credential proved, before anything is read about who holds it.
@@ -121,9 +120,12 @@ pub(crate) async fn verify<H: AuthHost>(
         Named::Resolved {
             hash,
             key,
+            end_user_id,
             master_key,
         } => {
-            let found = lookup::resolved(host, hash, *key, request.end_user_id, settings).await?;
+            let requested = request.end_user_id;
+            let found =
+                lookup::resolved(host, hash, *key, end_user_id, requested, settings).await?;
             (None, master_key, found)
         }
     };
@@ -155,7 +157,7 @@ pub(crate) async fn verify<H: AuthHost>(
         lookup::Gate::Held(key) => (key, shown),
         lookup::Gate::Unread => match host.db_key(&hash, &end_user).await? {
             Some(key) => (key, Shown::Stored(&hash)),
-            None => return Err(Refused::new(crate::KeyDenial::NotFound, None)),
+            None => return Err(Refused::new(crate::KeyDenial::NotFound { hash }, None)),
         },
     };
     expiry::usable(&key.record, request.now, shown, settings)
