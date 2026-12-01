@@ -63,7 +63,7 @@ use litellm_domain::money::Money;
 use litellm_domain::ratelimit::{InputTokens, RetryAfter, reserved_tokens};
 use litellm_domain::resource::ResourceRef;
 use litellm_ports::alerting::SettlementObserver;
-use litellm_ports::async_jobs::NewAsyncJob;
+use litellm_ports::async_jobs::{NewAsyncJob, StreamedRun};
 use litellm_ports::billing::{
     AdmissionBatch, AdmitEffect, AdmitEffectResult, AdmitError, Admitted, AdmittedOp, BillingError,
     BillingRepo, Dispatched, EffectError, Lease, OperationKey, OperationSpec, SettleEffect,
@@ -1651,6 +1651,55 @@ where
         }
         self.abandon(t).await;
         Err(AdmissionFailure::from(error))
+    }
+
+    /// The hand-off of a streamed run that stopped for the client's input (§8.18.6.8 item 6): the
+    /// dispatched operation of `key` becomes `async_pending` with the run as a job in `awaiting_input`,
+    /// in one ledger transaction, and only then are the token reservation settled to `actual_tokens`
+    /// and the permits released. Like [`AdmissionService::accept_async`], a confirmation PostgreSQL
+    /// did not give is asked for again (the hand-off is idempotent); when it never comes the ticket
+    /// is given up and recovery makes the operation uncertain.
+    pub async fn accept_stopped_run(
+        &self,
+        t: Ticket,
+        key: &OperationKey,
+        run: StreamedRun,
+        abandon_at: jiff::Timestamp,
+        observed_usage: Option<serde_json::Value>,
+        actual_tokens: u64,
+    ) -> Result<ManagedId, AdmissionFailure> {
+        let (Some(op), Some(lease)) = (t.operation(key), t.lease()) else {
+            self.abandon(t).await;
+            return Err(AdmissionFailure::InvalidPlan(
+                "a stopped run is handed over for a dispatched operation".to_owned(),
+            ));
+        };
+        let mut last = None;
+        for attempt in 0..ACCEPT_ATTEMPTS {
+            match self
+                .repo
+                .accept_stopped_run(op, run.clone(), abandon_at, observed_usage.clone(), lease)
+                .await
+            {
+                Ok(id) => {
+                    self.finish_settled(t, actual_tokens).await;
+                    return Ok(id);
+                }
+                Err(error @ (BillingError::Persistence(_) | BillingError::Conflict)) => {
+                    tracing::warn!(event = "stopped_run_accept_retryable", attempt, %error);
+                    last = Some(error);
+                    tokio::time::sleep(ACCEPT_BACKOFF * (attempt + 1)).await;
+                }
+                Err(error) => {
+                    last = Some(error);
+                    break;
+                }
+            }
+        }
+        self.abandon(t).await;
+        Err(AdmissionFailure::from(
+            last.unwrap_or(BillingError::Conflict),
+        ))
     }
 
     /// Steps 8 + 10: settles `items`, and cancels every admitted operation neither dispatched

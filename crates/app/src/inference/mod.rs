@@ -2,6 +2,7 @@
 //! non-streaming call from authentication to the settled response, over the services of
 //! [`PipelineServices`]. The endpoint families differ only in their [`CallEndpoint`].
 
+mod assistants_runs;
 mod attached;
 mod attempt;
 pub mod audio;
@@ -29,8 +30,8 @@ pub mod ocr;
 mod pipeline;
 pub mod prompt;
 pub mod rerank;
-pub mod search;
 mod responses;
+pub mod search;
 mod services;
 mod settle;
 mod stream;
@@ -46,7 +47,9 @@ use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::billing::PartialEvidence;
 use litellm_domain::controls::MockControls;
+use litellm_domain::cost::bound::Unboundable;
 use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::money::Money;
 use litellm_domain::router::UpstreamErrorClass;
@@ -56,8 +59,10 @@ use litellm_domain::router::policy::DeploymentParams;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::event::TraceRef;
 use litellm_ports::billing::{AdmitEffect, SettleEffect};
+use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
-    Call, CallResult, Capabilities, ClientHeaders, FrozenBody, Protocol, ProviderPorts,
+    Call, CallResult, Capabilities, ClientHeaders, FrozenBody, FrozenRequest, Protocol,
+    ProviderPorts,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -66,10 +71,13 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::{Credentials, Principal, RequestContext};
 use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
 use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport};
+use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::guardrails::resolver::AppliedPolicy;
 use crate::identity::api_auth::ApiAuthentication;
+use crate::resources::ResourceRefSet;
 
+pub use assistants_runs::{AssistantsRunCreate, DONE_FRAME, RunMeta, RunShown, RunStart};
 pub use attached::{
     AttachedCall, AttachedDraft, AttachedError, AttachedItem, AttachedPlan, AttachedReject,
     AttachedRun, AttachedRuntime, NoAttached, Phase, PricedAs, expand,
@@ -87,10 +95,10 @@ pub use fanout::{BatchLinePort, FrozenLine, LineEnd, LineFacts, LineOp, LineResu
 pub use gemini_native::GenerateContentEndpoint;
 pub use images::{ImageEditEndpoint, ImageGenerationEndpoint, ImageVariationEndpoint};
 pub use interactions::InteractionsEndpoint;
+pub use litellm_ports::media::FetchScope;
 pub use media::MediaUploads;
 pub use messages::MessagesEndpoint;
 pub use moderations::ModerationsEndpoint;
-pub use litellm_ports::media::FetchScope;
 pub use ocr::{OcrDocuments, OcrEndpoint};
 pub use pipeline::{CallPipeline, InternalCall};
 pub use prompt::{ExpandedPrompt, NoPrompts, PromptExpander};
@@ -104,8 +112,8 @@ pub use services::{
     PlatformCapabilities, Tokenizers, within_lookup_timeout,
 };
 pub use stream::{
-    ClientStream, Committer, Release, StreamOutcome, inject_include_usage,
-    post_commit_error_frames, strip_usage_chunk,
+    ClientStream, Committer, InputStop, ParkedRun, Parking, Release, StreamOutcome,
+    inject_include_usage, post_commit_error_frames, strip_usage_chunk,
 };
 
 pub(crate) use interactions::reject_foreign_pointers as reject_interaction_pointers;
@@ -129,6 +137,9 @@ pub struct InferenceConfig {
     pub embeddings_max_inputs: u32,
     /// How many parts of one fanned-out call run at once.
     pub part_concurrency: std::num::NonZeroUsize,
+    /// How many chunks of a streamed part that runs ahead of the one the client is reading are held
+    /// before the stream ends with an error.
+    pub part_buffer: std::num::NonZeroUsize,
     /// How many times a ledger write that PostgreSQL did not confirm is retried (§4.2 step 8).
     pub settle_retries: u32,
 }
@@ -145,6 +156,20 @@ pub fn pre_dispatch_bound(
     admission_statement_timeout: std::time::Duration,
 ) -> std::time::Duration {
     cache_lookup_timeout.saturating_add(admission_statement_timeout.saturating_mul(2))
+}
+
+/// A merge that cannot go on (a part ran too far ahead, a part is unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartMergeFailed;
+
+/// Merges the chunks of the streams of a call's parts, in part order.
+pub trait PartMerge<C>: Send {
+    /// A chunk of `part` arrived: the chunks to send now. `Err` when the merge cannot go on.
+    fn push(&mut self, part: u32, chunk: C) -> Result<Vec<C>, PartMergeFailed>;
+    /// The stream of `part` ended: the chunks that are now due.
+    fn end(&mut self, part: u32) -> Result<Vec<C>, PartMergeFailed>;
+    /// Every part has ended: the closing chunk, when there is one.
+    fn finish(&mut self) -> Option<C>;
 }
 
 /// The wire shapes and accessors of one endpoint family (chat, completions, messages).
@@ -166,6 +191,9 @@ pub trait CallEndpoint: Send + Sync + 'static {
     /// Whether a cut stream is measured in the endpoint's own units instead of tokens of
     /// generated text.
     const UNIT_BILLED: bool = false;
+    /// Whether the call is tried once only: no retry, fallback, hedge or continuation, because what
+    /// the upstream starts is paid for and a second try would start it again (an assistants run).
+    const SINGLE_ATTEMPT: bool = false;
 
     /// Whether a completed call's usage is settled at the admission upper bound instead of what
     /// the adapter returned.
@@ -176,6 +204,45 @@ pub trait CallEndpoint: Send + Sync + 'static {
     /// `usage` settled at `bound`, the upper bound recomputed for the attempt.
     fn at_bound(usage: Usage, _: &UpperBound) -> Usage {
         usage
+    }
+
+    /// The request as an attempt on `deployment` sends it: the gateway ids of the managed resources
+    /// it names replaced by the ids that deployment holds them under. A request that names none
+    /// goes as it is.
+    fn bind_resources(
+        req: &Self::Req,
+        _resources: &ResourceRefSet,
+        _deployment: DeploymentId,
+    ) -> Result<Self::Req, AppError> {
+        Ok(req.clone())
+    }
+
+    /// The upper bound of one call to `row` for an endpoint whose bound is not an adapter's: the
+    /// frozen request is read by the endpoint itself. `None` leaves the bound to the adapter.
+    fn own_bound(
+        _snapshot: &Snapshot,
+        _frozen: &FrozenRequest,
+        _row: &DeploymentRow,
+        _price: PriceVersion,
+        _now: jiff::Timestamp,
+    ) -> Option<Result<UpperBound, Unboundable>> {
+        None
+    }
+
+    /// Whether a chunk says the upstream stopped to wait for the client's input, so that the stream
+    /// ending after it hands its operation over instead of settling (§8.18.6.8 item 6).
+    fn input_stop(_chunk: &Self::Chunk) -> Option<InputStop> {
+        None
+    }
+
+    /// The job row and the deadline a stream that stopped for input hands its operation over with;
+    /// `None` for an endpoint whose streams do not stop.
+    fn parked<'a, A: ApiAuthentication + 'static>(
+        _svc: &'a PipelineServices<A>,
+        _meta: &'a PreparedMeta,
+        _parking: &'a Parking<'a>,
+    ) -> BoxFuture<'a, Result<Option<ParkedRun>, AppError>> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     fn model(req: &Self::Req) -> &str;
@@ -332,6 +399,18 @@ pub trait CallEndpoint: Send + Sync + 'static {
 
     /// The most inputs of a request one call to a deployment takes.
     fn capacity(_caps: &Capabilities, _params: &DeploymentParams) -> Option<NonZeroU32> {
+        None
+    }
+
+    /// The merge of the streams of the parts of one call into the one stream the client reads;
+    /// `None` for an endpoint whose parts cannot be streamed.
+    fn part_merge(_parts: u32, _n: u32, _bound: usize) -> Option<Box<dyn PartMerge<Self::Chunk>>> {
+        None
+    }
+
+    /// The most inputs one call takes on a deployment that serves the endpoint only through a
+    /// bridge; `None` for an endpoint that does not divide over a bridge.
+    fn bridged_capacity() -> Option<NonZeroU32> {
         None
     }
 
