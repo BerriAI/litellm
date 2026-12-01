@@ -141,6 +141,8 @@ pub struct Edge {
     pub realtime: RealtimeEdge,
     /// Where a chat request for `a2a/<agent>` goes; `None` serves no agent on this route.
     pub agents: Option<Arc<dyn AgentChatEntry>>,
+    /// The request log (design §8.26): when set, every request gets a context and one record.
+    pub request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
 }
 
 pub(crate) struct Http<A: ApiAuthentication> {
@@ -299,8 +301,12 @@ pub fn router<A: ApiAuthentication + 'static>(
             crate::skills_local::intercept::<A>,
         ))
         .layer(axum::middleware::from_fn_with_state(
-            http,
+            Arc::clone(&http),
             crate::passthrough::intercept::<A>,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            http,
+            crate::request_log_mw::log::<A>,
         ))
 }
 
@@ -548,7 +554,11 @@ fn answer((status, headers, body): (StatusCode, HeaderMap, Bytes)) -> Response {
 }
 
 pub(crate) fn fail(error: &AppError, protocol: ErrorProtocol) -> Response {
-    answer(render(error, protocol))
+    let mut response = answer(render(error, protocol));
+    response
+        .extensions_mut()
+        .insert(crate::request_log_mw::LoggedError::of(error));
+    response
 }
 
 enum BodyError {
@@ -765,11 +775,21 @@ async fn arrive<A: ApiAuthentication + 'static>(
 ) -> Result<Arrival, AppError> {
     let in_flight = http.edge.drain.enter().ok_or(AppError::ShuttingDown)?;
     let creds = credentials(&parts.headers)?.ok_or(AppError::Auth(AuthError::Unauthenticated))?;
+    let log = parts
+        .extensions
+        .get::<Arc<litellm_app::request_log::RequestLogContext>>();
+    if let Some(log) = log {
+        log.set_presented_key(creds.token().expose());
+    }
     let ctx = http.context(parts, route.pattern)?;
-    http.svc
+    let principal = http
+        .svc
         .auth
         .authenticate_inference(Some(&creds), &ctx)
         .await?;
+    if let Some(log) = log {
+        log.set_principal(&principal);
+    }
     let limit = http.edge.max_body_bytes;
     let raw = read_body(
         body,
@@ -901,8 +921,16 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
     }
     let pipeline = CallPipeline::<E, A>::new(Arc::clone(&http.svc));
     let drain = Arc::clone(&http.edge.drain);
+    let log = parts
+        .extensions
+        .get::<Arc<litellm_app::request_log::RequestLogContext>>()
+        .cloned();
     let finished = detached(&http.svc.tasks, async move {
-        let result = pipeline.run(inbound).await;
+        let run = pipeline.run(inbound);
+        let result = match &log {
+            Some(log) => log.scope(run).await,
+            None => run.await,
+        };
         drain.tally(result.as_ref().err());
         (result, in_flight)
     })

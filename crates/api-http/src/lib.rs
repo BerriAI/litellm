@@ -30,6 +30,7 @@ pub mod memory;
 pub mod onboarding;
 pub mod passthrough;
 pub mod realtime;
+pub mod request_log_mw;
 pub mod resources;
 mod responses;
 pub mod scim;
