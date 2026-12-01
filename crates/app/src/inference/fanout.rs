@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
@@ -23,7 +23,9 @@ use litellm_domain::usage::event::ErrorClass;
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{OperationKey, SettleItem};
 use litellm_ports::config::DeploymentRow;
-use litellm_ports::provider::{ClientHeaders, DeploymentView, ProviderId, UpstreamError};
+use litellm_ports::provider::{
+    ClientHeaders, DeploymentView, ProviderId, StreamItem, UpstreamError,
+};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -34,6 +36,8 @@ use super::continuity::unwrap_request;
 use super::embeddings::malformed;
 use super::pipeline::{CallPipeline, Frozen, Source, deployment_url, frozen_request, plugin_error};
 use super::settle::{Admitted, extra_tokens, failed, settle_with_retries, tokens_of};
+use super::stream::{LiveAttempt, PartState, PartsLive, UpstreamStream, sum_usage};
+use super::{PartMerge, PartMergeFailed};
 use crate::admission::{CallPlan, PlannedOp};
 use crate::auth::Principal;
 use crate::error::AppError;
@@ -113,10 +117,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             provider_params: &row.params.provider,
             flags: None,
         });
-        caps.native
-            .contains(E::PROTOCOL)
-            .then(|| E::capacity(&caps, &row.params))
-            .flatten()
+        if caps.native.contains(E::PROTOCOL) {
+            E::capacity(&caps, &row.params)
+        } else {
+            E::bridged_capacity()
+        }
     }
 
     /// The parts `f` is called in on `target`: its inputs divided by the smallest batch any of
@@ -209,11 +214,24 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             return PartEnd::Skipped;
         }
         let request = E::part(&routed.prepared.request, range);
+        let bridge = match self.bridge_for(f, routed.target, &routed.prepared, &request) {
+            Ok(bridge) => bridge,
+            Err(_) => {
+                halted.store(true, Ordering::SeqCst);
+                return PartEnd::Failed(UpstreamError {
+                    class: litellm_domain::router::UpstreamErrorClass::BadRequest,
+                    status: None,
+                    provider_code: None,
+                    retry_after: None,
+                    sent: false,
+                });
+            }
+        };
         let outcome = self
             .call_upstream(
                 f,
                 routed.target,
-                &routed.prepared,
+                (&routed.prepared, bridge.as_ref()),
                 request,
                 routed.attempt,
                 cancel,
@@ -230,6 +248,169 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 PartEnd::Failed(error)
             }
         }
+    }
+
+    async fn open_part(
+        &self,
+        f: &Frozen<E>,
+        routed: &Routed<'_, E>,
+        range: Range<usize>,
+        cancel: &CancellationToken,
+    ) -> Result<UpstreamStream<E::Chunk>, UpstreamError> {
+        let request = E::part(&routed.prepared.request, range);
+        let bridge = self
+            .bridge_for(f, routed.target, &routed.prepared, &request)
+            .map_err(|_| UpstreamError {
+                class: litellm_domain::router::UpstreamErrorClass::BadRequest,
+                status: None,
+                provider_code: None,
+                retry_after: None,
+                sent: false,
+            })?;
+        let opened = self
+            .call_upstream(
+                f,
+                routed.target,
+                (&routed.prepared, bridge.as_ref()),
+                request,
+                routed.attempt,
+                cancel,
+            )
+            .await?;
+        match opened {
+            Opened::Stream(stream) => Ok(stream),
+            Opened::Complete(..) => Err(super::attempt::internal_failure()),
+        }
+    }
+
+    /// Runs an attempt whose parts are streamed side by side (UD-36): every part is opened, the
+    /// streams are merged in part order into the one the client reads, and each part settles on its
+    /// own operation when the stream ends. A part that cannot be opened ends the attempt before
+    /// anything is sent; it may be tried again only when no other part was opened.
+    async fn stream_parts(
+        &self,
+        f: &Frozen<E>,
+        ranges: Vec<Range<usize>>,
+        routed: Routed<'_, E>,
+        (root, parts): (Admitted, Vec<Admitted>),
+        in_flight: InFlight,
+    ) -> Result<AttemptEnd<E>, AppError> {
+        let count = u32::try_from(parts.len()).unwrap_or(u32::MAX);
+        let Some(merge) = E::part_merge(count, E::n(&f.req), self.svc.cfg.part_buffer.get()) else {
+            return Err(AppError::Internal(
+                "the endpoint cannot merge streamed parts",
+            ));
+        };
+        let cancel = self.start_upstream(f, routed.stop);
+        let started = Instant::now();
+        let mut opened = Vec::with_capacity(ranges.len());
+        for range in &ranges {
+            match self.open_part(f, &routed, range.clone(), &cancel).await {
+                Ok(stream) => opened.push(stream),
+                Err(error) => {
+                    cancel.cancel();
+                    return self
+                        .parts_not_opened(
+                            f,
+                            routed,
+                            (root, &parts),
+                            (opened.len(), error),
+                            in_flight,
+                        )
+                        .await;
+                }
+            }
+        }
+        let state = Arc::new(Mutex::new(vec![PartState::default(); parts.len()]));
+        let merged = merge_streams(opened, merge, Arc::clone(&state), E::generated_text);
+        let seen = Arc::clone(&state);
+        let live = LiveAttempt {
+            ticket: routed.ticket,
+            admitted: root,
+            in_flight: Some(in_flight),
+            mock: false,
+            probe: routed.probe,
+            deployment: routed.deployment,
+            family: routed.prepared.family,
+            path: routed.path.to_vec(),
+            fallback: routed.fallback,
+            started,
+            upstream_cancel: cancel,
+            parts: Some(PartsLive {
+                admitted: parts,
+                state,
+            }),
+        };
+        let ended = self
+            .stream_attempt(f, routed.target, merged, live, routed.stop.token)
+            .await?;
+        // A part that has already sent or reported something is billed: trying the attempt again on
+        // another deployment would bill it twice, so the failure is the call's.
+        let billed = seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|part| part.usage.is_some() || !part.text.is_empty());
+        match ended {
+            AttemptEnd::Failed { error, .. } if billed => Err(AppError::Upstream(error)),
+            other => Ok(other),
+        }
+    }
+
+    /// Settles an attempt one of whose parts could not be opened: the parts opened before it have
+    /// no evidence, it failed as the upstream said, the rest were never called.
+    async fn parts_not_opened(
+        &self,
+        f: &Frozen<E>,
+        routed: Routed<'_, E>,
+        (root, parts): (Admitted, &[Admitted]),
+        (opened, error): (usize, UpstreamError),
+        in_flight: InFlight,
+    ) -> Result<AttemptEnd<E>, AppError> {
+        let proven_zero = self.proven_zero(&routed.deployment, routed.target.captured.as_deref());
+        let items: Result<Vec<SettleItem>, AppError> =
+            std::iter::once(self.zero_item(f, &routed, root, CallEnd::NotInvoked))
+                .chain(parts.iter().enumerate().map(|(index, part)| {
+                    match index.cmp(&opened) {
+                        std::cmp::Ordering::Less => {
+                            self.zero_item(f, &routed, *part, CallEnd::NoEvidence)
+                        }
+                        std::cmp::Ordering::Equal => self
+                            .zero_item(f, &routed, *part, failed(&error, &proven_zero))
+                            .map(|mut item| {
+                                item.meta.error = Some(ErrorClass::Upstream(error.class));
+                                item
+                            }),
+                        std::cmp::Ordering::Greater => {
+                            self.zero_item(f, &routed, *part, CallEnd::NotInvoked)
+                        }
+                    }
+                }))
+                .collect();
+        self.report_attempt(
+            f,
+            routed.target,
+            Some(in_flight),
+            routed.probe,
+            Duration::ZERO,
+            0,
+            Some(AttemptFailure {
+                status: error.status,
+                class: error.class,
+            }),
+        );
+        let deployment = routed.deployment.id;
+        match items {
+            Ok(items) => self.settle_parts(routed.ticket, items, 0).await,
+            Err(failure) => {
+                self.settle_unknown(f, routed, root, parts).await;
+                return Err(failure);
+            }
+        }
+        if opened > 0 {
+            return Err(AppError::Upstream(error));
+        }
+        Ok(AttemptEnd::Failed { error, deployment })
     }
 
     /// The settlement item of an operation that ended without a usage of its own.
@@ -251,7 +432,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 
     /// The item of an operation of `target` that ended as `end` on `deployment` with no usage.
-    fn end_item(
+    pub(super) fn end_item(
         &self,
         f: &Frozen<E>,
         target: &ResolvedModel,
@@ -408,6 +589,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 ..part
             })
             .collect();
+        if f.streaming && E::part_merge(1, 1, 1).is_some() {
+            return self
+                .stream_parts(f, ranges, routed, (root, parts), in_flight)
+                .await;
+        }
         let ran = self.call_parts(f, &routed, &ranges, in_flight).await;
         match self.part_items(f, &routed, root, &parts, &ran.ends, ran.plugin_halted) {
             Ok(items) => self.conclude(f, ranges, routed, root, items, ran).await,
@@ -840,7 +1026,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .call_upstream(
                 &f,
                 &target,
-                &prepared,
+                (&prepared, prepared.bridge.as_ref()),
                 prepared.request.clone(),
                 0,
                 &CancellationToken::new(),
@@ -938,4 +1124,97 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> FrozenLine for Line<E, A> 
             CallEnd::NotInvoked,
         )
     }
+}
+
+/// The error of a stream that ended because a part ran too far ahead of the one being read.
+fn buffer_exceeded() -> UpstreamError {
+    UpstreamError {
+        class: litellm_domain::router::UpstreamErrorClass::Server,
+        status: None,
+        provider_code: Some("fan_out_buffer_exceeded".to_owned()),
+        retry_after: None,
+        sent: true,
+    }
+}
+
+/// The streams of the parts of one call as the one stream the client reads: the chunks go through
+/// `merge` in part order, what each part reports and sends is noted in `state` for its own
+/// settlement, and the usage of the whole is the closing item when every part reported its own. A
+/// part that fails ends the merged stream with its error; so does a part that runs too far ahead.
+fn merge_streams<C: Send + 'static>(
+    sources: Vec<UpstreamStream<C>>,
+    merge: Box<dyn PartMerge<C>>,
+    state: Arc<Mutex<Vec<PartState>>>,
+    text_of: fn(&C, &mut String),
+) -> UpstreamStream<C> {
+    let open = sources.len();
+    let tagged = sources.into_iter().enumerate().map(|(index, source)| {
+        let part = u32::try_from(index).unwrap_or(u32::MAX);
+        source
+            .map(move |item| (part, Some(item)))
+            .chain(stream::once(std::future::ready((part, None))))
+            .boxed()
+    });
+    stream::select_all(tagged)
+        .scan(
+            (merge, open, false),
+            move |(merge, open, done), (part, item)| {
+                if *done {
+                    return std::future::ready(None);
+                }
+                let slot = usize::try_from(part).unwrap_or(usize::MAX);
+                let mut out: Vec<Result<StreamItem<C>, UpstreamError>> = Vec::new();
+                let mut shown = state.lock().unwrap_or_else(PoisonError::into_inner);
+                match item {
+                    Some(Ok(StreamItem::Event(chunk))) => {
+                        if let Some(own) = shown.get_mut(slot) {
+                            text_of(&chunk, &mut own.text);
+                        }
+                        match merge.push(part, chunk) {
+                            Ok(chunks) => {
+                                out.extend(chunks.into_iter().map(|c| Ok(StreamItem::Event(c))))
+                            }
+                            Err(PartMergeFailed) => {
+                                *done = true;
+                                out.push(Err(buffer_exceeded()));
+                            }
+                        }
+                    }
+                    Some(Ok(StreamItem::Usage(usage))) => {
+                        if let Some(own) = shown.get_mut(slot) {
+                            own.usage = Some(usage);
+                        }
+                    }
+                    Some(Err(error)) => {
+                        *done = true;
+                        out.push(Err(error));
+                    }
+                    None => {
+                        match merge.end(part) {
+                            Ok(chunks) => {
+                                out.extend(chunks.into_iter().map(|c| Ok(StreamItem::Event(c))))
+                            }
+                            Err(PartMergeFailed) => {
+                                *done = true;
+                                out.push(Err(buffer_exceeded()));
+                            }
+                        }
+                        *open = open.saturating_sub(1);
+                        if *open == 0 && !*done {
+                            out.extend(merge.finish().map(|c| Ok(StreamItem::Event(c))));
+                            let total = shown
+                                .iter()
+                                .map(|part| part.usage.as_ref())
+                                .try_fold(Usage::default(), |sum, usage| {
+                                    usage.map(|usage| sum_usage(&sum, usage))
+                                });
+                            out.extend(total.map(|usage| Ok(StreamItem::Usage(usage))));
+                        }
+                    }
+                }
+                std::future::ready(Some(out))
+            },
+        )
+        .flat_map(stream::iter)
+        .boxed()
 }

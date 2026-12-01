@@ -188,11 +188,18 @@ impl Run {
     }
 }
 
-/// One server-sent event of a streamed run, named as the upstream names it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// One server-sent event of a streamed run, named as the upstream names it. It serializes as its
+/// `data` alone: that is what the frame of the event carries, the name is the frame's own field.
+#[derive(Clone, Debug, Deserialize)]
 pub struct RunEvent {
     pub event: String,
     pub data: Value,
+}
+
+impl Serialize for RunEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.data.serialize(serializer)
+    }
 }
 
 impl RunEvent {

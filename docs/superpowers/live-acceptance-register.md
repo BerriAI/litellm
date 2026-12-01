@@ -464,6 +464,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | 用例 | 变量 | 状态 |
 | `e2e::p4_openai_live::files_and_vector_store_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY` | files 多段上传、内容下载、删除，以及 vector store 创建、挂文件、搜索、删除对真实 OpenAI 字节的验收。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 27 未接线而失败 |
 | `e2e::p4_openai_live::assistants_run_usage_is_cumulative_across_requires_action` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_ASSISTANT_MODEL` | 只读实测：一个经过 `requires_action` 的 run，终态 `run.usage` 是否为整个 run 的累计值（用户裁定 UD-44 usage：实测前按累计值扣差结算，负差值 fail closed）；run 在 `requires_action` 时 usage 是否为 null；用户未授权 OpenAI 实测，未授权前跳过 |
+| `e2e::p4_openai_live::assistants_run_stream_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_ASSISTANT_MODEL` | 流式 run（UD-44 Task 3 至 5，设计 §8.18.6.8 item 11）对真实 SSE 字节的验收：事件名与终态事件 `thread.run.completed` 带 `usage`，`thread.run.requires_action` 的流结束时 run 的 usage 是否为 null，客户端中途断开后 run 在上游被取消、该 run 的 usage 之后可否读到；`submit_tool_outputs` 的 `stream=true` 续接流。假服务器用例（`streamed_run_*`）已覆盖网关侧控制流；用户未授权 OpenAI 实测，未授权前跳过 |
 | `e2e::p4_openai_live::assistants_run_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_ASSISTANT_MODEL` | assistants、thread、message 与非流式 run 的轮询、`requires_action` 与 `usage` 对真实字节的验收 |
 | `e2e::p4_openai_live::containers_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY` | containers 与 container files 创建、上传、删除的真实字节验收 |
 | `e2e::p4_openai_live::evals_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_EVAL_MODEL` | evals 与 eval run 的轮询状态字面量（含 `canceled`）与 `per_model_usage` 对真实字节的验收，含多 model 用量求和是否与计价一致 |
@@ -1184,8 +1185,12 @@ gigachat 来自仓库当前 Python 实现（gigachat/chat/transformation.py、au
 
 第 91 节补记（测试缺口）：没有 TLS 测试夹具，`TrustRoots` 追加到 `TlsProfile::ExtraRoots` 之后，经自定义根证书完成真实 TLS 握手的路径没有自动化测试，只有 PEM 解析、大小上限与组织部署拒绝由测试覆盖。握手成功与证书不在额外根里时握手失败这两个分支由实机或后续带 TLS 夹具的测试补上。
 
-## 92. A2A chat 适配器与 `a2a/<agent>` 入口（2026-11-30，Python 参考，未录制）
+## 93. A2A chat 适配器与 `a2a/<agent>` 入口（2026-11-30，Python 参考，未录制）
 
 `a2a` 适配器（`infra-providers-agents::a2a`）来自仓库当前 Python 实现（`litellm/llms/a2a/chat/transformation.py`、`common_utils.py`、`chat/streaming_iterator.py`），没有对任何真实 A2A agent 的核对，只有本地 `RecordingServer` 回放自写的应答。线上方法名是 `message/send` 与 `message/stream`（A2A 0.3，与 Python 一致，`SendMessage` 只作网关自己 A2A 路由的入站别名）。缺实机的分支：真实 agent 对 `configuration.blocking` 的处理（有的 agent 忽略它而先回 `submitted` 任务，此时取不到文本，调用以空文本完成），`message/stream` 的真实事件序列（`status-update` 的 `final` 位与 `artifact-update` 的拼接方式），`input-required` 与 `auth-required` 状态下的行为（适配器把它们当作未结束，流在其后断开按截断处理），以及带内联图片的 file part 是否被各 agent 接受。缺的是一个可调用的 A2A agent 端点，不需要云账号。
 
 `model=a2a/<agent>` 入口（`app::agents::call::AgentCaller::chat`，路由 `POST /a2a-chat/v1/chat/completions`）同样只经本地回放验证。共享的 `/v1/chat/completions` 路由只解析模型组，没有接入该前缀，所以普通聊天路由上的 `a2a/<agent>` 仍是 `model_not_found`，需要把前缀识别接到调用管道的模型解析点（与 UD-44、UD-36 同改 `inference/` 下的文件，另行排期）。
+
+## 92. P11 Task 27 vsix 打包登记（2026-12-01）
+
+`@vscode/vsce` 4.1.1 已按精确版本锁进 `clients/vscode/package.json` 与 `package-lock.json`（用户 2026-11-30 授权的一次 `npm install --save-exact --save-dev --ignore-scripts`），`scripts/package.sh` 的真实打包已在本机跑通：vsix 含 8 个文件（清单、package.json、readme、LICENSE、`dist/src/*.js`），不含 source map、测试、src 与 node_modules。`client::vscode_package` 里两个真实打包用例需要 node、npm、unzip 与 `LITELLM_TEST_NETWORK=1`（`npm ci` 要联网），默认本地模式下按缺依赖跳过，所以联网打包只在显式开网络的环境里被覆盖，由发布环境补跑。未授权：向 VS Code Marketplace 或 Open VSX 发布。`vsce publish`、`ovsx publish` 与 token 都没有使用，`script_does_not_publish` 静态钉住脚本不含发布命令；发布需要用户自己的发布者账号与 token，由用户决定后另行登记。
