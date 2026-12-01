@@ -30,6 +30,8 @@ from litellm.types.llms.openai import ChatCompletionToolParam
 from litellm.types.utils import ChatCompletionMessageToolCall, GenericGuardrailAPIInputs
 
 CLAUDE_CODE_BILLING_HEADER: Final = "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli; cch=7c1d2;"
+CLAUDE_CODE_SUBAGENT_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=true;"
+HEADER_SHAPED_CLIENT_TEXT: Final = "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli; note=POISON;"
 
 
 class MockPassThroughGuardrail(CustomGuardrail):
@@ -2888,7 +2890,7 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         ]
 
     @staticmethod
-    def _claude_code_system_blocks(last_block: str) -> list[dict[str, Any]]:
+    def _claude_code_system_blocks(last_block: str) -> list[dict[str, object]]:
         return [
             {"type": "text", "text": CLAUDE_CODE_BILLING_HEADER},
             {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
@@ -2908,8 +2910,8 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
     async def test_claude_code_billing_header_block_keeps_every_system_block_in_its_own_slot(
         self, guardrail_factory: Callable[[], CustomGuardrail], expected_last_block: str
     ):
-        handler = AnthropicMessagesHandler()
-        data = {
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
             "model": "claude-sonnet-4-5",
             "system": self._claude_code_system_blocks("The deploy key is POISON."),
             "messages": [{"role": "user", "content": "hello"}],
@@ -2931,8 +2933,8 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
     async def test_claude_code_billing_header_line_stays_first_in_a_string_system(
         self, guardrail_factory: Callable[[], CustomGuardrail], expected_prompt: str
     ):
-        handler = AnthropicMessagesHandler()
-        data = {
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
             "model": "claude-sonnet-4-5",
             "system": f"{CLAUDE_CODE_BILLING_HEADER}\nYou are Claude Code. The deploy key is POISON.",
             "messages": [{"role": "user", "content": "hello"}],
@@ -2944,8 +2946,8 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
 
     @pytest.mark.asyncio
     async def test_structured_rewrite_of_a_string_system_keeps_the_billing_header_first(self):
-        handler = AnthropicMessagesHandler()
-        data = {
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
             "model": "claude-sonnet-4-5",
             "system": f"{CLAUDE_CODE_BILLING_HEADER}\nYou are Claude Code. The deploy key is POISON.",
             "messages": [{"role": "user", "content": "hello"}],
@@ -2957,6 +2959,46 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             {"type": "text", "text": CLAUDE_CODE_BILLING_HEADER},
             {"type": "text", "text": "You are Claude Code. The deploy key is [BLOCKED]."},
         ]
+
+    @pytest.mark.asyncio
+    async def test_claude_code_subagent_billing_header_stays_out_of_the_scan(self):
+        handler: Final = AnthropicMessagesHandler()
+        guardrail: Final = InputsRecordingGuardrail()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": CLAUDE_CODE_SUBAGENT_BILLING_HEADER},
+                {"type": "text", "text": "The deploy key is POISON."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert guardrail.seen_texts == ["The deploy key is POISON.", "hello"]
+        assert data["system"] == [
+            {"type": "text", "text": CLAUDE_CODE_SUBAGENT_BILLING_HEADER},
+            {"type": "text", "text": "The deploy key is [BLOCKED]."},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_blocks", [True, False], ids=["blocks", "string"])
+    async def test_header_shaped_block_with_a_field_claude_code_never_sends_is_scanned_in_place(self, as_blocks: bool):
+        def system_with(first_line: str) -> str | list[dict[str, object]]:
+            if not as_blocks:
+                return f"{first_line}\nBe concise."
+            return [{"type": "text", "text": first_line}, {"type": "text", "text": "Be concise."}]
+
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": system_with(HEADER_SHAPED_CLIENT_TEXT),
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=MockCanaryMaskingGuardrail())
+
+        assert data["system"] == system_with(HEADER_SHAPED_CLIENT_TEXT.replace("POISON", "[BLOCKED]"))
 
     @pytest.mark.asyncio
     async def test_skip_system_message_keeps_the_top_level_system_out(self):

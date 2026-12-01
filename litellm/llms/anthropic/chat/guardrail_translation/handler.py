@@ -561,7 +561,7 @@ def _tools_after_guardrail(
 
 
 def _write_back_system_block(system: object, block_idx: int, response: str) -> None:
-    scanned_blocks: Final = system_without_claude_code_billing_header(system)
+    scanned_blocks: Final = system_without_claude_code_billing_header(system, only_claude_code_fields=True)
     if not isinstance(scanned_blocks, list):
         return
     text_blocks: Final = tuple(
@@ -572,7 +572,7 @@ def _write_back_system_block(system: object, block_idx: int, response: str) -> N
 
 
 def _claude_code_billing_header_only(system: object) -> str | Sequence[object] | None:
-    billing_header: Final = claude_code_billing_header_text(system)
+    billing_header: Final = claude_code_billing_header_text(system, only_claude_code_fields=True)
     blocks: Final = as_object_list(system)
     if billing_header is None:
         return None
@@ -580,7 +580,7 @@ def _claude_code_billing_header_only(system: object) -> str | Sequence[object] |
 
 
 def _system_string_after_guardrail(system: str, guardrail_response: str) -> str:
-    billing_header: Final = claude_code_billing_header_text(system)
+    billing_header: Final = claude_code_billing_header_text(system, only_claude_code_fields=True)
     return guardrail_response if billing_header is None else f"{billing_header}\n{guardrail_response}"
 
 
@@ -1043,7 +1043,9 @@ class AnthropicMessagesHandler(BaseTranslation):
             chat_completion_compatible_request,
             _tool_name_mapping,
         ) = LiteLLMAnthropicMessagesAdapter(
-            keep_cache_control=keep_cache_control, keep_tool_errors=keep_tool_errors
+            keep_cache_control=keep_cache_control,
+            keep_tool_errors=keep_tool_errors,
+            only_claude_code_billing_fields=True,
         ).translate_anthropic_to_openai(
             anthropic_message_request=cast(AnthropicMessagesRequest, scannable_tool_result_request(data)),
             preserve_midturn_system=True,
