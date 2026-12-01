@@ -1258,7 +1258,7 @@ pub(crate) async fn guard_last_platform_admin(
     user: Uuid,
 ) -> Result<(), TenancyError> {
     let is_admin = sqlx::query_scalar!(
-        r#"SELECT (platform_role = 'platform_admin' AND status = 'active') AS "admin!"
+        r#"SELECT (COALESCE(platform_role = 'platform_admin', false) AND status = 'active') AS "admin!"
              FROM users WHERE id = $1 AND deleted_at IS NULL"#,
         user
     )

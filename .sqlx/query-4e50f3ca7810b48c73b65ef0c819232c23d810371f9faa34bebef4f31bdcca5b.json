@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT count(*) AS \"n!\" FROM audit_log WHERE action = 'billing.contract_pause_cleared'",
+  "query": "SELECT count(*) AS \"n!\" FROM audit_log WHERE action = 'contract_pause.clear'",
   "describe": {
     "columns": [
       {
@@ -16,5 +16,5 @@
       null
     ]
   },
-  "hash": "c727ca788efbd9024e6a3c7034ccfaf0cb2e0166ec165c28d726f3a11b84a53e"
+  "hash": "4e50f3ca7810b48c73b65ef0c819232c23d810371f9faa34bebef4f31bdcca5b"
 }

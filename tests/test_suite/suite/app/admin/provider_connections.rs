@@ -28,6 +28,7 @@ use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::{Egress, HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::provider_connections::PgPersonalConnections;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
@@ -36,7 +37,7 @@ use litellm_ports::provider_connections::{
     ConnectionRepoError, FlowError, PersonalCredential, PersonalFlow, PersonalFlows,
     PersonalTokenCache,
 };
-use litellm_ports::secrets::{Envelope, KekId, TeamDekRepo};
+use litellm_ports::secrets::{Envelope, KekId, KekStore, TeamDekRepo};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -276,6 +277,10 @@ async fn rig(case: &str) -> Rig {
     let kek = KekId("kek-a".to_owned());
     let ring = KeyRing::from_material(kek.clone(), material()).unwrap();
     // The team data key is created up front; the snapshot below never loaded a KEK state.
+    PgKekStore::new(&fx.h.pools)
+        .initialize(&kek)
+        .await
+        .unwrap();
     let repo = PgTeamDekRepo::new(&fx.h.pools);
     for team in [fx.team] {
         repo.get_or_create(team, &kek, || ring.new_wrapped_data_key(&kek))

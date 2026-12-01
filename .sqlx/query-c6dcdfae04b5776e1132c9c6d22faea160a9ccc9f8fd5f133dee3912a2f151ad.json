@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT (platform_role = 'platform_admin' AND status = 'active') AS \"admin!\"\n             FROM users WHERE id = $1 AND deleted_at IS NULL",
+  "query": "SELECT (COALESCE(platform_role = 'platform_admin', false) AND status = 'active') AS \"admin!\"\n             FROM users WHERE id = $1 AND deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -18,5 +18,5 @@
       null
     ]
   },
-  "hash": "8ff8ac3b29308fab8bd1e7dff1a8af8d4f895b62602ac66a8c21103ea2f1cc1a"
+  "hash": "c6dcdfae04b5776e1132c9c6d22faea160a9ccc9f8fd5f133dee3912a2f151ad"
 }

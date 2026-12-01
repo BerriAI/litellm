@@ -143,7 +143,7 @@ async fn rename_moves_the_references_and_a_taken_name_conflicts() {
     assert_eq!(team_tags(&rig).await.1, vec!["staging".to_owned()]);
     assert!(matches!(
         rig.users
-            .update_tag(&rig.root, tag, version, "bad name!".into())
+            .update_tag(&rig.root, tag, version, "bad|name".into())
             .await,
         Err(TenancyError::Validation(_))
     ));
