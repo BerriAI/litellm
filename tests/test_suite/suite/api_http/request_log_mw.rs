@@ -261,11 +261,18 @@ async fn a_stream_the_client_cuts_is_recorded_as_cancelled_after_it_settled() {
 }
 
 #[derive(Default)]
-struct Bodies(Mutex<Vec<(RequestLogRecord, Option<BodyPayload>)>>);
+struct Bodies(
+    Mutex<Vec<(RequestLogRecord, Option<BodyPayload>)>>,
+    std::sync::atomic::AtomicU64,
+);
 
 impl RequestLogSink for Bodies {
     fn try_record(&self, record: RequestLogRecord, body: Option<BodyPayload>) {
         self.0.lock().unwrap().push((record, body));
+    }
+
+    fn stream_body_over_bound(&self) {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -628,6 +635,11 @@ async fn a_stream_response_body_is_kept_whole_within_the_bound_and_never_when_ov
         to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let (_, payload) = wait_one(&sink).await;
         assert!(payload.is_none_or(|p| p.response.is_empty()), "over the bound nothing of the stream is kept");
+        assert_eq!(
+            sink.1.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the stream body over the bound was counted once"
+        );
 
         // Cut before the verdict: no response body.
         site.rig.stall_next_stream();

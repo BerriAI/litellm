@@ -6,13 +6,13 @@ use jiff::ToSpan;
 use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::AdminResource;
 use litellm_ports::request_log::{
-    CacheRate, ClientActivity, ClientUser, DailyCacheTokens, DailyCount, DayWindow, ErrorReport, GuardrailStat,
-    Insight, LeakyKey, RequestLogError, ToolStat,
+    CacheRate, ClientActivity, ClientUser, DailyCacheTokens, DailyCount, DayWindow, ErrorReport,
+    GuardrailStat, Insight, LeakyKey, RequestLogError, TagActivity, ToolStat,
 };
 
-pub use litellm_ports::request_log::{AnalyticsQuery, RequestGrouping};
 use super::Actor;
 use super::failure::{AdminFailure, FieldError};
+pub use litellm_ports::request_log::{AnalyticsQuery, RequestGrouping};
 
 pub const MAX_WINDOW_DAYS: i32 = 366;
 pub const MAX_LEAKY_WINDOW_DAYS: i32 = 31;
@@ -47,10 +47,9 @@ fn window(d: Days, max_days: i32) -> Result<DayWindow, AdminFailure> {
     if d.to < d.from {
         return Err(invalid("to", "must not be before from"));
     }
-    let end = d
-        .to
-        .checked_add(1.day())
-        .map_err(|_| invalid("to", "is out of range"))?;
+    let end =
+        d.to.checked_add(1.day())
+            .map_err(|_| invalid("to", "is out of range"))?;
     let span = d
         .from
         .until((jiff::Unit::Day, end))
@@ -167,6 +166,19 @@ impl<A: AnalyticsQuery> AnalyticsAdmin<A> {
         let scope = Self::scope(actor)?;
         self.query
             .leaky_keys(&scope, window(d, MAX_LEAKY_WINDOW_DAYS)?)
+            .await
+            .map_err(fail)
+    }
+
+    /// Per day and tag, the requests, tokens and spend the ledger rolled up (organization scope).
+    pub async fn tag_activity(
+        &self,
+        actor: &Actor,
+        d: Days,
+    ) -> Result<Vec<TagActivity>, AdminFailure> {
+        let scope = Self::scope(actor)?;
+        self.query
+            .tag_activity(&scope, window(d, MAX_WINDOW_DAYS)?)
             .await
             .map_err(fail)
     }

@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use litellm_domain::admin::VisibleScope;
 use litellm_ports::request_log::{
-    AnalyticsQuery, CacheRate, ClientActivity, ClientUser, DailyCount, DayWindow, ErrorReport,
-    DailyCacheTokens, GuardrailStat, Insight, LeakyKey, RequestGrouping, RequestLogError, StatusCount, ToolStat,
-    TopEntry,
+    AnalyticsQuery, CacheRate, ClientActivity, ClientUser, DailyCacheTokens, DailyCount, DayWindow,
+    ErrorReport, GuardrailStat, Insight, LeakyKey, RequestGrouping, RequestLogError, StatusCount,
+    TagActivity, ToolStat, TopEntry,
 };
 use sqlx::PgPool;
 
@@ -137,6 +137,7 @@ impl AnalyticsQuery for PgAnalytics {
                 top_teams: vec![],
                 top_users: vec![],
                 top_groups: vec![],
+                top_deployments: vec![],
             });
         };
         let mut tx = self.begin().await?;
@@ -179,7 +180,8 @@ impl AnalyticsQuery for PgAnalytics {
                     .map_err(query_error)?;
                 let rows = sqlx::query!(
                     r#"SELECT CASE $9::text WHEN 'key' THEN key_id WHEN 'team' THEN team_id
-                                            WHEN 'user' THEN user_id ELSE served_group_id END AS id,
+                                            WHEN 'user' THEN user_id
+                                            WHEN 'deployment' THEN deployment_id ELSE served_group_id END AS id,
                               sum(requests)::bigint AS "requests!", sum(errors)::bigint AS "errors!"
                          FROM request_rollups
                         WHERE day >= $1::text::date AND day < $2::text::date
@@ -215,6 +217,7 @@ impl AnalyticsQuery for PgAnalytics {
         let top_teams = top("team").await?;
         let top_users = top("user").await?;
         let top_groups = top("group").await?;
+        let top_deployments = top("deployment").await?;
         Ok(ErrorReport {
             daily,
             by_status,
@@ -222,6 +225,7 @@ impl AnalyticsQuery for PgAnalytics {
             top_teams,
             top_users,
             top_groups,
+            top_deployments,
         })
     }
 
@@ -534,6 +538,67 @@ impl AnalyticsQuery for PgAnalytics {
                 key_id: from_uuid(r.key_id),
                 cache_write_tokens: r.writes,
                 requests: r.requests,
+            })
+            .collect())
+    }
+
+    async fn tag_activity(
+        &self,
+        scope: &VisibleScope,
+        w: DayWindow,
+    ) -> Result<Vec<TagActivity>, RequestLogError> {
+        let Some(s) = scope_params(scope) else {
+            return Ok(Vec::new());
+        };
+        if !s.platform && s.orgs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.begin().await?;
+        let tags = sqlx::query!(
+            r#"SELECT id, name FROM tags WHERE deleted_at IS NULL AND ($1 OR org_id = ANY($2))"#,
+            s.platform,
+            &s.orgs
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(query_error)?;
+        let ids: Vec<String> = tags.iter().map(|t| from_uuid(t.id).to_string()).collect();
+        let rows = sqlx::query!(
+            r#"SELECT period_start::text AS "day!", scope_id,
+                      COALESCE(sum(cost), 0) AS "cost!",
+                      COALESCE(sum(input_tokens), 0)::bigint AS "input!",
+                      COALESCE(sum(output_tokens), 0)::bigint AS "output!",
+                      COALESCE(sum(cache_read_tokens), 0)::bigint AS "reads!",
+                      COALESCE(sum(cache_write_tokens), 0)::bigint AS "writes!",
+                      COALESCE(sum(requests), 0)::bigint AS "requests!"
+                 FROM spend_rollups
+                WHERE scope_type = 'tag' AND scope_id = ANY($1) AND period_type = 'day'
+                  AND period_start >= $2::text::date AND period_start < $3::text::date
+                GROUP BY 1, 2 ORDER BY 1, 2"#,
+            &ids,
+            day(w.from),
+            day(w.to)
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(query_error)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| {
+                let tag = tags
+                    .iter()
+                    .find(|t| from_uuid(t.id).to_string() == r.scope_id)?;
+                Some(TagActivity {
+                    day: r.day,
+                    tag_id: from_uuid(tag.id),
+                    tag_name: tag.name.clone(),
+                    requests: r.requests,
+                    prompt_tokens: r.input,
+                    completion_tokens: r.output,
+                    cache_read_tokens: r.reads,
+                    cache_write_tokens: r.writes,
+                    spend: r.cost,
+                })
             })
             .collect())
     }

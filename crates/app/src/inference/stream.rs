@@ -799,6 +799,9 @@ impl BodyCapture {
             self.over = true;
             self.buf = Vec::new();
             tracing::warn!(event = "request_log_stream_body_over_bound", max = self.max);
+            crate::request_log::RequestLogContext::with_current(|log| {
+                log.note_stream_body_over_bound();
+            });
             return;
         }
         self.buf.extend_from_slice(frame);

@@ -27,6 +27,7 @@ where
         .route("/admin/v1/analytics/errors", get(errors::<Au, A>))
         .route("/admin/v1/analytics/cache", get(cache::<Au, A>))
         .route("/admin/v1/analytics/model-insights", get(insights::<Au, A>))
+        .route("/admin/v1/analytics/tags", get(tags::<Au, A>))
         .route("/admin/v1/analytics/user-agents", get(user_agents::<Au, A>))
         .route("/admin/v1/analytics/tools", get(tools::<Au, A>))
         .route("/admin/v1/analytics/guardrails", get(guardrails::<Au, A>))
@@ -106,6 +107,7 @@ report!(errors, "/admin/v1/analytics/errors", "analytics_errors", |st, actor, d|
         "top_teams": series(&report.top_teams),
         "top_users": series(&report.top_users),
         "top_groups": series(&report.top_groups),
+        "top_deployments": series(&report.top_deployments),
     })
 });
 
@@ -115,6 +117,10 @@ report!(cache, "/admin/v1/analytics/cache", "analytics_cache", |st, actor, d| {
 
 report!(prompt_caching, "/admin/v1/analytics/prompt-caching", "analytics_prompt_caching", |st, actor, d| {
     series(&st.service.prompt_caching(actor, d).await?)
+});
+
+report!(tags, "/admin/v1/analytics/tags", "analytics_tags", |st, actor, d| {
+    series(&st.service.tag_activity(actor, d).await?)
 });
 
 report!(leaky_keys, "/admin/v1/analytics/prompt-caching/leaky-keys", "analytics_leaky_keys", |st, actor, d| {

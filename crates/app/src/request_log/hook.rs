@@ -378,6 +378,11 @@ impl RequestLogContext {
         });
     }
 
+    /// A streamed response body outgrew the policy's bound and was not kept.
+    pub fn note_stream_body_over_bound(&self) {
+        self.hook.sink.stream_body_over_bound();
+    }
+
     pub fn set_upstream_request(&self, upstream_request: Bytes) {
         self.with(|f| f.upstream_request = Some(upstream_request));
     }

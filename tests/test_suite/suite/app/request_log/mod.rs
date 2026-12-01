@@ -19,6 +19,7 @@ pub(super) struct CountingMetrics {
     pub write_failed: AtomicU64,
     pub shutdown: AtomicU64,
     pub written: AtomicU64,
+    pub over_bound: AtomicU64,
     pub depths: Mutex<Vec<usize>>,
 }
 
@@ -38,6 +39,10 @@ impl RequestLogMetrics for CountingMetrics {
 
     fn queue_depth(&self, depth: usize) {
         self.depths.lock().expect("depths").push(depth);
+    }
+
+    fn stream_body_over_bound(&self) {
+        self.over_bound.fetch_add(1, Ordering::SeqCst);
     }
 }
 

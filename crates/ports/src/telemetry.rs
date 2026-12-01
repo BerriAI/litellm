@@ -271,6 +271,10 @@ pub trait ServiceMetrics: Send + Sync {
 
     /// Request log rows the writer stored.
     fn request_log_written(&self, _rows: u64) {}
+
+    /// A streamed response whose body was not kept because it outgrew the policy's bound
+    /// (`litellm_request_log_stream_body_over_bound_total`).
+    fn request_log_stream_body_over_bound(&self) {}
 }
 
 /// Discards every sample: the [`ServiceMetrics`] of a process whose registry does not yet

@@ -62,3 +62,12 @@ fn a_record_with_zero_weight_only_counts() {
     assert_eq!((counts.requests, counts.errors, counts.sampled_logs), (1, 1, 0));
     assert_eq!(key.http_status, 401);
 }
+
+#[test]
+fn a_stream_body_over_the_bound_is_counted_through_the_queue_sink() {
+    let metrics = Arc::new(CountingMetrics::default());
+    let (sink, _rx) = RequestLogQueue::new(2, metrics.clone(), Arc::new(RollupAccumulator::new()));
+    sink.stream_body_over_bound();
+    sink.stream_body_over_bound();
+    assert_eq!(metrics.over_bound.load(Ordering::SeqCst), 2);
+}

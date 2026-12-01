@@ -532,3 +532,16 @@ fn a_direction_with_no_tokens_has_no_series() {
         );
     }
 }
+
+#[test]
+fn request_log_stream_bodies_over_the_bound_are_counted() {
+    use litellm_ports::telemetry::ServiceMetrics;
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    registry.request_log_stream_body_over_bound();
+    registry.request_log_stream_body_over_bound();
+    let text = registry.render();
+    assert!(
+        text.contains("litellm_request_log_stream_body_over_bound_total 2"),
+        "{text}"
+    );
+}
