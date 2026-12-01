@@ -229,6 +229,27 @@ pub trait McpAdmission: Send + Sync {
     ) -> BoxFuture<'a, Result<Admission, AuthError>>;
 }
 
+/// Judges the gateway's own credentials behind the source IP's failure throttle, the one a refused
+/// bearer key or token feeds: an IP the throttle marks is refused before anything is verified, and
+/// an access token or bridge envelope that is refused (expired, revoked, altered, for another
+/// resource) counts as one failure of the IP. `Forbidden` is a credential that is genuine but
+/// reaches nothing, not a guess, and does not count.
+pub async fn admit_behind_throttle<A: ApiAuthentication>(
+    auth: &A,
+    admission: &dyn McpAdmission,
+    creds: &ApiCredentials,
+    ctx: &RequestContext,
+    scope: &RouteScope,
+) -> Result<Admission, AuthError> {
+    auth.check_ip_refused(ctx.client_ip).await?;
+    let admitted = admission.admit(creds, scope).await;
+    if matches!(admitted, Err(AuthError::Unauthenticated)) {
+        auth.count_ip_failure(ctx.client_ip, "gateway_credential_denied")
+            .await;
+    }
+    admitted
+}
+
 /// The one implementation of [`McpFlows`]: authentication, authorization, the catalog, the call
 /// pipeline and the virtual tools of tool search and proxy mode.
 pub struct McpGateway<A, P, Cat, Inv, K> {
@@ -495,7 +516,16 @@ where
                 envelope,
                 only_server,
             } = match &self.admission {
-                Some(admission) => admission.admit(&creds, scope).await?,
+                Some(admission) => {
+                    admit_behind_throttle(
+                        self.auth.as_ref(),
+                        admission.as_ref(),
+                        &creds,
+                        ctx,
+                        scope,
+                    )
+                    .await?
+                }
                 None => Admission::default(),
             };
             let authenticated = match granted {
