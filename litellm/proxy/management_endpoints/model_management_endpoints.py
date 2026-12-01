@@ -488,9 +488,7 @@ def _strategy_router_write_violation(
     carries_config: Final = incoming_params.complexity_router_config is not None
     config_violation: Final = validate_complexity_router_config_write(
         complexity_router_config=(
-            _effective_complexity_router_config(incoming_params, existing_params)
-            if carries_config
-            else None
+            _effective_complexity_router_config(incoming_params, existing_params) if carries_config else None
         )
     )
     if config_violation is not None:
