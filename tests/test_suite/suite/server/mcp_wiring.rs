@@ -129,3 +129,73 @@ async fn startup_logs_the_effective_mcp_settings() {
     assert_eq!(fields["tool_prefix_separator"], "-", "{line}");
     assert_eq!(fields["session_idle_timeout_secs"], 1800, "{line}");
 }
+
+fn table(raw: &str) -> toml::Value {
+    toml::from_str(raw).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn oauth_authorization_server_keys_are_checked_offline() {
+    let fx = Fixture::new("server_oauth_check");
+    let keys = |kids: [&str; 2]| {
+        toml::Value::Array(vec![
+            table(&format!(
+                "kid = \"{}\"\nsecret_ref = \"secret://env/OAUTH_KEY_ONE\"",
+                kids[0]
+            )),
+            table(&format!(
+                "kid = \"{}\"\nsecret_ref = \"secret://env/OAUTH_KEY_TWO\"",
+                kids[1]
+            )),
+        ])
+    };
+    let cases: [(&str, toml::Value); 6] = [
+        ("oauth.signing_keys", keys(["a", "a"])),
+        ("oauth.signing_keys", keys(["a", " "])),
+        (
+            "oauth.trusted_redirect_origins",
+            vec!["https://app.example.com/callback"].into(),
+        ),
+        ("oauth.native_callbacks", vec!["cursor://cb", " "].into()),
+        (
+            "oauth.idjag_apps",
+            toml::Value::Array(vec![
+                table("client_id = \"app\""),
+                table("client_id = \"app\""),
+            ]),
+        ),
+        ("oauth.signing_key", 1.into()),
+    ];
+    for (n, (key, value)) in cases.into_iter().enumerate() {
+        let (code, stderr) = check_config(
+            &format!("server_oauth_range_{n}"),
+            &mcp_config(&fx, key, value),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains("oauth"), "{key}: {stderr}");
+    }
+    let mut config = fx.config();
+    for (key, value) in [
+        ("oauth.signing_keys", keys(["k1", "k2"])),
+        (
+            "oauth.trusted_redirect_origins",
+            vec!["app.example.com", "*.example.org:8443"].into(),
+        ),
+        (
+            "oauth.native_callbacks",
+            vec!["cursor://anysphere.cursor-mcp/oauth/callback"].into(),
+        ),
+        (
+            "oauth.idjag_apps",
+            toml::Value::Array(vec![
+                table("client_id = \"public-app\""),
+                table("client_id = \"secret-app\"\nsecret_ref = \"secret://env/OAUTH_APP_SECRET\""),
+            ]),
+        ),
+    ] {
+        set(&mut config, key, value);
+    }
+    let (code, stderr) = check_config("server_oauth_ok", &toml::to_string(&config).unwrap());
+    assert_eq!(code, Some(0), "{stderr}");
+}

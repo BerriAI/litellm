@@ -165,10 +165,10 @@ use crate::config::{
 use crate::console_assets;
 use crate::hot_reload::ConfigWatcher;
 use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
-use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
-use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
 use crate::mcp_gateway;
 use crate::mcp_wiring;
+use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
+use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
 use crate::p9_wiring;
 use crate::providers::{self, NativeDeps, ProductionCredentials};
 use crate::signals::ShutdownSignals;
@@ -551,6 +551,7 @@ async fn start(
             license,
             counters: Arc::new(GateCounters::default()),
             login_capture: Some(mcp_credentials.capture()),
+            logout_hook: mcp_credentials.logout_hook(),
         },
         license_writer,
         p8_core.invitation_delivery(),
@@ -776,7 +777,8 @@ async fn start(
             resolver: &secrets.resolver,
         },
         life.tasks(),
-    )?;
+    )
+    .await?;
     let search_routes = serving.as_ref().map(|inference| {
         p9_wiring::search_routes(
             &pools,

@@ -1241,3 +1241,40 @@ async fn byok_token<S: OAuthFlows, A: SessionFlows>(
         Err(error) => error_body(&error),
     }
 }
+
+/// The routes of a deployment without an authorization server (no `public_base_url` or no signing
+/// key): every one answers 503, so a client learns that it is not configured rather than that the
+/// route does not exist.
+pub fn unconfigured_router() -> Router {
+    async fn unavailable() -> Response {
+        no_store(StatusCode::SERVICE_UNAVAILABLE.into_response())
+    }
+    [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-authorization-server/{*rest}",
+        "/.well-known/openid-configuration",
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/{*rest}",
+        "/.well-known/jwks.json",
+        "/.well-known/litellm-cli-auth",
+        "/oauth/client-metadata.json",
+        "/oauth/device_authorization",
+        "/register",
+        "/authorize",
+        "/authorize/flow",
+        "/authorize/connect",
+        "/authorize/complete",
+        "/authorize/device",
+        "/callback",
+        "/token",
+        "/revoke",
+        "/introspect",
+        "/v1/mcp/oauth/authorize",
+        "/v1/mcp/oauth/token",
+        "/v1/mcp/oauth/protected-resource",
+    ]
+    .into_iter()
+    .fold(Router::new(), |router, path| {
+        router.route(path, axum::routing::any(unavailable))
+    })
+}

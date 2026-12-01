@@ -85,7 +85,7 @@ use crate::startup::{Exit, LICENSE_EVALUATION, PgAuthenticator, StartupError, Ta
 pub(crate) type PgGate = Gate<PgLicenseRepo, UlidGen>;
 type Secrets = ProviderSecrets<PgCredentialRepo, Arc<KeyRing>, Arc<Resolver>>;
 type Webhooks = HttpWebhookClient<Secrets>;
-type PgSessions = Sessions<PgLoginRepo, RedisSessionStore, SystemClock, PgIdentityRepo>;
+pub(crate) type PgSessions = Sessions<PgLoginRepo, RedisSessionStore, SystemClock, PgIdentityRepo>;
 
 pub(crate) type PgAdminAuth = AdminAuth<Api, PgSessions>;
 type Orchestrator = LoginOrchestrator<
@@ -141,6 +141,8 @@ pub(crate) struct IdentityParts<'a> {
     pub(crate) counters: Arc<GateCounters>,
     /// Told about every completed OIDC login, so a login assertion can be kept for ID-JAG servers.
     pub(crate) login_capture: Option<Arc<dyn litellm_ports::mcp::LoginCaptureSink>>,
+    /// Told whenever a login session ends by logout, so the grants of that user end with it.
+    pub(crate) logout_hook: Arc<dyn litellm_app::identity::sessions::LogoutHook>,
 }
 
 /// Everything the identity side contributes to the running gateway.
@@ -149,6 +151,7 @@ pub(crate) struct Identity {
     pub(crate) gate: PgGate,
     surfaces: Router,
     admin_auth: PgAdminAuth,
+    sessions: Arc<PgSessions>,
     edge: PublicEdge,
     directory: IdentityDirectory<PgIdentityRepo>,
     evaluator: Arc<LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>>,
@@ -226,12 +229,15 @@ pub(crate) async fn build(
         cookies: cfg.session.cookies(),
     };
     let base_url = public_base_url(cfg)?;
-    let sessions = Arc::new(Sessions::new(
-        Arc::new(PgLoginRepo::new(parts.pools)),
-        RedisSessionStore::new(parts.redis.clone(), parts.keys.clone()),
-        directory.clone(),
-        SystemClock,
-    ));
+    let sessions = Arc::new(
+        Sessions::new(
+            Arc::new(PgLoginRepo::new(parts.pools)),
+            RedisSessionStore::new(parts.redis.clone(), parts.keys.clone()),
+            directory.clone(),
+            SystemClock,
+        )
+        .with_logout_hook(Arc::clone(&parts.logout_hook)),
+    );
     let orchestrator = |sessions: &Arc<PgSessions>| {
         LoginOrchestrator::new(
             Arc::clone(sessions),
@@ -543,6 +549,7 @@ pub(crate) async fn build(
         gate,
         surfaces,
         admin_auth,
+        sessions: Arc::clone(&sessions),
         edge: public_edge,
         directory,
         evaluator,
@@ -576,6 +583,11 @@ impl Identity {
     }
 
     /// The authentication of the management routes, for the groups other phases mount.
+    /// The login sessions, which the authorization server authenticates its browser steps with.
+    pub(crate) fn sessions(&self) -> Arc<PgSessions> {
+        Arc::clone(&self.sessions)
+    }
+
     pub(crate) fn admin_auth(&self) -> PgAdminAuth {
         self.admin_auth.clone()
     }

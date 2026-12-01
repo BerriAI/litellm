@@ -381,6 +381,7 @@ impl BootstrapConfig {
         self.a2a.check()?;
         self.harness.check(self.server.public_base_url())?;
         self.mcp.check()?;
+        self.oauth.check()?;
         if self.http.record.is_some() {
             return Err(invalid(
                 "http.record",
@@ -2095,7 +2096,10 @@ impl Default for ProvidersSection {
     }
 }
 
-/// `[oauth]` (plan P5 Task 16): the leader-elected refresh of provider OAuth access tokens.
+/// `[oauth]`: the leader-elected refresh of provider OAuth access tokens (plan P5 Task 16) and the
+/// gateway as OAuth authorization server (design §8.10.12, plan P7 Tasks 25 to 28b). The
+/// authorization server is served when `server.public_base_url` is set and `signing_keys` is not
+/// empty; without either its routes answer 503.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct OauthSection {
@@ -2103,6 +2107,31 @@ pub(crate) struct OauthSection {
     pub(crate) refresh: bool,
     /// Where a GitHub token is exchanged for a Copilot token; GitHub.com when unset.
     pub(crate) copilot_token_url: Option<Url>,
+    /// Ed25519 keys the gateway signs its tokens with, oldest first: the last signs, all verify.
+    pub(crate) signing_keys: Vec<OauthSigningKey>,
+    /// `host[:port]` or `*.suffix[:port]` of https origins a downstream client may redirect to.
+    pub(crate) trusted_redirect_origins: Vec<String>,
+    /// Custom scheme callbacks of native clients, compared byte for byte.
+    pub(crate) native_callbacks: Vec<String>,
+    /// Applications that may present ID-JAG assertions and token exchange subject tokens.
+    pub(crate) idjag_apps: Vec<OauthIdJagApp>,
+}
+
+/// One entry of `oauth.signing_keys`: the key id and the reference of the PEM private key.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OauthSigningKey {
+    pub(crate) kid: String,
+    pub(crate) secret_ref: SecretRef,
+}
+
+/// One entry of `oauth.idjag_apps`: a registered client id, and the reference of its secret when
+/// it authenticates with one.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OauthIdJagApp {
+    pub(crate) client_id: String,
+    pub(crate) secret_ref: Option<SecretRef>,
 }
 
 impl Default for OauthSection {
@@ -2110,7 +2139,57 @@ impl Default for OauthSection {
         OauthSection {
             refresh: true,
             copilot_token_url: None,
+            signing_keys: Vec::new(),
+            trusted_redirect_origins: Vec::new(),
+            native_callbacks: Vec::new(),
+            idjag_apps: Vec::new(),
         }
+    }
+}
+
+impl OauthSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        let mut kids = BTreeSet::new();
+        for key in &self.signing_keys {
+            if key.kid.trim().is_empty() || !kids.insert(key.kid.as_str()) {
+                return Err(invalid(
+                    "oauth.signing_keys",
+                    "key ids must be non-empty and unique",
+                ));
+            }
+        }
+        if self
+            .trusted_redirect_origins
+            .iter()
+            .any(|origin| litellm_domain::oauth::redirect::OriginPattern::parse(origin).is_none())
+        {
+            return Err(invalid(
+                "oauth.trusted_redirect_origins",
+                "must be `host[:port]` or `*.suffix[:port]`",
+            ));
+        }
+        if self
+            .native_callbacks
+            .iter()
+            .any(|uri| uri.trim().is_empty())
+        {
+            return Err(invalid(
+                "oauth.native_callbacks",
+                "must not hold an empty entry",
+            ));
+        }
+        let mut apps = BTreeSet::new();
+        if self
+            .idjag_apps
+            .iter()
+            .any(|app| app.client_id.trim().is_empty() || !apps.insert(app.client_id.as_str()))
+        {
+            return Err(invalid(
+                "oauth.idjag_apps",
+                "client ids must be non-empty and unique",
+            ));
+        }
+        Ok(())
     }
 }
 
