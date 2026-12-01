@@ -865,6 +865,45 @@ def test_initialize_callbacks_on_proxy_mounts_the_metrics_endpoint_for_prometheu
     assert _metrics_mounts() == mounts_before + 1
 
 
+@pytest.mark.parametrize("as_list", [False, True], ids=["string_value", "list_value"])
+def test_initialize_callbacks_on_proxy_applies_its_settings_to_a_single_string_entry(
+    probe_config_path: str, as_list: bool
+):
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import OPTIONAL_PresidioPIIMasking
+
+    initialize_callbacks_on_proxy(
+        value=["presidio"] if as_list else "presidio",
+        premium_user=False,
+        config_file_path=probe_config_path,
+        litellm_settings={"presidio_logging_only": True},
+        callback_specific_params={
+            "presidio": {
+                "presidio_analyzer_api_base": "http://analyzer.test",
+                "presidio_anonymizer_api_base": "http://anonymizer.test",
+            }
+        },
+    )
+
+    (presidio,) = litellm.callbacks
+    assert isinstance(presidio, OPTIONAL_PresidioPIIMasking)
+    assert presidio.event_hook == GuardrailEventHooks.logging_only
+    assert presidio.presidio_analyzer_api_base == "http://analyzer.test/"
+
+
+@pytest.mark.parametrize("as_list", [False, True], ids=["string_value", "list_value"])
+def test_initialize_callbacks_on_proxy_loads_a_premium_only_single_string_entry_for_a_premium_user(
+    probe_config_path: str, as_list: bool
+):
+    initialize_callbacks_on_proxy(
+        value=["openai_moderations"] if as_list else "openai_moderations",
+        premium_user=True,
+        config_file_path=probe_config_path,
+        litellm_settings={},
+    )
+
+    assert _loaded_callback_names() == ("ENTERPRISE_OpenAI_Moderation",)
+
+
 def _credential(name: str, values: dict[str, object]) -> CredentialItem:
     return CredentialItem(credential_name=name, credential_values=values, credential_info={})
 
