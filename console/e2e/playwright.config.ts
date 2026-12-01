@@ -10,7 +10,7 @@ export default defineConfig({
   workers: 1,
   retries: 0,
   // A case waits for a real gateway: a request log is written after its flush interval.
-  timeout: 120_000,
+  timeout: 60_000,
   expect: { timeout: 15_000 },
   reporter: [['json']],
   use: {
