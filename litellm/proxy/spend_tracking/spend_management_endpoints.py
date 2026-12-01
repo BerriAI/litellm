@@ -54,6 +54,7 @@ from litellm.proxy.auth.authorization_dependencies import (
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.openai_error_payload import error_status_code, openai_error_param, openai_error_type
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.spend_tracking import clickhouse_spend_logs
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_tracked, drop_committed_spend
 from litellm.proxy.spend_tracking.session_page import (
     AGENT_CALL_TYPE_SQL,
@@ -111,6 +112,13 @@ _SPAN_TYPE_SQL_CONDITIONS: Final[Mapping[str, str]] = MappingProxyType(
             f"(call_type NOT IN {MCP_CALL_TYPES_SQL} AND call_type != {AGENT_CALL_TYPE_SQL} "
             f"AND call_type NOT IN {_BATCH_CALL_TYPES_SQL})"
         ),
+    }
+)
+_SPAN_TYPE_CALL_TYPES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        "mcp": clickhouse_spend_logs.quoted_literals(MCP_CALL_TYPES_SQL),
+        "agent": clickhouse_spend_logs.quoted_literals(AGENT_CALL_TYPE_SQL),
+        "batch": clickhouse_spend_logs.quoted_literals(_BATCH_CALL_TYPES_SQL),
     }
 )
 _SPEND_LOG_LIST_COLUMNS: Final = """
@@ -2708,6 +2716,19 @@ async def ui_view_spend_logs(
             param="span_type",
             code=status.HTTP_400_BAD_REQUEST,
         )
+    if _reads_spend_logs_from_clickhouse(user_api_key_dict, route=get_request_route(request)):
+        clickhouse_refusal: Final = clickhouse_spend_logs.refusal(
+            search=search,
+            used_client_oauth_token=used_client_oauth_token,
+            error_code=error_code,
+            sort_by=sort_by,
+            min_spend=min_spend,
+            max_spend=max_spend,
+            page=page,
+            page_size=page_size,
+        )
+        if clickhouse_refusal is not None:
+            raise clickhouse_refusal
 
     try:
         is_admin_view: Final = is_admin_view_safe(user_api_key_dict=user_api_key_dict)
@@ -2869,6 +2890,36 @@ async def ui_view_spend_logs(
                         detail={"error": f"Not authorized to view team spend for team_id={team_id}"},
                     )
                 where_conditions["team_id"] = team_id
+        if _reads_spend_logs_from_clickhouse(user_api_key_dict, route=get_request_route(request)):
+            return await clickhouse_spend_logs.list_spend_logs(
+                clickhouse_spend_logs.SpendLogListRequest(
+                    start=start_date_obj,
+                    end=end_date_obj,
+                    api_key=api_key,
+                    team_id=team_id,
+                    user_id=user_id,
+                    request_id=request_id,
+                    model=model,
+                    model_id=model_id,
+                    model_group=model_group,
+                    end_user=end_user,
+                    key_alias=key_alias,
+                    session_id=session_id,
+                    status_filter=status_filter,
+                    cache_hit_filter=cache_hit_filter,
+                    min_spend=min_spend,
+                    max_spend=max_spend,
+                    error_message=error_message,
+                    excluded_api_keys=_INTERNAL_HEALTH_CHECK_API_KEYS if exclude_internal_health_checks else (),
+                    span_type=span_type,
+                    span_call_types=_SPAN_TYPE_CALL_TYPES,
+                    sort_order=sort_order,
+                    page=page,
+                    page_size=page_size,
+                    count_cap=SPEND_LOGS_PAGINATION_COUNT_CAP,
+                    session_paging=group_by_session is True and not is_v2,
+                )
+            )
         # Calculate skip value for pagination
         skip: Final = (page - 1) * page_size
 
@@ -3429,6 +3480,11 @@ async def ui_view_request_response_for_request_id(
             request_id=request_id,
             window=window,
         )
+
+    if _reads_spend_logs_from_clickhouse(user_api_key_dict, route=f"/spend/logs/ui/{request_id}"):
+        clickhouse_payload: Final = await clickhouse_spend_logs.spend_log_payload(request_id, window.start, window.end)
+        if clickhouse_payload is not None:
+            return clickhouse_payload
 
     custom_loggers: Final = litellm.logging_callback_manager.get_active_additional_logging_utils_from_custom_logger()
     spend_log_row: Final = (
@@ -4966,6 +5022,16 @@ def _reads_spend_logs_as_key(user_api_key_dict: UserAPIKeyAuth, *, route: str) -
         or user_api_key_dict.user_role == LitellmUserRoles.ORG_ADMIN
         or _can_user_view_spend_log(user_api_key_dict=user_api_key_dict)
         or is_no_auth_dev_mode(master_key, general_settings_view())
+    )
+
+
+def _reads_spend_logs_from_clickhouse(user_api_key_dict: UserAPIKeyAuth, *, route: str) -> bool:
+    from litellm.proxy.proxy_server import general_settings_view  # noqa: PLC0415  # proxy_server imports this module
+
+    return (
+        clickhouse_spend_logs.enabled(general_settings_view())
+        and is_admin_view_safe(user_api_key_dict=user_api_key_dict)
+        and not _reads_spend_logs_as_key(user_api_key_dict, route=route)
     )
 
 

@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from litellm.rust_bridge._native import NativeClickHouseSpendConfig, NativeClickHouseSpendStorage
+from litellm.rust_bridge.clickhouse import ClickHouseSpendStorage, SpendLogFilter, SpendStorageConfig
 from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec
 
 pytestmark = pytest.mark.requires_rust_extension
@@ -107,3 +108,126 @@ async def test_native_spend_schema_uses_writer_credentials_and_surfaces_failure(
     assert recording_server.requests[0].headers["authorization"] == (
         "Basic " + base64.b64encode(b"writer:p@ss/word%").decode()
     )
+
+
+_SPEND_LOG_FILTER: Final = SpendLogFilter(
+    start_ms=1_000,
+    end_ms=2_000,
+    has_api_key=0,
+    api_key="",
+    has_team_id=1,
+    team_id="team' OR '1'='1",
+    has_user_id=0,
+    user_id="",
+    request_id="",
+    has_model=0,
+    model="",
+    has_model_id=0,
+    model_id="",
+    has_model_group=0,
+    model_group="",
+    has_end_user=0,
+    end_user="",
+    has_key_alias=0,
+    key_alias="",
+    session_id="",
+    status="",
+    cache_hit="",
+    has_error_message=0,
+    error_message="",
+    has_min_spend=1,
+    min_spend=0.5,
+    has_max_spend=0,
+    max_spend=0.0,
+    excluded_api_keys=("health", "probe"),
+    span_call_types=("call_mcp_tool",),
+    span_excluded=1,
+)
+
+
+def _read_query(recording_server: RecordingServer) -> dict[str, list[str]]:
+    return parse_qs(urlsplit(recording_server.requests[0].path).query, keep_blank_values=True)
+
+
+@pytest.mark.parametrize(("descending", "direction"), ((True, "start_time DESC"), (False, "start_time ASC")))
+@pytest.mark.asyncio
+async def test_spend_log_page_is_a_readonly_parameterized_read(
+    recording_server: RecordingServer, descending: bool, direction: str
+) -> None:
+    recording_server.enqueue(ResponseSpec(body={"data": [{"request_id": "request-1", "start_ms": "1500"}]}))
+    storage: Final = ClickHouseSpendStorage(SpendStorageConfig(recording_server.base_url, "spend_test"))
+    rows: Final = await storage.list_spend_logs(
+        {**_SPEND_LOG_FILTER, "limit": 50, "offset": 100}, descending=descending
+    )
+    assert rows == [{"request_id": "request-1", "start_ms": "1500"}]
+    sql: Final = recording_server.requests[0].raw_body.decode()
+    assert direction in sql
+    assert "team'" not in sql
+    query: Final = _read_query(recording_server)
+    assert {
+        name: query[name]
+        for name in (
+            "readonly",
+            "database",
+            "param_has_team_id",
+            "param_team_id",
+            "param_has_api_key",
+            "param_api_key",
+            "param_start_ms",
+            "param_end_ms",
+            "param_has_min_spend",
+            "param_min_spend",
+            "param_excluded_api_keys",
+            "param_span_call_types",
+            "param_span_excluded",
+            "param_limit",
+            "param_offset",
+        )
+    } == {
+        "readonly": ["1"],
+        "database": ["spend_test"],
+        "param_has_team_id": ["1"],
+        "param_team_id": ["team' OR '1'='1"],
+        "param_has_api_key": ["0"],
+        "param_api_key": [""],
+        "param_start_ms": ["1000"],
+        "param_end_ms": ["2000"],
+        "param_has_min_spend": ["1"],
+        "param_min_spend": ["0.5"],
+        "param_excluded_api_keys": ["['health','probe']"],
+        "param_span_call_types": ["['call_mcp_tool']"],
+        "param_span_excluded": ["1"],
+        "param_limit": ["50"],
+        "param_offset": ["100"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_spend_log_count_and_payload_return_clickhouse_rows(recording_server: RecordingServer) -> None:
+    recording_server.expected_requests = 2
+    recording_server.enqueue(ResponseSpec(body={"data": [{"total": "3"}]}))
+    recording_server.enqueue(ResponseSpec(body={"data": [{"request_id": "request-1", "messages": "[]"}]}))
+    storage: Final = ClickHouseSpendStorage(SpendStorageConfig(recording_server.base_url, "spend_test"))
+    assert await storage.count_spend_logs({**_SPEND_LOG_FILTER, "limit": 10_001}) == [{"total": "3"}]
+    assert await storage.spend_log_payload({"request_id": "request-1", "start_ms": 0, "end_ms": 9}) == [
+        {"request_id": "request-1", "messages": "[]"}
+    ]
+    count, payload = (parse_qs(urlsplit(request.path).query) for request in recording_server.requests)
+    assert (count["param_limit"], "param_offset" in count) == (["10001"], False)
+    assert (payload["param_request_id"], payload["readonly"]) == (["request-1"], ["1"])
+
+
+@pytest.mark.asyncio
+async def test_spend_log_read_rejects_incomplete_params_before_io(recording_server: RecordingServer) -> None:
+    recording_server.expected_requests = 0
+    storage: Final = _storage(recording_server.base_url)
+    with pytest.raises(ValueError, match="start_ms"):
+        await storage.spend_log_payload({"request_id": "request-1"})
+    assert recording_server.requests == []
+
+
+@pytest.mark.asyncio
+async def test_spend_log_read_surfaces_clickhouse_failure(recording_server: RecordingServer) -> None:
+    recording_server.enqueue(ResponseSpec(status=500, body="failed"))
+    with pytest.raises(RuntimeError, match="query failed with HTTP status 500"):
+        await _storage(recording_server.base_url).spend_log_payload({"request_id": "r", "start_ms": 0, "end_ms": 1})

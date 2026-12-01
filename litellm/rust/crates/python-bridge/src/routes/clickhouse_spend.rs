@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
 
 use litellm_http::ClientVariant;
-use litellm_spend_clickhouse::{Config, Error};
+use litellm_spend_clickhouse::{
+    Config, Error, SpendLogCount, SpendLogLookup, SpendLogPage, SpendLogPayload, SpendLogsCount,
+    SpendLogsNewestFirst, SpendLogsOldestFirst, read,
+};
+use litellm_storage_clickhouse::Query;
 use pyo3::{
     exceptions::{PyOverflowError, PyRuntimeError, PyValueError},
     prelude::*,
@@ -78,6 +82,51 @@ impl NativeClickHouseSpendStorage {
                 )
                 .await
             },
+            map_error,
+        )
+    }
+
+    fn list_spend_logs<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = litellm_host_python::from_py_argument)] params: SpendLogPage,
+        descending: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if descending {
+            self.read::<SpendLogsNewestFirst>(py, params)
+        } else {
+            self.read::<SpendLogsOldestFirst>(py, params)
+        }
+    }
+
+    fn count_spend_logs<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = litellm_host_python::from_py_argument)] params: SpendLogCount,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.read::<SpendLogsCount>(py, params)
+    }
+
+    fn spend_log_payload<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = litellm_host_python::from_py_argument)] params: SpendLogLookup,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.read::<SpendLogPayload>(py, params)
+    }
+}
+
+impl NativeClickHouseSpendStorage {
+    fn read<'py, Q>(&self, py: Python<'py>, params: Q::Params) -> PyResult<Bound<'py, PyAny>>
+    where
+        Q: Query,
+        Q::Params: Send + Sync + 'static,
+    {
+        let client = crate::http::host_client(py, ClientVariant::NoRedirect)?;
+        let config = self.config.clone();
+        crate::execution::run_async(
+            py,
+            async move { read::<Q>(&client, &config, &params).await },
             map_error,
         )
     }

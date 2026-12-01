@@ -131,6 +131,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "plugins",
     "provider_url_destination_allowed_hosts",
     "proxy_config_reload_interval_seconds",
+    "read_spend_logs_from_clickhouse",
     "redact_tokens_in_spend_logs",
     "reject_clientside_metadata_tags",
     "reject_unregistered_guardrails",
