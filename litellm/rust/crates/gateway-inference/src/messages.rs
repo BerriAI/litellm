@@ -28,9 +28,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    Checked, Error, Gateway, JsonObject,
+    CallType, Checked, Error, Gateway, JsonObject,
     error::ErrorFormat,
-    hooks::CallType,
     model_restamp::{ReportedModel, Stamp},
     observed_stream::ObservedStream,
     pricing,
@@ -161,7 +160,7 @@ impl<H: Host> Endpoint for MessagesAttempt<'_, H> {
     fn render(ran: Self::Output, reported: ReportedModel<'_>) -> Result<Response, Error> {
         let stream =
             Sse::<Messages, _, _>::new(Json, |error| Bytes::from(Error::from(error).sse_frame()));
-        let ran = reported.answer(ran, message_start);
+        let ran = reported.restamp(ran, message_start);
         Ok(litellm_host_http::render(
             stream,
             stream_outcome::bytes(ran),
@@ -482,7 +481,7 @@ pub(crate) fn read_event(data: &str) -> Reading {
         Ok(MessagesStreamEvent::ContentBlockDelta { .. }) => Reading::of(Kind::Content),
         Ok(MessagesStreamEvent::Error { error }) => Reading::of(Kind::Failed {
             status: error.error_type.status(),
-            answer: data.to_owned(),
+            data: data.to_owned(),
         }),
         Ok(
             MessagesStreamEvent::ContentBlockStart { .. }
@@ -826,7 +825,7 @@ mod tests {
             read_event(data),
             Reading::of(Kind::Failed {
                 status,
-                answer: data.to_owned()
+                data: data.to_owned()
             })
         );
     }

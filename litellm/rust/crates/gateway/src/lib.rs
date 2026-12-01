@@ -45,8 +45,8 @@ pub use resources::Resources;
 pub use state::AppState;
 pub use stored::{Loaded, StoredConfig};
 
-/// The gateway served through the native host.
-pub type Gateway = litellm_gateway_inference::Gateway<host::NativeHost>;
+/// The gateway served through the Rust host.
+pub type Gateway = litellm_gateway_inference::Gateway<host::RustHost>;
 
 use std::{path::Path, sync::Arc};
 
@@ -204,7 +204,7 @@ pub(crate) async fn inference_over(
         router,
         boot::configured(&config.litellm_settings, variables),
         routing,
-        host::NativeHost::new(Arc::new(callbacks), Arc::new(windows)),
+        host::RustHost::new(Arc::new(callbacks), Arc::new(windows)),
     )?
     .with_body_check(litellm_gateway_inference::BodyCheck::new(
         &config.general_settings,
@@ -262,7 +262,7 @@ pub fn router(state: AppState, config: &Config) -> Router {
     )
     .route_layer(axum::middleware::from_fn_with_state(
         state.auth(config),
-        litellm_gateway_auth::authenticate::<host::NativeRows>,
+        litellm_gateway_auth::authenticate::<host::RustRows>,
     ));
     let inference = middleware::allowlisted(
         inference,

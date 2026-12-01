@@ -200,7 +200,7 @@ fn azure_ad_token_failure(py: Python<'_>, error: PyErr) -> PyErr {
     }
 }
 
-/// What Python's `get_azure_ad_token` raises for a native client secret flow that failed with
+/// What Python's `get_azure_ad_token` raises for a Rust client secret flow that failed with
 /// `error`, or `None` when the failure did not come from the token endpoint.
 pub(crate) fn entra_token_error(
     py: Python<'_>,
@@ -468,10 +468,10 @@ else:
         Some("mapped reason"),
         "[('reason', \"HTTPSConnection(host='login.microsoftonline.com', port=443): Failed to establish a new connection: [Errno 111] Connection refused\")]"
     )]
-    fn a_native_entra_failure_raises_what_the_host_builds(
+    fn a_rust_entra_failure_raises_what_the_host_builds(
         #[case] failure: EntraTokenFailure,
         #[case] raised: Option<&str>,
-        #[case] asked: &str,
+        #[case] expected_calls: &str,
     ) {
         let error = acquisition_failure(failure);
         with_fake_host(|py, locals| {
@@ -481,7 +481,7 @@ else:
                 mapped.map(|mapped| mapped.value(py).str().unwrap().to_string()),
                 raised.map(str::to_string)
             );
-            assert_eq!(calls(locals), asked);
+            assert_eq!(calls(locals), expected_calls);
         });
     }
 
@@ -520,7 +520,7 @@ else:
         #[case] source: &std::ffi::CStr,
         #[case] class: &str,
         #[case] message: &str,
-        #[case] asked: &str,
+        #[case] expected_calls: &str,
     ) {
         with_fake_host(|py, locals| {
             py.run(source, Some(locals), Some(locals)).unwrap();
@@ -551,7 +551,7 @@ else:
 
             assert_eq!(error.get_type(py).name().unwrap().to_string(), class);
             assert_eq!(error.value(py).str().unwrap().to_string(), message);
-            assert_eq!(calls(locals), asked);
+            assert_eq!(calls(locals), expected_calls);
         });
     }
 
@@ -713,7 +713,7 @@ else:
         #[case] host: &str,
         #[case] reason: RequestsReason,
         #[case] text: Option<&str>,
-        #[case] asked: &str,
+        #[case] expected_calls: &str,
     ) {
         with_fake_host(|py, locals| {
             let worded =
@@ -721,7 +721,7 @@ else:
                     .unwrap();
 
             assert_eq!(worded.as_deref(), text);
-            assert_eq!(calls(locals), asked);
+            assert_eq!(calls(locals), expected_calls);
         });
     }
 

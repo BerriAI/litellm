@@ -16,7 +16,7 @@ use litellm_gateway_auth_core::{
 };
 use litellm_redis_store::spend_counters::SpendCounter;
 
-use crate::host::NativeRows;
+use crate::host::RustRows;
 
 /// `general_settings.apply_user_budget_to_team_keys`: a key in a team is held to its owner's
 /// budget too. `admit` sends a config that sets it to Python, so the gateway plans with it off.
@@ -46,7 +46,7 @@ fn planned(
 /// The counters `identity` reserves against. The master key belongs to nothing, so it holds only
 /// the budget of the end user its request names, as Python's does.
 pub(crate) fn counters(
-    identity: &Authenticated<NativeRows>,
+    identity: &Authenticated<RustRows>,
     settings: Settings,
 ) -> Vec<PlannedCounter> {
     let Caller {
@@ -212,7 +212,7 @@ mod tests {
         }
     }
 
-    fn caller(holder: Holder<NativeRows>, end_user: EndUserRecord) -> Authenticated<NativeRows> {
+    fn caller(holder: Holder<RustRows>, end_user: EndUserRecord) -> Authenticated<RustRows> {
         Authenticated::from(Caller {
             credential: Credential::Key {
                 key: Key::stored("hash", None).with_budget(Budget {
@@ -257,7 +257,7 @@ mod tests {
     }
 
     fn planned(
-        identity: &Authenticated<NativeRows>,
+        identity: &Authenticated<RustRows>,
         settings: Settings,
     ) -> Vec<(String, String, String, f64, f64)> {
         counters(identity, settings)
@@ -341,7 +341,7 @@ mod tests {
     }, false)]
     #[case::a_personal_key(Holder::User(Named::Stored(user(Some(30.0)))), true)]
     fn a_team_key_skips_its_owners_budget_unless_told_to_apply_it(
-        #[case] holder: Holder<NativeRows>,
+        #[case] holder: Holder<RustRows>,
         #[case] holds_the_user: bool,
     ) {
         let kinds = planned(
@@ -397,7 +397,7 @@ mod tests {
         membership: None,
     }, None)]
     fn a_members_counter_needs_the_owners_row_and_starts_from_zero_without_a_membership(
-        #[case] holder: Holder<NativeRows>,
+        #[case] holder: Holder<RustRows>,
         #[case] expected: Option<(f64, f64)>,
     ) {
         let held = counters(

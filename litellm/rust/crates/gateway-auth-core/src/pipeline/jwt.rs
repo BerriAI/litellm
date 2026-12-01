@@ -751,7 +751,7 @@ mod tests {
     #[tokio::test]
     async fn an_admin_header_team_the_host_declines_ends_the_call() {
         let host = ScriptedHost {
-            teams: HashMap::from([("t1", Err(Error::HostDeclined))]),
+            teams: HashMap::from([("t1", Err(Error::NeedsPython))]),
             users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
             ..host(json!({"sub": "u1", "scope": "litellm_proxy_admin"}))
         };
@@ -767,7 +767,7 @@ mod tests {
         let denial = authorize_with(&host, request, &settings, PROVISIONED)
             .await
             .unwrap_err();
-        assert_eq!(denial, Error::HostDeclined);
+        assert_eq!(denial, Error::NeedsPython);
     }
 
     #[tokio::test]
@@ -1229,10 +1229,10 @@ mod tests {
         let identity = authorize_with(&host, request(CHAT), &settings(config), PROVISIONED).await;
 
         assert_eq!(team_id_of(&identity), Ok(Some("t5")));
-        let asked = calls(&host)
+        let called = calls(&host)
             .into_iter()
             .find(|call| call.starts_with("delegated"));
-        assert_eq!(asked.as_deref(), Some(expected));
+        assert_eq!(called.as_deref(), Some(expected));
     }
 
     /// A managed agent's authentication is recorded only once the request is allowed. An agent a

@@ -20,7 +20,7 @@ use crate::{
         Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
         UncountedRetries,
     },
-    host_index::python_str,
+    host_index::id_text,
     lookup::Lookup,
     mock::MockFailure,
     model_info::provider_model_id,
@@ -34,7 +34,7 @@ use crate::{
 
 mod stream;
 
-pub use self::stream::{StreamOrigin, StreamPolicy, TakeOver, Unanswered};
+pub use self::stream::{NoResponse, StreamOrigin, StreamPolicy, TakeOver};
 
 #[derive(Clone, Debug)]
 pub struct RouterResponse<R> {
@@ -757,7 +757,7 @@ impl<H: RouterHost> Call<'_, H> {
                     }
                     _ => unroutable = None,
                 }
-                let group = unroutable.as_ref().map_or(group, python_str);
+                let group = unroutable.as_ref().map_or(group, id_text);
                 hop += 1;
                 self.host.observe(&RouterEvent::RetryLogged {
                     scope: at.scope,
@@ -875,7 +875,7 @@ impl<H: RouterHost> Call<'_, H> {
         let (strategy, _) = crate::strategy::routing_context(
             &snapshot.registry,
             &snapshot.settings.routing_strategy,
-            request.routing_strategy.as_deref(),
+            request.routing_strategy.as_ref(),
             &kind,
             &target.group,
         );
@@ -1774,9 +1774,14 @@ impl<H: RouterHost> Call<'_, H> {
         deployment: &crate::registry::Deployment,
         failure: &AttemptError,
     ) {
-        let counted = if failure.answered_tokens > 0 {
+        let counted = if failure.billed_response_tokens > 0 {
             self.health()
-                .add_usage(deployment, None, f64::from(failure.answered_tokens), 1.0)
+                .add_usage(
+                    deployment,
+                    None,
+                    f64::from(failure.billed_response_tokens),
+                    1.0,
+                )
                 .await
                 .map(|_| ())
         } else if failure.uncounted_request {

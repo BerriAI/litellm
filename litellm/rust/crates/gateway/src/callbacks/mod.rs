@@ -1,4 +1,4 @@
-//! The callbacks the gateway runs itself around an inference call, the native counterpart of
+//! The callbacks the gateway runs itself around an inference call, the Rust counterpart of
 //! the proxy's `custom_logger_v2` dispatcher. [`Callbacks`] holds them in the order Python runs
 //! them, and the [`Call`] of one request runs each hook the route tells it over them in that
 //! order, reading and patching the call's record (`litellm_gateway_inference::record`) by contract field
@@ -43,10 +43,10 @@ use strum::VariantArray;
 use self::{
     fields::FROM_THE_PAYLOAD,
     flushing::Held,
-    hosted::Answers,
+    hosted::HostCallHandler,
     payloads::{Logged, LoggingPayloads},
 };
-use crate::host::NativeRows;
+use crate::host::RustRows;
 
 /// A hook the gateway runs for a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, VariantArray)]
@@ -116,7 +116,7 @@ enum Cause {
     NoRecord,
 }
 
-type FromCaller = Box<dyn Fn(&Authenticated<NativeRows>) -> RequestState + Send + Sync>;
+type FromCaller = Box<dyn Fn(&Authenticated<RustRows>) -> RequestState + Send + Sync>;
 
 /// One callback of the stage and how its state for a request is made.
 pub struct Registered {
@@ -125,13 +125,13 @@ pub struct Registered {
     /// handed the caller's `UserAPIKeyAuth`. `None` takes the callback's own `request_state`.
     from_caller: Option<FromCaller>,
     /// What answers the callback's host calls, for a callback that makes them.
-    host: Option<Arc<dyn Answers>>,
+    host: Option<Arc<dyn HostCallHandler>>,
     /// The sink a batching callback logs to, held for as long as this config is served.
     _held: Option<Arc<Held>>,
 }
 
 impl Registered {
-    pub fn hosted(callback: Arc<dyn ErasedCallback>, host: Arc<dyn Answers>) -> Self {
+    pub fn hosted(callback: Arc<dyn ErasedCallback>, host: Arc<dyn HostCallHandler>) -> Self {
         Self {
             callback,
             from_caller: None,
@@ -151,7 +151,7 @@ impl Registered {
     /// `callback`, with its state for each request made from that request's caller.
     pub fn for_caller<C: Callback>(
         callback: Arc<C>,
-        state: impl Fn(&Authenticated<NativeRows>) -> C::State + Send + Sync + 'static,
+        state: impl Fn(&Authenticated<RustRows>) -> C::State + Send + Sync + 'static,
     ) -> Self {
         Self {
             callback,
@@ -222,7 +222,7 @@ impl Callbacks {
         }
     }
 
-    pub(crate) fn begin(self: &Arc<Self>, identity: &Authenticated<NativeRows>) -> Call {
+    pub(crate) fn begin(self: &Arc<Self>, identity: &Authenticated<RustRows>) -> Call {
         Call {
             charged: fields::charged(identity),
             states: self
@@ -427,18 +427,23 @@ mod tests {
     async fn in_call<T>(hooks: impl std::future::Future<Output = T>) -> T {
         record::scope(record::CallRecord::new(), hooks).await
     }
-    type Answer = fn(&HookInput) -> HookOutput;
+    type HookBehavior = fn(&HookInput) -> HookOutput;
 
     /// A callback that writes `<name>:<what it read of the limit statuses>` to the log all the
     /// callbacks of a test share, counts the hooks it saw of one request in its own state, and
-    /// answers as `answer` says.
+    /// answers as `behavior` says.
     struct Scripted {
         manifest: Manifest,
         log: Log,
-        answer: Answer,
+        behavior: HookBehavior,
     }
 
-    fn scripted(name: &str, log: &Log, hooks: &[Subscription], answer: Answer) -> Arc<Scripted> {
+    fn scripted(
+        name: &str,
+        log: &Log,
+        hooks: &[Subscription],
+        behavior: HookBehavior,
+    ) -> Arc<Scripted> {
         Arc::new(Scripted {
             manifest: Manifest {
                 selection: Selection::named(name),
@@ -446,7 +451,7 @@ mod tests {
                 has_request_state: true,
             },
             log: log.clone(),
-            answer,
+            behavior,
         })
     }
 
@@ -475,7 +480,7 @@ mod tests {
                 nth.unwrap_or(0),
                 statuses.map_or_else(|| "-".to_owned(), ToString::to_string),
             ));
-            Box::pin(async move { (self.answer)(input) })
+            Box::pin(async move { (self.behavior)(input) })
         }
     }
 
@@ -624,12 +629,12 @@ mod tests {
     #[tokio::test]
     async fn what_ends_the_pre_call_hook_keeps_later_callbacks_from_the_call(
         #[case] subscription: Subscription,
-        #[case] answer: Answer,
+        #[case] behavior: HookBehavior,
         #[case] ended: &str,
     ) {
         let log = Log::default();
         let call = call(vec![
-            scripted("first", &log, &[subscription], answer),
+            scripted("first", &log, &[subscription], behavior),
             scripted("second", &log, &[pre_call()], silent),
         ])
         .await;
@@ -647,11 +652,11 @@ mod tests {
     #[case::a_write_its_manifest_does_not_declare(overwrites)]
     #[tokio::test]
     async fn what_a_callback_does_wrong_on_the_log_never_keeps_the_log_from_the_next(
-        #[case] answer: Answer,
+        #[case] behavior: HookBehavior,
     ) {
         let log = Log::default();
         let call = call(vec![
-            scripted("first", &log, &[ended()], answer),
+            scripted("first", &log, &[ended()], behavior),
             scripted("second", &log, &[ended()], silent),
         ])
         .await;

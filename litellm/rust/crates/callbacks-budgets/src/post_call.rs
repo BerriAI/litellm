@@ -206,18 +206,18 @@ mod tests {
             release(&released, &host, &mut held, &[None]).await.unwrap();
             held
         });
-        let mut asked = Vec::new();
+        let mut host_calls = Vec::new();
         let held = loop {
             match body.resume().await.unwrap() {
                 CoroutineState::Yielded(HostRequest { call, reply, .. }) => {
-                    asked.push(call);
+                    host_calls.push(call);
                     reply.send(Ok(serde_json::json!([7.0])));
                 }
                 CoroutineState::Complete(held) => break held,
             }
         };
 
-        assert_eq!(asked, ["stored_spend"]);
+        assert_eq!(host_calls, ["stored_spend"]);
         assert_eq!(value(&budgets), Some(7.0));
         assert_eq!(held.finalized, Some(true));
     }

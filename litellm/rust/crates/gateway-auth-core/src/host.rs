@@ -190,7 +190,7 @@ pub trait AuthHost: Send + Sync {
     // only, upsert) as an argument. Today a key has three (`cached_key`, `db_key`, `key_by_hash`),
     // a user three (`key_owner`, `user`, `resolve_user_identity`), a team four (`cached_team`,
     // `key_team`, `team`, `granting_team`) and an end user two, each with its own facts beside the
-    // row, so a native store would answer the same read several times
+    // row, so a Rust store would answer the same read several times
 
     // TODO: the host reads the agent's claims, checks the binding and classifies the subject until
     // the binding, the agent and the subject are reads of their own and the core decides on them

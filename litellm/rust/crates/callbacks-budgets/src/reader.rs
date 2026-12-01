@@ -106,7 +106,7 @@ impl SpendReader {
                 spend,
                 seeded: self
                     .store
-                    .seed(counter, Number::Float(spend), LostSeed::Answer)
+                    .seed(counter, Number::Float(spend), LostSeed::ReturnSeed)
                     .await,
             },
             None => Seed::NoRow,

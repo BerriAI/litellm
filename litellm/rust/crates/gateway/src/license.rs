@@ -140,7 +140,7 @@ mod tests {
     #[tokio::test]
     async fn the_environment_license_is_read_through_the_shared_resources(
         #[case] config: &str,
-        #[case] asked: &str,
+        #[case] license_key: &str,
         #[case] expected: Entitlements,
     ) {
         crate::install_crypto_provider();
@@ -154,13 +154,13 @@ mod tests {
         .unwrap();
 
         assert_eq!(verify(&verifier, &config, &resources).await, expected);
-        let asked_paths: Vec<String> = server
+        let requested_paths: Vec<String> = server
             .received_requests()
             .await
             .unwrap()
             .iter()
             .map(|request| request.url.path().to_owned())
             .collect();
-        assert_eq!(asked_paths, [format!("/verify_license/{asked}")]);
+        assert_eq!(requested_paths, [format!("/verify_license/{license_key}")]);
     }
 }

@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     error::{ConfigError, Error},
-    host::{BuildAsk, BuildPath, Built, Provided, RegistryHost, SecretAt, SecretRef},
+    host::{BuildPath, Built, DeploymentBuildCall, Provided, RegistryHost, SecretAt, SecretRef},
     registry::{DeploymentSpec, deployment_id},
 };
 
@@ -133,18 +133,18 @@ async fn build_one(
     declared_id: Option<&str>,
     duplicate_id: bool,
 ) -> Result<Option<DeploymentSpec>, Error> {
-    let ask = |entry| BuildAsk {
+    let call = |entry| DeploymentBuildCall {
         path,
         index,
         entry,
         declared_id,
         duplicate_id,
     };
-    let validated = match host.validate(&ask(entry)).await? {
+    let validated = match host.validate(&call(entry)).await? {
         Built::Entry(validated) => validated,
         Built::Skip | Built::Invalid => return Ok(None),
     };
-    let provider = match host.provider(&ask(&validated)).await? {
+    let provider = match host.provider(&call(&validated)).await? {
         Provided::Provider(provider) => provider,
         Provided::Invalid => return Ok(None),
     };
@@ -152,7 +152,7 @@ async fn build_one(
     if !refs.is_empty() {
         let _ = host.secrets(index, &refs).await?;
     }
-    let stored = match host.added(&ask(&validated), provider.as_deref()).await? {
+    let stored = match host.added(&call(&validated), provider.as_deref()).await? {
         Built::Entry(stored) => stored,
         Built::Skip | Built::Invalid => return Ok(None),
     };
@@ -252,26 +252,30 @@ mod tests {
                 .map(|r| json!(format!("secret-{}", &r.name[SECRET_PREFIX.len()..])))
                 .collect())
         }
-        async fn validate(&self, ask: &BuildAsk<'_>) -> Result<Built, Error> {
+        async fn validate(&self, call: &DeploymentBuildCall<'_>) -> Result<Built, Error> {
             self.steps.lock().unwrap().push(format!(
                 "validate {} {}",
-                ask.index, ask.entry["litellm_params"]
+                call.index, call.entry["litellm_params"]
             ));
-            Ok(Built::Entry(ask.entry.clone()))
+            Ok(Built::Entry(call.entry.clone()))
         }
-        async fn provider(&self, ask: &BuildAsk<'_>) -> Result<Provided, Error> {
+        async fn provider(&self, call: &DeploymentBuildCall<'_>) -> Result<Provided, Error> {
             self.steps
                 .lock()
                 .unwrap()
-                .push(format!("provider {}", ask.index));
+                .push(format!("provider {}", call.index));
             Ok(Provided::Provider(Some("azure".to_owned())))
         }
-        async fn added(&self, ask: &BuildAsk<'_>, provider: Option<&str>) -> Result<Built, Error> {
+        async fn added(
+            &self,
+            call: &DeploymentBuildCall<'_>,
+            provider: Option<&str>,
+        ) -> Result<Built, Error> {
             self.steps
                 .lock()
                 .unwrap()
-                .push(format!("added {} {provider:?}", ask.index));
-            Ok(Built::Entry(ask.entry.clone()))
+                .push(format!("added {} {provider:?}", call.index));
+            Ok(Built::Entry(call.entry.clone()))
         }
     }
 

@@ -20,7 +20,7 @@ import litellm
 from litellm._service_logger import ServiceLogging
 from litellm.caching.redis_cache import RedisCache, RedisCircuitBreakerOpenError, RedisHealth
 from litellm.redis.store_settings import RedisBreakerSettings
-from litellm.rust_bridge._native import NativeRedisBreaker
+from litellm.rust_bridge._rust import RedisBreaker
 
 
 @pytest.fixture
@@ -753,7 +753,7 @@ def _health(
 ) -> RedisHealth:
     """A breaker no other test shares, so one test opening it cannot fast-fail another."""
     return RedisHealth(
-        NativeRedisBreaker(
+        RedisBreaker(
             RedisBreakerSettings(
                 failure_threshold=failure_threshold,
                 recovery_timeout=recovery_timeout,
@@ -1146,7 +1146,7 @@ async def test_breaker_metrics_track_state_and_failure_class(monkeypatch: pytest
     closed_gauge_before: Final = state_counts_before.get("closed", 0)
 
     health: Final = RedisHealth(
-        NativeRedisBreaker(RedisBreakerSettings(failure_threshold=2, recovery_timeout=0.05, timeout_min_duration=5.0)),
+        RedisBreaker(RedisBreakerSettings(failure_threshold=2, recovery_timeout=0.05, timeout_min_duration=5.0)),
         service_logger,
     )
 

@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from litellm.router_rust.steps.callbacks import OptionalChecks
     from litellm.router_rust.surface.registry import HostRegistry
     from litellm.router_utils.cooldown_cache import CooldownCache
-    from litellm.rust_bridge._native import (
+    from litellm.rust_bridge._rust import (
         RouterCall,
         RouterCoreHandle,
         _FailureReportSteps,  # pyright: ignore[reportPrivateUsage]  # the stub's step shapes

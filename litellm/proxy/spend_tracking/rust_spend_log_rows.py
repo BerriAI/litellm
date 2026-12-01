@@ -38,7 +38,7 @@ from litellm.litellm_core_utils.secret_redaction import (
 from litellm.proxy._types import SpendLogsMetadata, SpendLogsPayload
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
-from litellm.rust_bridge import _native
+from litellm.rust_bridge import _rust
 from litellm.types.proxy.spend_log_rows import LedgerColumns, NativeSpendLogRow
 from litellm.types.utils import LiteLLMBatch, batch_chat_usage
 
@@ -519,18 +519,8 @@ def uses_spend_logs_ledger() -> bool:
 
 
 @lru_cache(maxsize=8)
-def _row_builder(config: SpendLogRowConfig) -> _native.RustSpendLogRowBuilder:
-    return _native.RustSpendLogRowBuilder(
-        token_redactor=_token_redactor(),
-        latest_turn_only=config.latest_turn_only,
-        redact_tokens=config.redact_tokens,
-        drop_requester_ip_address=config.drop_requester_ip_address,
-        omit_missing_session_id=config.omit_missing_session_id,
-        max_string_length_prompt_in_db=config.max_string_length_prompt_in_db,
-        disable_end_user_cost_tracking=config.disable_end_user_cost_tracking,
-        request_correlation_in_logs=config.request_correlation_in_logs,
-        turn_off_message_logging=config.turn_off_message_logging,
-    )
+def _row_builder(config: SpendLogRowConfig) -> _rust.RustSpendLogRowBuilder:
+    return _rust.RustSpendLogRowBuilder(token_redactor=_token_redactor(), config=config._asdict())
 
 
 def spendlogs_payload_rust(
@@ -549,7 +539,7 @@ def ledger_columns(payload: SpendLogsPayload, ledger: LedgerRowInput) -> LedgerC
         _savings_or_zero,  # pyright: ignore[reportPrivateUsage]  # savings pricing stays in Python and feeds the Rust row
     )
 
-    return _native.RustSpendLogRowBuilder.ledger_columns(
+    return _rust.RustSpendLogRowBuilder.ledger_columns(
         {key: _iso_text(value) for key, value in payload.items()},
         billable_cost=ledger.billable_cost,
         org_id=None,

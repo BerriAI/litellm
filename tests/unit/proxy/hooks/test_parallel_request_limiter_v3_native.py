@@ -80,10 +80,10 @@ from tests._support.parallel_request_limiter_golden import Golden, Ttl
 from tests._support.rust_parallel_request_limiter import declared_reads
 from tests.unit.proxy.hooks.native_capacity_handler import NativeDynamicRateLimitHandler
 
-pytest.importorskip("litellm.rust_bridge._native")
+pytest.importorskip("litellm.rust_bridge._rust")
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import NativeParallelRequestLimiterState
+    from litellm.rust_bridge._rust import ParallelRequestLimiterState
 
 _ADMIT_ERROR: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("admit_error")
 _NO_CALL_ID: Final = object()
@@ -1794,7 +1794,7 @@ _AUTH_VARIANTS: Final[tuple[Mapping[str, object], ...]] = (
 
 async def _native_first_pass(
     side: Side, request: Request, data: dict[str, object]
-) -> "NativeParallelRequestLimiterState":
+) -> "ParallelRequestLimiterState":
     native: Final = side.native
     assert native is not None
     request_state: Final = native.request_state

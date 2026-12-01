@@ -43,7 +43,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
 use super::Registered;
-use crate::host::NativeRows;
+use crate::host::RustRows;
 
 /// The name Python registers the hook under.
 pub(crate) const NAME: &str = "parallel_request_limiter";
@@ -198,7 +198,7 @@ fn unix_now() -> f64 {
 pub type ModelLimits = Arc<BTreeMap<String, i64>>;
 
 /// The limits a virtual key holds, which the limiter enforces after authentication. The key's
-/// row carries them, read once where the native host reads the key.
+/// row carries them, read once where the Rust host reads the key.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct KeyLimits {
     pub rpm: Option<i64>,
@@ -240,7 +240,7 @@ impl Caller {
     /// A key is named by the hash its row is stored under, as Python's `api_key` is, and the
     /// master key by Python's alias for it. The master key holds no limit. A limit is only read
     /// from a stored row: a key copy of a team holds none here.
-    pub(crate) fn of(identity: &Authenticated<NativeRows>) -> Self {
+    pub(crate) fn of(identity: &Authenticated<RustRows>) -> Self {
         let auth_core::Caller {
             credential,
             affiliation:
@@ -475,13 +475,13 @@ impl KeyLimiter {
             limiter: limiter.clone(),
             caller: Caller::of(identity),
             state: LimiterState::default(),
-            phase: Mutex::new(Phase::Asked),
+            phase: Mutex::new(Phase::Pending),
         })
     }
 
     /// `requested` with the group `model_group_alias` gives it, so a limit keyed by either is
     /// found.
-    fn asked(&self, requested: String) -> RateLimitedModel {
+    fn rate_limited_model(&self, requested: String) -> RateLimitedModel {
         let registry = self.router.registry();
         let group = registry
             .alias_of(&requested)
@@ -578,7 +578,7 @@ impl KeyLimiter {
             .fields
             .get::<typed::Model>()?
             .filter(|model| !model.is_empty())
-            .map(|model| self.asked(model));
+            .map(|model| self.rate_limited_model(model));
         let call_type = input
             .call
             .as_ref()
@@ -668,7 +668,7 @@ impl KeyLimiter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// Not admitted, so the limiter holds nothing for it.
-    Asked,
+    Pending,
     Admitted,
     /// A complete answer gave its slot back, so its limits are known to name in its headers.
     Succeeded,
@@ -718,7 +718,7 @@ impl Callback for KeyLimiter {
             };
             let phase = *admission.phase.lock();
             match (input.hook, phase) {
-                (Hook::PreCall, Phase::Asked) => self.pre_call(input, admission).await,
+                (Hook::PreCall, Phase::Pending) => self.pre_call(input, admission).await,
                 (Hook::PostCallSuccess, Phase::Admitted) => {
                     self.limiter
                         .post_call_success(&admission.state, PostCallSuccessFacts::default())
@@ -779,7 +779,7 @@ mod tests {
 
     /// Each descriptor's kind, the value it counts under and its request and token limits.
     fn described(
-        identity: &Authenticated<NativeRows>,
+        identity: &Authenticated<RustRows>,
     ) -> Vec<(String, String, Option<i64>, Option<i64>)> {
         limiter()
             .descriptors(&Caller::of(identity), None)
@@ -798,7 +798,7 @@ mod tests {
 
     /// A user in a team in an organization, each with its own limits, called for an end user
     /// with its own.
-    fn member() -> Authenticated<NativeRows> {
+    fn member() -> Authenticated<RustRows> {
         key(
             "stored",
             None,
@@ -853,7 +853,7 @@ mod tests {
     }
 
     /// The same names with no row stored behind any of them.
-    fn unstored() -> Authenticated<NativeRows> {
+    fn unstored() -> Authenticated<RustRows> {
         key(
             "stored",
             None,
@@ -915,7 +915,7 @@ mod tests {
     #[case::named_with_no_row(unstored())]
     #[case::the_master_key(master())]
     fn a_caller_with_no_stored_row_holds_no_limit_beyond_its_keys(
-        #[case] identity: Authenticated<NativeRows>,
+        #[case] identity: Authenticated<RustRows>,
     ) {
         assert_eq!(described(&identity), []);
     }
@@ -924,7 +924,7 @@ mod tests {
     #[case::stored(member(), Some("e1"))]
     #[case::unstored(unstored(), None)]
     fn a_settled_call_is_charged_to_every_name_the_caller_has(
-        #[case] identity: Authenticated<NativeRows>,
+        #[case] identity: Authenticated<RustRows>,
         #[case] end_user_id: Option<&str>,
     ) {
         assert_eq!(

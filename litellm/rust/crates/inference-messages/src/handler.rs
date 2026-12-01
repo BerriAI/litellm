@@ -25,8 +25,9 @@ use litellm_tracing::ByteChunk;
 use serde_json::{Map, Value};
 
 use super::{
-    Delivered, Error, HostAnswer, MessagesBody, MessagesCall, MessagesCallResponse, MessagesRoute,
-    Transport, TransportRequest, TransportResponse, UnencodableHeader, UnsendableUrl,
+    Delivered, Error, HostResponder, MessagesBody, MessagesCall, MessagesCallResponse,
+    MessagesRoute, Transport, TransportRequest, TransportResponse, UnencodableHeader,
+    UnsendableUrl,
     common_utils::MessagesProvider,
     constants::{
         MESSAGES_CONNECT_TIMEOUT_SECS, MESSAGES_HTTP_ERROR_ATTEMPTS,
@@ -96,19 +97,19 @@ pub(super) async fn mocked(
     .await
 }
 
-pub(super) async fn answered(
+pub(super) async fn respond_through_host(
     route: &MessagesRoute,
-    host_answer: &dyn HostAnswer,
+    host_responder: &dyn HostResponder,
     provider: MessagesProvider,
     model: String,
     stream: bool,
     context: &CallContext<'_, impl Interceptors<Error>>,
 ) -> Result<MessagesCallResponse, Error> {
-    host_answer.answer(stream).await?;
-    deliver_answer(route, provider, model, stream, context).await
+    host_responder.respond(stream).await?;
+    deliver_response(route, provider, model, stream, context).await
 }
 
-pub(super) async fn deliver_answer(
+pub(super) async fn deliver_response(
     route: &MessagesRoute,
     provider: MessagesProvider,
     model: String,

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use litellm_repositories::ModelAccessGroupRepository;
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The model access group budget repository.
 #[pyclass(frozen)]
@@ -12,7 +12,7 @@ pub(crate) struct RustModelAccessGroupRepository(Arc<ModelAccessGroupRepository>
 #[pymethods]
 impl RustModelAccessGroupRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(ModelAccessGroupRepository::new(
             database.repository_database()?,
         ))))

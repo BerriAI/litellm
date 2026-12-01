@@ -1,5 +1,5 @@
 # Claude on Vertex AI, Bedrock and Bedrock Mantle, through bedrock/mantle/ or the bedrock_mantle
-# provider, is served natively, signed or logged in from the deployment's own aws_* and vertex_*
+# provider, is served in Rust, signed or logged in from the deployment's own aws_* and vertex_*
 # params with no api_key. Every model Python translates for these providers, and every group or
 # fallback that can reach one, goes to Python.
 config:

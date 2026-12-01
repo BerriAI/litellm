@@ -29,19 +29,19 @@ use pyo3::{
 use serde_json::{Map, Value, json};
 
 use crate::redis::store::{
-    rate_limits::NativeRateLimits, relabel, request::NativeRequestRedis, targeted_call,
+    rate_limits::PyRateLimits, relabel, request::PyRequestRedis, targeted_call,
 };
 
 mod logged;
 
-#[pyclass(frozen, name = "NativeParallelRequestLimiter")]
-pub(crate) struct NativeParallelRequestLimiter {
+#[pyclass(frozen, name = "ParallelRequestLimiter")]
+pub(crate) struct PyParallelRequestLimiter {
     limiter: Arc<ParallelRequestLimiter>,
     manifest: String,
 }
 
-#[pyclass(frozen, name = "NativeParallelRequestLimiterState")]
-pub(crate) struct NativeParallelRequestLimiterState(Arc<LimiterState>);
+#[pyclass(frozen, name = "ParallelRequestLimiterState")]
+pub(crate) struct ParallelRequestLimiterState(Arc<LimiterState>);
 
 pub(crate) fn limiter_async<'py, T, F>(py: Python<'py>, operation: F) -> PyResult<Bound<'py, PyAny>>
 where
@@ -380,7 +380,7 @@ fn estimable_body(value: &Bound<'_, PyAny>) -> PyResult<Option<Value>> {
 }
 
 #[pymethods]
-impl NativeParallelRequestLimiter {
+impl PyParallelRequestLimiter {
     #[pyo3(signature = (data, call_type, min_configured_tpm_limit, configured_output_tokens, include_media = true))]
     fn estimate_input_and_output_tokens(
         &self,
@@ -434,7 +434,7 @@ impl NativeParallelRequestLimiter {
     #[pyo3(signature = (rate_limits, window_size, tpm_reservation_enabled, now = None, monotonic = None, output_cap = None))]
     fn new(
         py: Python<'_>,
-        rate_limits: PyRef<'_, NativeRateLimits>,
+        rate_limits: PyRef<'_, PyRateLimits>,
         window_size: i64,
         tpm_reservation_enabled: bool,
         now: Option<Py<PyAny>>,
@@ -480,8 +480,8 @@ impl NativeParallelRequestLimiter {
         &self.manifest
     }
 
-    fn request_state(&self) -> NativeParallelRequestLimiterState {
-        NativeParallelRequestLimiterState(Arc::new(LimiterState::default()))
+    fn request_state(&self) -> ParallelRequestLimiterState {
+        ParallelRequestLimiterState(Arc::new(LimiterState::default()))
     }
 
     #[pyo3(signature = (hook, fields, call, state, /, request = None, inputs = None))]
@@ -492,8 +492,8 @@ impl NativeParallelRequestLimiter {
         hook: &str,
         fields: &Bound<'py, PyDict>,
         call: Option<&Bound<'py, PyAny>>,
-        state: Option<PyRef<'py, NativeParallelRequestLimiterState>>,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        state: Option<PyRef<'py, ParallelRequestLimiterState>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
         inputs: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inputs: Value = inputs.map(json_from_py).transpose()?.unwrap_or(Value::Null);
@@ -535,9 +535,9 @@ impl NativeParallelRequestLimiter {
         hook: &str,
         fields: &Bound<'py, PyDict>,
         call: Option<&Bound<'py, PyAny>>,
-        state: PyRef<'py, NativeParallelRequestLimiterState>,
+        state: PyRef<'py, ParallelRequestLimiterState>,
         host: Py<PyAny>,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
         inputs: Option<&Bound<'py, PyAny>>,
         body: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -578,7 +578,7 @@ impl NativeParallelRequestLimiter {
         parallel_slot_id: Option<String>,
         skip_parallel_check: bool,
         policy: &str,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let descriptors: Vec<Descriptor> = decoded(py, descriptors)?;
         let policy: PolicyFacts = decoded(py, policy)?;
@@ -612,7 +612,7 @@ impl NativeParallelRequestLimiter {
         descriptors: &str,
         increments: Vec<(i64, i64)>,
         policy: &str,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let descriptors: Vec<Descriptor> = decoded(py, descriptors)?;
         let policy: PolicyFacts = decoded(py, policy)?;
@@ -653,18 +653,18 @@ impl NativeParallelRequestLimiter {
         })
     }
 
-    fn owner_call_id(&self, state: PyRef<'_, NativeParallelRequestLimiterState>) -> Option<String> {
+    fn owner_call_id(&self, state: PyRef<'_, ParallelRequestLimiterState>) -> Option<String> {
         state.0.stash().owner_call_id.clone()
     }
 
-    fn identity(&self, state: PyRef<'_, NativeParallelRequestLimiterState>) -> Option<String> {
+    fn identity(&self, state: PyRef<'_, ParallelRequestLimiterState>) -> Option<String> {
         state.0.stash().identity.clone()
     }
 
     fn view(
         &self,
         py: Python<'_>,
-        state: PyRef<'_, NativeParallelRequestLimiterState>,
+        state: PyRef<'_, ParallelRequestLimiterState>,
     ) -> PyResult<Py<PyAny>> {
         to_py(py, &exported(&mut state.0.snapshot()))
     }
@@ -723,14 +723,14 @@ impl NativeParallelRequestLimiter {
         })
     }
 
-    fn owned(&self, state: PyRef<'_, NativeParallelRequestLimiterState>) -> bool {
+    fn owned(&self, state: PyRef<'_, ParallelRequestLimiterState>) -> bool {
         state.0.stash().owned
     }
 
     fn rate_limit_response(
         &self,
         py: Python<'_>,
-        state: PyRef<'_, NativeParallelRequestLimiterState>,
+        state: PyRef<'_, ParallelRequestLimiterState>,
     ) -> PyResult<Option<Py<PyAny>>> {
         let stash = state.0.stash();
         stash
@@ -750,7 +750,7 @@ impl NativeParallelRequestLimiter {
 
     fn reserved_model(
         &self,
-        state: PyRef<'_, NativeParallelRequestLimiterState>,
+        state: PyRef<'_, ParallelRequestLimiterState>,
     ) -> Option<(String, String)> {
         state
             .0
@@ -760,18 +760,18 @@ impl NativeParallelRequestLimiter {
             .map(|model| (model.requested.clone(), model.group.clone()))
     }
 
-    fn reserved_tokens(&self, state: PyRef<'_, NativeParallelRequestLimiterState>) -> i64 {
+    fn reserved_tokens(&self, state: PyRef<'_, ParallelRequestLimiterState>) -> i64 {
         state.0.stash().reserved_tokens
     }
 
-    fn holds_parallel_slot(&self, state: PyRef<'_, NativeParallelRequestLimiterState>) -> bool {
+    fn holds_parallel_slot(&self, state: PyRef<'_, ParallelRequestLimiterState>) -> bool {
         state.0.stash().parallel_slot.is_some()
     }
 
     #[pyo3(signature = (state, min_configured_limit, configured_output_tokens = None, cap_applied = false))]
     fn implicit_output_cap(
         &self,
-        state: PyRef<'_, NativeParallelRequestLimiterState>,
+        state: PyRef<'_, ParallelRequestLimiterState>,
         min_configured_limit: Option<i64>,
         configured_output_tokens: Option<i64>,
         cap_applied: bool,
@@ -787,7 +787,7 @@ impl NativeParallelRequestLimiter {
     fn descriptors(
         &self,
         py: Python<'_>,
-        state: PyRef<'_, NativeParallelRequestLimiterState>,
+        state: PyRef<'_, ParallelRequestLimiterState>,
     ) -> PyResult<Py<PyAny>> {
         encoded(py, &self.limiter.descriptors(&state.0))
     }
@@ -795,7 +795,7 @@ impl NativeParallelRequestLimiter {
     fn take_parallel_slot<'py>(
         &self,
         py: Python<'py>,
-        state: PyRef<'py, NativeParallelRequestLimiterState>,
+        state: PyRef<'py, ParallelRequestLimiterState>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let state = Arc::clone(&state.0);
         let limiter = Arc::clone(&self.limiter);
@@ -821,14 +821,14 @@ impl NativeParallelRequestLimiter {
     fn log_success<'py>(
         &self,
         py: Python<'py>,
-        state: Option<PyRef<'py, NativeParallelRequestLimiterState>>,
+        state: Option<PyRef<'py, ParallelRequestLimiterState>>,
         kwargs: &Bound<'py, PyAny>,
         response: &Bound<'py, PyAny>,
         end_time: &Bound<'py, PyAny>,
         reused_at: &Bound<'py, PyAny>,
         resolved: &Bound<'py, PyAny>,
         rate_limit_type: &str,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
         turn: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut call = logged::logged_call(kwargs, Some(response))?;
@@ -861,11 +861,11 @@ impl NativeParallelRequestLimiter {
     fn log_failure<'py>(
         &self,
         py: Python<'py>,
-        state: Option<PyRef<'py, NativeParallelRequestLimiterState>>,
+        state: Option<PyRef<'py, ParallelRequestLimiterState>>,
         kwargs: &Bound<'py, PyAny>,
         resolved: &Bound<'py, PyAny>,
         rate_limit_type: &str,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
         turn: bool,
         provider_billed: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -898,7 +898,7 @@ impl NativeParallelRequestLimiter {
     fn log_post_call_failure<'py>(
         &self,
         py: Python<'py>,
-        state: PyRef<'py, NativeParallelRequestLimiterState>,
+        state: PyRef<'py, ParallelRequestLimiterState>,
         request_data: &Bound<'py, PyAny>,
         rate_limit_type: &str,
         provider_billed: bool,
@@ -938,7 +938,7 @@ impl NativeParallelRequestLimiter {
     fn release_on_disconnect<'py>(
         &self,
         py: Python<'py>,
-        state: PyRef<'py, NativeParallelRequestLimiterState>,
+        state: PyRef<'py, ParallelRequestLimiterState>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let state = Arc::clone(&state.0);
         let limiter = Arc::clone(&self.limiter);
@@ -948,17 +948,14 @@ impl NativeParallelRequestLimiter {
         })
     }
 
-    fn leave_reservation_to_socket_close(
-        &self,
-        state: PyRef<'_, NativeParallelRequestLimiterState>,
-    ) {
+    fn leave_reservation_to_socket_close(&self, state: PyRef<'_, ParallelRequestLimiterState>) {
         self.limiter.leave_reservation_to_socket_close(&state.0);
     }
 
     fn close_socket<'py>(
         &self,
         py: Python<'py>,
-        state: PyRef<'py, NativeParallelRequestLimiterState>,
+        state: PyRef<'py, ParallelRequestLimiterState>,
         close: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let close: SocketClose = close
@@ -980,8 +977,8 @@ impl NativeParallelRequestLimiter {
         &self,
         py: Python<'py>,
         inputs: &Bound<'py, PyAny>,
-        state: Option<PyRef<'py, NativeParallelRequestLimiterState>>,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        state: Option<PyRef<'py, ParallelRequestLimiterState>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inputs: ScopedInputs = serde_json::from_value(json_from_py(inputs)?)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;

@@ -20,7 +20,7 @@ from litellm.proxy.auth.host.facts import (
     key_facts,
     user_facts,
 )
-from litellm.rust_bridge._native import RustAuth, RustAuthStep
+from litellm.rust_bridge._rust import RustAuth, RustAuthStep
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 if TYPE_CHECKING:

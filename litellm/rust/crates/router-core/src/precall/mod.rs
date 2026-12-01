@@ -112,8 +112,8 @@ pub fn filter(
         .map(|dropped| !dropped && failing.next() == Some(false))
         .collect();
     if !kept.contains(&true) {
-        if !context_window_error && let Some(error) = params::unsupported(model, pool, facts) {
-            return Err(error);
+        if !context_window_error {
+            params::check_params_supported(model, pool, facts)?;
         }
         if context_window_error {
             return Err(context_window::exceeded(

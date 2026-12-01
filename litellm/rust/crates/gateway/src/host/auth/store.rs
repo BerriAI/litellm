@@ -39,10 +39,10 @@ const ORG_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// How long Python waits before it asks again whether a user may take an email, its
 /// `db_cache_expiry`.
-const EMAIL_ASKED_FOR: Duration = Duration::from_secs(5);
+const EMAIL_BACKFILL_TTL: Duration = Duration::from_secs(5);
 
 /// How many of those answers Python remembers, the size of its `email_in_use_checked_at`.
-const EMAILS_ASKED_FOR: u64 = 1000;
+const EMAIL_BACKFILLS_KEPT: u64 = 1000;
 
 /// `END_USER_RESTRICTED_REGISTRY_MAX_SIZE`.
 const RESTRICTED_IDS_MAX: usize = 5000;
@@ -61,8 +61,8 @@ pub struct AuthStore {
     memberships: TeamMembershipDatabase,
     users: UserDatabase,
     mappings: JwtKeyMappingRepository,
-    /// The users and emails a backfill was tried for within [`EMAIL_ASKED_FOR`].
-    emails_asked_for: moka::future::Cache<(String, String), ()>,
+    /// The users and emails a backfill was tried for within [`EMAIL_BACKFILL_TTL`].
+    email_backfills_tried: moka::future::Cache<(String, String), ()>,
     end_users: EndUserDatabase,
     /// Lets one request at a time load the restricted end-user ids (`_END_USER_REGISTRY_LOAD_LOCK`).
     restricted_ids_loading: Mutex<()>,
@@ -101,9 +101,9 @@ impl AuthStore {
             ))),
             users: UserDatabase::new(Arc::new(UserRepository::new(database.clone()))),
             mappings: JwtKeyMappingRepository::new(database.clone()),
-            emails_asked_for: moka::future::Cache::builder()
-                .max_capacity(EMAILS_ASKED_FOR)
-                .time_to_live(EMAIL_ASKED_FOR)
+            email_backfills_tried: moka::future::Cache::builder()
+                .max_capacity(EMAIL_BACKFILLS_KEPT)
+                .time_to_live(EMAIL_BACKFILL_TTL)
                 .build(),
             end_users: EndUserDatabase::new(Arc::new(EndUserRepository::new(database))),
             restricted_ids_loading: Mutex::new(()),
@@ -303,10 +303,13 @@ impl AuthStore {
     }
 
     /// Whether the sign-in carries an email `user` lacks and has not been asked about within
-    /// [`EMAIL_ASKED_FOR`].
+    /// [`EMAIL_BACKFILL_TTL`].
     fn owes_email(&self, user: &UserEntry, sign_in: &SignIn) -> bool {
         sign_in.user_email.as_deref().is_some_and(|email| {
-            user.user_email.is_none() && !self.emails_asked_for.contains_key(&asked(user, email))
+            user.user_email.is_none()
+                && !self
+                    .email_backfills_tried
+                    .contains_key(&backfill_key(user, email))
         })
     }
 
@@ -351,7 +354,7 @@ impl AuthStore {
 
     /// `_backfill_null_user_email`: a user with no email is given the sign-in's, unless another
     /// user holds it, and cached under its own id as stored. One user is asked about one email
-    /// once per [`EMAIL_ASKED_FOR`], whatever the answer was.
+    /// once per [`EMAIL_BACKFILL_TTL`], whatever the answer was.
     async fn with_email(
         &self,
         users: &UserDatabase,
@@ -364,7 +367,9 @@ impl AuthStore {
         if !self.owes_email(&user, sign_in) {
             return Ok(user);
         }
-        self.emails_asked_for.insert(asked(&user, email), ()).await;
+        self.email_backfills_tried
+            .insert(backfill_key(&user, email), ())
+            .await;
         let stored = users
             .backfill_email(&user.user_id, email, sign_in.links_any_user)
             .await?;
@@ -523,7 +528,7 @@ fn owes_link(user: &UserEntry, sign_in: &SignIn) -> bool {
 }
 
 /// The user and email one backfill attempt is remembered under, as Python's `in_use_key`.
-fn asked(user: &UserEntry, email: &str) -> (String, String) {
+fn backfill_key(user: &UserEntry, email: &str) -> (String, String) {
     (user.user_id.clone(), email.to_lowercase())
 }
 

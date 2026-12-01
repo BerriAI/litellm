@@ -25,7 +25,7 @@ use crate::{
 const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 /// The `LiteLLM_UISettings` row, named when it could not be read.
 const UI_SETTINGS: &str = "ui_settings";
-/// The `general_settings` keys the config types do not name that the native app honors.
+/// The `general_settings` keys the config types do not name that the Rust app honors.
 /// `require_key_mcp_access_defined` only shapes which MCP servers a key reaches, which `admit` never admits.
 const HONORED_GENERAL_SETTINGS: [&str; 3] = [
     "supported_db_objects",
@@ -68,7 +68,7 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
 }
 
 /// Each kind of stored object the database holds that the proxy loads beside the stored config and
-/// the native app does not read, unless `general_settings.supported_db_objects` leaves it out.
+/// the Rust app does not read, unless `general_settings.supported_db_objects` leaves it out.
 fn stored_objects(admit: &Admit) -> impl Iterator<Item = Box<str>> + '_ {
     let supported = SupportedDbObjects::of(&admit.config.general_settings);
     let held = match admit.stored {
@@ -91,7 +91,7 @@ fn stored_objects(admit: &Admit) -> impl Iterator<Item = Box<str>> + '_ {
 
 /// A callback that reads `HostFact::McpHeaderNames` while a stored MCP server forwards a caller's
 /// header upstream, or may in a database the gateway cannot read. Python drops such a header from
-/// the headers the callback logs and the native app does not know to, unless
+/// the headers the callback logs and the Rust app does not know to, unless
 /// `general_settings.supported_db_objects` leaves the stored servers out.
 fn forwarded_mcp_headers(admit: &Admit) -> Option<Box<str>> {
     (registration::reads(&admit.config, HostFact::McpHeaderNames)
@@ -218,7 +218,7 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
     .map(|field| field.to_uppercase().into())
 }
 
-/// Python fetches the cost map at import from `LITELLM_MODEL_COST_MAP_URL`, as the native app
+/// Python fetches the cost map at import from `LITELLM_MODEL_COST_MAP_URL`, as the Rust app
 /// does at boot, and reads `litellm_settings.model_cost_map_url` from config.yaml only on a reload.
 fn set_by_its_variable(config: &Config) -> bool {
     config
@@ -233,7 +233,7 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// load. `encryption_algorithm` only picks the format Python writes a secret in, and the at-rest
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
-/// `middleware::request_allowlist`, and `head::forwarded_for` names the address the native app
+/// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
 /// cannot resolve as Python does.
 fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
@@ -350,7 +350,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
 }
 
 /// The settings router-core never reads. It reads every other one as Python's router does, and
-/// `model` names the ones it serves through a host step the native host does not answer, for the
+/// `model` names the ones it serves through a host step the Rust host does not answer, for the
 /// groups a request reaches.
 /// `optional_pre_call_checks` is honored when it names only the checks it runs itself.
 fn router(settings: &RouterSettings) -> impl Iterator<Item = Box<str>> + '_ {
@@ -402,9 +402,9 @@ fn router(settings: &RouterSettings) -> impl Iterator<Item = Box<str>> + '_ {
     .chain(other("router_settings.", additional_fields.keys(), &[]))
 }
 
-/// A `request_timeout` the native call reads otherwise than Python. Python fails every call on
-/// text `float()` refuses and keeps zero as a timeout, where the native call keeps neither. And
-/// the native router takes `router_settings.request_timeout` as a timeout of its own, where the
+/// A `request_timeout` the Rust call reads otherwise than Python. Python fails every call on
+/// text `float()` refuses and keeps zero as a timeout, where the Rust call keeps neither. And
+/// the Rust router takes `router_settings.request_timeout` as a timeout of its own, where the
 /// Python router derives that value from this setting instead.
 fn unkept(config: &Config) -> bool {
     config.litellm_settings.request_timeout.is_some()
@@ -413,7 +413,7 @@ fn unkept(config: &Config) -> bool {
 }
 
 /// A per-model limit that borrows a model's idle capacity, which the dynamic rate limiter holds
-/// tokens for before the call. The native app serves no caller that holds one.
+/// tokens for before the call. The Rust app serves no caller that holds one.
 fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
     settings.as_ref().is_some_and(|settings| {
         !settings
@@ -429,7 +429,7 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 /// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
 /// dynamic rate limiter reads
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
-/// unless [`s3_log::python_hosted`] names them. The others the native app does not read only shape
+/// unless [`s3_log::python_hosted`] names them. The others the Rust app does not read only shape
 /// another route or the UI.
 fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let LiteLlmSettings {
@@ -738,7 +738,7 @@ mod tests {
         "litellm_settings:\n  request_timeout: 30\nrouter_settings:\n  request_timeout: 10\n",
         "litellm_settings.request_timeout"
     )]
-    fn a_setting_the_native_app_does_not_honor_is_named(#[case] yaml: &str, #[case] setting: &str) {
+    fn a_setting_the_rust_app_does_not_honor_is_named(#[case] yaml: &str, #[case] setting: &str) {
         assert_eq!(written(yaml), [setting]);
     }
 
@@ -764,7 +764,7 @@ mod tests {
     #[case::s3_v2_with_the_params_its_sink_reads(
         "litellm_settings:\n  callbacks: [s3_v2]\n  s3_callback_params:\n    s3_bucket_name: logs\n    s3_region_name: us-east-1\n    s3_path: team\n    s3_use_key_prefix: true\n    s3_log_prompts_only: true\n    s3_partition_granularity: hour\n"
     )]
-    fn a_messages_setting_the_native_call_reads_as_python_does_is_not_named(#[case] yaml: &str) {
+    fn a_messages_setting_the_rust_call_reads_as_python_does_is_not_named(#[case] yaml: &str) {
         assert_eq!(written(yaml), Vec::<String>::new());
     }
 
@@ -825,7 +825,7 @@ mod tests {
     }
 
     #[rstest]
-    fn a_setting_the_native_app_honors_is_honored_when_the_environment_set_it() {
+    fn a_setting_the_rust_app_honors_is_honored_when_the_environment_set_it() {
         assert_eq!(
             found(&set_by("LITELLM_DROP_PARAMS", "true")),
             Vec::<String>::new()
@@ -837,7 +837,7 @@ mod tests {
     #[case::a_request_timeout("REQUEST_TIMEOUT", "30", None)]
     #[case::a_request_timeout_float_refuses("REQUEST_TIMEOUT", "soon", None)]
     #[case::no_request_timeout_at_all("REQUEST_TIMEOUT", "0", Some("REQUEST_TIMEOUT"))]
-    fn a_messages_setting_its_variable_set_is_named_by_it_only_where_the_native_call_differs(
+    fn a_messages_setting_its_variable_set_is_named_by_it_only_where_the_rust_call_differs(
         #[case] variable: &'static str,
         #[case] value: &'static str,
         #[case] named: Option<&str>,

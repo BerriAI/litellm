@@ -43,7 +43,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3_native import (
 from litellm.proxy.utils import HookRun, hook_fields
 from litellm.proxy.v2_proxy_fields import DERIVED_POST_CALL_FAILURE_PROXY_FIELDS, PRE_CALL_SOURCES, proxy_call_facts
 from litellm.redis.stores.rate_limits import RateLimitScope
-from litellm.rust_bridge._native import NativeParallelRequestLimiter
+from litellm.rust_bridge._rust import ParallelRequestLimiter
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.utils import CallTypes
 
@@ -83,7 +83,7 @@ def _raise(outcome: object) -> None:
         raise outcome.exception
 
 
-_NATIVES: Final[list[NativeParallelRequestLimiter]] = []
+_NATIVES: Final[list[ParallelRequestLimiter]] = []
 
 
 def get_request_stash() -> RequestRateLimiterStash | None:

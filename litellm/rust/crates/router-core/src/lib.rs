@@ -144,9 +144,9 @@ pub use crate::{
     error::{AttemptError, ConfigError, Error, FailureKind, RaisedAt, RaisedBy, Refused},
     health::{Clock, Health, Outcome, SystemClock},
     host::{
-        Attempt, AttemptFailure, Blocked, BuildAsk, BuildPath, Built, CallError, CallbackFiltered,
-        Provided, Raised, RegistryHost, RetryCause, RouterEvent, RouterHost, RouterRequest,
-        RoutingContext, SecretAt, SecretRef, SelectStage, Served,
+        Attempt, AttemptFailure, Blocked, BuildPath, Built, CallError, CallbackFiltered,
+        DeploymentBuildCall, Provided, Raised, RegistryHost, RetryCause, RouterEvent, RouterHost,
+        RouterRequest, RoutingContext, SecretAt, SecretRef, SelectStage, Served,
     },
     outcome::{OutcomeCallbacks, OutcomeWrite},
     prerouting::{PreRoute, PreRouted},
@@ -177,7 +177,7 @@ impl RouterStateSnapshot {
         request: &RouterRequest,
         name: &str,
     ) -> Result<(), Error> {
-        if strategy::request_override(request.routing_strategy.as_deref()).is_some() {
+        if strategy::request_override(request.routing_strategy.as_ref()).is_some() {
             return Ok(());
         }
         match self.registry.missing_member_group(name) {
