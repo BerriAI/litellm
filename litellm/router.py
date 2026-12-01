@@ -732,6 +732,16 @@ def _is_whole_message_start(chunk: object) -> bool:
     )
 
 
+def _carries_provider_output(chunk: object) -> bool:
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import SSE_FRAME_TERMINATORS
+
+    if _is_keepalive_frame(chunk):
+        return False
+    if not isinstance(chunk, (bytes, bytearray)):
+        return not _opens_message_start(chunk)
+    return not (_is_whole_message_start(chunk) and sum(chunk.count(end) for end in SSE_FRAME_TERMINATORS) == 1)
+
+
 def _stands_apart(frame: object) -> bool:
     return not isinstance(frame, (bytes, bytearray)) or _opens_message_start(frame)
 
@@ -1040,6 +1050,7 @@ class FallbackAwareAnthropicMessagesStream:
         self._hidden_params = dict(getattr(source_iterator, "_hidden_params", None) or {})
         self._followed_source_params: object = None
         self.client_message_id: str | None = None
+        self.delivered_provider_output = False
 
     def note_client_message_start(self, chunk: object) -> None:
         if self.client_message_id is None and _opens_message_start(chunk):
@@ -1103,7 +1114,9 @@ class FallbackAwareAnthropicMessagesStream:
         return self
 
     async def __anext__(self) -> bytes:
-        return await self._async_generator.__anext__()
+        chunk: Final = await self._async_generator.__anext__()
+        self.delivered_provider_output = self.delivered_provider_output or _carries_provider_output(chunk)
+        return chunk
 
     async def aclose(self) -> None:
         await self._async_generator.aclose()

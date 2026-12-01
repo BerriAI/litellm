@@ -58,6 +58,7 @@ from litellm.router import (
     _is_retriable_anthropic_status,
     _responses_stream_holds_event,
     _without_line_breaks,
+    _carries_provider_output,
     Span,
 )
 from litellm.router_strategy import simple_shuffle
@@ -17715,6 +17716,33 @@ async def test_anthropic_messages_retry_after_a_live_message_start_without_an_id
         _ANTHROPIC_MESSAGES_MESSAGE_STOP,
     ]
     assert shared_logging.streamed_anthropic_message_id is None
+
+
+@pytest.mark.parametrize(
+    ("chunk", "carries_output"),
+    [
+        (_anthropic_messages_message_start_chunk(), False),
+        (_anthropic_messages_ping_chunk(), False),
+        (b": keepalive\n\n", False),
+        ({"type": "message_start", "message": {"id": "msg_1"}}, False),
+        (_anthropic_messages_message_start_chunk() + _anthropic_messages_content_chunk("A"), True),
+        (_anthropic_messages_content_chunk("A"), True),
+        ({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "A"}}, True),
+    ],
+    ids=[
+        "message-start",
+        "ping",
+        "sse-comment",
+        "message-start-mapping",
+        "message-start-sharing-a-read-with-content",
+        "content",
+        "content-mapping",
+    ],
+)
+def test_carries_provider_output_is_false_only_for_a_lone_message_start_or_a_keepalive(
+    chunk: object, carries_output: bool
+):
+    assert _carries_provider_output(chunk) is carries_output
 
 
 @pytest.mark.asyncio
