@@ -1,10 +1,14 @@
-import subprocess
 import sys
+import warnings
 from typing import Final
 
 import pytest
 
-from litellm._process_defaults import PYTHON_310_REMOVAL_DATE, python_310_deprecation_message
+from litellm._process_defaults import (
+    PYTHON_310_REMOVAL_DATE,
+    apply_process_defaults,
+    python_310_deprecation_message,
+)
 
 
 def test_python_310_gets_a_message_naming_the_removal_date_and_the_new_floor() -> None:
@@ -21,13 +25,16 @@ def test_supported_python_versions_get_no_message(python_version: tuple[int, int
     assert python_310_deprecation_message(python_version) is None
 
 
-def test_importing_litellm_warns_only_on_python_310() -> None:
-    result: Final = subprocess.run(
-        [sys.executable, "-W", "always", "-c", "import litellm"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+@pytest.mark.parametrize(("python_version", "warns"), [((3, 10), True), ((3, 11), False), ((3, 14), False)])
+def test_process_defaults_warn_only_on_python_310(
+    monkeypatch: pytest.MonkeyPatch, python_version: tuple[int, int], warns: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_MODE", "PRODUCTION")
+    monkeypatch.setattr(sys, "version_info", (*python_version, 0, "final", 0))
 
-    warned: Final = "FutureWarning: Python 3.10 reached end of life" in result.stderr
-    assert warned == (sys.version_info[:2] == (3, 10))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        apply_process_defaults()
+
+    messages: Final = [str(warning.message) for warning in caught if warning.category is FutureWarning]
+    assert messages == ([python_310_deprecation_message((3, 10))] if warns else [])
