@@ -4286,3 +4286,58 @@ def test_custom_tokenizer_counts_are_not_memoized():
 
     assert counts == (len(_MEMOIZED_TEXT), len(_MEMOIZED_TEXT))
     assert encoder.calls == 2
+
+
+def _tool_call_messages(tool_call_id: str) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": tool_call_id,
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city": "Paris"}',
+                    },
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": tool_call_id, "content": "18C and sunny"},
+    ]
+
+
+def test_tool_call_id_thought_signature_not_counted_as_prompt_text():
+    signature: Final = base64.b64encode(bytes(range(256)) * 40).decode()
+    plain: Final = "call_abc123"
+    signed: Final = f"{plain}__thought__{signature}"
+
+    assert litellm.token_counter(model="gpt-4o", messages=_tool_call_messages(signed)) == litellm.token_counter(
+        model="gpt-4o",
+        messages=_tool_call_messages(plain),
+    )
+
+
+def test_pre_call_check_admits_signed_tool_call_id():
+    signature: Final = base64.b64encode(bytes(range(256)) * 40).decode()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gemini",
+                "litellm_params": {
+                    "model": "vertex_ai/gemini-2.5-pro",
+                    "mock_response": "ok",
+                },
+                "model_info": {"max_input_tokens": 2_000},
+            },
+        ],
+        enable_pre_call_checks=True,
+    )
+    response: Final = router.completion(
+        model="gemini",
+        messages=_tool_call_messages(f"call_abc123__thought__{signature}"),
+    )
+    assert response.choices[0].message.content == "ok"
+
