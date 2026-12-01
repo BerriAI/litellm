@@ -5278,6 +5278,114 @@ def test_penalties_reach_google_until_ai_studio_serves_a_gemini_3_successor(
     assert optional_params == {"presence_penalty": 0.5, "frequency_penalty": 0.3}
 
 
+def _retire_to_gemini_3_successor(monkeypatch: pytest.MonkeyPatch, successor_row: Mapping[str, object]) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gemini/gemini-2.5-zeta",
+        {"deprecation_date": "2000-01-01", "successor_model": "gemini/gemini-3.9-zeta", "supports_reasoning": True},
+    )
+    monkeypatch.setitem(litellm.model_cost, "gemini/gemini-3.9-zeta", dict(successor_row))
+
+
+@pytest.mark.parametrize(
+    ("penalties", "allowed_openai_params"),
+    [
+        ({"presence_penalty": 0, "frequency_penalty": 0}, None),
+        ({"presence_penalty": 0.5}, ["presence_penalty"]),
+    ],
+    ids=["zero-penalties", "allowed-openai-params"],
+)
+def test_ai_studio_forwards_penalties_gemini_3_accepts_once_a_successor_serves_a_retired_model(
+    penalties: dict[str, float], allowed_openai_params: list[str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.utils import get_optional_params
+
+    _retire_to_gemini_3_successor(monkeypatch, {})
+
+    optional_params: Final = get_optional_params(
+        model="gemini-2.5-zeta",
+        custom_llm_provider="gemini",
+        allowed_openai_params=allowed_openai_params,
+        **penalties,
+    )
+
+    assert optional_params == penalties
+
+
+def test_retired_gemini_3_name_keeps_its_penalty_handling_once_its_successor_serves_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.utils import get_optional_params
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gemini/gemini-3.1-zeta-preview",
+        {"deprecation_date": "2000-01-01", "successor_model": "gemini/gemini-3.9-zeta"},
+    )
+
+    optional_params: Final = get_optional_params(
+        model="gemini-3.1-zeta-preview", custom_llm_provider="gemini", presence_penalty=0.5, temperature=0.2
+    )
+
+    assert "presence_penalty" not in optional_params
+
+
+@pytest.mark.parametrize(
+    "thinking_request",
+    [{"reasoning_effort": "none"}, {"thinking": {"type": "enabled", "budget_tokens": 0}}],
+    ids=["reasoning-effort-none", "zero-thinking-budget"],
+)
+def test_ai_studio_drops_a_zero_thinking_budget_its_gemini_3_successor_rejects_under_drop_params(
+    thinking_request: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.utils import get_optional_params
+
+    _retire_to_gemini_3_successor(monkeypatch, {"supports_none_reasoning_effort": False})
+
+    optional_params: Final = get_optional_params(
+        model="gemini-2.5-zeta", custom_llm_provider="gemini", drop_params=True, **thinking_request
+    )
+
+    assert optional_params["thinkingConfig"] == {"includeThoughts": False}
+
+
+def test_ai_studio_answers_400_for_a_zero_thinking_budget_its_gemini_3_successor_rejects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.utils import get_optional_params
+
+    _retire_to_gemini_3_successor(monkeypatch, {"supports_none_reasoning_effort": False})
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="turning thinking off") as excinfo:
+        get_optional_params(model="gemini-2.5-zeta", custom_llm_provider="gemini", reasoning_effort="none")
+
+    assert excinfo.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("successor_row", "allowed_openai_params"),
+    [({}, None), ({"supports_none_reasoning_effort": False}, ["reasoning_effort"])],
+    ids=["successor-turns-thinking-off", "allowed-openai-params"],
+)
+def test_ai_studio_forwards_a_zero_thinking_budget_unless_its_gemini_3_successor_rejects_it(
+    successor_row: dict[str, object], allowed_openai_params: list[str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.utils import get_optional_params
+
+    _retire_to_gemini_3_successor(monkeypatch, successor_row)
+
+    optional_params: Final = get_optional_params(
+        model="gemini-2.5-zeta",
+        custom_llm_provider="gemini",
+        reasoning_effort="none",
+        allowed_openai_params=allowed_openai_params,
+    )
+
+    assert optional_params["thinkingConfig"]["thinkingBudget"] == 0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drop_params", [False, True])
 async def test_google_ai_studio_forwards_seed_to_generation_config(drop_params: bool):
@@ -9397,7 +9505,7 @@ def test_gemini_thinking_budget_0():
     raw_request = return_raw_request(
         endpoint=CallTypes.completion,
         kwargs={
-            "model": "gemini/gemini-2.5-flash",
+            "model": "gemini/gemini-2.5-flash-lite",
             "messages": [
                 {
                     "role": "user",

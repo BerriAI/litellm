@@ -234,7 +234,7 @@ async def test_anthropic_documents_images_and_tool_turns_become_gemini_parts(
     custom_llm_provider: Literal["vertex_ai", "gemini"],
 ) -> None:
     contents: Final = await gemini_count_contents(
-        _ANTHROPIC_CONVERSATION, "anthropic", "gemini-2.5-flash", custom_llm_provider, {}
+        _ANTHROPIC_CONVERSATION, "anthropic", "gemini-2.5-flash-lite", custom_llm_provider, {}
     )
 
     assert contents == [

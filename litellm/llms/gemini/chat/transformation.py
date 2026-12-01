@@ -1,7 +1,8 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import ClassVar, Final, cast
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.model_retirement import is_past_deprecation_date
 from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_generic_image_chunk_to_openai_image_obj,
@@ -11,12 +12,16 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     convert_url_to_base64,
 )
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionFileObject, ChatCompletionImageObject
-from litellm.types.llms.vertex_ai import ContentType, PartType
+from litellm.types.llms.vertex_ai import ContentType, GeminiThinkingConfig, PartType
 from litellm.utils import supports_reasoning
 
 from ...vertex_ai.common_utils import gemini_fetches_url_itself
 from ...vertex_ai.gemini.transformation import gemini_convert_messages_with_history
 from ...vertex_ai.gemini.vertex_and_google_ai_studio_gemini import GEMINI_SERVICE_TIER_ALIASES, VertexGeminiConfig
+
+
+def _cost_map_rows() -> Mapping[str, Mapping[str, object]]:
+    return cast(Mapping[str, Mapping[str, object]], litellm.model_cost)  # cast-ok: JSON rows by model id
 
 
 def _image_url_fields(img_element: ChatCompletionImageObject) -> tuple[str | None, str | None, str | None]:
@@ -87,16 +92,68 @@ class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
         return "tts" in model
 
     @classmethod
-    def is_served_by_gemini_3_successor(cls, model: str) -> bool:
-        rows: Final = cast(Mapping[str, Mapping[str, object]], litellm.model_cost)  # cast-ok: JSON rows by model id
-        row: Final = rows.get(f"{cls._route}/{model.split('/')[-1]}", {})
+    def gemini_3_successor_serving(cls, model: str) -> str | None:
+        if cls._is_gemini_3_or_newer(model):
+            return None
+        row: Final = _cost_map_rows().get(f"{cls._route}/{model.split('/')[-1]}", {})
         successor: Final = row.get("successor_model")
-        return isinstance(successor, str) and is_past_deprecation_date(row) and cls._is_gemini_3_or_newer(successor)
+        if isinstance(successor, str) and is_past_deprecation_date(row) and cls._is_gemini_3_or_newer(successor):
+            return successor
+        return None
+
+    @classmethod
+    def is_served_by_gemini_3_successor(cls, model: str) -> bool:
+        return cls.gemini_3_successor_serving(model) is not None
+
+    def _forwards_penalty(
+        self, param: str, *, nonzero: bool, model: str, drop_params: bool, allowed_openai_params: Sequence[str]
+    ) -> bool:
+        successor: Final = self.gemini_3_successor_serving(model)
+        if successor is None or not nonzero or param in allowed_openai_params:
+            return super()._forwards_penalty(
+                param,
+                nonzero=nonzero,
+                model=model,
+                drop_params=drop_params,
+                allowed_openai_params=allowed_openai_params,
+            )
+        if drops_unsupported_params(drop_params):
+            return False
+        raise litellm.UnsupportedParamsError(
+            status_code=400,
+            message=(
+                f"gemini does not support parameters: ['{param}'], for model={model}, which Google now serves with "
+                f"{successor}. To drop it, set `litellm.drop_params=True`, or send allowed_openai_params=['{param}'] "
+                "to pass it through."
+            ),
+        )
+
+    def _served_thinking_config(
+        self,
+        thinking_config: GeminiThinkingConfig,
+        *,
+        param: str,
+        model: str,
+        drop_params: bool,
+        allowed_openai_params: Sequence[str],
+    ) -> GeminiThinkingConfig:
+        successor: Final = self.gemini_3_successor_serving(model)
+        if successor is None or thinking_config.get("thinkingBudget") != 0 or param in allowed_openai_params:
+            return thinking_config
+        if _cost_map_rows().get(successor, {}).get("supports_none_reasoning_effort") is not False:
+            return thinking_config
+        if not drops_unsupported_params(drop_params):
+            raise litellm.UnsupportedParamsError(
+                status_code=400,
+                message=(
+                    f"gemini does not support turning thinking off for model={model}, which Google now serves "
+                    f"with {successor}. To drop this, set `litellm.drop_params=True`, or send "
+                    f"allowed_openai_params=['{param}'] to pass it through."
+                ),
+            )
+        return {"includeThoughts": False}
 
     def get_supported_openai_params(self, model: str) -> list[str]:
-        penalty_params: Final = (
-            () if self.is_served_by_gemini_3_successor(model) else ("frequency_penalty", "presence_penalty")
-        )
         supported_params: Final = [
             "temperature",
             "top_p",
@@ -110,7 +167,8 @@ class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
             "n",
             "stop",
             "logprobs",
-            *penalty_params,
+            "frequency_penalty",
+            "presence_penalty",
             "seed",
             "modalities",
             "parallel_tool_calls",
