@@ -12,7 +12,7 @@ _OBJECT: Final = TypeAdapter(dict[str, object])
 _OBJECTS: Final = TypeAdapter(tuple[object, ...])
 
 
-class _SAPThoughtBlock(LiteLLMBaseModel):
+class SAPThoughtBlock(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     content: str | None = None
@@ -22,7 +22,7 @@ class _SAPThoughtBlock(LiteLLMBaseModel):
 class _SAPThoughts(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
-    reasoning_content: tuple[_SAPThoughtBlock, ...]
+    reasoning_content: tuple[SAPThoughtBlock, ...]
 
 
 def _thinking_block(content: str, signature: str | None) -> ChatCompletionThinkingBlock:

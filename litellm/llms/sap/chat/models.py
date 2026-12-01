@@ -8,6 +8,7 @@ from pydantic import (
     SerializationInfo,
     SerializerFunctionWrapHandler,
     TypeAdapter,
+    ValidationError,
     field_validator,
     model_serializer,
     model_validator,
@@ -16,9 +17,18 @@ from pydantic import (
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.base import LiteLLMBaseModel
 
-from .reasoning import _SAPThoughtBlock
+from .reasoning import SAPThoughtBlock
 
 _SERIALIZED: Final = TypeAdapter(object)
+_OBJECTS: Final = TypeAdapter(tuple[object, ...])
+_REASONING_KEYS: Final = frozenset({"thinking_blocks", "reasoning_content"})
+
+
+def _as_sequence(value: object) -> Sequence[object] | None:
+    try:
+        return _OBJECTS.validate_python(value)
+    except ValidationError:
+        return None
 
 
 def _serialized_fields(serialized: object) -> Mapping[str, object]:
@@ -140,24 +150,27 @@ class SAPAssistantMessage(LiteLLMBaseModel):
     content: str | TextContent | list[TextContent] = ""
     refusal: str = ""
     tool_calls: list[MessageToolCall] = Field(default=[])
-    reasoning_content: tuple[_SAPThoughtBlock, ...] | None = None
+    reasoning_content: tuple[SAPThoughtBlock, ...] | None = None
 
     @model_validator(mode="before")
     @classmethod
     def _coerce_reasoning(cls, data: object) -> object:
-        if not isinstance(data, Mapping):
+        fields: Final = as_str_mapping(data)
+        if fields is None:
             return data
-        thinking_blocks: Final = data.get("thinking_blocks")
-        if isinstance(thinking_blocks, Sequence) and not isinstance(thinking_blocks, str):
-            return {k: v for k, v in data.items() if k not in ("thinking_blocks", "reasoning_content")} | {
+        rest: Final = {key: value for key, value in fields.items() if key not in _REASONING_KEYS}
+        thinking_blocks: Final = _as_sequence(fields.get("thinking_blocks"))
+        if thinking_blocks is not None:
+            blocks: Final = tuple(
+                block for block in (as_str_mapping(item) for item in thinking_blocks) if block is not None
+            )
+            return rest | {
                 "reasoning_content": [
-                    {"content": b.get("thinking"), "signature": b.get("signature")}
-                    for b in thinking_blocks
-                    if isinstance(b, Mapping)
+                    {"content": block.get("thinking"), "signature": block.get("signature")} for block in blocks
                 ],
             }
-        if isinstance(data.get("reasoning_content"), str):
-            return {k: v for k, v in data.items() if k not in ("reasoning_content", "thinking_blocks")}
+        if isinstance(fields.get("reasoning_content"), str):
+            return rest
         return data
 
 
