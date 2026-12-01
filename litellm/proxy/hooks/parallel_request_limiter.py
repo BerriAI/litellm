@@ -17,7 +17,11 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import USAGE_ONLY_SETTLEMENT_KEY
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_parent_otel_span_from_kwargs
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    get_litellm_metadata_from_kwargs,
+    get_parent_otel_span_from_kwargs,
+)
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.proxy._types import CommonProxyErrors, CurrentItemRateLimit, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import (
@@ -621,20 +625,21 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             global_max_parallel_requests: Final = kwargs["litellm_params"]["metadata"].get(
                 "global_max_parallel_requests", None
             )
-            user_api_key: Final = kwargs["litellm_params"]["metadata"]["user_api_key"]
-            user_api_key_user_id: Final = kwargs["litellm_params"]["metadata"].get("user_api_key_user_id", None)
-            user_api_key_team_id: Final = kwargs["litellm_params"]["metadata"].get("user_api_key_team_id", None)
-            user_api_key_model_max_budget: Final = kwargs["litellm_params"]["metadata"].get(
-                "user_api_key_model_max_budget", None
+            key_metadata: Final = get_litellm_metadata_from_kwargs(
+                kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             )
+            user_api_key: Final = key_metadata["user_api_key"]
+            user_api_key_user_id: Final = key_metadata.get("user_api_key_user_id", None)
+            user_api_key_team_id: Final = key_metadata.get("user_api_key_team_id", None)
+            user_api_key_model_max_budget: Final = key_metadata.get("user_api_key_model_max_budget", None)
             user_api_key_end_user_id: Final = kwargs.get("user")
 
-            user_api_key_metadata: Final = kwargs["litellm_params"]["metadata"].get("user_api_key_metadata", {}) or {}
-            user_api_key_team_metadata = kwargs["litellm_params"]["metadata"].get("user_api_key_team_metadata", None)
+            user_api_key_metadata: Final = key_metadata.get("user_api_key_metadata", {}) or {}
+            user_api_key_team_metadata = key_metadata.get("user_api_key_team_metadata", None)
             user_api_key_dict: Final = UserAPIKeyAuth(
                 api_key=user_api_key,
                 metadata=user_api_key_metadata,
-                model_max_budget=user_api_key_model_max_budget,
+                model_max_budget=user_api_key_model_max_budget or {},
                 team_metadata=user_api_key_team_metadata,
             )
 
@@ -816,7 +821,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             _metadata: Final = kwargs["litellm_params"].get("metadata", {}) or {}
             released: Final = _slots_released(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             global_max_parallel_requests: Final = _metadata.get("global_max_parallel_requests", None)
-            user_api_key: Final = _metadata.get("user_api_key", None)
+            user_api_key: Final = get_litellm_metadata_from_kwargs(
+                kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+            ).get("user_api_key", None)
             self.print_verbose(f"user_api_key: [set={user_api_key is not None}]")
             if user_api_key is None:
                 return

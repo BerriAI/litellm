@@ -788,6 +788,78 @@ async def test_a_pre_call_reports_the_tokens_and_requests_left_under_the_keys_mo
     }
 
 
+MODEL_LIMITS: Final = {"model_tpm_limit": {SOCKET_MODEL: SOCKET_TPM_LIMIT}, "model_rpm_limit": {SOCKET_MODEL: 10}}
+MODEL_LIMITED_USER: Final = "user-model-limited"
+MODEL_LIMITED_TEAM: Final = "team-model-limited"
+
+
+async def _admit_a_model_limited_key_on_a_litellm_metadata_route(
+    handler: PROXY_MaxParallelRequestsHandler, api_key: str
+) -> Mapping[str, object]:
+    litellm_metadata: Final = {
+        "user_api_key": api_key,
+        "user_api_key_user_id": MODEL_LIMITED_USER,
+        "user_api_key_team_id": MODEL_LIMITED_TEAM,
+        "user_api_key_metadata": MODEL_LIMITS,
+        "user_api_key_model_max_budget": {},
+    }
+    data: Final = {"model": SOCKET_MODEL, "litellm_metadata": litellm_metadata}
+    await handler.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key=api_key, tpm_limit=SOCKET_TPM_LIMIT, metadata=MODEL_LIMITS),
+        cache=DualCache(),
+        data=data,
+        call_type=CallTypes.aresponses.value,
+    )
+    return {"metadata": data["metadata"], "litellm_metadata": litellm_metadata}
+
+
+@pytest.mark.asyncio
+async def test_a_model_limited_key_on_a_litellm_metadata_route_counts_its_tokens_and_frees_its_slot():
+    api_key: Final = hash_token("sk-model-limited-responses")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    litellm_params: Final = await _admit_a_model_limited_key_on_a_litellm_metadata_route(handler, api_key)
+
+    await handler.async_log_success_event(
+        kwargs={"call_type": CallTypes.aresponses.value, "litellm_params": litellm_params},
+        response_obj=_finished_response(background=False),
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+    async def minute(scope_id: str) -> Mapping[str, int]:
+        return await handler.internal_usage_cache.async_get_cache(
+            key=_minute_bucket(scope_id), litellm_parent_otel_span=None
+        )
+
+    assert await minute(api_key) == {"current_requests": 0, "current_tpm": 1417, "current_rpm": 1}
+    assert [(await minute(scope_id))["current_tpm"] for scope_id in (MODEL_LIMITED_USER, MODEL_LIMITED_TEAM)] == [
+        1417,
+        1417,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_call_from_a_model_limited_key_on_a_litellm_metadata_route_frees_its_slot():
+    api_key: Final = hash_token("sk-model-limited-failure")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    litellm_params: Final = await _admit_a_model_limited_key_on_a_litellm_metadata_route(handler, api_key)
+
+    await handler.async_log_failure_event(
+        kwargs={"litellm_params": litellm_params, "exception": Exception("upstream boom")},
+        response_obj=None,
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+    assert await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(api_key), litellm_parent_otel_span=None
+    ) == {"current_requests": 0, "current_tpm": 0, "current_rpm": 1}
+
+
 @pytest.mark.asyncio
 async def test_a_rejected_realtime_attempt_does_not_free_a_slot_it_never_took():
     api_key = hash_token("sk-at-limit")
