@@ -279,6 +279,7 @@ pub(super) async fn world_limited(
             ledger: Arc::new(rig.stack.repo.clone()),
             drivers: JobDrivers::default().with(Arc::clone(&stub)),
             snapshot: rig.svc.snapshot.clone(),
+            prices: prices_of(&rig),
             credentials: Arc::clone(&rig.svc.credentials),
             sealer: Arc::clone(&rig.bindings_sealer),
             instance: InstanceId::new(Ulid::new()),
@@ -533,5 +534,15 @@ pub(super) fn ops_of(rig: &Rig) -> Arc<dyn litellm_ports::alerting::OpsAlertWrit
     Arc::new(litellm_infra_postgres::integrations::PgOpsAlertWriter::new(
         rig.pools(),
         Arc::clone(&rig.svc.clock),
+    ))
+}
+
+pub(super) fn prices_of(rig: &Rig) -> Arc<dyn litellm_app::pricing::versions::PriceBook> {
+    Arc::new(litellm_app::pricing::versions::StoredPriceBook::new(
+        litellm_infra_postgres::catalog::PgCatalogStore::new(
+            rig.pools(),
+            Arc::new(litellm_app::UlidGen),
+        ),
+        litellm_infra_postgres::admin_pricing::PgPricingAdminRepo::new(rig.pools()),
     ))
 }

@@ -264,6 +264,7 @@ async fn clips_world(case: &str, declared: Option<FailedJobBilling>) -> Clips {
             ledger: Arc::new(rig.stack.repo.clone()),
             drivers: JobDrivers::default().with(endpoint),
             snapshot: rig.svc.snapshot.clone(),
+            prices: super::prices_of(&rig),
             credentials: Arc::clone(&rig.svc.credentials),
             sealer: Arc::clone(&rig.bindings_sealer),
             instance: InstanceId::new(Ulid::new()),

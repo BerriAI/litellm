@@ -44,6 +44,7 @@ use crate::billing::settle_item_for_job;
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::inference::{CredentialResolver, OwnedPricing};
+use crate::pricing::versions::PriceBook;
 use crate::resources::BindingSealer;
 
 const REQUIRES_ACTION: &str = "requires_action";
@@ -60,6 +61,8 @@ pub struct PollerParts {
     pub ledger: Arc<dyn JobLedger>,
     pub drivers: JobDrivers,
     pub snapshot: SnapshotHandle,
+    /// The prices of the version an operation was admitted under, which it settles under.
+    pub prices: Arc<dyn PriceBook>,
     pub credentials: Arc<dyn CredentialResolver>,
     pub sealer: Arc<dyn BindingSealer>,
     pub instance: InstanceId,
@@ -76,6 +79,7 @@ pub struct AsyncJobPoller {
     drivers: JobDrivers,
     access: JobAccess,
     snapshot: SnapshotHandle,
+    prices: Arc<dyn PriceBook>,
     instance: InstanceId,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGen>,
@@ -104,6 +108,7 @@ impl AsyncJobPoller {
             drivers: parts.drivers,
             access: JobAccess::new(parts.snapshot.clone(), parts.credentials, parts.sealer),
             snapshot: parts.snapshot,
+            prices: parts.prices,
             instance: parts.instance,
             clock: parts.clock,
             ids: parts.ids,
@@ -626,7 +631,7 @@ impl AsyncJobPoller {
             Ok(finalized) => finalized,
             Err(error) => return self.finalize_failed(claim, &error, wait).await,
         };
-        let item = match self.settlement(claim, open, terminal, &finalized) {
+        let item = match self.settlement(claim, open, terminal, &finalized).await {
             Ok(item) => item,
             Err(error) => {
                 tracing::error!(event = "job_usage_unsettleable", job = %row.job, %error);
@@ -723,15 +728,24 @@ impl AsyncJobPoller {
             .map_err(job_store_error)
     }
 
-    fn settlement(
+    async fn settlement(
         &self,
         claim: &ClaimedJob,
         open: &OpenJob,
         terminal: JobTerminal,
         finalized: &Finalized,
     ) -> Result<litellm_ports::billing::SettleItem, BillingError> {
-        let snapshot = self.snapshot.load();
-        // The job settles under the adjustment its bound was priced under, whenever it is polled.
+        // The job settles under the prices of the version its bound was priced under, whenever it
+        // is polled; a version that cannot be had leaves it unsettled, never settled at today's prices.
+        let snapshot = self
+            .prices
+            .at(&self.snapshot.load(), claim.facts.price_version)
+            .await
+            .map_err(|error| {
+                tracing::error!(event = "job_price_version_unavailable", job = %claim.row.job, %error);
+                BillingError::InvalidBatch("the price version of the job is not available")
+            })?;
+        // The job settles under the adjustment its bound was priced under.
         let entry = snapshot.priced_entry(
             &open.deployment,
             &open.deployment.upstream_model,
@@ -868,7 +882,7 @@ impl AsyncJobPoller {
                     .await;
             }
         };
-        let item = match self.settlement(claim, open, terminal, &finalized) {
+        let item = match self.settlement(claim, open, terminal, &finalized).await {
             Ok(item) => item,
             Err(error) => {
                 tracing::error!(event = "job_usage_unsettleable", job = %row.job, %error);

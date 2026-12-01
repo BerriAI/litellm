@@ -224,6 +224,7 @@ async fn batches_world(case: &str, budget: Budget, rate: Option<RateLimits>) -> 
             ledger: Arc::new(w.rig.stack.repo.clone()),
             drivers: JobDrivers::default().with(endpoint),
             snapshot: w.rig.svc.snapshot.clone(),
+            prices: super::prices_of(&w.rig),
             credentials: Arc::clone(&w.rig.svc.credentials),
             sealer: Arc::clone(&w.rig.bindings_sealer),
             instance: InstanceId::new(Ulid::new()),
