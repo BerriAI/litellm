@@ -356,3 +356,215 @@ fn the_documents_are_disjoint_and_every_operation_has_an_id_and_a_reply() {
         }
     }
 }
+
+/// Routes whose JSON body is a free-form document by design: `(method, path, why)`.
+const FREE_FORM_BODIES: &[(&str, &str, &str)] = &[
+    (
+        "put",
+        "/admin/v1/settings/{namespace}",
+        "the value of a setting: its members depend on the namespace",
+    ),
+    (
+        "put",
+        "/admin/v1/ui-settings",
+        "the value of the `ui-settings` setting, validated by the use case",
+    ),
+    (
+        "put",
+        "/admin/v1/hub-settings",
+        "the value of the `hub` setting, validated by the use case",
+    ),
+    (
+        "patch",
+        "/admin/v1/platform-settings/auth",
+        "a merge patch of the authentication settings, validated against the merged document",
+    ),
+];
+
+/// Routes whose success reply is not JSON: `(method, path, why)`.
+const RAW_REPLIES: &[(&str, &str, &str)] = &[
+    ("get", "/ui/v1/logo", "the logo image"),
+    ("get", "/ui/v1/favicon", "the favicon image"),
+];
+
+/// Whether a schema says nothing about the document it describes.
+fn says_nothing(schema: &Value) -> bool {
+    ![
+        "$ref",
+        "properties",
+        "items",
+        "oneOf",
+        "anyOf",
+        "allOf",
+        "additionalProperties",
+        "enum",
+        "const",
+    ]
+    .iter()
+    .any(|keyword| schema.get(keyword).is_some())
+}
+
+fn json_schema(content: &Value) -> Option<&Value> {
+    content
+        .get("application/json")
+        .map(|media| &media["schema"])
+}
+
+fn operations(doc: &Value) -> Vec<(String, String, &Value)> {
+    let mut found = Vec::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for (method, operation) in item.as_object().unwrap() {
+            found.push((method.clone(), path.clone(), operation));
+        }
+    }
+    found
+}
+
+#[test]
+fn no_admin_operation_has_an_untyped_json_body_off_the_allowlist() {
+    let doc = document();
+    let mut untyped = Vec::new();
+    let mut free_form = BTreeSet::new();
+    for (method, path, operation) in operations(&doc) {
+        let free_listed = FREE_FORM_BODIES
+            .iter()
+            .any(|(m, p, _)| *m == method && *p == path);
+        if let Some(schema) = json_schema(&operation["requestBody"]["content"]) {
+            if says_nothing(schema) {
+                free_form.insert((method.clone(), path.clone()));
+                if !free_listed {
+                    untyped.push(format!("{} {path}: request body", method.to_uppercase()));
+                }
+            }
+        }
+        let raw_listed = RAW_REPLIES
+            .iter()
+            .any(|(m, p, _)| *m == method && *p == path);
+        for (status, reply) in operation["responses"].as_object().unwrap() {
+            if !status.starts_with('2') || matches!(status.as_str(), "202" | "204") {
+                continue;
+            }
+            match reply.get("content") {
+                None if !raw_listed => {
+                    untyped.push(format!(
+                        "{} {path}: {status} reply has no body",
+                        method.to_uppercase()
+                    ));
+                }
+                Some(content) => {
+                    if json_schema(content).is_some_and(says_nothing) {
+                        untyped.push(format!(
+                            "{} {path}: {status} reply is a generic object",
+                            method.to_uppercase()
+                        ));
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    assert!(untyped.is_empty(), "untyped operations: {untyped:#?}");
+    let listed: BTreeSet<(String, String)> = FREE_FORM_BODIES
+        .iter()
+        .map(|(m, p, _)| ((*m).to_owned(), (*p).to_owned()))
+        .collect();
+    assert_eq!(
+        free_form, listed,
+        "the free-form allowlist and the document differ"
+    );
+}
+
+fn collect_refs(value: &Value, refs: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                match (key.as_str(), inner) {
+                    ("$ref", Value::String(target)) => {
+                        refs.insert(target.clone());
+                    }
+                    _ => collect_refs(inner, refs),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_refs(item, refs)),
+        _ => {}
+    }
+}
+
+#[test]
+fn every_schema_reference_of_the_admin_document_resolves() {
+    let doc = document();
+    let mut refs = BTreeSet::new();
+    collect_refs(&doc, &mut refs);
+    let schemas = doc["components"]["schemas"].as_object().unwrap();
+    let missing: Vec<&String> = refs
+        .iter()
+        .filter(|target| {
+            target
+                .strip_prefix("#/components/schemas/")
+                .is_none_or(|name| !schemas.contains_key(name))
+        })
+        .collect();
+    assert!(missing.is_empty(), "unresolved references: {missing:#?}");
+}
+
+#[test]
+fn table_routes_name_their_request_body_and_their_reply() {
+    let doc = document();
+    let schema_of = |method: &str, path: &str, place: &str| -> Value {
+        let operation = &doc["paths"][path][method];
+        assert!(operation.is_object(), "{method} {path} is not documented");
+        match place {
+            "request" => operation["requestBody"]["content"]["application/json"]["schema"].clone(),
+            status => {
+                operation["responses"][status]["content"]["application/json"]["schema"].clone()
+            }
+        }
+    };
+    assert_eq!(
+        schema_of("post", "/admin/v1/agents", "request")["$ref"],
+        "#/components/schemas/AgentBody"
+    );
+    assert_eq!(
+        schema_of("post", "/admin/v1/agents", "201")["$ref"],
+        "#/components/schemas/AgentView"
+    );
+    assert_eq!(
+        schema_of("get", "/admin/v1/agents", "200")["$ref"],
+        "#/components/schemas/AgentViewPage"
+    );
+    assert_eq!(
+        schema_of("get", "/admin/v1/agents", "default")["$ref"],
+        "#/components/schemas/ErrorEnvelope"
+    );
+    assert_eq!(
+        schema_of("get", "/admin/v1/integrations", "200")["$ref"],
+        "#/components/schemas/IntegrationViewDataPage"
+    );
+    assert!(
+        doc["paths"]["/admin/v1/agents/{id}"]["delete"]["responses"]["204"].is_object(),
+        "a delete answers 204"
+    );
+    assert!(
+        doc["paths"]["/admin/v1/exports/{integration_id}/run"]["post"]["responses"]["202"]
+            .is_object(),
+        "an export run is accepted with 202"
+    );
+    assert!(
+        doc["paths"]["/admin/v1/agents/{id}/make-public"]["post"]["requestBody"].is_null(),
+        "a call without a body documents none"
+    );
+    let page = &doc["components"]["schemas"]["AgentViewPage"];
+    assert_eq!(
+        page["properties"]["items"]["items"]["$ref"],
+        "#/components/schemas/AgentView"
+    );
+    assert!(page["properties"]["next_cursor"].is_object());
+    let required: BTreeSet<&str> = page["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(required, BTreeSet::from(["items", "next_cursor"]));
+}
