@@ -922,6 +922,7 @@ async def aget_agent_card(
     timeout: float = DEFAULT_A2A_AGENT_TIMEOUT,
     extra_headers: dict[str, str] | None = None,
     relative_card_path: str | None = None,
+    follow_redirects: bool = True,
 ) -> "AgentCard":
     """
     Fetch the agent card from an A2A agent.
@@ -931,6 +932,7 @@ async def aget_agent_card(
         timeout: Request timeout in seconds (default: ``DEFAULT_A2A_AGENT_TIMEOUT`` / env ``DEFAULT_A2A_AGENT_TIMEOUT``)
         extra_headers: Optional additional headers to include in requests
         relative_card_path: Optional card path relative to ``base_url``; when None the well-known paths are probed
+        follow_redirects: False fails the fetch on a redirect, so ``extra_headers`` never reach another host
 
     Returns:
         AgentCard from the A2A agent
@@ -955,7 +957,7 @@ async def aget_agent_card(
     )
     agent_card: Final = await resolver.get_agent_card(
         relative_card_path=relative_card_path,
-        http_kwargs=_card_http_kwargs(extra_headers),
+        http_kwargs={**(_card_http_kwargs(extra_headers) or {}), "follow_redirects": follow_redirects},
     )
 
     verbose_logger.info("Fetched agent card: %s", agent_card.name if hasattr(agent_card, "name") else "unknown")
