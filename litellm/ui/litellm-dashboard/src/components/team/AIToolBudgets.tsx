@@ -97,11 +97,8 @@ export function AIToolBudgetCell({ teamId, userId, onOpen }: { teamId: string; u
       {tools.slice(0, 2).map((budget) => {
         const label = toolLabel(budget.tool_id);
         const state = limitState(budget);
-        const status = state
-          ? ` · ${t(`teams.aiToolBudgets.${state}`)}`
-          : budget.max_budget == null
-            ? ` · ${t("teams.aiToolBudgets.unlimited")}`
-            : "";
+        const statusLabel = state ?? (budget.max_budget == null ? "unlimited" : null);
+        const status = statusLabel ? ` · ${t(`teams.aiToolBudgets.${statusLabel}`)}` : "";
         const spend = money(budget.spend);
         return (
           <span key={budget.tool_id} className="inline-flex items-center gap-1" title={`${label}: ${spend}${status}`}>
