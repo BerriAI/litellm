@@ -102,6 +102,20 @@ struct GaugeSpec {
     descriptor_key: String,
 }
 
+struct Collected {
+    counters: Vec<Counter>,
+    metas: Vec<WindowMeta>,
+    gauges: Vec<GaugeSpec>,
+}
+
+/// What reserving input and output tokens did: the combined response, and the input and output
+/// tokens it left reserved (0 for a side it reserved nothing on or refunded).
+pub struct ReservedIo {
+    pub response: Response,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
 #[derive(Clone, Debug)]
 struct AtomicMeta {
     descriptor_key: String,
@@ -319,11 +333,7 @@ impl Engine {
             .collect()
     }
 
-    fn collect(
-        &self,
-        descriptors: &[Descriptor],
-        skip_tpm_check: bool,
-    ) -> (Vec<Counter>, Vec<WindowMeta>, Vec<GaugeSpec>) {
+    fn collect(&self, descriptors: &[Descriptor], skip_tpm_check: bool) -> Collected {
         let mut counters = Vec::new();
         let mut metas: Vec<WindowMeta> = Vec::new();
         let mut gauges = Vec::new();
@@ -364,7 +374,11 @@ impl Engine {
                 None => metas.push(meta),
             }
         }
-        (counters, metas, gauges)
+        Collected {
+            counters,
+            metas,
+            gauges,
+        }
     }
 
     fn over_limit_list(
@@ -420,7 +434,11 @@ impl Engine {
     ) -> Result<Response, Unverifiable> {
         let now = self.now();
         let now_int = now.trunc() as i64;
-        let (counters, metas, gauges) = self.collect(descriptors, skip_tpm_check);
+        let Collected {
+            counters,
+            metas,
+            gauges,
+        } = self.collect(descriptors, skip_tpm_check);
         let mut windowed = Response::ok(Vec::new());
         if !counters.is_empty() {
             let local =
@@ -1416,7 +1434,7 @@ impl Engine {
         input_tokens: i64,
         output_tokens: i64,
         ctx: Ctx<'_>,
-    ) -> Result<(Response, i64, i64), Unverifiable> {
+    ) -> Result<ReservedIo, Unverifiable> {
         let itpm: Vec<Descriptor> = descriptors
             .iter()
             .filter(|descriptor| descriptor.is_itpm())
@@ -1428,7 +1446,11 @@ impl Engine {
             .cloned()
             .collect();
         if itpm.is_empty() && otpm.is_empty() {
-            return Ok((Response::ok(Vec::new()), 0, 0));
+            return Ok(ReservedIo {
+                response: Response::ok(Vec::new()),
+                input_tokens: 0,
+                output_tokens: 0,
+            });
         }
         let itpm_response = if itpm.is_empty() {
             None
@@ -1442,7 +1464,11 @@ impl Engine {
         if let Some(response) = &itpm_response
             && response.is_over()
         {
-            return Ok((response.clone(), 0, 0));
+            return Ok(ReservedIo {
+                response: response.clone(),
+                input_tokens: 0,
+                output_tokens: 0,
+            });
         }
         let itpm_reserved = if itpm_response.is_some() {
             input_tokens
@@ -1451,7 +1477,11 @@ impl Engine {
         };
         if otpm.is_empty() {
             let response = itpm_response.unwrap_or_else(|| Response::ok(Vec::new()));
-            return Ok((response, itpm_reserved, 0));
+            return Ok(ReservedIo {
+                response,
+                input_tokens: itpm_reserved,
+                output_tokens: 0,
+            });
         }
         let increments: Vec<(i64, i64)> = otpm.iter().map(|_| (0, output_tokens)).collect();
         let otpm_response = self
@@ -1470,7 +1500,11 @@ impl Engine {
                 self.refund_reserved(&scopes, itpm_reserved, &windows, ctx)
                     .await;
             }
-            return Ok((otpm_response, 0, 0));
+            return Ok(ReservedIo {
+                response: otpm_response,
+                input_tokens: 0,
+                output_tokens: 0,
+            });
         }
         let mut statuses = Vec::new();
         let mut windows = Vec::new();
@@ -1480,15 +1514,15 @@ impl Engine {
         }
         windows.extend(otpm_response.windows().iter().cloned());
         statuses.extend(otpm_response.statuses);
-        Ok((
-            Response {
+        Ok(ReservedIo {
+            response: Response {
                 overall: Code::Ok,
                 statuses,
                 windows: Some(identities(windows)),
             },
-            itpm_reserved,
+            input_tokens: itpm_reserved,
             output_tokens,
-        ))
+        })
     }
 
     pub async fn settle_io_tokens(
