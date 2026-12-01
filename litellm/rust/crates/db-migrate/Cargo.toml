@@ -26,6 +26,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 litellm-db-testing.workspace = true
+litellm-tracing.workspace = true
+parking_lot.workspace = true
 rstest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

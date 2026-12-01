@@ -6,7 +6,9 @@ This crate is a close-parity port of the proxy's migration tooling in `litellm/p
 
 - A host gives the engine connections through `Connector` and `Session`, and the migrations through `MigrationSource`. Every statement, rule and decision lives here, never in a host
 - Pure decisions (checksum policy, failure settlement, recovery verdicts, placeholder detection) are plain functions with unit tests. Code that talks to PostgreSQL stays a thin protocol around them
-- A job still in Python (lock-holder logs, the newer-build warning, creating a missing database) is ported here as a step over `Session`, and the PR that ports it deletes the Python copy. No new migration logic goes into Python
+- `run_startup` is the one entry point a host calls at boot. It owns the newer-build warning, creating a missing database through `Maintenance`, the deploy retries and recovery, and the post-deploy steps the host asks for. `decide` classifies each deploy failure once, and only a failure that leaves an operator something to do stops startup. No migration logic goes into Python
+- `Timeouts::from_env` is the one reader of the migration timeout variables (`LITELLM_PRISMA_MIGRATE_DEPLOY_TIMEOUT`, `LITELLM_PRISMA_COMMAND_TIMEOUT`, `LITELLM_MIGRATION_LOCK_TIMEOUT`, `LITELLM_MIGRATION_DATA_CHECK_TIMEOUT`). Hosts pass it their environment and never read or pass a timeout themselves. The names keep the ones deployments already set
+- Messages that tests, docs or operators match on (`UnverifiedCompletion`, `PermissionDenied`, `NoProgress`, `BaselineRequired`) live in `#[error]` on `Error`, so a host shows them as they are
 - The post-deploy steps (`build_request_log_indexes`, `repair_invalid_indexes`, `apply_replica_identity_full`) never fail a deploy. Each logs what it skipped and returns whether everything is in place, so the migration job can be rerun
 - Index builds and repairs hold the coordinator lock (`llm_mig2` read as a big-endian integer) at session level, one DDL statement at a time, so two replicas never build or repair the same index at once. Migrations take only Prisma's lock and never wait for an index build
 

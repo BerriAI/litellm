@@ -9,6 +9,7 @@ because its subprocesses roughly double the job's peak memory for a step that ca
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -18,10 +19,16 @@ sys.path.insert(0, os.path.abspath("./"))
 
 from typing import Final
 
-from litellm_proxy_extras.prisma_toolchain import resolve_prisma_argv
-
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.proxy_cli import run_server
+
+
+def _prisma_generate_argv() -> tuple[str, ...]:
+    """The console script when it is on PATH, else `python -m prisma`, the same entry point, which still works when
+    a launcher or init system leaves the interpreter's bin directory off PATH."""
+    if shutil.which("prisma") is not None:
+        return ("prisma", "generate")
+    return (sys.executable, "-m", "prisma", "generate")
 
 
 def _is_writable_dir(path: str) -> bool:
@@ -48,7 +55,7 @@ def main(can_generate: Callable[[], bool] = prisma_package_is_writable) -> int:
         return 0
 
     verbose_proxy_logger.info("Running 'prisma generate'...")
-    result: Final = subprocess.run(resolve_prisma_argv(("prisma", "generate")), capture_output=True, text=True)
+    result: Final = subprocess.run(_prisma_generate_argv(), capture_output=True, text=True)
     verbose_proxy_logger.info("'prisma generate' stdout: %s", result.stdout)
 
     if result.returncode != 0:

@@ -8,12 +8,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from litellm_proxy_extras._redaction import _redact_credentials
-from litellm_proxy_extras.migration_lock import MigrationConnectionError, MissingDatabase
-from litellm_proxy_extras.prisma_toolchain import (
-    MIGRATION_LOCK_TIMEOUT_ENV_VAR,
-    migration_data_check_timeout,
-    migration_lock_timeout,
-)
 from pydantic import TypeAdapter
 
 if TYPE_CHECKING:
@@ -24,6 +18,16 @@ def baseline_required() -> str:
     from litellm.rust_bridge import _native
 
     return _native.MIGRATION_BASELINE_REQUIRED
+
+
+class MigrationConnectionError(RuntimeError):
+    pass
+
+
+class MissingDatabase(MigrationConnectionError):
+    def __init__(self, name: str, message: str) -> None:
+        super().__init__(message)
+        self.name = name
 
 
 class ExistingSchema(RuntimeError):
@@ -82,10 +86,6 @@ def _migration_errors() -> Iterator[None]:
                 ) from None
             case "timeout":
                 raise TimeoutError(message) from None
-            case "lock_timeout":
-                raise RuntimeError(
-                    f"{message}. Check the running migration or increase {MIGRATION_LOCK_TIMEOUT_ENV_VAR}."
-                ) from None
             case _:
                 raise RuntimeError(message) from None
 
@@ -96,50 +96,44 @@ def _client_identity(url: str) -> NativeClientIdentity | None:
     return client_identity(url)
 
 
-def deploy(database_url: str, migrations_dir: Path, timeout: float, *, direct_url: str | None = None) -> int:
+def deploy(database_url: str, migrations_dir: Path, *, direct_url: str | None = None) -> int:
     from litellm.rust_bridge import _native
 
     with _migration_errors():
         return _native.migration_deploy(
-            database_url,
-            direct_url,
-            str(migrations_dir),
-            timeout,
-            migration_lock_timeout(),
-            _client_identity(direct_url or database_url),
+            database_url, direct_url, str(migrations_dir), _client_identity(direct_url or database_url)
         )
 
 
-def recover(
+def setup(
     database_url: str,
+    direct_url: str | None,
     migrations_dir: Path,
-    name: str,
-    started_at: str | None,
     *,
-    direct_url: str | None = None,
+    replica_identity: bool,
+    build_indexes: bool,
 ) -> bool:
+    """The whole startup migration. Raises when the migrations could not be applied, and otherwise answers whether
+    the requested post-deploy steps all succeeded."""
     from litellm.rust_bridge import _native
 
     with _migration_errors():
-        return _native.migration_recover(
+        return _native.migration_setup(
             database_url,
             direct_url,
             str(migrations_dir),
-            name,
-            started_at,
-            migration_lock_timeout(),
+            replica_identity,
+            build_indexes,
             _client_identity(direct_url or database_url),
         )
 
 
-def dry_run(
-    database_url: str, migrations_dir: Path, timeout: float, *, direct_url: str | None = None
-) -> tuple[bool, str]:
+def dry_run(database_url: str, migrations_dir: Path, *, direct_url: str | None = None) -> tuple[bool, str]:
     from litellm.rust_bridge import _native
 
     with _migration_errors():
         return _native.migration_dry_run(
-            database_url, direct_url, str(migrations_dir), timeout, _client_identity(direct_url or database_url)
+            database_url, direct_url, str(migrations_dir), _client_identity(direct_url or database_url)
         )
 
 
@@ -150,26 +144,5 @@ def build_request_log_indexes(database_url: str, direct_url: str | None) -> bool
 
     with _migration_errors():
         return _native.migration_build_request_log_indexes(
-            database_url, direct_url, migration_data_check_timeout(), _client_identity(direct_url or database_url)
-        )
-
-
-def repair_invalid_indexes(database_url: str, direct_url: str | None, lock_timeout: float) -> bool:
-    """Rebuild the indexes an interrupted concurrent build left invalid. Failures are logged, not raised: whether
-    no invalid index remains."""
-    from litellm.rust_bridge import _native
-
-    with _migration_errors():
-        return _native.migration_repair_invalid_indexes(
-            database_url, direct_url, lock_timeout, _client_identity(direct_url or database_url)
-        )
-
-
-def apply_replica_identity_full(database_url: str, direct_url: str | None, timeout: float) -> bool:
-    """Set REPLICA IDENTITY FULL on the LiteLLM tables. A failure is logged, not raised: whether it applied."""
-    from litellm.rust_bridge import _native
-
-    with _migration_errors():
-        return _native.migration_apply_replica_identity_full(
-            database_url, direct_url, timeout, _client_identity(direct_url or database_url)
+            database_url, direct_url, _client_identity(direct_url or database_url)
         )

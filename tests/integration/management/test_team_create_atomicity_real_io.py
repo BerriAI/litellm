@@ -8,7 +8,6 @@ import psycopg
 import pytest
 from fastapi import Request
 from litellm_proxy_extras import sql_migrations
-from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout
 
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, NewTeamRequest, ProxyException, UserAPIKeyAuth
@@ -36,7 +35,7 @@ _COUNTS: Final = (
 def team_database() -> Iterator[str]:
     schema: Final = Path(__file__).resolve().parents[3] / "litellm/proxy-extras/litellm_proxy_extras/schema.prisma"
     with scratch_database() as url:
-        sql_migrations.deploy(url, schema.parent / "migrations", prisma_migrate_deploy_timeout())
+        sql_migrations.deploy(url, schema.parent / "migrations")
         with psycopg.connect(url) as db:
             db.execute('INSERT INTO "LiteLLM_MCPServerTable" (server_id) VALUES (%s)', ("tickets",))
         yield url

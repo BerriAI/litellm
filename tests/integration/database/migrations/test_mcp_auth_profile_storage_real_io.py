@@ -5,7 +5,6 @@ from typing import Final
 
 import psycopg
 from litellm_proxy_extras import sql_migrations
-from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout
 
 MIGRATION: Final = (
     Path(__file__).resolve().parents[4]
@@ -22,13 +21,13 @@ def test_profile_migration_preserves_existing_rows_and_accepts_legacy_inserts(tm
         if item.is_dir() and item.name < MIGRATION.parent.name:
             shutil.copytree(item, previous / item.name)
 
-    sql_migrations.deploy(os.environ["DATABASE_URL"], previous, prisma_migrate_deploy_timeout())
+    sql_migrations.deploy(os.environ["DATABASE_URL"], previous)
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as connection:
         connection.execute("INSERT INTO \"LiteLLM_MCPServerTable\" (server_id) VALUES ('original')")
         connection.execute("INSERT INTO \"LiteLLM_ObjectPermissionTable\" (object_permission_id) VALUES ('original')")
 
         shutil.copytree(MIGRATION.parent, previous / MIGRATION.parent.name)
-        assert sql_migrations.deploy(os.environ["DATABASE_URL"], previous, prisma_migrate_deploy_timeout()) == 1
+        assert sql_migrations.deploy(os.environ["DATABASE_URL"], previous) == 1
         connection.execute("INSERT INTO \"LiteLLM_MCPServerTable\" (server_id) VALUES ('later')")
         connection.execute("INSERT INTO \"LiteLLM_ObjectPermissionTable\" (object_permission_id) VALUES ('later')")
 

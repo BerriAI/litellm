@@ -13,6 +13,7 @@ use crate::{
 
 /// The advisory lock key `prisma migrate` takes.
 const PRISMA_LOCK: &str = "72707369";
+const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_POLL: Duration = Duration::from_millis(250);
 const TRY_LOCK: &str = "SELECT ''::text WHERE pg_try_advisory_xact_lock($1::bigint)";
 
@@ -94,16 +95,47 @@ pub async fn deploy<C: Connector>(
     let ledger = Ledger::new(target.schema);
     let scripts = ledger.plan(&mut writer, source).await?;
     for script in &scripts {
-        attempt::apply(
+        let apply = attempt::apply(
             &ledger,
             &route,
             &mut writer,
             &mut coordinator,
             script,
             deadline,
-        )
-        .await?;
+        );
+        tokio::pin!(apply);
+        tokio::select! {
+            result = &mut apply => result?,
+            () = log_blockers(connector, &route.application_name, &script.name) => apply.await?,
+        }
     }
     coordinator.batch("COMMIT").await?;
     Ok(scripts.len())
+}
+
+async fn log_blockers<C: Connector>(connector: &C, writer: &str, name: &str) {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let Ok(mut conn) =
+        conn::open(Instant::now() + DIAGNOSTIC_TIMEOUT, connector.coordinator()).await
+    else {
+        return;
+    };
+    let Ok(rows) = conn.query(
+        "SELECT b.pid::text, coalesce(c.relname, ''), l.mode, coalesce(b.state, ''), coalesce(b.application_name, ''),
+                coalesce(date_trunc('second', now() - b.xact_start)::text, '')
+         FROM pg_stat_activity w JOIN pg_locks l ON l.pid = w.pid AND NOT l.granted
+         JOIN pg_stat_activity b ON b.pid = ANY(pg_blocking_pids(w.pid))
+         LEFT JOIN pg_class c ON c.oid = l.relation
+         WHERE w.datname = current_database() AND w.application_name = $1::text LIMIT 10",
+        &[Some(writer)],
+    ).await else {
+        return;
+    };
+    for row in rows {
+        if let Ok([pid, relation, mode, state, application, age]) = crate::ledger::fields(row) {
+            tracing::warn!(
+                "Migration {name} waiting for {mode} on {relation} is blocked by pid {pid} (state {state}, application {application}, transaction open for {age})"
+            );
+        }
+    }
 }

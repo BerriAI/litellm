@@ -37,15 +37,14 @@ def _replica_identities(schema: str) -> dict:
 def scratch_schema(monkeypatch):
     """A schema holding two LiteLLM tables and one foreign table, all at the default."""
     schema = f"replica_identity_{uuid.uuid4().hex[:8]}"
+    monkeypatch.setenv("DATABASE_URL", f"{_base_url()}?schema={schema}")
+    monkeypatch.delenv(REPLICA_IDENTITY_FULL_ENV_VAR, raising=False)
+    assert ProxyExtrasDBManager.setup_database()
     with psycopg.connect(_base_url(), autocommit=True) as conn:
-        conn.execute(f'CREATE SCHEMA "{schema}"')
-        conn.execute(
-            f'CREATE TABLE "{schema}"."LiteLLM_ScratchTable" (id TEXT PRIMARY KEY, note TEXT)'
-        )
+        conn.execute(f'CREATE TABLE "{schema}"."LiteLLM_ScratchTable" (id TEXT PRIMARY KEY, note TEXT)')
         conn.execute(f'CREATE TABLE "{schema}"."LiteLLM_ScratchSibling" (id TEXT PRIMARY KEY)')
         conn.execute(f'CREATE TABLE "{schema}"."ScratchForeignTable" (id TEXT PRIMARY KEY)')
 
-    monkeypatch.setenv("DATABASE_URL", f"{_base_url()}?schema={schema}")
     yield schema
 
     with psycopg.connect(_base_url(), autocommit=True) as conn:
@@ -56,7 +55,7 @@ def scratch_schema(monkeypatch):
 def test_applies_full_to_litellm_tables_only(scratch_schema, monkeypatch):
     monkeypatch.setenv(REPLICA_IDENTITY_FULL_ENV_VAR, "true")
 
-    assert ProxyExtrasDBManager.apply_replica_identity_full_if_requested() is True
+    assert ProxyExtrasDBManager.setup_database()
 
     identities = _replica_identities(scratch_schema)
     assert identities["LiteLLM_ScratchTable"] == "f"
@@ -72,7 +71,7 @@ def test_a_locked_table_does_not_block_the_others(scratch_schema, monkeypatch):
 
     with psycopg.connect(_base_url()) as holder:
         holder.execute(f'SELECT * FROM "{scratch_schema}"."LiteLLM_ScratchTable"')
-        assert ProxyExtrasDBManager.apply_replica_identity_full_if_requested() is True
+        assert ProxyExtrasDBManager.setup_database()
 
     identities = _replica_identities(scratch_schema)
     assert identities["LiteLLM_ScratchTable"] == "d"
@@ -83,7 +82,7 @@ def test_a_locked_table_does_not_block_the_others(scratch_schema, monkeypatch):
 def test_leaves_tables_alone_when_not_requested(scratch_schema, monkeypatch):
     monkeypatch.delenv(REPLICA_IDENTITY_FULL_ENV_VAR, raising=False)
 
-    assert ProxyExtrasDBManager.apply_replica_identity_full_if_requested() is False
+    assert ProxyExtrasDBManager.setup_database()
     assert _replica_identities(scratch_schema)["LiteLLM_ScratchTable"] == "d"
 
 
@@ -91,16 +90,25 @@ def test_leaves_tables_alone_when_not_requested(scratch_schema, monkeypatch):
 def test_is_idempotent_across_runs(scratch_schema, monkeypatch):
     monkeypatch.setenv(REPLICA_IDENTITY_FULL_ENV_VAR, "true")
 
-    assert ProxyExtrasDBManager.apply_replica_identity_full_if_requested() is True
-    assert ProxyExtrasDBManager.apply_replica_identity_full_if_requested() is True
+    assert ProxyExtrasDBManager.setup_database()
+    assert ProxyExtrasDBManager.setup_database()
 
     assert _replica_identities(scratch_schema)["LiteLLM_ScratchTable"] == "f"
 
 
 @requires_db
-def test_reports_failure_without_raising(scratch_schema, monkeypatch):
-    """A run that cannot execute the statement must not take the migration down."""
+def test_replica_identity_failure_leaves_startup_available_and_retries_next_time(scratch_schema, monkeypatch):
     monkeypatch.setenv(REPLICA_IDENTITY_FULL_ENV_VAR, "true")
-    monkeypatch.setenv("DIRECT_URL", "postgresql://127.0.0.1:0/unreachable")
-    assert ProxyExtrasDBManager.apply_replica_identity_full_if_requested() is False
-    assert _replica_identities(scratch_schema)["LiteLLM_ScratchTable"] == "d"
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(
+            "CREATE FUNCTION refuse_alter() RETURNS event_trigger LANGUAGE plpgsql AS $$ "
+            "BEGIN RAISE EXCEPTION 'cannot alter table'; END $$; "
+            "CREATE EVENT TRIGGER refuse_alter ON ddl_command_start WHEN TAG IN ('ALTER TABLE') "
+            "EXECUTE FUNCTION refuse_alter()"
+        )
+        assert ProxyExtrasDBManager.setup_database()
+        assert _replica_identities(scratch_schema)["LiteLLM_ScratchTable"] == "d"
+        conn.execute("DROP EVENT TRIGGER refuse_alter")
+
+    assert ProxyExtrasDBManager.setup_database()
+    assert _replica_identities(scratch_schema)["LiteLLM_ScratchTable"] == "f"

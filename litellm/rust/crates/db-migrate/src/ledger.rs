@@ -169,6 +169,32 @@ impl<'a> Ledger<'a> {
     }
 }
 
+const NEWER_SHOWN: usize = 5;
+
+fn newer_warning(newer: &[String]) -> String {
+    let shown = newer[..newer.len().min(NEWER_SHOWN)].join(", ");
+    let more = if newer.len() > NEWER_SHOWN {
+        " ..."
+    } else {
+        ""
+    };
+    format!(
+        "Database has {} migration(s) applied that are NEWER than any migration this LiteLLM version ships. This \
+         usually means the database was migrated by a newer LiteLLM deployment. Some API endpoints may fail because \
+         this proxy's Prisma client does not know about those schema changes. Consider upgrading this deployment. \
+         Unknown: {shown}{more}",
+        newer.len()
+    )
+}
+
+fn warn_if_newer(bundled: &[String], finished: &[String]) {
+    tracing::info!("Found {} migrations", bundled.len());
+    let newer = policy::newer_than_build(bundled, finished);
+    if !newer.is_empty() {
+        tracing::warn!("{}", newer_warning(&newer));
+    }
+}
+
 /// The bundled scripts history has not finished, after checking that every finished migration's file still holds
 /// the SQL history recorded.
 fn pending(
@@ -181,6 +207,7 @@ fn pending(
     }
     let bundled: Vec<String> = names.iter().cloned().collect();
     let applied: Vec<String> = finished.into_iter().map(|[name, _]| name).collect();
+    warn_if_newer(&bundled, &applied);
     policy::pending_names(&bundled, &applied)
         .iter()
         .map(|name| source::script(source, name))
@@ -199,6 +226,20 @@ pub(crate) fn fields<const N: usize>(row: Row) -> Result<[String; N], LedgerFaul
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[rstest]
+    #[case::few(&["030_a", "030_b"], "Unknown: 030_a, 030_b")]
+    #[case::five(&["1", "2", "3", "4", "5"], "Unknown: 1, 2, 3, 4, 5")]
+    #[case::many(&["1", "2", "3", "4", "5", "6"], "Unknown: 1, 2, 3, 4, 5 ...")]
+    fn the_newer_build_warning_names_at_most_five(#[case] newer: &[&str], #[case] tail: &str) {
+        let newer: Vec<String> = newer.iter().map(|name| (*name).to_owned()).collect();
+        let warning = newer_warning(&newer);
+        assert!(
+            warning.starts_with(&format!("Database has {} migration(s)", newer.len())),
+            "{warning}"
+        );
+        assert!(warning.ends_with(tail), "{warning}");
+    }
 
     #[rstest]
     fn quotes_the_schema_in_the_table_name() {
