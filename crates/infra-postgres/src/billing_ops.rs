@@ -8,12 +8,12 @@ use litellm_domain::money::Money;
 use litellm_ports::billing_ops::{
     BillingOpsRepo, CaptureCheck, OperationFilter, OperationView, ResolutionView,
 };
-use litellm_ports::tenancy::{AuditEntry, TenancyError};
+use litellm_ports::tenancy::TenancyError;
 use sqlx::PgPool;
 
 use crate::ids::{from_uuid, to_uuid};
 use crate::pools::PgPools;
-use crate::tenancy::{Audited, persistence, write_audit_details};
+use crate::tenancy::persistence;
 
 /// Billing operation reads through the admin pool.
 #[derive(Debug, Clone)]
@@ -138,31 +138,6 @@ impl BillingOpsRepo for PgBillingOpsRepo {
                 created_at: z.created_at,
             }),
         }))
-    }
-
-    async fn record_resolution_audit(
-        &self,
-        audit: &AuditEntry,
-        id: OperationId,
-        org: OrgId,
-        details: &serde_json::Value,
-    ) -> Result<(), TenancyError> {
-        let mut tx = self.pool.begin().await.map_err(persistence)?;
-        write_audit_details(
-            &mut tx,
-            audit,
-            Audited {
-                action: "billing.resolve",
-                target_kind: "billing_operation",
-                target_id: id.to_string(),
-                org: Some(org),
-                team: None,
-            },
-            details,
-        )
-        .await
-        .map_err(persistence)?;
-        tx.commit().await.map_err(persistence)
     }
 
     async fn capture_checks(

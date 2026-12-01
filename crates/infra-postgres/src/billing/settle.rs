@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use litellm_domain::alerting::{AlertFacts, dedup_key, exception_class};
 use litellm_domain::billing::{
     BillingEvent, BillingOpState, BillingOutcome, BillingStep, ChargePolicy, Fencing,
     OperationRole, ReservationEffect, SettlementBasis, SettlementContract, Slot, TakeOver,
@@ -17,7 +18,6 @@ use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::bound::{UpperBound, exceeds};
 use litellm_domain::cost::free_quota::{FreeQuotaClaim, discount, freed_units};
 use litellm_domain::cost::meter::Meter;
-use litellm_domain::alerting::{AlertFacts, dedup_key, exception_class};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{
     ApiKeyId, CatalogVersionId, DeploymentId, EndUserId, EventId, InstanceId, ModelGroupId,
@@ -35,8 +35,10 @@ use litellm_ports::billing::{
     Accrual, BillingError, EventMeta, ExpireOutcome, Lease, SettleEffect, SettleItem,
     SettleOutcome, Settled, SettledItem, SettlementBatch,
 };
+use litellm_ports::billing_ops::{ResolveOutcome, ResolveRecord, resolution_body};
 use litellm_ports::clock::IdGen;
 use litellm_ports::event_payloads::SealedPayload;
+use litellm_ports::idempotency::IdemOutcome;
 use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -357,6 +359,101 @@ pub(super) async fn transact(
             Err(e)
         }
     }
+}
+
+/// A manual resolution in one transaction (§8.7.1, §8.11.8): the idempotency slot, the
+/// settlement, the audit row `billing.resolve` and the finished idempotency record commit
+/// together, so a failed audit or record write leaves the operation uncertain and the ledger
+/// untouched. A slot held by an unfinished or different request ends the transaction with
+/// nothing written.
+pub(super) async fn transact_resolution(
+    pool: &PgPool,
+    idgen: &dyn IdGen,
+    lease: Lease,
+    item: Item,
+    record: &ResolveRecord<'_>,
+    n: &mut Statements,
+) -> Result<ResolveOutcome, BillingError> {
+    let op = item.op;
+    let ids = operation_ids(std::slice::from_ref(&item))?;
+    n.sent();
+    let mut tx = pool.begin().await.map_err(persistence)?;
+    match resolve_in(&mut tx, idgen, lease, item, &ids, record, n).await {
+        Ok(ResolveOutcome::Done { outcome, body }) => {
+            tx.commit().await.map_err(persistence)?;
+            Ok(ResolveOutcome::Done { outcome, body })
+        }
+        Ok(other) => {
+            tx.rollback().await.map_err(persistence)?;
+            Ok(other)
+        }
+        Err(e) => {
+            tx.rollback().await.map_err(persistence)?;
+            tracing::debug!(%op, "a resolution transaction rolled back");
+            Err(e)
+        }
+    }
+}
+
+async fn resolve_in(
+    tx: &mut Transaction<'static, Postgres>,
+    idgen: &dyn IdGen,
+    lease: Lease,
+    item: Item,
+    ids: &[Uuid],
+    record: &ResolveRecord<'_>,
+    n: &mut Statements,
+) -> Result<ResolveOutcome, BillingError> {
+    let op = item.op;
+    match crate::idempotency::claim(&mut *tx, record.idem)
+        .await
+        .map_err(persistence)?
+    {
+        IdemOutcome::Fresh => {}
+        IdemOutcome::Mismatch => return Ok(ResolveOutcome::Mismatch),
+        IdemOutcome::Replay {
+            body: Some(body),
+            status,
+            ..
+        } if status != 0 => return Ok(ResolveOutcome::Replay { body }),
+        IdemOutcome::Replay { .. } => return Ok(ResolveOutcome::InProgress),
+    }
+    let settled = decide_and_write(tx, idgen, lease.generation, vec![item], ids, &[], n).await?;
+    let outcome = settled
+        .items
+        .into_iter()
+        .find(|settled| settled.op == op)
+        .map(|settled| settled.outcome)
+        .ok_or_else(|| persistence(format!("no transition outcome for {op}")))?;
+    let (state, amount) = match &outcome {
+        SettleOutcome::Applied { state, amount } => (*state, Some(*amount)),
+        SettleOutcome::Existing { state, amount } => (*state, *amount),
+    };
+    crate::tenancy::write_audit_details(
+        &mut *tx,
+        record.audit,
+        crate::tenancy::Audited {
+            action: "billing.resolve",
+            target_kind: "billing_operation",
+            target_id: op.to_string(),
+            org: Some(record.org),
+            team: None,
+        },
+        record.details,
+    )
+    .await
+    .map_err(persistence)?;
+    let body = resolution_body(op, record.decision, state, amount);
+    crate::idempotency::finish(
+        &mut *tx,
+        record.idem,
+        Some(&op.to_string()),
+        200,
+        Some(&body),
+    )
+    .await
+    .map_err(persistence)?;
+    Ok(ResolveOutcome::Done { outcome, body })
 }
 
 /// Recovery of one expired lease (§8.7, D8): `BEGIN` + S1 (the operation locked, with whether
@@ -1162,9 +1259,10 @@ fn llm_exception(
         return Ok(None);
     };
     let r = &a.row;
-    let deployment = r
-        .deployment_id
-        .map_or_else(|| "none".to_owned(), |d| DeploymentId::new(from_uuid(d)).to_string());
+    let deployment = r.deployment_id.map_or_else(
+        || "none".to_owned(),
+        |d| DeploymentId::new(from_uuid(d)).to_string(),
+    );
     let key = dedup_key(&AlertFacts::LlmException {
         org: OrgId::new(from_uuid(r.org_id)),
         team: TeamId::new(from_uuid(r.team_id)),
@@ -1285,7 +1383,11 @@ fn alerts(
                     scope: format!("{}:{}{resource}", row.scope_kind, row.scope_id),
                     period: format!("{}:{}", row.period_type, row.period_start),
                     threshold: name.to_owned(),
-                    limit_fingerprint: limit_fingerprint(row.hard_limit, row.soft_limit, row.adjustments),
+                    limit_fingerprint: limit_fingerprint(
+                        row.hard_limit,
+                        row.soft_limit,
+                        row.adjustments,
+                    ),
                 })),
             });
         }
@@ -1295,7 +1397,9 @@ fn alerts(
 
 /// The limits an alert was raised under: a moved limit makes the same threshold alert again.
 fn limit_fingerprint(hard: Option<Decimal>, soft: Option<Decimal>, adjustments: Decimal) -> String {
-    let show = |limit: Option<Decimal>| limit.map_or_else(|| "none".to_owned(), |d| d.normalize().to_string());
+    let show = |limit: Option<Decimal>| {
+        limit.map_or_else(|| "none".to_owned(), |d| d.normalize().to_string())
+    };
     format!(
         "hard={};soft={};adj={}",
         show(hard),

@@ -150,11 +150,13 @@ impl<E: SpendExportRepo, G: IdGen> ExportAdmin<E, G> {
             .await
             .map_err(failed)?
             .ok_or(AdminFailure::NotFound)?;
-        let own = view.requested_by == principal_id(actor);
+        // Authority is checked now, on every read: being the requester is not enough once the
+        // org-wide spend role that allowed the export is gone. Only org-wide readers create
+        // exports, so the artifact is visible to the callers that still read the whole org.
         let org_reader = view
             .org
             .is_some_and(|org| Self::reads_whole_org(actor, org));
-        if own || org_reader {
+        if org_reader {
             Ok(view)
         } else {
             Err(AdminFailure::NotFound)

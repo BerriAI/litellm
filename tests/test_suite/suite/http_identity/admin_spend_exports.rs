@@ -562,3 +562,28 @@ async fn requires_idempotency_key_and_replay_returns_the_same_export() {
         .unwrap();
     assert_eq!(total, 1);
 }
+
+#[tokio::test]
+async fn requester_who_lost_the_org_role_gets_404_on_its_own_export() {
+    let rig = AdminRig::new("export_stale_role").await;
+    rig.bootstrap().await;
+    seed_three(&rig).await;
+    let org_admin = rig.browser_with("oa@example.test", None, true).await;
+    let (_, made) = create(&rig, &org_admin, Some("s1"), &export_body(&rig, "csv")).await;
+    let id = made["id"].as_str().unwrap().to_owned();
+    run_job(&rig, 1_000).await;
+    assert_eq!(download(&rig, &org_admin, &id).await.0, StatusCode::OK);
+    sqlx::query!(
+        "DELETE FROM memberships
+          WHERE user_id = (SELECT id FROM users WHERE email = 'oa@example.test')"
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    // The session is still valid; its authority is gone, and so is its access to the artifact.
+    assert_eq!(state(&rig, &org_admin, &id).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        download(&rig, &org_admin, &id).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
