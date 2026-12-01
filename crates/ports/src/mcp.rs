@@ -724,6 +724,10 @@ pub enum UserCredentialError {
     /// The organization key was shredded or the row does not open under its binding.
     #[error("credential cannot be opened")]
     Unreadable,
+    /// The organization key to create is not wrapped by the active KEK (a rotation is in
+    /// progress); nothing was written and a retry succeeds.
+    #[error("the organization data key is not wrapped by the active kek")]
+    StaleKek,
     #[error("database error: {0}")]
     Db(String),
 }

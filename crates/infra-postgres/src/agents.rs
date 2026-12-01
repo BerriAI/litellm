@@ -10,6 +10,7 @@ use litellm_domain::platform::agent::price::AgentPrice;
 use litellm_domain::platform::agent::record::{
     Agent, AgentSpec, CardVersion, ExecutionMode, Publicity,
 };
+use litellm_ports::blob::SealFailure;
 use litellm_ports::config::{ConfigScope, Grantee};
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::platform::{
@@ -232,6 +233,14 @@ struct Encoded {
     price: Option<Value>,
 }
 
+/// A key that is not wrapped by the active KEK is retryable; every other cause is one failure.
+fn seal_failure(error: SealFailure) -> AgentRepoError {
+    match error {
+        SealFailure::StaleKek => AgentRepoError::KekRotating,
+        SealFailure::Failed => AgentRepoError::Secrets,
+    }
+}
+
 async fn encode<S: AgentSealer>(
     sealer: &S,
     id: AgentId,
@@ -248,7 +257,7 @@ async fn encode<S: AgentSealer>(
         let (team, sealed) = sealer
             .seal(spec.owner_org, &secrets_aad(id), &plain)
             .await
-            .map_err(|_| AgentRepoError::Secrets)?;
+            .map_err(seal_failure)?;
         (Some(sealed), Some(to_uuid(team.ulid())))
     };
     Ok(Encoded {

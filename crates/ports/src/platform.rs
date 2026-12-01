@@ -31,6 +31,9 @@ pub enum AgentRepoError {
     IdempotencyMismatch,
     #[error("the agent's secrets could not be sealed or opened")]
     Secrets,
+    /// The secrets could not be sealed because the data key is not wrapped by the active KEK.
+    #[error("a key rotation is in progress")]
+    KekRotating,
     #[error("database error: {0}")]
     Db(String),
 }
