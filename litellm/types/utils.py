@@ -47,11 +47,13 @@ from pydantic import (
     GetCoreSchemaHandler,
     JsonValue,
     PrivateAttr,
+    SerializerFunctionWrapHandler,
     SkipValidation,
     TypeAdapter,
     ValidationError,
     field_serializer,
     field_validator,
+    model_serializer,
 )
 from pydantic.main import IncEx
 from pydantic_core import core_schema
@@ -74,7 +76,7 @@ from litellm.types.workload_identity import (
     WIF_SECRET_BEARING_KEYS,
 )
 
-from ..litellm_core_utils.core_helpers import map_finish_reason, process_response_headers
+from ..litellm_core_utils.core_helpers import as_str_mapping, map_finish_reason, process_response_headers
 from ..litellm_core_utils.hidden_params import set_extra_attribute
 from . import litellm_params as _litellm_params
 from .agents import LiteLLMSendMessageResponse
@@ -2918,6 +2920,8 @@ class ImageUsage(BaseLiteLLMOpenAIResponseObject):
 
 from openai.types.images_response import ImagesResponse as OpenAIImageResponse
 
+_IMAGE_RENDER_SETTINGS: Final = frozenset(("output_format", "size", "quality", "background"))
+
 
 class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
     _hidden_params: dict = {}
@@ -2938,6 +2942,18 @@ class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
     """
 
     model_config = ConfigDict(extra="allow", protected_namespaces=())
+
+    @model_serializer(mode="wrap")
+    def _serialize_render_settings(  # noqa: ANN202  # annotating it replaces the model's serialization schema
+        self, handler: SerializerFunctionWrapHandler
+    ):
+        raw: Final[object] = handler(self)
+        serialized: Final = as_str_mapping(raw)
+        if serialized is None:
+            return raw
+        return {
+            key: value for key, value in serialized.items() if value is not None or key not in _IMAGE_RENDER_SETTINGS
+        }
 
     @field_serializer("data")
     def _serialize_image_data(
