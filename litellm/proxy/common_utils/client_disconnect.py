@@ -21,7 +21,10 @@ def stops_when_client_disconnects(
     """
 
     @wraps(handler)
-    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+    async def wrapper(
+        *args: _P.args,
+        **kwargs: _P.kwargs,  # kwargs-ok: forwards the wrapped handler's ParamSpec unchanged
+    ) -> _T:
         request: Final = kwargs.get("request")
         if not isinstance(request, Request):
             return await handler(*args, **kwargs)
