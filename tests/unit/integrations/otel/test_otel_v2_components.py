@@ -1083,6 +1083,18 @@ def test_metric_export_interval_honours_otel_metric_export_interval(monkeypatch)
     assert providers.resolve_metric_export_interval_millis() == 60000
 
 
+def test_build_metric_reader_exports_on_the_resolved_interval(monkeypatch):
+    """The reader itself must use the resolved period, not only the resolver."""
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "60000")
+    reader = providers.build_metric_reader(OpenTelemetryV2Config(exporter="otlp_http", endpoint="http://h:4318"))
+    try:
+        interval = reader._export_interval_millis  # noqa: SLF001  # reader exposes no public accessor
+    finally:
+        reader.shutdown()
+
+    assert interval == 60000
+
+
 @pytest.mark.parametrize("raw", ["", "abc", "0", "-5", "nan", "inf", "-inf"])
 def test_metric_export_interval_rejects_bad_values(monkeypatch, raw):
     """A bad value keeps the 5s default; ``inf`` in particular would start no export worker."""
