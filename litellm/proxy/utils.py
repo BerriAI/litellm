@@ -161,7 +161,10 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
-from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    inferred_provider,
+    resolve_model_and_provider_for_metadata,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging, deployment_pricing_model_info
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -1410,8 +1413,8 @@ def _routed_deployment_pricing_details(
     model_call_details: Mapping[str, object], deployment_id: str | None
 ) -> Mapping[str, object]:
     """The failure handler logs the model group as the model, so price the deployment the router picked,
-    a wildcard deployment at the model the request's model group names through it, under the provider its
-    params declare. A logged model other than the model group is the attempt's own and is priced as logged."""
+    a wildcard deployment at the model the request's model group names through it, under the provider a call
+    to it resolves. A logged model other than the model group is the attempt's own and is priced as logged."""
     from litellm.proxy.proxy_server import llm_router
 
     deployment: Final = (
@@ -1424,13 +1427,24 @@ def _routed_deployment_pricing_details(
     if model_group is not None and model_group != logged_model:
         return model_call_details
     routed_model: Final = _model_requested_through(deployment, model_group)
-    if "*" in routed_model or routed_model == logged_model:
+    if "*" in routed_model:
         return model_call_details
     return {
         **model_call_details,
         "model": routed_model,
-        "custom_llm_provider": deployment.litellm_params.custom_llm_provider,
+        "custom_llm_provider": _deployment_provider(
+            routed_model, deployment.litellm_params.custom_llm_provider, deployment.litellm_params.api_base
+        ),
     }
+
+
+def _deployment_provider(model: str, declared_provider: str | None, api_base: str | None) -> str | None:
+    try:
+        return resolve_model_and_provider_for_metadata(model, custom_llm_provider=declared_provider, api_base=api_base)[
+            1
+        ]
+    except Exception:  # noqa: BLE001  # get_llm_provider raises for a model whose provider it cannot infer
+        return declared_provider
 
 
 def _requested_model_group(model_call_details: Mapping[str, object]) -> str | None:
