@@ -1,85 +1,162 @@
-//! The names Python's `get_model_info` tries for a model and a known provider: `get_potential_model_names` and
-//! `_strip_model_name` in `litellm/utils.py`
+//! The spellings of a model name that Python's lookups try: `get_potential_model_names` and `_strip_model_name` in
+//! `litellm/utils.py`, and the order each lookup tries them in
 
 use litellm_llms_types::providers::bedrock::{
     bedrock_base_model, bedrock_model_name_from_arn, is_bedrock_region, split_bedrock_region_path,
     strip_bedrock_routing_prefix,
 };
+use litellm_llms_types::providers::fireworks_ai;
 
-use super::Candidates;
+use super::InferredProvider;
 
 const MANTLE: &str = "bedrock_mantle";
 
-impl Candidates {
-    /// Python's seven names for `model` called through `provider`, for a provider with no model cost key of its own
-    pub fn potential(model: &str, provider: &str) -> Self {
-        let prefix = format!("{provider}/");
-        let (split_model, combined_model_name, stripped_model_name, provider_prefixed_model_name) =
-            match model.strip_prefix(&prefix) {
-                Some(split) => (
-                    split,
-                    model.to_owned(),
-                    strip_model_name(split, provider),
-                    format!("{provider}/{model}"),
-                ),
-                None => (
-                    model,
-                    format!("{provider}/{model}"),
-                    strip_model_name(model, provider),
-                    format!("{provider}/{model}"),
-                ),
-            };
-        let split_model = match provider {
+/// One spelling of a model name, named after the `get_potential_model_names` field that holds it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spelling {
+    /// `combined_model_name`: the model under the provider it is called with
+    Combined,
+    /// The model as the caller named it
+    AsGiven,
+    /// `region_free_combined_model_name`: `Combined` without a Mantle model's region
+    RegionFreeCombined,
+    /// `split_model`: the model without its provider, Bedrock routing prefix, region path or ARN, or Mantle region
+    Split,
+    /// `combined_stripped_model_name`: `Stripped` under the provider it is called with
+    CombinedStripped,
+    /// `stripped_model_name`: the model without its dated snapshot, digit or fine-tune suffix, or Bedrock profile
+    Stripped,
+    /// `provider_prefixed_model_name`: the provider's own cost key when it has one, else `Combined` with the
+    /// provider prefixed once more
+    ProviderPrefixed,
+    /// `{provider}/{split_model}`
+    ProviderSplit,
+}
+
+/// The order `get_model_info` tries a model's spellings in (`_look_up_model_info`)
+pub const MODEL_INFO_ORDER: [Spelling; 7] = [
+    Spelling::Combined,
+    Spelling::AsGiven,
+    Spelling::RegionFreeCombined,
+    Spelling::Split,
+    Spelling::CombinedStripped,
+    Spelling::Stripped,
+    Spelling::ProviderPrefixed,
+];
+
+/// The keys `runtime_model_cost_registrations` reads `register_model` prices from, in its order
+pub const REGISTRATION_KEYS: [Spelling; 5] = [
+    Spelling::AsGiven,
+    Spelling::Combined,
+    Spelling::ProviderSplit,
+    Spelling::Split,
+    Spelling::Stripped,
+];
+
+/// The provider a model's spellings are read through
+#[derive(Clone, Copy, Debug)]
+pub enum Through<'a> {
+    /// The provider the model is called with
+    Named(&'a str),
+    /// What `get_llm_provider(model)` inferred for a model called without one, `None` when it raised
+    Inferred(Option<&'a InferredProvider>),
+}
+
+/// Every spelling of one model, built by `Spellings::of`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spellings {
+    combined: String,
+    as_given: String,
+    region_free_combined: String,
+    split: String,
+    combined_stripped: String,
+    stripped: String,
+    provider_prefixed: String,
+    provider_split: String,
+}
+
+impl Spellings {
+    /// `get_potential_model_names(model, provider)`, the provider's own rules applied
+    pub fn of(model: &str, through: Through) -> Self {
+        let (named, provider, unprefixed, split) = match through {
+            Through::Named(provider) => {
+                let unprefixed = model.strip_prefix(&format!("{provider}/")).unwrap_or(model);
+                (Some(provider), provider, unprefixed, unprefixed)
+            }
+            Through::Inferred(Some(inferred)) => (
+                None,
+                inferred.provider.as_str(),
+                model,
+                inferred.split_model.as_str(),
+            ),
+            Through::Inferred(None) => (None, "", model, model),
+        };
+        let under_named = |name: &str| match named {
+            Some(provider) => format!("{provider}/{name}"),
+            None => name.to_owned(),
+        };
+        let split = match provider {
             "bedrock" | "bedrock_converse" => {
-                let region_free = split_bedrock_region_path(split_model).1;
+                let region_free = split_bedrock_region_path(split).1;
                 if region_free.starts_with("arn:") {
                     bedrock_model_name_from_arn(region_free)
                 } else {
-                    strip_bedrock_routing_prefix(split_model)
+                    strip_bedrock_routing_prefix(split)
                 }
             }
-            _ => split_model,
+            MANTLE => without_mantle_region(split),
+            _ => split,
         };
+        let stripped = strip_model_name(unprefixed, provider);
+        let combined = under_named(unprefixed);
         let is_mantle = provider == MANTLE;
-        let region_free_split = if is_mantle {
-            without_mantle_region(split_model)
-        } else {
-            split_model
-        };
-        let combined_stripped_model_name = if is_mantle {
-            format!("{MANTLE}/{}", strip_model_name(region_free_split, provider))
-        } else {
-            format!("{provider}/{stripped_model_name}")
-        };
-        let region_free_combined_model_name = if is_mantle {
-            format!("{MANTLE}/{region_free_split}")
-        } else {
-            combined_model_name.clone()
-        };
         Self {
-            combined_model_name: Some(combined_model_name),
-            model: model.to_owned(),
-            region_free_combined_model_name: Some(region_free_combined_model_name),
-            split_model: Some(region_free_split.to_owned()),
-            combined_stripped_model_name: Some(combined_stripped_model_name),
-            stripped_model_name: Some(stripped_model_name),
-            provider_prefixed_model_name: Some(provider_prefixed_model_name),
+            region_free_combined: if is_mantle {
+                format!("{MANTLE}/{split}")
+            } else {
+                combined.clone()
+            },
+            combined_stripped: if is_mantle {
+                format!("{MANTLE}/{}", strip_model_name(split, provider))
+            } else {
+                under_named(&stripped)
+            },
+            provider_prefixed: match provider {
+                "fireworks_ai" => fireworks_ai::model_cost_key(split),
+                _ => under_named(model),
+            },
+            provider_split: format!("{provider}/{split}"),
+            as_given: model.to_owned(),
+            split: split.to_owned(),
+            combined,
+            stripped,
         }
     }
 
-    /// The names in the order `get_model_info` tries them, a missing one skipped
-    pub fn in_lookup_order(&self) -> impl Iterator<Item = &str> {
-        [
-            self.combined_model_name.as_deref(),
-            Some(self.model.as_str()),
-            self.region_free_combined_model_name.as_deref(),
-            self.split_model.as_deref(),
-            self.combined_stripped_model_name.as_deref(),
-            self.stripped_model_name.as_deref(),
-            self.provider_prefixed_model_name.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
+    pub fn spelling(&self, spelling: Spelling) -> &str {
+        match spelling {
+            Spelling::Combined => &self.combined,
+            Spelling::AsGiven => &self.as_given,
+            Spelling::RegionFreeCombined => &self.region_free_combined,
+            Spelling::Split => &self.split,
+            Spelling::CombinedStripped => &self.combined_stripped,
+            Spelling::Stripped => &self.stripped,
+            Spelling::ProviderPrefixed => &self.provider_prefixed,
+            Spelling::ProviderSplit => &self.provider_split,
+        }
+    }
+
+    /// The names `order` spells, each name once, where it first appears
+    pub fn in_order(&self, order: &[Spelling]) -> Vec<&str> {
+        order.iter().map(|spelling| self.spelling(*spelling)).fold(
+            Vec::with_capacity(order.len()),
+            |mut names, name| {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+                names
+            },
+        )
     }
 }
 
@@ -169,45 +246,219 @@ mod tests {
         assert_eq!(strip_model_name(model, provider), expected);
     }
 
+    fn inferred(split_model: &str, provider: &str) -> InferredProvider {
+        InferredProvider {
+            split_model: split_model.to_owned(),
+            provider: provider.to_owned(),
+        }
+    }
+
     #[rstest]
-    #[case::bare(
+    #[case::combined_prefixes_the_provider(
         "claude-opus-5-5",
         "anthropic",
-        &["anthropic/claude-opus-5-5", "claude-opus-5-5", "anthropic/claude-opus-5-5", "claude-opus-5-5",
-          "anthropic/claude-opus-5-5", "claude-opus-5-5", "anthropic/claude-opus-5-5"],
+        Spelling::Combined,
+        "anthropic/claude-opus-5-5"
     )]
-    #[case::provider_prefixed(
-        "anthropic/claude-sonnet-4-5-20250929",
+    #[case::combined_keeps_a_named_prefix(
+        "anthropic/claude-opus-5-5",
         "anthropic",
-        &["anthropic/claude-sonnet-4-5-20250929", "anthropic/claude-sonnet-4-5-20250929",
-          "anthropic/claude-sonnet-4-5-20250929", "claude-sonnet-4-5-20250929", "anthropic/claude-sonnet-4-5-20250929",
-          "claude-sonnet-4-5-20250929", "anthropic/anthropic/claude-sonnet-4-5-20250929"],
+        Spelling::Combined,
+        "anthropic/claude-opus-5-5"
     )]
-    #[case::bedrock_invoke_profile(
+    #[case::as_given(
+        "anthropic/claude-opus-5-5",
+        "anthropic",
+        Spelling::AsGiven,
+        "anthropic/claude-opus-5-5"
+    )]
+    #[case::split_drops_the_provider(
+        "anthropic/claude-opus-5-5",
+        "anthropic",
+        Spelling::Split,
+        "claude-opus-5-5"
+    )]
+    #[case::split_drops_a_bedrock_routing_prefix(
         "invoke/us.anthropic.claude-opus-5-5",
         "bedrock",
-        &["bedrock/invoke/us.anthropic.claude-opus-5-5", "invoke/us.anthropic.claude-opus-5-5",
-          "bedrock/invoke/us.anthropic.claude-opus-5-5", "us.anthropic.claude-opus-5-5",
-          "bedrock/anthropic.claude-opus-5-5", "anthropic.claude-opus-5-5", "bedrock/invoke/us.anthropic.claude-opus-5-5"],
+        Spelling::Split,
+        "us.anthropic.claude-opus-5-5"
     )]
-    #[case::mantle_region(
+    #[case::split_reads_a_bedrock_arn(
+        "us-east-1/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-5-5",
+        "bedrock_converse",
+        Spelling::Split,
+        "us.anthropic.claude-opus-5-5"
+    )]
+    #[case::split_drops_a_mantle_region(
         "us-gov-west-1/anthropic.claude-opus-5-5",
         "bedrock_mantle",
-        &["bedrock_mantle/us-gov-west-1/anthropic.claude-opus-5-5", "us-gov-west-1/anthropic.claude-opus-5-5",
-          "bedrock_mantle/anthropic.claude-opus-5-5", "anthropic.claude-opus-5-5",
-          "bedrock_mantle/anthropic.claude-opus-5-5", "us-gov-west-1/anthropic.claude-opus-5-5",
-          "bedrock_mantle/us-gov-west-1/anthropic.claude-opus-5-5"],
+        Spelling::Split,
+        "anthropic.claude-opus-5-5"
     )]
-    fn potential_names_come_in_main_lookup_order(
+    #[case::split_keeps_a_mantle_path_that_is_not_a_region(
+        "custom/anthropic.claude-opus-5-5",
+        "bedrock_mantle",
+        Spelling::Split,
+        "custom/anthropic.claude-opus-5-5"
+    )]
+    #[case::region_free_combined_is_combined_off_mantle(
+        "us-gov-west-1/anthropic.claude-opus-5-5",
+        "bedrock",
+        Spelling::RegionFreeCombined,
+        "bedrock/us-gov-west-1/anthropic.claude-opus-5-5"
+    )]
+    #[case::region_free_combined_drops_a_mantle_region(
+        "us-gov-west-1/anthropic.claude-opus-5-5",
+        "bedrock_mantle",
+        Spelling::RegionFreeCombined,
+        "bedrock_mantle/anthropic.claude-opus-5-5"
+    )]
+    #[case::stripped_after_the_provider(
+        "openai/gpt-4o-2024-08-06",
+        "openai",
+        Spelling::Stripped,
+        "gpt-4o"
+    )]
+    #[case::stripped_keeps_a_mantle_region(
+        "us-gov-west-1/anthropic.claude-opus-5-5-2025-11-01",
+        "bedrock_mantle",
+        Spelling::Stripped,
+        "us-gov-west-1/anthropic.claude-opus-5-5"
+    )]
+    #[case::combined_stripped(
+        "gpt-4o-2024-08-06",
+        "openai",
+        Spelling::CombinedStripped,
+        "openai/gpt-4o"
+    )]
+    #[case::combined_stripped_drops_a_mantle_region(
+        "us-gov-west-1/anthropic.claude-opus-5-5-2025-11-01",
+        "bedrock_mantle",
+        Spelling::CombinedStripped,
+        "bedrock_mantle/anthropic.claude-opus-5-5"
+    )]
+    #[case::provider_prefixed_repeats_a_named_prefix(
+        "anthropic/claude-opus-5-5",
+        "anthropic",
+        Spelling::ProviderPrefixed,
+        "anthropic/anthropic/claude-opus-5-5"
+    )]
+    #[case::provider_prefixed_is_a_fireworks_cost_key(
+        "fireworks_ai/glm-9-fast",
+        "fireworks_ai",
+        Spelling::ProviderPrefixed,
+        "fireworks_ai/accounts/fireworks/routers/glm-9-fast"
+    )]
+    #[case::provider_split(
+        "invoke/us.anthropic.claude-opus-5-5",
+        "bedrock",
+        Spelling::ProviderSplit,
+        "bedrock/us.anthropic.claude-opus-5-5"
+    )]
+    fn a_named_provider_spells_like_main(
         #[case] model: &str,
         #[case] provider: &str,
-        #[case] expected: &[&str],
+        #[case] spelling: Spelling,
+        #[case] expected: &str,
     ) {
         assert_eq!(
-            Candidates::potential(model, provider)
-                .in_lookup_order()
-                .collect::<Vec<_>>(),
+            Spellings::of(model, Through::Named(provider)).spelling(spelling),
             expected
+        );
+    }
+
+    #[rstest]
+    #[case::combined_is_as_given(
+        "openai/gpt-4o-2024-08-06",
+        Some(("gpt-4o-2024-08-06", "openai")),
+        Spelling::Combined,
+        "openai/gpt-4o-2024-08-06"
+    )]
+    #[case::split_is_inferred(
+        "openai/gpt-4o-2024-08-06",
+        Some(("gpt-4o-2024-08-06", "openai")),
+        Spelling::Split,
+        "gpt-4o-2024-08-06"
+    )]
+    #[case::split_is_as_given_when_inference_raised("my-model", None, Spelling::Split, "my-model")]
+    #[case::stripped_by_the_inferred_provider(
+        "gemini-1.5-pro-002",
+        Some(("gemini-1.5-pro-002", "vertex_ai")),
+        Spelling::Stripped,
+        "gemini-1.5-pro"
+    )]
+    #[case::combined_stripped_has_no_prefix(
+        "gpt-4o-2024-08-06",
+        Some(("gpt-4o-2024-08-06", "openai")),
+        Spelling::CombinedStripped,
+        "gpt-4o"
+    )]
+    #[case::provider_prefixed_is_as_given(
+        "openai/gpt-4o",
+        Some(("gpt-4o", "openai")),
+        Spelling::ProviderPrefixed,
+        "openai/gpt-4o"
+    )]
+    #[case::bedrock_rule_follows_the_inferred_provider(
+        "bedrock/invoke/us.anthropic.claude-opus-5-5",
+        Some(("invoke/us.anthropic.claude-opus-5-5", "bedrock")),
+        Spelling::Split,
+        "us.anthropic.claude-opus-5-5"
+    )]
+    #[case::fireworks_rule_follows_the_inferred_provider(
+        "fireworks_ai/glm-9-fast",
+        Some(("glm-9-fast", "fireworks_ai")),
+        Spelling::ProviderPrefixed,
+        "fireworks_ai/accounts/fireworks/routers/glm-9-fast"
+    )]
+    fn an_inferred_provider_spells_like_main(
+        #[case] model: &str,
+        #[case] inferred_as: Option<(&str, &str)>,
+        #[case] spelling: Spelling,
+        #[case] expected: &str,
+    ) {
+        let inferred = inferred_as.map(|(split_model, provider)| inferred(split_model, provider));
+        assert_eq!(
+            Spellings::of(model, Through::Inferred(inferred.as_ref())).spelling(spelling),
+            expected
+        );
+    }
+
+    #[rstest]
+    fn get_model_info_tries_each_name_once_in_main_order() {
+        let spellings = Spellings::of(
+            "us-gov-west-1/anthropic.claude-opus-5-5-2025-11-01",
+            Through::Named("bedrock_mantle"),
+        );
+        assert_eq!(
+            spellings.in_order(&MODEL_INFO_ORDER),
+            [
+                "bedrock_mantle/us-gov-west-1/anthropic.claude-opus-5-5-2025-11-01",
+                "us-gov-west-1/anthropic.claude-opus-5-5-2025-11-01",
+                "bedrock_mantle/anthropic.claude-opus-5-5-2025-11-01",
+                "anthropic.claude-opus-5-5-2025-11-01",
+                "bedrock_mantle/anthropic.claude-opus-5-5",
+                "us-gov-west-1/anthropic.claude-opus-5-5",
+            ]
+        );
+    }
+
+    #[rstest]
+    fn registrations_are_read_in_main_order() {
+        let spellings = Spellings::of(
+            "invoke/us.anthropic.claude-opus-5-5",
+            Through::Named("bedrock"),
+        );
+        assert_eq!(
+            spellings.in_order(&REGISTRATION_KEYS),
+            [
+                "invoke/us.anthropic.claude-opus-5-5",
+                "bedrock/invoke/us.anthropic.claude-opus-5-5",
+                "bedrock/us.anthropic.claude-opus-5-5",
+                "us.anthropic.claude-opus-5-5",
+                "anthropic.claude-opus-5-5",
+            ]
         );
     }
 }
