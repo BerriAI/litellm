@@ -711,25 +711,30 @@ pub trait UpstreamCredentialStore: Send + Sync {
         kind: UserCredentialKind,
     ) -> impl Future<Output = Result<Option<StoredUserCredential>, UserCredentialError>> + Send;
 
-    /// Inserts or replaces the row and returns its new version.
+    /// Inserts or replaces the row and returns its new version. The audit row of the write is
+    /// stored in the same transaction.
     fn put(
         &self,
         credential: &NewUserCredential,
+        audit: &AuditEntry,
     ) -> impl Future<Output = Result<u64, UserCredentialError>> + Send;
 
     /// Replaces the row only if it still has `expected_version` (one `UPDATE .. WHERE version`),
-    /// so of two concurrent refreshers exactly one stores.
+    /// so of two concurrent refreshers exactly one stores. A refresh rotation is a system write,
+    /// not an administrative event, and carries no audit row.
     fn put_if_version(
         &self,
         credential: &NewUserCredential,
         expected_version: u64,
     ) -> impl Future<Output = Result<PutOutcome, UserCredentialError>> + Send;
 
+    /// Deletes the row; when a row existed its audit row is stored in the same transaction.
     fn delete(
         &self,
         user: UserId,
         server: McpServerId,
         kind: UserCredentialKind,
+        audit: &AuditEntry,
     ) -> impl Future<Output = Result<bool, UserCredentialError>> + Send;
 
     fn list_for_server(
@@ -758,19 +763,23 @@ pub trait UserVariableStore: Send + Sync {
         server: McpServerId,
     ) -> impl Future<Output = Result<Option<StoredUserVariables>, UserCredentialError>> + Send;
 
-    /// Replaces the user's whole set and returns the new version.
+    /// Replaces the user's whole set and returns the new version. The audit row of the write is
+    /// stored in the same transaction.
     fn put(
         &self,
         user: UserId,
         org: OrgId,
         server: McpServerId,
         values: &Resolved,
+        audit: &AuditEntry,
     ) -> impl Future<Output = Result<u64, UserCredentialError>> + Send;
 
+    /// Deletes the set; when one existed its audit row is stored in the same transaction.
     fn delete(
         &self,
         user: UserId,
         server: McpServerId,
+        audit: &AuditEntry,
     ) -> impl Future<Output = Result<bool, UserCredentialError>> + Send;
 }
 

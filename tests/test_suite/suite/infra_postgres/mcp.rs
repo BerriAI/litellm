@@ -62,7 +62,7 @@ use litellm_ports::secrets::{
     KekId, KekState, KekStore, OrgRowSealer, OrgSealError, RewrapPhase, UserSealed,
     WrappedDekRepo,
 };
-use litellm_ports::tenancy::Actor;
+use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
 use rand::RngCore;
@@ -274,6 +274,14 @@ fn cred(
 
 const API_KEY: UserCredentialKind = UserCredentialKind::ApiKey;
 
+fn audit() -> AuditEntry {
+    AuditEntry {
+        id: EventId::new(Ulid::new()),
+        actor_kind: AuditActorKind::User,
+        actor_id: "credential-test".to_owned(),
+    }
+}
+
 #[tokio::test]
 async fn credential_roundtrips_and_replaces_with_a_new_version() {
     bounded(async {
@@ -286,7 +294,7 @@ async fn credential_roundtrips_and_replaces_with_a_new_version() {
         first.issuer = Some("https://idp.example.test".to_owned());
         first.subject = Some("sub-1".to_owned());
         first.binding_proof = Some(vec![1, 2, 3]);
-        assert_eq!(e.creds.put(&first).await.unwrap(), 1);
+        assert_eq!(e.creds.put(&first, &audit()).await.unwrap(), 1);
         let stored = e
             .creds
             .get(user, server, UserCredentialKind::OAuth)
@@ -302,7 +310,7 @@ async fn credential_roundtrips_and_replaces_with_a_new_version() {
         assert_eq!(stored.subject, first.subject);
         assert_eq!(stored.binding_proof, first.binding_proof);
         let second = cred(user, org, server, UserCredentialKind::OAuth, "tok-2");
-        assert_eq!(e.creds.put(&second).await.unwrap(), 2);
+        assert_eq!(e.creds.put(&second, &audit()).await.unwrap(), 2);
         let stored = e
             .creds
             .get(user, server, UserCredentialKind::OAuth)
@@ -320,10 +328,10 @@ async fn credential_roundtrips_and_replaces_with_a_new_version() {
         let listed = e.creds.list_for_server(server).await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].version, 2);
-        assert!(e.creds.delete(user, server, UserCredentialKind::OAuth).await.unwrap());
+        assert!(e.creds.delete(user, server, UserCredentialKind::OAuth, &audit()).await.unwrap());
         assert!(
             !e.creds
-                .delete(user, server, UserCredentialKind::OAuth)
+                .delete(user, server, UserCredentialKind::OAuth, &audit())
                 .await
                 .unwrap()
         );
@@ -339,8 +347,8 @@ async fn user_credential_ciphertext_is_bound_to_user_server_kind_version() {
         let org = e.org("acme").await;
         let (alice, bob) = (e.user("a@example.test").await, e.user("b@example.test").await);
         let (s1, s2) = (e.server(None, "one").await, e.server(None, "two").await);
-        e.creds.put(&cred(alice, org, s1, API_KEY, "alice-secret")).await.unwrap();
-        e.creds.put(&cred(bob, org, s1, API_KEY, "bob-secret")).await.unwrap();
+        e.creds.put(&cred(alice, org, s1, API_KEY, "alice-secret"), &audit()).await.unwrap();
+        e.creds.put(&cred(bob, org, s1, API_KEY, "bob-secret"), &audit()).await.unwrap();
         let move_row = |from: UserId, to: UserId| {
             let pool = e.pool.clone();
             async move {
@@ -410,6 +418,68 @@ async fn user_credential_ciphertext_is_bound_to_user_server_kind_version() {
 }
 
 #[tokio::test]
+async fn credential_and_variable_writes_store_their_audit_row_in_the_same_transaction() {
+    bounded(async {
+        let e = env("mcp_cred_audit").await;
+        let org = e.org("acme").await;
+        let (user, server) = (e.user("u@example.test").await, e.server(None, "files").await);
+        let vars = PgUserVariables::new(&e.pools, sealer(&e.pools, ring(&[(&k1(), &e.material1)]), &k1()).await);
+        let secret = "never-in-the-audit-row";
+        let (put, replace, removal) = (audit(), audit(), audit());
+        e.creds
+            .put(&cred(user, org, server, API_KEY, secret), &put)
+            .await
+            .unwrap();
+        e.creds
+            .put(&cred(user, org, server, API_KEY, secret), &replace)
+            .await
+            .unwrap();
+        assert!(e.creds.delete(user, server, API_KEY, &removal).await.unwrap());
+        // Nothing left to delete: no row, and so no audit row either.
+        assert!(!e.creds.delete(user, server, API_KEY, &audit()).await.unwrap());
+        let values: BTreeMap<String, SecretValue> =
+            BTreeMap::from([("TEAM".to_owned(), SecretValue::new(secret.to_owned()))]);
+        let (var_put, var_removal) = (audit(), audit());
+        vars.put(user, org, server, &values, &var_put).await.unwrap();
+        assert!(vars.delete(user, server, &var_removal).await.unwrap());
+        assert!(!vars.delete(user, server, &audit()).await.unwrap());
+
+        let rows = sqlx::query!(
+            r#"SELECT id, action, target_kind, actor_id, org_id, details::text AS "details!"
+                 FROM audit_log WHERE action LIKE 'mcp_user_%' ORDER BY at, id"#
+        )
+        .fetch_all(&e.pool)
+        .await
+        .unwrap();
+        let actions: Vec<&str> = rows.iter().map(|row| row.action.as_str()).collect();
+        assert_eq!(
+            rows.len(),
+            5,
+            "two credential writes, one removal, one variable write, one removal: {actions:?}"
+        );
+        for expected in [&put, &replace, &removal, &var_put, &var_removal] {
+            assert!(
+                rows.iter().any(|row| row.id == to_uuid(expected.id.ulid())),
+                "audit entry {:?} is missing from {actions:?}",
+                expected.id
+            );
+        }
+        for row in &rows {
+            assert_eq!(row.actor_id, "credential-test");
+            assert_eq!(row.org_id, Some(to_uuid(org.ulid())));
+            assert!(!row.details.contains(secret), "{}", row.details);
+        }
+        let write_rows = rows
+            .iter()
+            .filter(|row| row.action == "mcp_user_credential_write")
+            .count();
+        assert_eq!(write_rows, 2);
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn user_variables_replace_whole_and_are_bound_to_user_server_version() {
     bounded(async {
         let e = env("mcp_user_variables").await;
@@ -424,13 +494,13 @@ async fn user_variables_replace_whole_and_are_bound_to_user_server_version() {
                 .collect()
         };
         assert!(vars.get(alice, s1).await.unwrap().is_none());
-        assert_eq!(vars.put(alice, org, s1, &set(&[("TEAM", "red"), ("REGION", "eu")])).await.unwrap(), 1);
-        vars.put(bob, org, s1, &set(&[("TEAM", "bob")])).await.unwrap();
+        assert_eq!(vars.put(alice, org, s1, &set(&[("TEAM", "red"), ("REGION", "eu")]), &audit()).await.unwrap(), 1);
+        vars.put(bob, org, s1, &set(&[("TEAM", "bob")]), &audit()).await.unwrap();
         let stored = vars.get(alice, s1).await.unwrap().unwrap();
         assert_eq!(stored.version, 1);
         assert_eq!(stored.values["TEAM"].expose(), "red");
         assert_eq!(stored.values["REGION"].expose(), "eu");
-        assert_eq!(vars.put(alice, org, s1, &set(&[("TEAM", "blue")])).await.unwrap(), 2);
+        assert_eq!(vars.put(alice, org, s1, &set(&[("TEAM", "blue")]), &audit()).await.unwrap(), 2);
         let stored = vars.get(alice, s1).await.unwrap().unwrap();
         assert_eq!(stored.version, 2);
         assert_eq!(stored.values.keys().collect::<Vec<_>>(), ["TEAM"]);
@@ -464,8 +534,8 @@ async fn user_variables_replace_whole_and_are_bound_to_user_server_version() {
         .await
         .unwrap();
         assert_eq!(vars.get(alice, s1).await.unwrap_err(), UserCredentialError::Unreadable, "another version");
-        assert!(vars.delete(bob, s1).await.unwrap());
-        assert!(!vars.delete(bob, s1).await.unwrap());
+        assert!(vars.delete(bob, s1, &audit()).await.unwrap());
+        assert!(!vars.delete(bob, s1, &audit()).await.unwrap());
         e.close().await;
     })
     .await;
@@ -508,7 +578,7 @@ async fn credential_put_if_version_rejects_stale_writer() {
         let e = env("mcp_cred_put_if_version").await;
         let org = e.org("acme").await;
         let (user, server) = (e.user("u@example.test").await, e.server(None, "files").await);
-        e.creds.put(&cred(user, org, server, API_KEY, "v1")).await.unwrap();
+        e.creds.put(&cred(user, org, server, API_KEY, "v1"), &audit()).await.unwrap();
         let writers: Vec<NewUserCredential> = (0..8)
             .map(|i| cred(user, org, server, API_KEY, &format!("writer-{i}")))
             .collect();
@@ -582,7 +652,7 @@ async fn row_dek_is_wrapped_by_org_dek_and_kek_rotation_leaves_rows_untouched() 
         let e = env("mcp_cred_kek_rotation").await;
         let org = e.org("acme").await;
         let (user, server) = (e.user("u@example.test").await, e.server(None, "files").await);
-        e.creds.put(&cred(user, org, server, API_KEY, "keep-me")).await.unwrap();
+        e.creds.put(&cred(user, org, server, API_KEY, "keep-me"), &audit()).await.unwrap();
         let before = sqlx::query!("SELECT ciphertext, dek_wrapped FROM mcp_user_credentials")
             .fetch_one(&e.pool)
             .await
@@ -624,9 +694,9 @@ async fn deleting_org_shreds_org_dek_and_purges_user_credentials() {
         let e = env("mcp_cred_org_delete").await;
         let (doomed, kept) = (e.org("doomed").await, e.org("kept").await);
         let (user, server) = (e.user("u@example.test").await, e.server(None, "files").await);
-        e.creds.put(&cred(user, doomed, server, API_KEY, "gone-soon")).await.unwrap();
+        e.creds.put(&cred(user, doomed, server, API_KEY, "gone-soon"), &audit()).await.unwrap();
         let other = e.user("o@example.test").await;
-        e.creds.put(&cred(other, kept, server, API_KEY, "stays")).await.unwrap();
+        e.creds.put(&cred(other, kept, server, API_KEY, "stays"), &audit()).await.unwrap();
         let root_user = UserId::new(Ulid::new());
         sqlx::query!(
             "INSERT INTO users (id, email, platform_role) VALUES ($1, 'root@example.test', 'platform_admin')",
@@ -666,7 +736,7 @@ async fn deleting_org_shreds_org_dek_and_purges_user_credentials() {
         );
         assert_eq!(
             fresh
-                .put(&cred(user, doomed, server, API_KEY, "again"))
+                .put(&cred(user, doomed, server, API_KEY, "again"), &audit())
                 .await
                 .unwrap_err(),
             UserCredentialError::Unreadable
@@ -688,7 +758,7 @@ async fn credential_debug_and_errors_carry_no_ciphertext() {
         let org = e.org("acme").await;
         let (user, server) = (e.user("u@example.test").await, e.server(None, "files").await);
         let new = cred(user, org, server, API_KEY, "super-secret-value");
-        e.creds.put(&new).await.unwrap();
+        e.creds.put(&new, &audit()).await.unwrap();
         let ciphertext = sqlx::query_scalar!("SELECT ciphertext FROM mcp_user_credentials")
             .fetch_one(&e.pool)
             .await

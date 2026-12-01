@@ -39,6 +39,7 @@ use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_redis::{KeySpace, RedisClient, RedisFlowStore, RedisTokenLock};
 use litellm_infra_secrets::KeyRing;
 use litellm_ports::clock::Clock;
+use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_ports::mcp::{
     LockHolder, NewUserCredential, StoredUserCredential, SubjectToken, TOKEN_TYPE_ID_TOKEN,
     TokenLock, TokenLockError, UpstreamCredentialStore, UserCredentialKind,
@@ -2298,7 +2299,12 @@ async fn binding_is_rechecked_on_every_use_and_refresh() {
         subject: alice_row.subject.clone(),
         binding_proof: alice_row.binding_proof.clone(),
     };
-    env.store().await.put(&replayed).await.unwrap();
+    let audit = AuditEntry {
+        id: litellm_domain::ids::EventId::new(Ulid::new()),
+        actor_kind: AuditActorKind::System,
+        actor_id: "oauth-test".to_owned(),
+    };
+    env.store().await.put(&replayed, &audit).await.unwrap();
     let bob_with_alices_email = GatewayUser {
         email: Some(ALICE.to_owned()),
         ..bob.clone()

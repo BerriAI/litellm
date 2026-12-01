@@ -61,7 +61,10 @@ use super::admin::MasterOnly;
 type CredKey = (UserId, McpServerId, &'static str);
 
 #[derive(Clone, Default)]
-struct Creds(Arc<Mutex<HashMap<CredKey, (StoredUserCredential, Timestamp)>>>);
+struct Creds(
+    Arc<Mutex<HashMap<CredKey, (StoredUserCredential, Timestamp)>>>,
+    Arc<Mutex<Vec<AuditEntry>>>,
+);
 
 impl Creds {
     fn seed(&self, user: UserId, org: OrgId, server: McpServerId, kind: UserCredentialKind) {
@@ -82,6 +85,10 @@ impl Creds {
             .lock()
             .unwrap()
             .insert((user, server, kind.name()), (credential, Timestamp::now()));
+    }
+
+    fn audits(&self) -> Vec<AuditEntry> {
+        self.1.lock().unwrap().clone()
     }
 
     fn holds(&self, user: UserId, server: McpServerId, kind: UserCredentialKind) -> bool {
@@ -107,7 +114,12 @@ impl UpstreamCredentialStore for Creds {
             .map(|(credential, _)| credential.clone()))
     }
 
-    async fn put(&self, credential: &NewUserCredential) -> Result<u64, UserCredentialError> {
+    async fn put(
+        &self,
+        credential: &NewUserCredential,
+        audit: &AuditEntry,
+    ) -> Result<u64, UserCredentialError> {
+        self.1.lock().unwrap().push(audit.clone());
         let stored = StoredUserCredential {
             user: credential.user,
             org: credential.org,
@@ -141,13 +153,18 @@ impl UpstreamCredentialStore for Creds {
         user: UserId,
         server: McpServerId,
         kind: UserCredentialKind,
+        audit: &AuditEntry,
     ) -> Result<bool, UserCredentialError> {
-        Ok(self
+        let removed = self
             .0
             .lock()
             .unwrap()
             .remove(&(user, server, kind.name()))
-            .is_some())
+            .is_some();
+        if removed {
+            self.1.lock().unwrap().push(audit.clone());
+        }
+        Ok(removed)
     }
 
     async fn list_for_server(
@@ -195,6 +212,7 @@ impl UserVariableStore for Vars {
         _: OrgId,
         server: McpServerId,
         values: &Resolved,
+        _: &AuditEntry,
     ) -> Result<u64, UserCredentialError> {
         self.0.lock().unwrap().insert(
             (user, server),
@@ -206,7 +224,12 @@ impl UserVariableStore for Vars {
         Ok(1)
     }
 
-    async fn delete(&self, user: UserId, server: McpServerId) -> Result<bool, UserCredentialError> {
+    async fn delete(
+        &self,
+        user: UserId,
+        server: McpServerId,
+        _: &AuditEntry,
+    ) -> Result<bool, UserCredentialError> {
         Ok(self.0.lock().unwrap().remove(&(user, server)).is_some())
     }
 }
@@ -607,6 +630,7 @@ fn rig() -> Rig {
             roles,
             servers,
             grants,
+            UlidGen,
         )),
         edge,
     );
@@ -729,6 +753,30 @@ async fn me_servers_lists_only_the_servers_visible_to_the_user_without_credentia
         assert!(!ids.contains(&hidden.to_string()), "{ids:?}");
     }
     assert!(ids.contains(&r.byok.to_string()), "{ids:?}");
+}
+
+#[tokio::test]
+async fn credential_writes_carry_their_own_audit_entry_and_no_secret() {
+    let r = rig();
+    let key = "sk-live-AUDITED-0451";
+    let path = format!("/admin/v1/me/mcp-servers/{}/credential", r.byok);
+    let (status, _) = r
+        .as_user(r.alice, "PUT", &path, Some(json!({"key": key})))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = r.as_user(r.alice, "DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // One entry for the write and one for the removed key; the OAuth kind held no row.
+    let audits = r.creds.audits();
+    assert_eq!(audits.len(), 2, "{audits:?}");
+    assert_ne!(audits[0].id, audits[1].id, "each write is its own audit row");
+    assert!(
+        audits
+            .iter()
+            .all(|entry| !format!("{entry:?}").contains(key)),
+        "{audits:?}"
+    );
 }
 
 #[tokio::test]

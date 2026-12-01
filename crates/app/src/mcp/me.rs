@@ -16,10 +16,11 @@ use jiff::Timestamp;
 use litellm_domain::authz::{
     Action, AdminResource, Decision, OwnerReach, RoleScope, Target, authorize, owner_reach,
 };
-use litellm_domain::ids::{McpServerId, OrgId, UserId};
+use litellm_domain::ids::{EventId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::server::{ApprovalStatus, Visibility};
 use litellm_domain::mcp::variable::{McpVariable, Resolved, VarScope};
+use litellm_ports::clock::IdGen;
 use litellm_ports::config::{Grantee, McpServerRow};
 use litellm_ports::mcp::{
     CredentialInvalidation, CredentialUser, CredentialUsers, McpServerRepo,
@@ -27,10 +28,11 @@ use litellm_ports::mcp::{
     UserVariableStore,
 };
 use litellm_ports::mcp_catalog::{GrantAdminRepo, GrantResource};
-use litellm_ports::tenancy::Actor;
+use litellm_ports::tenancy::{Actor, AuditEntry};
 use litellm_util::secret::SecretValue;
 
 use super::credentials::{CredError, ServerCredentials, UserCredentialService};
+use crate::admin::tenancy::audit_entry;
 use crate::platform::acting_user;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -189,13 +191,14 @@ pub trait CredentialAdminFlows: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), CredentialAdminError>> + Send;
 }
 
-pub struct CredentialAdminService<M, S, V, A, I, U, R, Sv, Gr> {
+pub struct CredentialAdminService<M, S, V, A, I, U, R, Sv, Gr, G> {
     credentials: Arc<UserCredentialService<S, V, A, I>>,
     meta: M,
     users: U,
     roles: R,
     servers: Sv,
     grants: Gr,
+    ids: G,
 }
 
 fn info_of(meta: &UserCredentialMeta) -> CredentialInfo {
@@ -225,7 +228,7 @@ fn decided(actor: &Actor, action: Action, target: Target) -> bool {
     matches!(authorize(&actor.subject, &action, &target), Decision::Allow)
 }
 
-impl<M, S, V, A, I, U, R, Sv, Gr> CredentialAdminService<M, S, V, A, I, U, R, Sv, Gr>
+impl<M, S, V, A, I, U, R, Sv, Gr, G> CredentialAdminService<M, S, V, A, I, U, R, Sv, Gr, G>
 where
     M: UpstreamCredentialStore,
     S: UpstreamCredentialStore,
@@ -236,6 +239,7 @@ where
     R: UserRoles,
     Sv: McpServerRepo,
     Gr: GrantAdminRepo,
+    G: IdGen,
 {
     /// `meta` lists credential metadata (it never opens a secret); `credentials` is the service
     /// the gateway resolves tokens with, so a write here drops what that service caches.
@@ -246,6 +250,7 @@ where
         roles: R,
         servers: Sv,
         grants: Gr,
+        ids: G,
     ) -> Self {
         CredentialAdminService {
             credentials,
@@ -254,6 +259,7 @@ where
             roles,
             servers,
             grants,
+            ids,
         }
     }
 
@@ -321,6 +327,12 @@ where
         Ok(rows)
     }
 
+    /// A fresh audit entry for a credential write made by `actor`: each write is its own
+    /// `audit_log` row.
+    fn audit(&self, actor: &Actor) -> AuditEntry {
+        audit_entry(actor, EventId::new(self.ids.ulid()))
+    }
+
     /// The organization, teams and projects whose grants reach `user`: the same grantees the data
     /// plane matches against a principal.
     async fn grantees(&self, user: &CredentialUser) -> Result<Vec<Grantee>, CredentialAdminError> {
@@ -357,8 +369,7 @@ where
             })?;
         let granted = |server: McpServerId| {
             grants.iter().any(|grant| {
-                grant.resource == GrantResource::Server(server)
-                    && grantees.contains(&grant.grantee)
+                grant.resource == GrantResource::Server(server) && grantees.contains(&grant.grantee)
             })
         };
         Ok(self
@@ -444,8 +455,8 @@ where
     }
 }
 
-impl<M, S, V, A, I, U, R, Sv, Gr> CredentialAdminFlows
-    for CredentialAdminService<M, S, V, A, I, U, R, Sv, Gr>
+impl<M, S, V, A, I, U, R, Sv, Gr, G> CredentialAdminFlows
+    for CredentialAdminService<M, S, V, A, I, U, R, Sv, Gr, G>
 where
     M: UpstreamCredentialStore + 'static,
     S: UpstreamCredentialStore + 'static,
@@ -456,6 +467,7 @@ where
     R: UserRoles + 'static,
     Sv: McpServerRepo + 'static,
     Gr: GrantAdminRepo + 'static,
+    G: IdGen + 'static,
 {
     async fn own_credentials(
         &self,
@@ -543,7 +555,7 @@ where
         let row = self.own_server(&user, server).await?;
         let none = Resolved::new();
         self.credentials
-            .store_byok(&user, &Self::creds(&row, &none), key)
+            .store_byok(&user, &Self::creds(&row, &none), key, &self.audit(actor))
             .await?;
         tracing::info!(event = "mcp_user_key_stored", %server, user = %user.id, audit_id = %actor.audit_id);
         Ok(())
@@ -559,7 +571,9 @@ where
         if auth_label(&row.def.auth) != "byok" {
             return Err(CredentialAdminError::NotByok);
         }
-        self.credentials.revoke(&user, server).await?;
+        self.credentials
+            .revoke(&user, server, &|| self.audit(actor))
+            .await?;
         tracing::info!(event = "mcp_user_key_removed", %server, user = %user.id, audit_id = %actor.audit_id);
         Ok(())
     }
@@ -574,7 +588,9 @@ where
         if auth_label(&row.def.auth) != "oauth" {
             return Err(CredentialAdminError::NotOauth);
         }
-        self.credentials.revoke(&user, server).await?;
+        self.credentials
+            .revoke(&user, server, &|| self.audit(actor))
+            .await?;
         tracing::info!(event = "mcp_user_authorization_removed", %server, user = %user.id, audit_id = %actor.audit_id);
         Ok(())
     }
@@ -632,7 +648,12 @@ where
             .map(|(name, value)| (name, SecretValue::new(value)))
             .collect();
         self.credentials
-            .store_variables(&user, &Self::creds(&row, &none), resolved)
+            .store_variables(
+                &user,
+                &Self::creds(&row, &none),
+                resolved,
+                &self.audit(actor),
+            )
             .await?;
         tracing::info!(event = "mcp_user_variables_stored", %server, user = %user.id, audit_id = %actor.audit_id);
         Ok(())
@@ -645,7 +666,9 @@ where
     ) -> Result<(), CredentialAdminError> {
         let user = self.own_user(actor).await?;
         self.own_server(&user, server).await?;
-        self.credentials.clear_variables(&user, server).await?;
+        self.credentials
+            .clear_variables(&user, server, &self.audit(actor))
+            .await?;
         tracing::info!(event = "mcp_user_variables_cleared", %server, user = %user.id, audit_id = %actor.audit_id);
         Ok(())
     }
@@ -742,7 +765,9 @@ where
             org: first.org,
             email: None,
         };
-        self.credentials.revoke(&target_user, server).await?;
+        self.credentials
+            .revoke(&target_user, server, &|| self.audit(actor))
+            .await?;
         tracing::info!(
             event = "mcp_user_credential_revoked",
             %server,

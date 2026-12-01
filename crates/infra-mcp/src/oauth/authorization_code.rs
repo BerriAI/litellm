@@ -5,7 +5,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::Timestamp;
-use litellm_domain::ids::{McpServerId, OrgId, UserId};
+use litellm_domain::ids::{EventId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::auth::{
     BindingMode, CallerField, ClientAuthMethod, DiscoveryMode, IdentityBinding, TokenRule,
     UpstreamAuth, token_response_valid,
@@ -21,6 +21,7 @@ use litellm_ports::mcp::{
 };
 use litellm_ports::oauth::{IdClaims, IdTokenVerifier};
 use litellm_ports::sessions::{FlowKind, FlowStore};
+use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_util::secret::SecretValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -382,7 +383,12 @@ impl<F: FlowStore, V: IdTokenVerifier, S: UpstreamCredentialStore, L: TokenLock>
                 proof,
             },
         )?;
-        let version = self.store.put(&credential).await.map_err(store_error)?;
+        let audit = self.audit(AuditActorKind::User, user.id);
+        let version = self
+            .store
+            .put(&credential, &audit)
+            .await
+            .map_err(store_error)?;
         Ok(UserToken {
             access_token: grant.access_token,
             expires_at: Some(grant.expires_at),
@@ -429,6 +435,16 @@ impl<F: FlowStore, V: IdTokenVerifier, S: UpstreamCredentialStore, L: TokenLock>
             },
         )
         .await?)
+    }
+
+    /// The audit record of a credential write made on behalf of `user`: by the user themselves
+    /// when they complete an authorization, by the system when an upstream revokes the grant.
+    fn audit(&self, actor_kind: AuditActorKind, user: UserId) -> AuditEntry {
+        AuditEntry {
+            id: EventId::new(self.ids.ulid()),
+            actor_kind,
+            actor_id: user.to_string(),
+        }
     }
 
     fn random_token(&self) -> String {
@@ -759,7 +775,12 @@ impl<F: FlowStore, V: IdTokenVerifier, S: UpstreamCredentialStore, L: TokenLock>
         let body = match self.token_request(up, &metadata.token_endpoint, form).await {
             Err(ExchangeError::Rejected { error: Some(code) }) if code == "invalid_grant" => {
                 self.store
-                    .delete(user.id, up.id, UserCredentialKind::OAuth)
+                    .delete(
+                        user.id,
+                        up.id,
+                        UserCredentialKind::OAuth,
+                        &self.audit(AuditActorKind::System, user.id),
+                    )
                     .await
                     .map_err(store_error)?;
                 return Err(ExchangeError::ReauthorizationRequired);

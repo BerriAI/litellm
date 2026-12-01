@@ -889,6 +889,7 @@ pub(crate) fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Router, S
         PgMcpDirectory::new(pools),
         PgMcpServerRepo::new(pools),
         PgMcpCatalogRepo::new(pools),
+        UlidGen,
     ));
     Ok(
         mcp_server_ops::router(auth(), Arc::clone(&server_ops), edge())
