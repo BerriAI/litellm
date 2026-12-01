@@ -1,4 +1,4 @@
-import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
+import { isAdminRole, isMcpScopedRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
 import type { ParseKeys } from "i18next";
@@ -24,6 +24,8 @@ import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
 import { useMCPServerHealth } from "@/app/(dashboard)/hooks/mcpServers/useMCPServerHealth";
+import { useMCPManagementCapabilities } from "@/app/(dashboard)/hooks/mcpServers/useMCPManagementCapabilities";
+import { deriveMcpUiPermissions } from "@/utils/mcpCapabilities";
 import { toast } from "@/lib/toast";
 import { deleteMCPServer } from "@/components/networking";
 import { MCPSubmissionsTab } from "./MCPSubmissionsTab";
@@ -225,12 +227,23 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
 
   const stdioEnabled = useMcpStdioEnabled();
 
+  const { data: mcpCapabilities } = useMCPManagementCapabilities(accessToken);
+  const mcpPermissions = useMemo(() => deriveMcpUiPermissions(mcpCapabilities), [mcpCapabilities]);
+  const isScopedMcpRole = mcpPermissions.isScopedRole || isMcpScopedRole(userRole);
+  const canManageServers = isScopedMcpRole ? mcpPermissions.canWriteRegistry && !isViewOnly : isAdmin && !isViewOnly;
+  const canViewSubmissions = isScopedMcpRole ? mcpPermissions.canReadSubmissions : isAdmin;
+  const canViewToolsets = isScopedMcpRole ? mcpPermissions.canReadToolsets : true;
+  const canRunDiagnostics = isScopedMcpRole ? mcpPermissions.canRunDiagnostics : isAdmin;
+  const canSubmitServer = !isScopedMcpRole && !isAdmin;
+  const canViewProxyAdminTabs = !isScopedMcpRole && isAdmin;
+  const effectiveCanViewLiveConnections = !isScopedMcpRole && canViewLiveConnections;
+
   // Single bulk fetch of this user's per-server env-var status. Drives the
   // red "N user fields missing" footer on each card with no per-row request.
   const { data: envVarStatuses, refetch: refetchEnvVarStatus } = useQuery<MCPUserEnvVarsStatus[]>({
     queryKey: ["mcpUserEnvVarStatus"],
     queryFn: () => listMCPUserEnvVarStatus(accessToken!),
-    enabled: !!accessToken,
+    enabled: !!accessToken && mcpPermissions.shouldPollUserEnvVars,
   });
 
   // Per-server list of per-user fields this user still needs to fill in.
@@ -411,11 +424,13 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           </PageHeaderTitle>
           <PageHeaderDescription>{t("mcpServers.servers.header.subtitle")}</PageHeaderDescription>
           <PageHeaderControls className="flex-wrap">
-            <Link href={uiHref("connect")} className={cn(buttonVariants({ variant: "outline" }), "shrink-0")}>
-              <Plug />
-              {t("mcpServers.servers.header.myConnections")}
-            </Link>
-            {isAdmin ? (
+            {!isScopedMcpRole && (
+              <Link href={uiHref("connect")} className={cn(buttonVariants({ variant: "outline" }), "shrink-0")}>
+                <Plug />
+                {t("mcpServers.servers.header.myConnections")}
+              </Link>
+            )}
+            {canManageServers && (
               <>
                 <Button className="shrink-0" variant="secondary" onClick={() => setImportVisible(true)}>
                   {t("mcpServers.servers.header.importFromJson")}
@@ -424,7 +439,8 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                   {t("mcpServers.servers.header.addServer")}
                 </Button>
               </>
-            ) : (
+            )}
+            {!canManageServers && canSubmitServer && (
               <Button
                 className="shrink-0"
                 onClick={() => {
@@ -464,13 +480,17 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
             <TabsTrigger value="servers" className="flex-none rounded-none px-4 py-2">
               {t("mcpServers.servers.tabs.allServers")}
             </TabsTrigger>
-            <TabsTrigger value="toolsets" className="flex-none rounded-none px-4 py-2">
-              {t("mcpServers.servers.tabs.toolsets")}
-            </TabsTrigger>
-            <TabsTrigger value="connect" className="flex-none rounded-none px-4 py-2">
-              {t("mcpServers.servers.tabs.connect")}
-            </TabsTrigger>
-            {isAdmin && (
+            {canViewToolsets && (
+              <TabsTrigger value="toolsets" className="flex-none rounded-none px-4 py-2">
+                {t("mcpServers.servers.tabs.toolsets")}
+              </TabsTrigger>
+            )}
+            {!isScopedMcpRole && (
+              <TabsTrigger value="connect" className="flex-none rounded-none px-4 py-2">
+                {t("mcpServers.servers.tabs.connect")}
+              </TabsTrigger>
+            )}
+            {canViewProxyAdminTabs && (
               <>
                 <TabsTrigger value="semantic-filter" className="flex-none rounded-none px-4 py-2">
                   {t("mcpServers.servers.tabs.semanticFilter")}
@@ -483,13 +503,14 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                 <TabsTrigger value="network-settings" className="flex-none rounded-none px-4 py-2">
                   {t("mcpServers.servers.tabs.networkSettings")}
                 </TabsTrigger>
-
-                <TabsTrigger value="submitted" className="flex-none rounded-none px-4 py-2">
-                  {t("mcpServers.servers.tabs.submitted")}
-                </TabsTrigger>
               </>
             )}
-            {canViewLiveConnections && (
+            {canViewSubmissions && (
+              <TabsTrigger value="submitted" className="flex-none rounded-none px-4 py-2">
+                {t("mcpServers.servers.tabs.submitted")}
+              </TabsTrigger>
+            )}
+            {effectiveCanViewLiveConnections && (
               <TabsTrigger value="connections" className="flex-none rounded-none px-4 py-2">
                 {t("mcpServers.servers.tabs.liveConnections")}
               </TabsTrigger>
@@ -501,7 +522,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                 key={selectedServer.server_id}
                 mcpServer={selectedServer}
                 onBack={handleBack}
-                isProxyAdmin={isAdmin}
+                isProxyAdmin={canManageServers}
                 isEditing={editServer}
                 accessToken={accessToken}
                 userID={userID}
@@ -643,11 +664,15 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                           isRechecking={recheckingServerIds?.has(server.server_id)}
                           onClick={() => openServer(server.server_id)}
                           onRecheckHealth={
-                            recheckServerHealth ? () => recheckServerHealth(server.server_id) : undefined
+                            canRunDiagnostics && recheckServerHealth
+                              ? () => recheckServerHealth(server.server_id)
+                              : undefined
                           }
-                          onByokConnect={server.is_byok ? () => setByokModalServer(server) : undefined}
+                          onByokConnect={
+                            !isScopedMcpRole && server.is_byok ? () => setByokModalServer(server) : undefined
+                          }
                           onOpenFillFields={() => setEnvVarsModalServer(server)}
-                          onDelete={isAdmin ? () => handleDelete(server.server_id) : undefined}
+                          onDelete={canManageServers ? () => handleDelete(server.server_id) : undefined}
                           stdioEnabled={stdioEnabled}
                         />
                       ))}
@@ -657,13 +682,17 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
               </div>
             )}
           </TabsContent>
-          <TabsContent value="toolsets" keepMounted>
-            <MCPToolsetsTab accessToken={accessToken} userRole={userRole} />
-          </TabsContent>
-          <TabsContent value="connect" keepMounted>
-            <MCPConnect />
-          </TabsContent>
-          {isAdmin && (
+          {canViewToolsets && (
+            <TabsContent value="toolsets" keepMounted>
+              <MCPToolsetsTab accessToken={accessToken} userRole={userRole} />
+            </TabsContent>
+          )}
+          {!isScopedMcpRole && (
+            <TabsContent value="connect" keepMounted>
+              <MCPConnect />
+            </TabsContent>
+          )}
+          {canViewProxyAdminTabs && (
             <>
               <TabsContent value="semantic-filter" keepMounted>
                 <MCPSemanticFilterSettings accessToken={accessToken} />
@@ -676,13 +705,14 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
               <TabsContent value="network-settings" keepMounted>
                 <MCPNetworkSettings accessToken={accessToken} />
               </TabsContent>
-
-              <TabsContent value="submitted" keepMounted>
-                <MCPSubmissionsTab accessToken={accessToken} />
-              </TabsContent>
             </>
           )}
-          {canViewLiveConnections && (
+          {canViewSubmissions && (
+            <TabsContent value="submitted" keepMounted>
+              <MCPSubmissionsTab accessToken={accessToken} />
+            </TabsContent>
+          )}
+          {effectiveCanViewLiveConnections && (
             <TabsContent value="connections">
               <MCPGatewaySessionsTab
                 accessToken={accessToken}

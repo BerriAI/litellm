@@ -39,7 +39,12 @@ class NewUserRequest(GenerateRequestBase):
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
             LitellmUserRoles.INTERNAL_USER,
             LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
+            LitellmUserRoles.MCP_ADMIN,
+            LitellmUserRoles.MCP_OPERATOR,
+            LitellmUserRoles.MCP_SECURITY_REVIEWER,
+            LitellmUserRoles.MCP_AUDITOR,
         ]
+        | str
         | None
     ) = None
     teams: list[str] | list[NewUserRequestTeam] | None = None
@@ -74,7 +79,12 @@ class UpdateUserRequestNoUserIDorEmail(GenerateRequestBase):  # shared with Bulk
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
             LitellmUserRoles.INTERNAL_USER,
             LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
+            LitellmUserRoles.MCP_ADMIN,
+            LitellmUserRoles.MCP_OPERATOR,
+            LitellmUserRoles.MCP_SECURITY_REVIEWER,
+            LitellmUserRoles.MCP_AUDITOR,
         ]
+        | str
         | None
     ) = None
     max_budget: float | None = None

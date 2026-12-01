@@ -26,6 +26,7 @@ from litellm.llms.custom_httpx.http_handler import (
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk
+from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from litellm.types.proxy.guardrails.guardrail_hooks.base import (
     GuardrailConfigModel,
 )
@@ -159,7 +160,7 @@ class SingulrGuardrail(CustomGuardrail):
         for container in cls._metadata_containers(request_data=request_data):
             auth = require_attributes(container, _MetadataContainer, "get").get("user_api_key_auth")
             if isinstance(auth, UserAPIKeyAuth) and auth.user_role:
-                return auth.user_role.value
+                return auth.user_role.value if isinstance(auth.user_role, LitellmUserRoles) else auth.user_role
         return None
 
     @classmethod

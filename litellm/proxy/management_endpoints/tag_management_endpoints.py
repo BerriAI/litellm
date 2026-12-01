@@ -49,6 +49,7 @@ from litellm.repositories.tag_repository import TagRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from litellm.types.tag_management import (
     TagConfig,
     TagDeleteRequest,
@@ -169,7 +170,7 @@ async def _get_internal_user_api_keys(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> list[str]:
     user_role: Final = user_api_key_dict.user_role
-    if user_role is None or not user_role.is_internal_user_role:
+    if not isinstance(user_role, LitellmUserRoles) or not user_role.is_internal_user_role:
         return []
 
     user_api_keys: Final[set[str]] = set()
@@ -193,7 +194,11 @@ async def _get_tag_list_scope(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> Mapping[str, Mapping[str, Sequence[str]]] | None:
     user_role: Final = user_api_key_dict.user_role
-    if user_api_key_has_admin_view(user_api_key_dict) or (user_role is None or not user_role.is_internal_user_role):
+    if (
+        user_api_key_has_admin_view(user_api_key_dict)
+        or not isinstance(user_role, LitellmUserRoles)
+        or not user_role.is_internal_user_role
+    ):
         return None
 
     scoped_api_keys: Final = await _get_internal_user_api_keys(
@@ -210,7 +215,11 @@ async def get_tag_daily_activity_api_key_filter(
 ) -> str | list[str] | None:
     selected_key: Final = api_key_from_bucket(requested_api_key) if requested_api_key else None
     user_role: Final = user_api_key_dict.user_role
-    if user_api_key_has_admin_view(user_api_key_dict) or (user_role is None or not user_role.is_internal_user_role):
+    if (
+        user_api_key_has_admin_view(user_api_key_dict)
+        or not isinstance(user_role, LitellmUserRoles)
+        or not user_role.is_internal_user_role
+    ):
         return [selected_key] if selected_key is not None else None
 
     scoped_api_keys: Final = await _get_internal_user_api_keys(

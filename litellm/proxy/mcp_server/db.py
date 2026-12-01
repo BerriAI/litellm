@@ -736,6 +736,55 @@ def _mcp_identifier_lock_keys(*identifiers: str | None) -> tuple[int, ...]:
     )
 
 
+class _AuditLogCreateTable(Protocol):
+    async def create(self, *, data: Mapping[str, object]) -> object: ...
+
+
+async def _write_transactional_mcp_audit(
+    tx: _UserEnvVarsTransactionClient,
+    *,
+    action: Literal["create", "update", "delete"],
+    object_id: str,
+    verified_actor: str,
+    before: LiteLLM_MCPServerTable | None = None,
+    after: LiteLLM_MCPServerTable | None = None,
+    transition_from: str | None = None,
+    transition_to: str | None = None,
+    review_notes: str | None = None,
+) -> None:
+    from litellm.proxy.mcp_server.audit import (
+        MCPAuditTransition,
+        build_mcp_server_audit_payload,
+        build_prisma_audit_create_data,
+    )
+
+    transition: Final = (
+        MCPAuditTransition(
+            from_status=transition_from,
+            to_status=transition_to,
+            review_notes=review_notes,
+        )
+        if transition_from is not None or transition_to is not None
+        else None
+    )
+    payload: Final = build_mcp_server_audit_payload(
+        action=action,
+        object_id=object_id,
+        verified_actor=verified_actor,
+        before=before,
+        after=after,
+        transition=transition,
+    )
+    from litellm.litellm_core_utils.core_helpers import require_attributes
+
+    audit_table: Final = require_attributes(
+        getattr(tx, "litellm_auditlog", None),
+        _AuditLogCreateTable,
+        "create",
+    )
+    await audit_table.create(data=build_prisma_audit_create_data(payload))
+
+
 async def _mcp_server_write_if_identifier_free(
     prisma_client: PrismaClient,
     *,
@@ -744,6 +793,9 @@ async def _mcp_server_write_if_identifier_free(
     exclude_server_id: str | None,
     write: "Callable[[TableActions[prisma_db_models.LiteLLM_MCPServerTable]], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | None]]",
     lock_server_id: str | None = None,
+    strict_audit_actor: str | None = None,
+    strict_audit_action: Literal["create", "update"] | None = None,
+    strict_audit_before: LiteLLM_MCPServerTable | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | None":
     """Run ``write`` only when no other live row owns ``server_name``/``alias``.
 
@@ -767,7 +819,18 @@ async def _mcp_server_write_if_identifier_free(
             await tx.execute_raw(
                 'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', lock_server_id
             )
-        return await write(tx.litellm_mcpservertable)
+        written: Final = await write(tx.litellm_mcpservertable)
+        if written is not None and strict_audit_actor is not None and strict_audit_action is not None:
+            after_table: Final = LiteLLM_MCPServerTable.model_validate(written.model_dump())
+            await _write_transactional_mcp_audit(
+                tx,
+                action=strict_audit_action,
+                object_id=after_table.server_id,
+                verified_actor=strict_audit_actor,
+                before=strict_audit_before,
+                after=after_table,
+            )
+        return written
 
 
 async def _db_find_mcp_server_rows(
@@ -1057,10 +1120,38 @@ async def delete_mcp_server_from_virtualkey():
     """
 
 
+async def _delete_mcp_server_row(
+    prisma_client: PrismaClient,
+    server_id: str,
+    strict_audit_actor: str | None,
+) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
+    if strict_audit_actor is None:
+        return await MCPServerRepository(prisma_client).table.delete(
+            where={"server_id": server_id},
+        )
+    async with _db_transaction_manager(prisma_client) as tx:
+        deleted_row: Final = await tx.litellm_mcpservertable.delete(
+            where={"server_id": server_id},
+        )
+        if deleted_row is not None:
+            before_table: Final = LiteLLM_MCPServerTable.model_validate(deleted_row.model_dump())
+            await _write_transactional_mcp_audit(
+                tx,
+                action="delete",
+                object_id=server_id,
+                verified_actor=strict_audit_actor,
+                before=before_table,
+                after=None,
+            )
+        return deleted_row
+
+
 async def delete_mcp_server(
     prisma_client: PrismaClient,
     server_id: str,
     invalidate_token_cache: Callable[[str, str], Awaitable[None]] | None = None,
+    *,
+    strict_audit_actor: str | None = None,
 ) -> LiteLLM_MCPServerTable | None:
     """
     Delete the mcp server from the db by server_id
@@ -1080,11 +1171,7 @@ async def delete_mcp_server(
 
     Returns the deleted mcp server record if it exists, otherwise None
     """
-    deleted_server: Final = await MCPServerRepository(prisma_client).table.delete(
-        where={
-            "server_id": server_id,
-        },
-    )
+    deleted_server: Final = await _delete_mcp_server_row(prisma_client, server_id, strict_audit_actor)
     if deleted_server is not None:
         credential_user_ids: list[str] = []
         try:
@@ -1148,7 +1235,11 @@ async def create_mcp_server(
 
 
 async def create_mcp_server_if_identifier_free(
-    prisma_client: PrismaClient, data: NewMCPServerRequest, touched_by: str
+    prisma_client: PrismaClient,
+    data: NewMCPServerRequest,
+    touched_by: str,
+    *,
+    strict_audit_actor: str | None = None,
 ) -> LiteLLM_MCPServerTable | McpIdentifierConflict:
     """Create the row only when no other live server owns ``server_name``/``alias``.
 
@@ -1174,6 +1265,8 @@ async def create_mcp_server_if_identifier_free(
         alias=_identifier_field(data_dict, "alias"),
         exclude_server_id=None,
         write=_create,
+        strict_audit_actor=strict_audit_actor,
+        strict_audit_action="create" if strict_audit_actor is not None else None,
     )
     if isinstance(written, McpIdentifierConflict):
         return written
@@ -1301,6 +1394,8 @@ async def _update_mcp_server_row(
     server_id: str,
     data_dict: Mapping[str, object],
     expected_updated_at: datetime | None = None,
+    strict_audit_actor: str | None = None,
+    strict_audit_before: LiteLLM_MCPServerTable | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | None":
     identifier_write: Final = any(field in data_dict for field in ("server_name", "alias"))
     protocol_write: Final = bool({"transport", "mcp_info"}.intersection(data_dict))
@@ -1324,6 +1419,23 @@ async def _update_mcp_server_row(
         )
 
     if not identifier_write and not protocol_write:
+        if strict_audit_actor is not None:
+            async with _db_transaction_manager(prisma_client) as tx:
+                await tx.execute_raw(
+                    'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', server_id
+                )
+                updated: Final = await _update(tx.litellm_mcpservertable)
+                if updated is not None:
+                    after_table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
+                    await _write_transactional_mcp_audit(
+                        tx,
+                        action="update",
+                        object_id=server_id,
+                        verified_actor=strict_audit_actor,
+                        before=strict_audit_before,
+                        after=after_table,
+                    )
+                return updated
         return await _update(_mcp_server_table_actions(prisma_client))
     if "alias" in data_dict and not data_dict["alias"] and "server_name" not in data_dict:
         # Clearing the alias drops the prefix to the stored server_name, which
@@ -1337,7 +1449,10 @@ async def _update_mcp_server_row(
             alias=None,
             exclude_server_id=server_id,
             write=_update,
-            lock_server_id=server_id if protocol_write else None,
+            lock_server_id=server_id if protocol_write or strict_audit_actor is not None else None,
+            strict_audit_actor=strict_audit_actor,
+            strict_audit_action="update" if strict_audit_actor is not None else None,
+            strict_audit_before=strict_audit_before,
         )
     return await _mcp_server_write_if_identifier_free(
         prisma_client,
@@ -1345,7 +1460,10 @@ async def _update_mcp_server_row(
         alias=_identifier_field(data_dict, "alias"),
         exclude_server_id=server_id,
         write=_update,
-        lock_server_id=server_id if protocol_write else None,
+        lock_server_id=server_id if protocol_write or strict_audit_actor is not None else None,
+        strict_audit_actor=strict_audit_actor,
+        strict_audit_action="update" if strict_audit_actor is not None else None,
+        strict_audit_before=strict_audit_before,
     )
 
 
@@ -1355,6 +1473,8 @@ async def update_mcp_server(
     touched_by: str,
     fields_set: set[str] | None = None,
     expected_updated_at: datetime | None = None,
+    *,
+    strict_audit_actor: str | None = None,
 ) -> LiteLLM_MCPServerTable | McpIdentifierConflict | None:
     """
     Update a new mcp server record in the db
@@ -1505,11 +1625,18 @@ async def update_mcp_server(
 
         data_dict["credentials"] = Json(None)
 
+    strict_audit_before: Final = (
+        LiteLLM_MCPServerTable.model_validate(existing.model_dump())
+        if strict_audit_actor is not None and existing is not None
+        else None
+    )
     updated_mcp_server: Final = await _update_mcp_server_row(
         prisma_client,
         server_id=data.server_id,
         data_dict=data_dict,
         expected_updated_at=expected_updated_at,
+        strict_audit_actor=strict_audit_actor,
+        strict_audit_before=strict_audit_before,
     )
 
     if isinstance(updated_mcp_server, McpIdentifierConflict):
@@ -2577,19 +2704,57 @@ async def approve_mcp_server(
     prisma_client: PrismaClient,
     server_id: str,
     touched_by: str,
+    *,
+    strict_audit_actor: str | None = None,
 ) -> LiteLLM_MCPServerTable:
     """Set approval_status=active and record reviewed_at."""
     now: Final = datetime.now(timezone.utc)
-    updated: Final = await _db_update_mcp_server_row(
+    update_data: Final[prisma_db_types.LiteLLM_MCPServerTableUpdateInput] = {
+        "approval_status": MCPApprovalStatus.active,
+        "reviewed_at": now,
+        "updated_by": touched_by,
+    }
+    if strict_audit_actor is not None:
+        async with _db_transaction_manager(prisma_client) as tx:
+            await tx.execute_raw(
+                'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', server_id
+            )
+            before_row: Final = await tx.litellm_mcpservertable.find_unique(where={"server_id": server_id})
+            before_table: Final = (
+                LiteLLM_MCPServerTable.model_validate(before_row.model_dump()) if before_row is not None else None
+            )
+            updated: Final = await tx.litellm_mcpservertable.update(
+                where={"server_id": server_id},
+                data=update_data,
+            )
+            if updated is None:
+                raise RuntimeError(f"MCP server {server_id} not found during approve")
+            after_table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
+            raw_before_status: Final = before_table.approval_status if before_table is not None else None
+            from_status: Final = (
+                raw_before_status.value
+                if isinstance(raw_before_status, MCPApprovalStatus)
+                else (str(raw_before_status) if raw_before_status is not None else None)
+            )
+            await _write_transactional_mcp_audit(
+                tx,
+                action="update",
+                object_id=server_id,
+                verified_actor=strict_audit_actor,
+                before=before_table,
+                after=after_table,
+                transition_from=from_status,
+                transition_to=MCPApprovalStatus.active.value,
+            )
+        decrypt_global_env_var_values(after_table.env_vars)
+        return after_table
+
+    updated_legacy: Final = await _db_update_mcp_server_row(
         prisma_client,
         server_id,
-        {
-            "approval_status": MCPApprovalStatus.active,
-            "reviewed_at": now,
-            "updated_by": touched_by,
-        },
+        update_data,
     )
-    table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
+    table: Final = LiteLLM_MCPServerTable.model_validate(updated_legacy.model_dump())
     decrypt_global_env_var_values(table.env_vars)
     return table
 
@@ -2621,6 +2786,8 @@ async def reject_mcp_server(
     server_id: str,
     touched_by: str,
     review_notes: str | None = None,
+    *,
+    strict_audit_actor: str | None = None,
 ) -> LiteLLM_MCPServerTable:
     """Set approval_status=rejected, record reviewed_at and review_notes."""
     now: Final = datetime.now(timezone.utc)
@@ -2631,8 +2798,44 @@ async def reject_mcp_server(
     }
     if review_notes is not None:
         data["review_notes"] = review_notes
-    updated: Final = await _db_update_mcp_server_row(prisma_client, server_id, data)
-    table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
+    if strict_audit_actor is not None:
+        async with _db_transaction_manager(prisma_client) as tx:
+            await tx.execute_raw(
+                'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', server_id
+            )
+            before_row: Final = await tx.litellm_mcpservertable.find_unique(where={"server_id": server_id})
+            before_table: Final = (
+                LiteLLM_MCPServerTable.model_validate(before_row.model_dump()) if before_row is not None else None
+            )
+            updated: Final = await tx.litellm_mcpservertable.update(
+                where={"server_id": server_id},
+                data=data,
+            )
+            if updated is None:
+                raise RuntimeError(f"MCP server {server_id} not found during reject")
+            after_table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
+            raw_before_status: Final = before_table.approval_status if before_table is not None else None
+            from_status: Final = (
+                raw_before_status.value
+                if isinstance(raw_before_status, MCPApprovalStatus)
+                else (str(raw_before_status) if raw_before_status is not None else None)
+            )
+            await _write_transactional_mcp_audit(
+                tx,
+                action="update",
+                object_id=server_id,
+                verified_actor=strict_audit_actor,
+                before=before_table,
+                after=after_table,
+                transition_from=from_status,
+                transition_to=MCPApprovalStatus.rejected.value,
+                review_notes=review_notes,
+            )
+        decrypt_global_env_var_values(after_table.env_vars)
+        return after_table
+
+    updated_legacy: Final = await _db_update_mcp_server_row(prisma_client, server_id, data)
+    table: Final = LiteLLM_MCPServerTable.model_validate(updated_legacy.model_dump())
     decrypt_global_env_var_values(table.env_vars)
     return table
 
