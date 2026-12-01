@@ -1,5 +1,5 @@
 //! The proxy's spend log callback (`_ProxyDBLogger`) over the engine in
-//! `litellm-callbacks-spend-logger`, writing each served call's row to the gateway's database,
+//! `litellm-callbacks-spend-log`, writing each served call's row to the gateway's database,
 //! with `RustSpendLogHost` answering its host calls.
 //!
 //! The Python proxy's spend log monitor decides when the writer flushes, so the gateway runs its
@@ -15,7 +15,7 @@ use std::{
 
 use litellm_callbacks::ErasedCallback;
 use litellm_callbacks_budgets::{Budgets, SpendReader};
-use litellm_callbacks_spend_logger::{SpendLogCallback, SpendLogParts};
+use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
 use litellm_config::Environment;
 use litellm_redaction::TokenRedactor;
 use litellm_redis_store::{Remote, auth_cache::AuthCache, spend_counters::SpendCounters};

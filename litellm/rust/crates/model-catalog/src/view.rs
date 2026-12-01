@@ -18,7 +18,7 @@ use crate::pricing::row_facts;
 use crate::resolve::{Candidates, ModelInfoLookup, lookup};
 use crate::wire::{EntryWire, Fields};
 
-/// The fields that price a call without being a `*cost_per*token*` field, from main's `_NON_TOKEN_RATE_FIELDS`
+/// The fields that price a call without being a `*cost_per*token*` field, from Python's `_NON_TOKEN_RATE_FIELDS`
 const NON_TOKEN_RATE_FIELDS: [&str; 6] = [
     "cost_per_second",
     "input_cost_per_second",
@@ -59,7 +59,7 @@ pub struct PricingContext {
     pub config: Arc<CostConfig>,
 }
 
-/// One row read and lowered the way main bills it, with `litellm_provider` replaced by the billed provider
+/// One row read and lowered the way Python bills it, with `litellm_provider` replaced by the billed provider
 #[derive(Debug)]
 pub struct LoweredRow {
     pub fields: Arc<Fields>,
@@ -75,7 +75,7 @@ pub struct CatalogRow {
     pub lowered: Arc<LoweredRow>,
 }
 
-/// Port of main's `_cost_map_entry_prices_anything`
+/// Port of Python's `_cost_map_entry_prices_anything`
 pub fn prices_anything(fields: &Fields) -> bool {
     fields
         .iter()

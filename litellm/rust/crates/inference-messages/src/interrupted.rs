@@ -1,6 +1,6 @@
 //! The output a stream bills when it ends before its final `message_delta`, because its client
 //! dropped it or its provider cut it short. Such a stream reports only `message_start`'s
-//! placeholder output, so main assembles the answer it read and counts the output with a
+//! placeholder output, so Python assembles the answer it read and counts the output with a
 //! tokenizer: `calculate_usage` counts the assembled content under the model the answer names and
 //! adds its thinking counted under no model (`count_reasoning_tokens`), and
 //! `_recover_interrupted_stream_output_tokens` recounts the content alone under the model the
@@ -8,7 +8,7 @@
 //! server tool call whose block stopped, then each client tool call, every call as the JSON of the
 //! chat tool call it assembles into (`get_content_from_model_response`).
 //!
-//! Main counts nothing of a redacted thinking block, a server tool's result or an MCP block. An
+//! Python counts nothing of a redacted thinking block, a server tool's result or an MCP block. An
 //! answer with a block this port does not know is left unpriced, for the host to price.
 
 use litellm_python_compat::json::{dumps, from_json};
@@ -16,10 +16,10 @@ use serde_json::{Value, json};
 
 /// The most bytes of output a stream keeps for a recount. A stream that keeps more counts what it kept and drops it,
 /// keeping only the running count. It sits above the longest answer an Anthropic model generates (128k output tokens,
-/// about 512 KiB of text), so a normal stream is counted whole, as main counts it
+/// about 512 KiB of text), so a normal stream is counted whole, as Python counts it
 const RETAINED_BYTES: usize = 1 << 20;
 
-/// The blocks main assembles into nothing it counts
+/// The blocks Python assembles into nothing it counts
 const COUNTED_AS_NOTHING: [&str; 9] = [
     "redacted_thinking",
     "web_search_tool_result",
@@ -32,14 +32,14 @@ const COUNTED_AS_NOTHING: [&str; 9] = [
     "mcp_tool_result",
 ];
 
-/// Counts the output text of an interrupted stream under a model, as main's `token_counter`
+/// Counts the output text of an interrupted stream under a model, as Python's `token_counter`
 /// picks a tokenizer for it, an empty model standing for none. `None` when the text cannot be
 /// counted.
 pub trait OutputCount: Send + Sync {
     fn count(&self, model: &str, text: &str) -> Option<u64>;
 }
 
-/// The counter and the two models main counts an interrupted stream's output under
+/// The counter and the two models Python counts an interrupted stream's output under
 pub(crate) struct Recount<'a> {
     pub(crate) counter: &'a dyn OutputCount,
     pub(crate) response_model: Option<&'a str>,
@@ -92,9 +92,9 @@ impl std::ops::Add for Counted {
 /// Who runs a tool call
 #[derive(Clone, Debug, PartialEq)]
 enum Runner {
-    /// The client (`tool_use`). Main counts its call as far as the stream sent it
+    /// The client (`tool_use`). Python counts its call as far as the stream sent it
     Client,
-    /// The provider (`server_tool_use`). Main counts its call only once its block stopped, and takes its input from
+    /// The provider (`server_tool_use`). Python counts its call only once its block stopped, and takes its input from
     /// the start block, as Python's `json.dumps` writes it, when no delta sent any
     Provider { start_input: String, stopped: bool },
 }
@@ -171,10 +171,10 @@ fn head_before_last_whitespace(text: &mut String) -> String {
     std::mem::replace(text, rest)
 }
 
-/// The output a stream sent so far, as main assembles it, kept up to [`RETAINED_BYTES`]. Past that, the text and the
+/// The output a stream sent so far, as Python assembles it, kept up to [`RETAINED_BYTES`]. Past that, the text and the
 /// thinking up to their last whitespace and every tool call are counted and dropped, and the open client tool call
 /// and each open server tool call keep only what tells their later input apart. The split before whitespace matches
-/// where main's tokenizers split words, so the counts of the parts add up to the count of the whole but for a few
+/// where Python's tokenizers split words, so the counts of the parts add up to the count of the whole but for a few
 /// tokens. Each tool call counted this way counts its JSON wrapper again, and an open server tool call is counted
 /// even if its block never stops, so the running count errs high, never low
 #[derive(Default)]
@@ -184,7 +184,7 @@ pub(crate) struct Output {
     tools: Vec<ToolCall>,
     retained: usize,
     counted: Counted,
-    /// A block began that main assembles in a way this port does not count.
+    /// A block began that Python assembles in a way this port does not count.
     uncounted: bool,
 }
 
@@ -302,7 +302,7 @@ impl Output {
             + self.tools.iter().map(ToolCall::size).sum::<usize>();
     }
 
-    /// The tool calls `counts` picks, server calls first, each as the JSON main counts
+    /// The tool calls `counts` picks, server calls first, each as the JSON Python counts
     fn calls(&self, counts: impl Fn(&ToolCall) -> bool) -> String {
         let (by_provider, by_client): (Vec<&ToolCall>, Vec<&ToolCall>) = self
             .tools
@@ -320,7 +320,7 @@ impl Output {
         format!("{}{}", self.text, self.calls(|tool| !tool.open()))
     }
 
-    /// The output tokens main bills for this output, `None` for output it counts another way.
+    /// The output tokens Python bills for this output, `None` for output it counts another way.
     pub(crate) fn tokens(&self, recount: &Recount) -> Option<u64> {
         if self.uncounted {
             return None;
@@ -468,7 +468,7 @@ mod tests {
         )
     }
 
-    /// The content main's `get_content_from_model_response` assembled from the same events on 2026-11-29 (main at
+    /// The content Python's `get_content_from_model_response` assembled from the same events on 2026-11-29 (Python at
     /// bec9523a8b1, `AnthropicPassthroughLoggingHandler._build_streaming_response_for_logging`)
     #[rstest]
     #[case::a_server_tool_call_once_its_block_stopped(
@@ -519,7 +519,7 @@ mod tests {
         assert_eq!(read(events).content(), content);
     }
 
-    /// Main counts thinking under no model, so here at one token per two characters, and adds it to the count
+    /// Python counts thinking under no model, so here at one token per two characters, and adds it to the count
     /// under the answer's model only
     #[rstest]
     #[case::thinking_alone(Some("wide"), "wide", "", "abcdef", Some(3))]

@@ -170,7 +170,7 @@ impl RedisClient {
 
     /// `PUBLISH`es every payload on `channel`, sent as given, without the namespace: one alone and
     /// several as one pipeline. The circuit breaker neither refuses nor counts a publish, like the
-    /// redis-py pub/sub client main published through, so one goes out the moment Redis is back.
+    /// redis-py pub/sub client Python published through, so one goes out the moment Redis is back.
     pub async fn publish(&self, channel: &str, payloads: &[Vec<u8>]) -> Result<(), Error> {
         let operation = match payloads {
             [] => return Ok(()),

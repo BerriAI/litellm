@@ -173,7 +173,7 @@ async fn the_namespace_it_is_given_prefixes_the_channel_on_the_wire() {
     assert_eq!(from_another_worker, evict("k"));
 }
 
-// The breaker opens during a Redis outage and stays open for its recovery timeout. main published
+// The breaker opens during a Redis outage and stays open for its recovery timeout. Python published
 // through redis-py's pub/sub client, outside the breaker, so a block reached the other workers as
 // soon as Redis was back
 #[tokio::test]
