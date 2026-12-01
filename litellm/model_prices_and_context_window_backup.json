@@ -63366,14 +63366,13 @@
         "litellm_provider": "zoom_ai",
         "metadata": {
             "calculation": "$0.0058/60 seconds = $0.00009667 per second",
-            "note": "zoom.ai/pricing has no Whisper line, so this assumes the Multilingual tier Whisper's languages fall under",
+            "note": "zoom.ai/pricing has no Whisper line, so this assumes the Multilingual tier Whisper's languages fall under. Scribe does not auto-detect for Whisper, so pass language",
             "original_pricing_per_minute": 0.0058,
             "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
         },
         "mode": "audio_transcription",
         "output_cost_per_second": 0.0,
         "source": "https://www.zoom.ai/pricing",
-        "supports_continuous_language_detection": true,
         "supported_endpoints": [
             "/v1/audio/transcriptions"
         ]
