@@ -27,7 +27,7 @@ impl CustomerHierarchyRepository {
     pub async fn member(&self, id: &str) -> Result<Option<CustomerMemberRow>, Error> {
         self.database
             .run(MEMBER, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::member(session.executor(), id).await
             })
             .await
@@ -36,7 +36,7 @@ impl CustomerHierarchyRepository {
     pub async fn organizations(&self, alias: &str) -> Result<Vec<CustomerOrgRow>, Error> {
         self.database
             .run(ORGANIZATIONS, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::organizations(session.executor(), alias).await
             })
             .await
