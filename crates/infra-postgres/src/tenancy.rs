@@ -740,6 +740,61 @@ impl TenancyRepo for PgTenancyRepo {
         Ok(effects)
     }
 
+    async fn delete_project(
+        &self,
+        audit: &AuditEntry,
+        project: ProjectId,
+    ) -> Result<CascadeEffects, TenancyError> {
+        let id = to_uuid(project.ulid());
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        let locked = sqlx::query!(
+            "SELECT org_id, team_id FROM projects WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(TenancyError::NotFound)?;
+        let org = org_id(locked.org_id);
+        let live_keys = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM api_keys
+                WHERE project_id = $1 AND state NOT IN ('expired','revoked') AND deleted_at IS NULL"#,
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        blocked_by(ConflictKind::ActiveKeys, live_keys)?;
+        sqlx::query!("DELETE FROM grants WHERE project_id = $1", id)
+            .execute(&mut *tx)
+            .await
+            .map_err(persistence)?;
+        sqlx::query!("DELETE FROM memberships WHERE project_id = $1", id)
+            .execute(&mut *tx)
+            .await
+            .map_err(persistence)?;
+        sqlx::query!(
+            "UPDATE projects SET deleted_at = now(), updated_at = now() WHERE id = $1",
+            id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        bump_org(&mut tx, org).await?;
+        let what = Audited {
+            action: "project.delete",
+            target_kind: "project",
+            target_id: project.to_string(),
+            org: Some(org),
+            team: Some(team_id(locked.team_id)),
+        };
+        record(&mut tx, audit, what).await?;
+        commit(tx).await?;
+        let mut effects = CascadeEffects::default();
+        effects.bumped_orgs.insert(org);
+        Ok(effects)
+    }
+
     async fn delete_org(
         &self,
         audit: &AuditEntry,

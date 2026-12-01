@@ -199,6 +199,7 @@ async fn tenant_defaults_apply_to_a_new_team_and_a_new_user() {
     // A default is never an administrator role, and unknown fields are refused.
     for bad in [
         json!({"platform_role": "platform_admin"}),
+        json!({"platform_role": "billing_admin"}),
         json!({"platform_role": "org_admin"}),
         json!({"role": "platform_viewer"}),
     ] {

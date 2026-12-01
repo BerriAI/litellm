@@ -235,6 +235,7 @@ const TABLE_ROUTES: &[(&str, &str, &str, &str)] = &[
     ("POST", "/admin/v1/projects", "projects", "create"),
     ("GET", "/admin/v1/projects/{id}", "projects", "read"),
     ("PATCH", "/admin/v1/projects/{id}", "projects", "update"),
+    ("DELETE", "/admin/v1/projects/{id}", "projects", "remove"),
     ("PUT", "/admin/v1/projects/{id}/limit-policy", "projects", "put_policy"),
     ("GET", "/admin/v1/users", "users", "list"),
     ("POST", "/admin/v1/users", "users", "create"),

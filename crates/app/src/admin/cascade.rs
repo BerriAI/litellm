@@ -8,7 +8,9 @@
 use std::collections::BTreeSet;
 
 use litellm_domain::authz::{AdminResource, Target};
-use litellm_domain::ids::{CredentialId, MembershipId, ModelGroupId, OrgId, TeamId, UserId};
+use litellm_domain::ids::{
+    CredentialId, MembershipId, ModelGroupId, OrgId, ProjectId, TeamId, UserId,
+};
 use litellm_ports::clock::IdGen;
 use litellm_ports::tenancy::{
     Actor, CascadeEffects, CascadeMode, DeferredEffect, LimitTarget, TenancyError, TenancyRepo,
@@ -39,6 +41,26 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
             .delete_team(&self.audit(actor), team, mode, self.limits().as_ref())
             .await?;
         Ok(with_deferred(effects, &TEAM_DELETION_DEFERRED))
+    }
+
+    /// Deletes a project (`projects:write` at it) with the same reach as creating a team: the
+    /// platform and the organization's administrators, so a caller that cannot write teams at the
+    /// project's team is refused even when it may edit projects. Live keys refuse the delete
+    /// (`ActiveKeys`); the project's grants and memberships go with it.
+    pub async fn delete_project(
+        &self,
+        actor: &Actor,
+        project: ProjectId,
+    ) -> Result<CascadeEffects, TenancyError> {
+        let at = self
+            .authorized_target(
+                actor,
+                AdminResource::Projects,
+                LimitTarget::Project(project),
+            )
+            .await?;
+        permit(actor, AdminResource::Teams, &at)?;
+        self.repo.delete_project(&self.audit(actor), project).await
     }
 
     /// Deletes an organization; platform only, like its creation.
