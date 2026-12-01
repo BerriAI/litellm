@@ -49,7 +49,7 @@ def test_an_expected_failure_swallows_only_the_missing_feature(
 
     run: Final = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-p", "no:asyncio", "-rA")
 
-    run.assert_outcomes(passed=1, failed=1, errors=2, skipped=1, xfailed=1)
+    run.assert_outcomes(passed=2, failed=1, errors=2, skipped=1, xfailed=1)
     run.stdout.fnmatch_lines_random(
         [
             "XFAIL *test_cell?openai? - drops the tool",
