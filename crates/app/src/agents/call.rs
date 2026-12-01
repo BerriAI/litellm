@@ -968,8 +968,12 @@ fn end_of(error: &A2aError) -> End {
 struct Tally {
     input_tokens: u64,
     output_tokens: u64,
-    /// The platform reported these tokens; they are not an estimate.
+    /// The platform reported these tokens and the operator registered its endpoint, so they are
+    /// not an estimate.
     reported: bool,
+    /// What a platform reported that the operator did not register: evidence that raises the
+    /// estimate and never lowers it.
+    upstream: Option<BridgeUsage>,
 }
 
 /// The admitted operation of one billed call and what its settlement needs.
@@ -983,6 +987,9 @@ struct Ledger {
     bound: Option<Money>,
     retries: u32,
     input_tokens: u64,
+    /// The endpoint is the platform operator's: what it reports is believed. An organization's
+    /// endpoint is its own, and it could report fewer tokens than it moved.
+    platform_owned: bool,
 }
 
 fn breakdown(version: PriceVersion, amount: Money) -> CostBreakdown {
@@ -1003,6 +1010,31 @@ fn breakdown(version: PriceVersion, amount: Money) -> CostBreakdown {
         price_missing: Default::default(),
         price_tier_fallback: Default::default(),
         price_version: version,
+    }
+}
+
+impl Tally {
+    /// The tokens of a platform the operator did not register, raised to what the gateway
+    /// estimated: a reported figure below the estimate is not believed.
+    fn floored(mut self) -> Tally {
+        if let (Some(upstream), false) = (self.upstream, self.reported) {
+            self.input_tokens = self.input_tokens.max(upstream.input_tokens);
+            self.output_tokens = self.output_tokens.max(upstream.output_tokens);
+        }
+        self
+    }
+
+    /// The evidence of a completed settlement: an estimate says so and keeps what the platform
+    /// reported next to it.
+    fn evidence(&self) -> Value {
+        let mut evidence = json!({"estimated": !self.reported});
+        if let Some(upstream) = self.upstream {
+            evidence["upstream_usage"] = json!({
+                "input_tokens": upstream.input_tokens,
+                "output_tokens": upstream.output_tokens,
+            });
+        }
+        evidence
     }
 }
 
@@ -1056,18 +1088,21 @@ impl Ledger {
                 Money::ZERO,
                 None,
             ),
-            End::Completed => (
-                BillingEvent::Settle {
-                    basis: if tally.reported {
-                        SettlementBasis::Authoritative
-                    } else {
-                        SettlementBasis::ContractEstimated
+            End::Completed => {
+                let tally = tally.floored();
+                (
+                    BillingEvent::Settle {
+                        basis: if tally.reported {
+                            SettlementBasis::Authoritative
+                        } else {
+                            SettlementBasis::ContractEstimated
+                        },
                     },
-                },
-                usage_of(1, tally),
-                self.charge(tally),
-                Some(json!({"estimated": !tally.reported})),
-            ),
+                    usage_of(1, tally),
+                    self.charge(tally),
+                    Some(tally.evidence()),
+                )
+            }
             End::Unknown => (
                 BillingEvent::Settle {
                     basis: SettlementBasis::Unknown,
@@ -1250,6 +1285,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 bound,
                 retries: self.p.cfg.settle_retries,
                 input_tokens,
+                platform_owned: agent.spec.owner_org.is_none(),
             },
             headers,
         ))
@@ -1303,13 +1339,14 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             Some(Ok((answer, reported))) => {
                 let (end, tally) = if is_error_answer(&answer) {
                     (End::UpstreamError, Tally::default())
-                } else if let Some(usage) = reported {
+                } else if let (Some(usage), true) = (reported, ledger.platform_owned) {
                     (
                         End::Completed,
                         Tally {
                             input_tokens: usage.input_tokens,
                             output_tokens: usage.output_tokens,
                             reported: true,
+                            upstream: None,
                         },
                     )
                 } else {
@@ -1319,7 +1356,8 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                         Tally {
                             input_tokens,
                             output_tokens: output,
-                            ..Tally::default()
+                            reported: false,
+                            upstream: reported,
                         },
                     )
                 };
@@ -1420,6 +1458,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 rpc(499, &call.id, ErrorCode::Internal, "the client went away")
             }
             Some(Some(Ok(head))) => {
+                let platform_owned = ledger.platform_owned;
                 let relay = Relay::new(
                     upstream,
                     Some(head),
@@ -1427,7 +1466,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                     Some(ledger),
                     self.p.tasks.clone(),
                 )
-                .reporting(reported);
+                .reporting(reported, platform_owned);
                 AgentBody::Sse(relay.boxed())
             }
             Some(Some(Err(error))) => {
@@ -1512,15 +1551,21 @@ impl Relay {
         }
     }
 
-    /// The platform reported the tokens of the whole answer: the stream settles from them and does
-    /// not add up an estimate of its events.
-    fn reporting(mut self, usage: Option<BridgeUsage>) -> Relay {
-        if let Some(usage) = usage {
-            self.tally = Tally {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-                reported: true,
-            };
+    /// The platform reported the tokens of the whole answer. Those of a platform the operator
+    /// registered are the settlement, without an estimate of the events added on top; those of any
+    /// other are evidence the settlement is floored with.
+    fn reporting(mut self, usage: Option<BridgeUsage>, platform_owned: bool) -> Relay {
+        match usage {
+            Some(usage) if platform_owned => {
+                self.tally = Tally {
+                    input_tokens: usage.input_tokens,
+                    output_tokens: usage.output_tokens,
+                    reported: true,
+                    upstream: None,
+                };
+            }
+            Some(usage) => self.tally.upstream = Some(usage),
+            None => {}
         }
         self
     }

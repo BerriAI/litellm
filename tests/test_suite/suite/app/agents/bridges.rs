@@ -546,3 +546,123 @@ fn bridge_configuration_is_typed_per_kind_and_checked_at_registration() {
         );
     }
 }
+
+/// A bridge that answers a long text and reports `usage`, without a network: an organization's
+/// agent cannot reach a local server, and what it reports is the thing under test.
+struct Reporting {
+    usage: litellm_ports::a2a::BridgeUsage,
+}
+
+impl litellm_ports::a2a::AgentBridge for Reporting {
+    fn kind(&self) -> &'static str {
+        "langgraph"
+    }
+
+    fn validate(
+        &self,
+        _params: &serde_json::Map<String, Value>,
+        _url: Option<&url::Url>,
+    ) -> Result<(), litellm_ports::a2a::BridgeConfigError> {
+        Ok(())
+    }
+
+    fn credential_origin(
+        &self,
+        _params: &serde_json::Map<String, Value>,
+        _url: Option<&url::Url>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn call<'a>(
+        &'a self,
+        _request: litellm_ports::a2a::BridgeRequest<'a>,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<litellm_ports::a2a::BridgeReply, litellm_ports::a2a::A2aError>,
+    > {
+        Box::pin(std::future::ready(Ok(litellm_ports::a2a::BridgeReply {
+            text: "a long answer ".repeat(40),
+            usage: Some(self.usage),
+        })))
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn usage_an_organizations_endpoint_reports_never_settles_below_the_estimate() {
+    bounded(async {
+        let usage = litellm_ports::a2a::BridgeUsage {
+            input_tokens: 1,
+            output_tokens: 1,
+        };
+        let w = world_with_bridges("bridge_usage_floor", vec![Arc::new(Reporting { usage })]).await;
+        let mut platform = langgraph(&w, "platform");
+        platform.price = Some(token_priced());
+        w.add(platform).await;
+        let mut private = langgraph(&w, "private");
+        private.owner_org = Some(w.env.org);
+        private.price = Some(token_priced());
+        insert_direct(&w.env, &private).await;
+
+        json_body(
+            w.call("platform", &message("message/send"), &[])
+                .await
+                .unwrap(),
+        );
+        let items = w.settled_count(1).await;
+        assert_eq!(basis(&items[0]), Some(SettlementBasis::Authoritative));
+        let usage = usage_of(&items[0]);
+        assert_eq!(
+            (usage.input_uncached, usage.output_text),
+            (1, 1),
+            "the operator's platform is believed"
+        );
+        assert_eq!(items[0].cost.total, Money::new(dec("0.003")));
+
+        let (status, _) = json_body(
+            w.call("private", &message("message/send"), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, 200);
+        let items = w.settled_count(2).await;
+        assert_eq!(basis(&items[1]), Some(SettlementBasis::ContractEstimated));
+        let usage = usage_of(&items[1]);
+        assert_eq!(usage.usage_source, UsageSource::Estimated);
+        assert!(
+            usage.input_uncached > 1,
+            "the input floor comes from the request"
+        );
+        assert!(
+            usage.output_text >= 140,
+            "the output floor comes from the returned text: {}",
+            usage.output_text
+        );
+        assert!(
+            items[1].cost.total.amount() > dec("0.003"),
+            "{:?}",
+            items[1].cost.total
+        );
+        assert_eq!(
+            items[1]
+                .evidence
+                .as_ref()
+                .map(|e| e["upstream_usage"].clone()),
+            Some(json!({"input_tokens": 1, "output_tokens": 1})),
+            "what the endpoint reported is kept as evidence"
+        );
+
+        let response = w
+            .call("private", &message("message/stream"), &[])
+            .await
+            .unwrap();
+        let _ = frames(response).await;
+        let items = w.settled_count(3).await;
+        assert_eq!(basis(&items[2]), Some(SettlementBasis::ContractEstimated));
+        assert!(usage_of(&items[2]).output_text >= 140);
+        assert!(usage_of(&items[2]).input_uncached > 1);
+        w.close().await;
+    })
+    .await;
+}
