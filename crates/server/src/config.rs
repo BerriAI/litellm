@@ -4111,6 +4111,12 @@ impl RequestLogSection {
                 return Err(invalid(key, "must be at least 1"));
             }
         }
+        if self.batch_interval > self.shutdown_grace {
+            return Err(invalid(
+                "request_log.batch_interval",
+                "must not exceed request_log.shutdown_grace",
+            ));
+        }
         Ok(())
     }
 
