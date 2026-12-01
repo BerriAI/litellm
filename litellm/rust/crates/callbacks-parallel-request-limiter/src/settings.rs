@@ -25,7 +25,7 @@ fn lax_bool(raw: &Value) -> Result<Option<bool>, ()> {
     if raw.is_null() {
         return Ok(None);
     }
-    pydantic::lax_bool(&from_json(raw.clone()))
+    pydantic::validate_bool(&from_json(raw.clone()))
         .map(Some)
         .ok_or(())
 }
