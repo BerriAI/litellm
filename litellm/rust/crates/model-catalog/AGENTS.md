@@ -58,13 +58,16 @@ Catalog errors use one opaque `Error` with typed causes and JSON Pointer accesso
 
 `model_info.rs` holds types only. The functions over it land with its first caller
 
-`placement.rs` is the router's rule for the shared backend rows: which keys a deployment writes beside the row under its id, which of its `model_info` fields go there, how their `mode` meets the registered one, and which flags a removed deployment takes back. Python's router and the gateway both call it. It is generic over the host's value type and reads the table only through `PlacementSource`. Its field list follows Python's `ModelInfoBase`, and `tests/unit/test_router_model_cost_isolation.py` fails when they drift
+`placement.rs` is the router's rule for the shared backend rows: which keys a deployment writes beside the row under its id, which of its `model_info` fields go there, how their `mode` meets the registered one, and which flags a removed deployment takes back. Python's router and the gateway both call it. It is generic over the host's value type and reads the table only through `PlacementSource`, which is `CatalogSource` plus the table without router rows, and finds where a key lands through `resolve`'s `registration_base`. Its field list follows Python's `ModelInfoBase`, and `tests/unit/test_router_model_cost_isolation.py` fails when they drift
 
 `resolve/` holds the catalog's general lookups. Each file is a port of named Python functions and says which. Which rows a call bills, and in which order, is completion_cost's rule and lives in litellm-cost's `candidates`, never here
 
 - `names.rs` builds the seven names `get_model_info` tries for a known provider (`Candidates::potential`)
 - `mod.rs` has `lookup`, the `get_model_info` walk over a `CatalogView`: the first name whose row's provider matches, else a capability rule when no name is a key
 - Bedrock model id spellings (routing prefixes, cross-region profiles, region paths, ARNs, base model) live in `litellm_llms_types::providers::bedrock`, which the billing walk, the routes and these lookups all read
+- `model_info_of.rs` is the catalog-only `get_model_info` lookup a registration lands with and a deployment's payload inherits rates from. It reads the host's table through `CatalogSource`, generic over the host's own value type (`HostValue`) so Python objects pass through untouched, and builds the `ModelInfoBase` fields in Python's order. Python's `get_model_info_helper` keeps its own copy for its other callers
+- `landing.rs` is `registration_base`: the row a `register_model` key lands on and the row it starts from, falling back to a built-in row the key's shape names when the lookup misses
+- `tests/landing.rs` checks both with one inline case per rule over a small table, so a cost map edit never breaks it
 - `tests/candidate_walk.rs` tests litellm-cost's walk over this catalog against `cost_candidates.json`. The walk cannot see a catalog from litellm-cost, so its parity tests run here
 - `tests/cost_candidates.json` (marked generated) is main's answer for each test case, captured once from `completion_cost` with `NativePrices` spied. Recapture it when main's selection changes on purpose, never to make a Rust change pass
 

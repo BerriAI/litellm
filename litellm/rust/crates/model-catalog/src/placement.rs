@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use indexmap::IndexMap;
 use serde_json::Value;
 
-use crate::Candidates;
+use crate::{Candidates, CatalogSource, HostValue, registration_base};
 
 /// The `ModelInfoBase` fields that are neither a `CustomPricingLiteLLMParams` price nor a fact about one deployment.
 /// `tests/unit/test_router_model_cost_isolation.py` fails when Python's schema drifts from it
@@ -108,24 +108,39 @@ impl FieldValue for Value {
     }
 }
 
-/// What placement reads from the host's table besides the deployment
-pub trait PlacementSource<V> {
-    type Error;
-    /// `name in LlmProvidersSet`
-    fn is_provider(&self, name: &str) -> Result<bool, Self::Error>;
-    /// The provider's own cost key for `model` (`get_model_cost_key`), which replaces `provider_prefixed_model_name`
-    fn provider_cost_key(&self, model: &str, provider: &str)
-    -> Result<Option<String>, Self::Error>;
-    /// `field` of the row under `key` in `catalog_with_runtime_registrations()`: `None` when there is no row there,
-    /// `Some(None)` when the row leaves the field out or holds `None`
+/// What placement reads from the host's table besides what the catalog lookup reads
+pub trait PlacementSource<V>: CatalogSource<V> {
+    /// `field` of the row under `key` in `catalog_with_runtime_registrations()`, the table without the rows routers
+    /// register: `None` when there is no row there, `Some(None)` when the row leaves the field out or holds `None`
     fn catalog_field(&self, key: &str, field: &str) -> Result<Option<Option<V>>, Self::Error>;
-    /// `model_cost_registration_key`: the row a `register_model` write of `key` lands on
-    fn registration_key(&self, key: &str) -> Result<String, Self::Error>;
-    /// Whether the published row under `row_key` holds `field` as `true`
-    fn published_sets_true(&self, row_key: &str, field: &str) -> Result<bool, Self::Error>;
-    /// `model_cost_registration_row(key, provider).get("mode")`, `None` when it is missing or `None`. `provider` is
-    /// the metadata's `litellm_provider`, `None` when it has none
-    fn registered_mode(&self, key: &str, provider: Option<&V>) -> Result<Option<V>, Self::Error>;
+}
+
+/// `model_cost_registration_key`: the row a `register_model` write of `key` lands on
+fn registration_key<V: HostValue, S: PlacementSource<V>>(
+    key: &str,
+    source: &S,
+) -> Result<String, S::Error> {
+    Ok(registration_base(key, &IndexMap::new(), None, source)?.key)
+}
+
+/// `model_cost_registration_row(key, provider).get("mode")`, `None` when it is missing or `None`
+fn registered_mode<V: HostValue, S: PlacementSource<V>>(
+    key: &str,
+    provider: Option<&V>,
+    source: &S,
+) -> Result<Option<V>, S::Error> {
+    let provider = provider.cloned().unwrap_or_else(|| source.new_text(""));
+    let landing = registration_base(
+        key,
+        &IndexMap::from([(PROVIDER.to_owned(), provider)]),
+        None,
+        source,
+    )?;
+    let row = source
+        .row(&landing.key)?
+        .filter(|row| !row.is_empty())
+        .unwrap_or(landing.base);
+    Ok(row.get(MODE).filter(|mode| !mode.is_none()).cloned())
 }
 
 type Placed<V> = Vec<(String, IndexMap<String, V>)>;
@@ -146,7 +161,7 @@ pub struct Entry<V> {
     pub model_info: IndexMap<String, V>,
 }
 
-impl<V: FieldValue> Entry<V> {
+impl<V: HostValue> Entry<V> {
     fn backend_keys(&self) -> BTreeSet<String> {
         self.backend
             .as_ref()
@@ -167,14 +182,14 @@ impl<V: FieldValue> Entry<V> {
     fn row_keys<S: PlacementSource<V>>(&self, source: &S) -> Result<BTreeSet<String>, S::Error> {
         self.backend_keys()
             .iter()
-            .map(|key| source.registration_key(key))
+            .map(|key| registration_key(key, source))
             .collect()
     }
 }
 
 /// The rows a deployment of `model` through `custom_llm_provider` shares with every deployment of the same backend,
 /// each with the part of `registered` it writes there, in the order Python registers them
-pub fn shared_registrations<V: FieldValue, S: PlacementSource<V>>(
+pub fn shared_registrations<V: HostValue, S: PlacementSource<V>>(
     model: &str,
     custom_llm_provider: Option<&str>,
     registered: &IndexMap<String, V>,
@@ -194,7 +209,7 @@ pub fn shared_registrations<V: FieldValue, S: PlacementSource<V>>(
 
 /// The entries to withdraw one at a time, one per backend and set of flags, each the last entry with them at the
 /// place the first one stood
-pub fn distinct_withdrawals<V: FieldValue>(entries: &[Entry<V>]) -> Vec<usize> {
+pub fn distinct_withdrawals<V: HostValue>(entries: &[Entry<V>]) -> Vec<usize> {
     let by_withdrawal: IndexMap<Withdrawing, usize> = entries
         .iter()
         .enumerate()
@@ -206,7 +221,7 @@ pub fn distinct_withdrawals<V: FieldValue>(entries: &[Entry<V>]) -> Vec<usize> {
 /// For each flag `removed` set `true`, the shared rows it registered onto that still hold it `true`, reading the
 /// `served` deployments only when one does, each set to whether `replacement`, a `served` deployment registering onto one of those rows or the
 /// catalog still sets it `true`. Empty when there is nothing to write
-pub fn withdrawal<V: FieldValue, S: PlacementSource<V>>(
+pub fn withdrawal<V: HostValue, S: PlacementSource<V>>(
     removed: &Entry<V>,
     replacement: Option<&Entry<V>>,
     served: impl FnOnce() -> Result<Vec<Entry<V>>, S::Error>,
@@ -226,10 +241,10 @@ pub fn withdrawal<V: FieldValue, S: PlacementSource<V>>(
         .backend_keys()
         .into_iter()
         .map(|key| {
-            let row_key = source.registration_key(&key)?;
+            let row_key = registration_key(&key, source)?;
             let holds = withdrawn
                 .iter()
-                .map(|field| source.published_sets_true(&row_key, field))
+                .map(|field| published_sets_true(&row_key, field, source))
                 .find(|holds| !matches!(holds, Ok(false)))
                 .unwrap_or(Ok(false))?;
             Ok(holds.then_some(key))
@@ -272,8 +287,19 @@ pub fn withdrawal<V: FieldValue, S: PlacementSource<V>>(
         .collect())
 }
 
+/// Whether the published row under `row_key` holds `field` as `true`
+fn published_sets_true<V: HostValue, S: PlacementSource<V>>(
+    row_key: &str,
+    field: &str,
+    source: &S,
+) -> Result<bool, S::Error> {
+    Ok(source
+        .row(row_key)?
+        .is_some_and(|row| row.get(field).is_some_and(FieldValue::is_true)))
+}
+
 /// The first catalog name with a row decides
-fn catalog_sets_true<V: FieldValue, S: PlacementSource<V>>(
+fn catalog_sets_true<V: HostValue, S: PlacementSource<V>>(
     catalog_keys: &[String],
     field: &str,
     source: &S,
@@ -301,7 +327,7 @@ fn backend_keys(model: &str, custom_llm_provider: Option<&str>) -> Vec<String> {
 }
 
 /// Every name the catalog may list the backend model under, with the declared provider
-fn catalog_keys<V, S: PlacementSource<V>>(
+fn catalog_keys<V: HostValue, S: PlacementSource<V>>(
     model: &str,
     custom_llm_provider: Option<&str>,
     backend_keys: &[String],
@@ -355,7 +381,7 @@ fn shared_fields<V: FieldValue>(registered: &IndexMap<String, V>) -> IndexMap<St
 
 /// A deployment's token limit stays off the shared rows when the catalog sets it on any name of the backend model,
 /// so one deployment's window never overrides the published one
-fn without_catalog_token_limits<V, S: PlacementSource<V>>(
+fn without_catalog_token_limits<V: HostValue, S: PlacementSource<V>>(
     shared: IndexMap<String, V>,
     catalog_keys: &[String],
     source: &S,
@@ -389,7 +415,7 @@ fn without_catalog_token_limits<V, S: PlacementSource<V>>(
 /// row with no mode, since that is how a model missing from the cost map opts into the Responses API. A `chatgpt` or
 /// `github_copilot` row takes any mode until it is `responses`. Any other mode is written as the deployment declared
 /// it
-fn with_registered_mode<V: FieldValue, S: PlacementSource<V>>(
+fn with_registered_mode<V: HostValue, S: PlacementSource<V>>(
     key: &str,
     shared: IndexMap<String, V>,
     source: &S,
@@ -397,7 +423,7 @@ fn with_registered_mode<V: FieldValue, S: PlacementSource<V>>(
     let Some(deployment_mode) = shared.get(MODE).and_then(FieldValue::text) else {
         return Ok(without_mode(shared));
     };
-    let registered = source.registered_mode(key, shared.get(PROVIDER))?;
+    let registered = registered_mode(key, shared.get(PROVIDER), source)?;
     let registered_responses = registered
         .as_ref()
         .and_then(FieldValue::text)
@@ -432,25 +458,47 @@ fn without_mode<V>(shared: IndexMap<String, V>) -> IndexMap<String, V> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::convert::Infallible;
 
     use rstest::rstest;
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::{InferredProvider, Refusal};
 
+    /// `catalog` is the table without router rows and `published` the live one, where a key lands
     #[derive(Default)]
     struct Table {
         catalog: BTreeMap<&'static str, Value>,
-        registered_modes: BTreeMap<&'static str, Value>,
         published: BTreeMap<&'static str, Value>,
-        landings: BTreeMap<&'static str, &'static str>,
     }
 
-    impl PlacementSource<Value> for Table {
-        type Error = Infallible;
+    impl CatalogSource<Value> for Table {
+        type Error = Refusal;
 
-        fn is_provider(&self, name: &str) -> Result<bool, Infallible> {
+        fn find_key(&self, name: &str) -> Result<Option<String>, Refusal> {
+            Ok(self.published.contains_key(name).then(|| name.to_owned()))
+        }
+
+        fn row(&self, key: &str) -> Result<Option<IndexMap<String, Value>>, Refusal> {
+            Ok(self.published.get(key).and_then(HostValue::as_map))
+        }
+
+        fn capability_fields(
+            &self,
+            _name: &str,
+        ) -> Result<Option<IndexMap<String, Value>>, Refusal> {
+            Ok(None)
+        }
+
+        fn filling_fields(
+            &self,
+            _key: &str,
+            _provider: &str,
+        ) -> Result<IndexMap<String, Value>, Refusal> {
+            Ok(IndexMap::new())
+        }
+
+        fn is_provider(&self, name: &str) -> Result<bool, Refusal> {
             Ok(["openai", "bedrock", "anthropic"].contains(&name))
         }
 
@@ -458,39 +506,80 @@ mod tests {
             &self,
             model: &str,
             provider: &str,
-        ) -> Result<Option<String>, Infallible> {
+        ) -> Result<Option<String>, Refusal> {
             Ok((provider == "fireworks_ai")
                 .then(|| format!("fireworks_ai/accounts/fireworks/models/{model}")))
         }
 
-        fn catalog_field(
+        fn inferred_provider(&self, model: &str) -> Result<Option<InferredProvider>, Refusal> {
+            Ok(model
+                .split_once('/')
+                .filter(|(provider, _)| ["openai", "bedrock", "anthropic"].contains(provider))
+                .map(|(provider, split_model)| InferredProvider {
+                    split_model: split_model.to_owned(),
+                    provider: provider.to_owned(),
+                }))
+        }
+
+        fn renamed_model(
             &self,
-            key: &str,
-            field: &str,
-        ) -> Result<Option<Option<Value>>, Infallible> {
+            _model: &str,
+            _provider: Option<&str>,
+        ) -> Result<Option<String>, Refusal> {
+            Ok(None)
+        }
+
+        fn refused(&self, refusal: Refusal) -> Refusal {
+            refusal
+        }
+
+        fn text_of(&self, value: &Value) -> Result<String, Refusal> {
+            Ok(value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned))
+        }
+
+        fn new_none(&self) -> Value {
+            Value::Null
+        }
+
+        fn new_text(&self, text: &str) -> Value {
+            json!(text)
+        }
+
+        fn new_bool(&self, flag: bool) -> Value {
+            json!(flag)
+        }
+
+        fn new_int(&self, number: i64) -> Value {
+            json!(number)
+        }
+
+        fn new_map(&self, fields: IndexMap<String, Value>) -> Value {
+            Value::Object(fields.into_iter().collect())
+        }
+
+        fn new_list(&self, items: Vec<Value>) -> Value {
+            Value::Array(items)
+        }
+    }
+
+    impl PlacementSource<Value> for Table {
+        fn catalog_field(&self, key: &str, field: &str) -> Result<Option<Option<Value>>, Refusal> {
             Ok(self
                 .catalog
                 .get(key)
                 .map(|row| row.get(field).filter(|value| !value.is_null()).cloned()))
         }
+    }
 
-        fn registration_key(&self, key: &str) -> Result<String, Infallible> {
-            Ok(self.landings.get(key).copied().unwrap_or(key).to_owned())
-        }
-
-        fn published_sets_true(&self, row_key: &str, field: &str) -> Result<bool, Infallible> {
-            Ok(self
-                .published
-                .get(row_key)
-                .is_some_and(|row| row[field] == json!(true)))
-        }
-
-        fn registered_mode(
-            &self,
-            key: &str,
-            _provider: Option<&Value>,
-        ) -> Result<Option<Value>, Infallible> {
-            Ok(self.registered_modes.get(key).cloned())
+    fn with_modes(modes: impl IntoIterator<Item = (&'static str, Value)>) -> Table {
+        Table {
+            published: modes
+                .into_iter()
+                .map(|(key, mode)| (key, json!({"mode": mode})))
+                .collect(),
+            ..Table::default()
         }
     }
 
@@ -504,7 +593,8 @@ mod tests {
         registered: Value,
         table: &Table,
     ) -> Vec<(String, Value)> {
-        let Ok(placed) = shared_registrations(model, provider, &fields(registered), table);
+        let placed = shared_registrations(model, provider, &fields(registered), table)
+            .expect("nothing is refused");
         placed
             .into_iter()
             .map(|(key, fields)| (key, serde_json::to_value(fields).unwrap()))
@@ -617,13 +707,7 @@ mod tests {
         #[case] deployment: Value,
         #[case] shared: Value,
     ) {
-        let table = Table {
-            registered_modes: registered
-                .into_iter()
-                .map(|mode| ("openai/gpt-5", mode))
-                .collect(),
-            ..Table::default()
-        };
+        let table = with_modes(registered.into_iter().map(|mode| ("openai/gpt-5", mode)));
         assert_eq!(
             placed("gpt-5", Some("openai"), deployment, &table)[0].1,
             shared
@@ -639,13 +723,7 @@ mod tests {
         #[case] deployment: Value,
         #[case] shared: Value,
     ) {
-        let table = Table {
-            registered_modes: registered
-                .into_iter()
-                .map(|mode| ("chatgpt/gpt-5", mode))
-                .collect(),
-            ..Table::default()
-        };
+        let table = with_modes(registered.into_iter().map(|mode| ("chatgpt/gpt-5", mode)));
         assert_eq!(
             placed("gpt-5", Some("chatgpt"), deployment, &table)[0].1,
             shared
@@ -682,7 +760,8 @@ mod tests {
         served: &[Entry<Value>],
         table: &Table,
     ) -> Vec<(String, Value)> {
-        let Ok(written) = withdrawal(removed, replacement, || Ok(served.to_vec()), table);
+        let written = withdrawal(removed, replacement, || Ok(served.to_vec()), table)
+            .expect("nothing is refused");
         written
             .into_iter()
             .map(|(key, fields)| (key, serde_json::to_value(fields).unwrap()))
@@ -763,10 +842,7 @@ mod tests {
 
     #[test]
     fn a_served_sibling_landing_on_the_same_row_keeps_the_flag_true() {
-        let table = Table {
-            landings: BTreeMap::from([("gpt-5", "openai/gpt-5")]),
-            ..holding_box(&["openai/gpt-5"])
-        };
+        let table = holding_box(&["gpt-5"]);
         let elsewhere = withdrawn(
             &box_true("openai/gpt-5"),
             None,

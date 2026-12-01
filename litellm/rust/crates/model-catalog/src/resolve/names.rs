@@ -29,6 +29,43 @@ impl Candidates {
                     format!("{provider}/{model}"),
                 ),
             };
+        let combined_stripped_model_name = format!("{provider}/{stripped_model_name}");
+        Self::named(
+            model,
+            provider,
+            split_model,
+            combined_model_name,
+            stripped_model_name,
+            combined_stripped_model_name,
+            provider_prefixed_model_name,
+        )
+    }
+
+    /// Main's seven names for a `model` called without a provider, through the split model and provider
+    /// `get_llm_provider` inferred for it, `None` when it raised
+    pub fn unprefixed(model: &str, inferred: Option<(&str, &str)>) -> Self {
+        let (split_model, provider) = inferred.unwrap_or((model, ""));
+        let stripped_model_name = strip_model_name(model, provider);
+        Self::named(
+            model,
+            provider,
+            split_model,
+            model.to_owned(),
+            stripped_model_name.clone(),
+            stripped_model_name,
+            model.to_owned(),
+        )
+    }
+
+    fn named(
+        model: &str,
+        provider: &str,
+        split_model: &str,
+        combined_model_name: String,
+        stripped_model_name: String,
+        combined_stripped_model_name: String,
+        provider_prefixed_model_name: String,
+    ) -> Self {
         let split_model = match provider {
             "bedrock" | "bedrock_converse" => {
                 let region_free = split_bedrock_region_path(split_model).1;
@@ -49,7 +86,7 @@ impl Candidates {
         let combined_stripped_model_name = if is_mantle {
             format!("{MANTLE}/{}", strip_model_name(region_free_split, provider))
         } else {
-            format!("{provider}/{stripped_model_name}")
+            combined_stripped_model_name
         };
         let region_free_combined_model_name = if is_mantle {
             format!("{MANTLE}/{region_free_split}")

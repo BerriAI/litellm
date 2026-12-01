@@ -2,6 +2,7 @@ mod fetch;
 mod host;
 mod live;
 mod placement;
+mod published;
 mod snapshot;
 mod table;
 
@@ -421,6 +422,66 @@ impl NativeModelCostMap {
         placement::withdrawal(self, py, removed, replacement, served)
     }
 
+    /// `registration_base`: where a `register_model` write of `registration` under `key` lands in the published
+    /// table, as the landing key, the row it starts from and whether that row came from a built-in entry
+    #[pyo3(signature = (key, registration, custom_llm_provider = None))]
+    fn registration_base<'py>(
+        &self,
+        py: Python<'py>,
+        key: &str,
+        registration: &Bound<'py, PyAny>,
+        custom_llm_provider: Option<&str>,
+    ) -> PyResult<(String, Bound<'py, PyDict>, bool)> {
+        let landing = landing(
+            self,
+            host::published(py)?,
+            key,
+            registration,
+            custom_llm_provider,
+        )?;
+        Ok((
+            landing.key,
+            published::dict(py, landing.base)?,
+            landing.matched_builtin,
+        ))
+    }
+
+    /// `_resolve_builtin_model_cost_entry`: the published row a key the lookup cannot resolve falls back to, as its
+    /// key, its row and whether the key names it, `None` when there is none
+    fn builtin_match<'py>(
+        &self,
+        py: Python<'py>,
+        key: &str,
+        provider: &str,
+    ) -> PyResult<Option<(String, Bound<'py, PyDict>, bool)>> {
+        let source = published::Published::new(self, host::published(py)?);
+        let Some(found) = litellm_model_catalog::builtin_match(key, provider, &source)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            found.key,
+            published::dict(py, found.entry)?,
+            found.names_the_row,
+        )))
+    }
+
+    /// `_without_overridden_price_variants`: `entry` without the rate variants `registration`'s flat token prices
+    /// stand in for
+    fn without_overridden_price_variants<'py>(
+        &self,
+        py: Python<'py>,
+        entry: &Bound<'py, PyAny>,
+        registration: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let source = published::Published::new(self, host::published(py)?);
+        let entry = published::fields(entry.cast::<PyMapping>()?)?;
+        let registration = published::fields(registration.cast::<PyMapping>()?)?;
+        published::dict(
+            py,
+            litellm_model_catalog::without_overridden_price_variants(entry, &registration, &source),
+        )
+    }
+
     fn registered_keys(&self) -> Vec<String> {
         let inputs = self.read_inputs();
         table::registered_keys(
@@ -629,21 +690,39 @@ impl<'py> RegistrationTable for PublishedTable<'_, 'py> {
     type Error = PyErr;
 
     fn place(&mut self, key: &str, registration: &Self::Registration) -> PyResult<Option<Placed>> {
-        let Some(landing) = host::resolve(self.rows, key, registration, self.custom_llm_provider)?
-        else {
+        let py = registration.py();
+        let published = host::published(py)?;
+        if self.rows.is_some_and(|rows| !rows.is(&published)) {
             return Ok(None);
-        };
-        let rows = match self.rows {
-            Some(rows) => rows.clone(),
-            None => host::published(registration.py())?,
-        };
-        table::write(&rows, &landing, registration)?;
+        }
+        let landing = landing(
+            self.map,
+            published.clone(),
+            key,
+            registration,
+            self.custom_llm_provider,
+        )?;
+        let base = published::dict(py, landing.base)?;
+        table::write(&published, &landing.key, base.as_any(), registration)?;
         self.map.invalidate();
         Ok(Some(Placed {
             key: landing.key,
             matched_builtin: landing.matched_builtin,
         }))
     }
+}
+
+/// Where a `register_model` write of `registration` under `key` lands in the published table `rows`
+fn landing<'py>(
+    map: &NativeModelCostMap,
+    rows: Bound<'py, PyDict>,
+    key: &str,
+    registration: &Bound<'py, PyAny>,
+    custom_llm_provider: Option<&str>,
+) -> PyResult<litellm_model_catalog::Landing<published::Field<'py>>> {
+    let source = published::Published::new(map, rows);
+    let registration = published::fields(registration.cast::<PyMapping>()?)?;
+    litellm_model_catalog::registration_base(key, &registration, custom_llm_provider, &source)
 }
 
 fn built(py: Python<'_>, cost_map: &CostMap) -> PyResult<NativeInstalled> {
