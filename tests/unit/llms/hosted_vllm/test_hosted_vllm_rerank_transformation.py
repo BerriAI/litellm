@@ -185,6 +185,14 @@ class TestHostedVLLMRerankTransform:
         assert prompt_cost == pytest.approx(expected_cost)
         assert completion_cost == 0.0
 
+    @pytest.mark.parametrize("billed_units", [RerankBilledUnits(search_units=1), None])
+    def test_token_price_costs_nothing_without_a_token_count(self, billed_units: RerankBilledUnits | None) -> None:
+        assert self.config.calculate_rerank_cost(
+            model=self.model,
+            billed_units=billed_units,
+            model_info={"input_cost_per_token": 0.00005},
+        ) == (0.0, 0.0)
+
     def test_transform_response_missing_results(self):
         response_dict = {"id": "abc123", "usage": {"total_tokens": 10}}
         with pytest.raises(ValueError, match="No results found in the response="):
