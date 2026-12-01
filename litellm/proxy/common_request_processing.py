@@ -106,6 +106,7 @@ from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,
     is_expected_client_error,
     map_finish_reason,
+    process_response_headers,
     proxy_request_headers,
     redact_nested_match_and_regex_keys,
     require_attributes,
@@ -4066,6 +4067,30 @@ class ProxyBaseLLMRequestProcessing:
         recomputed_cost: Final = logging_obj.response_cost_calculator(result=response)
         return recomputed_cost or "" if isinstance(recomputed_cost, (int, float)) else ""
 
+    @staticmethod
+    def _provider_headers_from_logging_obj(
+        *,
+        response: object,
+        logging_obj: LiteLLMLoggingObj,
+    ) -> Mapping[str, object]:
+        """
+        Recover the provider's response headers for a response that cannot carry
+        ``_hidden_params``: Anthropic /v1/messages returns a plain dict, so its
+        upstream headers (``request-id``, ``anthropic-organization-id``, ...) only
+        live on the logging object, where both the Python handler and the Rust
+        route record them. They are processed the way a stream head's are, so the
+        client gets them as ``llm_provider-*``. A cache hit made no provider call
+        and records none, so nothing is returned for it.
+        """
+        if not isinstance(response, dict):
+            return {}
+        recorded: Final = logging_obj.model_call_details.get("response_headers")
+        if not isinstance(recorded, Mapping) or not recorded:
+            return {}
+        return process_response_headers(
+            {str(name): str(value) for name, value in recorded.items()}  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # the logger stores an untyped dict
+        )
+
     def _debug_log_request_payload(self) -> None:
         """Log request payload at DEBUG level, truncating if too large."""
         if not verbose_proxy_logger.isEnabledFor(logging.DEBUG):
@@ -4651,6 +4676,13 @@ class ProxyBaseLLMRequestProcessing:
 
         hidden_params = get_hidden_params_dict(response)  # get any updated response headers
         additional_headers = hidden_params.get("additional_headers", {}) or {}
+        provider_headers: Final = self._provider_headers_from_logging_obj(response=response, logging_obj=logging_obj)
+        if provider_headers and isinstance(additional_headers, dict):
+            # the provider's own headers first, so a LiteLLM-owned header of the same name wins
+            additional_headers = {
+                **provider_headers,
+                **cast("dict[str, object]", additional_headers),  # cast-ok: hidden params keep headers in a bare dict
+            }
 
         recover_response_cost: Final = not response_cost and hidden_params.get("response_cost") is None
         computed_cost_for_headers: Final = (

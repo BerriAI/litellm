@@ -16724,6 +16724,54 @@ class TestResponseCostFromLoggingObjForCacheHits:
         assert cost == ""
 
 
+class TestProviderHeadersFromLoggingObj:
+    """/v1/messages answers a plain dict, so the proxy reads the provider's headers off the logging object."""
+
+    BODY: Final = TestResponseCostFromLoggingObjForCacheHits.BODY
+
+    @staticmethod
+    def _logging_obj(response_headers: Mapping[str, str] | None):
+        logging_obj: Final = TestResponseCostFromLoggingObjForCacheHits._logging_obj()
+        if response_headers is not None:
+            logging_obj.model_call_details["response_headers"] = dict(response_headers)
+        return logging_obj
+
+    def test_a_provider_answer_forwards_its_headers_as_llm_provider_headers(self):
+        headers: Final = ProxyBaseLLMRequestProcessing._provider_headers_from_logging_obj(
+            response=dict(self.BODY),
+            logging_obj=self._logging_obj({"request-id": "req_1", "anthropic-organization-id": "org_1"}),
+        )
+
+        assert headers["llm_provider-request-id"] == "req_1"
+        assert headers["llm_provider-anthropic-organization-id"] == "org_1"
+
+    def test_a_provider_cannot_spoof_a_litellm_internal_header(self):
+        headers: Final = ProxyBaseLLMRequestProcessing._provider_headers_from_logging_obj(
+            response=dict(self.BODY),
+            logging_obj=self._logging_obj({"x-litellm-attempted-fallbacks": "3"}),
+        )
+
+        assert "x-litellm-attempted-fallbacks" not in headers
+
+    @pytest.mark.parametrize(
+        ("response", "response_headers"),
+        [
+            pytest.param(dict(BODY), None, id="cache_hit_made_no_provider_call"),
+            pytest.param(dict(BODY), {}, id="no_headers_recorded"),
+            pytest.param(litellm.ModelResponse(), {"request-id": "req_1"}, id="response_carries_its_own_hidden_params"),
+        ],
+    )
+    def test_nothing_is_recovered_without_a_recorded_provider_answer_for_a_dict(
+        self, response: object, response_headers: Mapping[str, str] | None
+    ):
+        assert (
+            ProxyBaseLLMRequestProcessing._provider_headers_from_logging_obj(
+                response=response, logging_obj=self._logging_obj(response_headers)
+            )
+            == {}
+        )
+
+
 _CONFIRMED_HIT: Final = CachingDetails(cache_hit=True, cache_duration_ms=1.0)
 
 
