@@ -2,18 +2,16 @@
 
 import json
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, overload
+from typing import Any, Final, overload
 
 from pydantic import TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import stream_cost_injection_requested
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.types.utils import ModelResponse, Usage
-
-if TYPE_CHECKING:
-    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
