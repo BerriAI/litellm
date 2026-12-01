@@ -208,14 +208,14 @@ def _team_membership_table(prisma_client: PrismaClient, tx: MemberWriteTx | None
 async def _find_users_by_email(
     prisma_client: PrismaClient, tx: MemberWriteTx | None, user_email: str
 ) -> Sequence[_PrismaUserRecord]:
-    if tx is not None:
-        return await tx.litellm_usertable.find_many(where={"user_email": user_email})
-    rows: Final[Sequence[_PrismaUserRecord] | None] = await prisma_client.get_data(
-        key_val={"user_email": user_email},
-        table_name="user",
-        query_type="find_all",
+    """Every user holding ``user_email``, matched case-insensitively so a member added
+    by an email differing in case from the stored row resolves that row instead of
+    inserting a second user for the same mailbox."""
+    from litellm.proxy.auth.auth_checks import escape_ilike
+
+    return await _user_table(prisma_client, tx).find_many(
+        where={"user_email": {"equals": escape_ilike(user_email), "mode": "insensitive"}}
     )
-    return rows if rows is not None else ()
 
 
 async def _upsert_user_row(
@@ -239,7 +239,7 @@ async def _create_user_row(
 ) -> _PrismaUserRecord | None:
     if tx is not None:
         return await _upsert_user_row(tx.litellm_usertable, str(user_data["user_id"]), jsonify_object(user_data))
-    return await prisma_client.insert_data(data=user_data, table_name="user")
+    return await prisma_client.insert_data(data=user_data, table_name="user", allow_existing_user=False)
 
 
 BUDGET_WINDOWS_ADAPTER: Final = TypeAdapter(tuple[BudgetLimitEntry, ...])
