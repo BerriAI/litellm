@@ -18,7 +18,6 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -27,6 +26,13 @@ from litellm.types.integrations.argilla import (
     SUPPORTED_PAYLOAD_FIELDS,
     ArgillaCredentialsObject,
     ArgillaItem,
+)
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedItemsResponse,
+    LoggedOtherResponse,
+    LoggedTextResponse,
+    parse_logged_response,
 )
 from litellm.types.utils import StandardLoggingPayload
 
@@ -158,14 +164,15 @@ class ArgillaLogger(CustomBatchLogger):
         if response is None:
             raise Exception("No response found in payload.")
 
-        if isinstance(response, str):
-            return response
-        choices: Final = response.get("choices", [{}]) if isinstance(response, dict) else None
-        first_choice: Final = as_str_mapping(choices[0]) if isinstance(choices, list) and choices else None
-        message: Final = as_str_mapping(first_choice.get("message", {})) if first_choice is not None else None
-        if message is None:
-            raise Exception(f"Invalid response format: {response}")
-        return message.get("content", "")
+        match parse_logged_response(response):
+            case LoggedTextResponse(text=text):
+                return text
+            case LoggedOtherResponse(extra=extra) if "choices" not in extra:
+                return ""
+            case LoggedChatResponse(choices=(first_choice, *_)) if "message" not in first_choice.extra:
+                return first_choice.message.get("content", "") if first_choice.message is not None else ""
+            case LoggedChatResponse() | LoggedOtherResponse() | LoggedItemsResponse() | None:
+                raise Exception(f"Invalid response format: {response}")
 
     def _prepare_log_data(
         self, kwargs: _ArgillaLoggingKwargs, response_obj: object, start_time: object, end_time: object

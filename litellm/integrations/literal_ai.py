@@ -12,17 +12,33 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_get
+from litellm.litellm_core_utils.core_helpers import require_get
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
+)
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedItemsResponse,
+    LoggedOtherResponse,
+    LoggedTextResponse,
+    parse_logged_response,
 )
 from litellm.types.utils import StandardLoggingPayload
 
 
 class _LiteralAILoggingKwargs(TypedDict, total=False, extra_items=object):
     standard_logging_object: ReadOnly[StandardLoggingPayload | None]
+
+
+def _first_message(response: object) -> object:
+    """The first choice's message of a logged chat response, else None."""
+    match parse_logged_response(response):
+        case LoggedChatResponse(choices=(first_choice, *_)):
+            return first_choice.message if first_choice.message is not None else first_choice.extra["message"]
+        case LoggedChatResponse() | LoggedTextResponse() | LoggedItemsResponse() | LoggedOtherResponse() | None:
+            return None
 
 
 class LiteralAILogger(CustomBatchLogger):
@@ -190,9 +206,7 @@ class LiteralAILogger(CustomBatchLogger):
         settings: Final = logging_payload["model_parameters"]
         messages: Final = logging_payload["messages"]
         response: Final = logging_payload["response"]
-        raw_choices: Final = response.get("choices") if isinstance(response, dict) else None
-        first_choice: Final = as_str_mapping(raw_choices[0]) if isinstance(raw_choices, list) and raw_choices else None
-        message_completion: Final = first_choice["message"] if first_choice is not None else None
+        message_completion: Final = _first_message(response)
         prompt_id = None
         variables = None
 
