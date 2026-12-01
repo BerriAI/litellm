@@ -17531,6 +17531,68 @@
         "description": "Narrow down keys for {{team}}",
         "userIdPlaceholder": "Filter by user ID…",
         "keyIdPlaceholder": "Enter Key ID…"
+      },
+      "bulkActions": {
+        "limit": "Select at most {{limit}} keys at a time.",
+        "noResult": "The server returned no result for this key.",
+        "menu": {
+          "budget": "Set budget",
+          "rateLimits": "Set rate limits",
+          "expiry": "Change expiry",
+          "block": "Block",
+          "unblock": "Unblock",
+          "delete": "Delete"
+        },
+        "titles": {
+          "budget_one": "Set budget on {{count}} key",
+          "budget_other": "Set budget on {{count}} keys",
+          "rateLimits_one": "Set rate limits on {{count}} key",
+          "rateLimits_other": "Set rate limits on {{count}} keys",
+          "expiry_one": "Change expiry on {{count}} key",
+          "expiry_other": "Change expiry on {{count}} keys",
+          "block_one": "Block {{count}} key",
+          "block_other": "Block {{count}} keys",
+          "unblock_one": "Unblock {{count}} key",
+          "unblock_other": "Unblock {{count}} keys",
+          "delete_one": "Delete {{count}} key",
+          "delete_other": "Delete {{count}} keys"
+        },
+        "descriptions": {
+          "budget": "Each key gets this budget as its own limit. Existing spend and reset periods stay unchanged.",
+          "rateLimits": "Each key gets these limits. A limit left empty stays unchanged.",
+          "expiry": "Each key expires this long from now, replacing its current expiry.",
+          "block": "Blocked keys stop authenticating requests until they are unblocked.",
+          "unblock": "Unblocked keys can authenticate requests again."
+        },
+        "fields": {
+          "budget": "Budget per key (USD)",
+          "tpm": "Tokens per minute (TPM)",
+          "rpm": "Requests per minute (RPM)",
+          "rateLimitsHint": "Fill in one or both limits.",
+          "duration": "Expires in",
+          "durationHint": "A number and a unit, for example 14d, 12h or 2w."
+        },
+        "invalid": {
+          "budget": "Enter a finite amount of 0 or more.",
+          "rateLimits": "Enter whole numbers of 0 or more.",
+          "expiry": "Enter a duration such as 30s, 15m, 12h, 14d, 2w or 1mo."
+        },
+        "partialFailure_one": "{{count}} key could not be changed. Review the reason below and try again.",
+        "partialFailure_other": "{{count}} keys could not be changed. Review the reasons below and try again.",
+        "success": {
+          "budget_one": "Budget set on {{count}} key",
+          "budget_other": "Budget set on {{count}} keys",
+          "rateLimits_one": "Rate limits set on {{count}} key",
+          "rateLimits_other": "Rate limits set on {{count}} keys",
+          "expiry_one": "Expiry changed on {{count}} key",
+          "expiry_other": "Expiry changed on {{count}} keys",
+          "block_one": "{{count}} key blocked",
+          "block_other": "{{count}} keys blocked",
+          "unblock_one": "{{count}} key unblocked",
+          "unblock_other": "{{count}} keys unblocked",
+          "delete_one": "{{count}} key deleted",
+          "delete_other": "{{count}} keys deleted"
+        }
       }
     },
     "adminSettingsForm": {

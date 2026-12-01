@@ -1,6 +1,7 @@
 "use client";
 import { useResetDetailState } from "@/hooks/useUrlTab";
 import { useKeys } from "@/app/(dashboard)/hooks/keys/useKeys";
+import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useTeamMemberBudgets } from "@/app/(dashboard)/hooks/teams/useTeamMemberBudgets";
 import { teamMemberBudgetGate } from "@/components/shared/InheritedBudgetHint";
 import { SimpleTooltip } from "@/components/ui/tooltip";
@@ -14,6 +15,7 @@ import {
 } from "@/components/shared/table_cells";
 import {
   DataTable,
+  createSelectionColumn,
   DataTableFilterDrawer,
   DataTableFilterField,
   DataTableSortHeader,
@@ -27,7 +29,15 @@ import { DEFAULT_PROXY_ADMIN_USER_ID } from "@/utils/sentinels";
 import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
 import { useDebouncedValue } from "@tanstack/react-pacer/debouncer";
-import { ColumnDef, ColumnFiltersState, OnChangeFn, PaginationState, SortingState } from "@tanstack/react-table";
+import {
+  ColumnDef,
+  ColumnFiltersState,
+  functionalUpdate,
+  OnChangeFn,
+  PaginationState,
+  RowSelectionState,
+  SortingState,
+} from "@tanstack/react-table";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import DefaultProxyAdminTag from "../common_components/DefaultProxyAdminTag";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
@@ -38,13 +48,18 @@ import { KEY_RATE_LIMIT_SORT_FIELDS } from "../key_team_helpers/key_sorting";
 import { KeyResponse, Team } from "../key_team_helpers/key_list";
 import { Organization } from "../networking";
 import KeyInfoView from "../templates/key_info_view";
+import { TeamKeysBulkActions } from "./TeamKeysBulkActions";
+import type { TeamKeyTarget } from "./teamKeyBulkActions";
 
 interface TeamVirtualKeysTableProps {
   teamId: string;
   teamAlias?: string;
   organization: Organization | null;
   initialOwnerFilter?: string;
+  canEdit?: boolean;
 }
+
+type KeySelection = Readonly<{ scope: string; enabled: boolean; keys: Readonly<Record<string, TeamKeyTarget>> }>;
 
 /**
  * TeamVirtualKeysTable – variant of VirtualKeysTable scoped to a single team.
@@ -57,8 +72,10 @@ export function TeamVirtualKeysTable({
   teamAlias,
   organization,
   initialOwnerFilter,
+  canEdit = false,
 }: TeamVirtualKeysTableProps) {
   const { t } = useTranslation();
+  const { accessToken } = useAuthorized();
   const resetKeyDetailState = useResetDetailState("key_tab");
   const [selectedKey, setSelectedKey] = useState<KeyResponse | null>(null);
   const [sorting, setSorting] = useState<SortingState>(DEFAULT_SORTING);
@@ -569,6 +586,64 @@ export function TeamVirtualKeysTable({
     [expandedAccordions, teamMemberBudgets, teamId, organization?.organization_id, t, resetKeyDetailState],
   );
 
+  const selectionScope = JSON.stringify([teamId, searchInput, columnFilters]);
+  const [selection, setSelection] = useState<KeySelection>({ scope: selectionScope, enabled: false, keys: {} });
+  if (selection.scope !== selectionScope) {
+    setSelection({ scope: selectionScope, enabled: selection.enabled, keys: {} });
+  }
+  const canSelect = canEdit && Boolean(accessToken);
+  const selectionMode = canSelect && selection.enabled;
+  const hasCurrentRows = !isLoading && !isFetching && !isPlaceholderData;
+  const selectionReady = hasCurrentRows && searchInput === searchQuery;
+  const selectedKeys = useMemo(() => Object.values(selection.keys), [selection.keys]);
+  const rowSelection = useMemo<RowSelectionState>(
+    () => Object.fromEntries(Object.keys(selection.keys).map((token) => [token, true])),
+    [selection.keys],
+  );
+  const handleRowSelectionChange = useCallback<OnChangeFn<RowSelectionState>>(
+    (updater) =>
+      setSelection((current) => {
+        const selected = functionalUpdate(
+          updater,
+          Object.fromEntries(Object.keys(current.keys).map((token) => [token, true])),
+        );
+        const tokens = Object.keys(selected).filter((token) => selected[token]);
+        const keys = Object.fromEntries(
+          tokens.map((token) => [
+            token,
+            current.keys[token] ?? { token, key_alias: displayKeys.find((key) => key.token === token)?.key_alias },
+          ]),
+        );
+        return { ...current, keys };
+      }),
+    [displayKeys],
+  );
+  const setSelectionMode = useCallback(
+    (enabled: boolean) => setSelection((current) => ({ ...current, enabled, keys: {} })),
+    [],
+  );
+  const handleKeysChanged = useCallback(
+    (tokens: readonly string[]) =>
+      setSelection((current) => ({
+        ...current,
+        keys: Object.fromEntries(Object.entries(current.keys).filter(([token]) => !tokens.includes(token))),
+      })),
+    [],
+  );
+  const tableColumns = useMemo(
+    () =>
+      selectionMode
+        ? [
+            createSelectionColumn<KeyResponse>({
+              rowAriaLabel: ({ original }) =>
+                t("apiKeys.virtualKeysTable.bulkDelete.selectKey", { key: original.key_alias || original.token }),
+            }),
+            ...columns,
+          ]
+        : columns,
+    [selectionMode, columns, t],
+  );
+
   const handleSortingChange = useCallback((updaterOrValue: React.SetStateAction<SortingState>) => {
     setSorting(updaterOrValue);
     setTablePagination((prev) => ({ ...prev, pageIndex: 0 }));
@@ -592,7 +667,11 @@ export function TeamVirtualKeysTable({
         <div className="py-4">
           <DataTable
             data={displayKeys}
-            columns={columns}
+            columns={tableColumns}
+            getRowId={(row) => row.token}
+            enableRowSelection={selectionMode && selectionReady}
+            rowSelection={rowSelection}
+            onRowSelectionChange={handleRowSelectionChange}
             sortingMode="server"
             sorting={sorting}
             onSortingChange={handleSortingChange}
@@ -622,7 +701,19 @@ export function TeamVirtualKeysTable({
                     user_id: t("teams.virtualKeysTable.filters.userId"),
                     key_hash: t("teams.virtualKeysTable.filters.keyId"),
                   }}
-                />
+                >
+                  {canSelect && accessToken && (
+                    <TeamKeysBulkActions
+                      teamId={teamId}
+                      accessToken={accessToken}
+                      selected={selectedKeys}
+                      disabled={!selectionReady}
+                      selectionMode={selectionMode}
+                      onSelectionModeChange={setSelectionMode}
+                      onKeysChanged={handleKeysChanged}
+                    />
+                  )}
+                </DataTableToolbar>
                 <DataTableFilterDrawer
                   table={table}
                   open={filtersOpen}
