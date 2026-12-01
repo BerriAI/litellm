@@ -485,11 +485,11 @@ def _strategy_router_write_violation(
     switchyard_violation: Final = validate_switchyard_config_write(incoming_params.switchyard_router_config)
     if switchyard_violation is not None:
         return switchyard_violation
-    incoming_config: Final[Mapping[str, object] | None] = incoming_params.complexity_router_config
+    carries_config: Final = incoming_params.complexity_router_config is not None
     config_violation: Final = validate_complexity_router_config_write(
         complexity_router_config=(
             _effective_complexity_router_config(incoming_params, existing_params)
-            if incoming_config is not None
+            if carries_config
             else None
         )
     )
@@ -517,7 +517,7 @@ def _strategy_router_write_violation(
         return model_violation
     if classify_strategy_router_model(effective_model) != "complexity":
         return None
-    if incoming_config is None and incoming_params.complexity_router_default_model is None:
+    if not carries_config and incoming_params.complexity_router_default_model is None:
         return None
     stored_default_model: Final = None if existing_params is None else existing_params.complexity_router_default_model
     default_model: Final = (
