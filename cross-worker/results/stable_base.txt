@@ -1,0 +1,33 @@
+workers 223910 223911
+tools/list | page 1 on worker A, continuation on worker B, same IP | 223910@127.0.0.1:4 -> 223911@127.0.0.1:4 | {"continued": true}
+tools/list | identical cursor replayed on worker B then on worker A, same IP | 223911@127.0.0.1:4 -> 223911@127.0.0.1:4 -> 223910@127.0.0.1:4 | {"same_ordered_items": true, "same_has_next": true, "next_cursor_strings_equal": false, "page_after_original_equals_page_after_replay": true}
+tools/list | page 1 on worker A from IP A, continuation on worker B from IP B, same visible servers | 223910@127.0.0.1:4 -> 223911@127.0.0.2:-32602 | {"continued": false, "same_items_as_same_ip_continuation": false}
+tools/list | same cursor replayed from IP B on worker A | 223911@127.0.0.2:-32602 -> 223910@127.0.0.2:-32602 | {"same_outcome": true}
+tools/list | full walk alternating workers A/B, same IP | 223910@127.0.0.1:4 -> 223911@127.0.0.1:4 -> 223910@127.0.0.1:2 | {"completed": true, "pages": 3, "items": 10, "unique": 10}
+tools/list | full walk alternating workers A/B, IP alternates A/B per page | 223910@127.0.0.1:4 -> 223911@127.0.0.2:-32602 | {"completed": false, "pages": 2, "items": 4, "unique": 4}
+tools/list | another caller presents the cursor on worker B | 223910@127.0.0.1:4 -> 223911@127.0.0.1:-32602 | {"rejected": true}
+tools/list | continuation on worker B from an IP that hides a server | 223910@127.0.0.1:4 -> 223911@127.0.0.3:-32602 | {"rejected": true}
+prompts/list | page 1 on worker A, continuation on worker B, same IP | 223910@127.0.0.1:4 -> 223911@127.0.0.1:4 | {"continued": true}
+prompts/list | identical cursor replayed on worker B then on worker A, same IP | 223911@127.0.0.1:4 -> 223911@127.0.0.1:4 -> 223910@127.0.0.1:4 | {"same_ordered_items": true, "same_has_next": true, "next_cursor_strings_equal": false, "page_after_original_equals_page_after_replay": true}
+prompts/list | page 1 on worker A from IP A, continuation on worker B from IP B, same visible servers | 223910@127.0.0.1:4 -> 223911@127.0.0.2:-32602 | {"continued": false, "same_items_as_same_ip_continuation": false}
+prompts/list | same cursor replayed from IP B on worker A | 223911@127.0.0.2:-32602 -> 223910@127.0.0.2:-32602 | {"same_outcome": true}
+prompts/list | full walk alternating workers A/B, same IP | 223910@127.0.0.1:4 -> 223911@127.0.0.1:4 -> 223910@127.0.0.1:2 | {"completed": true, "pages": 3, "items": 10, "unique": 10}
+prompts/list | full walk alternating workers A/B, IP alternates A/B per page | 223910@127.0.0.1:4 -> 223911@127.0.0.2:-32602 | {"completed": false, "pages": 2, "items": 4, "unique": 4}
+prompts/list | another caller presents the cursor on worker B | 223910@127.0.0.1:4 -> 223911@127.0.0.1:-32602 | {"rejected": true}
+prompts/list | continuation on worker B from an IP that hides a server | 223910@127.0.0.1:4 -> 223911@127.0.0.3:-32602 | {"rejected": true}
+resources/list | page 1 on worker A, continuation on worker B, same IP | 223910@127.0.0.1:4 -> 223911@127.0.0.1:4 | {"continued": true}
+resources/list | identical cursor replayed on worker B then on worker A, same IP | 223911@127.0.0.1:4 -> 223911@127.0.0.1:4 -> 223910@127.0.0.1:4 | {"same_ordered_items": true, "same_has_next": true, "next_cursor_strings_equal": false, "page_after_original_equals_page_after_replay": true}
+resources/list | page 1 on worker A from IP A, continuation on worker B from IP B, same visible servers | 223910@127.0.0.1:4 -> 223911@127.0.0.2:-32602 | {"continued": false, "same_items_as_same_ip_continuation": false}
+resources/list | same cursor replayed from IP B on worker A | 223911@127.0.0.2:-32602 -> 223910@127.0.0.2:-32602 | {"same_outcome": true}
+resources/list | full walk alternating workers A/B, same IP | 223910@127.0.0.1:4 -> 223911@127.0.0.1:4 -> 223910@127.0.0.1:2 | {"completed": true, "pages": 3, "items": 10, "unique": 10}
+resources/list | full walk alternating workers A/B, IP alternates A/B per page | 223910@127.0.0.1:4 -> 223911@127.0.0.2:-32602 | {"completed": false, "pages": 2, "items": 4, "unique": 4}
+resources/list | another caller presents the cursor on worker B | 223910@127.0.0.1:4 -> 223911@127.0.0.1:-32602 | {"rejected": true}
+resources/list | continuation on worker B from an IP that hides a server | 223910@127.0.0.1:4 -> 223911@127.0.0.3:-32602 | {"rejected": true}
+resources/templates/list | page 1 on worker A, continuation on worker B, same IP | 223910@127.0.0.1:4 -> 223911@127.0.0.1:4 | {"continued": true}
+resources/templates/list | identical cursor replayed on worker B then on worker A, same IP | 223911@127.0.0.1:4 -> 223911@127.0.0.1:4 -> 223910@127.0.0.1:4 | {"same_ordered_items": true, "same_has_next": true, "next_cursor_strings_equal": false, "page_after_original_equals_page_after_replay": true}
+resources/templates/list | page 1 on worker A from IP A, continuation on worker B from IP B, same visible servers | 223910@127.0.0.1:4 -> 223911@127.0.0.2:-32602 | {"continued": false, "same_items_as_same_ip_continuation": false}
+resources/templates/list | same cursor replayed from IP B on worker A | 223911@127.0.0.2:-32602 -> 223910@127.0.0.2:-32602 | {"same_outcome": true}
+resources/templates/list | full walk alternating workers A/B, same IP | 223910@127.0.0.1:4 -> 223911@127.0.0.1:4 -> 223910@127.0.0.1:2 | {"completed": true, "pages": 3, "items": 10, "unique": 10}
+resources/templates/list | full walk alternating workers A/B, IP alternates A/B per page | 223910@127.0.0.1:4 -> 223911@127.0.0.2:-32602 | {"completed": false, "pages": 2, "items": 4, "unique": 4}
+resources/templates/list | another caller presents the cursor on worker B | 223910@127.0.0.1:4 -> 223911@127.0.0.1:-32602 | {"rejected": true}
+resources/templates/list | continuation on worker B from an IP that hides a server | 223910@127.0.0.1:4 -> 223911@127.0.0.3:-32602 | {"rejected": true}

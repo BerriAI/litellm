@@ -1,0 +1,7 @@
+litellm from ~/task-scratch/mcp-backports/wt/stable_base/litellm/__init__.py
+5da7b2353e560e137bfff716fa7247692fed7883
+tracked files modified: 0
+start script: start_gateway.sh
+ignored-workers warnings: 0
+uvicorn 'Started server process' pids: 223910 223911 
+pids listening on 4421: 223619 223896 223910 223911 

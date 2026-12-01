@@ -1,0 +1,7 @@
+litellm from ~/task-scratch/mcp-backports/wt/lts_pag/litellm/__init__.py
+5c378d0509914200cf089107a5a86b54b20f08ea
+tracked files modified: 0
+start script: start_gateway_noreload.sh
+ignored-workers warnings: 0
+uvicorn 'Started server process' pids: 228643 228644 
+pids listening on 4421: 228374 228643 228644 
