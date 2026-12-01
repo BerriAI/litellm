@@ -15406,7 +15406,7 @@ async def test_unmanaged_authorize_never_adds_refresh_access(
     ],
 )
 async def test_identity_bound_authorize_keeps_openid_first_and_adds_server_refresh_access(
-    jwt_oauth_identity: tuple[_JwtOAuthConfig, "RSAPrivateKey"],
+    jwt_oauth_identity: tuple["JWTHandler", "RSAPrivateKey"],
     monkeypatch: pytest.MonkeyPatch,
     server_scopes: list[str],
     expected: str,
@@ -15421,7 +15421,6 @@ async def test_identity_bound_authorize_keeps_openid_first_and_adds_server_refre
     _, signing_key = jwt_oauth_identity
     monkeypatch.setattr(proxy_server, "user_custom_auth", None)
     monkeypatch.setenv("LITELLM_SALT_KEY", "identity-bound-refresh-scope-test-salt")
-    install_rust_auth_stores(monkeypatch)
     server: Final = MCPServer(
         server_id="bound-server",
         name="bound-server",
@@ -15501,7 +15500,7 @@ async def test_client_echoing_gateway_resource_metadata_still_requests_refresh_a
     ],
 )
 async def test_managed_authorize_adds_refresh_access_after_merging_the_previous_grant(
-    jwt_oauth_identity: tuple[_JwtOAuthConfig, "RSAPrivateKey"],
+    jwt_oauth_identity: tuple["JWTHandler", "RSAPrivateKey"],
     monkeypatch: pytest.MonkeyPatch,
     prior_scopes: list[str],
     waiting: list[str] | None,
