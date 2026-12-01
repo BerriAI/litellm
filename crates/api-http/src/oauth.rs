@@ -24,6 +24,7 @@ use litellm_app::oauth::authorize::{
     AuthorizeFailure, AuthorizeRequest, AuthorizeStep, ResourceAuth, UpstreamResult,
 };
 use litellm_app::oauth::byok::ByokRequest;
+use litellm_app::oauth::exchange::{ClientAuth, JWT_BEARER, TOKEN_EXCHANGE, basic_credentials};
 use litellm_app::oauth::grants::IssuedTokens;
 use litellm_app::oauth::token::CodeExchange;
 use litellm_app::oauth::{OAuthError, OAuthFlows};
@@ -714,14 +715,76 @@ async fn complete<S: OAuthFlows, A: SessionFlows>(
     }
 }
 
-fn token_json(tokens: &IssuedTokens) -> Response {
-    json_ok(&json!({
+fn token_value(tokens: &IssuedTokens) -> Value {
+    json!({
         "access_token": tokens.access_token.expose(),
         "token_type": "Bearer",
         "expires_in": tokens.expires_in.as_secs(),
         "refresh_token": tokens.refresh_token.expose(),
         "scope": tokens.scope,
-    }))
+    })
+}
+
+fn token_json(tokens: &IssuedTokens) -> Response {
+    json_ok(&token_value(tokens))
+}
+
+/// The ID-JAG and token exchange grants (RFC 7523, RFC 8693): the client authenticates with HTTP
+/// Basic or form fields and presents an identity provider's assertion or subject token.
+async fn assertion_grant<S: OAuthFlows, A: SessionFlows>(
+    st: &OAuthState<S, A>,
+    parts: &Parts,
+    form: &[(String, String)],
+    kind: &str,
+) -> Response {
+    let basic = parts
+        .headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(basic_credentials);
+    let (client_id, secret) = match basic {
+        Some((id, secret)) => (id, Some(secret)),
+        None => match only(form, "client_id") {
+            Some(id) => (
+                id.to_owned(),
+                only(form, "client_secret").map(SecretValue::new),
+            ),
+            None => {
+                return error_body(&OAuthError::invalid_client(
+                    "client credentials are required",
+                ));
+            }
+        },
+    };
+    let auth = ClientAuth {
+        client_id: &client_id,
+        secret: secret.as_ref(),
+    };
+    let scope = only(form, "scope");
+    if kind == JWT_BEARER {
+        let Some(assertion) = only(form, "assertion").map(SecretValue::new) else {
+            return error_body(&OAuthError::invalid_request("assertion is required"));
+        };
+        return match st.service.jwt_bearer(auth, &assertion, scope).await {
+            Ok(tokens) => token_json(&tokens),
+            Err(error) => error_body(&error),
+        };
+    }
+    let Some(subject) = only(form, "subject_token").map(SecretValue::new) else {
+        return error_body(&OAuthError::invalid_request("subject_token is required"));
+    };
+    match st
+        .service
+        .token_exchange(auth, &subject, only(form, "subject_token_type"), scope)
+        .await
+    {
+        Ok(tokens) => {
+            let mut body = token_value(&tokens);
+            body["issued_token_type"] = json!("urn:ietf:params:oauth:token-type:access_token");
+            json_ok(&body)
+        }
+        Err(error) => error_body(&error),
+    }
 }
 
 async fn token<S: OAuthFlows, A: SessionFlows>(
@@ -732,11 +795,14 @@ async fn token<S: OAuthFlows, A: SessionFlows>(
     if let Err(response) = configured(st.service.as_ref()) {
         return response;
     }
-    let (_, form) = match form_of(request).await {
+    let (parts, form) = match form_of(request).await {
         Ok(ok) => ok,
         Err(response) => return response,
     };
     let secret = |name: &str| only(&form, name).map(SecretValue::new);
+    if let Some(kind @ (JWT_BEARER | TOKEN_EXCHANGE)) = only(&form, "grant_type") {
+        return assertion_grant(&st, &parts, &form, kind).await;
+    }
     let Some(client_id) = only(&form, "client_id") else {
         return error_body(&OAuthError::invalid_client("client_id is required"));
     };
