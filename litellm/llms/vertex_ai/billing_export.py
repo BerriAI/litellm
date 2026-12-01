@@ -101,7 +101,8 @@ def _query(
     return MappingProxyType(
         {
             "query": (
-                "SELECT FORMAT_DATE('%F', DATE(usage_start_time)) AS day, currency, SUM(cost) AS cost "
+                "SELECT FORMAT_DATE('%F', DATE(usage_start_time)) AS day, currency, "
+                "SUM(cost + IFNULL((SELECT SUM(credit.amount) FROM UNNEST(credits) AS credit), 0)) AS cost "
                 f"FROM `{table}` "
                 "WHERE usage_start_time >= TIMESTAMP(@start_date) AND usage_start_time < TIMESTAMP(@end_date) "
                 f"AND service.description IN UNNEST(@service_names){in_projects} "
@@ -153,7 +154,7 @@ async def fetch_gcp_daily_costs(
     token: GcpTokenProvider = gcp_bigquery_token,
     http_post: BillingHttpPostJson = provider_billing_post_json,
 ) -> Mapping[str, float] | GcpBillingExportRequestFailed:
-    """Cost before credits in USD per UTC day (ISO date) for the closed range, read from the export ``table``."""
+    """Cost net of credits in USD per UTC day (ISO date) for the closed range, read from the export ``table``."""
     name: Final = _TABLE.fullmatch(table)
     if name is None:
         return GcpBillingExportRequestFailed(f"table {table!r} is not a <project>.<dataset>.<table> name")

@@ -51,7 +51,7 @@ def _parameters(body: Mapping[str, object]) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
-async def test_gcp_costs_are_the_usd_cost_of_each_day_in_the_export():
+async def test_gcp_costs_are_the_usd_cost_net_of_credits_of_each_day_in_the_export():
     api = _FakeBigQuery(_rows(("2026-09-20", "USD", "12.5"), ("2026-09-21", "USD", "0.25")))
 
     costs = await _fetch(api)
@@ -64,6 +64,7 @@ async def test_gcp_costs_are_the_usd_cost_of_each_day_in_the_export():
     assert body["useLegacySql"] is False
     assert f"FROM `{_TABLE}`" in body["query"]
     assert "project.id" not in body["query"]
+    assert "SUM(cost + IFNULL((SELECT SUM(credit.amount) FROM UNNEST(credits) AS credit), 0)) AS cost" in body["query"]
     assert _parameters(body) == {
         "start_date": {"value": "2026-09-20"},
         "end_date": {"value": "2026-09-22"},
