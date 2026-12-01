@@ -3,10 +3,9 @@ use std::{collections::BTreeMap, time::Duration};
 use litellm_http::Client;
 use litellm_spend_clickhouse::{
     Config, Error, SessionFilter, SpendLogCount, SpendLogFilter, SpendLogLookup, SpendLogPage,
-    SpendLogPayload, SpendLogSessionCount, SpendLogSessionLookup, SpendLogSessionPage,
-    SpendLogSessionTotals, SpendLogSessionsCount, SpendLogSessionsNewestFirst,
-    SpendLogSessionsOldestFirst, SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst,
-    ensure_schema, insert_rows, read,
+    SpendLogPayload, SpendLogSessionCount, SpendLogSessionPage, SpendLogSessionsCount,
+    SpendLogSessionsNewestFirst, SpendLogSessionsOldestFirst, SpendLogsCount, SpendLogsNewestFirst,
+    SpendLogsOldestFirst, ensure_schema, insert_rows, read,
 };
 use litellm_storage_clickhouse::{execute_read, execute_statement};
 use rstest::{fixture, rstest};
@@ -928,26 +927,15 @@ async fn request_stored_twice_is_one_request_of_its_session(#[future(awt)] sessi
             ..SpendLogSessionPage::default()
         })
         .await;
-    let totals = rows(
-        &read::<SpendLogSessionTotals>(
-            &sessions.database.client,
-            &sessions.database.config,
-            &SpendLogSessionLookup {
-                session_ids: vec!["chat".into()],
-                api_keys: vec!["key-1".into()],
-                ..SpendLogSessionLookup::default()
-            },
-        )
-        .await
-        .unwrap(),
-    );
     assert_eq!(
         ids(&page),
         ["req-k1", "req-l1", "req-g1", "req-s2", "req-l2"]
     );
     assert_eq!(sessions.count(sessions.filter()).await, 5);
-    assert_eq!(integer(&totals[0]["session_total_count"]), 4);
-    assert_eq!(totals[0]["session_total_spend"], json!(7.5));
+    assert_eq!(integer(&page[3]["session_total_count"]), 3);
+    assert_eq!(page[3]["session_total_spend"], json!(3.5));
+    assert_eq!(integer(&page[1]["session_total_count"]), 1);
+    assert_eq!(page[1]["session_total_spend"].as_f64(), Some(3.0));
     sessions.database.close().await;
 }
 
@@ -1076,63 +1064,109 @@ async fn session_is_represented_by_a_request_the_filter_keeps(#[future(awt)] ses
 
 #[rstest]
 #[tokio::test]
-async fn session_totals_add_up_every_request_of_each_named_pair(#[future(awt)] sessions: Sessions) {
-    let lookup = sessions.filter();
-    let totals = rows(
-        &read::<SpendLogSessionTotals>(
-            &sessions.database.client,
-            &sessions.database.config,
-            &SpendLogSessionLookup {
-                session_ids: vec!["chat".into(), "agent".into()],
-                api_keys: vec!["key-1".into(), "key-2".into()],
-                agent_call_types: lookup.agent_call_types,
-                mcp_call_types: lookup.mcp_call_types,
-            },
-        )
-        .await
-        .unwrap(),
-    );
-    assert_eq!(totals.len(), 1);
-    let chat = &totals[0];
-    assert_eq!(
-        (chat["session_id"].as_str(), chat["api_key"].as_str()),
-        (Some("chat"), Some("key-1"))
-    );
-    assert_eq!(integer(&chat["session_total_count"]), 4);
-    assert_eq!(chat["session_total_spend"], json!(7.5));
-    assert_eq!(integer(&chat["session_total_duration_ms"]), 1_000);
+async fn session_totals_add_up_the_requests_inside_the_window(#[future(awt)] sessions: Sessions) {
+    let page = sessions
+        .page(SpendLogSessionPage {
+            sessions: sessions.filter(),
+            limit: 1000,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    let (agent, chat) = (&page[2], &page[3]);
+    assert_eq!(chat["request_id"], "req-s2");
+    assert_eq!(integer(&chat["session_total_count"]), 3);
+    assert_eq!(chat["session_total_spend"], json!(3.5));
+    assert_eq!(integer(&chat["session_total_duration_ms"]), 750);
     assert_eq!(integer(&chat["mcp_tool_call_count"]), 1);
     assert_eq!(chat["mcp_tool_call_spend"], json!(0.5));
     assert_eq!(integer(&chat["session_cache_hit_count"]), 1);
-    assert_eq!(integer(&chat["session_llm_count"]), 3);
+    assert_eq!(integer(&chat["session_llm_count"]), 2);
     assert_eq!(integer(&chat["session_agent_count"]), 0);
-    assert_eq!(integer(&chat["session_total_prompt_tokens"]), 31);
-    assert_eq!(integer(&chat["session_total_completion_tokens"]), 16);
-    assert_eq!(integer(&chat["session_total_tokens"]), 47);
+    assert_eq!(integer(&chat["session_total_prompt_tokens"]), 30);
+    assert_eq!(integer(&chat["session_total_completion_tokens"]), 15);
+    assert_eq!(integer(&chat["session_total_tokens"]), 45);
     assert_eq!(chat["session_models"], json!(["claude", "gpt"]));
+    assert_eq!(integer(&agent["session_agent_count"]), 2);
+    assert_eq!(integer(&agent["session_llm_count"]), 1);
+    assert_eq!(integer(&agent["mcp_tool_call_count"]), 0);
+    assert_eq!(integer(&page[0]["session_total_count"]), 1);
+    assert_eq!(chat.get("session_model_set"), None);
     sessions.database.close().await;
 }
 
 #[rstest]
 #[tokio::test]
-async fn session_totals_count_agent_requests_apart(#[future(awt)] sessions: Sessions) {
-    let lookup = sessions.filter();
-    let totals = rows(
-        &read::<SpendLogSessionTotals>(
-            &sessions.database.client,
-            &sessions.database.config,
-            &SpendLogSessionLookup {
-                session_ids: vec!["agent".into()],
-                api_keys: vec!["key-1".into()],
-                agent_call_types: lookup.agent_call_types,
-                mcp_call_types: lookup.mcp_call_types,
-            },
+async fn session_totals_count_only_the_requests_the_filter_keeps(
+    #[future(awt)] sessions: Sessions,
+) {
+    let mut filter = sessions.filter();
+    filter.filter.has_model = 1;
+    filter.filter.model = "gpt".into();
+    filter.filter.session_id = "chat".into();
+    filter.filter.session_exact = 1;
+    filter.filter.has_api_key = 1;
+    filter.filter.api_key = "key-1".into();
+    let page = sessions
+        .page(SpendLogSessionPage {
+            sessions: filter,
+            limit: 1000,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    assert_eq!(ids(&page), ["req-s1"]);
+    assert_eq!(integer(&page[0]["session_total_count"]), 1);
+    assert_eq!(page[0]["session_total_spend"].as_f64(), Some(1.0));
+    assert_eq!(page[0]["session_models"], json!(["gpt"]));
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn sessions_sorted_by_spend_follow_the_spend_each_row_shows(
+    #[future(awt)] sessions: Sessions,
+) {
+    let mut filter = sessions.filter();
+    filter.filter.sort_by = "spend".into();
+    let page = sessions
+        .page(SpendLogSessionPage {
+            sessions: filter,
+            limit: 1000,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    let shown: Vec<f64> = page
+        .iter()
+        .map(|row| row["session_total_spend"].as_f64().unwrap())
+        .collect();
+    assert_eq!(shown, [3.5, 3.0, 0.5, 0.2, 0.05]);
+    sessions.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn session_models_stop_at_eleven_in_name_order(#[future(awt)] sessions: Sessions) {
+    sessions
+        .insert(
+            (0..13)
+                .map(|index| {
+                    spend_row(
+                        &format!("m{index:02}"),
+                        sessions.start + 9_000 + index,
+                        json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1",
+                            "session_id":"models","status":"success","model":format!("model-{:02}", 12 - index)}),
+                    )
+                })
+                .collect(),
         )
-        .await
-        .unwrap(),
-    );
-    assert_eq!(integer(&totals[0]["session_agent_count"]), 2);
-    assert_eq!(integer(&totals[0]["session_llm_count"]), 1);
-    assert_eq!(integer(&totals[0]["mcp_tool_call_count"]), 0);
+        .await;
+    let page = sessions
+        .page(SpendLogSessionPage {
+            sessions: sessions.filter(),
+            limit: 1,
+            ..SpendLogSessionPage::default()
+        })
+        .await;
+    let expected: Vec<String> = (0..11).map(|index| format!("model-{index:02}")).collect();
+    assert_eq!(page[0]["session_models"], json!(expected));
     sessions.database.close().await;
 }

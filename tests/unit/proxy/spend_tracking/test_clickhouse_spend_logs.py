@@ -121,11 +121,8 @@ class FakeClickHouse:
     lookups: list[Mapping[str, object]] = field(default_factory=list)
     session_rows: Sequence[Mapping[str, object]] = ()
     session_total: object = 0
-    totals: Sequence[Mapping[str, object]] = ()
-    totals_error: Exception | None = None
     session_pages: list[tuple[Mapping[str, object], bool]] = field(default_factory=list)
     session_counts: list[Mapping[str, object]] = field(default_factory=list)
-    total_lookups: list[Mapping[str, object]] = field(default_factory=list)
 
     async def list_spend_log_sessions(
         self, params: Mapping[str, object], *, descending: bool
@@ -140,12 +137,6 @@ class FakeClickHouse:
         if self.error is not None:
             raise self.error
         return [{"total": self.session_total}]
-
-    async def spend_log_session_totals(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
-        self.total_lookups.append(params)
-        if self.totals_error is not None:
-            raise self.totals_error
-        return self.totals
 
     async def list_spend_logs(
         self, params: Mapping[str, object], *, descending: bool
@@ -170,12 +161,7 @@ class FakeClickHouse:
     @property
     def calls(self) -> int:
         return (
-            len(self.pages)
-            + len(self.counts)
-            + len(self.lookups)
-            + len(self.session_pages)
-            + len(self.session_counts)
-            + len(self.total_lookups)
+            len(self.pages) + len(self.counts) + len(self.lookups) + len(self.session_pages) + len(self.session_counts)
         )
 
 
@@ -778,8 +764,6 @@ _SESSION_FILTER: Final[Mapping[str, object]] = {
 }
 _NO_CURSOR: Final[Mapping[str, object]] = {"has_cursor": 0, "cursor_ms": 0, "cursor_session": "", "cursor_api_key": ""}
 _CHAT_TOTALS: Final[Mapping[str, object]] = {
-    "session_id": "chat",
-    "api_key": "key-hash",
     "session_total_count": "4",
     "session_total_spend": 7.5,
     "session_total_duration_ms": "1000",
@@ -795,8 +779,14 @@ _CHAT_TOTALS: Final[Mapping[str, object]] = {
 }
 
 
-def _session_row(request_id: str, session_id: str, last_activity_ms: int = _START_MS) -> Mapping[str, object]:
-    return _clickhouse_row(request_id, session_id=session_id, last_activity_ms=str(last_activity_ms))
+def _session_row(
+    request_id: str, session_id: str, last_activity_ms: int = _START_MS, **totals: object
+) -> Mapping[str, object]:
+    """A row of a page of sessions: ClickHouse totals every session, a request without one included."""
+    return _clickhouse_row(
+        request_id,
+        **{**_CHAT_TOTALS, "session_id": session_id, "last_activity_ms": str(last_activity_ms), **totals},
+    )
 
 
 @pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
@@ -805,7 +795,6 @@ def test_grouped_logs_page_shows_one_row_per_session_with_the_session_totals(
 ) -> None:
     clickhouse.session_rows = [_session_row("req-chat", "chat"), _session_row("req-lone", "")]
     clickhouse.session_total = 2
-    clickhouse.totals = [_CHAT_TOTALS]
     response: Final = _get(client, "/spend/logs/ui", **_WINDOW, group_by_session=True)
     assert response.status_code == 200, response.text
     chat, lone = response.json()["data"]
@@ -827,12 +816,12 @@ def test_grouped_logs_page_shows_one_row_per_session_with_the_session_totals(
         "session_models_truncated": False,
     }
     assert (chat["request_id"], chat["session_id"]) == ("req-chat", "chat")
-    assert lone == {**ui_row(_session_row("req-lone", "")), "session_total_count": 1}
+    assert lone == {**ui_row(_clickhouse_row("req-lone", session_id="")), "session_total_count": 1}
     assert clickhouse.pages == clickhouse.counts == []
 
 
 def test_session_row_carries_every_total_postgres_adds_to_a_session() -> None:
-    row: Final = clickhouse_spend_logs.session_row(_session_row("req-chat", "chat"), _CHAT_TOTALS)
+    row: Final = clickhouse_spend_logs.session_row(_session_row("req-chat", "chat"))
     assert set(row) - set(ui_row(_clickhouse_row())) | {"session_total_count"} == set(
         spend_management_endpoints._SessionSpendStats._fields
     )
@@ -840,7 +829,7 @@ def test_session_row_carries_every_total_postgres_adds_to_a_session() -> None:
 
 def test_session_without_mcp_calls_carries_no_mcp_totals() -> None:
     row: Final = clickhouse_spend_logs.session_row(
-        _session_row("req-chat", "chat"), {**_CHAT_TOTALS, "mcp_tool_call_count": "0", "mcp_tool_call_spend": 0}
+        _session_row("req-chat", "chat", mcp_tool_call_count="0", mcp_tool_call_spend=0)
     )
     assert ("mcp_tool_call_count" in row, "mcp_tool_call_spend" in row, row["session_llm_count"]) == (False, False, 3)
 
@@ -848,20 +837,18 @@ def test_session_without_mcp_calls_carries_no_mcp_totals() -> None:
 @pytest.mark.parametrize(("stored", "truncated"), [(10, False), (11, True)])
 def test_session_models_stop_at_ten_and_say_so(stored: int, truncated: bool) -> None:
     models: Final = [f"model-{index:02}" for index in range(stored)]
-    row: Final = clickhouse_spend_logs.session_row(
-        _session_row("req-chat", "chat"), {**_CHAT_TOTALS, "session_models": models}
-    )
+    row: Final = clickhouse_spend_logs.session_row(_session_row("req-chat", "chat", session_models=models))
     assert (row["session_models"], row["session_models_truncated"]) == (models[:10], truncated)
 
 
 @pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
-def test_grouped_logs_page_reads_sessions_one_past_the_page_and_totals_only_named_pairs(
+def test_grouped_logs_page_reads_sessions_one_past_the_page_in_two_statements(
     client: TestClient, clickhouse: FakeClickHouse
 ) -> None:
     clickhouse.session_rows = [
         _session_row("req-chat", "chat"),
         _session_row("req-lone", ""),
-        _clickhouse_row("req-other", session_id="other", api_key="key-2", last_activity_ms="5"),
+        _session_row("req-other", "other", 5, api_key="key-2", session_total_count="2"),
         _session_row("req-next-page", "next"),
     ]
     clickhouse.session_total = 9
@@ -875,17 +862,10 @@ def test_grouped_logs_page_reads_sessions_one_past_the_page_and_totals_only_name
     assert clickhouse.session_counts == [
         {**_WINDOW_MS, **_SESSION_FILTER, "limit": SPEND_LOGS_PAGINATION_COUNT_CAP + 1}
     ]
-    assert clickhouse.total_lookups == [
-        {
-            "session_ids": ("chat", "other"),
-            "api_keys": ("key-hash", "key-2"),
-            "agent_call_types": _AGENT,
-            "mcp_call_types": _MCP,
-        }
-    ]
+    assert clickhouse.calls == 2
     body: Final = response.json()
     assert [row["request_id"] for row in body["data"]] == ["req-chat", "req-lone", "req-other"]
-    assert [row["session_total_count"] for row in body["data"]] == [1, 1, 1]
+    assert [row["session_total_count"] for row in body["data"]] == [4, 1, 2]
     assert {key: value for key, value in body.items() if key != "data"} == {
         "total": 9,
         "page": 2,
@@ -895,15 +875,6 @@ def test_grouped_logs_page_reads_sessions_one_past_the_page_and_totals_only_name
         "has_more": True,
         "next_session_cursor": "5|key-2|other",
     }
-
-
-@pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
-def test_page_of_sessionless_requests_asks_for_no_totals(client: TestClient, clickhouse: FakeClickHouse) -> None:
-    clickhouse.session_rows = [_session_row("req-lone", "")]
-    clickhouse.session_total = 1
-    body: Final = _get(client, "/spend/logs/ui", **_WINDOW, group_by_session=True).json()
-    assert clickhouse.total_lookups == []
-    assert (body["has_more"], body["next_session_cursor"]) == (False, None)
 
 
 @pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
@@ -1023,16 +994,15 @@ def test_requests_stay_ungrouped_where_postgres_does_not_group_them(
     clickhouse.total = 2
     body: Final = _get(client, path, **{"group_by_session": True, **_WINDOW, **params}).json()
     assert [row["request_id"] for row in body["data"]] == ["req-1", "req-2"]
-    assert (len(clickhouse.pages), clickhouse.session_pages, clickhouse.total_lookups) == (1, [], [])
+    assert (len(clickhouse.pages), clickhouse.session_pages) == (1, [])
     assert set(body) == {"data", "total", "page", "page_size", "total_pages", "total_is_capped"}
 
 
 @pytest.mark.usefixtures("reads_from_clickhouse")
-def test_failed_session_totals_are_a_503_without_a_postgres_read(
+def test_failed_session_read_is_a_503_without_a_postgres_read(
     client: TestClient, clickhouse: FakeClickHouse, postgres: FakePostgres
 ) -> None:
-    clickhouse.session_rows = [_session_row("req-chat", "chat")]
-    clickhouse.totals_error = RuntimeError("query failed with HTTP status 500")
+    clickhouse.error = RuntimeError("query failed with HTTP status 500")
     response: Final = _get(client, "/spend/logs/ui", **_WINDOW, group_by_session=True)
     assert response.status_code == 503
     assert postgres.statements == []

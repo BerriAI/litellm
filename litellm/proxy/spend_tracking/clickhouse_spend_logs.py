@@ -24,7 +24,6 @@ from litellm.rust_bridge.clickhouse import (
     SpendLogLookup,
     SpendLogPage,
     SpendLogSessionCount,
-    SpendLogSessionLookup,
     SpendLogSessionPage,
 )
 
@@ -60,8 +59,6 @@ class SpendLogReader(Protocol):
     ) -> Sequence[Mapping[str, object]]: ...
 
     async def count_spend_log_sessions(self, params: SpendLogSessionCount) -> Sequence[Mapping[str, object]]: ...
-
-    async def spend_log_session_totals(self, params: SpendLogSessionLookup) -> Sequence[Mapping[str, object]]: ...
 
     async def spend_log_payload(self, params: SpendLogLookup) -> Sequence[Mapping[str, object]]: ...
 
@@ -342,49 +339,41 @@ def pages_by_cursor(request: SpendLogListRequest) -> bool:
     return request.sort_by == "startTime" and request.request_id is None
 
 
-def _session_pair(row: Mapping[str, object]) -> tuple[str, str]:
-    return str(row.get("session_id") or ""), str(row.get("api_key") or "")
-
-
-def session_row(row: Mapping[str, object], totals: Mapping[str, object] | None) -> Mapping[str, object]:
-    """The request that represents a session, with what every request of the session adds up to. A request with no
-    session, or whose session has no totals, counts as one."""
-    if totals is None:
+def session_row(row: Mapping[str, object]) -> Mapping[str, object]:
+    """The request that represents a session, with what the session's requests inside the window and the filter
+    add up to. A request with no session counts as one."""
+    if not row.get("session_id"):
         return ui_row(row)
-    names: Final = _NAMES.validate_python(totals.get("session_models") or ())
-    tool_calls: Final = _integer(totals.get("mcp_tool_call_count")) or 0
+    names: Final = _NAMES.validate_python(row.get("session_models") or ())
+    tool_calls: Final = _integer(row.get("mcp_tool_call_count")) or 0
     return {
         **ui_row(row),
-        "session_total_count": _integer(totals.get("session_total_count")) or 0,
-        "session_total_spend": _number(totals.get("session_total_spend")),
-        "session_total_duration_ms": _integer(totals.get("session_total_duration_ms")) or 0,
+        "session_total_count": _integer(row.get("session_total_count")) or 0,
+        "session_total_spend": _number(row.get("session_total_spend")),
+        "session_total_duration_ms": _integer(row.get("session_total_duration_ms")) or 0,
         **(
-            {"mcp_tool_call_count": tool_calls, "mcp_tool_call_spend": _number(totals.get("mcp_tool_call_spend"))}
+            {"mcp_tool_call_count": tool_calls, "mcp_tool_call_spend": _number(row.get("mcp_tool_call_spend"))}
             if tool_calls
             else {}
         ),
-        **{name: _integer(totals.get(name)) or 0 for name in _SESSION_COUNTS},
+        **{name: _integer(row.get(name)) or 0 for name in _SESSION_COUNTS},
         "session_models": list(names[:_SESSION_MODELS_LIMIT]),
         "session_models_truncated": len(names) > _SESSION_MODELS_LIMIT,
     }
 
 
 def session_page_response(
-    request: SpendLogListRequest,
-    rows: Sequence[Mapping[str, object]],
-    counted: int,
-    totals: Sequence[Mapping[str, object]],
+    request: SpendLogListRequest, rows: Sequence[Mapping[str, object]], counted: int
 ) -> Mapping[str, object]:
     """``rows`` is one request per session, read one past the page to tell whether another page follows.
     ``counted`` is the number of matching sessions, counted no further than one past ``request.count_cap``."""
     shown: Final = rows[: request.page_size]
     has_more: Final = len(rows) > request.page_size
     final: Final = shown[-1] if has_more and shown else None
-    totals_by_session: Final = {_session_pair(total): total for total in totals}
     total_is_capped: Final = counted > request.count_cap
     total: Final = min(counted, request.count_cap)
     return {
-        "data": [session_row(row, totals_by_session.get(_session_pair(row))) for row in shown],
+        "data": [session_row(row) for row in shown],
         "total": total,
         "page": request.page,
         "page_size": request.page_size,
@@ -473,11 +462,11 @@ def session_filter(request: SpendLogListRequest, now: datetime) -> SessionFilter
 
 async def _read_sessions(
     request: SpendLogListRequest, storage: SpendLogReader | None, now: datetime | None
-) -> tuple[Sequence[Mapping[str, object]], int, Sequence[Mapping[str, object]]]:
-    """One request per session, read one past the page, how many sessions match, counted no further than one past
-    the request's cap, and the totals of the page's sessions."""
+) -> tuple[Sequence[Mapping[str, object]], int]:
+    """One request per session with the session's totals, read one past the page, and how many sessions match,
+    counted no further than one past the request's cap."""
     if matches_nothing(request):
-        return (), 0, ()
+        return (), 0
     sessions: Final = session_filter(request, now or datetime.now(timezone.utc))
     cursor: Final = session_cursor(request.session_cursor) if pages_by_cursor(request) else None
     last_activity_ms, cursor_api_key, cursor_session = cursor or (0, "", "")
@@ -498,26 +487,13 @@ async def _read_sessions(
             ),
             reader.count_spend_log_sessions(SpendLogSessionCount(**sessions, limit=request.count_cap + 1)),
         )
-        named: Final = tuple(_session_pair(row) for row in rows[: request.page_size] if row.get("session_id"))
-        totals: Final = (
-            await reader.spend_log_session_totals(
-                SpendLogSessionLookup(
-                    session_ids=tuple(session_id for session_id, _ in named),
-                    api_keys=tuple(api_key for _, api_key in named),
-                    agent_call_types=sessions["agent_call_types"],
-                    mcp_call_types=sessions["mcp_call_types"],
-                )
-            )
-            if named
-            else ()
-        )
         counted: Final = _integer(counts[0].get("total")) if counts else 0
     except _STORAGE_ERRORS as error:
         verbose_proxy_logger.exception("Could not read spend log sessions from ClickHouse: %s", error)
         raise _unavailable() from error
     if counted is None:
         raise _unavailable()
-    return rows, counted, totals
+    return rows, counted
 
 
 async def list_spend_logs(
@@ -525,8 +501,8 @@ async def list_spend_logs(
 ) -> Mapping[str, object]:
     """One page of requests, or with ``group_by_session`` one page of sessions, each shown by one request."""
     if request.group_by_session:
-        session_rows, session_count, totals = await _read_sessions(request, storage, now)
-        return session_page_response(request, session_rows, session_count, totals)
+        session_rows, session_count = await _read_sessions(request, storage, now)
+        return session_page_response(request, session_rows, session_count)
     rows, counted = await _read(request, storage, now)
     return page_response(request, rows, counted)
 

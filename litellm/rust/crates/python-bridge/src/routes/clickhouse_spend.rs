@@ -3,9 +3,8 @@ use std::collections::BTreeMap;
 use litellm_http::ClientVariant;
 use litellm_spend_clickhouse::{
     Config, Error, SpendLogCount, SpendLogLookup, SpendLogPage, SpendLogPayload,
-    SpendLogSessionCount, SpendLogSessionLookup, SpendLogSessionPage, SpendLogSessionTotals,
-    SpendLogSessionsCount, SpendLogSessionsNewestFirst, SpendLogSessionsOldestFirst,
-    SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst, read,
+    SpendLogSessionCount, SpendLogSessionPage, SpendLogSessionsCount, SpendLogSessionsNewestFirst,
+    SpendLogSessionsOldestFirst, SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst, read,
 };
 use litellm_storage_clickhouse::Query;
 use pyo3::{
@@ -128,14 +127,6 @@ impl RustClickHouseSpendStorage {
         #[pyo3(from_py_with = litellm_host_python::from_py_argument)] params: SpendLogSessionCount,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.read::<SpendLogSessionsCount>(py, params)
-    }
-
-    fn spend_log_session_totals<'py>(
-        &self,
-        py: Python<'py>,
-        #[pyo3(from_py_with = litellm_host_python::from_py_argument)] params: SpendLogSessionLookup,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        self.read::<SpendLogSessionTotals>(py, params)
     }
 
     fn spend_log_payload<'py>(

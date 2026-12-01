@@ -82,15 +82,6 @@ class SpendLogSessionCount(SessionFilter):
     limit: ReadOnly[int]
 
 
-class SpendLogSessionLookup(TypedDict):
-    """The sessions to total, as pairs: ``session_ids[i]`` under ``api_keys[i]``."""
-
-    session_ids: ReadOnly[Sequence[str]]
-    api_keys: ReadOnly[Sequence[str]]
-    agent_call_types: ReadOnly[Sequence[str]]
-    mcp_call_types: ReadOnly[Sequence[str]]
-
-
 class SpendLogLookup(TypedDict):
     request_id: ReadOnly[str]
     start_ms: ReadOnly[int]
@@ -152,9 +143,6 @@ class ClickHouseSpendStorage:
 
     async def count_spend_log_sessions(self, params: SpendLogSessionCount) -> Sequence[Mapping[str, object]]:
         return _ROWS.validate_json(await self._native.count_spend_log_sessions(params))["data"]
-
-    async def spend_log_session_totals(self, params: SpendLogSessionLookup) -> Sequence[Mapping[str, object]]:
-        return _ROWS.validate_json(await self._native.spend_log_session_totals(params))["data"]
 
     async def spend_log_payload(self, params: SpendLogLookup) -> Sequence[Mapping[str, object]]:
         return _ROWS.validate_json(await self._native.spend_log_payload(params))["data"]

@@ -1,16 +1,16 @@
 //! Bounded reads of `spend_logs` for the proxy Logs page: one page of rows or of sessions, a
-//! capped count of the same filter, the totals of named sessions, and the stored prompt and
-//! response of one request.
+//! capped count of the same filter, and the stored prompt and response of one request.
 //!
 //! Every statement is static. A filter the caller leaves unset is sent with its `has_*` flag at 0,
 //! or as its empty value (`''` or `[]`) where it has no flag, which the shared `WHERE` reads as
 //! "match every row". A flagged filter sent blank matches the rows whose column is empty.
 //!
 //! `spend_logs` is a `ReplacingMergeTree`, so a request its writer retried is stored twice until
-//! the parts merge. Every page, count and total reads `FINAL` to see each request once.
+//! the parts merge. Every page and count reads `FINAL` to see each request once.
 //!
 //! A session is the requests that share a `session_id` and an `api_key`. A request without a
-//! `session_id` is a session of its own.
+//! `session_id` is a session of its own. A page of sessions totals each session over the requests
+//! the window and the filter keep, which are the requests the page is sorted by.
 //!
 //! `used_client_oauth_token` is the one filter that parses `metadata`, so it costs a read of that
 //! column for every row the other filters leave.
@@ -128,15 +128,6 @@ pub struct SpendLogSessionCount {
     pub sessions: SessionFilter,
     /// The count stops here, so a wide window reports no more than this many sessions.
     pub limit: u64,
-}
-
-/// The sessions to total, as pairs: `session_ids[i]` under `api_keys[i]`.
-#[derive(Debug, Default, Deserialize, Serialize)]
-pub struct SpendLogSessionLookup {
-    pub session_ids: Vec<String>,
-    pub api_keys: Vec<String>,
-    pub agent_call_types: Vec<String>,
-    pub mcp_call_types: Vec<String>,
 }
 
 /// One request by `request_id` at any time, or by `litellm_call_id` inside an inclusive window.
@@ -280,13 +271,13 @@ macro_rules! representative_order {
     };
 }
 
-/// Sessions sort by their newest request by default and by their summed spend for `spend`. Every
-/// other sort reads the representative, as `order!` reads a request.
+/// Sessions sort by their newest request by default and by `session_total_spend` for `spend`.
+/// Every other sort reads the representative, as `order!` reads a request.
 macro_rules! session_order {
     ($direction:literal) => {
         concat!(
             " ORDER BY ({sort_by:String} = 'ttft_ms' AND representative.7) ASC, \
-             multiIf({sort_by:String} = 'spend', session_spend, {sort_by:String} = 'model', 0., \
+             multiIf({sort_by:String} = 'spend', session_total_spend, {sort_by:String} = 'model', 0., \
              {sort_by:String} IN ('total_tokens', 'endTime', 'request_duration_ms', 'ttft_ms'), \
              representative.5, toFloat64(last_activity_ms)) ",
             $direction,
@@ -300,7 +291,8 @@ macro_rules! session_order {
     };
 }
 
-/// One row per session the filter leaves requests of, read from the narrow columns alone.
+/// One row per session the filter leaves requests of, with the totals of those requests, read
+/// from the narrow columns alone.
 /// `$after` is the comparison that puts a session after the cursor in `$direction`.
 macro_rules! sessions {
     ($direction:literal, $after:literal) => {
@@ -309,7 +301,21 @@ macro_rules! sessions {
             session_key!(),
             " AS session_key, api_key AS session_api_key, \
              toUnixTimestamp64Milli(max(start_time)) AS last_activity_ms, \
-             sum(ifNull(spend, 0)) AS session_spend, \
+             count() AS session_total_count, \
+             sum(ifNull(spend, 0)) AS session_total_spend, \
+             sum(toUnixTimestamp64Milli(end_time) - toUnixTimestamp64Milli(start_time)) \
+             AS session_total_duration_ms, \
+             countIf(has({mcp_call_types:Array(String)}, call_type)) AS mcp_tool_call_count, \
+             sumIf(ifNull(spend, 0), has({mcp_call_types:Array(String)}, call_type)) \
+             AS mcp_tool_call_spend, \
+             countIf(cache_hit) AS session_cache_hit_count, \
+             countIf(NOT has({mcp_call_types:Array(String)}, call_type) \
+             AND NOT has({agent_call_types:Array(String)}, call_type)) AS session_llm_count, \
+             countIf(has({agent_call_types:Array(String)}, call_type)) AS session_agent_count, \
+             sum(prompt_tokens) AS session_total_prompt_tokens, \
+             sum(completion_tokens) AS session_total_completion_tokens, \
+             sum(total_tokens) AS session_total_tokens, \
+             groupUniqArrayIf(leftUTF8(toString(model), 256), model != '') AS session_model_set, \
              argMin((team_id, start_time, request_id, status, \
              multiIf({sort_by:String} = 'total_tokens', toFloat64(total_tokens), \
              {sort_by:String} = 'endTime', toFloat64(toUnixTimestamp64Milli(end_time)), \
@@ -340,7 +346,12 @@ macro_rules! sessions {
 macro_rules! session_page {
     ($direction:literal, $after:literal) => {
         concat!(
-            "SELECT logs.* EXCEPT (start_time), last_activity_ms FROM (SELECT ",
+            "SELECT logs.* EXCEPT (start_time), last_activity_ms, session_total_count, \
+             session_total_spend, session_total_duration_ms, mcp_tool_call_count, \
+             mcp_tool_call_spend, session_cache_hit_count, session_llm_count, \
+             session_agent_count, session_total_prompt_tokens, \
+             session_total_completion_tokens, session_total_tokens, \
+             arraySlice(arraySort(session_model_set), 1, 11) AS session_models FROM (SELECT ",
             columns!(),
             ", start_time FROM spend_logs FINAL WHERE ",
             scan_window!(),
@@ -440,36 +451,6 @@ impl Query for SpendLogSessionsCount {
          OR if(outcome = '', 'success', outcome) = {session_status:String} \
          LIMIT {limit:UInt64})"
     );
-}
-
-/// Every request of each named session at any time, whatever filter picked the session.
-pub struct SpendLogSessionTotals;
-
-impl Query for SpendLogSessionTotals {
-    type Params = SpendLogSessionLookup;
-    type Row = serde_json::Value;
-
-    const READ_LIMITS: ReadLimits = SESSION_PAGE_LIMITS;
-    const SQL: &'static str = "SELECT session_id, api_key, count() AS session_total_count, \
-         sum(ifNull(spend, 0)) AS session_total_spend, \
-         sum(toUnixTimestamp64Milli(end_time) - toUnixTimestamp64Milli(start_time)) \
-         AS session_total_duration_ms, \
-         countIf(has({mcp_call_types:Array(String)}, call_type)) AS mcp_tool_call_count, \
-         sumIf(ifNull(spend, 0), has({mcp_call_types:Array(String)}, call_type)) \
-         AS mcp_tool_call_spend, \
-         countIf(cache_hit) AS session_cache_hit_count, \
-         countIf(NOT has({mcp_call_types:Array(String)}, call_type) \
-         AND NOT has({agent_call_types:Array(String)}, call_type)) AS session_llm_count, \
-         countIf(has({agent_call_types:Array(String)}, call_type)) AS session_agent_count, \
-         sum(prompt_tokens) AS session_total_prompt_tokens, \
-         sum(completion_tokens) AS session_total_completion_tokens, \
-         sum(total_tokens) AS session_total_tokens, \
-         arraySlice(arraySort(groupUniqArrayIf(leftUTF8(toString(model), 256), model != '')), \
-         1, 11) AS session_models \
-         FROM spend_logs FINAL WHERE session_id != '' AND (session_id, api_key) IN (\
-         SELECT pair.1, pair.2 FROM (SELECT arrayJoin(arrayZip(\
-         {session_ids:Array(String)}, {api_keys:Array(String)})) AS pair)) \
-         GROUP BY session_id, api_key";
 }
 
 pub struct SpendLogPayload;

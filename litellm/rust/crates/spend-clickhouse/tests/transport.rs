@@ -3,10 +3,9 @@ use std::collections::BTreeMap;
 use litellm_http::Client;
 use litellm_spend_clickhouse::{
     Config, Error, SessionFilter, SpendLogCount, SpendLogFilter, SpendLogLookup, SpendLogPage,
-    SpendLogPayload, SpendLogSessionCount, SpendLogSessionLookup, SpendLogSessionPage,
-    SpendLogSessionTotals, SpendLogSessionsCount, SpendLogSessionsNewestFirst,
-    SpendLogSessionsOldestFirst, SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst,
-    ensure_schema, insert_rows, read,
+    SpendLogPayload, SpendLogSessionCount, SpendLogSessionPage, SpendLogSessionsCount,
+    SpendLogSessionsNewestFirst, SpendLogSessionsOldestFirst, SpendLogsCount, SpendLogsNewestFirst,
+    SpendLogsOldestFirst, ensure_schema, insert_rows, read,
 };
 use litellm_storage_clickhouse::Query;
 use rstest::{fixture, rstest};
@@ -401,41 +400,6 @@ async fn session_count_sends_the_same_filter_and_its_cap(filter: SpendLogFilter)
     assert_sessions_travel_as_parameters(&request);
     assert_eq!(sent(&request, "param_limit"), ["10001"]);
     assert!(sent(&request, "param_has_cursor").is_empty());
-}
-
-#[rstest]
-#[tokio::test]
-async fn session_totals_name_their_sessions_by_parameter() {
-    let (server, config) = reading_server(json!({"data": []})).await;
-    read::<SpendLogSessionTotals>(
-        &Client::for_test(),
-        &config,
-        &SpendLogSessionLookup {
-            session_ids: vec![HOSTILE.into(), "chat".into()],
-            api_keys: vec!["key-1".into(), "key-2".into()],
-            agent_call_types: vec!["asend_message".into()],
-            mcp_call_types: vec!["call_mcp_tool".into()],
-        },
-    )
-    .await
-    .unwrap();
-    let request = only_request(&server).await;
-    assert!(
-        !String::from_utf8(request.body.clone())
-            .unwrap()
-            .contains(HOSTILE)
-    );
-    assert_eq!(sent(&request, "readonly"), ["1"]);
-    assert_eq!(sent(&request, "max_result_rows"), ["1001"]);
-    assert_eq!(
-        sent(&request, "param_session_ids"),
-        ["['team\\' OR \\'1\\'=\\'1','chat']"]
-    );
-    assert_eq!(sent(&request, "param_api_keys"), ["['key-1','key-2']"]);
-    assert_eq!(
-        sent(&request, "param_mcp_call_types"),
-        ["['call_mcp_tool']"]
-    );
 }
 
 #[rstest]

@@ -8,9 +8,8 @@ pub use insert::{encode_rows, insert_rows};
 use litellm_storage_clickhouse::{Error as StorageError, Storage};
 pub use read::{
     SessionFilter, SpendLogCount, SpendLogFilter, SpendLogLookup, SpendLogPage, SpendLogPayload,
-    SpendLogSessionCount, SpendLogSessionLookup, SpendLogSessionPage, SpendLogSessionTotals,
-    SpendLogSessionsCount, SpendLogSessionsNewestFirst, SpendLogSessionsOldestFirst,
-    SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst, read,
+    SpendLogSessionCount, SpendLogSessionPage, SpendLogSessionsCount, SpendLogSessionsNewestFirst,
+    SpendLogSessionsOldestFirst, SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst, read,
 };
 pub use schema::ensure_schema;
 

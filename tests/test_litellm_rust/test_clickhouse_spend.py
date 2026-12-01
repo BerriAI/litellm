@@ -293,29 +293,15 @@ async def test_spend_log_session_page_is_a_readonly_parameterized_read(
 
 
 @pytest.mark.asyncio
-async def test_spend_log_session_count_and_totals_return_clickhouse_rows(recording_server: RecordingServer) -> None:
-    recording_server.expected_requests = 2
+async def test_spend_log_session_count_returns_clickhouse_rows(recording_server: RecordingServer) -> None:
     recording_server.enqueue(ResponseSpec(body={"data": [{"total": "3"}]}))
-    recording_server.enqueue(ResponseSpec(body={"data": [{"session_id": "chat", "session_total_count": "4"}]}))
     storage: Final = ClickHouseSpendStorage(SpendStorageConfig(recording_server.base_url, "spend_test"))
     assert await storage.count_spend_log_sessions({**_SESSION_FILTER, "limit": 10_001}) == [{"total": "3"}]
-    assert await storage.spend_log_session_totals(
-        {
-            "session_ids": ("chat", "agent"),
-            "api_keys": ("key-1", "key-2"),
-            "agent_call_types": ("asend_message",),
-            "mcp_call_types": ("call_mcp_tool",),
-        }
-    ) == [{"session_id": "chat", "session_total_count": "4"}]
-    count, totals = (parse_qs(urlsplit(request.path).query) for request in recording_server.requests)
-    assert (count["param_limit"], count["param_session_status"], "param_has_cursor" in count) == (
+    count: Final = _read_query(recording_server)
+    assert (count["param_limit"], count["param_session_status"], "param_has_cursor" in count, count["readonly"]) == (
         ["10001"],
         ["failure"],
         False,
-    )
-    assert (totals["param_session_ids"], totals["param_api_keys"], totals["readonly"]) == (
-        ["['chat','agent']"],
-        ["['key-1','key-2']"],
         ["1"],
     )
 

@@ -44,7 +44,6 @@ _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _JSON: Final = TypeAdapter(list[JsonValue])
 _TIME_COLUMNS: Final = frozenset({"start_time", "end_time", "completion_start_time"})
 _SESSION_COLUMNS: Final = re.compile(r"FROM \(SELECT (.*?), start_time FROM spend_logs", re.DOTALL)
-_QUOTED: Final = re.compile(r"'((?:[^'\\]|\\.)*)'")
 _SELECT_LIST: Final = re.compile(r"^\s*SELECT\s+(.*?)\s+FROM\s", re.IGNORECASE | re.DOTALL)
 _ALIASED: Final = re.compile(r"^(.*)\s+AS\s+`?(\w+)`?$", re.IGNORECASE | re.DOTALL)
 _DAY: Final = datetime(2026, 3, 10, tzinfo=UTC)
@@ -197,19 +196,13 @@ def _session(row: Mapping[str, JsonValue]) -> tuple[str, str]:
     return string_value(row["session_id"]) or string_value(row["request_id"]), string_value(row["api_key"])
 
 
-def _strings(array: str) -> tuple[str, ...]:
-    return tuple(_QUOTED.findall(array))
-
-
 def _number(row: Mapping[str, JsonValue], name: str) -> float:
     value: Final = row[name]
     return float(value) if isinstance(value, (int, float)) else 0.0
 
 
-def _session_totals(session: tuple[str, str], requests: Sequence[Mapping[str, JsonValue]]) -> dict[str, JsonValue]:
+def _session_totals(requests: Sequence[Mapping[str, JsonValue]]) -> dict[str, JsonValue]:
     return {
-        "session_id": session[0],
-        "api_key": session[1],
         "session_total_count": str(len(requests)),
         "session_total_spend": sum(_number(row, "spend") for row in requests),
         "session_total_duration_ms": str(round(sum(_number(row, "end_time") - _started(row) for row in requests))),
@@ -293,8 +286,6 @@ class _FakeClickHouse:
             name.removeprefix("param_"): value for name, value in settings.items() if name.startswith("param_")
         }
         stored: Final = (*(_clickhouse_row(seed) for seed in (*_SEEDS, *_NEXT_DAY_SEEDS)), *tuple(self.inserted))
-        if "session_total_count" in sql:
-            return self._totals(stored, parameters)
         matching: Final = sorted(
             (row for row in stored if _matches(row, parameters)),
             key=lambda row: (_started(row), string_value(row["request_id"])),
@@ -315,7 +306,7 @@ class _FakeClickHouse:
         """``matching`` is in page order, so a session's place is that of its first request, which represents it."""
         representatives: Final = {_session(row): row for row in reversed(matching)}
         ordered: Final = tuple(row for row in matching if representatives[_session(row)] is row)
-        if "count()" in sql:
+        if sql.startswith("SELECT count()"):
             return [{"total": str(len(ordered))}]
         newest_first: Final = " DESC" in sql.upper()
         cursor: Final = (
@@ -338,16 +329,13 @@ class _FakeClickHouse:
         items: Final = _select_items(f"SELECT {columns.group(1)} FROM spend_logs")
         offset: Final = int(parameters["offset"])
         return [
-            {**dict(_cell(item, row) for item in items), "last_activity_ms": str(_started(row))}
+            {
+                **dict(_cell(item, row) for item in items),
+                "last_activity_ms": str(_started(row)),
+                **_session_totals(tuple(member for member in matching if _session(member) == _session(row))),
+            }
             for row in after_cursor[offset : offset + int(parameters["limit"])]
         ]
-
-    def _totals(
-        self, stored: Sequence[Mapping[str, JsonValue]], parameters: Mapping[str, str]
-    ) -> list[dict[str, JsonValue]]:
-        named: Final = zip(_strings(parameters["session_ids"]), _strings(parameters["api_keys"]), strict=True)
-        requests: Final = {session: tuple(row for row in stored if _session(row) == session) for session in named}
-        return [_session_totals(session, found) for session, found in requests.items() if found]
 
     def mark(self) -> int:
         return len(self.queries)
