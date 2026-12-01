@@ -26,10 +26,10 @@ use litellm_domain::router::policy::{
     Endpoint, check_extra_endpoints, validate_deployment_tags, validate_upstream_model,
 };
 use litellm_ports::admin::{
-    DeploymentProbe, ListScope, ModelAdminRepo, ModelPrices, ModelRepoError, ProbeError,
-    ProviderDirectory,
+    DeploymentProbe, ListScope, ModelAdminRepo, ModelInfoSource, ModelPrices, ModelRepoError,
+    ProbeError, ProviderDirectory,
 };
-pub use litellm_ports::admin::{GroupRecord, ProbeSummary, ProviderEntry};
+pub use litellm_ports::admin::{GroupRecord, ModelInfo, ProbeSummary, ProviderEntry};
 use litellm_ports::clock::IdGen;
 pub use litellm_ports::config::DeploymentRow;
 use litellm_ports::license::LicenseRepo;
@@ -226,6 +226,7 @@ pub struct ModelsAdmin<R, TR: TenancyRepo, G: IdGen, L> {
     providers: Arc<dyn ProviderDirectory>,
     prices: Arc<dyn ModelPrices>,
     probe: Arc<dyn DeploymentProbe>,
+    info: Option<Arc<dyn ModelInfoSource>>,
 }
 
 impl<R, TR, G, L> ModelsAdmin<R, TR, G, L>
@@ -252,7 +253,33 @@ where
             providers,
             prices,
             probe,
+            info: None,
         }
+    }
+
+    /// Lets group reads carry the catalog's price and capability fields.
+    pub fn with_info(mut self, info: Arc<dyn ModelInfoSource>) -> Self {
+        self.info = Some(info);
+        self
+    }
+
+    /// The catalog's price and capability fields of an exact group: those of its first deployment
+    /// by id. The caller has read the group; wildcard groups name no single model.
+    pub async fn group_info(&self, group: &GroupRecord) -> Result<Option<ModelInfo>, AdminFailure> {
+        let Some(source) = &self.info else {
+            return Ok(None);
+        };
+        if group.kind != ModelGroupKind::Exact {
+            return Ok(None);
+        }
+        let first = self
+            .repo
+            .deployments(&ListScope::All, Some(group.id), None, 1)
+            .await
+            .map_err(repo_failure)?;
+        Ok(first
+            .first()
+            .and_then(|d| source.info(&d.provider, &d.upstream_model)))
     }
 
     fn audit(&self, actor: &Actor) -> litellm_ports::tenancy::AuditEntry {
@@ -1056,6 +1083,10 @@ pub trait ModelsFlows: Send + Sync + 'static {
         target: ProbeTarget,
     ) -> impl Future<Output = Result<ProbeSummary, AdminFailure>> + Send;
     fn providers(&self) -> Vec<ProviderEntry>;
+    fn group_info(
+        &self,
+        group: &GroupRecord,
+    ) -> impl Future<Output = Result<Option<ModelInfo>, AdminFailure>> + Send;
 }
 
 impl<R, TR, G, L> ModelsFlows for ModelsAdmin<R, TR, G, L>
@@ -1169,6 +1200,10 @@ where
 
     fn providers(&self) -> Vec<ProviderEntry> {
         ModelsAdmin::providers(self)
+    }
+
+    async fn group_info(&self, group: &GroupRecord) -> Result<Option<ModelInfo>, AdminFailure> {
+        ModelsAdmin::group_info(self, group).await
     }
 }
 
