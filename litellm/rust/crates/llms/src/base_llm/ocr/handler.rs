@@ -7,7 +7,7 @@ use litellm_host::interceptors::WireRequest;
 use litellm_http::{
     Client, ClientVariant, HttpClientConfig, HttpClientPool,
     media::{MediaFetcher, UrlPolicy},
-    outbound::{RequestSigner, json, signed},
+    outbound::{RequestSigner, json, sign_request},
     request::header_pairs,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -264,7 +264,7 @@ pub async fn transform_request_body<C: BaseOcrConfig, B: Serialize>(
         Some(request.connection.timeout),
     )?;
     Ok(match signer {
-        Some(signer) => signed(built, signer)?,
+        Some(signer) => sign_request(built, signer)?,
         None => built,
     })
 }

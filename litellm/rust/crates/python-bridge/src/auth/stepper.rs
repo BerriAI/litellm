@@ -18,7 +18,7 @@ struct State<Y, C> {
 /// own, so a single poll always reaches the next question or the end.
 pub(crate) struct Stepper<Y, C>(Mutex<State<Y, C>>);
 
-fn unexpected(kind: &str) -> PyErr {
+fn not_waiting_error(kind: &str) -> PyErr {
     PyRuntimeError::new_err(format!("auth core is not waiting for {kind}"))
 }
 
@@ -68,11 +68,11 @@ impl<Y, C> Stepper<Y, C> {
     ) -> PyResult<()> {
         let mut state = self.state();
         let Some(pending) = state.pending.take() else {
-            return Err(unexpected(kind));
+            return Err(not_waiting_error(kind));
         };
         handler(pending).map_err(|pending| {
             state.pending = Some(pending);
-            unexpected(kind)
+            not_waiting_error(kind)
         })
     }
 }

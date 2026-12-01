@@ -17,7 +17,7 @@ pub(crate) struct Metered {
     pub(crate) served_tier: Option<String>,
 }
 
-/// What a caller of [`metered`] knows besides the usage object
+/// What a caller of [`meter_usage`] knows besides the usage object
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UsageContext {
     /// The request asked for `speed: fast`, which Python falls back to when the usage names no speed
@@ -25,7 +25,7 @@ pub(crate) struct UsageContext {
 }
 
 /// What Python prices outside the Rust token path, so a call whose answer uses it is left `Deferred`. Each variant
-/// names both the answer that leaves a call unpriced ([`metered`]) and the request that can get such an answer
+/// names both the answer that leaves a call unpriced ([`meter_usage`]) and the request that can get such an answer
 /// ([`Unpriced::requested_by`]), so a caller that must know before the call reads the same rule. The route prices every
 /// usage it reads today, so there is none, and a new deferral does not compile until it names its request
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
@@ -39,7 +39,7 @@ impl Unpriced {
 }
 
 /// The first of [`Unpriced`] that `request` can get an answer priced by, before it is sent
-pub fn unpriced(request: &Map<String, Value>) -> Option<Unpriced> {
+pub fn detect_unpriced(request: &Map<String, Value>) -> Option<Unpriced> {
     <Unpriced as strum::VariantArray>::VARIANTS
         .iter()
         .copied()
@@ -59,10 +59,13 @@ pub(crate) fn searches(request: &Map<String, Value>) -> bool {
 }
 
 /// The billed quantities of `usage`, or what in it Python prices outside the Rust token path
-pub(crate) fn metered(usage: &MessagesUsage, context: UsageContext) -> Result<Metered, Unpriced> {
+pub(crate) fn meter_usage(
+    usage: &MessagesUsage,
+    context: UsageContext,
+) -> Result<Metered, Unpriced> {
     let iterations = usage.iterations.as_deref().filter(|its| !its.is_empty());
     let counts = match iterations {
-        Some(iterations) => Counts::summed(iterations),
+        Some(iterations) => Counts::from_iterations(iterations),
         None => Counts::of(usage),
     };
     let reported_thinking = iterations
@@ -129,7 +132,7 @@ impl Counts {
         }
     }
 
-    fn summed(iterations: &[UsageIteration]) -> Self {
+    fn from_iterations(iterations: &[UsageIteration]) -> Self {
         let sum = |count: fn(&UsageIteration) -> Option<u64>| {
             iterations.iter().map(|it| count(it).unwrap_or(0)).sum()
         };
@@ -233,7 +236,7 @@ mod tests {
             "output_tokens": 100,
             "output_tokens_details": reported.map(|tokens| json!({"thinking_tokens": tokens})),
         }));
-        let billed = metered(&read, UsageContext::default()).unwrap().usage;
+        let billed = meter_usage(&read, UsageContext::default()).unwrap().usage;
         assert_eq!(
             (billed.reasoning, billed.output.text),
             (reasoning, 100 - reasoning)
@@ -244,7 +247,7 @@ mod tests {
     fn reported_thinking_beyond_the_output_is_capped_at_the_output() {
         let read =
             usage(json!({"output_tokens": 5, "output_tokens_details": {"thinking_tokens": 9}}));
-        let billed = metered(&read, UsageContext::default()).unwrap().usage;
+        let billed = meter_usage(&read, UsageContext::default()).unwrap().usage;
         assert_eq!((billed.reasoning, billed.output.text), (5, 0));
     }
 
@@ -258,7 +261,7 @@ mod tests {
         #[case] fast: bool,
     ) {
         let read = usage(json!({"input_tokens": 1, "output_tokens": 1, "speed": served}));
-        let billed = metered(&read, UsageContext { requested_fast })
+        let billed = meter_usage(&read, UsageContext { requested_fast })
             .unwrap()
             .usage;
         assert_eq!(billed.speed.is_some(), fast);
@@ -277,7 +280,7 @@ mod tests {
         let read = usage(
             json!({"input_tokens": 1, "output_tokens": 1, "server_tool_use": server_tool_use}),
         );
-        let billed = metered(&read, UsageContext::default()).unwrap().usage;
+        let billed = meter_usage(&read, UsageContext::default()).unwrap().usage;
         assert_eq!(billed.web_search.map(|used| used.requests), expected);
     }
 
@@ -289,7 +292,7 @@ mod tests {
             "cache_creation_input_tokens": 600,
             "cache_creation": {"ephemeral_5m_input_tokens": 300, "ephemeral_1h_input_tokens": 200},
         }));
-        let writes = metered(&read, UsageContext::default())
+        let writes = meter_usage(&read, UsageContext::default())
             .unwrap()
             .usage
             .cache_write;

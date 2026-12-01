@@ -45,8 +45,8 @@ pub use resources::Resources;
 pub use state::AppState;
 pub use stored::{Loaded, StoredConfig};
 
-/// The gateway served through the native host.
-pub type Gateway = litellm_gateway_inference::Gateway<host::NativeHost>;
+/// The gateway served through the Rust host.
+pub type Gateway = litellm_gateway_inference::Gateway<host::RustHost>;
 
 use std::{path::Path, sync::Arc};
 
@@ -176,24 +176,26 @@ pub(crate) async fn inference_over(
             .map(|capacity| {
                 (
                     litellm_callbacks_model_capacity::NAME,
-                    capacity.registered(),
+                    capacity.to_registered(),
                 )
             })
             .chain(s3_log.map(|s3_log| (litellm_callbacks_s3_log::NAME, s3_log)))
             .chain(
                 metrics
-                    .filter(|_| callbacks::registration::PROMETHEUS.named(config) > 0)
-                    .map(|metrics| (prometheus::NAME, metrics.registered(router.clone()))),
+                    .filter(|_| {
+                        callbacks::registration::PROMETHEUS.count_served_spellings(config) > 0
+                    })
+                    .map(|metrics| (prometheus::NAME, metrics.to_registered(router.clone()))),
             )
             .collect(),
     );
     let callbacks = Callbacks::new(
         budget_check
             .iter()
-            .map(BudgetCheck::registered)
+            .map(BudgetCheck::to_registered)
             .chain(configured)
-            .chain([key_limiter.registered()])
-            .chain(spend_log.map(SpendLog::registered))
+            .chain([key_limiter.to_registered()])
+            .chain(spend_log.map(SpendLog::to_registered))
             .collect(),
     )?
     .logging_over(router.clone());
@@ -204,7 +206,7 @@ pub(crate) async fn inference_over(
         router,
         boot::configured(&config.litellm_settings, variables),
         routing,
-        host::NativeHost::new(Arc::new(callbacks), Arc::new(windows)),
+        host::RustHost::new(Arc::new(callbacks), Arc::new(windows)),
     )?
     .with_body_check(litellm_gateway_inference::BodyCheck::new(
         &config.general_settings,
@@ -262,13 +264,13 @@ pub fn router(state: AppState, config: &Config) -> Router {
     )
     .route_layer(axum::middleware::from_fn_with_state(
         state.auth(config),
-        litellm_gateway_auth::authenticate::<host::NativeRows>,
+        litellm_gateway_auth::authenticate::<host::RustRows>,
     ));
-    let inference = middleware::allowlisted(
+    let inference = middleware::add_allowlist_layer(
         inference,
         middleware::request_allowlist::Settings::from_general(&config.general_settings),
     );
-    let metrics = (callbacks::registration::PROMETHEUS.named(config) > 0)
+    let metrics = (callbacks::registration::PROMETHEUS.count_served_spellings(config) > 0)
         .then(|| prometheus::router(state.metrics.clone(), state.auth(config), config));
     let app = middleware::inference(inference).merge(health::router(state));
     match metrics {
@@ -328,7 +330,7 @@ mod tests {
         let hash = Token::new(TOKEN).hash().to_string();
         let caller = Authenticated::from(Caller {
             credential: Credential::Key {
-                key: Key::stored(&hash, Some("spent"))
+                key: Key::from_hash(&hash, Some("spent"))
                     .with_budget(Budget {
                         max: Some(MAX_BUDGET),
                         spend: 0.0,
@@ -357,7 +359,9 @@ mod tests {
         assert_eq!(
             (
                 refused,
-                inference.key_limiter.counted("requests", "api_key", &hash)
+                inference
+                    .key_limiter
+                    .local_counter_value("requests", "api_key", &hash)
             ),
             (
                 Some((

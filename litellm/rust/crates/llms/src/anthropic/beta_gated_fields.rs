@@ -66,11 +66,11 @@ impl GatedField {
         }
     }
 
-    fn gated(self, active: &BetaSet) -> bool {
+    fn is_gated(self, active: &BetaSet) -> bool {
         !self.betas().iter().any(|beta| active.contains(beta))
     }
 
-    fn described(self) -> String {
+    fn description(self) -> String {
         match self.betas() {
             [] => self.name().to_owned(),
             betas => format!(
@@ -144,7 +144,7 @@ fn log_beta_gated_strips(gated: &BTreeSet<GatedField>, model: &str, provider: im
         gated
             .iter()
             .copied()
-            .map(GatedField::described)
+            .map(GatedField::description)
             .collect::<Vec<_>>()
             .join(", ")
     );
@@ -160,9 +160,9 @@ fn stripped_thinking(
         return (thinking, BTreeSet::new());
     };
     let binding_gated =
-        fields.contains_key(BLOCK_BINDING) && GatedField::BlockBinding.gated(active);
+        fields.contains_key(BLOCK_BINDING) && GatedField::BlockBinding.is_gated(active);
     let display_gated = fields.get(DISPLAY).and_then(Value::as_str) == Some(DISPLAY_UPDATES)
-        && GatedField::DisplayUpdates.gated(active);
+        && GatedField::DisplayUpdates.is_gated(active);
     if !binding_gated && !display_gated {
         return (thinking, BTreeSet::new());
     }
@@ -226,11 +226,12 @@ fn stripped_system_messages(
 }
 
 fn strip_system_message(message: Message, active: &BetaSet) -> (Option<Message>, Vec<GatedField>) {
-    let clear_at_gated = message.extra.contains_key(CLEAR_AT) && GatedField::ClearAt.gated(active);
+    let clear_at_gated =
+        message.extra.contains_key(CLEAR_AT) && GatedField::ClearAt.is_gated(active);
     let output_config_gated =
-        message.extra.contains_key(OUTPUT_CONFIG) && GatedField::OutputConfig.gated(active);
-    let tool_changes_gated =
-        message.blocks().iter().any(is_tool_change_block) && GatedField::ToolChanges.gated(active);
+        message.extra.contains_key(OUTPUT_CONFIG) && GatedField::OutputConfig.is_gated(active);
+    let tool_changes_gated = message.blocks().iter().any(is_tool_change_block)
+        && GatedField::ToolChanges.is_gated(active);
     let gated: Vec<GatedField> = [
         (clear_at_gated, GatedField::ClearAt),
         (output_config_gated, GatedField::OutputConfig),
@@ -286,13 +287,13 @@ fn strip_unrecognized_system_message(
     fields: Map<String, Value>,
     active: &BetaSet,
 ) -> (Option<Map<String, Value>>, Vec<GatedField>) {
-    let clear_at_gated = fields.contains_key(CLEAR_AT) && GatedField::ClearAt.gated(active);
+    let clear_at_gated = fields.contains_key(CLEAR_AT) && GatedField::ClearAt.is_gated(active);
     let output_config_gated =
-        fields.contains_key(OUTPUT_CONFIG) && GatedField::OutputConfig.gated(active);
+        fields.contains_key(OUTPUT_CONFIG) && GatedField::OutputConfig.is_gated(active);
     let tool_changes_gated = matches!(
         fields.get(CONTENT),
         Some(Value::Array(blocks)) if blocks.iter().any(is_raw_tool_change_block)
-    ) && GatedField::ToolChanges.gated(active);
+    ) && GatedField::ToolChanges.is_gated(active);
     let gated: Vec<GatedField> = [
         (clear_at_gated, GatedField::ClearAt),
         (output_config_gated, GatedField::OutputConfig),

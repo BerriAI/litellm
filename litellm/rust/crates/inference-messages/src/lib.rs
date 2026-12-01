@@ -47,7 +47,7 @@ pub use types::{
     MessagesBody, MessagesCall, MessagesCallResponse, MessagesSettings, MessagesShaping,
     VertexShaping, litellm_params, messages_body,
 };
-pub use usage::{Unpriced, unpriced};
+pub use usage::{Unpriced, detect_unpriced};
 pub use workload_identity::WorkloadIdentity;
 
 #[derive(Clone)]
@@ -196,7 +196,9 @@ impl MessagesRoute {
                 None => call,
                 Some(hooks) => {
                     let ResolvedProvider { config, model, .. } = Self::provider(&call)?;
-                    if let Some(output) = handler::cached(self, config, &model, &context).await? {
+                    if let Some(output) =
+                        handler::lookup_cached_response(self, config, &model, &context).await?
+                    {
                         return Ok(output);
                     }
                     hooks.run(call).await?
@@ -207,9 +209,10 @@ impl MessagesRoute {
                 model,
                 provider,
             } = Self::provider(&call)?;
-            litellm_inference::diagnostic::provider(&model, provider);
+            litellm_inference::diagnostic::record_provider(&model, provider);
             if self.pre_request_hooks.is_none()
-                && let Some(output) = handler::cached(self, config, &model, &context).await?
+                && let Some(output) =
+                    handler::lookup_cached_response(self, config, &model, &context).await?
             {
                 return Ok(output);
             }
@@ -223,9 +226,15 @@ impl MessagesRoute {
                     .await;
             }
             if let Some(mock) = call.shaping.settings.mock_response {
-                return Ok(
-                    handler::mocked(self, config, model, &context, mock, requested_stream).await,
-                );
+                return Ok(handler::respond_with_mock(
+                    self,
+                    config,
+                    model,
+                    &context,
+                    mock,
+                    requested_stream,
+                )
+                .await);
             }
             if let Some(host_responder) = self
                 .host_responder
@@ -286,7 +295,7 @@ pub fn serves(model: &str, custom_llm_provider: Option<&str>) -> bool {
 /// Whether `pricing` holds a price for `request` sent to `model` named and identified as the route names and
 /// identifies it when it prices the answer. A call it holds none for is left `Deferred`. A request offering web search
 /// needs a search price too, since a row without one leaves a call that searched `Deferred`
-pub fn priced(
+pub fn has_price(
     pricing: &dyn Pricing,
     model: &str,
     custom_llm_provider: Option<&str>,
@@ -377,7 +386,7 @@ mod tests {
         let pricing = PricesOnly("anthropic", "claude-opus-5-5");
 
         assert_eq!(
-            super::priced(
+            super::has_price(
                 &pricing,
                 model,
                 custom_llm_provider,
@@ -413,7 +422,7 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(
-            super::priced(
+            super::has_price(
                 &PricesNoSearch,
                 "anthropic/claude-haiku-4-5",
                 None,

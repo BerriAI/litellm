@@ -20,7 +20,7 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.store_settings import RedisStoreSettings
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.router import Router
-from litellm.rust_bridge._native import NativeRedisClient, NativeSpendCounters
+from litellm.rust_bridge._rust import RedisClient, SpendCounters
 
 
 def native_budgets_enabled(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
@@ -35,11 +35,11 @@ def install_native_owner(store: SpendCounterStore) -> None:
     assert store is proxy_server.spend_counter_store, "the engine reserves on the proxy's installed store"
 
 
-def refused_redis_client() -> NativeRedisClient:
+def refused_redis_client() -> RedisClient:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port: Final[int] = probe.getsockname()[1]
-    client: Final = NativeRedisClient.connect(
+    client: Final = RedisClient.connect(
         RedisStoreSettings(
             redis_kwargs={"host": "127.0.0.1", "port": port}, namespace=None, default_ttl=60, breaker=None
         )
@@ -223,7 +223,7 @@ def resp_store(redis: RespRedis, default_ttl: float = 60) -> Iterator[SpendCount
     )
     port: Final[int] = server.sockets[0].getsockname()[1]
     try:
-        client: Final = NativeRedisClient.connect(
+        client: Final = RedisClient.connect(
             RedisStoreSettings(
                 redis_kwargs={"host": "127.0.0.1", "port": port},
                 namespace=None,
@@ -232,7 +232,7 @@ def resp_store(redis: RespRedis, default_ttl: float = 60) -> Iterator[SpendCount
             )
         )
         assert client is not None
-        yield SpendCounterStore(NativeSpendCounters(client))
+        yield SpendCounterStore(SpendCounters(client))
     finally:
         asyncio.run_coroutine_threadsafe(_stop_serving(server), loop).result(timeout=5)
         loop.call_soon_threadsafe(loop.stop)

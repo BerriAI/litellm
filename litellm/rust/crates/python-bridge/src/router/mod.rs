@@ -24,6 +24,7 @@ use litellm_router_core::{
     registry::{DeploymentFilter, ResolveKind, ResolveScope},
     strategy::routing_context,
 };
+use litellm_router_types::RoutingStrategy;
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
@@ -128,7 +129,7 @@ impl From<&Error> for ErrorKind {
 
 fn config_error_to_pyerr(error: config::Error) -> PyErr {
     let message = Report::new(&error).to_string();
-    if error.declined() {
+    if error.is_declined() {
         RustBridgeDeclined::new_err(message)
     } else {
         PyValueError::new_err(message)
@@ -798,7 +799,7 @@ impl RouterCoreHandle {
         let registry = self.router.registry();
         registry
             .host_indexes()
-            .named(name)
+            .name_entry(name)
             .map(|held| to_py(py, held).map(|value| value.into_bound(py)))
             .transpose()
     }
@@ -970,10 +971,14 @@ impl RouterCoreHandle {
             .map_or((ResolveKind::Group, model.to_owned()), |resolution| {
                 (resolution.kind, resolution.group)
             });
+        let routing_strategy = routing_strategy.map(|raw| {
+            raw.parse()
+                .unwrap_or_else(|_| RoutingStrategy::Other(raw.to_owned()))
+        });
         let (strategy, scope) = routing_context(
             &registry,
             &settings.routing_strategy,
-            routing_strategy,
+            routing_strategy.as_ref(),
             &kind,
             &group,
         );
@@ -2030,7 +2035,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let locals = PyDict::new(py);
-            locals.set_item("native", crate::native_module(py)).unwrap();
+            locals.set_item("rust", crate::rust_module(py)).unwrap();
             locals.set_item("config", CONFIG).unwrap();
             locals.set_item("pair", PAIR).unwrap();
             py.run(
@@ -2085,7 +2090,7 @@ def drive(call, outcome):
         step = call.next(answer_cache(step))
     return step
 
-handle = native.RouterCoreHandle(config, {"num_retries": 1})
+handle = rust.RouterCoreHandle(config, {"num_retries": 1})
 picked = drive(handle.select("primary", {}), None)
 assert (picked["kind"], picked["deployment_id"], picked["model_group"]) == ("done", "a1", "primary"), picked
 assert [step["op"] for step in asked] == ["cooldowns"]
@@ -2100,7 +2105,7 @@ steps.append(drive(call, None))
 steps.append(drive(call, {"ok": True, "total_tokens": 5}))
 kinds = [step["kind"] for step in steps]
 
-cooled = native.RouterCoreHandle(pair, {"num_retries": 0})
+cooled = rust.RouterCoreHandle(pair, {"num_retries": 0})
 call = cooled.start("acompletion", {"model": "primary"})
 attempt = drive(call, None)
 tried = attempt["deployment_id"]
@@ -2153,7 +2158,7 @@ assert drive(call, [None])["kind"] == "done"
     ) {
         Python::initialize();
         Python::attach(|py| {
-            let error = crate::native_module(py)
+            let error = crate::rust_module(py)
                 .getattr("RouterCoreHandle")
                 .and_then(|handle| handle.call1((config, "{}")))
                 .unwrap_err();

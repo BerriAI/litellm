@@ -42,7 +42,7 @@ use crate::{
 pub type RouteChunks = ObservedStream<litellm_host_http::Error<InferenceError>>;
 
 /// The host the routes are served through. It answers router-core's hostcalls and the callback
-/// hooks for one call, and the gateway crate attaches the native one.
+/// hooks for one call, and the gateway crate attaches the Rust one.
 pub trait Host: Send + Sync + Sized + 'static {
     type RouterHost<'a, A: RouteAttempt + 'a>: RouterHost<Response = Attempted<A::Output>, Failure = Error>
     where
@@ -67,7 +67,7 @@ pub trait Host: Send + Sync + Sized + 'static {
 
     /// The stored credentials a request body names, read through the host's auth store, which
     /// the request body check reads before it decides.
-    fn credentials(
+    fn find_credentials(
         &self,
         names: &BTreeSet<String>,
     ) -> impl Future<Output = Result<Credentials, litellm_gateway_auth_core::Error>> + Send;
@@ -109,7 +109,7 @@ pub trait RouteAttempt: Send + Sync {
     /// The stream of an outcome and the reader of its format: its outcome is reported to the
     /// router as it is read, and another attempt may answer in its place while it has sent no
     /// content. `None` for a complete answer.
-    fn held(output: &mut Self::Output) -> Option<&mut RouteChunks> {
+    fn stream_chunks(output: &mut Self::Output) -> Option<&mut RouteChunks> {
         let _ = output;
         None
     }
@@ -148,7 +148,7 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
 ) -> Result<Served<Attempted<A::Output>>, AttemptFailure<Error>> {
     let (output, recorded) = record::attempt(&attempt.deployment, route.run(attempt)).await;
     let mut output = output.map_err(|error| attempt_failure(attempt, error))?;
-    let Some(chunks) = A::held(&mut output) else {
+    let Some(chunks) = A::stream_chunks(&mut output) else {
         let total_tokens = A::counts(&output).map_or(0, Counts::total);
         return Ok(Served::new((output, recorded), total_tokens));
     };
@@ -169,7 +169,7 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
 }
 
 /// Whether the request's name resolves to a deployment for its caller, default targets included.
-fn known<H: Host>(gateway: &Gateway<H>, request: &RouterRequest) -> bool {
+fn is_known_model<H: Host>(gateway: &Gateway<H>, request: &RouterRequest) -> bool {
     let settings = gateway.router.settings();
     let routable = resolve::routable(
         &gateway.router.registry(),
@@ -247,7 +247,7 @@ pub(crate) fn route_failure(
         None if route.is_missing_credential() => {
             Some(AttemptError::new(FailureKind::Authentication, Some(401)))
         }
-        None if route.declined().is_some() => None,
+        None if route.as_declined().is_some() => None,
         None if route.is_request() => Some(AttemptError::new(FailureKind::BadRequest, Some(400))),
         None => Some(no_response_error),
     }
@@ -284,7 +284,7 @@ pub fn allows<H: Host>(
     target: &str,
 ) -> bool {
     let request = caller_request(identity, gateway.host.allowed_models(identity), target);
-    !known(gateway, &request) || authorize(gateway, identity, &request).is_ok()
+    !is_known_model(gateway, &request) || authorize(gateway, identity, &request).is_ok()
 }
 
 /// A request for `model` by `identity`: an admin by the role the auth core gives it, never by
@@ -319,7 +319,7 @@ pub(crate) async fn call<H: Host, A: RouteAttempt>(
     route: &A,
 ) -> Result<RouterResponse<Attempted<A::Output>>, Ended> {
     let request = caller_request(identity, gateway.host.allowed_models(identity), model);
-    if !known(gateway, &request) {
+    if !is_known_model(gateway, &request) {
         return Err(Error::UnknownModel {
             route: path,
             model: model.to_owned(),
@@ -364,7 +364,9 @@ async fn routed_or_ended<H: Host, O>(
             ..
         } => no_deployments(gateway, model).await.into(),
         CallError { error, .. } => {
-            let refused_on = error.refused().map(|refused| refused.deployment_id.clone());
+            let refused_on = error
+                .as_refused()
+                .map(|refused| refused.deployment_id.clone());
             Ended {
                 routing: refused_on.as_deref().map(Routing::failed_on),
                 raised_on: refused_on,
@@ -402,13 +404,13 @@ where
 {
     let mut routed = routed;
     loop {
-        if A::held(&mut routed.output.response.0).is_none()
+        if A::stream_chunks(&mut routed.output.response.0).is_none()
             || !router.may_take_over(request, &routed.origin)
         {
             return Ok(routed);
         }
         let (alive, held) = HeldStream::of(&routed);
-        let Some(chunks) = A::held(&mut routed.output.response.0) else {
+        let Some(chunks) = A::stream_chunks(&mut routed.output.response.0) else {
             return Ok(routed);
         };
         let read = chunks.read();
@@ -436,17 +438,17 @@ where
         };
         let take_over = router.take_over_stream(request, &routed.origin, &failure(&failed.cause));
         if take_over.is_none() && matches!(failed.cause, Cause::ErrorEvent { .. }) {
-            *chunks = ObservedStream::new(failed.replayed(), read);
+            *chunks = ObservedStream::new(failed.into_replay(), read);
             return Ok(routed);
         }
         // Python closes the attempt a take-over supersedes before the take-over runs.
-        let own = ended_on(failed.closed());
+        let own = ended_on(failed.into_cause());
         let closed = routed.output.response.1.clone();
         record::write(|entries| {
             entries.served_message = None;
             entries.failed_attempts.push(closed);
         });
-        let routing = Some(Routing::served(&routed));
+        let routing = Some(Routing::from_routed(&routed));
         let taken = match take_over {
             Some(take_over) => take_over.run(host, op.clone()).await,
             None => Err(NoResponse { raised: None }),
@@ -533,7 +535,7 @@ pub(crate) fn attempt_body(body: &Map<String, Value>, attempt: &Attempt) -> Map<
 }
 
 /// Whether the client asked for a stream.
-pub(crate) fn streamed(body: &Map<String, Value>) -> bool {
+pub(crate) fn is_stream_requested(body: &Map<String, Value>) -> bool {
     body.get("stream").and_then(Value::as_bool) == Some(true)
 }
 
@@ -761,7 +763,7 @@ mod tests {
             None
         }
 
-        fn held(outcome: &mut RouteChunks) -> Option<&mut RouteChunks> {
+        fn stream_chunks(outcome: &mut RouteChunks) -> Option<&mut RouteChunks> {
             Some(outcome)
         }
     }
@@ -999,9 +1001,9 @@ mod tests {
                 .call(&host, Op::ANTHROPIC_MESSAGES, request)
                 .await
                 .unwrap();
-            let routing = Routing::served(&routed);
+            let routing = Routing::from_routed(&routed);
             let ((), served) = routed.output.response;
-            crate::record::write(|state| state.routed(routing, None, served));
+            crate::record::write(|state| state.record_routing(routing, None, served));
             crate::record::read(|state| {
                 let url = |attempt: &crate::record::AttemptRecord| attempt.url.clone();
                 (

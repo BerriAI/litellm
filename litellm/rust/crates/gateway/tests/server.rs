@@ -24,7 +24,7 @@ use wiremock::{
 struct LogSink(mpsc::Sender<Value>);
 
 impl Sink for LogSink {
-    fn enabled(&self, _: &Metadata<'_>) -> bool {
+    fn is_enabled(&self, _: &Metadata<'_>) -> bool {
         true
     }
 
@@ -718,10 +718,10 @@ async fn a_deployment_the_gateway_cannot_reach_cools_down_and_its_group_keeps_se
     );
 }
 
-/// router-core checks no setting when it builds, so a strategy the native host does not pick by
+/// router-core checks no setting when it builds, so a strategy the Rust host does not pick by
 /// fails each call that reaches it, where the provider is never asked.
 #[tokio::test]
-async fn a_strategy_the_native_host_does_not_pick_by_fails_the_call() {
+async fn a_strategy_the_rust_host_does_not_pick_by_fails_the_call() {
     let provider = MockServer::start().await;
     let config = Config::from_yaml(&format!(
         "model_list:\n  - model_name: public-model\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\nrouter_settings:\n  routing_strategy: usage-based-routing-v2\ngeneral_settings:\n  master_key: gateway-key\n",
@@ -1464,7 +1464,7 @@ async fn forwards_a_param_the_catalog_says_the_model_supports(
 ) {
     let catalog = Catalog::parse(BUNDLED_REGISTRY).unwrap().value;
     let (model, _) = catalog
-        .served()
+        .served_entries()
         .find(|(name, fields)| {
             !name.contains('/')
                 && fields.get("litellm_provider").and_then(Value::as_str) == Some("anthropic")
@@ -1669,7 +1669,7 @@ async fn a_virtual_key_with_a_model_list_reaches_only_the_models_it_lists(
     assert_eq!(response.status().as_u16(), status);
 }
 
-/// A native answer for `group`, whose deployment `claude-a` carries `limits`, while Python has
+/// A Rust answer for `group`, whose deployment `claude-a` carries `limits`, while Python has
 /// already counted 100 tokens and 5 requests against it this minute and the next, in the
 /// coordination Redis under the router core's `global_router:` counters. Returns the response and
 /// each counter's two minutes as Redis then holds them.
@@ -1749,7 +1749,7 @@ const GROUP_LIMIT_HEADERS: [&str; 4] = [
 #[case::requests_only("      rpm: 10\n", vec![("x-ratelimit-remaining-requests", "4"), ("x-ratelimit-limit-requests", "10")])]
 #[case::unlimited("", vec![])]
 #[tokio::test]
-async fn a_native_answer_tells_its_model_groups_remaining_usage_counted_with_python(
+async fn a_rust_answer_tells_its_model_groups_remaining_usage_counted_with_python(
     #[case] limits: &str,
     #[case] headers: Vec<(&str, &str)>,
 ) {

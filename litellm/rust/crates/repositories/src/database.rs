@@ -77,12 +77,12 @@ impl Database {
         &self,
         steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
-        let mut session = self.session(Side::Writer).await?;
+        let mut session = self.open_session(Side::Writer).await?;
         in_transaction(&mut session.connection, session.named, steps).await
     }
 
     /// A connection from `side` for the queries of one operation.
-    pub(crate) async fn session(&self, side: Side) -> Result<Session, litellm_db::Error> {
+    pub(crate) async fn open_session(&self, side: Side) -> Result<Session, litellm_db::Error> {
         let connection = match side {
             Side::Read => self.pools.read().await?,
             Side::Writer => self.pools.writer_only().await?,
@@ -144,7 +144,7 @@ impl Connections for &Database {
         side: Side,
         step: impl for<'e> AsyncFnOnce(Statements<&'e mut PgConnection>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
-        let mut session = self.session(side).await?;
+        let mut session = self.open_session(side).await?;
         step(session.executor()).await
     }
 }

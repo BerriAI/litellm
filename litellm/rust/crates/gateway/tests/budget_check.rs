@@ -1,10 +1,10 @@
-//! A key's own budget, served natively while `general_settings.disable_budget_reservation` is on:
+//! A key's own budget, served in Rust while `general_settings.disable_budget_reservation` is on:
 //! `admit` admits the key, and the read-time check refuses a call over its budget with Python's
 //! budget error before anything reaches the provider. A served call charges the key the cost its
 //! route settled, thinking and web search included, so the key's own calls spend it past its budget,
 //! and so does a streamed call its client drops or its provider cuts short, as Python charges it. A
 //! call to a model the route cannot price goes to Python, which prices it. A key without a budget is
-//! served such a call natively.
+//! served such a call in Rust.
 
 mod keys;
 
@@ -30,11 +30,11 @@ const UNKNOWN: &str = "anthropic/claude-unlisted-9";
 /// (checked 2026-11-28), so the route prices a call to it only while the call searches nothing.
 const NO_SEARCH_PRICE: &str = "anthropic/claude-haiku-4-5-20251001";
 
-/// Who answered a request: Python, over the reason `admit` gave, or the native app.
+/// Who answered a request: Python, over the reason `admit` gave, or the Rust app.
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Python(String),
-    Native(u16, String),
+    Rust(u16, String),
 }
 
 fn text() -> Value {
@@ -125,7 +125,7 @@ impl Gateway {
                     .unwrap();
                 let status = response.status().as_u16();
                 let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                Outcome::Native(status, String::from_utf8(body.to_vec()).unwrap())
+                Outcome::Rust(status, String::from_utf8(body.to_vec()).unwrap())
             }
         }
     }
@@ -165,9 +165,9 @@ async fn outcome_with(
     (outcome, gateway.close().await)
 }
 
-/// The status and `litellm_error_type` of a native answer, or `None` for an answer from Python.
+/// The status and `litellm_error_type` of a Rust answer, or `None` for an answer from Python.
 fn refusal(outcome: &Outcome) -> Option<(u16, Option<String>)> {
-    let Outcome::Native(status, body) = outcome else {
+    let Outcome::Rust(status, body) = outcome else {
         return None;
     };
     let error_type = serde_json::from_str::<Value>(body).ok().and_then(|body| {
@@ -195,14 +195,14 @@ fn over_budget(spend: &str) -> String {
     "12.5"
 )]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_key_at_or_over_its_budget_is_refused_natively_with_pythons_error(
+async fn a_key_at_or_over_its_budget_is_refused_in_rust_with_pythons_error(
     #[case] columns: Value,
     #[case] model: &str,
     #[case] spend: &str,
 ) {
     assert_eq!(
         outcome_of(columns, model, true).await,
-        (Outcome::Native(422, over_budget(spend)), 0)
+        (Outcome::Rust(422, over_budget(spend)), 0)
     );
 }
 
@@ -233,7 +233,7 @@ fn thinking() -> Value {
 #[case::with_a_max_budget_on_a_model_without_a_search_price(json!({"max_budget": 10.0, "spend": 9.5}), NO_SEARCH_PRICE, json!({}))]
 #[case::without_a_budget_asking_a_model_without_a_search_price_for_web_search(json!({}), NO_SEARCH_PRICE, web_search())]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_key_under_its_budget_is_served_natively(
+async fn a_key_under_its_budget_is_served_in_rust(
     #[case] columns: Value,
     #[case] model: &str,
     #[case] extra: Value,
@@ -241,13 +241,13 @@ async fn a_key_under_its_budget_is_served_natively(
     let (outcome, sent) = outcome_with(columns, model, true, extra).await;
 
     assert_eq!(
-        (matches!(outcome, Outcome::Native(200, _)), sent),
+        (matches!(outcome, Outcome::Rust(200, _)), sent),
         (true, 1),
         "{outcome:?}"
     );
 }
 
-/// A budgeted key's call to a model the native route does not price would charge it nothing, so it
+/// A budgeted key's call to a model the Rust route does not price would charge it nothing, so it
 /// goes to Python before anything reaches the provider, whether or not the key is over its budget.
 /// So does a call offering web search to a model whose row has no search price.
 #[rstest]
@@ -293,7 +293,7 @@ async fn with_the_reservation_on_a_key_with_a_budget_goes_to_python(#[case] colu
 async fn served_until_refused(gateway: &Gateway, extra: &Value) -> (usize, Option<Outcome>) {
     for served in 0..100 {
         let outcome = gateway.send_with(extra.clone()).await;
-        if !matches!(outcome, Outcome::Native(200, _)) {
+        if !matches!(outcome, Outcome::Rust(200, _)) {
             return (served, Some(outcome));
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -304,7 +304,7 @@ async fn served_until_refused(gateway: &Gateway, extra: &Value) -> (usize, Optio
 /// A key's own calls spend it past its budget: the spend log charges what each served call cost,
 /// and a later call reads that charge and is refused before it reaches the provider.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_key_under_its_budget_is_refused_once_its_native_calls_spend_past_it() {
+async fn a_key_under_its_budget_is_refused_once_its_rust_calls_spend_past_it() {
     let gateway = Gateway::start(
         json!({"max_budget": 0.000001, "spend": 0.0}),
         PRICED,
@@ -667,7 +667,7 @@ async fn a_streamed_call_cut_short_charges_the_key_what_python_charges(
 
 /// What one whole answer of [`PRICED`] costs, at the bundled cost map's rates.
 fn whole_response_cost() -> f64 {
-    let cost_map = litellm_model_catalog::CostMap::bundled();
+    let cost_map = litellm_model_catalog::CostMap::from_bundled();
     let row = cost_map.catalog().get("claude-haiku-5-5").unwrap();
     let rate = |key: &str| row[key].as_f64().unwrap();
     INPUT_TOKENS as f64 * rate("input_cost_per_token")
@@ -727,9 +727,9 @@ async fn a_streamed_call_dropped_before_it_was_read_or_after_its_failure_charges
     assert_eq!(charged(streamed, reading).await, Probed::Served);
 }
 
-/// The spend a native refusal says the key holds.
+/// The spend a Rust refusal says the key holds.
 fn current_cost(outcome: &Outcome) -> Option<f64> {
-    let Outcome::Native(_, body) = outcome else {
+    let Outcome::Rust(_, body) = outcome else {
         return None;
     };
     current_cost_in(body)
@@ -748,7 +748,7 @@ fn current_cost_in(body: &str) -> Option<f64> {
         .ok()
 }
 
-/// A budgeted key's call with thinking or web search stays native: each one reaches the provider
+/// A budgeted key's call with thinking or web search stays in Rust: each one reaches the provider
 /// once and charges the key what Python charges for the same answer, so the key's own calls spend
 /// it past its budget and the next one is refused before it reaches the provider. `cost` is what
 /// Python's `litellm.completion_cost(completion_response=<the answer>, model="claude-haiku-5-5",

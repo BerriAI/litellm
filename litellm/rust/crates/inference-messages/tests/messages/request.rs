@@ -955,7 +955,7 @@ async fn unsupported_params_are_dropped_under_drop_params_and_rejected_without_i
 struct Warnings(Arc<Mutex<Vec<String>>>);
 
 impl litellm_tracing::Sink for Warnings {
-    fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+    fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
         *metadata.level() == litellm_tracing::Level::WARN
     }
 
@@ -1394,11 +1394,8 @@ async fn run_with_google_token(call: MessagesCall) -> Result<MessagesOutput, Err
         },
     );
     let host = LocalMessagesHost::new(call);
-    litellm_host_native::in_process::run_hosted(
-        route.machine(host.request()?, None),
-        host.runtime(),
-    )
-    .await
+    litellm_host_rust::in_process::run_hosted(route.machine(host.request()?, None), host.runtime())
+        .await
 }
 
 #[rstest]

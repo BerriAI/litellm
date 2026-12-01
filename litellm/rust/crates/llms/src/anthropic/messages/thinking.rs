@@ -191,7 +191,11 @@ fn fit_budget_to_python_number(
 }
 
 fn known_thinking(request: &MessagesRequest) -> Option<&ThinkingConfig> {
-    request.params.thinking.as_ref().and_then(Recognized::known)
+    request
+        .params
+        .thinking
+        .as_ref()
+        .and_then(Recognized::as_known)
 }
 
 fn known_effort(request: &MessagesRequest) -> Option<&Recognized<EffortLevel>> {
@@ -199,7 +203,7 @@ fn known_effort(request: &MessagesRequest) -> Option<&Recognized<EffortLevel>> {
         .params
         .output_config
         .as_ref()
-        .and_then(Recognized::known)
+        .and_then(Recognized::as_known)
         .and_then(|config| config.effort.as_ref())
         .filter(|effort| !matches!(effort, Recognized::Unrecognized(Value::Null)))
 }

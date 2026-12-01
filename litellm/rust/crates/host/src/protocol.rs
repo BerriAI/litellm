@@ -37,7 +37,7 @@ impl UnobservedTail {
         self.0.store(true, Ordering::Release);
     }
 
-    pub fn begun(&self) -> bool {
+    pub fn has_begun(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
 }

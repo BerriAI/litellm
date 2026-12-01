@@ -233,7 +233,7 @@ pub(super) fn health_check_document() -> OcrDocument {
     }
 }
 
-pub(super) async fn environment(
+pub(super) async fn resolve_environment(
     auth: &litellm_auth_aws::AwsAuthService,
     request: &PreparedOcrRequest,
     operation: TextractOperation,

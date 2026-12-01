@@ -105,13 +105,13 @@ pub(super) struct NativeOutputFallback {
 
 impl NativeOutputFallback {
     pub(super) fn body(&self, config: &dyn BaseMessagesConfig) -> Result<Value, Error> {
-        let transformed = self
-            .transform
-            .transformed(config, self.input.clone(), &self.context)?;
+        let transformed =
+            self.transform
+                .transform_request(config, self.input.clone(), &self.context)?;
         let body = self
             .transform
             .sent_to(config, transformed, &self.headers, &self.url)?;
-        Ok(finalized(config, body, self.headers.clone(), &self.context)?.wire_body)
+        Ok(finalize_request(config, body, self.headers.clone(), &self.context)?.wire_body)
     }
 }
 
@@ -123,7 +123,7 @@ struct BodyTransform {
 }
 
 impl BodyTransform {
-    fn transformed(
+    fn transform_request(
         self,
         config: &dyn BaseMessagesConfig,
         request: MessagesRequest,
@@ -248,7 +248,7 @@ pub(super) async fn provider_call(
     let fallback = config
         .native_output_fallback(&trimmed, &transform_context)
         .map(|fallback_context| (trimmed.clone(), fallback_context));
-    let transformed = transform.transformed(
+    let transformed = transform.transform_request(
         config,
         config.without_rejected_params(trimmed, &connection_params)?,
         &transform_context,
@@ -278,7 +278,7 @@ pub(super) async fn provider_call(
         transform,
     });
 
-    let finalized = finalized(config, body, headers, &transform_context)?;
+    let finalized = finalize_request(config, body, headers, &transform_context)?;
 
     let request_context = RequestContext {
         model: config.logged_model(&finalized.body.model),
@@ -676,7 +676,7 @@ fn with_requested_output_format(
     }
 }
 
-fn finalized(
+fn finalize_request(
     config: &dyn BaseMessagesConfig,
     body: MessagesRequest,
     headers: Headers,

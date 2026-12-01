@@ -10,7 +10,7 @@ from litellm.caching.redis_batch import Batch, active_request_redis_batches
 from litellm.redis.stores._route import route
 from litellm.redis.stores.auth_cache.handle import AuthCacheHandle, TeamRoster
 from litellm.redis.stores.auth_cache.types import AUTH_CACHE_TARGET, AuthCacheSettings, WriteBack
-from litellm.rust_bridge._native import AuthObject, LocalSizes, NativeAuthCache, NativeRequestRedis
+from litellm.rust_bridge._rust import AuthCache, AuthObject, LocalSizes, RequestRedis
 
 if TYPE_CHECKING:
     from litellm.redis.stores.connection import RedisStores
@@ -24,7 +24,7 @@ __all__ = [
 ]
 
 
-def _built_request() -> NativeRequestRedis | None:
+def _built_request() -> RequestRedis | None:
     """The current request's native batches when a store op already built them; none built means none of its reads
     found a key absent yet."""
     request: Final = active_request_redis_batches()
@@ -58,10 +58,10 @@ class AuthCacheStore:
         return self._handle.has_redis
 
     @property
-    def native(self) -> NativeAuthCache:
+    def native(self) -> AuthCache:
         """The native store behind this one, which the native invalidation channel applies evictions to. Raises for
         any other handle, such as a test double, since evictions would never reach it."""
-        if not isinstance(self._handle, NativeAuthCache):
+        if not isinstance(self._handle, AuthCache):
             raise TypeError(f"the auth cache is backed by {type(self._handle).__name__}, not the native store")
         return self._handle
 

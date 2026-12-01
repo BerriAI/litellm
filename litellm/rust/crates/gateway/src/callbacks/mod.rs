@@ -1,4 +1,4 @@
-//! The callbacks the gateway runs itself around an inference call, the native counterpart of
+//! The callbacks the gateway runs itself around an inference call, the Rust counterpart of
 //! the proxy's `custom_logger_v2` dispatcher. [`Callbacks`] holds them in the order Python runs
 //! them, and the [`Call`] of one request runs each hook the route tells it over them in that
 //! order, reading and patching the call's record (`litellm_gateway_inference::record`) by contract field
@@ -46,7 +46,7 @@ use self::{
     hosted::HostCallHandler,
     payloads::{Logged, LoggingPayloads},
 };
-use crate::host::NativeRows;
+use crate::host::RustRows;
 
 /// A hook the gateway runs for a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, VariantArray)]
@@ -116,7 +116,7 @@ enum Cause {
     NoRecord,
 }
 
-type FromCaller = Box<dyn Fn(&Authenticated<NativeRows>) -> RequestState + Send + Sync>;
+type FromCaller = Box<dyn Fn(&Authenticated<RustRows>) -> RequestState + Send + Sync>;
 
 /// One callback of the stage and how its state for a request is made.
 pub struct Registered {
@@ -131,7 +131,7 @@ pub struct Registered {
 }
 
 impl Registered {
-    pub fn hosted(callback: Arc<dyn ErasedCallback>, host: Arc<dyn HostCallHandler>) -> Self {
+    pub fn with_host(callback: Arc<dyn ErasedCallback>, host: Arc<dyn HostCallHandler>) -> Self {
         Self {
             callback,
             from_caller: None,
@@ -141,7 +141,7 @@ impl Registered {
     }
 
     /// The callback of a sink the [`FlushSupervisor`] flushes.
-    pub fn batched(held: Arc<Held>) -> Self {
+    pub fn for_sink(held: Arc<Held>) -> Self {
         Self {
             _held: Some(held.clone()),
             ..Self::from(held.callback())
@@ -151,7 +151,7 @@ impl Registered {
     /// `callback`, with its state for each request made from that request's caller.
     pub fn for_caller<C: Callback>(
         callback: Arc<C>,
-        state: impl Fn(&Authenticated<NativeRows>) -> C::State + Send + Sync + 'static,
+        state: impl Fn(&Authenticated<RustRows>) -> C::State + Send + Sync + 'static,
     ) -> Self {
         Self {
             callback,
@@ -222,9 +222,9 @@ impl Callbacks {
         }
     }
 
-    pub(crate) fn begin(self: &Arc<Self>, identity: &Authenticated<NativeRows>) -> Call {
+    pub(crate) fn begin(self: &Arc<Self>, identity: &Authenticated<RustRows>) -> Call {
         Call {
-            charged: fields::charged(identity),
+            charged: fields::to_charged(identity),
             states: self
                 .callbacks
                 .iter()
@@ -390,11 +390,11 @@ impl CallHooks for Call {
         let _ = self.run(Point::ResponseHeaders).await;
     }
 
-    async fn succeeded(&self) {
+    async fn log_success(&self) {
         let _ = self.run(Point::AttemptEnded).await;
     }
 
-    async fn failed(&self) {
+    async fn log_failure(&self) {
         record::write(|entries| {
             if entries.charged == Charged::default() {
                 entries.charged = self.charged.clone();
@@ -446,7 +446,7 @@ mod tests {
     ) -> Arc<Scripted> {
         Arc::new(Scripted {
             manifest: Manifest {
-                selection: Selection::named(name),
+                selection: Selection::with_name(name),
                 subscriptions: hooks.to_vec(),
                 has_request_state: true,
             },
@@ -586,7 +586,7 @@ mod tests {
         let admitted = in_call(async {
             let admitted = call.pre_call(body()).await;
             record::write(|entries| entries.serve(served()));
-            call.succeeded().await;
+            call.log_success().await;
             admitted
         })
         .await;
@@ -661,7 +661,7 @@ mod tests {
         ])
         .await;
 
-        in_call(call.failed()).await;
+        in_call(call.log_failure()).await;
 
         assert_eq!(
             log.lock().clone(),
@@ -686,8 +686,8 @@ mod tests {
             .unwrap(),
         );
         let caller = crate::test_support::master();
-        in_call(callbacks.begin(&caller).failed()).await;
-        in_call(callbacks.begin(&caller).failed()).await;
+        in_call(callbacks.begin(&caller).log_failure()).await;
+        in_call(callbacks.begin(&caller).log_failure()).await;
 
         assert_eq!(
             log.lock().clone(),
@@ -711,7 +711,7 @@ mod tests {
         let caller = crate::test_support::master();
         let started_at = 7;
 
-        in_call(callbacks.begin(&caller).failed()).await;
+        in_call(callbacks.begin(&caller).log_failure()).await;
 
         assert_eq!(
             log.lock().clone(),
@@ -729,7 +729,7 @@ mod tests {
     fn rendering(name: &str, log: &Log) -> Arc<Rendering> {
         Arc::new(Rendering {
             manifest: Manifest {
-                selection: Selection::named(name),
+                selection: Selection::with_name(name),
                 subscriptions: vec![Subscription {
                     reads: FROM_THE_PAYLOAD,
                     ..Subscription::on(Hook::AttemptEnded)
@@ -793,7 +793,7 @@ mod tests {
                     None,
                 );
             });
-            call.failed().await;
+            call.log_failure().await;
         })
         .await;
 
@@ -810,7 +810,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 documents[0]["status"].clone(),
                 documents[0] == documents[1],
-                callbacks.payloads.host().held(),
+                callbacks.payloads.host().held_count(),
             ),
             (vec!["call-1", "call-1"], json!("failure"), true, 0)
         );
@@ -822,7 +822,7 @@ mod tests {
         let log = Log::default();
         let reading = Arc::new(Rendering {
             manifest: Manifest {
-                selection: Selection::named("early"),
+                selection: Selection::with_name("early"),
                 subscriptions: vec![Subscription {
                     reads: FieldSet::of(&[Field::StandardLoggingPayloadRef, Field::LogId]),
                     ..Subscription::on(Hook::PreCall)

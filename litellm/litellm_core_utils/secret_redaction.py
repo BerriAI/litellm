@@ -12,7 +12,7 @@ from functools import lru_cache
 from typing import Final
 
 from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH
-from litellm.rust_bridge import _native, diagnostics
+from litellm.rust_bridge import _rust, diagnostics
 
 REDACTED: Final = "REDACTED"
 _MINIMUM_TOKEN_LENGTH: Final = min(MINIMUM_CUSTOM_KEY_LENGTH, len("xoxb-") + 10)
@@ -155,10 +155,10 @@ def _python_redact_tokens(value: str, replacement: str = REDACTED) -> str:
 
 
 @lru_cache(maxsize=1)
-def _token_redactor() -> _native.NativeTokenRedactor:
+def _token_redactor() -> _rust.TokenRedactor:
     characters: Final = "".join(map(chr, range(128, sys.maxunicode + 1)))
     word_ranges: Final = tuple((match.start() + 128, match.end() + 127) for match in re.finditer(r"\w+", characters))
-    return _native.NativeTokenRedactor(MINIMUM_CUSTOM_KEY_LENGTH, word_ranges)
+    return _rust.TokenRedactor(MINIMUM_CUSTOM_KEY_LENGTH, word_ranges)
 
 
 def redact_tokens(value: str, replacement: str = REDACTED) -> str:
