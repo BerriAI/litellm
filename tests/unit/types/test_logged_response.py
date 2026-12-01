@@ -56,6 +56,8 @@ SHAPES: list[tuple[object, type]] = [
         LoggedEmbeddingResponse,
     ),
     ({"data": [{"embedding": [0.1]}, "x"]}, LoggedOtherResponse),
+    ({"data": [{"embedding": [], "index": 0}]}, LoggedEmbeddingResponse),
+    ({"data": [{"embedding": None, "index": 0}]}, LoggedOtherResponse),
     ({"id": "r", "results": [{"index": 1, "relevance_score": 0.9, "document": {"text": "t"}}]}, LoggedRerankResponse),
     ({"results": [{"index": 1}]}, LoggedOtherResponse),
     ({"choices": "not a list", "id": "x"}, LoggedOtherResponse),

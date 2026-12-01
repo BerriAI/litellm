@@ -205,19 +205,22 @@ def _embedding(raw: Mapping[str, object]) -> LoggedEmbeddingResponse | None:
     if rows is None:
         return None
     lifted_rows: Final = tuple(_lifted(row, _EMBEDDING_ROW_KEYS) for row in rows)
-    if any("embedding" not in lifted for lifted in lifted_rows):
+    vectors: Final = tuple(
+        vector if isinstance(vector := row_lifted.get("embedding"), str) else as_object_list(vector)
+        for row_lifted in lifted_rows
+    )
+    if any(vector is None for vector in vectors):
         return None
     lifted: Final = _lifted(raw, _EMBEDDING_KEYS)
     return LoggedEmbeddingResponse(
         data=tuple(
             LoggedEmbedding(
-                embedding=vector
-                if isinstance(vector := row_lifted["embedding"], str)
-                else as_object_list(vector) or (),
+                embedding=vector,
                 index=_int_or_none(row_lifted.get("index")),
                 extra=_without(row, row_lifted),
             )
-            for row, row_lifted in zip(rows, lifted_rows, strict=True)
+            for row, row_lifted, vector in zip(rows, lifted_rows, vectors, strict=True)
+            if vector is not None
         ),
         model=_str_or_none(lifted.get("model")),
         usage=as_str_mapping(lifted.get("usage")),
