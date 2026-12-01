@@ -531,6 +531,8 @@ pub(crate) async fn build(
     .merge(budget_routes)
     .merge(key_view_routes)
     .merge(team_routes)
+    .merge(crate::pricing_wiring::routes(&parts, &admin_auth, &public_edge, &gate))
+    .merge(crate::passthrough_wiring::routes(&parts, &admin_auth, &public_edge, &gate))
     .merge(ui_config_routes);
     Ok(Identity {
         api,
@@ -557,6 +559,11 @@ impl Identity {
     /// The public and management routes; mounted on the roles that serve them (§4.1).
     pub(crate) fn surfaces(&self) -> Router {
         self.surfaces.clone()
+    }
+
+    /// The license handle, for the groups other phases mount.
+    pub(crate) fn license(&self) -> LicenseHandle {
+        self.license.clone()
     }
 
     /// The authentication of the management routes, for the groups other phases mount.
