@@ -17724,7 +17724,7 @@
         },
         "duration": {
           "label": "Expires after",
-          "description": "Optional, for example 30d or 12h. Leave empty for keys that do not expire."
+          "description": "Optional, for example 30d or 12h. Leave empty to use the proxy's default expiry, or no expiry if none is set."
         },
         "maxBudget": {
           "label": "Max budget (USD)",

@@ -1162,6 +1162,19 @@ describe("TeamInfoView", () => {
       expect(screen.queryByRole("button", { name: "Create keys for members" })).not.toBeInTheDocument();
     });
 
+    it("offers bulk key creation to a team admin the server reports, even when the page did not pass the team in", async () => {
+      const user = userEvent.setup({ delay: null });
+      authState.userRole = "Internal User";
+      vi.mocked(networking.teamInfoCall).mockResolvedValue(
+        createMockTeamData({ caller_edit_access: { kind: "team_admin_disabled" } }),
+      );
+
+      renderWithProviders(<TeamInfoView {...defaultProps} is_team_admin={false} is_proxy_admin={false} />);
+      await user.click(await screen.findByRole("tab", { name: "Members" }));
+
+      expect(await screen.findByRole("button", { name: "Create keys for members" })).toBeInTheDocument();
+    });
+
     it("invalidates the member budget query after a successful member update", async () => {
       const user = userEvent.setup({ delay: null });
       const teamData = createMockTeamData();
