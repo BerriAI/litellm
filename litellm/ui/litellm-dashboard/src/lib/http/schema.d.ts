@@ -18834,6 +18834,55 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/team/key/bulk_generate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk Generate Team Keys
+         * @description Create one key for each member of a team, each owned by that member.
+         *
+         *     Pass `team_id` plus either `user_ids` or `all_members_without_key=True`. `key_fields` is applied to every key, and
+         *     `key_alias_template` names them, e.g. `"eng-{user_id}"`. Every member goes through the same checks as
+         *     `/key/generate`, and one member failing does not stop the others.
+         *
+         *     `all_members_without_key=True` leaves out `default_user_id`, the member the master key adds when it creates a
+         *     team, and reports a member who has an email but no `user_id` as failed. A member who already owns a key in the
+         *     team that is neither blocked nor expired is skipped, so the call can be repeated once the previous call has
+         *     finished. Two calls that overlap can each create a key for the same member. A blocked or expired key
+         *     of that member gives up its alias when the new key needs it. At most 500 members are handled per call. With
+         *     `all_members_without_key=True` on a larger team, `members_remaining` says how many are left, and calling again
+         *     continues with them.
+         *
+         *     With `send_invite_email=True` each member is emailed their own key, and `email_status` reports the outcome per
+         *     member. The key is created and returned even when the email cannot be sent.
+         *
+         *     Callable by proxy admins, or by team admins when a proxy admin has added `create_member_keys` to
+         *     `team_admin_editable_team_fields`.
+         *
+         *     Example:
+         *     ```bash
+         *     curl --location 'http://0.0.0.0:4000/team/key/bulk_generate'     --header "Authorization: Bearer $LITELLM_MASTER_KEY"     --header 'Content-Type: application/json'     --data '{
+         *         "team_id": "my-team",
+         *         "all_members_without_key": true,
+         *         "key_fields": {"duration": "90d", "rpm_limit": 100},
+         *         "key_alias_template": "my-team-{user_id}",
+         *         "send_invite_email": true
+         *     }'
+         *     ```
+         */
+        post: operations["bulk_generate_team_keys_team_key_bulk_generate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/team/key/bulk_update": {
         parameters: {
             query?: never;
@@ -19419,6 +19468,30 @@ export interface paths {
         patch: operations["patch_team_team__team_id__patch"];
         trace?: never;
     };
+    "/team/{team_id}/ai_tool_budgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Team Ai Tool Budgets
+         * @description List a team's shared AI tool limits and tracked spend.
+         */
+        get: operations["list_team_ai_tool_budgets_team__team_id__ai_tool_budgets_get"];
+        /**
+         * Update Team Ai Tool Budget
+         * @description Set a team's shared limit for one AI tool, or remove it with null.
+         */
+        put: operations["update_team_ai_tool_budget_team__team_id__ai_tool_budgets_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/team/{team_id}/callback": {
         parameters: {
             query?: never;
@@ -19579,6 +19652,30 @@ export interface paths {
          *     ```
          */
         post: operations["disable_team_logging_team__team_id__disable_logging_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/team/{team_id}/member/{user_id}/ai_tool_budgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Team Member Ai Tool Budgets
+         * @description List a team member's AI tool limits and tracked spend.
+         */
+        get: operations["list_team_member_ai_tool_budgets_team__team_id__member__user_id__ai_tool_budgets_get"];
+        /**
+         * Update Team Member Ai Tool Budget
+         * @description Set a member's limit for one AI tool, or remove that limit with null.
+         */
+        put: operations["update_team_member_ai_tool_budget_team__team_id__member__user_id__ai_tool_budgets_put"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -27279,6 +27376,34 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AIToolBudget */
+        AIToolBudget: {
+            /** Budget Duration */
+            budget_duration?: ("1d" | "7d" | "30d") | null;
+            /** Budget Reset At */
+            budget_reset_at?: string | null;
+            /** Default Member Max Budget */
+            default_member_max_budget?: number | null;
+            /** Limit Source */
+            limit_source?: ("team_default" | "override") | null;
+            /** Max Budget */
+            max_budget: number | null;
+            /** Spend */
+            spend: number;
+            /** Tool Id */
+            tool_id: string;
+        };
+        /** AIToolBudgetUpdate */
+        AIToolBudgetUpdate: {
+            /** Budget Duration */
+            budget_duration?: ("1d" | "7d" | "30d") | null;
+            /** Default Member Max Budget */
+            default_member_max_budget?: number | null;
+            /** Max Budget */
+            max_budget: number | null;
+            /** Tool Id */
+            tool_id: string;
+        };
         /**
          * APIKeySecurityScheme
          * @description Defines a security scheme using an API key.
@@ -31037,6 +31162,95 @@ export interface components {
         BulkDeleteUsersResponse: {
             /** Data */
             data: components["schemas"]["UserDeleteResult"][];
+        };
+        /**
+         * BulkGenerateTeamKeyFields
+         * @description Settings every key created by /team/key/bulk_generate shares; `extra="forbid"` keeps scope and ownership fields out.
+         */
+        BulkGenerateTeamKeyFields: {
+            /** Budget Duration */
+            budget_duration?: string | null;
+            /** Duration */
+            duration?: string | null;
+            /** Max Budget */
+            max_budget?: number | null;
+            /** Max Parallel Requests */
+            max_parallel_requests?: number | null;
+            /** Metadata */
+            metadata?: {
+                [key: string]: unknown;
+            } | null;
+            /** Models */
+            models?: string[] | null;
+            /** Rpm Limit */
+            rpm_limit?: number | null;
+            /** Tags */
+            tags?: string[] | null;
+            /** Tpm Limit */
+            tpm_limit?: number | null;
+        };
+        /**
+         * BulkGenerateTeamKeysRequest
+         * @description Create one key per team member; provide either `user_ids` or `all_members_without_key=True`.
+         */
+        BulkGenerateTeamKeysRequest: {
+            /**
+             * All Members Without Key
+             * @default false
+             */
+            all_members_without_key: boolean;
+            /**
+             * Key Alias Template
+             * @description Alias given to each key. Must contain `{user_id}`, and may contain `{team_id}`.
+             */
+            key_alias_template?: string | null;
+            key_fields?: components["schemas"]["BulkGenerateTeamKeyFields"];
+            /**
+             * Send Invite Email
+             * @default false
+             */
+            send_invite_email: boolean;
+            /** Team Id */
+            team_id: string;
+            /** User Ids */
+            user_ids?: string[] | null;
+        };
+        /** BulkGenerateTeamKeysResponse */
+        BulkGenerateTeamKeysResponse: {
+            /** Created Keys */
+            created_keys: components["schemas"]["BulkGeneratedTeamKey"][];
+            /** Failed Members */
+            failed_members: components["schemas"]["FailedTeamKeyMember"][];
+            /**
+             * Members Remaining
+             * @description Members without a key that this call left for the next one because of the batch limit.
+             * @default 0
+             */
+            members_remaining: number;
+            /** Skipped Members */
+            skipped_members: components["schemas"]["SkippedTeamKeyMember"][];
+            /** Total Requested */
+            total_requested: number;
+        };
+        /** BulkGeneratedTeamKey */
+        BulkGeneratedTeamKey: {
+            /** Email Not Sent Reason */
+            email_not_sent_reason?: string | null;
+            /**
+             * Email Status
+             * @enum {string}
+             */
+            email_status: "sent" | "not_sent" | "not_requested";
+            /** Expires */
+            expires?: string | null;
+            /** Key */
+            key: string;
+            /** Key Alias */
+            key_alias?: string | null;
+            /** Token Id */
+            token_id?: string | null;
+            /** User Id */
+            user_id: string;
         };
         /**
          * BulkNewUserItem
@@ -35983,6 +36197,15 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
+        /** FailedTeamKeyMember */
+        FailedTeamKeyMember: {
+            /** Failed Reason */
+            failed_reason: string;
+            /** User Email */
+            user_email?: string | null;
+            /** User Id */
+            user_id: string | null;
+        };
         /**
          * FallbackCreateRequest
          * @description Request model for creating/updating fallbacks
@@ -37499,7 +37722,7 @@ export interface components {
          * @description Enum for key management routes
          * @enum {string}
          */
-        KeyManagementRoutes: "/key/generate" | "/key/update" | "/key/delete" | "/key/regenerate" | "/key/service-account/generate" | "/key/{key_id}/regenerate" | "/key/block" | "/key/unblock" | "/key/bulk_update" | "/team/key/bulk_update" | "/key/{key_id}/reset_spend" | "/key/access_group_assignment" | "/auto_router/manage" | "/key/info" | "/key/health" | "/key/list" | "/key/aliases" | "/team/daily/activity" | "/team/daily/activity/aggregated" | "/spend/logs" | "/spend/logs/v2";
+        KeyManagementRoutes: "/key/generate" | "/key/update" | "/key/delete" | "/key/regenerate" | "/key/service-account/generate" | "/key/{key_id}/regenerate" | "/key/block" | "/key/unblock" | "/key/bulk_update" | "/team/key/bulk_update" | "/team/key/bulk_generate" | "/key/{key_id}/reset_spend" | "/key/access_group_assignment" | "/auto_router/manage" | "/key/info" | "/key/health" | "/key/list" | "/key/aliases" | "/team/daily/activity" | "/team/daily/activity/aggregated" | "/team/daily/activity/aggregated/keys" | "/team/daily/activity/aggregated/search" | "/team/daily/activity/aggregated/model_top_keys" | "/team/daily/activity/export" | "/spend/logs" | "/spend/logs/v2";
         /**
          * KeyManagementSystem
          * @enum {string}
@@ -51075,6 +51298,13 @@ export interface components {
              * @default false
              */
             use_llm: boolean;
+        };
+        /** SkippedTeamKeyMember */
+        SkippedTeamKeyMember: {
+            /** Reason */
+            reason: string;
+            /** User Id */
+            user_id: string;
         };
         /** Span */
         Span: {
@@ -84473,6 +84703,42 @@ export interface operations {
             };
         };
     };
+    bulk_generate_team_keys_team_key_bulk_generate_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability */
+                "litellm-changed-by"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkGenerateTeamKeysRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkGenerateTeamKeysResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     bulk_update_team_keys_team_key_bulk_update_post: {
         parameters: {
             query?: never;
@@ -85039,6 +85305,72 @@ export interface operations {
             };
         };
     };
+    list_team_ai_tool_budgets_team__team_id__ai_tool_budgets_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AIToolBudget"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_team_ai_tool_budget_team__team_id__ai_tool_budgets_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AIToolBudgetUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AIToolBudget"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_team_callbacks_team__team_id__callback_get: {
         parameters: {
             query?: never;
@@ -85164,6 +85496,74 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_team_member_ai_tool_budgets_team__team_id__member__user_id__ai_tool_budgets_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AIToolBudget"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_team_member_ai_tool_budget_team__team_id__member__user_id__ai_tool_budgets_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AIToolBudgetUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AIToolBudget"][];
                 };
             };
             /** @description Validation Error */

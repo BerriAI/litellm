@@ -196,6 +196,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     sanitize_for_log,
 )
 from litellm.proxy.request_auth_context import REQUEST_AUTH
+from litellm.proxy.spend_tracking.ai_tool_budget import AIToolBudgetStore
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_committed_budget_spend,
     carry_team_and_user_budget_state,
@@ -226,7 +227,7 @@ from litellm.router_api import (
     references_provider_scoped_resource,
     request_fallback_chain,
 )
-from litellm.rust_bridge._native import RustAuth, RustDenial, RustIdentity, RustPlan
+from litellm.rust_bridge._rust import RustAuth, RustDenial, RustIdentity, RustPlan
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.semantic_cache import semantic_cache_params
 from litellm.types.services import ServiceTypes
@@ -235,7 +236,7 @@ if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
     from litellm.proxy.auth.host.python import PythonAuthHost
-    from litellm.rust_bridge._native import RustAuthOutcome, RustAuthSettings
+    from litellm.rust_bridge._rust import RustAuthOutcome, RustAuthSettings
 
 try:
     from litellm_enterprise.proxy.auth.user_api_key_auth import (
@@ -2279,7 +2280,7 @@ async def user_api_key_auth_builder(
                 outcome: Final = await _core_outcome(
                     plan, auth_request, api_key, settings, rust_host, request, pass_through_endpoints
                 )
-        if outcome.denied:
+        if outcome.is_denied:
             denied_key = outcome.denied_key  # rebind-ok: see above
             auth_denial.raise_denial(outcome)
         authenticated: Final = await auth_identity.project(outcome, rust_host)
@@ -3074,6 +3075,16 @@ async def run_centralized_common_checks(
                 project_object if isinstance(project_object, LiteLLM_ProjectTableCachedObj) else None
             )
             if not route_skips_budget_checks(route=route):
+                if prisma_client is not None and RouteChecks.runs_inference_checks(route):
+                    tool_headers: Final = cast(  # cast-ok: the header helper returns an unparameterized dict
+                        Mapping[str, object], safe_get_request_headers(request)
+                    )
+                    user_agent: Final = tool_headers.get("user-agent")
+                    await AIToolBudgetStore(prisma_client).check(
+                        user_api_key_auth_obj.team_id,
+                        user_api_key_auth_obj.user_id,
+                        user_agent if isinstance(user_agent, str) else None,
+                    )
                 await _check_team_member_model_budget_with_fallback(
                     valid_token=user_api_key_auth_obj,
                     model_max_budget_limiter=model_max_budget_limiter,

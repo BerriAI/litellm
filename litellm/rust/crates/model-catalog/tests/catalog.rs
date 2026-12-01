@@ -35,7 +35,7 @@ fn utf16(text: &[u8], mark: [u8; 2], bytes: fn(u16) -> [u8; 2]) -> Vec<u8> {
 
 fn written(catalog: &Catalog) -> String {
     let document: Map<String, Value> = catalog
-        .written()
+        .entries_as_written()
         .map(|(key, value)| {
             let value = match value {
                 Written::Entry(fields) => serde_json::to_value(fields).unwrap(),
@@ -120,7 +120,7 @@ fn sections_aliases_and_raw_fields_are_read_in_their_document_views(fixture_cata
     assert_eq!(fixture_catalog.model_count(), 1);
     assert_eq!(
         fixture_catalog
-            .served()
+            .served_entries()
             .map(|(key, _)| key)
             .collect::<Vec<_>>(),
         ["Alpha", "short"]
@@ -309,7 +309,7 @@ fn bundled_per_row_errors_match_document_errors() {
     let parsed = Catalog::parse(BUNDLED_REGISTRY).unwrap();
     let row_errors: Vec<_> = parsed
         .value
-        .written()
+        .entries_as_written()
         .flat_map(|(key, written)| match written {
             Written::Entry(fields) => Catalog::row_errors(key, fields),
             Written::Section(_) => Vec::new(),
@@ -452,7 +452,10 @@ fn an_alias_of_row_is_served_as_its_target_and_written_as_itself() {
     );
     assert_eq!(catalog.model_count(), 2);
     assert_eq!(
-        catalog.served().map(|(key, _)| key).collect::<Vec<_>>(),
+        catalog
+            .served_entries()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>(),
         ["Real", "After", "real-latest"]
     );
     assert_eq!(
@@ -534,15 +537,15 @@ fn bundled_model_count_matches_the_parsed_registry() {
 #[rstest]
 fn the_bundled_catalog_serves_the_registry_like_a_full_parse() {
     let full = Catalog::parse(BUNDLED_REGISTRY).unwrap().value;
-    let bundled = Catalog::bundled().unwrap().value;
+    let bundled = Catalog::parse_bundled().unwrap().value;
 
     assert_eq!(bundled.aliases(), full.aliases());
-    assert!(bundled.served().eq(full.served()));
+    assert!(bundled.served_entries().eq(full.served_entries()));
     assert!(
         bundled
-            .written()
+            .entries_as_written()
             .map(|(key, _)| key)
-            .eq(full.written().map(|(key, _)| key))
+            .eq(full.entries_as_written().map(|(key, _)| key))
     );
     assert_eq!(
         bundled.fallback_rules().map(<[_]>::len),

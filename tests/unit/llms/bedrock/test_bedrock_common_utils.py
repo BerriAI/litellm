@@ -2756,8 +2756,9 @@ def test_bedrock_strict_tools_fallback_drops_only_strict_and_keeps_everything_el
         {"maxTokens": 16},
         {"tools": [{"type": "function", "function": {"name": "plain", "parameters": {}}}]},
         {"tools": [{"toolSpec": {"name": "spec", "inputSchema": {"json": {}}}}]},
+        {"maxTokens": 16, "extra_body": {"tools": None}},
     ],
-    ids=["no_tools", "no_strict_tool", "no_strict_tool_spec"],
+    ids=["no_tools", "no_strict_tool", "no_strict_tool_spec", "null_extra_body_tools"],
 )
 def test_bedrock_strict_tools_fallback_is_none_without_a_strict_tool(optional_params: dict[str, object]) -> None:
     assert bedrock_strict_tools_fallback("us.anthropic.claude-sonnet-4-6", optional_params, {}) is None
