@@ -3212,15 +3212,7 @@ async def _repair_stale_spend_counter(counter_key: str, db_spend: float) -> None
     in-memory copy is guarded by a read-compare-write with no await in between,
     so it is atomic within the worker.
     """
-    cached: Final = spend_counter_cache.in_memory_cache.get_cache(key=counter_key)
-    needs_update = True
-    if cached is not None:
-        try:
-            needs_update = float(cached) < db_spend
-        except (TypeError, ValueError):
-            needs_update = True
-    if needs_update:
-        spend_counter_cache.in_memory_cache.set_cache(key=counter_key, value=db_spend)
+    _raise_in_memory_spend_counter(counter_key, db_spend)
     if spend_counter_cache.redis_cache is not None:
         forget_spend_counter(counter_key)
         try:
@@ -3234,6 +3226,18 @@ async def _repair_stale_spend_counter(counter_key: str, db_spend: float) -> None
             return
         if repaired is not None:
             record_spend_counter_value(counter_key, repaired)
+
+
+def _raise_in_memory_spend_counter(counter_key: str, spend: float) -> None:
+    cached: Final = spend_counter_cache.in_memory_cache.get_cache(key=counter_key)
+    needs_update = True
+    if cached is not None:
+        try:
+            needs_update = float(cached) < spend
+        except (TypeError, ValueError):
+            needs_update = True
+    if needs_update:
+        spend_counter_cache.in_memory_cache.set_cache(key=counter_key, value=spend)
 
 
 async def reseed_spend_counter_from_db(counter_key: str) -> bool:
@@ -4095,10 +4099,7 @@ _increment_spend_counter_cache: Final = increment_spend_counter_cache
 async def _seed_spend_counter_cache(counter_key: str, spend: float) -> None:
     redis_cache: Final = spend_counter_cache.redis_cache
     if redis_cache is None:
-        memory: Final = spend_counter_cache.in_memory_cache
-        cached: Final[object] = memory.get_cache(key=counter_key)
-        if not isinstance(cached, (int, float)) or cached < spend:
-            memory.set_cache(key=counter_key, value=spend)
+        _raise_in_memory_spend_counter(counter_key, spend)
         return
 
     try:
