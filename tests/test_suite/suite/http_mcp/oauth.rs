@@ -26,9 +26,10 @@ use litellm_app::admin::Actor;
 use litellm_app::auth::{AuthError, RequestContext};
 use litellm_app::identity::sessions::{SessionError, SessionFlows};
 use litellm_app::oauth::authorize::{ResourceAuth, ResourceDirectory};
-use litellm_app::oauth::{OAuthConfig, OAuthServer};
+use litellm_app::oauth::byok::{ByokServers, ByokTarget};
+use litellm_app::oauth::{OAuthConfig, OAuthError, OAuthServer};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{OrgId, UserId};
+use litellm_domain::ids::{McpServerId, OrgId, UserId};
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::oauth::redirect::RedirectPolicy;
 use litellm_ports::media::{DocumentFetcher, FetchError, FetchScope, FetchedDocument};
@@ -172,7 +173,21 @@ impl AdminAuthority for HeaderAuthority {
     }
 }
 
-type Server = OAuthServer<MemClients, MemFlows, MemGrants, Teams, Upstream, Directory>;
+/// No server takes a user key here: the BYOK routes are judged on their transport.
+#[derive(Clone)]
+struct NoByok;
+
+impl ByokServers for NoByok {
+    async fn target(&self, _: UserId, _: McpServerId) -> Result<Option<ByokTarget>, OAuthError> {
+        Ok(None)
+    }
+
+    async fn store_key(&self, _: UserId, _: McpServerId, _: SecretValue) -> Result<(), OAuthError> {
+        Err(OAuthError::server_error())
+    }
+}
+
+type Server = OAuthServer<MemClients, MemFlows, MemGrants, Teams, Upstream, Directory, NoByok>;
 
 fn config(base: &str) -> Arc<OAuthConfig> {
     let base = Url::parse(base).unwrap();
@@ -195,6 +210,7 @@ fn server(rig: &Rig, cfg: Arc<OAuthConfig>) -> Arc<Server> {
         Teams(Vec::new()),
         rig.upstream.clone(),
         Directory,
+        NoByok,
         shared_keys(),
         Arc::new(OsSecretRng),
         Arc::new(rig.clock.clone()),
@@ -730,4 +746,84 @@ async fn introspect_route_needs_a_credential_and_hides_other_users_tokens() {
     )
     .await;
     assert_eq!(unknown.body, json!({"active": false}));
+}
+
+#[tokio::test]
+async fn byok_metadata_and_routes_are_their_own_authorization_server() {
+    let (app, _) = app_for(BASE, 100, &[]);
+    let issuer = format!("{BASE}/v1/mcp/oauth");
+    let doc = get(&app, "/.well-known/oauth-authorization-server/v1/mcp/oauth").await;
+    assert_eq!(doc.status, StatusCode::OK);
+    assert_eq!(doc.body["issuer"], issuer);
+    assert_eq!(
+        doc.body["authorization_endpoint"],
+        format!("{issuer}/authorize")
+    );
+    assert_eq!(doc.body["token_endpoint"], format!("{issuer}/token"));
+    assert_eq!(
+        doc.body["code_challenge_methods_supported"],
+        json!(["S256"])
+    );
+    assert_eq!(
+        doc.body["grant_types_supported"],
+        json!(["authorization_code"])
+    );
+    let resource = get(&app, "/v1/mcp/oauth/protected-resource").await;
+    assert_eq!(resource.body["resource"], issuer);
+    assert_eq!(resource.body["authorization_servers"], json!([issuer]));
+}
+
+#[tokio::test]
+async fn byok_flow_requires_a_login_session_and_answers_token_errors_as_rfc6749() {
+    let (app, _) = app_for(BASE, 100, &[]);
+    let query = format!(
+        "server_id={}&client_id=c&redirect_uri=http%3A%2F%2F127.0.0.1%3A7777%2Fcallback&code_challenge={}&code_challenge_method=S256",
+        McpServerId::new(Ulid::new()),
+        "a".repeat(43)
+    );
+    let page = call(
+        &app,
+        "GET",
+        &format!("/v1/mcp/oauth/authorize?{query}"),
+        PEER,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER);
+    let location = page.headers.get("location").unwrap().to_str().unwrap();
+    assert!(location.starts_with("/login?return_to="), "{location}");
+    // Without a session a key is never accepted, whatever the form says.
+    let form = "application/x-www-form-urlencoded";
+    let submitted = call(
+        &app,
+        "POST",
+        "/v1/mcp/oauth/authorize",
+        PEER,
+        &[],
+        Some((form, format!("{query}&csrf=x&api_key=sk-secret-value"))),
+    )
+    .await;
+    assert_eq!(submitted.status, StatusCode::FORBIDDEN);
+    assert!(!submitted.headers.contains_key("location"));
+    let wrong_grant = call(
+        &app,
+        "POST",
+        "/v1/mcp/oauth/token",
+        PEER,
+        &[],
+        Some((form, "grant_type=password&client_id=c".to_owned())),
+    )
+    .await;
+    assert_eq!(wrong_grant.body["error"], "unsupported_grant_type");
+    let missing = call(
+        &app,
+        "POST",
+        "/v1/mcp/oauth/token",
+        PEER,
+        &[],
+        Some((form, "grant_type=authorization_code".to_owned())),
+    )
+    .await;
+    assert_eq!(missing.body["error"], "invalid_request");
 }
