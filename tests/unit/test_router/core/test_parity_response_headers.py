@@ -34,7 +34,7 @@ BLOCKED_RESPONSE: Final = {
     "choices": [{"index": 0, "finish_reason": "content_filter", "message": {"role": "assistant", "content": "no"}}],
 }
 # The dumps of a deployment `_create_deployment` makes, each of which warns about a mocked ModelResponse.
-PYTHON_DUMPS_OF_A_DEPLOYMENT: Final = 4
+PYTHON_DUMPS_OF_A_DEPLOYMENT: Final = 3
 
 
 # --- x-ratelimit-* and the counts ------------------------------------------------------------------

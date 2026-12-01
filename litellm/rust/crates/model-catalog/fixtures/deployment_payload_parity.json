@@ -1,0 +1,467 @@
+{
+ "source": "main 6d8c2e009e5 deployment_model_cost_payload over cost_map, installed with adopt_model_cost_map",
+ "cost_map": {
+  "claude-test-1": {
+   "litellm_provider": "anthropic",
+   "mode": "chat",
+   "input_cost_per_token": 1e-06,
+   "output_cost_per_token": 5e-06,
+   "cache_creation_input_token_cost": 1.25e-06,
+   "cache_read_input_token_cost": 1e-07,
+   "input_cost_per_token_priority": 2e-06,
+   "output_cost_per_token_priority": 1e-05,
+   "input_cost_per_audio_per_second": 0.0001
+  },
+  "anthropic/us-east-1/claude-test-1": {
+   "litellm_provider": "anthropic",
+   "mode": "chat",
+   "input_cost_per_token": 1e-06,
+   "output_cost_per_token": 5e-06,
+   "input_cost_per_audio_per_second": 0.0003
+  },
+  "claude-test-base": {
+   "litellm_provider": "anthropic",
+   "mode": "chat",
+   "input_cost_per_token": 3e-06,
+   "output_cost_per_token": 1.5e-05,
+   "cache_read_input_token_cost": 3e-07,
+   "explicit_cache_read_input_token_cost": 4e-07,
+   "cache_creation_input_token_cost_above_1hr": 6e-06,
+   "output_cost_per_token_flex": 7e-06
+  },
+  "us.anthropic.claude-test-profile-v1:0": {
+   "litellm_provider": "bedrock",
+   "mode": "chat",
+   "input_cost_per_token": 4e-06,
+   "output_cost_per_token": 2e-05,
+   "cache_read_input_token_cost": 4e-07
+  }
+ },
+ "deployments": {
+  "own-rates-in-model-info": {
+   "model_info": {
+    "input_cost_per_token": 2e-06,
+    "output_cost_per_token": 8e-06,
+    "id": "own-rates-in-model-info",
+    "db_model": false,
+    "member_auto_router": false
+   },
+   "litellm_params": {
+    "api_key": "provider-key",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "anthropic/claude-test-1"
+   },
+   "payload": {
+    "input_cost_per_token": 2e-06,
+    "output_cost_per_token": 8e-06,
+    "id": "own-rates-in-model-info",
+    "db_model": false,
+    "member_auto_router": false,
+    "cache_creation_input_token_cost": 1.25e-06,
+    "cache_read_input_token_cost": 1e-07,
+    "input_cost_per_token_priority": 2e-06,
+    "output_cost_per_token_priority": 1e-05,
+    "input_cost_per_audio_per_second": 0.0001
+   }
+  },
+  "own-rates-in-params": {
+   "model_info": {
+    "id": "own-rates-in-params",
+    "db_model": false,
+    "member_auto_router": false
+   },
+   "litellm_params": {
+    "input_cost_per_token": 2e-06,
+    "output_cost_per_token": 8e-06,
+    "api_key": "provider-key",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "anthropic/claude-test-1"
+   },
+   "payload": {
+    "id": "own-rates-in-params",
+    "db_model": false,
+    "member_auto_router": false,
+    "input_cost_per_token": 2e-06,
+    "output_cost_per_token": 8e-06,
+    "cache_creation_input_token_cost": 1.25e-06,
+    "cache_read_input_token_cost": 1e-07,
+    "input_cost_per_token_priority": 2e-06,
+    "output_cost_per_token_priority": 1e-05,
+    "input_cost_per_audio_per_second": 0.0001
+   }
+  },
+  "base-model-in-model-info": {
+   "model_info": {
+    "input_cost_per_token": 2e-06,
+    "id": "base-model-in-model-info",
+    "db_model": false,
+    "base_model": "claude-test-base",
+    "member_auto_router": false
+   },
+   "litellm_params": {
+    "api_key": "provider-key",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "anthropic/claude-test-1"
+   },
+   "payload": {
+    "input_cost_per_token": 2e-06,
+    "id": "base-model-in-model-info",
+    "db_model": false,
+    "base_model": "claude-test-base",
+    "member_auto_router": false,
+    "cache_creation_input_token_cost_above_1hr": 6e-06,
+    "cache_read_input_token_cost": 3e-07,
+    "explicit_cache_read_input_token_cost": 4e-07,
+    "output_cost_per_token_flex": 7e-06
+   }
+  },
+  "base-model-in-params": {
+   "model_info": {
+    "id": "base-model-in-params",
+    "db_model": false,
+    "member_auto_router": false
+   },
+   "litellm_params": {
+    "input_cost_per_token": 2e-06,
+    "api_key": "provider-key",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "anthropic/claude-test-1",
+    "base_model": "claude-test-base"
+   },
+   "payload": {
+    "id": "base-model-in-params",
+    "db_model": false,
+    "member_auto_router": false,
+    "input_cost_per_token": 2e-06,
+    "cache_creation_input_token_cost_above_1hr": 6e-06,
+    "cache_read_input_token_cost": 3e-07,
+    "explicit_cache_read_input_token_cost": 4e-07,
+    "output_cost_per_token_flex": 7e-06
+   }
+  },
+  "own-cache-read-rate": {
+   "model_info": {
+    "input_cost_per_token": 2e-06,
+    "cache_read_input_token_cost": 2e-07,
+    "id": "own-cache-read-rate",
+    "db_model": false,
+    "base_model": "claude-test-base",
+    "member_auto_router": false
+   },
+   "litellm_params": {
+    "api_key": "provider-key",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "anthropic/claude-test-1"
+   },
+   "payload": {
+    "input_cost_per_token": 2e-06,
+    "cache_read_input_token_cost": 2e-07,
+    "id": "own-cache-read-rate",
+    "db_model": false,
+    "base_model": "claude-test-base",
+    "member_auto_router": false,
+    "cache_creation_input_token_cost_above_1hr": 6e-06,
+    "output_cost_per_token_flex": 7e-06
+   }
+  },
+  "only-an-output-rate": {
+   "model_info": {
+    "output_cost_per_token": 8e-06,
+    "id": "only-an-output-rate",
+    "db_model": false,
+    "member_auto_router": false
+   },
+   "litellm_params": {
+    "api_key": "provider-key",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "anthropic/claude-test-1"
+   },
+   "payload": {
+    "output_cost_per_token": 8e-06,
+    "id": "only-an-output-rate",
+    "db_model": false,
+    "member_auto_router": false,
+    "input_cost_per_token_priority": 2e-06,
+    "output_cost_per_token_priority": 1e-05
+   }
+  },
+  "tiers-without-an-output-rate": {
+   "model_info": {
+    "tiered_pricing": [
+     {
+      "range": [
+       0,
+       1000
+      ],
+      "input_cost_per_token": 2e-06
+     }
+    ],
+    "id": "tiers-without-an-output-rate",
+    "db_model": false,
+    "member_auto_router": false
+   },
+   "litellm_params": {
+    "api_key": "provider-key",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "anthropic/claude-test-1"
+   },
+   "payload": {
+    "tiered_pricing": [
+     {
+      "range": [
+       0,
+       1000
+      ],
+      "input_cost_per_token": 2e-06
+     }
+    ],
+    "id": "tiers-without-an-output-rate",
+    "db_model": false,
+    "member_auto_router": false,
+    "output_cost_per_token": 5e-06
+   }
+  },
+  "tiers-each-pricing-output": {
+   "model_info": {
+    "tiered_pricing": [
+     {
+      "range": [
+       0,
+       1000
+      ],
+      "input_cost_per_token": 2e-06,
+      "output_cost_per_token": 9e-06
+     }
+    ],
+    "id": "tiers-each-pricing-output",
+    "db_model": false,
+    "member_auto_router": false
+   },
+   "litellm_params": {
+    "api_key": "provider-key",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "anthropic/claude-test-1"
+   },
+   "payload": {
+    "tiered_pricing": [
+     {
+      "range": [
+       0,
+       1000
+      ],
+      "input_cost_per_token": 2e-06,
+      "output_cost_per_token": 9e-06
+     }
+    ],
+    "id": "tiers-each-pricing-output",
+    "db_model": false,
+    "member_auto_router": false
+   }
+  },
+  "an-unlisted-model": {
+   "model_info": {
+    "input_cost_per_token": 2e-06,
+    "id": "an-unlisted-model",
+    "db_model": false,
+    "member_auto_router": false
+   },
+   "litellm_params": {
+    "api_key": "provider-key",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "anthropic/claude-unlisted-9"
+   },
+   "payload": {
+    "input_cost_per_token": 2e-06,
+    "id": "an-unlisted-model",
+    "db_model": false,
+    "member_auto_router": false
+   }
+  },
+  "a-free-input-rate": {
+   "model_info": {
+    "input_cost_per_token": 0.0,
+    "id": "a-free-input-rate",
+    "db_model": false,
+    "member_auto_router": false
+   },
+   "litellm_params": {
+    "api_key": "provider-key",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "anthropic/claude-test-1"
+   },
+   "payload": {
+    "input_cost_per_token": 0.0,
+    "id": "a-free-input-rate",
+    "db_model": false,
+    "member_auto_router": false,
+    "cache_creation_input_token_cost": 1.25e-06,
+    "cache_read_input_token_cost": 1e-07,
+    "input_cost_per_token_priority": 2e-06,
+    "output_cost_per_token_priority": 1e-05
+   }
+  },
+  "off-peak-rates-only": {
+   "model_info": {
+    "id": "off-peak-rates-only",
+    "db_model": false,
+    "member_auto_router": false,
+    "off_peak_pricing": {
+     "hours_utc": [
+      0,
+      6
+     ],
+     "output_cost_per_token": 1e-06
+    }
+   },
+   "litellm_params": {
+    "api_key": "provider-key",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "anthropic/claude-test-1"
+   },
+   "payload": {
+    "id": "off-peak-rates-only",
+    "db_model": false,
+    "member_auto_router": false,
+    "off_peak_pricing": {
+     "hours_utc": [
+      0,
+      6
+     ],
+     "output_cost_per_token": 1e-06
+    },
+    "litellm_provider": "anthropic",
+    "mode": "chat",
+    "input_cost_per_token": 1e-06,
+    "output_cost_per_token": 5e-06,
+    "cache_creation_input_token_cost": 1.25e-06,
+    "cache_read_input_token_cost": 1e-07,
+    "input_cost_per_token_priority": 2e-06,
+    "output_cost_per_token_priority": 1e-05,
+    "input_cost_per_audio_per_second": 0.0001
+   }
+  },
+  "a-region-with-its-own-row": {
+   "model_info": {
+    "id": "a-region-with-its-own-row",
+    "db_model": false,
+    "member_auto_router": false
+   },
+   "litellm_params": {
+    "input_cost_per_token": 2e-06,
+    "api_key": "provider-key",
+    "aws_region_name": "us-east-1",
+    "custom_llm_provider": "anthropic",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "claude-test-1"
+   },
+   "payload": {
+    "id": "a-region-with-its-own-row",
+    "db_model": false,
+    "member_auto_router": false,
+    "input_cost_per_token": 2e-06,
+    "cache_creation_input_token_cost": 1.25e-06,
+    "cache_read_input_token_cost": 1e-07,
+    "input_cost_per_token_priority": 2e-06,
+    "output_cost_per_token_priority": 1e-05,
+    "input_cost_per_audio_per_second": 0.0003
+   }
+  },
+  "an-invoked-bedrock-profile": {
+   "model_info": {
+    "id": "an-invoked-bedrock-profile",
+    "db_model": false,
+    "member_auto_router": false
+   },
+   "litellm_params": {
+    "output_cost_per_token": 3e-05,
+    "api_key": "provider-key",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "bedrock/arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/test",
+    "model_id": "us.anthropic.claude-test-profile-v1:0"
+   },
+   "payload": {
+    "id": "an-invoked-bedrock-profile",
+    "db_model": false,
+    "member_auto_router": false,
+    "output_cost_per_token": 3e-05,
+    "input_cost_per_token": 4e-06,
+    "cache_read_input_token_cost": 4e-07
+   }
+  },
+  "no-prices-of-its-own": {
+   "model_info": {
+    "id": "no-prices-of-its-own",
+    "db_model": false,
+    "member_auto_router": false,
+    "max_input_tokens": 1000
+   },
+   "litellm_params": {
+    "api_key": "provider-key",
+    "allow_client_keepalive_override": false,
+    "use_in_pass_through": false,
+    "use_litellm_proxy": false,
+    "use_xai_oauth": false,
+    "merge_reasoning_content_in_choices": false,
+    "model": "anthropic/claude-test-1"
+   },
+   "payload": {
+    "id": "no-prices-of-its-own",
+    "db_model": false,
+    "member_auto_router": false,
+    "max_input_tokens": 1000
+   }
+  }
+ }
+}

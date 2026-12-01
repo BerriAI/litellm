@@ -114,6 +114,10 @@ impl<'a, 'py> Published<'a, 'py> {
             providers: OnceCell::new(),
         }
     }
+
+    pub(super) fn py(&self) -> Python<'py> {
+        self.py
+    }
 }
 
 impl<'py> CatalogSource<Field<'py>> for Published<'_, 'py> {
