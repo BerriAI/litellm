@@ -3,8 +3,8 @@
 # with no SSO id is linked to the sign-in, but only once the request is served: one that goes to
 # Python for its model, or whose user holds a budget, is left as it was for Python to link. A user
 # the database does not hold is the core's to refuse, a proxy admin that names one is the admin
-# all the same, and a team Python adds the user to is not native. `users_after` is what the
-# database holds for each user once every request was answered.
+# all the same, and a user choosing a team it is not in yet is added to it once the request is
+# served. `users_after` is what the database holds for each user once every request was answered.
 enterprise: true
 
 config:
@@ -33,6 +33,7 @@ users:
   user-capped-unlinked: {max_budget: 10}
 
 users_after:
+  user-1: {teams: [team-1]}
   user-unlinked: {sso_user_id: user-unlinked}
   user-unlinked-forwarded: {sso_user_id: null}
   user-capped-unlinked: {sso_user_id: null}
@@ -70,13 +71,11 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: rust
 
-  - name: a user JWT choosing a team Python adds its user to
+  - name: a user JWT choosing a team its user is not in yet
     jwt: {claims: {sub: user-1, groups: [team-1]}}
     headers: {x-litellm-team-id: team-1}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: credential
-    over: team_join
+    expect: rust
 
   - name: a user JWT naming a user with a budget
     jwt: {claims: {sub: user-capped}}

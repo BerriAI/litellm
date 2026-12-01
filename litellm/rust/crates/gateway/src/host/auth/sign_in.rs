@@ -8,8 +8,8 @@ use std::{fmt, sync::Arc};
 
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
-    Named,
-    identity::jwt::User,
+    Credential, Named, Team,
+    identity::jwt::{TeamJoin, User},
     record::{Record, UserRecord},
 };
 use litellm_repositories::SignIn;
@@ -145,4 +145,19 @@ pub(super) fn created(sign_in: &SignIn) -> User<UserRecord> {
 pub(crate) fn owed(caller: &Authenticated<NativeRows>) -> Option<&Owed> {
     let user = caller.affiliation.holder.user().and_then(Named::stored)?;
     user.owed()
+}
+
+/// The team join `caller`'s JWT earned, with the alias of the team it joins.
+pub(crate) fn team_join(caller: &Authenticated<NativeRows>) -> Option<(&TeamJoin, Option<&str>)> {
+    let Credential::Jwt {
+        joins: Some(join), ..
+    } = &caller.credential
+    else {
+        return None;
+    };
+    let team_alias = match caller.affiliation.holder.team() {
+        Some(Team::Row(team)) => team.team_alias.as_deref(),
+        _ => None,
+    };
+    Some((join, team_alias))
 }
