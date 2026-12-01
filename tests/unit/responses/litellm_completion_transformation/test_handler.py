@@ -434,6 +434,49 @@ async def test_bridged_turn_forwards_a_client_field_named_like_a_bridge_keyword_
     assert isinstance(response, ResponsesAPIResponse)
 
 
+def _anthropic_streams_a_text_reply(request: httpx.Request) -> httpx.Response:
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_stream",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [],
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+        {"type": "message_stop"},
+    )
+    body: Final = b"".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body, request=request)
+
+
+@pytest.mark.asyncio
+async def test_streamed_bridged_reply_pins_the_deployment_named_in_read_only_litellm_metadata() -> None:
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(_anthropic_streams_a_text_reply))
+
+    stream: Final = await litellm.aresponses(
+        model="azure_ai/claude-sonnet-4-6",
+        api_base="https://fake-foundry-resource.services.ai.azure.com",
+        api_key="fake-api-key",
+        input="Say ok",
+        stream=True,
+        client=client,
+        litellm_metadata=MappingProxyType({"model_info": {"id": "deployment-abc"}}),
+    )
+    completed_ids: Final = [event.response.id async for event in stream if event.type == "response.completed"]
+
+    assert len(completed_ids) == 1
+    assert ResponsesAPIRequestUtils.decode_responses_api_response_id(completed_ids[0])["model_id"] == "deployment-abc"
+
+
 class _StoredTurns:
     def __init__(self, rows: tuple[Mapping[str, object], ...]) -> None:
         self.rows: Final = rows
