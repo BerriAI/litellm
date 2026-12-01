@@ -662,16 +662,15 @@ def drained(dispatches: "queue.SimpleQueue[tuple[str, str, str | None]]") -> Cou
 
 def ip_filtered_catalog_setup(monkeypatch: pytest.MonkeyPatch) -> "queue.SimpleQueue[tuple[str, str, str | None]]":
     import litellm
-    from litellm.experimental_mcp_client.client import MCPClient
     from litellm.proxy import proxy_server
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "catalog-ip-test-key")
     dispatches: Final[queue.SimpleQueue[tuple[str, str, str | None]]] = queue.SimpleQueue()
-    transport: Final = httpx2.MockTransport(paged_catalog_upstream(dispatches))
-    client_factory: Final = MCPClient._create_httpx_client_factory
-    # lts/1.108.x has no MCPServerManager transport seam, so the upstream client's own transport parameter is used
+    upstream: Final = httpx2.MockTransport(paged_catalog_upstream(dispatches))
     monkeypatch.setattr(
-        MCPClient, "_create_httpx_client_factory", lambda client: client_factory(client, transport=transport)
+        httpx2.AsyncHTTPTransport,
+        "handle_async_request",
+        lambda _transport, request: upstream.handle_async_request(request),
     )
     manager: Final = MCPServerManager()
     for reach in ("public", "internal"):
