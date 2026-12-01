@@ -809,7 +809,7 @@
       "count": 1
     },
     "local/no-complex-jsx-arrow": {
-      "count": 3
+      "count": 2
     },
     "max-lines": {
       "count": 1
@@ -1156,11 +1156,6 @@
       "count": 1
     }
   },
-  "src/components/AIHub/forms/MakeAgentPublicForm.tsx": {
-    "react-hooks/set-state-in-effect": {
-      "count": 1
-    }
-  },
   "src/components/AIHub/forms/MakeMCPPublicForm.tsx": {
     "react-hooks/set-state-in-effect": {
       "count": 1
@@ -1442,11 +1437,6 @@
   },
   "src/components/chat_ui/mode_endpoint_mapping.tsx": {
     "local/filename-pascal-case": {
-      "count": 1
-    }
-  },
-  "src/components/claude_code_plugins/MakeSkillPublicForm.tsx": {
-    "react-hooks/set-state-in-effect": {
       "count": 1
     }
   },

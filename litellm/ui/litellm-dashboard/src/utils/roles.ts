@@ -5,6 +5,16 @@ import i18n from "@/i18n/i18n";
 
 const ORG_ADMIN_MEMBERSHIP_ROLE = "org_admin";
 
+const MCP_MANAGEMENT_ROLE_LABELS: Readonly<Record<string, string>> = {
+  mcp_admin: "MCP Admin",
+  mcp_operator: "MCP Operator",
+  mcp_security_reviewer: "MCP Security Reviewer",
+  mcp_auditor: "MCP Auditor",
+};
+
+export const isMcpManagementRole = (role: unknown): boolean =>
+  typeof role === "string" && Object.hasOwn(MCP_MANAGEMENT_ROLE_LABELS, role);
+
 interface OrganizationMembership {
   user_id?: string | null;
   user_role?: string | null;
@@ -103,7 +113,7 @@ export const formatUserRole = (userRole: string): string => {
     case "app_user":
       return "App User";
     default:
-      return "Unknown Role";
+      return isMcpManagementRole(userRole) ? MCP_MANAGEMENT_ROLE_LABELS[userRole] : "Unknown Role";
   }
 };
 

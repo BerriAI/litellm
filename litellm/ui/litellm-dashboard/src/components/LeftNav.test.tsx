@@ -7,7 +7,15 @@ import { TerminologyProvider } from "@/contexts/TerminologyContext";
 import { PluginModeProvider } from "@/contexts/PluginModeContext";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { useCloseMobileSidebarOn } from "@/components/shared/MobileSidebar";
-import LeftNav, { menuGroups, getBreadcrumb } from "./LeftNav";
+import LeftNav, { menuGroups, getBreadcrumb, visibleMenuGroups } from "./LeftNav";
+
+it("shows only MCP Servers for a scoped session with workspace access", () => {
+  const context = { userRole: "MCP Auditor", isViewOnly: true, isOrgAdmin: false, isTeamAdmin: false };
+  const scoped = { enabled: true, scoped: true, permissions: ["mcp.workspace.read", "mcp.audit.read"] };
+  const pages = visibleMenuGroups(menuGroups, { ...context, mcpManagement: { capabilities: scoped } });
+  expect(pages.flatMap(({ items }) => items.map(({ key }) => key))).toEqual(["mcp-servers"]);
+  expect(visibleMenuGroups(menuGroups, { ...context, mcpManagement: {} })).toEqual([]);
+});
 
 const Sidebar = ({ collapsed = false, ...props }: ComponentProps<typeof LeftNav> & { collapsed?: boolean }) => (
   <SidebarProvider defaultOpen={!collapsed}>

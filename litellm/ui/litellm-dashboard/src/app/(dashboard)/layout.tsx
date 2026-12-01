@@ -2,6 +2,7 @@
 
 import React, { Suspense, useState, useRef, useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { useQueryClient } from "@tanstack/react-query";
 import { DashboardHeader } from "@/components/DashboardHeader";
 import Navbar from "@/components/navbar";
 import LoadingScreen from "@/components/common_components/LoadingScreen";
@@ -35,6 +36,9 @@ import { CommandPaletteProvider } from "@/components/CommandPalette/CommandPalet
 import { recordUiEvent } from "@/lib/telemetry/uiEvents";
 import TelemetryEnvBanner from "@/app/(dashboard)/telemetry/_components/TelemetryEnvBanner";
 import { GatewayLensNavigationProvider } from "@/components/lens/GatewayLensNavigation";
+import { isMcpManagementRole } from "@/utils/roles";
+import { useMcpManagement } from "./hooks/mcpServers/useMcpManagement";
+import { menuGroups, visibleMenuGroups } from "@/components/LeftNav";
 
 const pluginApiClient = createApiClient({ getBaseUrl: () => getProxyBaseUrl() ?? "" });
 
@@ -264,14 +268,48 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
   );
 }
 
+function ScopedMcpLayout({ children }: { children: React.ReactNode }) {
+  const { query, scope } = useMcpManagement();
+  const queryClient = useQueryClient();
+  const pathname = usePathname();
+  const { t } = useTranslation(undefined, { keyPrefix: "mcpServerManagement.scoped" });
+  if (query.isLoading) return <LoadingScreen />;
+  const groups = visibleMenuGroups(menuGroups, {
+    userRole: "",
+    isViewOnly: true,
+    isOrgAdmin: false,
+    isTeamAdmin: false,
+    mcpManagement: { capabilities: query.isError ? undefined : query.data },
+  });
+  const allowed = groups.length > 0;
+  const workspace = routeSegmentForPathname(pathname) === "mcp-servers" ? children : <p>{t("open")}</p>;
+  const signOut = () => {
+    queryClient.removeQueries({ queryKey: scope });
+    clearTokenCookies();
+    redirectToLogin();
+  };
+  return (
+    <main className="mx-auto max-w-6xl space-y-6 p-6">
+      <nav aria-label={t("nav")} className="flex justify-between">
+        {allowed && <a href={uiHref("mcp-servers")}>{t("title")}</a>}
+        <button type="button" onClick={signOut}>
+          {t("signOut")}
+        </button>
+      </nav>
+      {allowed ? workspace : <p role="alert">{t("unavailable")}</p>}
+    </main>
+  );
+}
+
 function LayoutContent({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const searchParams = useSearchParams();
   const pathname = usePathname();
   const { accessToken, token, authLoading, passwordResetRequired } = useAuth();
   const session = decodeToken(token);
+  const scoped = isMcpManagementRole(session?.user_role);
   const { isLoading: currentUserLoading, isError: currentUserFailed } = useCurrentUser(
-    session?.key ?? null,
+    scoped ? null : session?.key ?? null,
     session?.auth_header_name,
   );
   const isInvitationFlow = Boolean(searchParams.get("invitation_id"));
@@ -302,22 +340,23 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
   if (authLoading || identityPending || isInvitationFlow) {
     return <LoadingScreen />;
   }
+  if (scoped) return <ScopedMcpLayout>{children}</ScopedMcpLayout>;
 
   return (
-    <ThemeProvider accessToken={accessToken}>
-      <GatewayLensNavigationProvider>
-        <DashboardShell>{children}</DashboardShell>
-      </GatewayLensNavigationProvider>
-    </ThemeProvider>
+    <PluginModeProviderWithAuth>
+      <ThemeProvider accessToken={accessToken}>
+        <GatewayLensNavigationProvider>
+          <DashboardShell>{children}</DashboardShell>
+        </GatewayLensNavigationProvider>
+      </ThemeProvider>
+    </PluginModeProviderWithAuth>
   );
 }
 
 export default function Layout({ children }: { children: React.ReactNode }) {
   return (
     <Suspense fallback={<LoadingScreen />}>
-      <PluginModeProviderWithAuth>
-        <LayoutContent>{children}</LayoutContent>
-      </PluginModeProviderWithAuth>
+      <LayoutContent>{children}</LayoutContent>
     </Suspense>
   );
 }

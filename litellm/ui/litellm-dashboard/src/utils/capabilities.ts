@@ -1,4 +1,22 @@
 import { all_admin_roles, old_admin_roles } from "./roles";
+import type { components } from "@/lib/http/schema";
+
+export type McpManagementCapabilities = components["schemas"]["_ManagementCapabilities"];
+
+export type McpPermission =
+  | "workspace.read"
+  | "inventory.read"
+  | "config.read"
+  | "health.read"
+  | "diagnostics.run"
+  | "registry.write"
+  | "submission.read"
+  | "submission.decide"
+  | "toolset.read"
+  | "audit.read";
+
+export const hasMcpPermission = (capabilities: McpManagementCapabilities | undefined, permission: McpPermission) =>
+  capabilities?.enabled === true && capabilities.scoped === true && capabilities.permissions.includes(`mcp.${permission}`);
 
 const proxyAdminOnlyRoles = [...old_admin_roles, "proxy_admin", "proxy_admin_viewer"];
 
