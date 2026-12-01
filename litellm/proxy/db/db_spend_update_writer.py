@@ -1016,10 +1016,9 @@ class DBSpendUpdateWriter:
                 if columns["accounting_delivery_id"] is not None:
                     payload["accounting_delivery_id"] = columns["accounting_delivery_id"]
                 payload["accounting_payload"] = columns["accounting_payload"]
+            is_failure: Final = payload.get("status") == "failure"
             keep_spend_logs: Final = disable_spend_logs is False and not (
-                "status" in payload
-                and payload["status"] == "failure"
-                and proxy_settings.get("disable_error_logs") is True
+                is_failure and proxy_settings.get("disable_error_logs") is True
             )
             if not await self._record_spend_log(
                 payload=payload,
@@ -1028,7 +1027,7 @@ class DBSpendUpdateWriter:
                 llm_router=llm_router,
             ):
                 return False
-            if keep_spend_logs and payload["status"] == "failure":
+            if keep_spend_logs and is_failure:
                 note_kept_failure_spend_log(request_fields, payload)
 
             # The auto-router router-day rollup is an aggregate like the daily spend tables, so it is
