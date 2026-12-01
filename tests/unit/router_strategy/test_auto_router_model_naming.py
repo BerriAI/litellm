@@ -4,6 +4,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.router_api import RoutingContext
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
     capability_limit_violation,
@@ -175,7 +176,7 @@ def test_dual_classifier_blocks_return_a_write_validation_error(legacy_config: M
 
 def _router_loads(config: Mapping[str, object]) -> bool:
     try:
-        _ = ComplexityRouter("write-check", litellm.Router(), config, derive_savings_baseline=False)
+        _ = ComplexityRouter("write-check", RoutingContext(litellm.Router()), config, derive_savings_baseline=False)
     except ValueError:
         return False
     return True
