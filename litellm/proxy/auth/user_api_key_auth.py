@@ -574,16 +574,18 @@ async def _can_personal_key_owner_call_model(
         return
     if valid_token.dashboard_session_origin is not None and personal_key_team_model_access_applies(valid_token):
         return
-    try:
-        owner: Final = await get_user_object(
+    (owner,) = await asyncio.gather(
+        get_user_object(
             user_id=valid_token.user_id,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             user_id_upsert=False,
             parent_otel_span=valid_token.parent_otel_span,
             proxy_logging_obj=proxy_logging_obj,
-        )
-    except UserNotFoundError:
+        ),
+        return_exceptions=True,
+    )
+    if not isinstance(owner, LiteLLM_UserTable):
         return
     await can_user_call_model(
         model=model,

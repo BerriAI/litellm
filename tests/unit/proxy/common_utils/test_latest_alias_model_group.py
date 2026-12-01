@@ -147,6 +147,17 @@ async def test_a_personal_key_is_served_by_the_first_config_model_its_owner_may_
 
 
 @pytest.mark.asyncio
+async def test_a_key_whose_owner_cannot_be_read_is_served_by_the_first_config_model_the_key_may_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    router = _router(("flash-latest", ALIAS), ("a", VERSIONED), ("b", VERSIONED), ("c", VERSIONED))
+    key = UserAPIKeyAuth(token="t", user_id="owner-1", models=["b", "c"])
+    assert await _model_auth_sees(monkeypatch, router, "flash-latest", key) == "b"
+
+
+@pytest.mark.asyncio
 async def test_a_latest_alias_with_no_versioned_config_model_is_authorized_as_itself(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
