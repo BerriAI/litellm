@@ -296,6 +296,7 @@ async fn write(
     require_scopes(tx, item).await?;
     insert_operation(tx, item).await?;
     insert_spend_event(tx, item).await?;
+    insert_record_digest(tx, item).await?;
     let charge = item
         .charge_policy
         .parse::<ChargePolicy>()
@@ -348,7 +349,20 @@ async fn decided_by_existing(
     if let Some(own) = rows.iter().find(|row| row.id == id) {
         // The record's own operation: identical content is a repeat, anything else a conflict
         // (the stored row is never overwritten).
-        return Ok(Some(if same_content(own, item) {
+        // The digest covers what the operation row cannot hold (the extra scopes); an operation
+        // settled by the gateway itself has none and is compared by its row alone.
+        let stored = sqlx::query_scalar!(
+            "SELECT record_sha256 FROM billing_import_records WHERE operation_id = $1",
+            id
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(failure)?;
+        let digest_matches = match stored {
+            Some(stored) => stored == item.digest().map_err(failure)?,
+            None => true,
+        };
+        return Ok(Some(if same_content(own, item) && digest_matches {
             ImportOutcome::AlreadyImported
         } else {
             ImportOutcome::Conflict(ImportConflict::OperationContent)
@@ -840,4 +854,22 @@ async fn scope_exists(
         _ => false,
     };
     Ok(exists)
+}
+
+/// Keeps the digest of the whole record, so a repeat with other content (other extra scopes,
+/// which the operation row does not store) is a conflict.
+async fn insert_record_digest(
+    tx: &mut Transaction<'static, Postgres>,
+    item: &ImportedOperation,
+) -> Result<(), ImportError> {
+    let digest = item.digest().map_err(failure)?;
+    sqlx::query!(
+        "INSERT INTO billing_import_records (operation_id, record_sha256) VALUES ($1, $2)",
+        to_uuid(item.operation_id.ulid()),
+        digest.as_slice()
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(write_failure)?;
+    Ok(())
 }
