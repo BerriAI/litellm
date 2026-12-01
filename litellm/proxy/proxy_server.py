@@ -4105,11 +4105,18 @@ async def _seed_spend_counter_cache(counter_key: str, spend: float) -> None:
     try:
         await redis_cache.async_set_max(key=counter_key, value=spend)
     except Exception as error:
-        if isinstance(error, NoPermissionError) or (
-            isinstance(error, ResponseError) and str(error).lower().startswith("unknown command 'eval'")
-        ):
-            await increment_spend_counter_cache(counter_key=counter_key, increment=spend)
-            return
+        if isinstance(error, ResponseError):
+            message: Final = str(error).lower()
+            if (
+                isinstance(error, NoPermissionError)
+                or message.startswith("unknown command 'eval'")
+                or (
+                    message.startswith("acl failure in script:")
+                    and " has no permissions to run the 'set' command script:" in message
+                )
+            ):
+                await increment_spend_counter_cache(counter_key=counter_key, increment=spend)
+                return
         await invalidate_spend_counter(counter_key)
         raise
     # Probe the charge command before batching, since EVAL can succeed during a slot migration that rejects INCRBYFLOAT.

@@ -1404,11 +1404,24 @@ async def test_overlapping_end_user_cold_seeds_charge_the_cached_balance_once(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "seed_error",
-    [NoPermissionError("EVAL is not allowed"), ResponseError("unknown command 'eval'"), RedisTimeoutError()],
+    ("seed_error", "may_have_written"),
+    [
+        (NoPermissionError("EVAL is not allowed"), False),
+        (ResponseError("unknown command 'eval'"), False),
+        (
+            ResponseError("ACL failure in script: User seed-user has no permissions to run the 'set' command script:"),
+            False,
+        ),
+        (
+            ResponseError("ACL failure in script: User seed-user has no permissions to run the 'expire' command script:"),
+            True,
+        ),
+        (ResponseError("@user_script:1: The user executing the script can't run this command or subcommand"), True),
+        (RedisTimeoutError(), True),
+    ],
 )
 async def test_cold_seed_only_falls_back_when_redis_refuses_the_script(
-    monkeypatch: pytest.MonkeyPatch, seed_error: Exception
+    monkeypatch: pytest.MonkeyPatch, seed_error: Exception, may_have_written: bool
 ) -> None:
     counter_key: Final = "spend:end_user:script-error"
     source_key: Final = end_user_cache_key("script-error")
@@ -1425,18 +1438,20 @@ async def test_cold_seed_only_falls_back_when_redis_refuses_the_script(
         await ps.ensure_spend_counter_initialized(counter_key=counter_key, source_cache_key=source_key)
 
     async def eval_with_error(script: str, numkeys: int, *keys_and_args: str | bytes | float) -> None:
-        if isinstance(seed_error, RedisTimeoutError):
+        if may_have_written:
             await client.set(counter_key, 6.0)
         raise seed_error
 
     monkeypatch.setattr(client, "eval", eval_with_error)
-    if isinstance(seed_error, RedisTimeoutError):
-        with pytest.raises(RedisTimeoutError):
+    if may_have_written:
+        with pytest.raises(type(seed_error)):
             await seed()
         assert await client.get(counter_key) is None
     else:
         await seed()
         assert await client.incrbyfloat(counter_key, 0.0) == 6.0
+        await ps.increment_spend_counter_cache(counter_key=counter_key, increment=0.25)
+        assert await client.get(counter_key) == b"6.25"
 
 
 # ---------------------------------------------------------------------------
