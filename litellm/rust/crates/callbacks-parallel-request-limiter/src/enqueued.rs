@@ -30,12 +30,25 @@ impl EnqueuedScope {
         self.tokens.unwrap_or(batch_tokens)
     }
 
-    fn is_project_model(&self) -> bool {
-        self.key == PROJECT_MODEL_SCOPE
+    fn record_field(&self) -> RecordField {
+        match self.key.as_str() {
+            PROJECT_MODEL_SCOPE => RecordField::ProjectScopes,
+            TEAM_MODEL_SCOPE | MODEL_POOL_SCOPE => RecordField::ModelScopes,
+            _ => RecordField::Scopes,
+        }
     }
 }
 
 const PROJECT_MODEL_SCOPE: &str = "project_model";
+const TEAM_MODEL_SCOPE: &str = "team_model";
+const MODEL_POOL_SCOPE: &str = "model";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordField {
+    Scopes,
+    ProjectScopes,
+    ModelScopes,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,28 +80,39 @@ struct StoredReservation {
     owner: String,
     #[serde(default)]
     project_scopes: Vec<EnqueuedScope>,
+    #[serde(default)]
+    model_scopes: Vec<EnqueuedScope>,
 }
 
 impl StoredReservation {
     fn of(reservation: &EnqueuedReservation) -> Self {
-        let (project_scopes, scopes) = reservation
-            .scopes
-            .iter()
-            .cloned()
-            .partition(EnqueuedScope::is_project_model);
+        let scopes_in = |field: RecordField| -> Vec<EnqueuedScope> {
+            reservation
+                .scopes
+                .iter()
+                .filter(|scope| scope.record_field() == field)
+                .cloned()
+                .collect()
+        };
         Self {
             tokens: reservation.tokens,
-            scopes,
+            scopes: scopes_in(RecordField::Scopes),
             backend: reservation.backend,
             owner: reservation.owner.clone(),
-            project_scopes,
+            project_scopes: scopes_in(RecordField::ProjectScopes),
+            model_scopes: scopes_in(RecordField::ModelScopes),
         }
     }
 
     fn into_reservation(self, reserved_at: f64) -> EnqueuedReservation {
         EnqueuedReservation {
             tokens: self.tokens,
-            scopes: self.scopes.into_iter().chain(self.project_scopes).collect(),
+            scopes: self
+                .scopes
+                .into_iter()
+                .chain(self.project_scopes)
+                .chain(self.model_scopes)
+                .collect(),
             backend: self.backend,
             owner: self.owner,
             reserved_at_monotonic: Some(reserved_at),
@@ -432,6 +456,15 @@ mod tests {
         }
     }
 
+    fn model_scope(key: &str, value: &str, limit: i64, tokens: i64) -> EnqueuedScope {
+        EnqueuedScope {
+            key: key.into(),
+            value: value.into(),
+            limit,
+            tokens: Some(tokens),
+        }
+    }
+
     #[rstest]
     #[tokio::test]
     async fn memory_reservations_are_all_or_nothing_and_refund_to_zero() {
@@ -465,7 +498,7 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&serialize_reservation(&granted)).unwrap(),
             json!({"tokens": 10, "scopes": [{"key": "api_key", "value": "v", "limit": 100, "tokens": null}],
-                   "backend": "memory", "owner": store.owner, "project_scopes": []})
+                   "backend": "memory", "owner": store.owner, "project_scopes": [], "model_scopes": []})
         );
         store.save("b", &granted).await;
         assert_eq!(store.pop("b").await, Some(granted));
@@ -510,10 +543,20 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn a_saved_record_keeps_project_scopes_apart_and_restores_them_last() {
+    async fn a_saved_record_keeps_project_and_model_scopes_apart_and_restores_them_last() {
         let store = tokens();
+        let pool = model_scope("model", "gpt-5.5", 2000, 40);
+        let allocation = model_scope("team_model", "team-1:gpt-5.5", 500, 40);
         let EnqueuedOutcome::Reservation(granted) = store
-            .reserve(40, vec![project_scope(100, 40), scope("team", 100)])
+            .reserve(
+                40,
+                vec![
+                    pool.clone(),
+                    project_scope(100, 40),
+                    allocation.clone(),
+                    scope("team", 100),
+                ],
+            )
             .await
         else {
             panic!("fits");
@@ -528,10 +571,35 @@ mod tests {
             stored["project_scopes"],
             json!([{"key": "project_model", "value": "project-1:gpt-5.5", "limit": 100, "tokens": 40}])
         );
+        assert_eq!(
+            stored["model_scopes"],
+            json!([
+                {"key": "model", "value": "gpt-5.5", "limit": 2000, "tokens": 40},
+                {"key": "team_model", "value": "team-1:gpt-5.5", "limit": 500, "tokens": 40},
+            ])
+        );
         store.save("b", &granted).await;
         let popped = store.pop("b").await.unwrap();
         assert_eq!(
             popped.scopes,
+            vec![scope("team", 100), project_scope(100, 40), pool, allocation]
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_record_saved_before_model_scopes_still_restores() {
+        let store = tokens();
+        let record = json!({"tokens": 40, "scopes": [{"key": "team", "value": "v", "limit": 100, "tokens": null}],
+                            "backend": "memory", "owner": store.owner,
+                            "project_scopes": [{"key": "project_model", "value": "project-1:gpt-5.5",
+                                                "limit": 100, "tokens": 40}]});
+        store
+            .store
+            .set_raw_local(&record_key("b"), Local::Text(record.to_string()), ttl())
+            .unwrap();
+        assert_eq!(
+            store.pop("b").await.unwrap().scopes,
             vec![scope("team", 100), project_scope(100, 40)]
         );
     }

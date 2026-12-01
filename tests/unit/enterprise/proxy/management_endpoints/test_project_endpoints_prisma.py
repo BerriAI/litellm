@@ -2173,6 +2173,73 @@ async def test_project_update_rejects_a_model_batch_enqueued_token_limit_it_cann
     mock_prisma.db.litellm_projecttable.update.assert_not_awaited()
 
 
+def _pooled_project_update_mocks(
+    monkeypatch: pytest.MonkeyPatch, stored_allocation: Mapping[str, int] | None
+) -> mock.MagicMock:
+    import json
+
+    mock_prisma: Final = _project_update_mocks(
+        monkeypatch,
+        {"owner": "platform"}
+        if stored_allocation is None
+        else {"owner": "platform", "model_batch_enqueued_token_limit": dict(stored_allocation)},
+    )
+    mock_prisma.writer_db.query_raw = mock.AsyncMock(
+        return_value=[{"allocations": json.dumps({"gpt-5.5": 1000})}, {"allocations": json.dumps({"gpt-5.5": 500})}]
+    )
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "gpt-5.5",
+                    "litellm_params": {"model": "openai/gpt-5.5", "api_key": "sk-fake"},
+                    "model_info": {"id": "pooled-gpt-5.5", "batch_enqueued_token_limit": 2000},
+                }
+            ]
+        ),
+    )
+    return mock_prisma
+
+
+@pytest.mark.asyncio
+async def test_project_update_refuses_an_allocation_that_would_overcommit_the_models_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_prisma: Final = _pooled_project_update_mocks(monkeypatch, None)
+
+    with pytest.raises(ProxyException) as exc:
+        await _run_project_update("project-pooled", metadata={"model_batch_enqueued_token_limit": {"gpt-5.5": 1000}})
+
+    assert exc.value.code == "400"
+    assert "Project allocations" in exc.value.message
+    assert "for model gpt-5.5 would add up to 2500 enqueued tokens" in exc.value.message
+    assert "pool of 2000" in exc.value.message
+    assert mock_prisma.writer_db.query_raw.await_args.args[1:] == ("model_batch_enqueued_token_limit", "project-pooled")
+    mock_prisma.db.litellm_projecttable.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_allocation", "requested_allocation"),
+    [(None, {"gpt-5.5": 500}), ({"gpt-5.5": 1000}, {"gpt-5.5": 800})],
+    ids=["fills the pool exactly", "lowers an already overcommitted allocation"],
+)
+async def test_project_update_saves_an_allocation_the_models_pool_allows(
+    monkeypatch: pytest.MonkeyPatch,
+    stored_allocation: Mapping[str, int] | None,
+    requested_allocation: Mapping[str, int],
+) -> None:
+    mock_prisma: Final = _pooled_project_update_mocks(monkeypatch, stored_allocation)
+
+    await _run_project_update(
+        "project-pooled", metadata={"model_batch_enqueued_token_limit": dict(requested_allocation)}
+    )
+
+    assert _written_project_data(mock_prisma)["metadata"]["model_batch_enqueued_token_limit"] == requested_allocation
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "top_level_fields",

@@ -271,16 +271,47 @@ async def _submit_batch(handler: PROXY_MaxParallelRequestsHandler_v3, auth: User
     )
 
 
-async def _project_enqueued(handler: PROXY_MaxParallelRequestsHandler_v3, auth: UserAPIKeyAuth) -> int:
-    probe: Final = BatchEnqueuedTokenScope(key="project_model", value=f"{auth.project_id}:gpt-4o", limit=1)
+async def _enqueued_on(handler: PROXY_MaxParallelRequestsHandler_v3, probe: BatchEnqueuedTokenScope) -> int:
     outcome: Final = await handler.batch_enqueued_token_store.reserve(tokens=10**15, scopes=(probe,))
     assert isinstance(outcome, BatchEnqueuedTokenOverLimit)
     return outcome.enqueued
 
 
+async def _project_enqueued(handler: PROXY_MaxParallelRequestsHandler_v3, auth: UserAPIKeyAuth) -> int:
+    return await _enqueued_on(
+        handler, BatchEnqueuedTokenScope(key="project_model", value=f"{auth.project_id}:gpt-4o", limit=1)
+    )
+
+
+async def _pool_enqueued(handler: PROXY_MaxParallelRequestsHandler_v3) -> int:
+    return await _enqueued_on(handler, BatchEnqueuedTokenScope(key="model", value="gpt-4o", limit=1))
+
+
 def _native_handler() -> PROXY_MaxParallelRequestsHandler_v3:
     return PROXY_MaxParallelRequestsHandler_v3(
         internal_usage_cache=InternalUsageCache(DualCache(default_in_memory_ttl=60))
+    )
+
+
+def _pooled_native_handler(pools: Mapping[str, int]) -> PROXY_MaxParallelRequestsHandler_v3:
+    from litellm.proxy.hooks.batch_rate_limiter import PROXY_BatchRateLimiter
+
+    handler: Final = _native_handler()
+    handler.batch_limiter = PROXY_BatchRateLimiter(
+        internal_usage_cache=handler.internal_usage_cache,
+        parallel_request_limiter=handler,
+        time_provider=handler.time_provider,
+        model_batch_enqueued_token_pools=lambda: pools,
+    )
+    return handler
+
+
+def _team_batch_auth(team_id: str, model_limits: Mapping[str, int] | None = None, **limits: int) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        api_key=f"team-batch-{uuid.uuid4().hex}",
+        team_id=team_id,
+        team_metadata=None if model_limits is None else {"model_batch_enqueued_token_limit": model_limits},
+        **limits,
     )
 
 
@@ -349,3 +380,60 @@ async def test_a_project_cap_keeps_the_daily_token_cap_and_refunds_the_reservati
 
     assert exc.value.status_code == 429
     assert await _project_enqueued(handler, auth) == 600
+
+
+@pytest.mark.asyncio
+async def test_teams_share_a_models_pool_so_a_second_teams_batch_waits_for_the_first_to_be_refunded(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from starlette.exceptions import HTTPException
+
+    from tests._support.rust_parallel_request_limiter import get_request_stash
+
+    _counted_batch(monkeypatch)
+    handler: Final = _pooled_native_handler(MappingProxyType({"gpt-4o": 1000}))
+
+    await _submit_batch(handler, _team_batch_auth("team-a"))
+    stash: Final = get_request_stash()
+    assert stash is not None and stash.batch_enqueued_reservation is not None
+    first: Final = stash.batch_enqueued_reservation
+    with pytest.raises(HTTPException) as exc:
+        await _submit_batch(handler, _team_batch_auth("team-b"))
+
+    assert exc.value.status_code == 429
+    assert "Batch enqueued token limit exceeded for model: gpt-4o." in str(exc.value.detail)
+    assert "Batch requires 600 tokens but only 400 enqueued tokens remaining out of 1000" in str(exc.value.detail)
+    await handler.batch_enqueued_token_store.refund(first)
+    await _submit_batch(handler, _team_batch_auth("team-b"))
+    assert await _pool_enqueued(handler) == 600
+
+
+@pytest.mark.asyncio
+async def test_a_pool_only_batch_still_hits_the_per_minute_counters_and_its_pool_reservation_is_refunded(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from starlette.exceptions import HTTPException
+
+    _counted_batch(monkeypatch)
+    handler: Final = _pooled_native_handler(MappingProxyType({"gpt-4o": 10_000}))
+
+    with pytest.raises(HTTPException) as exc:
+        await _submit_batch(handler, _team_batch_auth("team-a", rpm_limit=1, tpm_limit=10))
+
+    assert exc.value.status_code == 429
+    assert "Batch enqueued token limit" not in str(exc.value.detail)
+    assert await _pool_enqueued(handler) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_team_allocation_on_every_model_the_batch_runs_lifts_the_per_minute_and_daily_counters(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _counted_batch(monkeypatch)
+    handler: Final = _pooled_native_handler(MappingProxyType({"gpt-4o": 10_000}))
+    auth: Final = _team_batch_auth("team-a", {"gpt-4o": 10_000}, rpm_limit=1, tpm_limit=10, tpd_limit=10)
+
+    await _submit_batch(handler, auth)
+    await _submit_batch(handler, auth)
+
+    assert await _pool_enqueued(handler) == 1200

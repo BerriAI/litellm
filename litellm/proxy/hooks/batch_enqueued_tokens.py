@@ -1,18 +1,20 @@
 """
 Enqueued-token accounting for batch submissions.
 
-Opt-in via admin-set ``batch_enqueued_token_limit`` in key or team metadata, or a
-per-model ``model_batch_enqueued_token_limit`` in project metadata: batch
-submissions reserve their estimated token count against a long-lived
-enqueued-token allowance instead of the per-minute rate-limit windows, and
-the reservation is refunded when the batch reaches a terminal state
-(completed, failed, expired, or cancelled).
+Opt-in via admin-set ``batch_enqueued_token_limit`` in key or team metadata, a
+per-model ``model_batch_enqueued_token_limit`` in team or project metadata, or a
+``batch_enqueued_token_limit`` pool in a model_list entry's ``model_info`` shared by
+every caller of that model group: batch submissions reserve their estimated token
+count against a long-lived enqueued-token allowance, and the reservation is
+refunded when the batch reaches a terminal state (completed, failed, expired, or
+cancelled).
 """
 
 import asyncio
 import itertools
 import logging
 import math
+import operator
 import re
 import time
 import uuid
@@ -48,7 +50,9 @@ BATCH_ENQUEUED_REFUND_STATUSES: Final[frozenset[str]] = frozenset(
     {"completed", "complete", "failed", "expired", "cancelled", "cancelling"}
 )
 
-ScopeKey: TypeAlias = Literal["api_key", "team", "project_model"]
+ScopeKey: TypeAlias = Literal["api_key", "team", "project_model", "team_model", "model"]
+ModelScopeKey: TypeAlias = Literal["project_model", "team_model", "model"]
+_RecordField: TypeAlias = Literal["scopes", "project_scopes", "model_scopes"]
 
 RESERVE_ENQUEUED_TOKENS_SCRIPT: Final = """
 local amount = tonumber(ARGV[1])
@@ -117,30 +121,75 @@ class BatchEnqueuedTokenOverLimit:
 BatchEnqueuedTokenOutcome: TypeAlias = BatchEnqueuedTokenReservation | BatchEnqueuedTokenOverLimit
 
 
+def _record_field(key: ScopeKey) -> _RecordField:
+    match key:
+        case "api_key" | "team":
+            return "scopes"
+        case "project_model":
+            return "project_scopes"
+        case "team_model" | "model":
+            return "model_scopes"
+
+
 @dataclass(frozen=True, slots=True)
 class _StoredReservation:
-    """A reservation record as stored, with project scopes apart so pods that predate them still refund the rest."""
+    """A reservation record as stored, with newer scope kinds in their own trailing fields.
+
+    Pods validate ``scopes`` and ``project_scopes`` against the scope keys they know, so a pod that
+    predates a kind ignores the field holding it and still refunds the rest.
+    """
 
     tokens: int
     scopes: tuple[BatchEnqueuedTokenScope, ...]
     backend: ReservationBackend = "redis"
     owner: str = ""
     project_scopes: tuple[BatchEnqueuedTokenScope, ...] = ()
+    model_scopes: tuple[BatchEnqueuedTokenScope, ...] = ()
 
     @classmethod
     def of(cls, reservation: BatchEnqueuedTokenReservation) -> "_StoredReservation":
         return cls(
             tokens=reservation.tokens,
-            scopes=tuple(scope for scope in reservation.scopes if scope.key != "project_model"),
+            scopes=_scopes_in(reservation, "scopes"),
             backend=reservation.backend,
             owner=reservation.owner,
-            project_scopes=tuple(scope for scope in reservation.scopes if scope.key == "project_model"),
+            project_scopes=_scopes_in(reservation, "project_scopes"),
+            model_scopes=_scopes_in(reservation, "model_scopes"),
         )
 
     def restored(self) -> BatchEnqueuedTokenReservation:
         return BatchEnqueuedTokenReservation(
-            tokens=self.tokens, scopes=(*self.scopes, *self.project_scopes), backend=self.backend, owner=self.owner
+            tokens=self.tokens,
+            scopes=(*self.scopes, *self.project_scopes, *self.model_scopes),
+            backend=self.backend,
+            owner=self.owner,
         )
+
+
+def _scopes_in(
+    reservation: BatchEnqueuedTokenReservation, record_field: _RecordField
+) -> tuple[BatchEnqueuedTokenScope, ...]:
+    return tuple(scope for scope in reservation.scopes if _record_field(scope.key) == record_field)
+
+
+@dataclass(frozen=True, slots=True)
+class BatchEnqueuedTokenLimits:
+    key_and_team_scopes: tuple[BatchEnqueuedTokenScope, ...]
+    pools: Mapping[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class BatchEnqueuedTokenPlan:
+    scopes: tuple[BatchEnqueuedTokenScope, ...]
+    lifts_all: bool
+    project_covers_batch: bool
+
+
+@dataclass(frozen=True, slots=True)
+class BatchEnqueuedTokenOvercommit:
+    group: str
+    allocated: int
+    pool: int
 
 
 _LIMIT_ADAPTER: Final[TypeAdapter[int]] = TypeAdapter(Annotated[int, Field(gt=0)])
@@ -148,6 +197,7 @@ _MODEL_LIMITS_ADAPTER: Final[TypeAdapter[Mapping[str, int]]] = TypeAdapter(
     Mapping[str, Annotated[StrictInt, Field(gt=0)]]
 )
 _NO_MODEL_LIMITS: Final[Mapping[str, int]] = MappingProxyType({})
+NO_BATCH_ENQUEUED_TOKEN_POOLS: Final[Mapping[str, int]] = _NO_MODEL_LIMITS
 _RESERVE_RESULT_ADAPTER: Final = TypeAdapter(tuple[int, int])
 _POPPED_VALUE_ADAPTER: Final[TypeAdapter[str | bytes | None]] = TypeAdapter(str | bytes | None)
 _STORED_COUNTER_ADAPTER: Final[TypeAdapter[int | None]] = TypeAdapter(int | None)
@@ -192,10 +242,8 @@ def resolve_batch_enqueued_token_scopes(
     return tuple(scope for scope in candidates if scope is not None)
 
 
-def _read_project_model_limits(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, int]:
-    metadata: Final[Mapping[str, object]] = user_api_key_dict.project_metadata or _NO_MODEL_LIMITS
-    raw: Final = metadata.get(MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY)
-    if raw is None or not user_api_key_dict.project_id:
+def parse_model_batch_enqueued_token_limits(raw: object) -> Mapping[str, int]:
+    if raw is None:
         return _NO_MODEL_LIMITS
     try:
         return MappingProxyType(_MODEL_LIMITS_ADAPTER.validate_python(raw))
@@ -206,6 +254,24 @@ def _read_project_model_limits(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str
             raw,
         )
         return _NO_MODEL_LIMITS
+
+
+def stored_model_batch_enqueued_token_limits(metadata: Mapping[str, object] | None) -> Mapping[str, int]:
+    return parse_model_batch_enqueued_token_limits(
+        (metadata or _NO_MODEL_LIMITS).get(MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY)
+    )
+
+
+def _read_project_model_limits(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, int]:
+    if not user_api_key_dict.project_id:
+        return _NO_MODEL_LIMITS
+    return stored_model_batch_enqueued_token_limits(user_api_key_dict.project_metadata)
+
+
+def _read_team_model_limits(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, int]:
+    if not user_api_key_dict.team_id:
+        return _NO_MODEL_LIMITS
+    return stored_model_batch_enqueued_token_limits(user_api_key_dict.team_metadata)
 
 
 def model_batch_enqueued_token_limits_are_valid(metadata: Mapping[str, object] | None) -> bool:
@@ -219,8 +285,35 @@ def model_batch_enqueued_token_limits_are_valid(metadata: Mapping[str, object] |
     return True
 
 
-def project_has_model_batch_enqueued_token_limits(user_api_key_dict: UserAPIKeyAuth) -> bool:
-    return bool(_read_project_model_limits(user_api_key_dict))
+class _PooledDeploymentView(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True, protected_namespaces=())
+
+    model_name: str
+    model_info: Mapping[str, object] | None = None
+
+
+def _deployment_pool(deployment: object) -> tuple[str, int] | None:
+    try:
+        view: Final = _PooledDeploymentView.model_validate(deployment)
+    except ValidationError:
+        return None
+    pool: Final = _read_metadata_limit(view.model_info)
+    return None if pool is None else (view.model_name, pool)
+
+
+def model_batch_enqueued_token_pools(deployments: Iterable[object]) -> Mapping[str, int]:
+    """Each model group's shared enqueued-token pool, the smallest any of its deployments sets."""
+    pools: Final = tuple(pool for pool in map(_deployment_pool, deployments) if pool is not None)
+    return MappingProxyType(dict(sorted(pools, key=operator.itemgetter(1), reverse=True)))
+
+
+def batch_enqueued_token_limits_apply(user_api_key_dict: UserAPIKeyAuth, limits: BatchEnqueuedTokenLimits) -> bool:
+    return (
+        bool(limits.key_and_team_scopes)
+        or bool(limits.pools)
+        or bool(_read_project_model_limits(user_api_key_dict))
+        or bool(_read_team_model_limits(user_api_key_dict))
+    )
 
 
 _DATED_SNAPSHOT_SUFFIX: Final = re.compile(r"-\d{4}-\d{2}-\d{2}$")
@@ -252,17 +345,31 @@ def _limited_model_charges(
     )
 
 
+def _limits_every_model(limits: Mapping[str, int], models: Iterable[str], model_group_of: Callable[[str], str]) -> bool:
+    group_limits: Final = _tightest_limit_by_group(limits, model_group_of)
+    return all(not group_limits.keys().isdisjoint(_model_groups(model, model_group_of)) for model in models)
+
+
 def project_limits_every_model(
     user_api_key_dict: UserAPIKeyAuth,
     models: Iterable[str],
     model_group_of: Callable[[str], str],
 ) -> bool:
-    group_limits: Final = _tightest_limit_by_group(_read_project_model_limits(user_api_key_dict), model_group_of)
-    return all(not group_limits.keys().isdisjoint(_model_groups(model, model_group_of)) for model in models)
+    return _limits_every_model(_read_project_model_limits(user_api_key_dict), models, model_group_of)
 
 
-def resolve_project_model_batch_enqueued_token_scopes(
+def team_limits_every_model(
     user_api_key_dict: UserAPIKeyAuth,
+    models: Iterable[str],
+    model_group_of: Callable[[str], str],
+) -> bool:
+    return _limits_every_model(_read_team_model_limits(user_api_key_dict), models, model_group_of)
+
+
+def resolve_model_batch_enqueued_token_scopes(
+    key: ModelScopeKey,
+    owner_id: str | None,
+    limits: Mapping[str, int],
     row_tokens_by_model: Mapping[str, int],
     routing_model: str | None,
     batch_tokens: int,
@@ -272,8 +379,8 @@ def resolve_project_model_batch_enqueued_token_scopes(
 
     The routing model is charged the whole batch, because rows run on it whatever model they name, and
     every other model a row names is charged that row's tokens, so neither can hide behind the other.
+    A scope is the owner's share of the group, or the group's own pool when there is no owner.
     """
-    limits: Final = _read_project_model_limits(user_api_key_dict)
     row_charges: Final = tuple(_limited_model_charges(limits, row_tokens_by_model, model_group_of))
     routing_charges: Final = tuple(
         _limited_model_charges(
@@ -286,8 +393,8 @@ def resolve_project_model_batch_enqueued_token_scopes(
     groups: Final = sorted(frozenset(group for group, _, _ in charges))
     return tuple(
         BatchEnqueuedTokenScope(
-            key="project_model",
-            value=f"{user_api_key_dict.project_id}:{group}",
+            key=key,
+            value=group if owner_id is None else f"{owner_id}:{group}",
             limit=min(limit for charge_group, limit, _ in charges if charge_group == group),
             tokens=max(
                 sum(tokens for charge_group, _, tokens in row_charges if charge_group == group),
@@ -295,6 +402,110 @@ def resolve_project_model_batch_enqueued_token_scopes(
             ),
         )
         for group in groups
+    )
+
+
+def resolve_project_model_batch_enqueued_token_scopes(
+    user_api_key_dict: UserAPIKeyAuth,
+    row_tokens_by_model: Mapping[str, int],
+    routing_model: str | None,
+    batch_tokens: int,
+    model_group_of: Callable[[str], str],
+) -> tuple[BatchEnqueuedTokenScope, ...]:
+    return resolve_model_batch_enqueued_token_scopes(
+        "project_model",
+        user_api_key_dict.project_id,
+        _read_project_model_limits(user_api_key_dict),
+        row_tokens_by_model=row_tokens_by_model,
+        routing_model=routing_model,
+        batch_tokens=batch_tokens,
+        model_group_of=model_group_of,
+    )
+
+
+def plan_batch_enqueued_tokens(
+    user_api_key_dict: UserAPIKeyAuth,
+    limits: BatchEnqueuedTokenLimits,
+    row_tokens_by_model: Mapping[str, int],
+    routing_model: str | None,
+    batch_tokens: int,
+    model_group_of: Callable[[str], str],
+) -> BatchEnqueuedTokenPlan:
+    """The scopes a batch reserves, and which per-minute counters they stand in for.
+
+    A key or team limit, or a team allocation on every model the batch runs, replaces every per-minute
+    counter. A project allocation on every model replaces the per-minute ones but keeps the daily ones,
+    and a model group's pool replaces nothing, since it is shared by every caller of the group.
+    """
+    team_limits: Final = _read_team_model_limits(user_api_key_dict)
+    models: Final = () if routing_model is None else (routing_model, *row_tokens_by_model)
+    lifts_all: Final = bool(limits.key_and_team_scopes) or (
+        bool(models) and _limits_every_model(team_limits, models, model_group_of)
+    )
+    return BatchEnqueuedTokenPlan(
+        scopes=(
+            *limits.key_and_team_scopes,
+            *resolve_project_model_batch_enqueued_token_scopes(
+                user_api_key_dict,
+                row_tokens_by_model=row_tokens_by_model,
+                routing_model=routing_model,
+                batch_tokens=batch_tokens,
+                model_group_of=model_group_of,
+            ),
+            *resolve_model_batch_enqueued_token_scopes(
+                "team_model",
+                user_api_key_dict.team_id,
+                team_limits,
+                row_tokens_by_model=row_tokens_by_model,
+                routing_model=routing_model,
+                batch_tokens=batch_tokens,
+                model_group_of=model_group_of,
+            ),
+            *resolve_model_batch_enqueued_token_scopes(
+                "model",
+                None,
+                limits.pools,
+                row_tokens_by_model=row_tokens_by_model,
+                routing_model=routing_model,
+                batch_tokens=batch_tokens,
+                model_group_of=model_group_of,
+            ),
+        ),
+        lifts_all=lifts_all,
+        project_covers_batch=not lifts_all
+        and bool(models)
+        and project_limits_every_model(user_api_key_dict, models, model_group_of),
+    )
+
+
+def batch_enqueued_token_overcommits(
+    requested: Mapping[str, int],
+    stored: Mapping[str, int],
+    others: Iterable[Mapping[str, int]],
+    pools: Mapping[str, int],
+    model_group_of: Callable[[str], str],
+) -> tuple[BatchEnqueuedTokenOvercommit, ...]:
+    """The pooled model groups whose allocations would sum past the pool once this request is saved.
+
+    Only groups the request adds or raises are checked, so an allocation that is already over its pool
+    can always be lowered or removed.
+    """
+    requested_by_group: Final = _tightest_limit_by_group(requested, model_group_of)
+    stored_by_group: Final = _tightest_limit_by_group(stored, model_group_of)
+    pools_by_group: Final = _tightest_limit_by_group(pools, model_group_of)
+    others_by_group: Final = tuple(_tightest_limit_by_group(other, model_group_of) for other in others)
+    raised: Final = sorted(
+        group
+        for group, allocation in requested_by_group.items()
+        if group in pools_by_group and allocation > stored_by_group.get(group, 0)
+    )
+    allocated: Final = (
+        (group, requested_by_group[group] + sum(other.get(group, 0) for other in others_by_group)) for group in raised
+    )
+    return tuple(
+        BatchEnqueuedTokenOvercommit(group=group, allocated=total, pool=pools_by_group[group])
+        for group, total in allocated
+        if total > pools_by_group[group]
     )
 
 

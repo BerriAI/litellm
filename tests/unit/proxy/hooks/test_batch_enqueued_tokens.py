@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 import pytest
 from pydantic import TypeAdapter
@@ -23,18 +23,27 @@ from litellm.constants import BATCH_ENQUEUED_TOKEN_TTL_SECONDS
 from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.hooks.batch_enqueued_tokens import (
+    NO_BATCH_ENQUEUED_TOKEN_POOLS,
+    BatchEnqueuedTokenLimits,
+    BatchEnqueuedTokenOvercommit,
     BatchEnqueuedTokenOverLimit,
     BatchEnqueuedTokenReservation,
     BatchEnqueuedTokenScope,
     BatchEnqueuedTokenStore,
+    batch_enqueued_token_limits_apply,
+    batch_enqueued_token_overcommits,
     batch_response_view,
     canonical_provider_batch_id,
-    project_has_model_batch_enqueued_token_limits,
+    model_batch_enqueued_token_pools,
+    plan_batch_enqueued_tokens,
     project_limits_every_model,
     resolve_batch_enqueued_token_scopes,
     resolve_project_model_batch_enqueued_token_scopes,
 )
 from litellm.proxy.utils import InternalUsageCache
+
+
+_NO_KEY_TEAM_OR_POOL_LIMITS: Final = BatchEnqueuedTokenLimits((), NO_BATCH_ENQUEUED_TOKEN_POOLS)
 
 
 def _in_memory_store() -> BatchEnqueuedTokenStore:
@@ -166,7 +175,7 @@ def test_project_model_scope_takes_its_groups_tightest_limit_whichever_name_the_
     ids=["scalar", "zero", "non-numeric", "list", "boolean", "numeric string", "float", "no project id", "no metadata"],
 )
 def test_project_model_scopes_ignore_unusable_limits(user):
-    assert not project_has_model_batch_enqueued_token_limits(user)
+    assert not batch_enqueued_token_limits_apply(user, _NO_KEY_TEAM_OR_POOL_LIMITS)
     assert (
         resolve_project_model_batch_enqueued_token_scopes(
             user, row_tokens_by_model={"gpt-5.5": 10}, routing_model="gpt-5.5", batch_tokens=10, model_group_of=str
@@ -222,7 +231,171 @@ def test_a_dated_snapshot_row_is_charged_under_the_project_limit_of_its_base_mod
 
 
 def test_project_model_limits_are_detected_before_the_batch_file_is_read():
-    assert project_has_model_batch_enqueued_token_limits(_project_user({"gpt-5.5": 100}))
+    assert batch_enqueued_token_limits_apply(_project_user({"gpt-5.5": 100}), _NO_KEY_TEAM_OR_POOL_LIMITS)
+
+
+def _team_user(team_id: str, model_limits: Mapping[str, int] | None = None) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        api_key=f"hashed-{team_id}",
+        team_id=team_id,
+        team_metadata=None if model_limits is None else {"model_batch_enqueued_token_limit": model_limits},
+    )
+
+
+@pytest.mark.parametrize(
+    ("user", "pools"),
+    [
+        (_team_user("team-1", {"gpt-5.5": 100}), NO_BATCH_ENQUEUED_TOKEN_POOLS),
+        (UserAPIKeyAuth(api_key="k"), MappingProxyType({"gpt-5.5": 2000})),
+    ],
+    ids=["team allocation", "pool only"],
+)
+def test_a_team_allocation_or_a_model_pool_is_detected_before_the_batch_file_is_read(user, pools):
+    assert batch_enqueued_token_limits_apply(user, BatchEnqueuedTokenLimits((), pools))
+    assert not batch_enqueued_token_limits_apply(user.model_copy(update={"team_id": None}), _NO_KEY_TEAM_OR_POOL_LIMITS)
+
+
+@pytest.mark.parametrize("pool_order", [(5000, 2000), (2000, 5000)], ids=["larger first", "smaller first"])
+def test_a_model_groups_pool_is_the_smallest_its_deployments_set(pool_order):
+    from litellm import Router
+
+    router: Final = Router(
+        model_list=[
+            *(
+                {
+                    "model_name": "gpt-5.5",
+                    "litellm_params": {"model": "openai/gpt-5.5", "api_key": "sk-fake"},
+                    "model_info": {"id": f"gpt-{pool}", "batch_enqueued_token_limit": pool},
+                }
+                for pool in pool_order
+            ),
+            {
+                "model_name": "gpt-5.5",
+                "litellm_params": {"model": "openai/gpt-5.5", "api_key": "sk-fake"},
+                "model_info": {"id": "gpt-unpooled"},
+            },
+            {
+                "model_name": "gpt-5.4-nano",
+                "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-fake"},
+            },
+        ]
+    )
+
+    assert model_batch_enqueued_token_pools(router.registry().all()) == {"gpt-5.5": 2000}
+
+
+def test_an_unparseable_pool_is_ignored_with_a_warning(caplog):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        pools: Final = model_batch_enqueued_token_pools(
+            (
+                {"model_name": "gpt-5.5", "model_info": {"batch_enqueued_token_limit": "lots"}},
+                {"model_name": "claude-opus-5-5", "model_info": {"batch_enqueued_token_limit": 0}},
+                {"model_name": "gpt-5.4-nano", "model_info": {"batch_enqueued_token_limit": 300}},
+                "not a deployment",
+            )
+        )
+
+    assert pools == {"gpt-5.4-nano": 300}
+    assert any("lots" in record.getMessage() for record in caplog.records)
+
+
+def test_teams_share_one_pool_scope_while_each_team_allocation_is_its_own():
+    limits: Final = BatchEnqueuedTokenLimits((), MappingProxyType({"gpt-5.5": 2000}))
+
+    def scopes_for(user: UserAPIKeyAuth) -> tuple[BatchEnqueuedTokenScope, ...]:
+        return plan_batch_enqueued_tokens(
+            user,
+            limits,
+            row_tokens_by_model={"gpt-latest": 30},
+            routing_model="gpt-5.5",
+            batch_tokens=30,
+            model_group_of=lambda name: "gpt-5.5" if name == "gpt-latest" else name,
+        ).scopes
+
+    pool: Final = BatchEnqueuedTokenScope(key="model", value="gpt-5.5", limit=2000, tokens=30)
+    assert scopes_for(_team_user("team-1", {"gpt-latest": 500})) == (
+        BatchEnqueuedTokenScope(key="team_model", value="team-1:gpt-5.5", limit=500, tokens=30),
+        pool,
+    )
+    assert scopes_for(_team_user("team-2")) == (pool,)
+
+
+@pytest.mark.parametrize(
+    ("team_limits", "lifts_all"),
+    [({"gpt-5.5": 1000, "gpt-5.4-nano": 1000}, True), ({"gpt-5.5": 1000}, False)],
+    ids=["every model the batch runs", "only some models the batch runs"],
+)
+def test_only_a_team_allocation_on_every_model_lifts_the_per_minute_counters(team_limits, lifts_all):
+    plan: Final = plan_batch_enqueued_tokens(
+        _team_user("team-1", team_limits),
+        BatchEnqueuedTokenLimits((), MappingProxyType({"gpt-5.5": 2000})),
+        row_tokens_by_model={"gpt-5.4-nano": 20},
+        routing_model="gpt-5.5",
+        batch_tokens=30,
+        model_group_of=str,
+    )
+    assert plan.lifts_all is lifts_all
+    assert plan.project_covers_batch is False
+
+
+def test_a_model_pool_alone_never_lifts_the_per_minute_counters():
+    plan: Final = plan_batch_enqueued_tokens(
+        UserAPIKeyAuth(api_key="k"),
+        BatchEnqueuedTokenLimits((), MappingProxyType({"gpt-5.5": 2000})),
+        row_tokens_by_model={"gpt-5.5": 30},
+        routing_model="gpt-5.5",
+        batch_tokens=30,
+        model_group_of=str,
+    )
+    assert plan.scopes == (BatchEnqueuedTokenScope(key="model", value="gpt-5.5", limit=2000, tokens=30),)
+    assert plan.lifts_all is False
+    assert plan.project_covers_batch is False
+
+
+_POOLS: Final = MappingProxyType({"gpt-5.5": 2000})
+_ALIASES: Final = MappingProxyType({"gpt-latest": "gpt-5.5"})
+
+
+@pytest.mark.parametrize(
+    ("requested", "stored", "others", "expected"),
+    [
+        ({"gpt-5.5": 1000}, {}, ({"gpt-5.5": 1500},), (BatchEnqueuedTokenOvercommit("gpt-5.5", 2500, 2000),)),
+        ({"gpt-5.5": 500}, {}, ({"gpt-5.5": 1500},), ()),
+        (
+            {"gpt-5.5": 600},
+            {"gpt-5.5": 400},
+            ({"gpt-5.5": 1500},),
+            (BatchEnqueuedTokenOvercommit("gpt-5.5", 2100, 2000),),
+        ),
+        ({"gpt-5.5": 800}, {"gpt-5.5": 1000}, ({"gpt-5.5": 1500},), ()),
+        ({}, {"gpt-5.5": 1000}, ({"gpt-5.5": 1500},), ()),
+        ({"gpt-latest": 1000}, {}, ({"gpt-5.5": 1500},), (BatchEnqueuedTokenOvercommit("gpt-5.5", 2500, 2000),)),
+        (
+            {"gpt-5.5": 1000},
+            {},
+            ({"gpt-latest": 900}, {"gpt-5.5": 200}),
+            (BatchEnqueuedTokenOvercommit("gpt-5.5", 2100, 2000),),
+        ),
+        ({"gpt-5.4-nano": 10**9}, {}, ({"gpt-5.4-nano": 10**9},), ()),
+    ],
+    ids=[
+        "adding pushes the sum over the pool",
+        "adding fills the pool exactly",
+        "raising pushes the sum over the pool",
+        "lowering an overcommitted allocation",
+        "removing an overcommitted allocation",
+        "an alias of the pooled group",
+        "every other owner counts, under any of the group's names",
+        "a group with no pool",
+    ],
+)
+def test_allocations_may_not_be_added_or_raised_past_their_models_pool(requested, stored, others, expected):
+    assert (
+        batch_enqueued_token_overcommits(
+            requested, stored, others, _POOLS, model_group_of=lambda name: _ALIASES.get(name, name)
+        )
+        == expected
+    )
 
 
 class _SingleKeyRedisFake:
@@ -379,6 +552,103 @@ async def test_a_pod_that_predates_project_scopes_still_reads_the_key_and_team_s
     (record,) = fake.records.values()
     assert TypeAdapter(_ReservationBeforeProjectScopes).validate_json(record) == _ReservationBeforeProjectScopes(
         tokens=100, scopes=(_ScopeBeforeProjectScopes(key="api_key", value=key_scope.value, limit=1000),)
+    )
+
+
+_SCOPE_KEYS_BEFORE_MODEL_SCOPES: TypeAlias = Literal["api_key", "team", "project_model"]
+
+
+@dataclass(frozen=True, slots=True)
+class _ScopeBeforeModelScopes:
+    key: _SCOPE_KEYS_BEFORE_MODEL_SCOPES
+    value: str
+    limit: int
+    tokens: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ReservationBeforeModelScopes:
+    tokens: int
+    scopes: tuple[_ScopeBeforeModelScopes, ...]
+    project_scopes: tuple[_ScopeBeforeModelScopes, ...] = ()
+
+
+def _redis_store(fake: _SingleKeyRedisFake) -> BatchEnqueuedTokenStore:
+    return BatchEnqueuedTokenStore(
+        internal_usage_cache=InternalUsageCache(DualCache(redis_cache=fake, default_in_memory_ttl=60))
+    )
+
+
+def _scopes_of_every_kind() -> tuple[BatchEnqueuedTokenScope, ...]:
+    suffix: Final = uuid.uuid4().hex
+    return (
+        BatchEnqueuedTokenScope(key="team", value=f"team-{suffix}", limit=1000),
+        BatchEnqueuedTokenScope(key="project_model", value=f"project-{suffix}:gpt-5.5", limit=500, tokens=40),
+        BatchEnqueuedTokenScope(key="team_model", value=f"team-{suffix}:gpt-5.5", limit=500, tokens=40),
+        BatchEnqueuedTokenScope(key="model", value=f"gpt-5.5-{suffix}", limit=2000, tokens=40),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_saved_record_keeps_model_scopes_in_their_own_field_and_refunds_them_after_a_round_trip():
+    fake: Final = _SingleKeyRedisFake()
+    store: Final = _redis_store(fake)
+    team, project_model, team_model, pool = _scopes_of_every_kind()
+    reservation: Final = await store.reserve(tokens=100, scopes=(team, project_model, team_model, pool))
+    assert isinstance(reservation, BatchEnqueuedTokenReservation)
+
+    await store.save_reservation("batch_model_scopes", reservation)
+
+    (record,) = fake.records.values()
+    saved: Final = TypeAdapter(Mapping[str, object]).validate_json(record)
+    scope_keys: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+    assert [scope["key"] for scope in scope_keys.validate_python(saved["scopes"])] == ["team"]
+    assert [scope["key"] for scope in scope_keys.validate_python(saved["project_scopes"])] == ["project_model"]
+    assert [scope["key"] for scope in scope_keys.validate_python(saved["model_scopes"])] == ["team_model", "model"]
+
+    popped: Final = await store.pop_reservation("batch_model_scopes")
+    assert popped == reservation
+    await store.refund(popped)
+    assert not fake.counters
+
+
+@pytest.mark.asyncio
+async def test_a_pod_that_predates_model_scopes_still_reads_the_other_scopes_of_a_saved_record():
+    fake: Final = _SingleKeyRedisFake()
+    store: Final = _redis_store(fake)
+    team, project_model, team_model, pool = _scopes_of_every_kind()
+    reservation: Final = await store.reserve(tokens=100, scopes=(team, project_model, team_model, pool))
+    assert isinstance(reservation, BatchEnqueuedTokenReservation)
+
+    await store.save_reservation("batch_mixed_versions", reservation)
+
+    (record,) = fake.records.values()
+    assert TypeAdapter(_ReservationBeforeModelScopes).validate_json(record) == _ReservationBeforeModelScopes(
+        tokens=100,
+        scopes=(_ScopeBeforeModelScopes(key="team", value=team.value, limit=1000),),
+        project_scopes=(_ScopeBeforeModelScopes(key="project_model", value=project_model.value, limit=500, tokens=40),),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_record_saved_before_model_scopes_still_restores():
+    store: Final = _in_memory_store()
+    record: Final = (
+        '{"tokens": 50, "scopes": [{"key": "team", "value": "team-1", "limit": 100, "tokens": null}],'
+        ' "backend": "memory", "owner": "", "project_scopes":'
+        ' [{"key": "project_model", "value": "project-1:gpt-5.5", "limit": 60, "tokens": 30}]}'
+    )
+    store.internal_usage_cache.dual_cache.in_memory_cache.set_cache(
+        key="batch_enqueued_token_reservation:batch_before_model_scopes", value=record
+    )
+
+    assert await store.pop_reservation("batch_before_model_scopes") == BatchEnqueuedTokenReservation(
+        tokens=50,
+        scopes=(
+            BatchEnqueuedTokenScope(key="team", value="team-1", limit=100),
+            BatchEnqueuedTokenScope(key="project_model", value="project-1:gpt-5.5", limit=60, tokens=30),
+        ),
+        backend="memory",
     )
 
 
