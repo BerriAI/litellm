@@ -768,6 +768,7 @@ async fn soft_budget_alert_on_threshold_crossing() {
                 money("2.00"),
                 "quarter-end headroom".to_owned(),
                 UserId::new(l.tenant.user),
+                None,
             )
             .await
             .unwrap();
@@ -1355,6 +1356,7 @@ async fn adjust_budget_rejects_a_malformed_owner_id() {
                     money("1.00"),
                     "headroom".to_owned(),
                     UserId::new(l.tenant.user),
+                    None,
                 )
                 .await
                 .unwrap_err(),

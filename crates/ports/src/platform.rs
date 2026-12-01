@@ -635,6 +635,21 @@ pub trait PromptRepo: Send + Sync {
         >,
     > + Send;
 
+    /// The organization and team of each live project among `projects`; a missing or deleted
+    /// project is absent, so a project role never reaches into a team it is not in.
+    fn project_scopes(
+        &self,
+        projects: &[litellm_domain::ids::ProjectId],
+    ) -> impl Future<
+        Output = Result<
+            std::collections::BTreeMap<
+                litellm_domain::ids::ProjectId,
+                (OrgId, litellm_domain::ids::TeamId),
+            >,
+            PromptRepoError,
+        >,
+    > + Send;
+
     /// The live prompts owned by `scope.org` and the global ones granted to its organization, team
     /// or project.
     fn list_visible(

@@ -2,7 +2,9 @@
 //! revision of the prompt's scope and records its audit entry with the outbox event in the same
 //! transaction. An audit entry names content hashes and never the template text.
 
-use litellm_domain::ids::{CredentialId, OrgId, PromptId, PromptVersionId, TeamId, UserId};
+use litellm_domain::ids::{
+    CredentialId, OrgId, ProjectId, PromptId, PromptVersionId, TeamId, UserId,
+};
 use litellm_domain::platform::prompt::allowance::names_hash;
 use litellm_domain::platform::prompt::select::{VersionKey, pick};
 use litellm_domain::platform::prompt::template::{PromptTemplate, SourceKind, VersionOrigin};
@@ -548,6 +550,34 @@ impl PromptRepo for PgPromptRepo {
         .await
         .map_err(db)?;
         rows.into_iter().map(PromptDbRow::into_prompt).collect()
+    }
+
+    async fn project_scopes(
+        &self,
+        projects: &[ProjectId],
+    ) -> Result<std::collections::BTreeMap<ProjectId, (OrgId, TeamId)>, PromptRepoError> {
+        let ids: Vec<Uuid> = projects.iter().map(|p| to_uuid(p.ulid())).collect();
+        let rows = sqlx::query!(
+            "SELECT p.id, p.org_id, p.team_id FROM projects p
+               JOIN teams t ON t.id = p.team_id AND t.deleted_at IS NULL
+              WHERE p.id = ANY($1) AND p.deleted_at IS NULL",
+            &ids
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    ProjectId::new(from_uuid(r.id)),
+                    (
+                        OrgId::new(from_uuid(r.org_id)),
+                        TeamId::new(from_uuid(r.team_id)),
+                    ),
+                )
+            })
+            .collect())
     }
 
     async fn team_orgs(

@@ -1,0 +1,93 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id, team_id, name, version, allowed_models, priority_class, policies,\n                      allowed_prompts, allowed_plugins, allowed_search_tools, allowed_harnesses\n                 FROM projects\n                WHERE ($1 OR org_id = ANY($2) OR team_id = ANY($3) OR id = ANY($6))\n                  AND deleted_at IS NULL AND ($4::uuid IS NULL OR id > $4)\n                ORDER BY id LIMIT $5",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "allowed_models",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 6,
+        "name": "priority_class",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "policies",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 8,
+        "name": "allowed_prompts",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 9,
+        "name": "allowed_plugins",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 10,
+        "name": "allowed_search_tools",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 11,
+        "name": "allowed_harnesses",
+        "type_info": "TextArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "Int8",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e67e7f4ad14ba2dedbf5ff32f538eb0af8fb6349a9f8fbbc63cdb95c0e380ad5"
+}

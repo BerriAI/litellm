@@ -595,6 +595,7 @@ async fn budget_adjustment_raises_available() {
                 money("0.50"),
                 "contract renewal".to_owned(),
                 UserId::new(l.tenant.user),
+                None,
             )
             .await
             .unwrap();
@@ -660,7 +661,8 @@ async fn budget_adjustment_raises_available() {
                     zero,
                     Money::ZERO,
                     "x".to_owned(),
-                    UserId::new(l.tenant.user)
+                    UserId::new(l.tenant.user),
+                    None,
                 )
                 .await
                 .unwrap_err(),
@@ -677,7 +679,8 @@ async fn budget_adjustment_raises_available() {
                     missing,
                     money("0.50"),
                     "x".to_owned(),
-                    UserId::new(l.tenant.user)
+                    UserId::new(l.tenant.user),
+                    None,
                 )
                 .await
                 .unwrap_err(),
@@ -1109,6 +1112,124 @@ async fn settle_item_partial_prices_partial_usage() {
             );
         }
         s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idempotent_adjustment_credits_once_and_refuses_another_request_on_the_same_key() {
+    use litellm_ports::billing::AdjustOutcome;
+    use litellm_ports::idempotency::IdempotencyKey;
+    bounded(async {
+        let l = Ledger::open("app_billing_adjust_idempotent", 2).await;
+        l.repo
+            .admit(l.batch(vec![l.budget(ScopeKind::Team, monthly("1.00"))], "0.10"))
+            .await
+            .unwrap();
+        let account = AccountKey {
+            scope: l.scope(ScopeKind::Team),
+            period: BudgetPeriod::Month,
+            period_start: l.current_month().await.parse().unwrap(),
+        };
+        let user = UserId::new(l.tenant.user);
+        let key = |digest: u8| IdempotencyKey {
+            principal_id: format!("user:{user}"),
+            key: "retry-key".to_owned(),
+            request_sha256: [digest; 32],
+        };
+        let credited = || async {
+            sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM budget_adjustments"#)
+                .fetch_one(&l.pool)
+                .await
+                .unwrap()
+        };
+        let first = l
+            .repo
+            .adjust_budget(
+                account.clone(),
+                money("0.50"),
+                "renewal".to_owned(),
+                user,
+                Some(&key(1)),
+            )
+            .await
+            .unwrap();
+        let AdjustOutcome::Applied { adjustment_id } = first else {
+            panic!("the first call applies: {first:?}");
+        };
+        // The retry credits nothing and names the first credit.
+        let again = l
+            .repo
+            .adjust_budget(
+                account.clone(),
+                money("0.50"),
+                "renewal".to_owned(),
+                user,
+                Some(&key(1)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            again,
+            AdjustOutcome::Replayed {
+                adjustment_id: Some(adjustment_id)
+            }
+        );
+        assert_eq!(credited().await, 1);
+        let total = sqlx::query_scalar!(
+            r#"SELECT adjustments AS "a!" FROM budget_accounts WHERE scope_kind = 'team'"#
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(total, money("0.50").amount());
+        // The same key with another request is refused and credits nothing.
+        assert_eq!(
+            l.repo
+                .adjust_budget(
+                    account.clone(),
+                    money("9.00"),
+                    "other".to_owned(),
+                    user,
+                    Some(&key(2))
+                )
+                .await
+                .unwrap_err(),
+            BillingError::IdempotencyMismatch
+        );
+        assert_eq!(credited().await, 1);
+        // A failed write leaves no record: a missing account does not burn the key.
+        let missing = AccountKey {
+            scope: litellm_domain::limits::LimitScope::owner(
+                ScopeKind::Team,
+                Ulid::new().to_string(),
+            ),
+            ..account
+        };
+        let other_key = IdempotencyKey {
+            key: "never-committed".to_owned(),
+            ..key(3)
+        };
+        assert!(matches!(
+            l.repo
+                .adjust_budget(
+                    missing,
+                    money("1.00"),
+                    "x".to_owned(),
+                    user,
+                    Some(&other_key)
+                )
+                .await
+                .unwrap_err(),
+            BillingError::AccountNotFound(_)
+        ));
+        let records = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM idempotency_keys WHERE key IN ('retry-key', 'never-committed')"#
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(records, 1, "only the committed adjustment holds a key");
     })
     .await;
 }

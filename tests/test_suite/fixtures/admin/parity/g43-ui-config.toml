@@ -1,0 +1,5 @@
+# Public catalog UI config routes (appendix A.2 g43).
+rows = [
+  ["GET", "/.well-known/litellm-ui-config", "route", "GET /ui/v1/config"],
+  ["GET", "/litellm/.well-known/litellm-ui-config", "route", "GET /ui/v1/config"],
+]

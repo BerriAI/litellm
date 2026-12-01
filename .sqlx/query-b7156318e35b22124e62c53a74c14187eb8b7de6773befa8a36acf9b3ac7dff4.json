@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT name, version, allowed_models, end_user_auto_create, end_user_cap\n                 FROM organizations WHERE id = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "allowed_models",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 3,
+        "name": "end_user_auto_create",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 4,
+        "name": "end_user_cap",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "b7156318e35b22124e62c53a74c14187eb8b7de6773befa8a36acf9b3ac7dff4"
+}

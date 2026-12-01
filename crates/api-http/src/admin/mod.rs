@@ -11,20 +11,25 @@
 
 pub mod agents;
 pub mod bootstrap;
+pub mod budgets;
 pub mod diagnostics;
 pub mod error;
 pub mod extract;
 pub mod identity;
 pub mod invitations;
+pub mod keys;
+pub mod license;
 pub mod mcp_settings;
 pub mod mcp_stdio;
-pub mod license;
 pub mod me;
+pub mod openapi;
 pub mod policies;
 pub mod policy_templates;
 pub mod prompts;
 pub mod sandbox;
 pub mod search_tools;
+pub mod settings;
+pub mod teams;
 
 use std::str::FromStr;
 use std::sync::Arc;

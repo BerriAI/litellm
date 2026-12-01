@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM information_schema.columns\n            WHERE table_schema = 'public' AND column_name IN ('logo', 'logo_bytes', 'favicon', 'favicon_bytes')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4970fd2e2a2ec3fb1a4a12c6d3b1c8b99b7e9990b472bcc0501f5fd6cbd799b8"
+}

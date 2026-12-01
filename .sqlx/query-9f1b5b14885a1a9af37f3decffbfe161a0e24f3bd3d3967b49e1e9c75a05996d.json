@@ -1,0 +1,58 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id, name, version, blocked, deleted_at IS NOT NULL AS \"deleted!\"\n                 FROM teams\n                WHERE ($1 OR org_id = ANY($2) OR id = ANY($3))\n                  AND (deleted_at IS NOT NULL) = $4\n                  AND ($5::text IS NULL OR (name, id) > ($5, $6::uuid))\n                ORDER BY name, id\n                LIMIT $7",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "blocked",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 5,
+        "name": "deleted!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "Bool",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "9f1b5b14885a1a9af37f3decffbfe161a0e24f3bd3d3967b49e1e9c75a05996d"
+}

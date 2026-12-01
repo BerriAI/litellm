@@ -1,0 +1,49 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.id, t.org_id, t.name, t.version, t.blocked\n                 FROM teams t\n                WHERE t.joinable AND t.deleted_at IS NULL AND NOT t.is_system AND NOT t.blocked\n                  AND t.org_id IN (SELECT org_id FROM memberships WHERE user_id = $1)\n                  AND NOT EXISTS (SELECT 1 FROM memberships m\n                                   WHERE m.user_id = $1 AND m.team_id = t.id)\n                  AND ($2::text IS NULL OR (t.name, t.id) > ($2, $3::uuid))\n                ORDER BY t.name, t.id\n                LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "blocked",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c4482f079dc868bad3e5051993a358f2635f3b2ac345866610446bd4e333a9de"
+}

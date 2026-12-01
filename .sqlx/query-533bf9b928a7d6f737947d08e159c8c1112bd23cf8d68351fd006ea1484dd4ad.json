@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT request_sha256 = encode($3, 'hex') AS \"same!\", resource_id, response\n             FROM idempotency_keys WHERE principal_id = $1 AND key = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "same!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 1,
+        "name": "resource_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "response",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      true
+    ]
+  },
+  "hash": "533bf9b928a7d6f737947d08e159c8c1112bd23cf8d68351fd006ea1484dd4ad"
+}

@@ -6,6 +6,7 @@ pub mod bench_outbox;
 pub mod bench_sequencer;
 pub mod bench_upstream;
 pub mod catalog_sync;
+pub mod console;
 pub mod coverage_gate;
 pub mod db;
 pub mod deps;

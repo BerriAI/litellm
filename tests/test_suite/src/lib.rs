@@ -5,13 +5,14 @@
 pub mod billing;
 pub mod browser;
 pub mod catalog_fixture;
+pub mod console;
 pub mod env;
 pub mod fake_destination;
 pub mod fake_e2b;
-pub mod fake_smtp;
 pub mod fake_guardrail_vendor;
 pub mod fake_ollama;
 pub mod fake_opensandbox;
+pub mod fake_smtp;
 pub mod faults;
 pub mod http_fixture;
 pub mod keycloak;

@@ -69,6 +69,24 @@ pub struct NewKey {
     /// The routes the key may call (`key_route_acl`); `None` allows every route.
     pub allowed_routes: Option<Vec<String>>,
     pub kind: KeyKind,
+    pub origin: KeyOrigin,
+}
+
+/// How a key came to exist: through the management API (`Manual`) or minted for the console's
+/// playground and assistant (`Playground`: short-lived, one live key per user and team).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOrigin {
+    Manual,
+    Playground,
+}
+
+impl KeyOrigin {
+    pub fn name(self) -> &'static str {
+        match self {
+            KeyOrigin::Manual => "manual",
+            KeyOrigin::Playground => "playground",
+        }
+    }
 }
 
 /// What a key is for: `SandboxSession` keys are issued with a harness session and are never
@@ -174,6 +192,9 @@ pub enum KeyError {
     /// The idempotency key was used with a different request (422).
     #[error("idempotency key reused with a different request")]
     IdempotencyMismatch,
+    /// An edit at a version the key has moved past (409 `version_conflict`).
+    #[error("the key changed since it was read")]
+    VersionConflict,
     #[error("claim window has passed")]
     ClaimExpired,
     /// The owner user is not active or no longer a member covering the key's team, or the
@@ -202,6 +223,7 @@ impl From<TenancyError> for KeyError {
             TenancyError::NotFound => KeyError::NotFound,
             TenancyError::Validation(why) => KeyError::Validation(why),
             TenancyError::Persistence(why) => KeyError::Persistence(why),
+            TenancyError::LicenseRequired { feature } => KeyError::LicenseRequired { feature },
             other @ (TenancyError::Conflict(_)
             | TenancyError::CascadeConflict { .. }
             | TenancyError::LicenseLimit(_)) => KeyError::Persistence(other.to_string()),
@@ -238,6 +260,18 @@ pub trait KeyRepo: Send + Sync {
         s: &IssuedSecret,
         idem: &IdempotencyKey,
     ) -> impl Future<Output = Result<(), KeyError>> + Send;
+
+    /// Issues the playground key `k` (origin `Playground`) after revoking every other live
+    /// playground key of the same owner and team, in one transaction serialized per owner and
+    /// team. `next_write` supplies the audit and event ids of each revocation. Returns the keys
+    /// it revoked.
+    fn replace_playground(
+        &self,
+        w: &KeyWrite,
+        k: &NewKey,
+        s: &IssuedSecret,
+        next_write: &(dyn Fn() -> KeyWrite + Send + Sync),
+    ) -> impl Future<Output = Result<Vec<ApiKeyId>, KeyError>> + Send;
 
     /// Issues `new_id` as the successor of the `active` predecessor, which becomes `rotating`
     /// until `grace_until`; the predecessor's pending claim, if any, is revoked.
@@ -334,4 +368,74 @@ pub struct KeyIssue<'a> {
 /// is the hook's to record.
 pub trait KeyIssuedHook: Send + Sync {
     fn issued<'a>(&'a self, issue: &'a KeyIssue<'a>) -> futures_util::future::BoxFuture<'a, ()>;
+}
+
+/// A key as the management API lists and shows it: never its hash or secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRow {
+    pub id: ApiKeyId,
+    pub team: TeamId,
+    pub project: Option<ProjectId>,
+    pub owner: Option<UserId>,
+    pub owner_service_account: Option<ServiceAccountId>,
+    pub name: Option<String>,
+    pub state: String,
+    pub prefix: Option<String>,
+    pub scopes: Vec<String>,
+    pub allowed_models: Vec<String>,
+    pub allowed_tags: Vec<String>,
+    pub default_tags: Vec<String>,
+    pub expires_at: Option<Timestamp>,
+    pub origin: String,
+    pub version: u64,
+    pub deleted: bool,
+}
+
+/// What a key list is narrowed to, beside the caller's visible scope.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyListFilter {
+    /// Matches the start of the key's name or its prefix.
+    pub q: Option<String>,
+    /// Shows the deleted keys only.
+    pub deleted: bool,
+    pub project: Option<ProjectId>,
+    pub owner: Option<UserId>,
+}
+
+/// The fields of a key an administrator may change in place; `None` leaves a field alone. Wider
+/// access (more scopes, a later expiry, other network controls) is a new key by rotation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyPatch {
+    pub name: Option<String>,
+    pub allowed_models: Option<Vec<String>>,
+    pub allowed_tags: Option<Vec<String>>,
+    pub default_tags: Option<Vec<String>>,
+    pub policies: Option<Vec<String>>,
+    pub allowed_prompts: Option<Vec<String>>,
+    pub allowed_search_tools: Option<Vec<String>>,
+}
+
+/// Listing, reading and editing keys for the management API (design §8.11.3).
+pub trait KeyAdminRepo: Send + Sync {
+    /// The keys `scope` can see, narrowed by `filter`, ordered by id after `after`; the
+    /// visibility predicate is part of the query.
+    fn list_keys(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        filter: &KeyListFilter,
+        after: Option<ApiKeyId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<KeyRow>, KeyError>> + Send;
+
+    fn get_key(&self, id: ApiKeyId) -> impl Future<Output = Result<KeyRow, KeyError>> + Send;
+
+    /// Updates the key at `expected_version` (`Validation` naming the version when it moved),
+    /// audits the write and bumps its organization's revision; returns the new version.
+    fn update_key(
+        &self,
+        w: &KeyWrite,
+        id: ApiKeyId,
+        expected_version: u64,
+        patch: &KeyPatch,
+    ) -> impl Future<Output = Result<u64, KeyError>> + Send;
 }

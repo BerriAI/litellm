@@ -151,3 +151,12 @@ bytes a real Ollama sends.
 `fixtures/tokenizer/hf/gpt2/SOURCE.md` into a new empty directory outside the tree and check the
 SHA-256 recorded there. Without the variable, `LITELLM_TEST_MODE=local` skips the cases and records
 them in `skipped.tsv`, `release` and `record` fail them.
+
+## Console browser tests (plan P10 Task 45)
+
+`console_e2e::*` drive `console/e2e/*.spec.ts` with Playwright's Chromium against a gateway
+process that serves `console/dist`. They need `LITELLM_TEST_BROWSER=1`, `LITELLM_TEST_NETWORK=1`,
+`node`, `npm` and the browser: `cd console && npx playwright install chromium` (only Chromium,
+into `~/Library/Caches/ms-playwright`). Without them `LITELLM_TEST_MODE=local` skips the cases
+and records `missing: LITELLM_TEST_BROWSER,playwright_browsers` in `skipped.tsv`; `release` and
+`record` fail them.

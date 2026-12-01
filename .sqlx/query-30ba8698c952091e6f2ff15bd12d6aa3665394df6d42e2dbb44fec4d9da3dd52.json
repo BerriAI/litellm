@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE settings SET value = $5, version = version + 1, updated_at = now()\n                        WHERE namespace = $1 AND owner_org IS NOT DISTINCT FROM $2\n                          AND owner_team IS NOT DISTINCT FROM $3 AND version = $4\n                    RETURNING version AS \"version!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "30ba8698c952091e6f2ff15bd12d6aa3665394df6d42e2dbb44fec4d9da3dd52"
+}

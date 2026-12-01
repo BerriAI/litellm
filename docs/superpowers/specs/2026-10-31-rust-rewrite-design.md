@@ -2738,7 +2738,7 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 
 | 资源 | 操作 | 权限 | 作用域 | 门控 |
 |---|---|---|---|---|
-| `organizations` | CRUD；`members`（add、update role、remove） | `organizations:read/write` | P（创建、删除）；O（更新本组织、成员） | —（核心，§8.17.2 组织） |
+| `organizations` | CRUD；`members`（add、update role、remove） | `organizations:read/write` | P（创建、删除、其余全部字段）；O（更新本组织的名称 `organizations:update_profile`、成员；模型白名单与终端用户开关、限额是平台设置，O 不可改，用户裁定 2026-12-01） | —（核心，§8.17.2 组织） |
 | `teams` | CRUD（`?state=deleted` 查看软删除）；`members`（add、bulk、update、remove）；`member-permissions`；`?joinable=true`；`join` | `teams:read/write` | P；O；T（成员） | 已删除实体视图：—（核心；旧 UI 只显示 Enterprise 预告横幅、不门控，`ui/litellm-dashboard/src/components/DeletedTeamsPage/DeletedTeamsPage.tsx:22`） |
 | `projects` | CRUD；项目模型配额（LimitPolicy 中的 `resource_budgets`） | `projects:read/write` | P；O；T | `projects` |
 | `users` | CRUD；`bulk-create`、`bulk-update`；`block`、`unblock` | `users:read/write` | P；O（本组织成员） | limit `max_users`（§8.17.9） |
@@ -5219,6 +5219,7 @@ RBAC：
 - **语义（偏离 DDL 注释与"空 = 不受限"的惯例）**：key、project、team 三层的 `allowed_prompts` 是 allowlist，空列表表示不得引用任何 prompt（fail closed）。`Principal.prompts`（`PromptAllowance`）由 key、project（有则）、team 三层的列表组成，一个 prompt 名称必须被每一层同时列出才被允许，任何一层为空、名称未知、或没有任何层都拒绝。无 key 的调用者（JWT、webhook、trusted header）与系统主体只有 team 层。`scripts/schema.sql` 里这几列的注释已改为"空 = 不得引用任何 prompt"。组织没有该列，所以组织层不参与；解析一个被允许的名称时仍只在调用者组织的私有 prompt 与授予它的全局 prompt 中查找，组织之外的 prompt 等同不存在（Task 8 实现）。
 - **绑定写入点**：创建 key 的 `KeyRequest.allowed_prompts`（名称合法且至多 1000 个，列出任何名称需 `scoped_prompts` 许可，`Gate::check_write` 以 `GatedConfig::Names` 分类，绑定为空不问许可，轮换与认领从前任复制）；`PromptBindings::set` 改 team 的绑定（`Action::Write(Teams)`，team 不可读按 404，可读不可写按 403；首次绑定或加名称需许可，缩小与清空不需要；写入同一事务更新 team、使组织配置修订加一并写 `team.prompts_bind` 审计，审计只含两个列表的 SHA-256、数量，不含名称；并发修改按预期列表比较，不一致为冲突）。project 层只读接入（列已有，写入面不在本任务）。keys、teams 目前没有 HTTP 管理路由，所以绑定写入先以用例层提供。
 - **授权矩阵**：Member、Viewer 的 `Read(Prompts)` 已按上文"读权限"落地（2026-11-30）。
+- **TeamAdmin、ProjectAdmin 的读权限（用户裁定 2026-12-01，回写）**：`TeamAdmin` 与 `ProjectAdmin` 也获得 `Read(Prompts)`，范围只限自己的 team、自己的 project（`grant_reaches` 按 team id、project id 精确匹配，绝不触及其他 team、project 或组织），可见内容与 `Member` 相同（含模板内容，不是 `Viewer` 的仅元数据），`Write`、`Test` 仍然没有。用例层为此补了一条：`PromptRepo::project_scopes` 由 project 行取其组织与 team（已删除的 project 或 team 不返回），`read_scopes` 把 project 授权行变成带 project 的读范围，`allowed_in` 与 `agent_scope` 带上 project。矩阵行与测试：`domain::platform`、`domain::authz_matrix`、`app::prompts::service::{team_admin_reads_its_teams_prompts_with_content_and_never_another_teams_or_writes, project_admin_reads_only_its_projects_prompts_and_never_writes}`。
 
 实现回写（P9 Task 8，用户标准裁定"取推荐项"，偏离与补充已记录）：
 - **展开位置与形态**：`PromptExpander::expand(principal, protocol, body)` 在 `freeze` 里、`from_value` 之前调用（只对 `Source::Json`，内部子调用的 `Source::Typed` 不展开）。只有 chat（`messages`）、text completion（`prompt`，模板消息与客户端文本以空行连接）和 responses（`input`）三类协议展开，其他协议的 body 原样保留。body 没有 `prompt_id` 时什么都不做，不访问 PG。`prompt_version`、`prompt_environment`、`prompt_variables`、`prompt_label` 与 `prompt_id` 一起移除（`prompt_label` 目前只接受不使用），`ignore_prompt_manager_model` 与 `ignore_prompt_manager_optional_params` 是请求体里的布尔字段，同样移除。客户端其余字段原样保留，模板参数覆盖同名客户端参数。

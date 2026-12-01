@@ -7,8 +7,11 @@ use axum::Router;
 use axum::extract::{Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
+use http::StatusCode;
+use litellm_app::admin::me::{KeyError, PlaygroundFlows};
 use litellm_app::identity::local::LocalFlows;
 use litellm_domain::authz::{Caller, RoleScope};
+use litellm_domain::ids::TeamId;
 use litellm_util::secret::SecretValue;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,7 +19,7 @@ use serde_json::{Value, json};
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, json_body};
 use super::identity::own_user;
-use super::ok;
+use super::{created, ok, parsed};
 use crate::session::{PublicEdge, set_session_cookies};
 
 pub fn router<Au, Lo>(auth: Au, service: Arc<Lo>, edge: PublicEdge) -> Router
@@ -52,6 +55,7 @@ fn caller_kind(caller: &Caller) -> &'static str {
     }
 }
 
+#[utoipa::path(get, path = "/admin/v1/me", tag = "me", responses((status = 200, body = crate::admin::openapi::MeReply), (status = 401, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn me<Au: AdminAuthority, Lo: LocalFlows>(
     State(_): State<Group<Au, Lo>>,
     caller: AdminCaller,
@@ -97,4 +101,82 @@ async fn change_password<Au: AdminAuthority, Lo: LocalFlows>(
     set_session_cookies(&mut resp, &issued, &st.edge.cookies)
         .map_err(|error| AdminError::internal(&error))?;
     Ok(resp)
+}
+
+impl From<KeyError> for AdminError {
+    fn from(error: KeyError) -> AdminError {
+        match error {
+            KeyError::Forbidden | KeyError::OwnerUnavailable => AdminError::forbidden(),
+            KeyError::NotFound => AdminError::not_found(),
+            KeyError::InvalidTransition(_) => AdminError::new(
+                StatusCode::CONFLICT,
+                "invalid_transition",
+                "the key is not in a state that allows this",
+            ),
+            KeyError::SecretAlreadyIssued { key } => {
+                AdminError::secret_already_issued(json!({"key_id": key}))
+            }
+            KeyError::IdempotencyMismatch => AdminError::idempotency_mismatch(),
+            KeyError::VersionConflict => AdminError::version_conflict(),
+            KeyError::ClaimExpired => AdminError::new(
+                StatusCode::CONFLICT,
+                "claim_expired",
+                "the claim window has passed",
+            ),
+            KeyError::Validation(_) => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_failed",
+                "the request is not valid",
+            ),
+            KeyError::NetworkExceedsCaller => AdminError::new(
+                StatusCode::FORBIDDEN,
+                "network_exceeds_caller",
+                "the key's network controls exceed those of the issuing key",
+            ),
+            KeyError::LicenseRequired { feature } => AdminError::license_required(feature),
+            KeyError::Fenced(_) | KeyError::Persistence(_) => AdminError::internal(&error),
+        }
+    }
+}
+
+/// `POST /admin/v1/me/playground-keys` (design §8.11.3, §8.25.1; plan Task 13b): the calling
+/// console user's short-lived key for the playground and the assistant.
+pub fn playground_router<Au, P>(auth: Au, service: Arc<P>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    P: PlaygroundFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/me/playground-keys",
+            post(playground_key::<Au, P>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+struct PlaygroundKeyBody {
+    team_id: String,
+}
+
+#[utoipa::path(post, path = "/admin/v1/me/playground-keys", tag = "me", request_body = PlaygroundKeyBody, responses((status = 201, description = "A one-hour key with scopes inference and mcp; no-store", body = crate::admin::openapi::PlaygroundKeyReply), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
+async fn playground_key<Au: AdminAuthority, P: PlaygroundFlows>(
+    State(st): State<Group<Au, P>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: PlaygroundKeyBody = json_body(&parts.headers, body).await?;
+    let team: TeamId = parsed(&body.team_id, "team_id")?;
+    let issued = st.service.issue_playground_key(&caller.actor, team).await?;
+    Ok(created(&json!({
+        "key_id": issued.key,
+        "secret": issued.secret.expose(),
+        "expires_at": issued.expires_at.to_string(),
+    })))
 }

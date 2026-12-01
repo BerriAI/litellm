@@ -38,30 +38,30 @@ use litellm_domain::platform::prompt::template::valid_name as valid_prompt_name;
 use litellm_domain::platform::search::valid_name as valid_search_tool_name;
 use litellm_domain::state::api_key::BlockReason;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
-use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo, principal_id};
+use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo, RequiredPolicy};
 use litellm_ports::keys::{
-    Issued, IssuedSecret, KeyError, KeyIssue, KeyIssuedHook, KeyKind, KeyNetworkUse, KeyOwner,
-    KeyRepo, KeyWrite, NewKey, StoredKey,
+    Issued, IssuedSecret, KeyError, KeyIssue, KeyIssuedHook, KeyKind, KeyNetworkUse, KeyOrigin,
+    KeyOwner, KeyRepo, KeyWrite, NewKey, StoredKey,
 };
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::tenancy::{Actor, LimitTarget, TenancyError, TenancyRepo};
 use litellm_util::secret::SecretValue;
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::idempotent::{principal_id, request_digest, resolve};
 use super::tenancy::{audit_entry, hide_missing};
 use crate::auth::KeyNetwork;
 use crate::license::{Gate, GatedConfigEntry, GatedConfigSource, GatedObject, LicenseError};
 
-/// Request members never part of the idempotency digest (D28: secrets are not digested).
-const SECRET_FIELDS: [&str; 5] = ["key", "api_key", "secret", "token", "password"];
 /// Random bytes drawn per key part; rejection sampling keeps 31 of every 32 bytes on average.
 const PREFIX_BYTES: usize = 32;
 const SECRET_BYTES: usize = 96;
 /// Draws before giving up on rendering (each draw fails with negligible probability).
 const RENDER_ATTEMPTS: usize = 4;
-/// `idempotency_keys.key` length bounds (DDL CHECK).
-const IDEMPOTENCY_KEY_MAX: usize = 255;
+/// How long a playground key lives (§8.11.3): the console re-requests one when it runs out.
+const PLAYGROUND_TTL: Duration = Duration::from_secs(3600);
+/// The name every playground key carries.
+const PLAYGROUND_KEY_NAME: &str = "playground";
 
 /// Who a requested key belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +95,14 @@ pub struct KeyRequest {
     pub allowed_cidrs: Option<Vec<IpNet>>,
     /// The routes the key may call (`key_route_acl`); `None` allows every route.
     pub allowed_routes: Option<Vec<String>>,
+}
+
+/// A freshly minted playground key: the one response that carries its plaintext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaygroundKey {
+    pub key: ApiKeyId,
+    pub secret: SecretValue,
+    pub expires_at: Timestamp,
 }
 
 /// The persistence a [`Keys`] works over.
@@ -269,14 +277,85 @@ where
             allowed_cidrs,
             allowed_routes,
             kind: KeyKind::Standard,
+            origin: KeyOrigin::Manual,
         };
         let (secret, s) = self.render()?;
         self.repo
             .create(&self.write(actor, now), &k, &s, &idem)
             .await?;
         tracing::info!(event = "key_issued", key = %id, prefix = %s.prefix);
-        self.notify_issued(target.org, Some(req.team), id, &secret).await;
+        self.notify_issued(target.org, Some(req.team), id, &secret)
+            .await;
         Ok(Issued { key: id, secret })
+    }
+
+    /// Mints the caller's playground key for `team` (§8.11.3): scopes `inference` and `mcp`, one
+    /// hour to live, bound by the owner's own budgets and limits. Only a signed-in console user
+    /// asks, for themselves and for a team they could issue their own key in; every other caller,
+    /// and a team they cannot see, is refused. The caller's earlier playground key for the team
+    /// is revoked in the same transaction, so at most one is ever live.
+    pub async fn issue_playground(
+        &self,
+        actor: &Actor,
+        team: TeamId,
+    ) -> Result<PlaygroundKey, KeyError> {
+        let Caller::Session { user } = actor.subject.caller else {
+            return Err(KeyError::Forbidden);
+        };
+        let now = self.clock.now();
+        let place = self
+            .tenancy
+            .load_target(LimitTarget::Team(team))
+            .await
+            .map_err(|e| hide(actor, e.into()))?;
+        let target = Target {
+            owner_user: Some(user),
+            ..place
+        };
+        permit_key(actor, Action::Write(AdminResource::Keys), &target)?;
+        if target.team != Some(team) {
+            return Err(KeyError::Forbidden);
+        }
+        let expires_at = now
+            .checked_add(PLAYGROUND_TTL)
+            .map_err(|e| KeyError::Validation(e.to_string()))?;
+        let id = ApiKeyId::new(self.ids.ulid());
+        let key = NewKey {
+            id,
+            team,
+            project: None,
+            owner: KeyOwner::User(user),
+            name: PLAYGROUND_KEY_NAME.to_owned(),
+            scopes: BTreeSet::from([KeyScope::Inference, KeyScope::Mcp]),
+            allowed_models: Vec::new(),
+            allowed_prompts: Vec::new(),
+            allowed_search_tools: Vec::new(),
+            policies: Vec::new(),
+            allowed_tags: Vec::new(),
+            default_tags: Vec::new(),
+            limit_policy: None,
+            expires_at: Some(expires_at),
+            rotation_interval: None,
+            allowed_cidrs: None,
+            allowed_routes: None,
+            kind: KeyKind::Standard,
+            origin: KeyOrigin::Playground,
+        };
+        let (secret, s) = self.render()?;
+        let next_write = || self.write(actor, now);
+        let revoked = self
+            .repo
+            .replace_playground(&next_write(), &key, &s, &next_write)
+            .await?;
+        tracing::info!(
+            event = "playground_key_issued", key = %id, prefix = %s.prefix,
+            replaced = revoked.len()
+        );
+        Ok(PlaygroundKey {
+            key: id,
+            secret,
+            expires_at,
+        })
     }
 
     /// Rotates an `active` key (`keys:rotate` at it): the successor keeps its owner and bound
@@ -787,61 +866,15 @@ fn idempotency_key(
     key: &str,
     request: &serde_json::Value,
 ) -> Result<IdempotencyKey, KeyError> {
-    if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX {
-        return Err(KeyError::Validation(format!(
-            "`Idempotency-Key` must be 1 to {IDEMPOTENCY_KEY_MAX} bytes"
-        )));
-    }
-    let principal_id = principal_id(actor);
-    // The digest covers the operation and its target key, so one idempotency key reused for
-    // another operation or key is a mismatch even with an identical body.
-    let envelope = serde_json::json!({
-        "op": op,
-        "target": target.map(|t| t.to_string()),
-        "body": request,
-    });
-    let mut canonical = String::new();
-    canonical_json(&envelope, &mut canonical).map_err(|e| KeyError::Validation(e.to_string()))?;
+    let key = resolve(RequiredPolicy::Required, Some(key))
+        .map_err(|e| KeyError::Validation(e.to_string()))?
+        .ok_or_else(|| KeyError::Validation("`Idempotency-Key` is required".to_owned()))?;
+    let target = target.map(|t| t.to_string());
     Ok(IdempotencyKey {
-        principal_id,
-        key: key.to_owned(),
-        request_sha256: Sha256::digest(canonical.as_bytes()).into(),
+        principal_id: principal_id(actor),
+        key,
+        request_sha256: request_digest(op, target.as_deref(), request),
     })
-}
-
-/// Canonical JSON (D28): object members sorted by name, secret members dropped, no whitespace.
-fn canonical_json(v: &serde_json::Value, out: &mut String) -> Result<(), serde_json::Error> {
-    match v {
-        serde_json::Value::Object(map) => {
-            let mut members: Vec<_> = map
-                .iter()
-                .filter(|(name, _)| !SECRET_FIELDS.contains(&name.as_str()))
-                .collect();
-            members.sort_by(|a, b| a.0.cmp(b.0));
-            out.push('{');
-            for (i, (name, value)) in members.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(name)?);
-                out.push(':');
-                canonical_json(value, out)?;
-            }
-            out.push('}');
-        }
-        serde_json::Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                canonical_json(item, out)?;
-            }
-            out.push(']');
-        }
-        scalar => out.push_str(&serde_json::to_string(scalar)?),
-    }
-    Ok(())
 }
 
 impl<R, I, T, S, C, G, L> GatedConfigSource for Keys<R, I, T, S, C, G, L>
@@ -919,4 +952,102 @@ pub fn render_issued(rng: &impl SecretRng) -> Result<(SecretValue, IssuedSecret)
     Err(KeyError::Persistence(
         KeyFormatError::NotEnoughEntropy.to_string(),
     ))
+}
+
+/// What the HTTP layer needs from key management (design §8.11.3; plan P10 Task 13).
+pub trait KeyFlows: Send + Sync + 'static {
+    fn create(
+        &self,
+        actor: &Actor,
+        req: KeyRequest,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<Issued, KeyError>> + Send;
+
+    fn rotate(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<Issued, KeyError>> + Send;
+
+    fn claim(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<Issued, KeyError>> + Send;
+
+    fn revoke(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+    ) -> impl std::future::Future<Output = Result<(), KeyError>> + Send;
+
+    fn block(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+    ) -> impl std::future::Future<Output = Result<(), KeyError>> + Send;
+
+    fn unblock(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+    ) -> impl std::future::Future<Output = Result<(), KeyError>> + Send;
+}
+
+impl<R, I, T, S, C, G, L> KeyFlows for Keys<R, I, T, S, C, G, L>
+where
+    R: KeyRepo + 'static,
+    I: IdempotencyRepo + 'static,
+    T: TenancyRepo + 'static,
+    S: SecretRng + 'static,
+    C: Clock + 'static,
+    G: IdGen + 'static,
+    L: LicenseRepo + 'static,
+{
+    async fn create(
+        &self,
+        actor: &Actor,
+        req: KeyRequest,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<Issued, KeyError> {
+        Keys::create(self, actor, req, idem_key, request).await
+    }
+
+    async fn rotate(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<Issued, KeyError> {
+        Keys::rotate(self, actor, key, idem_key, request).await
+    }
+
+    async fn claim(
+        &self,
+        actor: &Actor,
+        key: ApiKeyId,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<Issued, KeyError> {
+        Keys::claim(self, actor, key, idem_key, request).await
+    }
+
+    async fn revoke(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
+        Keys::revoke(self, actor, key).await
+    }
+
+    async fn block(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
+        Keys::block(self, actor, key).await
+    }
+
+    async fn unblock(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
+        Keys::unblock(self, actor, key).await
+    }
 }

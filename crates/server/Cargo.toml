@@ -70,6 +70,7 @@ http.workspace = true
 tracing.workspace = true
 sha2.workspace = true
 hex.workspace = true
+rust-embed.workspace = true
 url.workspace = true
 ipnet.workspace = true
 ulid.workspace = true

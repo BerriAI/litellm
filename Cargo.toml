@@ -140,6 +140,7 @@ hdrhistogram = { version = "7", default-features = false }
 http-body-util = "0.1"
 ed25519-dalek = { version = "2.2", features = ["pkcs8", "pem"] }
 regex = "1"
+rust-embed = "=8.14.0"
 aho-corasick = "1"
 unicode-normalization = "0.1"
 cel-parser = "0.10.1"

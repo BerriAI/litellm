@@ -25,6 +25,7 @@ CREATE TABLE teams (
   allowed_tags text[] NOT NULL DEFAULT '{}', default_tags text[] NOT NULL DEFAULT '{}',
   end_user_sources text[] NOT NULL DEFAULT '{header,body_user}', priority_class text, is_system boolean NOT NULL DEFAULT false,
   ptu_share numeric CHECK (ptu_share > 0 AND ptu_share <= 1),
+  joinable boolean NOT NULL DEFAULT false,   -- P10：true = 成员可自助加入（设计 §8.11.2 `?joinable=true`、`join`）
   store_policy jsonb,   -- P4：NULL 等于 honor 加 30 天（§8.15）
   logging_policy jsonb,   -- P8（§8.19.8）
   allow_request_modification boolean NOT NULL DEFAULT false,   -- P8 H-T39-2：false = 请求体不得带 guardrails 等字段（fail closed）
@@ -125,7 +126,7 @@ CREATE TABLE api_keys (
   scopes text[] NOT NULL DEFAULT '{inference}', allowed_models text[] NOT NULL DEFAULT '{}', allowed_tags text[] NOT NULL DEFAULT '{}',
   default_tags text[] NOT NULL DEFAULT '{}', end_user_sources text[], limit_policy jsonb, priority_class text, bound_role text,
   kind text NOT NULL DEFAULT 'standard' CHECK (kind IN ('standard','sandbox_session','oauth_session')),
-  origin text NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual','cli_login','jwt_mapping')),
+  origin text NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual','cli_login','jwt_mapping','playground')),
   expires_at timestamptz, predecessor_key_id uuid REFERENCES api_keys (id), claim_expires_at timestamptz, grace_until timestamptz,
   -- 轮换谱系根（P2 终审 E-FR-1 ②）：首个 key 为自身 id，successor 继承前任的根；key 级预算账户与限流作用域按根归属
   lineage_root_id uuid NOT NULL,
@@ -1544,5 +1545,25 @@ BEGIN
   END IF;
 END
 $$;
+
+
+-- P10 管理面（plan P10 Task 2 的一部分，D18、§8.11.9）：类型化设置与控制台品牌资源。
+-- `settings` 的键为 (namespace, owner_org, owner_team)，全局行两者皆空；`owner_team` 非空时 `owner_org` 必非空。
+CREATE TABLE settings (
+  namespace text NOT NULL CHECK (namespace IN ('pricing', 'routing-defaults', 'request-logging', 'websearch-interception',
+    'observability', 'release-check', 'ui-settings', 'hub', 'tenant-defaults.team', 'tenant-defaults.user')),
+  owner_org uuid REFERENCES organizations (id), owner_team uuid REFERENCES teams (id),
+  value jsonb NOT NULL, version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (owner_team IS NULL OR owner_org IS NOT NULL),
+  UNIQUE NULLS NOT DISTINCT (namespace, owner_org, owner_team)
+);
+-- 控制台 logo 与 favicon 的唯一存储（SSOT）：`/ui/v1/logo`、`/ui/v1/favicon` 与 `ui-settings` 都读这里，只存位图。
+CREATE TABLE ui_assets (
+  kind text PRIMARY KEY CHECK (kind IN ('logo', 'favicon')),
+  content_type text NOT NULL CHECK (content_type IN ('image/png', 'image/jpeg', 'image/webp', 'image/x-icon')),
+  bytes bytea NOT NULL CHECK (octet_length(bytes) BETWEEN 1 AND 524288),
+  etag text NOT NULL, updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()
+);
 
 INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
