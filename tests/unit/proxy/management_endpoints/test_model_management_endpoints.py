@@ -9721,10 +9721,14 @@ class TestTeamMemberAutoRouterWrites:
         self, endpoint: str
     ) -> None:
         original: Final = self._row()
-        row: Final = original.model_copy(update={"litellm_params": {
-            "model": "auto_router/complexity_router",
-            "complexity_router_config": {"tiers": {"SIMPLE": "allowed"}, "default_model": "allowed"},
-        }})
+        row: Final = original.model_copy(
+            update={
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {"tiers": {"SIMPLE": "allowed"}, "default_model": "allowed"},
+                }
+            }
+        )
         stored_params: Final = copy.deepcopy(row.litellm_params)
         database: Final = self._database(self._team(), row)
         operations: Final = self._default_model_writes(row, self._defaultless_config(), None)
@@ -9748,10 +9752,14 @@ class TestTeamMemberAutoRouterWrites:
         row: Final = (
             original
             if default_source == "deployment"
-            else original.model_copy(update={"litellm_params": {
-                "model": "auto_router/complexity_router",
-                "complexity_router_config": {"tiers": {"SIMPLE": "allowed"}},
-            }})
+            else original.model_copy(
+                update={
+                    "litellm_params": {
+                        "model": "auto_router/complexity_router",
+                        "complexity_router_config": {"tiers": {"SIMPLE": "allowed"}},
+                    }
+                }
+            )
         )
         config: Final = (
             self._defaultless_config()
@@ -9764,10 +9772,17 @@ class TestTeamMemberAutoRouterWrites:
         )
         with (
             self._environment(database, row),
-            patch("litellm.proxy.proxy_server.proxy_config.add_deployment", new=AsyncMock(return_value=ReconcileOutcome(  # test-quality-ok: [TQ008] model reload I/O boundary
-                still_desired=frozenset((row.model_id,)), live_after=frozenset((row.model_id,))
-            ))),
-            patch("litellm.proxy.management_endpoints.model_management_endpoints.append_team_models", new=AsyncMock()),  # test-quality-ok: [TQ008] team allowlist persistence boundary
+            patch(
+                "litellm.proxy.proxy_server.proxy_config.add_deployment",
+                new=AsyncMock(
+                    return_value=ReconcileOutcome(  # test-quality-ok: [TQ008] model reload I/O boundary
+                        still_desired=frozenset((row.model_id,)), live_after=frozenset((row.model_id,))
+                    )
+                ),
+            ),
+            patch(
+                "litellm.proxy.management_endpoints.model_management_endpoints.append_team_models", new=AsyncMock()
+            ),  # test-quality-ok: [TQ008] team allowlist persistence boundary
         ):
             await operations[endpoint]()
         table: Final = database.db.litellm_proxymodeltable
