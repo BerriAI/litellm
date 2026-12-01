@@ -563,13 +563,11 @@ pub(crate) fn created<V>(id: &str, view: V) -> Created<V> {
 /// A job reference that carries its parent: `{parent}:{child}`. The ids are the upstream's own
 /// and never contain `:`.
 pub(crate) fn nested_ref(parent: &str, child: &str) -> ProviderJobRef {
-    ProviderJobRef::new(format!("{parent}{NESTED_SEPARATOR}{child}"))
+    ProviderJobRef::nested(parent, child)
 }
 
 pub(crate) fn split_ref(job: &ProviderJobRef) -> Result<(&str, &str), UpstreamError> {
     job.expose()
-        .split_once(NESTED_SEPARATOR)
+        .split_once(litellm_ports::provider::NESTED_SEPARATOR)
         .ok_or_else(|| refused(UpstreamErrorClass::Server))
 }
-
-const NESTED_SEPARATOR: char = ':';

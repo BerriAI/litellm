@@ -12,7 +12,7 @@ use litellm_domain::controls::rules::Capability;
 use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::ids::{ModelGroupId, OperationId};
 use litellm_domain::managed::ManagedId;
-use litellm_ports::async_jobs::NewAsyncJob;
+use litellm_ports::async_jobs::{NewAsyncJob, StreamedRun};
 use litellm_ports::billing::{BillingRepo, OperationKey, SettleItem, SettleOutcome, Settled};
 use litellm_ports::cache::CacheStore;
 use litellm_ports::clock::{Clock, IdGen, RandomDraw};
@@ -132,6 +132,16 @@ pub trait CallAdmission: Send + Sync {
         t: Ticket,
         key: &'a OperationKey,
         job: NewAsyncJob,
+        actual_tokens: u64,
+    ) -> BoxFuture<'a, Result<ManagedId, AdmissionFailure>>;
+
+    fn accept_stopped_run<'a>(
+        &'a self,
+        t: Ticket,
+        key: &'a OperationKey,
+        run: StreamedRun,
+        abandon_at: jiff::Timestamp,
+        observed_usage: Option<serde_json::Value>,
         actual_tokens: u64,
     ) -> BoxFuture<'a, Result<ManagedId, AdmissionFailure>>;
 
@@ -280,6 +290,26 @@ where
             phase,
             deadline_at,
             first_poll_in,
+        ))
+    }
+
+    fn accept_stopped_run<'a>(
+        &'a self,
+        t: Ticket,
+        key: &'a OperationKey,
+        run: StreamedRun,
+        abandon_at: jiff::Timestamp,
+        observed_usage: Option<serde_json::Value>,
+        actual_tokens: u64,
+    ) -> BoxFuture<'a, Result<ManagedId, AdmissionFailure>> {
+        Box::pin(AdmissionService::accept_stopped_run(
+            self,
+            t,
+            key,
+            run,
+            abandon_at,
+            observed_usage,
+            actual_tokens,
         ))
     }
 

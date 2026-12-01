@@ -352,7 +352,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         emitted: &Emitted,
     ) -> Result<(), NotContinued> {
         let cx = ContinuationContext {
-            enabled: f.policy.mid_stream_continuation,
+            enabled: f.policy.mid_stream_continuation && !f.single_attempt(),
             continuations: cut.continuations,
             error_class: cut.class,
             constrained: E::constrains_output(&f.req)

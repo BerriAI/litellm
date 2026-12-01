@@ -329,11 +329,22 @@ async fn versions<Au: AdminAuthority, S: PromptFlows>(
     page: Page,
 ) -> Result<Response, AdminError> {
     let id: PromptId = path_id(&id)?;
-    let rows = st
+    let read = st
         .service
         .versions(&caller.actor, id, &AllowedPrompts::Unrestricted)
         .await?;
-    Ok(page.reply(rows, |row| row.id.to_string(), version_json))
+    let content_visible = read.content_visible;
+    Ok(page.reply(
+        read.rows,
+        |row| row.id.to_string(),
+        |row| {
+            let mut shown = version_json(row);
+            if !content_visible && let Some(map) = shown.as_object_mut() {
+                map.remove("template");
+            }
+            shown
+        },
+    ))
 }
 
 async fn put<Au: AdminAuthority, S: PromptFlows>(

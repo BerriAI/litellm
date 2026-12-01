@@ -550,6 +550,29 @@ impl PromptRepo for PgPromptRepo {
         rows.into_iter().map(PromptDbRow::into_prompt).collect()
     }
 
+    async fn team_orgs(
+        &self,
+        teams: &[TeamId],
+    ) -> Result<std::collections::BTreeMap<TeamId, OrgId>, PromptRepoError> {
+        let ids: Vec<Uuid> = teams.iter().map(|t| to_uuid(t.ulid())).collect();
+        let rows = sqlx::query!(
+            "SELECT id, org_id FROM teams WHERE id = ANY($1) AND deleted_at IS NULL",
+            &ids
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    TeamId::new(from_uuid(r.id)),
+                    OrgId::new(from_uuid(r.org_id)),
+                )
+            })
+            .collect())
+    }
+
     async fn list_visible(&self, scope: AgentScope) -> Result<Vec<Prompt>, PromptRepoError> {
         let rows = sqlx::query_as!(
             PromptDbRow,
