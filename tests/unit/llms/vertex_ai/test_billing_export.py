@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date
 
 import httpx
@@ -34,15 +34,23 @@ class _FakeBigQuery:
         return httpx.Response(200, json=self.answer) if isinstance(self.answer, dict) else self.answer
 
 
-async def _fetch(api: _FakeBigQuery, **options):
+async def _fetch(
+    api: _FakeBigQuery,
+    *,
+    table: str = _TABLE,
+    service_names: Sequence[str] = ("Vertex AI",),
+    project_ids: Sequence[str] = (),
+    endpoint: str | None = None,
+) -> Mapping[str, float] | GcpBillingExportRequestFailed:
     return await fetch_gcp_daily_costs(
         date(2026, 9, 20),
         date(2026, 9, 21),
-        table=options.pop("table", _TABLE),
-        service_names=options.pop("service_names", ("Vertex AI",)),
+        table=table,
+        service_names=service_names,
+        project_ids=project_ids,
+        endpoint=endpoint,
         token=api.token,
         http_post=api.post,
-        **options,
     )
 
 
