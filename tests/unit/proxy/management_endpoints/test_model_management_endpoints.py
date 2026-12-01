@@ -7014,6 +7014,8 @@ class TestStrategyRouterWriteValidation:
 
         async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
             self.raw_calls.append((sql, args))
+            if "AS tags" in sql:
+                return []
             if "AS litellm_params" in sql:
                 return [row for row in self.tuning_rows if row.get("model_id") != args[0]]
             return [{"model": model} for model in self.db_models] if "AS model" in sql else []
