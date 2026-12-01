@@ -1,6 +1,7 @@
 mod fetch;
 mod host;
 mod live;
+mod merge;
 mod payload;
 mod placement;
 mod published;
@@ -657,7 +658,7 @@ impl NativeModelCostMap {
                     .registrations
                     .get(key)
                     .map(|kept| kept.bind(registration.py()).clone());
-                Ok((key.clone(), host::kept(previous.as_ref(), registration)?))
+                Ok((key.clone(), merge::kept(previous.as_ref(), registration)?))
             })
             .collect()
     }

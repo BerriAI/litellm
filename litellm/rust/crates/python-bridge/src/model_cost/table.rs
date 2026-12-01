@@ -6,12 +6,14 @@ use std::collections::HashMap;
 use indexmap::IndexSet;
 use litellm_host_python::to_py;
 use litellm_model_catalog::wire::Fields;
-use litellm_model_catalog::{CostMap, FALLBACK_GENERALIZATIONS, Written};
+use litellm_model_catalog::{CostMap, FALLBACK_GENERALIZATIONS, HostValue, Written};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::Value;
 
 use super::host;
+use super::merge::{PyValues, Row};
+use super::published::{Field, dict};
 
 const ALIASES: &str = "aliases";
 
@@ -147,9 +149,21 @@ pub(crate) fn write<'py>(
     base: &Bound<'py, PyAny>,
     registration: &Bound<'py, PyAny>,
 ) -> PyResult<()> {
+    let py = rows.py();
     let current = rows.get_item(key)?;
-    let row = host::merged(current.as_ref(), base, registration)?;
-    let names: Vec<String> = row.getattr("names")?.extract()?;
+    let read = current.as_ref().map(Row::read);
+    let merged = litellm_model_catalog::registration_write(
+        read.as_ref().map(Row::current),
+        &Field(base.clone()).as_map().unwrap_or_default(),
+        &Field(registration.clone()).as_map().unwrap_or_default(),
+        &PyValues(py),
+    );
+    let names = read.map(|read| read.names).unwrap_or_default();
+    let row = host::entry_with(
+        dict(py, merged.fields)?.into_any(),
+        &names,
+        &merged.registered_fields,
+    )?;
     let sharing: Vec<&String> = names
         .iter()
         .filter(|name| {

@@ -44,6 +44,7 @@ mod cost_map;
 mod error;
 mod fallback;
 mod lower;
+mod merge;
 mod model;
 mod model_info;
 mod payload;
@@ -64,6 +65,9 @@ pub use cost_map::*;
 pub use error::*;
 pub use fallback::*;
 pub use lower::{BilledPrices, billed_prices};
+pub use merge::{
+    Current, MergedRow, WriteSource, base_fields_replaced_by, kept_registration, registration_write,
+};
 pub use model::*;
 pub use model_info::*;
 pub use payload::{
