@@ -483,6 +483,11 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
                 "persistence_unavailable",
                 "persistence is unavailable",
             ),
+            F::UpstreamUnavailable => AdminError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_unavailable",
+                "the upstream source is unavailable",
+            ),
             F::KekRotating => AdminError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "kek_rotating",

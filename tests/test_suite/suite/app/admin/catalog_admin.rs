@@ -122,7 +122,7 @@ async fn wait_for_catalog(handle: &SnapshotHandle, sha256: &str) {
 }
 
 fn refresh_failed(failure: &AdminFailure) -> bool {
-    matches!(failure, AdminFailure::InvalidRequest { reason } if reason.starts_with("catalog_refresh_failed"))
+    matches!(failure, AdminFailure::UpstreamUnavailable)
 }
 
 #[tokio::test]
