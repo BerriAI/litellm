@@ -99,36 +99,46 @@ describe('tenancy', () => {
   });
 
   it('pages_tenancy::stale_version_conflict_prompts_reload_on_every_edit_form', async () => {
-    const { gateway } = await openAs('admin', 'api-keys');
-    const keyId = await createKey(gateway.member.team_id, 'console-stale');
-    cleanup();
-    // Every edit form of this batch: a write under If-Match, whose server answer is 409.
+    // Every edit form of this batch: a write under If-Match (read from the resource's ETag or from
+    // the version the reader saw in a list), whose server answer is 409.
     const edits = Object.entries(specs)
       .filter(([page]) => (PAGES as readonly string[]).includes(page))
       .flatMap(([page, spec]) =>
         Object.entries(spec).flatMap(([fn, entry]) =>
           panelsOf(entry).flatMap((panel) =>
-            panel.kind === 'form' && panel.submit.etagFrom !== undefined ? [{ page, fn, panel }] : [],
+            panel.kind === 'form' && (panel.submit.etagFrom !== undefined || panel.submit.ifMatchFrom !== undefined)
+              ? [{ page, fn, panel }]
+              : [],
           ),
         ),
       );
     expect(edits.length).toBeGreaterThan(0);
+    const conflict = () =>
+      new Response(JSON.stringify({ error: { code: 'version_conflict', message: 'stale', details: null } }), {
+        status: 409,
+        headers: { 'content-type': 'application/json' },
+      });
     for (const edit of edits) {
       await openAs('admin', edit.page);
       const live = runtime.fetch;
+      const etagPath = (edit.panel.submit.etagFrom ?? '').replace(/\{\w+\}/g, '[^/]+');
       runtime.fetch = async (input, init) => {
-        if (init?.method === 'PATCH' || init?.method === 'PUT') {
-          return new Response(
-            JSON.stringify({ error: { code: 'version_conflict', message: 'stale', details: null } }),
-            { status: 409, headers: { 'content-type': 'application/json' } },
-          );
+        const path = new URL(String(input)).pathname;
+        if (init?.method === 'PATCH' || init?.method === 'PUT') return conflict();
+        if (etagPath !== '' && (init?.method ?? 'GET') === 'GET' && new RegExp(`^${etagPath}$`).test(path)) {
+          return new Response('{}', { status: 200, headers: { 'content-type': 'application/json', etag: '"1"' } });
         }
         return live(input, init);
       };
       const section = await sectionOf(edit.page, edit.fn);
+      const form = within(section).getByRole('form', { name: say(`actions.${edit.panel.action}`) });
       const user = userEvent.setup();
-      await user.type(within(section).getByLabelText(say('fields.id')), keyId);
-      await user.click(within(section).getByRole('button', { name: say(`actions.${edit.panel.action}`) }));
+      for (const field of edit.panel.submit.fields ?? []) {
+        if (field.required !== true) continue;
+        const value = field.type === 'json' || field.type === 'secret_json' ? '{{}' : field.type === 'number' ? '1' : 'x';
+        await user.type(within(form).getByLabelText(say(`fields.${field.label ?? field.name}`)), value);
+      }
+      await user.click(within(form).getByRole('button', { name: say(`actions.${edit.panel.action}`) }));
       await within(section).findByText(say('shell.conflict'));
       runtime.fetch = live;
       cleanup();

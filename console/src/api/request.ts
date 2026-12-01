@@ -21,6 +21,8 @@ export interface RequestOptions {
   /** The quoted version of the last read (see `ifMatchOf`). */
   ifMatch?: string;
   idempotencyKey?: string;
+  /** Extra request headers (the lockout confirmation). */
+  headers?: Readonly<Record<string, string>>;
   signal?: AbortSignal;
 }
 
@@ -34,6 +36,7 @@ function jsonHeaders(opts: RequestOptions): Headers {
   if (opts.body !== undefined) headers.set('content-type', 'application/json');
   if (opts.ifMatch !== undefined) headers.set('if-match', opts.ifMatch);
   if (opts.idempotencyKey !== undefined) headers.set('idempotency-key', opts.idempotencyKey);
+  for (const [name, value] of Object.entries(opts.headers ?? {})) headers.set(name, value);
   return headers;
 }
 

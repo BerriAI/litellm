@@ -1,5 +1,5 @@
 import type { PageSpec } from '../kit/types';
-import { body, form, id, list, remove, setting, unavailable, upload } from './helpers';
+import { body, form, id, list, remove, setting, text, unavailable, upload } from './helpers';
 
 const AGENTS = '/admin/v1/agents';
 const SEARCH = '/admin/v1/search-tools';
@@ -55,7 +55,14 @@ export const platformSpecs: Readonly<Record<string, PageSpec>> = {
   'model-hub-table': {
     visibility_toggles_for_groups_agents_servers: [
       setting('/admin/v1/hub-settings', { value: 'value', needs: 'settings:write' }),
-      unavailable('/admin/v1/model-groups/{id}/visibility'),
+      list('/admin/v1/model-groups', { columns: ['id', 'name', 'kind', 'visibility', 'owner_org_id', 'version'] }),
+      form('set_visibility', {
+        method: 'PUT',
+        path: '/admin/v1/model-groups/{id}/visibility',
+        etagFrom: '/admin/v1/model-groups/{id}',
+        needs: 'models:write',
+        fields: [id, text('visibility', true)],
+      }),
     ],
     useful_links_and_intro: setting('/admin/v1/hub-settings', { value: 'value', needs: 'settings:write' }),
     claude_code_plugin_toggle: unavailable('/admin/v1/claude-code-plugins/{id}'),
