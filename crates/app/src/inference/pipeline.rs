@@ -840,6 +840,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }
             *req = changed;
         }
+        log_body(|log, body| log.set_bodies(Some(body), None), &view.request);
         Ok((chain, view))
     }
 
@@ -1492,11 +1493,17 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         ticket: &mut Ticket,
         attempt: u16,
     ) -> Result<E::Resp, AppError> {
-        if f.chain.is_empty() {
-            return Ok(response);
+        let checked = if f.chain.is_empty() {
+            Ok(response)
+        } else {
+            let checked = self.check_response(f, response).await;
+            self.record_plugin_settlements(f, ticket, attempt);
+            checked
+        };
+        // What a guardrail let through is what the log may keep; a refused response is never kept.
+        if let Ok(response) = &checked {
+            log_body(|log, body| log.set_bodies(None, Some(body)), response);
         }
-        let checked = self.check_response(f, response).await;
-        self.record_plugin_settlements(f, ticket, attempt);
         checked
     }
 
@@ -1765,4 +1772,21 @@ fn failed_close(error: &AppError) -> Close {
         code: code.to_owned(),
         message: error.client_message(),
     }
+}
+
+/// Hands the request log the body as the guardrail stage left it (masked when a guardrail masked
+/// it), only when the request's retention policy keeps bodies: nothing is serialized otherwise.
+fn log_body(
+    set: impl FnOnce(&crate::request_log::RequestLogContext, bytes::Bytes),
+    body: &impl serde::Serialize,
+) {
+    crate::request_log::RequestLogContext::with_current(|log| {
+        if !log.wants_bodies() {
+            return;
+        }
+        match serde_json::to_vec(body) {
+            Ok(bytes) => set(log, bytes::Bytes::from(bytes)),
+            Err(error) => tracing::warn!(event = "request_log_body_not_encoded", %error),
+        }
+    });
 }

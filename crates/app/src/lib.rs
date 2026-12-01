@@ -29,6 +29,7 @@ pub mod policy;
 pub mod pricing;
 pub mod prompts;
 pub mod providers;
+pub mod request_log;
 pub mod resources;
 pub mod responses;
 pub mod router;

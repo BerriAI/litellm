@@ -513,6 +513,11 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
             F::StateConflict { reason } => {
                 AdminError::new(StatusCode::CONFLICT, "state_conflict", reason)
             }
+            F::QueryTimeout => AdminError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "query_timeout",
+                "the query took too long; narrow the window or add a filter",
+            ),
         }
     }
 }

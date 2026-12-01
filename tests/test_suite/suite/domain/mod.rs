@@ -56,6 +56,7 @@ mod policy_templates;
 mod persist;
 mod rag;
 mod ratelimit;
+mod request_log;
 mod resilience;
 mod resource;
 mod responses;

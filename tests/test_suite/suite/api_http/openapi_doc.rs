@@ -356,3 +356,59 @@ fn the_documents_are_disjoint_and_every_operation_has_an_id_and_a_reply() {
         }
     }
 }
+
+fn legacy_rows(file: &str) -> Vec<(String, String, String)> {
+    let text = std::fs::read_to_string(
+        workspace_root().join("tests/test_suite/fixtures/admin/parity").join(file),
+    )
+    .unwrap();
+    let table: toml::Table = text.parse().unwrap();
+    table["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let cell = |i: usize| row[i].as_str().unwrap().to_owned();
+            assert!(["route", "branch"].contains(&cell(2).as_str()), "{row}");
+            (cell(0), cell(1), format!("{} {}", cell(2), cell(3)))
+        })
+        .collect()
+}
+
+/// Every row is a row of appendix A.2 of the design (never invented), and the route it names is an
+/// operation of the management API's document.
+fn legacy_rows_are_inventoried_and_land_on_documented_routes(file: &str) {
+    let design = std::fs::read_to_string(
+        workspace_root().join("docs/superpowers/specs/2026-10-31-rust-rewrite-design.md"),
+    )
+    .unwrap();
+    let inventory = xtask::parity::rows::extract_a1_a2(&design).unwrap();
+    let doc = document();
+    let rows = legacy_rows(file);
+    assert!(!rows.is_empty());
+    for (method, path, target) in rows {
+        let wanted = format!(":{method} {path}");
+        assert!(
+            inventory.rows.iter().any(|r| r.id.0.starts_with("A2-") && r.id.0.ends_with(&wanted)),
+            "{method} {path} is not a row of appendix A.2"
+        );
+        let (kind, target) = target.split_once(' ').unwrap();
+        if kind == "branch" {
+            assert!(target.starts_with("branch:"), "{method} {path}: a row in another branch names it");
+            continue;
+        }
+        let (target_method, target_path) = target.split_once(' ').unwrap();
+        let operation = doc["paths"][target_path][target_method.to_lowercase()].clone();
+        assert!(!operation.is_null(), "{method} {path} points at {target}, which the document does not have");
+    }
+}
+
+#[test]
+fn legacy_spend_logs_route_parity() {
+    legacy_rows_are_inventoried_and_land_on_documented_routes("g33-spend-logs.toml");
+}
+
+#[test]
+fn legacy_gateway_model_metric_and_tag_route_parity() {
+    legacy_rows_are_inventoried_and_land_on_documented_routes("g33-analytics.toml");
+}

@@ -450,9 +450,13 @@ where
         req: ToolCallRequest,
         cancel: CancellationToken,
     ) -> Result<ToolCallOutcome, McpCallError> {
+        crate::request_log::RequestLogContext::with_current(|log| log.set_principal(&p.principal));
         let target = self.target(p, scope, &req).await?;
         self.enforce_policy(p, &target)?;
         let hooks = self.catalog.hooks().freeze(p, target.resolved.server);
+        crate::request_log::RequestLogContext::with_current(|log| {
+            log.set_tool(target.resolved.server, &target.resolved.tool.original_name);
+        });
         let ticket = self
             .admission
             .admit_tool(

@@ -50,6 +50,7 @@ mod guardrail_lists;
 mod guardrails;
 mod inference;
 mod legacy_route_parity;
+mod request_log_mw;
 mod integrations;
 mod ops;
 mod platform_errors;

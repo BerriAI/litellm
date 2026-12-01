@@ -211,6 +211,7 @@ pub(crate) async fn settle_with_retries(
     items: Vec<SettleItem>,
     actual_tokens: u64,
 ) -> Result<Settled, AppError> {
+    crate::request_log::RequestLogContext::with_current(|log| log.note_settlement(&items));
     let mut ticket = ticket;
     let mut items = items;
     for retry in 0..=retries {

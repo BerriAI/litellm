@@ -66,6 +66,7 @@ pub mod system_admin;
 pub mod health_checks;
 pub mod resources;
 pub mod responses;
+pub mod request_log;
 pub mod revision;
 pub mod router_embeddings;
 pub mod sandbox_profiles;

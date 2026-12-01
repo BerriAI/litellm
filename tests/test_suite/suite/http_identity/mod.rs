@@ -17,6 +17,7 @@ mod admin_mcp_stdio;
 mod admin_playground;
 pub(crate) mod admin_license;
 mod admin_policies;
+mod admin_request_logs;
 mod admin_settings;
 mod admin_spend;
 mod admin_spend_exports;

@@ -70,6 +70,12 @@ pub trait SettingsRepo: Send + Sync {
         org: OrgId,
     ) -> impl Future<Output = Result<OrgBounds, TenancyError>> + Send;
 
+    /// The organization of the live team `team`; `None` when there is no such team.
+    fn team_org(
+        &self,
+        team: TeamId,
+    ) -> impl Future<Output = Result<Option<OrgId>, TenancyError>> + Send;
+
     fn asset(
         &self,
         kind: AssetKind,

@@ -80,4 +80,7 @@ pub enum AdminFailure {
     /// 409 `state_conflict`: the resource is not in a state the action needs (billing resolution, KEK rotation).
     #[error("{reason}")]
     StateConflict { reason: &'static str },
+    /// 503 `query_timeout`: a read ran past its statement timeout (request log and analytics).
+    #[error("the query ran past its time limit")]
+    QueryTimeout,
 }
