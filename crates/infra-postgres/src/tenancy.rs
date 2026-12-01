@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
+use litellm_domain::admin::settings::OrgBounds;
 use litellm_domain::admission::end_user;
 use litellm_domain::authz::{Role, RoleGrant, RoleScope, Target};
 use litellm_domain::ids::{
@@ -82,7 +83,9 @@ fn project_id(u: Uuid) -> ProjectId {
     ProjectId::new(from_uuid(u))
 }
 
-pub(crate) fn policy_json(policy: Option<&LimitPolicy>) -> Result<Option<serde_json::Value>, TenancyError> {
+pub(crate) fn policy_json(
+    policy: Option<&LimitPolicy>,
+) -> Result<Option<serde_json::Value>, TenancyError> {
     policy
         .map(serde_json::to_value)
         .transpose()
@@ -209,20 +212,29 @@ impl TenancyRepo for PgTenancyRepo {
         id: TeamId,
         limit: &LimitContext,
     ) -> Result<(), TenancyError> {
+        let policy = policy_json(t.limit_policy.as_ref())?;
+        let models: &[String] = t.allowed_models.as_deref().unwrap_or_default();
         let mut tx = self.pool.begin().await.map_err(persistence)?;
         let inserted = sqlx::query!(
-            "INSERT INTO teams (id, org_id, name)
-             SELECT $1, id, $3 FROM organizations WHERE id = $2 AND deleted_at IS NULL
+            "INSERT INTO teams (id, org_id, name, limit_policy, allowed_models)
+             SELECT $1, id, $3, $4, $5 FROM organizations WHERE id = $2 AND deleted_at IS NULL
                 FOR KEY SHARE",
             to_uuid(id.ulid()),
             to_uuid(t.org.ulid()),
-            t.name
+            t.name,
+            policy,
+            models
         )
         .execute(&mut *tx)
         .await
         .map_err(write_error)?;
         if inserted.rows_affected() == 0 {
             return Err(TenancyError::NotFound);
+        }
+        // The team's own budget account copies its policy at version 1, as a later write would.
+        if let Some(own) = &t.limit_policy {
+            let owner = owner_scope(LimitTarget::Team(id), to_uuid(id.ulid()));
+            refresh_copies(&mut tx, owner, None, Some(own), 1).await?;
         }
         bump_org(&mut tx, t.org).await?;
         let what = Audited {
@@ -548,6 +560,22 @@ impl TenancyRepo for PgTenancyRepo {
         };
         commit(tx).await?;
         Ok(new_version)
+    }
+
+    async fn tenant_defaults(
+        &self,
+        namespace: &str,
+        org: Option<OrgId>,
+    ) -> Result<Option<serde_json::Value>, TenancyError> {
+        Ok(
+            crate::settings::read_setting(&self.pool, namespace, org, None)
+                .await?
+                .map(|row| row.value),
+        )
+    }
+
+    async fn org_bounds(&self, org: OrgId) -> Result<OrgBounds, TenancyError> {
+        crate::settings::read_org_bounds(&self.pool, org).await
     }
 
     async fn load_target(&self, r: LimitTarget) -> Result<Target, TenancyError> {
@@ -1671,7 +1699,9 @@ fn limit_target_name(t: LimitTarget) -> (&'static str, String) {
 }
 
 /// A policy read back from its row; a stored policy always decodes (it was validated on write).
-pub(crate) fn stored_policy(json: Option<serde_json::Value>) -> Result<Option<LimitPolicy>, TenancyError> {
+pub(crate) fn stored_policy(
+    json: Option<serde_json::Value>,
+) -> Result<Option<LimitPolicy>, TenancyError> {
     json.map(serde_json::from_value)
         .transpose()
         .map_err(persistence)

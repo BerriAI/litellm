@@ -188,8 +188,14 @@ where
         items: Vec<NewUser>,
     ) -> Result<Vec<UserId>, BulkFailure> {
         self.check_bulk_size(items.len())?;
+        let default_role = self
+            .tenancy
+            .default_platform_role()
+            .await
+            .map_err(|error| BulkFailure { index: 0, error })?;
         let mut batch = Vec::with_capacity(items.len());
-        for (index, user) in items.into_iter().enumerate() {
+        for (index, mut user) in items.into_iter().enumerate() {
+            user.platform_role = user.platform_role.or(default_role);
             check_new_user(actor, &user).map_err(|error| BulkFailure { index, error })?;
             batch.push(BulkNewUser {
                 audit: self.tenancy.audit(actor),

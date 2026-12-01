@@ -4,6 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::authz::Role;
+use crate::limits::LimitPolicy;
+
 /// The most a logo or favicon may weigh.
 pub const MAX_ASSET_BYTES: usize = 512 * 1024;
 
@@ -131,6 +134,112 @@ impl HubSettings {
             });
         }
         Ok(())
+    }
+}
+
+const MAX_MODELS: usize = 1000;
+const MAX_MODEL_NAME: usize = 256;
+
+/// What a new team starts with when its creator states nothing (`tenant-defaults.team`, design
+/// §8.11.2): its limit policy and its own model allowlist (empty: it inherits the organization's).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TenantDefaultsTeam {
+    pub limit_policy: Option<LimitPolicy>,
+    pub allowed_models: Vec<String>,
+}
+
+/// What a new user starts with (`tenant-defaults.user`): the platform role it is created with when
+/// its creator states none. Only a role below the administrator may be a default; a user holds no
+/// limit policy or model list of its own (its keys, teams and memberships do).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TenantDefaultsUser {
+    pub platform_role: Option<String>,
+}
+
+/// The ceilings an organization sets for what its teams may start with.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OrgBounds {
+    pub limit_policy: Option<LimitPolicy>,
+    pub allowed_models: Vec<String>,
+}
+
+/// A team's limit policy and model list stay inside the organization's: a limit the organization
+/// sets must be matched or tightened, and a non-empty model list must be a subset of a non-empty
+/// organization allowlist. Both the write of a default and the creation of a team refuse here.
+pub fn check_within_org(
+    policy: Option<&LimitPolicy>,
+    models: &[String],
+    bounds: &OrgBounds,
+) -> Result<(), SettingsError> {
+    if let (Some(own), Some(parent)) = (policy, bounds.limit_policy.as_ref())
+        && !own.within(parent)
+    {
+        return Err(SettingsError {
+            path: "limit_policy",
+            reason: "is wider than the organization's limit policy",
+        });
+    }
+    if !bounds.allowed_models.is_empty()
+        && models.iter().any(|m| !bounds.allowed_models.contains(m))
+    {
+        return Err(SettingsError {
+            path: "allowed_models",
+            reason: "lists a model the organization does not allow",
+        });
+    }
+    Ok(())
+}
+
+impl TenantDefaultsTeam {
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        if self
+            .limit_policy
+            .as_ref()
+            .is_some_and(|p| p.validate().is_err())
+        {
+            return Err(SettingsError {
+                path: "limit_policy",
+                reason: "is not a valid limit policy",
+            });
+        }
+        validate_models(&self.allowed_models)
+    }
+}
+
+/// A model list as a team stores it: bounded, no empty or oversized names.
+pub fn validate_models(models: &[String]) -> Result<(), SettingsError> {
+    if models.len() > MAX_MODELS
+        || models
+            .iter()
+            .any(|m| m.is_empty() || m.chars().count() > MAX_MODEL_NAME)
+    {
+        return Err(SettingsError {
+            path: "allowed_models",
+            reason: "must be at most 1000 names of 1 to 256 characters",
+        });
+    }
+    Ok(())
+}
+
+impl TenantDefaultsUser {
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        self.role().map(|_| ())
+    }
+
+    /// The default platform role, `platform_viewer` or `billing_admin` only.
+    pub fn role(&self) -> Result<Option<Role>, SettingsError> {
+        let Some(name) = &self.platform_role else {
+            return Ok(None);
+        };
+        match name.parse::<Role>() {
+            Ok(role @ (Role::PlatformViewer | Role::BillingAdmin)) => Ok(Some(role)),
+            _ => Err(SettingsError {
+                path: "platform_role",
+                reason: "is `platform_viewer` or `billing_admin`",
+            }),
+        }
     }
 }
 

@@ -11,4 +11,5 @@ mod scope;
 mod tags;
 mod tenancy_orgs;
 mod tenancy_users;
+mod tenant_defaults;
 mod throttle;

@@ -375,6 +375,8 @@ async fn member_and_viewer_are_read_only_and_cross_org_ids_look_missing() {
             NewTeam {
                 org: foreign_org,
                 name: "ft".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
