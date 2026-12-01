@@ -31,6 +31,14 @@ pub trait OAuthClientRepo: Send + Sync {
         client: &RegisteredClient,
     ) -> impl Future<Output = Result<(), OAuthStoreError>> + Send;
 
+    /// Inserts the client, or replaces the redirect URIs and names of the one with that id. A
+    /// client id metadata document is fetched again once its cache entry expires, so its stored
+    /// record follows the document.
+    fn upsert(
+        &self,
+        client: &RegisteredClient,
+    ) -> impl Future<Output = Result<(), OAuthStoreError>> + Send;
+
     fn get(
         &self,
         id: OAuthClientId,
@@ -108,6 +116,13 @@ pub trait GrantRepo: Send + Sync {
     fn get_by_hash(
         &self,
         refresh_hash: &[u8; 32],
+    ) -> impl Future<Output = Result<Option<GrantRecord>, OAuthStoreError>> + Send;
+
+    /// The family by id, whatever its state: a request checks `row.revoked` on every use of an
+    /// access token, so a revocation takes effect at once.
+    fn get(
+        &self,
+        family: OAuthGrantId,
     ) -> impl Future<Output = Result<Option<GrantRecord>, OAuthStoreError>> + Send;
 }
 
@@ -195,4 +210,13 @@ pub trait IdTokenVerifier: Send + Sync {
         nonce: Option<&str>,
         now: Timestamp,
     ) -> impl Future<Output = Result<IdClaims, VerifyError>> + Send;
+}
+
+/// The gateway's own compact JWS for envelopes (design §8.10.12 "bridge 信封"): signed with the
+/// newest key of the same ring as the access tokens, verified against every key of it. It hands
+/// out claims, not meaning: the caller checks issuer, kind and expiry.
+pub trait EnvelopeJws: Send + Sync {
+    fn sign(&self, claims: &Map<String, Value>) -> Result<String, SignError>;
+
+    fn verify(&self, token: &str) -> Result<Map<String, Value>, VerifyError>;
 }

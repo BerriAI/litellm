@@ -21,6 +21,7 @@ pub mod integrations;
 pub mod jobs;
 pub mod license;
 pub mod mcp;
+pub mod oauth;
 pub mod ops;
 pub mod passthrough;
 pub mod platform;

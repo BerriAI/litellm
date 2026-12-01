@@ -16,7 +16,8 @@ use litellm_domain::ids::{OAuthGrantId, TeamId, UserId};
 use litellm_domain::oauth::scope::OAuthScope;
 use litellm_ports::clock::{Clock, SecretRng};
 use litellm_ports::oauth::{
-    AccessClaims, AccessTokenSigner, AccessTokenVerifier, SignError, VerifiedAccess, VerifyError,
+    AccessClaims, AccessTokenSigner, AccessTokenVerifier, EnvelopeJws, SignError, VerifiedAccess,
+    VerifyError,
 };
 use litellm_util::jws::{Algorithm, Jws, JwsError, KeySet, SigningKey, sign_compact};
 use litellm_util::secret::SecretValue;
@@ -238,5 +239,28 @@ impl AccessTokenVerifier for GatewayTokenVerifier {
             exp,
             jti: text(claims, "jti")?.to_owned(),
         })
+    }
+}
+
+impl EnvelopeJws for GatewayKeys {
+    fn sign(&self, claims: &Map<String, Value>) -> Result<String, SignError> {
+        let (kid, key) = self.active().ok_or(SignError::NoActiveKey)?;
+        sign_compact(key, Some(kid), claims).map_err(|_| SignError::KeyUnavailable)
+    }
+
+    fn verify(&self, token: &str) -> Result<Map<String, Value>, VerifyError> {
+        let jws = Jws::parse(token).map_err(|error| match error {
+            JwsError::Algorithm => VerifyError::AlgNotAllowed,
+            JwsError::Malformed | JwsError::Signature => VerifyError::Malformed,
+        })?;
+        if jws.alg != Algorithm::EdDsa {
+            return Err(VerifyError::AlgNotAllowed);
+        }
+        if jws.kid.is_none() {
+            return Err(VerifyError::Malformed);
+        }
+        jws.verify(&self.public)
+            .map_err(|_| VerifyError::BadSignature)?;
+        Ok(jws.claims)
     }
 }
