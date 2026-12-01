@@ -5039,6 +5039,24 @@ async def test_anthropic_chat_retries_once_with_renamed_tool_call_ids_when_the_u
 _MISSING_SIGNATURE_REJECTION: Final = "messages.1.content.0.thinking.signature: Field required"
 
 
+async def _replies(
+    request: dict[str, object], is_async: bool, stream: bool
+) -> list[litellm.ModelResponse | ModelResponseStream]:
+    response: Final = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+    if not stream:
+        return [response]
+    return [chunk async for chunk in response] if is_async else list(response)
+
+
+async def _completion_outcome(request: dict[str, object], is_async: bool, stream: bool) -> str:
+    try:
+        replies: Final = await _replies(request, is_async=is_async, stream=stream)
+    except litellm.BadRequestError:
+        return "rejected"
+    finish_reasons: Final = {choice.finish_reason for choice in chain.from_iterable(reply.choices for reply in replies)}
+    return "answered" if "stop" in finish_reasons else f"unfinished {sorted(map(str, finish_reasons))}"
+
+
 def _sent_assistant_block_types(request: httpx.Request) -> list[str]:
     return [block["type"] for block in json.loads(request.content)["messages"][1]["content"]]
 
@@ -5047,24 +5065,27 @@ def _sent_assistant_block_types(request: httpx.Request) -> list[str]:
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
 @pytest.mark.parametrize(
-    ("assistant_reasoning", "rejection", "sent_blocks"),
+    ("assistant_reasoning", "rejection", "sent_blocks", "outcome"),
     [
         pytest.param(
             {"reasoning_content": "I should list the files."},
             _MISSING_SIGNATURE_REJECTION,
             [["thinking", "tool_use"], ["tool_use"]],
+            "answered",
             id="unsigned-reasoning-rejected",
         ),
         pytest.param(
             {"thinking_blocks": [{"type": "thinking", "thinking": "I should list the files.", "signature": "bad"}]},
             "messages.1.content.0: Invalid `signature` in `thinking` block",
             [["thinking", "tool_use"]],
+            "rejected",
             id="signed-block-rejected",
         ),
         pytest.param(
             {"reasoning_content": "I should list the files."},
             "messages: text content blocks must be non-empty",
             [["thinking", "tool_use"]],
+            "rejected",
             id="other-400",
         ),
     ],
@@ -5076,6 +5097,7 @@ async def test_anthropic_chat_resends_without_unsigned_thinking_only_when_the_up
     assistant_reasoning: dict[str, object],
     rejection: str,
     sent_blocks: list[list[str]],
+    outcome: str,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     success: Final = (
@@ -5101,13 +5123,9 @@ async def test_anthropic_chat_resends_without_unsigned_thinking_only_when_the_up
             "api_key": "sk-test",
             "stream": stream,
         }
-        try:
-            response: Final = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
-            if stream:
-                _ = [chunk async for chunk in response] if is_async else list(response)
-        except litellm.BadRequestError:
-            pass
+        observed: Final = await _completion_outcome(request, is_async=is_async, stream=stream)
 
+    assert observed == outcome
     assert [_sent_assistant_block_types(call.request) for call in route.calls] == sent_blocks
 
 
