@@ -465,3 +465,37 @@ async fn lock_family(tx: &mut sqlx::PgConnection, family: Uuid) -> Result<bool, 
     .map_err(db)?;
     Ok(head.is_some())
 }
+
+/// The teams a user belongs to, for the team an authorization is made for. Reads through the
+/// admission pool.
+#[derive(Debug, Clone)]
+pub struct PgUserTeams {
+    pool: PgPool,
+}
+
+impl PgUserTeams {
+    pub fn new(pools: &PgPools) -> PgUserTeams {
+        PgUserTeams {
+            pool: pools.admission().clone(),
+        }
+    }
+
+    /// The live teams `user` is a member of, by name.
+    pub async fn teams_of(&self, user: UserId) -> Result<Vec<(TeamId, String)>, OAuthStoreError> {
+        let rows = sqlx::query!(
+            r#"SELECT DISTINCT t.id AS "id!", t.name AS "name!"
+                 FROM memberships m
+                 JOIN teams t ON t.id = m.team_id AND t.org_id = m.org_id
+                WHERE m.user_id = $1 AND t.deleted_at IS NULL
+                ORDER BY t.name, t.id"#,
+            to_uuid(user.ulid())
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (TeamId::new(from_uuid(row.id)), row.name))
+            .collect())
+    }
+}
