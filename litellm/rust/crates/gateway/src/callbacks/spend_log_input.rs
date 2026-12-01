@@ -13,6 +13,7 @@ use litellm_gateway_inference::{
     CallType, ServedCall,
     record::{Charged, unix},
 };
+use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use serde::Serialize;
 
@@ -192,8 +193,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
     let now = SystemTime::now();
     let row = Row {
         call_type: served.call_type.into(),
-        // The gateway serves no cache, so a call is never a cache hit.
-        cache_hit: false,
+        cache_hit: matches!(served.call.charge.cost, Some(Cost::CacheHit)),
         now: unix(now),
         fallback_session_id: uuid::Uuid::new_v4().to_string(),
         start_time: Moment::of(served.start)?,
@@ -372,6 +372,35 @@ mod tests {
                 &RowInput::from_value(&litellm_python_compat::json::from_json(document)).unwrap(),
             )
             .unwrap()
+    }
+
+    #[rstest]
+    #[case::a_provider_answer(None, false, "False")]
+    #[case::a_cache_hit(Some(Cost::CacheHit), true, "True")]
+    fn a_cache_hit_is_logged_as_its_own_row_beside_the_answer_it_replays(
+        #[case] cost: Option<Cost>,
+        #[case] own_row: bool,
+        #[case] cache_hit: &str,
+    ) {
+        let charged = key();
+        let served = ServedCall {
+            charge: Charge {
+                cost,
+                ..call(None).charge
+            },
+            ..call(None)
+        };
+
+        let row = row(&input(&charged, &served, false));
+
+        let named = match row.request_id.split_once("_cache_hit") {
+            Some((answer, _)) => (answer, true),
+            None => (row.request_id.as_str(), false),
+        };
+        assert_eq!(
+            (named, row.cache_hit.as_str()),
+            (("msg_1", own_row), cache_hit)
+        );
     }
 
     #[rstest]
