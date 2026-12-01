@@ -542,11 +542,7 @@ MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
     fn decrypted(key: &[u8], password: &str) -> Result<Vec<u8>, String> {
         decrypt(key, password)
             .map(|document| document.as_bytes().to_vec())
-            .map_err(|error| match error {
-                #[cfg(feature = "fips")]
-                KeyError::FipsDecrypt(reason) => reason,
-                error => error.to_string(),
-            })
+            .map_err(|error| error.to_string())
     }
 
     #[rstest]
@@ -559,10 +555,15 @@ MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
         let key = encrypted(pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha256), encryption);
 
         assert_eq!(decrypted(&key, KEY_PASSWORD), Ok(key_der()));
-        let wrong = decrypt(&key, "wrong-password").unwrap_err().to_string();
+        let wrong = decrypt(&key, "wrong-password");
         assert!(
-            wrong.starts_with("ssl_password does not decrypt the key"),
-            "{wrong}"
+            matches!(
+                wrong,
+                Err(KeyError::Decrypt(pkcs8::Error::EncryptedPrivateKey(
+                    pkcs5::Error::EncryptFailed
+                )))
+            ),
+            "{wrong:?}"
         );
     }
 
@@ -576,57 +577,82 @@ MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
     }
 
     #[rstest]
-    #[case::scrypt(
-        scrypt(),
-        pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
-        "UNSUPPORTED_KEY_DERIVATION_FUNCTION"
-    )]
     #[case::hmac_with_sha224(
-        pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha224),
-        pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
-        "UNSUPPORTED_PRF"
+        pbes2::Pbkdf2Prf::HmacWithSha224,
+        pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV }
     )]
     #[case::hmac_with_sha384(
-        pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha384),
-        pbes2::EncryptionScheme::Aes128Cbc { iv: &AES_IV },
-        "UNSUPPORTED_PRF"
+        pbes2::Pbkdf2Prf::HmacWithSha384,
+        pbes2::EncryptionScheme::Aes128Cbc { iv: &AES_IV }
     )]
     #[case::hmac_with_sha512(
-        pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha512),
-        pbes2::EncryptionScheme::Aes192Cbc { iv: &AES_IV },
-        "UNSUPPORTED_PRF"
+        pbes2::Pbkdf2Prf::HmacWithSha512,
+        pbes2::EncryptionScheme::Aes192Cbc { iv: &AES_IV }
     )]
-    fn a_scheme_aws_lc_does_not_read_decrypts_only_in_the_default_build(
-        #[case] kdf: pbes2::Kdf<'static>,
+    fn a_pbkdf2_key_with_another_sha2_prf_decrypts(
+        #[case] prf: pbes2::Pbkdf2Prf,
         #[case] encryption: pbes2::EncryptionScheme<'static>,
-        #[case] refusal_in_fips_build: &str,
     ) {
-        let key = encrypted(kdf, encryption);
+        let key = encrypted(pbkdf2(prf), encryption);
 
-        let expected = if cfg!(feature = "fips") {
-            Err(refusal_in_fips_build.to_owned())
-        } else {
-            Ok(key_der())
-        };
-        assert_eq!(decrypted(&key, KEY_PASSWORD), expected);
+        assert_eq!(decrypted(&key, KEY_PASSWORD), Ok(key_der()));
     }
 
     #[rstest]
-    fn a_des_ede3_cbc_key_is_refused_before_aws_lc_decrypts_it_in_the_fips_build() {
-        let key = encrypted(
-            pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha256),
-            pbes2::EncryptionScheme::DesEde3Cbc { iv: &DES_IV },
-        );
+    #[case::des_ede3_cbc(
+        pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha256),
+        pbes2::EncryptionScheme::DesEde3Cbc { iv: &DES_IV },
+        "des-ede3-cbc"
+    )]
+    #[case::scrypt(scrypt(), pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV }, "scrypt")]
+    fn a_key_the_fips_module_does_not_approve_decrypts_only_in_the_default_build(
+        #[case] kdf: pbes2::Kdf<'static>,
+        #[case] encryption: pbes2::EncryptionScheme<'static>,
+        #[case] scheme: &str,
+    ) {
+        let key = encrypted(kdf, encryption);
 
         let result = decrypt(&key, KEY_PASSWORD);
 
         #[cfg(feature = "fips")]
         assert!(
-            matches!(&result, Err(error @ KeyError::TripleDes) if error.to_string().contains("openssl pkcs8 -topk8")),
+            matches!(&result, Err(error @ KeyError::NotApproved(name)) if *name == scheme && error.to_string().contains("openssl pkcs8 -topk8")),
             "{result:?}"
         );
         #[cfg(not(feature = "fips"))]
-        assert_eq!(result.unwrap().as_bytes(), key_der());
+        assert_eq!(result.unwrap().as_bytes(), key_der(), "{scheme}");
+    }
+
+    #[rstest]
+    fn a_key_length_that_does_not_fit_the_cipher_is_refused() {
+        let params = pbes2::Parameters {
+            kdf: pbes2::Pbkdf2Params {
+                salt: SALT,
+                iteration_count: 1000,
+                key_length: Some(16),
+                prf: pbes2::Pbkdf2Prf::HmacWithSha256,
+            }
+            .into(),
+            encryption: pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+        };
+        let key = EncryptedPrivateKeyInfo {
+            encryption_algorithm: params.into(),
+            encrypted_data: &[0; 48],
+        }
+        .to_der()
+        .unwrap();
+
+        let result = decrypt(&key, KEY_PASSWORD);
+
+        assert!(
+            matches!(
+                result,
+                Err(KeyError::Decrypt(pkcs8::Error::EncryptedPrivateKey(
+                    pkcs5::Error::AlgorithmParametersInvalid { .. }
+                )))
+            ),
+            "{result:?}"
+        );
     }
 
     #[rstest]
@@ -668,19 +694,9 @@ MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
     }
 
     #[rstest]
-    fn an_ssl_password_with_a_nul_byte_is_refused() {
-        let key = encrypted(
-            pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha256),
-            pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
-        );
-
-        assert!(decrypt(&key, "redis-client-key\0password").is_err());
-    }
-
-    #[rstest]
     #[case::pbe_sha1_3des(OPENSSL_PBE_SHA1_3DES_KEY)]
     #[case::pbe_sha1_rc4_128(OPENSSL_PBE_SHA1_RC4_128_KEY)]
-    fn a_pkcs12_pbe_key_is_refused_before_it_reaches_aws_lc(#[case] key: &str) {
+    fn a_pkcs12_pbe_key_is_refused(#[case] key: &str) {
         let key = pem::parse(key).unwrap();
 
         let result = decrypt(key.contents(), KEY_PASSWORD);

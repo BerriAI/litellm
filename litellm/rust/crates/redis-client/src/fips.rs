@@ -1,10 +1,16 @@
-//! The FIPS build's decryption of a PKCS#8 `ENCRYPTED PRIVATE KEY` with rust-openssl over AWS-LC FIPS: AWS-LC runs
-//! PBKDF2 and the cipher in the FIPS module and decides which PBES2 schemes it reads. Keys AWS-LC would decrypt outside
-//! the module, or as a service the module does not approve, never reach it: keys `pkcs8` fails to parse, among them
-//! the PKCS#12 schemes and PBES2 with rc2-cbc, PBES2 with des-ede3-cbc, and PBKDF2 below the module's approved minimums
+//! The FIPS build's decryption of a PKCS#8 `ENCRYPTED PRIVATE KEY`: `pkcs8` reads the PBES2 parameters, and
+//! rust-openssl over AWS-LC FIPS runs PBKDF2 and AES-CBC in the FIPS module. Keys the module would not decrypt as an
+//! approved service are refused: des-ede3-cbc, scrypt, and PBKDF2 below the module's approved minimums
 
-use openssl::pkey::PKey;
-use pkcs8::{EncryptedPrivateKeyInfo, SecretDocument, pkcs5::pbes2};
+use openssl::{hash::MessageDigest, pkcs5::pbkdf2_hmac, symm::Cipher};
+use pkcs8::{
+    EncryptedPrivateKeyInfo, SecretDocument,
+    der::zeroize::Zeroizing,
+    pkcs5::{
+        self,
+        pbes2::{EncryptionScheme, Pbkdf2Prf},
+    },
+};
 
 use crate::KeyError;
 
@@ -14,29 +20,47 @@ const MIN_ITERATIONS: u32 = 1000;
 const MIN_PASSWORD_BYTES: usize = 14;
 
 pub(crate) fn decrypt(der: &[u8], password: &str) -> Result<SecretDocument, KeyError> {
+    let refused = |error: pkcs5::Error| KeyError::Decrypt(error.into());
+    let unsupported = |oid| refused(pkcs5::Error::UnsupportedAlgorithm { oid });
     let info = EncryptedPrivateKeyInfo::try_from(der).map_err(KeyError::Decrypt)?;
-    if let Some(pbes2::Parameters { kdf, encryption }) = info.encryption_algorithm.pbes2() {
-        if let pbes2::EncryptionScheme::DesEde3Cbc { .. } = encryption {
-            return Err(KeyError::TripleDes);
-        }
-        if let Some(params) = kdf.pbkdf2()
-            && (params.salt.len() < MIN_SALT_BYTES
-                || params.iteration_count < MIN_ITERATIONS
-                || password.len() < MIN_PASSWORD_BYTES)
-        {
-            return Err(KeyError::WeakPbkdf2);
-        }
+    let params = info
+        .encryption_algorithm
+        .pbes2()
+        .ok_or_else(|| refused(pkcs5::Error::NoPbes1CryptSupport))?;
+    let (cipher, iv) = match params.encryption {
+        EncryptionScheme::Aes128Cbc { iv } => (Cipher::aes_128_cbc(), iv),
+        EncryptionScheme::Aes192Cbc { iv } => (Cipher::aes_192_cbc(), iv),
+        EncryptionScheme::Aes256Cbc { iv } => (Cipher::aes_256_cbc(), iv),
+        EncryptionScheme::DesEde3Cbc { .. } => return Err(KeyError::NotApproved("des-ede3-cbc")),
+        other => return Err(unsupported(other.oid())),
+    };
+    let kdf = params.kdf.pbkdf2().ok_or(KeyError::NotApproved("scrypt"))?;
+    if kdf.salt.len() < MIN_SALT_BYTES
+        || kdf.iteration_count < MIN_ITERATIONS
+        || password.len() < MIN_PASSWORD_BYTES
+    {
+        return Err(KeyError::WeakPbkdf2);
     }
-    if password.contains('\0') {
-        return Err(KeyError::FipsDecrypt(
-            "ssl_password contains a NUL byte".to_owned(),
-        ));
+    if kdf
+        .key_length
+        .is_some_and(|length| usize::from(length) != cipher.key_len())
+    {
+        return Err(refused(params.kdf.to_alg_params_invalid()));
     }
-    let plaintext = PKey::private_key_from_pkcs8_passphrase(der, password.as_bytes())
-        .and_then(|key| key.private_key_to_pkcs8())
-        .map_err(|stack| {
-            let reason = stack.errors().first().and_then(|error| error.reason());
-            KeyError::FipsDecrypt(reason.unwrap_or("no reason given").to_owned())
-        })?;
+    let digest = match kdf.prf {
+        Pbkdf2Prf::HmacWithSha1 => MessageDigest::sha1(),
+        Pbkdf2Prf::HmacWithSha224 => MessageDigest::sha224(),
+        Pbkdf2Prf::HmacWithSha256 => MessageDigest::sha256(),
+        Pbkdf2Prf::HmacWithSha384 => MessageDigest::sha384(),
+        Pbkdf2Prf::HmacWithSha512 => MessageDigest::sha512(),
+        other => return Err(unsupported(other.oid())),
+    };
+    let mut key = Zeroizing::new(vec![0; cipher.key_len()]);
+    let iterations = kdf.iteration_count as usize;
+    let plaintext = pbkdf2_hmac(password.as_bytes(), kdf.salt, iterations, digest, &mut key)
+        .and_then(|()| openssl::symm::decrypt(cipher, &key, Some(iv), info.encrypted_data))
+        .map(Zeroizing::new)
+        // The error `pkcs5`'s own decrypt returns for a wrong ssl_password
+        .map_err(|_| refused(pkcs5::Error::EncryptFailed))?;
     SecretDocument::try_from(plaintext.as_slice()).map_err(|error| KeyError::Decrypt(error.into()))
 }
