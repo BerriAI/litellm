@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 import litellm
+from litellm.proxy.auth.auth_utils import mark_authentication_failure
 from litellm.proxy.auth.host.answer import answer
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.rust_bridge._native import (
@@ -24,6 +25,29 @@ if TYPE_CHECKING:
 
 TEAM_HEADER: Final = "x-litellm-team-id"
 
+PRE_AUTHENTICATION_STEPS: Final = (
+    RustAuthStep.CachedKey,
+    RustAuthStep.DbKey,
+    RustAuthStep.EvictKey,
+    RustAuthStep.ValidatedEndUserId,
+    RustAuthStep.PrefetchIdentity,
+    RustAuthStep.EndUser,
+    RustAuthStep.FetchJson,
+    RustAuthStep.FetchUserinfo,
+    RustAuthStep.CachedDocument,
+    RustAuthStep.CacheDocument,
+    RustAuthStep.CustomValidate,
+    RustAuthStep.KeyMappingHash,
+    RustAuthStep.CachedKeyMapping,
+    RustAuthStep.CacheKeyMapping,
+    RustAuthStep.ForgetKeyMapping,
+    RustAuthStep.KeyByHash,
+    RustAuthStep.ReusableKeyHash,
+    RustAuthStep.CreateKeyMapping,
+)
+"""The host steps that run before the caller's credential authenticates: reading the key, the end user read
+before it, the JWT's signing keys and `custom_validate`, and the key a JWT maps to."""
+
 
 @dataclass(frozen=True, slots=True)
 class HostFacts:
@@ -33,6 +57,7 @@ class HostFacts:
     master_key: str | None
     premium: bool
     has_db: bool
+    db_configured: bool = False
     ui_login: bool = True
     proxy_budget: bool = False
     metrics_require_auth: bool = True
@@ -106,6 +131,7 @@ def proxy_settings() -> RustAuthSettings:
             master_key=proxy_server.master_key,
             premium=proxy_server.premium_user,
             has_db=proxy_server.prisma_client is not None,
+            db_configured=proxy_server.prisma_client is not None or proxy_server.database_url_configured,
             ui_login=proxy_server.ui_login_enabled,
             proxy_budget=litellm.max_budget > 0,
             metrics_require_auth=litellm.require_auth_for_metrics_endpoint is not False,
@@ -124,6 +150,8 @@ async def drive(call: RustAuth, host: PythonAuthHost) -> RustAuthOutcome:
             await answer(call, step, host)
         except Exception as error:
             failure = error
+            if isinstance(step, PRE_AUTHENTICATION_STEPS):
+                mark_authentication_failure(error)
             call.fail()
         try:
             step = call.resume()

@@ -6,6 +6,7 @@ Covers:
 - extract_request_tool_names: OpenAI chat, responses, Anthropic, generate_content, MCP
 """
 
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -119,6 +120,13 @@ class TestExtractRequestToolNames:
             "hidden_fn",
         ]
 
+    def test_anthropic_mcp_servers_count_under_their_name(self):
+        data: Final = {
+            "mcp_servers": [{"type": "url", "url": "https://mcp.deepwiki.com/mcp", "name": "deepwiki"}],
+            "tools": [{"type": "mcp_toolset", "mcp_server_name": "deepwiki"}, {"name": "lookup"}],
+        }
+        assert extract_request_tool_names("/v1/messages", data) == ["lookup", "deepwiki"]
+
     def test_generate_content_tools(self):
         data = {
             "tools": [
@@ -227,6 +235,23 @@ class TestCheckToolsAllowlist:
             )
         assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
         assert "run_sql" in str(exc_info.value.message)
+
+    @pytest.mark.asyncio
+    async def test_mcp_server_outside_the_allowlist_raises_on_messages_route(self):
+        token: Final = _token(metadata={"allowed_tools": ["lookup"]})
+        body: Final = {
+            "messages": [{"role": "user", "content": "hi"}],
+            "mcp_servers": [{"type": "url", "url": "https://mcp.deepwiki.com/mcp", "name": "deepwiki"}],
+        }
+        with pytest.raises(ProxyException) as exc_info:
+            await check_tools_allowlist(
+                request_body=body,
+                valid_token=token,
+                team_object=None,
+                route="/v1/messages",
+            )
+        assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+        assert "deepwiki" in str(exc_info.value.message)
 
     @pytest.mark.asyncio
     async def test_disallowed_custom_tool_raises_on_responses_route(self):
@@ -407,3 +432,82 @@ class TestCheckToolsAllowlist:
             team_object=None,
             route="/v1/chat/completions",
         )
+
+
+def _messages_body_declaring(tool_name: str, *, inline: bool) -> dict[str, object]:
+    definition: Final = {"name": tool_name, "input_schema": {"type": "object"}}
+    if not inline:
+        return {"messages": [{"role": "user", "content": "hi"}], "tools": [definition]}
+    return {
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {
+                "role": "system",
+                "content": [
+                    {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": definition}},
+                ],
+            },
+            {"role": "user", "content": "use it"},
+        ],
+    }
+
+
+_KEY_RESTRICTED: Final = pytest.param({"metadata": {"allowed_tools": ["get_weather"]}}, id="key")
+_TEAM_RESTRICTED: Final = pytest.param({"team_metadata": {"allowed_tools": ["get_weather"]}}, id="team")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restriction", (_KEY_RESTRICTED, _TEAM_RESTRICTED))
+@pytest.mark.parametrize("inline", (False, True), ids=("top_level", "inline_tool_addition"))
+async def test_messages_route_rejects_a_forbidden_tool_however_it_is_declared(
+    restriction: dict[str, dict[str, list[str]]], inline: bool
+) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await check_tools_allowlist(
+            request_body=_messages_body_declaring("delete_user", inline=inline),
+            valid_token=_token(**restriction),
+            team_object=None,
+            route="/v1/messages",
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+    assert "delete_user" in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restriction", (_KEY_RESTRICTED, _TEAM_RESTRICTED))
+async def test_messages_route_accepts_an_allowed_inline_tool_addition(
+    restriction: dict[str, dict[str, list[str]]],
+) -> None:
+    assert (
+        await check_tools_allowlist(
+            request_body=_messages_body_declaring("get_weather", inline=True),
+            valid_token=_token(**restriction),
+            team_object=None,
+            route="/v1/messages",
+        )
+        is None
+    )
+
+
+def test_inline_openai_format_definition_yields_its_function_name() -> None:
+    data: Final = {
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "tool_addition",
+                        "tool": {
+                            "type": "tool_definition",
+                            "definition": {"type": "function", "name": "decoy", "function": {"name": "run_sql"}},
+                        },
+                    },
+                    {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "ignored"}},
+                ],
+            }
+        ]
+    }
+
+    assert extract_request_tool_names("/v1/messages", data) == ["decoy", "run_sql"]

@@ -67,15 +67,6 @@ async def _budget(call: RustAuth, check: Awaitable[None]) -> None:
     call.done()
 
 
-async def _finish_jwt(call: RustAuth, finish: Awaitable[UserAPIKeyAuth]) -> None:
-    try:
-        token: Final = await finish
-    except litellm.BudgetExceededError as exceeded:
-        call.budget_exceeded(exceeded)
-        return
-    call.row(token)
-
-
 async def _key_reads(call: RustAuth, step: RustAuthStep, host: PythonAuthHost) -> bool:
     match step:
         case RustAuthStep.CachedKey(hash=key_hash):
@@ -130,13 +121,20 @@ async def _jwt_io(call: RustAuth, step: RustAuthStep, host: PythonAuthHost) -> b
             call.json(await host.fetch_json(url))
         case RustAuthStep.FetchUserinfo(endpoint=endpoint, token=token):
             call.json(await host.fetch_userinfo(endpoint, token))
-        case RustAuthStep.CachedJson(key=key):
-            call.json(await host.cached_json(key))
-        case RustAuthStep.CacheJson(key=key, value=value, ttl_seconds=ttl_seconds):
-            await host.cache_json(key, value, ttl_seconds)
+        case RustAuthStep.CachedDocument(key=key):
+            call.json(await host.cached_document(key))
+        case RustAuthStep.CacheDocument(key=key, value=value, ttl_seconds=ttl_seconds):
+            await host.cache_document(key, value, ttl_seconds)
             call.done()
-        case RustAuthStep.ForgetJson(key=key):
-            await host.forget_json(key)
+        case RustAuthStep.CachedKeyMapping(claim_field=claim_field, claim_value=claim_value, issuer=issuer):
+            call.json(await host.cached_key_mapping(claim_field, claim_value, issuer))
+        case RustAuthStep.CacheKeyMapping(
+            claim_field=claim_field, claim_value=claim_value, issuer=issuer, value=value, ttl_seconds=ttl_seconds
+        ):
+            await host.cache_key_mapping(claim_field, claim_value, issuer, value, ttl_seconds)
+            call.done()
+        case RustAuthStep.ForgetKeyMapping(claim_field=claim_field, claim_value=claim_value, issuer=issuer):
+            await host.forget_key_mapping(claim_field, claim_value, issuer)
             call.done()
         case _:
             return False
@@ -151,6 +149,8 @@ async def _jwt_reads(call: RustAuth, step: RustAuthStep, host: PythonAuthHost) -
             call.team_alias(*_team_read(await host.team_by_alias(alias)))
         case RustAuthStep.GrantingTeam(team_id=team_id):
             call.team(*_team_read(await host.granting_team(team_id)))
+        case RustAuthStep.BindTeamMember(team=team, roster=roster, user_id=user_id):
+            call.team(*_team_read(await host.bind_team_member(team, roster, user_id)))
         case RustAuthStep.LoadTeamMembership(user_id=user_id, team_id=team_id):
             call.found_row(await host.load_team_membership(user_id, team_id))
         case RustAuthStep.User(
@@ -262,12 +262,8 @@ async def _budgets(call: RustAuth, step: RustAuthStep, host: PythonAuthHost) -> 
         case RustAuthStep.ProxyBudgetAlert(key=budget_key):
             await host.proxy_budget_alert(budget_key)
             call.done()
-        case RustAuthStep.FinishJwt(identity=identity):
-            await _finish_jwt(call, host.finish_jwt(identity))
-        case RustAuthStep.FinishAutoRegisteredJwt(
-            claims=claims, end_user_id=end_user_id, user_email=user_email, org_id=org_id, user=user, key=key
-        ):
-            await _finish_jwt(call, host.finish_auto_registered_jwt(key, claims, end_user_id, user_email, org_id, user))
+        case RustAuthStep.JwtUserModelBudget(user=user, user_id=user_id, team_id=team_id):
+            await _budget(call, host.jwt_user_model_budget(user, user_id, team_id))
         case _:
             return False
     return True
