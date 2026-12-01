@@ -18,7 +18,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     convert_url_to_base64,
     inline_every_remote_url,
 )
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig, mapped_max_output_tokens
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig, mapped_max_output_tokens, with_extra_body_fields
 from litellm.llms.anthropic.common_utils import (
     OBJECT_MAPPING_ADAPTER,
     AnthropicModelInfo,
@@ -277,10 +277,10 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         )
 
         self._convert_document_url_sources_to_base64(_anthropic_request)
-        needs_context_window_clamp: Final = "max_tokens" not in optional_params and (
+        needs_context_window_clamp: Final = "max_tokens" not in with_extra_body_fields(optional_params) and (
             AnthropicModelInfo.supports_model_capability(
                 _bedrock_capability_base_model(model, _LITELLM_PARAMS.validate_python(litellm_params)),
-                "supports_model_context_window_exceeded",
+                "supports_model_context_window_exceeded_beta",
                 "bedrock",
             )
         )

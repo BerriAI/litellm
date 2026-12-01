@@ -2500,6 +2500,14 @@ CONTEXT_WINDOW_CLAMP_BETA: Final = "model-context-window-exceeded-2025-08-26"
         pytest.param(
             f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}", {"max_tokens": 1024}, {}, {}, None, id="caller_max_tokens"
         ),
+        pytest.param(
+            f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}",
+            {"extra_body": {"max_tokens": 1024}},
+            {},
+            {},
+            None,
+            id="caller_max_tokens_in_extra_body",
+        ),
         pytest.param(f"invoke/us.{BEDROCK_HAIKU_45_BASE_ID}", {}, {}, {}, None, id="haiku_4_5"),
         pytest.param("invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0", {}, {}, {}, None, id="sonnet_4_5"),
         pytest.param("invoke/us.anthropic.claude-opus-4-5-20251101-v1:0", {}, {}, {}, None, id="opus_4_5"),
@@ -2544,7 +2552,7 @@ def test_bedrock_invoke_claude_context_window_clamp_beta_follows_the_cost_map_fl
     monkeypatch.setitem(
         litellm.model_cost,
         base_model,
-        {**litellm.model_cost[base_model], "supports_model_context_window_exceeded": flag},
+        {**litellm.model_cost[base_model], "supports_model_context_window_exceeded_beta": flag},
     )
     litellm.get_model_info.cache_clear()
 

@@ -1308,7 +1308,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "thinking_always_on": {"type": "boolean"},
             "thinking_on_by_default": {"type": "boolean"},
             "supports_mid_conversation_system": {"type": "boolean"},
-            "supports_model_context_window_exceeded": {"type": "boolean"},
+            "supports_model_context_window_exceeded_beta": {"type": "boolean"},
             "supports_sampling_params": {"type": "boolean"},
             "supports_search_tools_with_functions": {"type": "boolean"},
             "supports_output_config": {"type": "boolean"},
