@@ -15,6 +15,7 @@ use litellm_api_http::onboarding::{self, OnboardingState};
 use litellm_api_http::scim::{self, ScimState};
 use litellm_api_http::session::PublicEdge;
 use litellm_api_http::ui_config::{FnUiConfig, LoginProviderView, UiConfigView};
+use litellm_app::admin::audit::AuditAdmin;
 use litellm_app::admin::budgets::BudgetAdmin;
 use litellm_app::admin::key_views::KeyViews;
 use litellm_app::admin::keys::{KeyStores, Keys};
@@ -49,6 +50,7 @@ use litellm_infra_identity::{
     JwtSettings, JwtVerifier, OidcSettings, OpenIdClient,
 };
 use litellm_infra_license::{Ed25519Verifier, TrustedKeys};
+use litellm_infra_postgres::admin_audit::PgAuditReadRepo;
 use litellm_infra_postgres::admin_keys::PgKeyAdminRepo;
 use litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
@@ -508,6 +510,11 @@ pub(crate) async fn build(
         }))
     };
     let ui_config_routes = litellm_api_http::ui_config::router(ui_config);
+    let audit_routes = admin::audit::router(
+        admin_auth.clone(),
+        Arc::new(AuditAdmin::new(PgAuditReadRepo::new(parts.pools))),
+        edge.clone(),
+    );
     let public_edge = edge.clone();
     let surfaces = auth_v1::router(AuthV1State {
         sso,
@@ -531,6 +538,7 @@ pub(crate) async fn build(
     .merge(budget_routes)
     .merge(key_view_routes)
     .merge(team_routes)
+    .merge(audit_routes)
     .merge(ui_config_routes);
     Ok(Identity {
         api,

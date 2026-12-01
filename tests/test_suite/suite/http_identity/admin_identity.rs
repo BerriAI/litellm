@@ -404,6 +404,13 @@ impl AdminRig {
             )),
             public_edge.clone(),
         );
+        let audit_routes = litellm_api_http::admin::audit::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::audit::AuditAdmin::new(
+                litellm_infra_postgres::admin_audit::PgAuditReadRepo::new(&base.pools),
+            )),
+            public_edge.clone(),
+        );
         let app = admin_router(state)
             .merge(playground_router(
                 admin_auth,
@@ -419,6 +426,7 @@ impl AdminRig {
             .merge(budget_routes)
             .merge(key_view_routes)
             .merge(team_routes)
+            .merge(audit_routes)
             .merge(ui_config_routes)
             .merge(public);
         AdminRig {

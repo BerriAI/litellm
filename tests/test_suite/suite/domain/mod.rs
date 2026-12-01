@@ -2,6 +2,7 @@ mod admission;
 mod agent;
 mod alerting;
 mod async_jobs;
+mod audit_action;
 mod authz;
 mod authz_identity;
 mod billing;

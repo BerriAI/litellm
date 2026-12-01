@@ -112,7 +112,7 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             &mut tx,
             audit,
             Audited {
-                action: "org.update",
+                action: "organization.update",
                 target_kind: "organization",
                 target_id: id.to_string(),
                 org: Some(id),
@@ -742,7 +742,7 @@ impl TeamJoinRepo for PgTenancyAdminRepo {
             &mut tx,
             audit,
             Audited {
-                action: "membership.create",
+                action: "membership.add",
                 target_kind: "membership",
                 target_id: id.to_string(),
                 org: Some(org),
