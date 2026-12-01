@@ -17757,6 +17757,60 @@
         "allTeamModels": "All Team Models"
       }
     },
+    "bulkAddMembers": {
+      "open": "Bulk add members",
+      "title": "Add many members to this team",
+      "description": "Paste email addresses or upload a CSV. Everyone in the list gets the same role and budget, and anyone without an account gets one created.",
+      "cancel": "Cancel",
+      "add_one": "Add {{count}} member",
+      "add_other": "Add {{count}} members",
+      "adding": "Adding members...",
+      "preview_one": "{{count}} member will be added",
+      "preview_other": "{{count}} members will be added",
+      "overLimit": "At most {{limit}} members can be added at once. Split the list and add it in parts.",
+      "skippedTitle_one": "{{count}} entry will be skipped",
+      "skippedTitle_other": "{{count}} entries will be skipped",
+      "skipReason": {
+        "invalid": "not a valid email address",
+        "duplicate": "listed more than once",
+        "existing": "already a member of this team"
+      },
+      "roles": {
+        "user": "User",
+        "admin": "Admin"
+      },
+      "fields": {
+        "emails": {
+          "label": "Email addresses",
+          "description": "One per line, or separated by commas. A pasted CSV with an email column also works."
+        },
+        "file": {
+          "label": "Or upload a CSV file"
+        },
+        "role": {
+          "label": "Role for everyone in the list"
+        },
+        "budget": {
+          "label": "Member budget (USD)",
+          "description": "Leave empty to use the team's default member budget.",
+          "invalid": "Enter a number that is 0 or more."
+        }
+      },
+      "results": {
+        "summary": "{{added}} added, {{existing}} already a member",
+        "added": "Added",
+        "existing": "Already a member",
+        "failedTitle_one": "{{count}} member was not added",
+        "failedTitle_other": "None of the {{count}} members were added",
+        "failedDescription": "The list is added all together, so no one was added. Fix the list and try again.",
+        "back": "Back to the list",
+        "done": "Done",
+        "columns": {
+          "email": "Email",
+          "result": "Result"
+        }
+      }
+    },
     "bulkGenerateKeys": {
       "open": "Create keys for members",
       "title": "Create a key for every member",

@@ -19,6 +19,7 @@ import type { ParseKeys, TFunction } from "i18next";
 import { CircleHelp } from "lucide-react";
 import { useMemo, useState, type ComponentProps } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { BulkAddMembersButton } from "./BulkAddMembersDialog";
 import { BulkGenerateKeysButton } from "./BulkGenerateKeysDialog";
 import { TeamData, TeamMemberBudgetSource, TeamMembership } from "./TeamInfo";
 import { AIToolBudgetCell } from "./AIToolBudgets";
@@ -65,6 +66,7 @@ interface TeamMemberTabProps {
   onMemberSpendReset: () => void;
   onMemberBudgetReset: () => void;
   onMemberKeysCreated: () => void;
+  onMembersAdded: () => void;
 }
 
 export default function TeamMemberTab({
@@ -77,6 +79,7 @@ export default function TeamMemberTab({
   setIsAddMemberModalVisible,
   onMemberSpendReset,
   onMemberKeysCreated,
+  onMembersAdded,
   onMemberBudgetReset,
 }: TeamMemberTabProps) {
   const { t } = useTranslation();
@@ -380,12 +383,20 @@ export default function TeamMemberTab({
 
   return (
     <>
-      <BulkGenerateKeysButton
-        teamId={teamData.team_id}
-        members={teamData.team_info.members_with_roles}
-        canEdit={canCreateMemberKeys}
-        onKeysCreated={onMemberKeysCreated}
-      />
+      <div className="mb-4 flex justify-end gap-2 empty:hidden">
+        <BulkAddMembersButton
+          canEdit={canEditTeam}
+          teamId={teamData.team_id}
+          members={teamData.team_info.members_with_roles}
+          onMembersAdded={onMembersAdded}
+        />
+        <BulkGenerateKeysButton
+          teamId={teamData.team_id}
+          members={teamData.team_info.members_with_roles}
+          canEdit={canCreateMemberKeys}
+          onKeysCreated={onMemberKeysCreated}
+        />
+      </div>
       <MemberTable
         key={teamData.team_id}
         members={teamData.team_info.members_with_roles}

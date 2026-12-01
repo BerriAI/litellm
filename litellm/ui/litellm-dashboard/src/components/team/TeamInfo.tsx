@@ -1988,6 +1988,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           onMemberSpendReset={refreshTeamData}
           onMemberBudgetReset={refreshTeamData}
           onMemberKeysCreated={refreshTeamData}
+          onMembersAdded={refreshTeamData}
           setSelectedEditMember={setSelectedEditMember}
           setIsEditMemberModalVisible={setIsEditMemberModalVisible}
           setIsAddMemberModalVisible={setIsAddMemberModalVisible}
