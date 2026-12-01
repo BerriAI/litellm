@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO catalog_provider_specs (catalog_version_id, spec_id, spec_hash, content)\n             VALUES ($1, $2, $3, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "97a6878e0c7808b82b9776c5f60b05816bbbfd7576b61902edf6b449aba6f8b3"
+}

@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_org, name, aliases, admission, kind, router_profile_id, routing_policy, cache_policy, wildcard, public, version FROM model_groups WHERE id = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "aliases",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 4,
+        "name": "admission",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 5,
+        "name": "kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "router_profile_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 7,
+        "name": "routing_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 8,
+        "name": "cache_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 9,
+        "name": "wildcard",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 10,
+        "name": "public",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 11,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "294a3c4c659a945ec926d7b160f0c7c76e9dd32a6147d5776b09bc52ca1140a2"
+}

@@ -133,7 +133,7 @@ fn billing_failure(error: BillingError) -> AdminFailure {
     }
 }
 
-pub struct BillingOpsAdmin<O, B, I, G> {
+pub struct BillingOpsAdmin<O, B: BillingRepo, I, G> {
     reads: O,
     resolution: ManualResolution<B>,
     idem: I,

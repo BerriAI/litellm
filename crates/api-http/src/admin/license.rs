@@ -256,7 +256,7 @@ async fn revocations<Au: AdminAuthority, L: LicenseAdminFlows>(
 ) -> Result<Response, AdminError> {
     let srl = st.service.revocations(&caller.actor).await?;
     let srl = srl.map(|srl| RevocationListView {
-        srl_id: shape(&srl.srl_id),
+        srl_id: srl.srl_id.clone(),
         sequence: srl.sequence,
         issued_at: srl.issued_at.to_string(),
         revoked: srl
@@ -265,7 +265,7 @@ async fn revocations<Au: AdminAuthority, L: LicenseAdminFlows>(
             .map(|r| RevokedLicenseView {
                 license_id: r.license_id.to_string(),
                 revoked_at: r.revoked_at.to_string(),
-                reason: shape(&r.reason),
+                reason: Some(r.reason.clone()),
             })
             .collect(),
     });

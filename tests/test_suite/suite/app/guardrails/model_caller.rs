@@ -7,7 +7,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
-use litellm_app::SystemClock;
 use litellm_app::guardrails::billing::GuardrailAttached;
 use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_domain::admission::models::ModelGroupKind;
@@ -159,7 +158,6 @@ async fn through_the_pipeline(case: &str, ask: Ask, tweak: impl FnOnce(&Rig)) ->
     models.connect(&rig.svc);
     wire(&rig, registry, models);
     rig.attached.delegate(Arc::new(GuardrailAttached::new(
-        Arc::new(SystemClock),
         GUARDRAIL_OUTPUT_CHARS_PER_TOKEN,
     )));
     let (request, outcome) = call(&rig, body("home-asked", "hi", None)).await;

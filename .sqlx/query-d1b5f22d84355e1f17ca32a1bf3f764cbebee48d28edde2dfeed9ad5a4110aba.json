@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE organizations SET allowed_models = ARRAY['m1'] WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d1b5f22d84355e1f17ca32a1bf3f764cbebee48d28edde2dfeed9ad5a4110aba"
+}

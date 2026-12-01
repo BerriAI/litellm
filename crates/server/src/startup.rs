@@ -842,6 +842,9 @@ async fn start(
     let ops_credentials = Arc::clone(&probe_credentials);
     let ops_health = Arc::clone(&health_store) as Arc<dyn HealthStore>;
     let ops_billing = billing.clone();
+    let ops_keys = keys.clone();
+    let ops_sealer = Arc::clone(&team_sealer);
+    let model_registry = Arc::clone(&providers.registry);
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
@@ -950,7 +953,7 @@ async fn start(
         pools: &pools,
         http: boot.http.clone(),
         redis: redis.clone(),
-        keys: keys.clone(),
+        keys: ops_keys,
         readiness: readiness.handle.clone(),
         health: ops_health,
         billing: ops_billing,
@@ -960,7 +963,7 @@ async fn start(
         credentials: ops_credentials,
         kek_ids: secrets.keyring.kek_ids(),
         credential_service: Arc::clone(&credential_service),
-        team_sealer: Arc::clone(&team_sealer),
+        team_sealer: ops_sealer,
     })?;
     let model_routes = models_wiring::routes(models_wiring::ModelsParts {
         cfg,
@@ -969,7 +972,7 @@ async fn start(
         http: &boot.http,
         credentials: &credential_service,
         snapshot: &snapshot,
-        registry: &providers.registry,
+        registry: &model_registry,
         aliases: &boot.aliases,
     });
     let search_routes = serving.as_ref().map(|inference| {
@@ -1520,7 +1523,6 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         guardrails: p8.guardrails(),
         prompts: p9_wiring::prompt_expander(pools, gate, cfg.prompts.engine_limits()),
         attached: Arc::new(GuardrailAttached::new(
-            Arc::clone(&clock),
             cfg.guardrails.output_chars_per_token,
         )),
         providers: registry,

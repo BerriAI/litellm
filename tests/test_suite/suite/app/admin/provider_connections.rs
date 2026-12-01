@@ -11,6 +11,8 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::http::header::{CONTENT_TYPE, HeaderName};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use futures_util::future::BoxFuture;
 use ipnet::IpNet;
@@ -62,36 +64,51 @@ struct Upstream {
     polls: AtomicUsize,
 }
 
-async fn device_code(_: State<Arc<Upstream>>) -> axum::Json<Value> {
-    axum::Json(json!({
-        "device_code": "dev-code-1", "user_code": "ABCD-1234",
-        "verification_uri": "http://127.0.0.1/device", "expires_in": 900, "interval": 5,
-    }))
+/// A JSON answer (axum is built without its `json` feature).
+fn json_reply(
+    status: StatusCode,
+    value: Value,
+) -> (StatusCode, [(HeaderName, &'static str); 1], String) {
+    (
+        status,
+        [(CONTENT_TYPE, "application/json")],
+        value.to_string(),
+    )
 }
 
-async fn access_token(State(up): State<Arc<Upstream>>) -> axum::Json<Value> {
+async fn device_code(_: State<Arc<Upstream>>) -> impl IntoResponse {
+    json_reply(
+        StatusCode::OK,
+        json!({
+            "device_code": "dev-code-1", "user_code": "ABCD-1234",
+            "verification_uri": "http://127.0.0.1/device", "expires_in": 900, "interval": 5,
+        }),
+    )
+}
+
+async fn access_token(State(up): State<Arc<Upstream>>) -> impl IntoResponse {
     up.polls.fetch_add(1, Ordering::SeqCst);
     let next = *up.poll.lock().unwrap_or_else(PoisonError::into_inner);
-    axum::Json(match next {
-        Poll::Pending => json!({"error": "authorization_pending"}),
-        Poll::SlowDown => json!({"error": "slow_down"}),
-        Poll::Denied => json!({"error": "access_denied"}),
-        Poll::Expired => json!({"error": "expired_token"}),
-        Poll::Granted => json!({"access_token": TOKEN}),
-    })
+    json_reply(
+        StatusCode::OK,
+        match next {
+            Poll::Pending => json!({"error": "authorization_pending"}),
+            Poll::SlowDown => json!({"error": "slow_down"}),
+            Poll::Denied => json!({"error": "access_denied"}),
+            Poll::Expired => json!({"error": "expired_token"}),
+            Poll::Granted => json!({"access_token": TOKEN}),
+        },
+    )
 }
 
-async fn copilot(State(up): State<Arc<Upstream>>) -> (StatusCode, axum::Json<Value>) {
+async fn copilot(State(up): State<Arc<Upstream>>) -> impl IntoResponse {
     if up.seat.load(Ordering::SeqCst) {
-        (
+        json_reply(
             StatusCode::OK,
-            axum::Json(json!({"token": "tid=x", "expires_at": 4_000_000_000_i64})),
+            json!({"token": "tid=x", "expires_at": 4_000_000_000_i64}),
         )
     } else {
-        (
-            StatusCode::FORBIDDEN,
-            axum::Json(json!({"message": "no seat"})),
-        )
+        json_reply(StatusCode::FORBIDDEN, json!({"message": "no seat"}))
     }
 }
 
@@ -178,18 +195,23 @@ struct Cache {
     refuse: AtomicBool,
 }
 
-impl PersonalTokenCache for Arc<Cache> {
+/// The rig keeps its own handle on the cache; the service holds this wrapper.
+struct SharedCache(Arc<Cache>);
+
+impl PersonalTokenCache for SharedCache {
     fn invalidate(
         &self,
         user: UserId,
         credential: CredentialId,
     ) -> BoxFuture<'_, Result<(), ConnectionRepoError>> {
         Box::pin(async move {
-            self.calls
+            let cache = &self.0;
+            cache
+                .calls
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((user, credential));
-            if self.refuse.load(Ordering::SeqCst) {
+            if cache.refuse.load(Ordering::SeqCst) {
                 Err(ConnectionRepoError::Db("cache down".to_owned()))
             } else {
                 Ok(())
@@ -202,7 +224,7 @@ type Service = ProviderConnections<
     PgPersonalConnections,
     Flows,
     TeamSealer<KeyRing, PgTeamDekRepo>,
-    Arc<Cache>,
+    SharedCache,
     TestClock,
     UlidGen,
 >;
@@ -286,7 +308,7 @@ async fn rig(case: &str) -> Rig {
             Duration::from_secs(60),
             16,
         ),
-        Arc::clone(&cache),
+        SharedCache(Arc::clone(&cache)),
         fx.clock.clone(),
         UlidGen,
     );

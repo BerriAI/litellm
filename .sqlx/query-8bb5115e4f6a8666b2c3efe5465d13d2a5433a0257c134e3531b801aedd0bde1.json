@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT allowed_tags, default_tags FROM api_keys WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "allowed_tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 1,
+        "name": "default_tags",
+        "type_info": "TextArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "8bb5115e4f6a8666b2c3efe5465d13d2a5433a0257c134e3531b801aedd0bde1"
+}

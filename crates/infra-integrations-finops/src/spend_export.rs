@@ -274,7 +274,7 @@ impl ExportEncoders for SpendExportEncoders {
             ExportFormat::Parquet => {
                 let schema = schema();
                 let props = WriterProperties::builder()
-                    .set_max_row_group_size(PARQUET_ROW_GROUP_ROWS)
+                    .set_max_row_group_row_count(Some(PARQUET_ROW_GROUP_ROWS))
                     .build();
                 let writer = ArrowWriter::try_new(sink.clone(), Arc::clone(&schema), Some(props))
                     .map_err(failed)?;

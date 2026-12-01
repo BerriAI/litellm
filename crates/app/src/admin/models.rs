@@ -1337,7 +1337,10 @@ impl<O: AgentOutbound + 'static> DeploymentProbe for ReachabilityProbe<O> {
 
 /// Whether `prices` holds a rate for the metered units a call on `family` bills. A family that
 /// bills no unit of its own (files, batches, threads, passthrough) needs no price.
-pub fn family_priced(prices: &litellm_domain::cost::price::Prices, family: EndpointFamily) -> bool {
+pub fn family_priced(
+    prices: &litellm_domain::cost::price::Prices,
+    family: litellm_domain::usage::detail::EndpointFamily,
+) -> bool {
     use litellm_domain::cost::meter::{Feature, InputUnit, Meter, OutputUnit, TokenKind};
     use litellm_domain::usage::detail::EndpointFamily as F;
     let any = |meter: fn(&Meter) -> bool| prices.prices_any(meter);

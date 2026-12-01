@@ -676,7 +676,7 @@ async fn require_partition(
              SELECT 1 FROM pg_inherits inh JOIN pg_class c ON c.oid = inh.inhrelid
               WHERE inh.inhparent = 'spend_events'::regclass
                 AND c.relname = 'spend_events_p'
-                    || to_char(timestamptz 'epoch' + $1::bigint * interval '1 microsecond'
+                    || to_char((timestamptz 'epoch' + $1::bigint * interval '1 microsecond')
                                AT TIME ZONE 'UTC', 'YYYYMM')) AS "exists!""#,
         ts_to_micros(item.event_at)
     )

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch FROM period_anchor) * 1000000)::bigint AS \"us!\"\n                 FROM billing_operations WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b10c6dd32cbd07267200b80bf53139d28e72927e23399f7a0892a1529c1b41ca"
+}

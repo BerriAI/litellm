@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT 1 FROM pg_inherits inh JOIN pg_class c ON c.oid = inh.inhrelid\n              WHERE inh.inhparent = 'spend_events'::regclass\n                AND c.relname = 'spend_events_p'\n                    || to_char((timestamptz 'epoch' + $1::bigint * interval '1 microsecond')\n                               AT TIME ZONE 'UTC', 'YYYYMM')) AS \"exists!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5e75b8408177c6ad6900de5068e33373d329b6ae1de3f37f5945b3b5bb648715"
+}

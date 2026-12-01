@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO user_provider_connections\n               (id, user_id, credential_id, team_id, ciphertext, dek_id, state, connected_at)\n             VALUES ($1, $2, $3, $4, $5, $6, 'connected',\n                     timestamptz 'epoch' + $7::bigint * interval '1 microsecond')\n             ON CONFLICT (user_id, credential_id) DO UPDATE\n               SET team_id = EXCLUDED.team_id, ciphertext = EXCLUDED.ciphertext,\n                   dek_id = EXCLUDED.dek_id, state = 'connected',\n                   connected_at = EXCLUDED.connected_at,\n                   version = user_provider_connections.version + 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eb0678fabf9fe67e823a93f29f9a2d9219c2fc94ac8be9133c4bc1801a408901"
+}

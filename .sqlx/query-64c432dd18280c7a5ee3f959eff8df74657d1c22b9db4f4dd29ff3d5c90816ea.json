@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE org_end_user_quota SET used = used + 1 WHERE org_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "64c432dd18280c7a5ee3f959eff8df74657d1c22b9db4f4dd29ff3d5c90816ea"
+}

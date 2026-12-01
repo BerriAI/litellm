@@ -297,8 +297,6 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) console: ConsoleSection,
     #[serde(default)]
-    pub(crate) admin: AdminSection,
-    #[serde(default)]
     pub(crate) system: SystemSection,
 }
 
@@ -2173,6 +2171,7 @@ pub(crate) struct OauthSection {
 #[serde(deny_unknown_fields)]
 pub(crate) struct OauthSigningKey {
     pub(crate) kid: String,
+    #[serde(deserialize_with = "de_secret_ref")]
     pub(crate) secret_ref: SecretRef,
 }
 
@@ -2182,6 +2181,7 @@ pub(crate) struct OauthSigningKey {
 #[serde(deny_unknown_fields)]
 pub(crate) struct OauthIdJagApp {
     pub(crate) client_id: String,
+    #[serde(default, deserialize_with = "de_opt_secret_ref")]
     pub(crate) secret_ref: Option<SecretRef>,
 }
 

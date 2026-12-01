@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys SET limit_version = limit_version + 1, updated_at = now()\n              WHERE limit_template_id = $1 AND deleted_at IS NULL RETURNING org_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1925faca80672ecdfc7b379dfe067142017141495339c93db361281cc57db42e"
+}

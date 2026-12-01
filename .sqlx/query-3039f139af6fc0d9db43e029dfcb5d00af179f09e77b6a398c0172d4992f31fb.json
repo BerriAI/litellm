@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT mcp_server_id, tool_name, sum(calls)::bigint AS \"calls!\", sum(errors)::bigint AS \"errors!\",\n                      sum(duration_ms_sum)::bigint AS \"duration!\"\n                 FROM tool_call_rollups\n                WHERE day >= $1::text::date AND day < $2::text::date\n                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5))\n                GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "mcp_server_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "tool_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "calls!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "errors!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "duration!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "UuidArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "3039f139af6fc0d9db43e029dfcb5d00af179f09e77b6a398c0172d4992f31fb"
+}

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO system_warning_acks (warning_id, scope, kind, acked_by, created_at, until)\n             VALUES ($1, $2, $3, $4, now(), timestamptz 'epoch' + $5::bigint * interval '1 microsecond')\n             ON CONFLICT (warning_id, scope) DO UPDATE\n               SET kind = EXCLUDED.kind, acked_by = EXCLUDED.acked_by,\n                   created_at = EXCLUDED.created_at, until = EXCLUDED.until",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4acdba1f2c1e87b2c8c7e556651af2ecf9a9f4396e306a526209d8ec7405f1dc"
+}

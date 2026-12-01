@@ -158,11 +158,7 @@ struct HeaderAuthority(TrustedProxies);
 impl AdminAuthority for HeaderAuthority {
     async fn authenticate(&self, parts: &Parts) -> Result<AdminCaller, AdminError> {
         if !parts.headers.contains_key("authorization") {
-            return Err(AdminError::new(
-                StatusCode::UNAUTHORIZED,
-                "unauthenticated",
-                "no credential",
-            ));
+            return Err(AdminError::from(AuthError::Unauthenticated));
         }
         let peer = parts
             .extensions

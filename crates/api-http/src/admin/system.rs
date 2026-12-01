@@ -12,7 +12,7 @@ use axum::routing::{get, patch, post};
 use jiff::Timestamp;
 use litellm_app::admin::system::{AckKind, DependencyStatus, KekId, SystemFlows};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, Page, json_body};

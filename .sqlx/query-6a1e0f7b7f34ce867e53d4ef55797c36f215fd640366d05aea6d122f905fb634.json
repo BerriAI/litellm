@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM memberships\n          WHERE user_id = (SELECT id FROM users WHERE email = 'oa@example.test')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "6a1e0f7b7f34ce867e53d4ef55797c36f215fd640366d05aea6d122f905fb634"
+}

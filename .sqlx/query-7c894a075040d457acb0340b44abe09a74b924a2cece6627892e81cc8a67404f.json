@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM ONLY spend_events_default) AS \"spend_events!\",\n                      (SELECT count(*) FROM ONLY billing_operations_archive_default) AS \"billing_operations_archive!\",\n                      (SELECT count(*) FROM ONLY event_log_default) AS \"event_log!\",\n                      (SELECT count(*) FROM ONLY event_payloads_default) AS \"event_payloads!\",\n                      (SELECT count(*) FROM ONLY guardrail_results_default) AS \"guardrail_results!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "spend_events!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "billing_operations_archive!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "event_log!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "event_payloads!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "guardrail_results!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "7c894a075040d457acb0340b44abe09a74b924a2cece6627892e81cc8a67404f"
+}

@@ -154,7 +154,7 @@ pub(in crate::app) fn subkeys(ring: &Arc<KeyRing>, state: &KekState) -> KeyRingS
 }
 
 #[derive(Clone, Default)]
-struct RecordingDelivery {
+pub(in crate::app) struct RecordingDelivery {
     sent: Arc<std::sync::Mutex<Vec<(String, SecretValue)>>>,
     fail: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -2366,10 +2366,6 @@ async fn a_full_hard_user_limit_refuses_the_claim_through_the_application() {
 /// What the invitation acceptance and re-send tests (`app::admin::invitation_accept`) need of the
 /// rig.
 impl Rig {
-    pub(in crate::app) fn request_context() -> RequestContext {
-        here()
-    }
-
     pub(in crate::app) fn onboarding(&self) -> &Onb {
         &self.onboarding
     }

@@ -1,0 +1,60 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT date_trunc($9::text, day::timestamp)::date::text AS \"period!\", served_group_id, provider,\n                      sum(requests)::bigint AS \"requests!\",\n                      sum(requests) FILTER (WHERE errors = 0)::bigint AS \"ok\",\n                      sum(errors)::bigint AS \"failed!\"\n                 FROM request_rollups\n                WHERE day >= $1::text::date AND day < $2::text::date\n                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)\n                       OR (user_id = $7 AND team_id = ANY($8)))\n                GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "period!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "served_group_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "requests!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "ok",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "failed!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "fa5c62548b910dfba5ae08799863f6009df5b0ea29b1569ff15192474f908f42"
+}

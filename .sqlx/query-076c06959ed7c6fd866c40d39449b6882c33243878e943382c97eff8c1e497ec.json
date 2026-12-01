@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM cost_adjustments\n            WHERE deleted_at IS NULL AND id <> $1\n              AND provider IS NOT DISTINCT FROM $2 AND model_group_id IS NOT DISTINCT FROM $3\n              AND tstzrange(effective_from, effective_to)\n                  && tstzrange(timestamptz 'epoch' + $4::bigint * interval '1 microsecond',\n                               timestamptz 'epoch' + $5::bigint * interval '1 microsecond')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "076c06959ed7c6fd866c40d39449b6882c33243878e943382c97eff8c1e497ec"
+}

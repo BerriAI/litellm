@@ -1342,6 +1342,7 @@ struct JwtRig {
     keys: TestKeys,
     service: LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>,
     evaluator: LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>,
+    assertions: Assertions,
     _redis: TestRedis,
 }
 

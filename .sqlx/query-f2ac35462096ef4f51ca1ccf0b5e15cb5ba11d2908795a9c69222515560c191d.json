@@ -1,0 +1,207 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT o.id, o.request_id, o.attempt_index, o.part_index, o.slot, o.event_id, o.state,\n                  o.settlement_basis, o.settled_amount, o.charge_policy, o.origin,\n                  o.settlement_contract, o.role, o.attached_role, o.org_id, o.team_id,\n                  o.project_id, o.key_id, o.user_id, o.end_user_id, o.membership_id, o.tag_ids,\n                  o.resource_kind, o.resource_id, o.deployment_id, o.provider,\n                  o.catalog_version_id, o.overrides_revision, o.upper_bound,\n                  (extract(epoch FROM o.event_at) * 1000000)::bigint AS \"event_at_us!\",\n                  (extract(epoch FROM o.period_anchor) * 1000000)::bigint AS \"period_anchor_us!\"\n             FROM billing_operations o\n            WHERE o.id = $1 OR o.event_id = $2\n               OR (o.request_id = $3 AND o.attempt_index = $4 AND o.part_index = $5\n                   AND o.slot = $6)\n            ORDER BY o.id\n              FOR UPDATE OF o",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "request_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "attempt_index",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 3,
+        "name": "part_index",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "slot",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 5,
+        "name": "event_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "settlement_basis",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "settled_amount",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 9,
+        "name": "charge_policy",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "origin",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 11,
+        "name": "settlement_contract",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 12,
+        "name": "role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 13,
+        "name": "attached_role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 14,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 15,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 16,
+        "name": "project_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 17,
+        "name": "key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 18,
+        "name": "user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 19,
+        "name": "end_user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 20,
+        "name": "membership_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 21,
+        "name": "tag_ids",
+        "type_info": "UuidArray"
+      },
+      {
+        "ordinal": 22,
+        "name": "resource_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 23,
+        "name": "resource_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 24,
+        "name": "deployment_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 25,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 26,
+        "name": "catalog_version_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 27,
+        "name": "overrides_revision",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 28,
+        "name": "upper_bound",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 29,
+        "name": "event_at_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 30,
+        "name": "period_anchor_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "f2ac35462096ef4f51ca1ccf0b5e15cb5ba11d2908795a9c69222515560c191d"
+}

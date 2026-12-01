@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM model_groups\n              WHERE deleted_at IS NULL AND id <> $1\n                AND (routing_policy #> '{fallbacks,generic}' ? $2\n                  OR routing_policy #> '{fallbacks,context_window}' ? $2\n                  OR routing_policy #> '{fallbacks,content_policy}' ? $2)\n              ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9875feae38d9c3f7b91ff17e1af1caa95a69418360bf4f8e8edc3cf86b4ce28a"
+}

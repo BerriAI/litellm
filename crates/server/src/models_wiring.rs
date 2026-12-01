@@ -109,6 +109,7 @@ pub(crate) fn routes(parts: ModelsParts<'_>) -> Router {
         UlidGen,
         gate,
         cfg.retention.body_retention_cap_days,
+        cfg.request_log.pattern_limits(),
     );
     let routing = Arc::new(RoutingAdmin::new(
         PgModelAdminRepo::new(pools),

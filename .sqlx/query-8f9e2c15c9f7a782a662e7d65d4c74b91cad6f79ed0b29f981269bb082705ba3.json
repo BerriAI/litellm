@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM plugin_consents WHERE target_kind = 'plugin' AND target_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8f9e2c15c9f7a782a662e7d65d4c74b91cad6f79ed0b29f981269bb082705ba3"
+}

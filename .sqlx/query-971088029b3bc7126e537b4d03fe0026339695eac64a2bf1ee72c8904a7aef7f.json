@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE budget_accounts SET settled = settled + $1, updated_at = clock_timestamp()\n          WHERE id = ANY($2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Numeric",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "971088029b3bc7126e537b4d03fe0026339695eac64a2bf1ee72c8904a7aef7f"
+}

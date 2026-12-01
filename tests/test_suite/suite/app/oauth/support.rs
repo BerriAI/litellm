@@ -18,7 +18,7 @@ use litellm_app::oauth::{OAuthConfig, OAuthError, SharedKeys};
 use litellm_domain::ids::{McpServerId, OAuthClientId, OAuthGrantId, TeamId, UserId};
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::oauth::client::RegisteredClient;
-use litellm_domain::oauth::grant::{GrantRow, RefreshOutcome, classify_refresh, refresh_ttl};
+use litellm_domain::oauth::grant::{RefreshOutcome, classify_refresh, refresh_ttl};
 use litellm_domain::oauth::redirect::{OriginPattern, RedirectPolicy};
 use litellm_infra_identity::{GatewayKeys, GatewayTokenSigner, GatewayTokenVerifier};
 use litellm_ports::clock::{Clock, IdGen};

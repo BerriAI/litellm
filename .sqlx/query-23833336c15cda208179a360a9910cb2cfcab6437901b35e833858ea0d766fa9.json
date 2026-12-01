@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH gone AS (\n                 DELETE FROM request_log_bodies b USING (\n                   SELECT started_at, request_id FROM request_log_bodies\n                    WHERE team_id = $1\n                      AND started_at < timestamptz 'epoch' + $2::bigint * interval '1 microsecond'\n                    ORDER BY started_at LIMIT $3) pick\n                  WHERE b.started_at = pick.started_at AND b.request_id = pick.request_id\n                  RETURNING b.started_at, b.request_id),\n               marked AS (\n                 UPDATE request_logs r SET body_stored = false FROM gone\n                  WHERE r.started_at = gone.started_at AND r.request_id = gone.request_id RETURNING 1)\n               SELECT count(*) AS \"deleted!\" FROM gone",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "deleted!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "23833336c15cda208179a360a9910cb2cfcab6437901b35e833858ea0d766fa9"
+}

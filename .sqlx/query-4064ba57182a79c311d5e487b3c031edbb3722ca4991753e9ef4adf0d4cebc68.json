@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE spend_exports SET state = 'failed', error_code = $2,\n                            finished_at = now(), version = version + 1\n                      WHERE id = $1 AND state = 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4064ba57182a79c311d5e487b3c031edbb3722ca4991753e9ef4adf0d4cebc68"
+}

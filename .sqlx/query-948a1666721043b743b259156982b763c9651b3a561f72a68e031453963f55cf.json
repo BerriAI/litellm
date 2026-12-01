@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM users\n          WHERE platform_role = 'platform_admin' AND status = 'active' AND deleted_at IS NULL\n          ORDER BY id FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "948a1666721043b743b259156982b763c9651b3a561f72a68e031453963f55cf"
+}

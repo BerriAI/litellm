@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO request_log_bodies (started_at, request_id, team_id, dek_id, request_body, response_body, truncated)\n               SELECT started_at, request_id, $2, 'team', $3, $3, false FROM request_logs WHERE request_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "af475a61a1f6858c8087d3bb60d988a166f7491bba5ab374e93c130079509dcd"
+}

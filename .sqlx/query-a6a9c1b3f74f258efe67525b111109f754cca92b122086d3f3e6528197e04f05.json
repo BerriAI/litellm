@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (started_at AT TIME ZONE 'UTC')::date::text AS \"day!\",\n                      sum(sample_weight)::bigint AS \"requests!\",\n                      sum(sample_weight * COALESCE((usage_summary->>'input_uncached')::bigint, 0))::bigint AS \"uncached!\",\n                      sum(sample_weight * COALESCE((usage_summary->>'cache_read')::bigint, 0))::bigint AS \"reads!\",\n                      sum(sample_weight * (COALESCE((usage_summary->>'cache_write_5m')::bigint, 0)\n                          + COALESCE((usage_summary->>'cache_write_1h')::bigint, 0)\n                          + COALESCE((usage_summary->>'cache_write_12h')::bigint, 0)))::bigint AS \"writes!\"\n                 FROM request_logs\n                WHERE started_at >= ($1::text || ' 00:00:00+00')::timestamptz\n                  AND started_at < ($2::text || ' 00:00:00+00')::timestamptz\n                  AND usage_summary IS NOT NULL AND sample_weight > 0\n                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)\n                       OR (user_id = $7 AND team_id = ANY($8)))\n                GROUP BY 1 ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "day!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "requests!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "uncached!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "reads!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "writes!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "a6a9c1b3f74f258efe67525b111109f754cca92b122086d3f3e6528197e04f05"
+}

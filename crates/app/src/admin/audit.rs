@@ -16,7 +16,6 @@ use litellm_util::redaction::SecretRedactor;
 use serde_json::{Map, Value};
 
 use super::failure::{AdminFailure, FieldError};
-pub use super::tenancy::audit_entry;
 
 /// What replaces the value of a secret-named field.
 pub const REDACTED: &str = "[redacted]";

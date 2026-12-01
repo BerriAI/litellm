@@ -35,7 +35,7 @@ use crate::error::{ErrorProtocol, ratelimit_headers};
 use crate::inference::{Http, detached, fail, read_limited_body, traced};
 use crate::realtime::{ReadEnd, header_bytes, is_capacity};
 use crate::request_log_mw::{SocketClosing, claim, context_of, note_socket_close};
-use litellm_app::request_log::RequestLogContext;
+use litellm_app::request_log::{EndHold, RequestLogContext};
 use litellm_domain::request_log::Surface;
 
 const ROUTE_LABEL: &str = "passthrough";
@@ -368,6 +368,7 @@ async fn bridge(
     to_session: mpsc::Sender<SocketMessage>,
     mut from_session: mpsc::Receiver<SocketMessage>,
     limit: usize,
+    hold: Option<EndHold>,
 ) {
     let (mut sink, stream) = socket.split();
     let reader = tokio::spawn(read_loop(stream, to_session, limit));

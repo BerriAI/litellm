@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE access_groups\n                  SET name = COALESCE($3, name),\n                      description = CASE WHEN $4 THEN $5 ELSE description END,\n                      version = version + 1, updated_at = now()\n                WHERE id = $1 AND version = $2\n            RETURNING owner_org, version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "3236d8bce70bd9c7a30b15f2ade18db37a501960004cd44ab6d4da91456d1528"
+}

@@ -1,0 +1,160 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT surface, route_family, http_status, outcome, error_code, error_message, upstream_status,\n                  host(client_ip) AS \"ip\", user_agent, session_id, tags, requested_model, provider, attempts,\n                  fallback_used, cache_hit, stream, cost_display, trace_id, duration_ms, ttft_ms,\n                  sample_weight, body_stored, instance_id\n             FROM request_logs WHERE request_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "surface",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "route_family",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "http_status",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 3,
+        "name": "outcome",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "error_code",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "error_message",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "upstream_status",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 7,
+        "name": "ip",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "user_agent",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "session_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 11,
+        "name": "requested_model",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 12,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 13,
+        "name": "attempts",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 14,
+        "name": "fallback_used",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 15,
+        "name": "cache_hit",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 16,
+        "name": "stream",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 17,
+        "name": "cost_display",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 18,
+        "name": "trace_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 19,
+        "name": "duration_ms",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 20,
+        "name": "ttft_ms",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 21,
+        "name": "sample_weight",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 22,
+        "name": "body_stored",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 23,
+        "name": "instance_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      null,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "aed2dd9821011c870f6c6cc3aaa2d900dd8f9321dda883067ae4533156a2fd09"
+}

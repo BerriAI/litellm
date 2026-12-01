@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, credential_id, upstream_model)\n         VALUES ($1, $2, $3, 'openai', '{\"kind\":\"url\",\"base_url\":\"https://api.example.com/\"}', $4, 'gpt-test')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e118c488aa99d208729c4b478113f7c54e6e02ddced5fab5a00dd3d4c730ef0a"
+}

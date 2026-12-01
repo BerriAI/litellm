@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM access_group_members WHERE access_group_id = $1 AND model_group_id IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e6e71f196503faaeb18803b7d9ca31b55739b695a14ee52d070fd8f20006cabd"
+}

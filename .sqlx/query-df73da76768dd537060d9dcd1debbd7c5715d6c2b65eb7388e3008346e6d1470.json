@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM catalog_versions\n              WHERE doc_kind = $1 AND NOT is_active AND activated_at IS NOT NULL\n              ORDER BY activated_at DESC, id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "df73da76768dd537060d9dcd1debbd7c5715d6c2b65eb7388e3008346e6d1470"
+}

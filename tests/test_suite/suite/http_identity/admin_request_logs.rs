@@ -157,6 +157,8 @@ async fn scopes_member_own_rows_org_admin_own_org_auth_failures_platform_only() 
             NewTeam {
                 org: other,
                 name: "t".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await
@@ -734,6 +736,8 @@ async fn analytics_follow_the_scope_of_each_role_and_the_tenantless_bucket_is_pl
             NewTeam {
                 org: other,
                 name: "t".into(),
+                limit_policy: None,
+                allowed_models: None,
             },
         )
         .await

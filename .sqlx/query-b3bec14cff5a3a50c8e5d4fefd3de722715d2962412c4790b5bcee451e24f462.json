@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO plugins (id, kind, position, params)\n         VALUES ($1, 'legacy_filter', 9, '{\"api_key\": \"sk-canary-value\", \"mode\": \"x\"}')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b3bec14cff5a3a50c8e5d4fefd3de722715d2962412c4790b5bcee451e24f462"
+}

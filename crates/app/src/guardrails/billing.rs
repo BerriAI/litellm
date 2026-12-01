@@ -6,8 +6,6 @@
 //! blocked request still pays for the checks that ran. A guardrail that does not cost money is an
 //! ordinary plugin.
 
-use std::sync::Arc;
-
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::billing::{AttachedRole, CallEnd, ChargePolicy};
@@ -22,7 +20,6 @@ use litellm_domain::money::{Money, Quantity};
 use litellm_domain::resource::{ResourceRef, TargetRef};
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::{GuardrailUnitName, ServiceUnit, Usage};
-use litellm_ports::clock::Clock;
 use litellm_ports::guardrail::{Metering, UnitBasis, UnitRule};
 use litellm_ports::plugin::{PluginSettlement, VendorCall};
 
@@ -44,16 +41,14 @@ const UNPRICED: Unboundable = Unboundable {
 };
 
 pub struct GuardrailAttached {
-    clock: Arc<dyn Clock>,
     output_chars_per_token: u64,
 }
 
 impl GuardrailAttached {
     /// `output_chars_per_token` is the most characters one output token of a response is assumed to
     /// carry when a check of the response is bounded from the output token cap.
-    pub fn new(clock: Arc<dyn Clock>, output_chars_per_token: u64) -> GuardrailAttached {
+    pub fn new(output_chars_per_token: u64) -> GuardrailAttached {
         GuardrailAttached {
-            clock,
             output_chars_per_token,
         }
     }

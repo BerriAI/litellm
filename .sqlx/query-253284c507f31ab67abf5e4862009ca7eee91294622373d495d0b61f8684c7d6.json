@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT t.id AS \"id!\", t.name AS \"name!\"\n                 FROM memberships m\n                 JOIN teams t ON t.id = m.team_id AND t.org_id = m.org_id\n                WHERE m.user_id = $1 AND t.deleted_at IS NULL\n                ORDER BY t.name, t.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "253284c507f31ab67abf5e4862009ca7eee91294622373d495d0b61f8684c7d6"
+}

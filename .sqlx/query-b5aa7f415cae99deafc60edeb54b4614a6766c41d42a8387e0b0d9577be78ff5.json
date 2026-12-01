@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT CASE $9::text WHEN 'key' THEN key_id WHEN 'team' THEN team_id\n                                            WHEN 'user' THEN user_id\n                                            WHEN 'deployment' THEN deployment_id ELSE served_group_id END AS id,\n                              sum(requests)::bigint AS \"requests!\", sum(errors)::bigint AS \"errors!\"\n                         FROM request_rollups\n                        WHERE day >= $1::text::date AND day < $2::text::date\n                          AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)\n                               OR (user_id = $7 AND team_id = ANY($8)))\n                        GROUP BY 1 HAVING sum(errors) > 0\n                        ORDER BY 3 DESC, 1 LIMIT 25",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "requests!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "errors!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "b5aa7f415cae99deafc60edeb54b4614a6766c41d42a8387e0b0d9577be78ff5"
+}

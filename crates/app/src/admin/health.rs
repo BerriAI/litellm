@@ -407,6 +407,7 @@ where
             &Target::default(),
         )?;
         let facts = self
+            .parts
             .reads
             .deployment(id)
             .await

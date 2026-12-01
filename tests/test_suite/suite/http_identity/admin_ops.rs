@@ -113,14 +113,14 @@ pub(super) fn routes<Au: AdminAuthority>(
         edge.clone(),
     );
     let cache = litellm_api_http::admin::cache::router(
-        auth,
+        auth.clone(),
         std::sync::Arc::new(CacheAdminService::new(
             RedisCacheAdmin::new(base.client.clone(), keys()),
             PgIdempotencyRepo::new(&base.pools),
             PgAuditSink::new(&base.pools),
             UlidGen,
         )),
-        edge,
+        edge.clone(),
     );
     let connections = litellm_api_http::admin::provider_connections::router(
         auth,

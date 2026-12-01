@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys\n                  SET name = COALESCE($3, name),\n                      allowed_models = COALESCE($4::text[], allowed_models),\n                      allowed_tags = COALESCE($5::text[], allowed_tags),\n                      default_tags = COALESCE($6::text[], default_tags),\n                      policies = COALESCE($7::text[], policies),\n                      allowed_prompts = COALESCE($8::text[], allowed_prompts),\n                      allowed_search_tools = COALESCE($9::text[], allowed_search_tools),\n                      allowed_passthrough_routes = CASE WHEN $10 THEN $11::text[] ELSE allowed_passthrough_routes END,\n                      denied_passthrough_routes = CASE WHEN $12 THEN $13::text[] ELSE denied_passthrough_routes END,\n                      version = version + 1, updated_at = now()\n                WHERE id = $1 AND version = $2 AND deleted_at IS NULL\n                  AND state IN ('active', 'rotating', 'blocked')\n            RETURNING org_id, team_id, version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Bool",
+        "TextArray",
+        "Bool",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "996b42517234024a22171e6f4f4546999d82ba9f81d1aaf492e7c0842079a8ed"
+}

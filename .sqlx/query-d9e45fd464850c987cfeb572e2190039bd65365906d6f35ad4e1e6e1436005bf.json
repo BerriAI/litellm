@@ -1,0 +1,96 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT scope_id, period_start::text AS \"day!\", resource_kind,\n                      resource_id::text AS \"resource_id!\", provider, cost, metered_only_cost,\n                      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, requests\n                 FROM spend_rollups\n                WHERE scope_type = 'org_team' AND period_type = 'day'\n                  AND split_part(scope_id, ':', 1) = $1\n                  AND period_start >= $2::text::date AND period_start < $3::text::date\n                  AND ($4::text IS NULL\n                       OR (scope_id, period_start, resource_kind, resource_id, provider)\n                          > ($4, $5::text::date, $6::text, $7::text::uuid, $8::text))\n                ORDER BY scope_id, period_start, resource_kind, resource_id, provider\n                LIMIT $9",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "scope_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "day!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "resource_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "resource_id!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "cost",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 6,
+        "name": "metered_only_cost",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 7,
+        "name": "input_tokens",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "output_tokens",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 9,
+        "name": "cache_read_tokens",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 10,
+        "name": "cache_write_tokens",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 11,
+        "name": "requests",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d9e45fd464850c987cfeb572e2190039bd65365906d6f35ad4e1e6e1436005bf"
+}

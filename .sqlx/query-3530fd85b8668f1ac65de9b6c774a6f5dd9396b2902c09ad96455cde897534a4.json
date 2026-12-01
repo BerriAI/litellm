@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DO $do$ BEGIN\n                 EXECUTE 'DROP TRIGGER fail_billing_resolve_audit ON audit_log';\n                 EXECUTE 'DROP FUNCTION fail_billing_resolve_audit()';\n               END $do$",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "3530fd85b8668f1ac65de9b6c774a6f5dd9396b2902c09ad96455cde897534a4"
+}
