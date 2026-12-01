@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import Final, cast
 from unittest.mock import Mock, patch
 
@@ -17,6 +18,9 @@ from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.types.guardrails import LitellmParams
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import CallTypesLiteral
+
+
+CapturingHandler = tuple[AsyncHTTPHandler, Sequence[httpx.Request]]
 
 
 @pytest.mark.asyncio
@@ -898,7 +902,9 @@ def test_update_in_memory_litellm_params_dead_env_credential_rejected_untouched(
 
 
 @pytest.mark.asyncio
-async def test_initialize_guardrail_without_api_key_authenticates_with_entra(api_base, capturing_handler):
+async def test_initialize_guardrail_without_api_key_authenticates_with_entra(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
     """A keyless config entry yields a guardrail that authenticates with Entra."""
     handler, sent = capturing_handler
 
@@ -918,7 +924,7 @@ async def test_initialize_guardrail_without_api_key_authenticates_with_entra(api
     assert sent[0].headers["Authorization"] == "Bearer entra-token"
 
 
-def test_initialize_guardrail_without_api_base_still_raises():
+def test_initialize_guardrail_without_api_base_still_raises() -> None:
     """api_base carries the resource's custom subdomain, which Entra auth cannot work without."""
     with pytest.raises(ValueError, match="api_base is required"):
         initialize_guardrail(
@@ -929,7 +935,9 @@ def test_initialize_guardrail_without_api_base_still_raises():
 
 
 @pytest.mark.asyncio
-async def test_clearing_api_key_at_runtime_switches_to_entra(api_base, capturing_handler):
+async def test_clearing_api_key_at_runtime_switches_to_entra(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
     """A dashboard edit that removes the key must re-authenticate, not keep sending a stale header."""
     handler, sent = capturing_handler
 
@@ -952,7 +960,9 @@ async def test_clearing_api_key_at_runtime_switches_to_entra(api_base, capturing
 
 
 @pytest.mark.asyncio
-async def test_config_without_api_version_uses_the_content_safety_default(api_base, capturing_handler):
+async def test_config_without_api_version_uses_the_content_safety_default(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
     """A config that omits api_version gets the Content Safety default, not another guardrail's."""
     handler, sent = capturing_handler
 
@@ -969,7 +979,7 @@ async def test_config_without_api_version_uses_the_content_safety_default(api_ba
 
 
 @pytest.mark.asyncio
-async def test_config_api_version_is_honoured(api_base, capturing_handler):
+async def test_config_api_version_is_honoured(api_base: str, capturing_handler: CapturingHandler) -> None:
     """Pinning an older Content Safety version stays possible."""
     handler, sent = capturing_handler
 
@@ -986,7 +996,9 @@ async def test_config_api_version_is_honoured(api_base, capturing_handler):
 
 
 @pytest.mark.asyncio
-async def test_config_pricing_extras_survive_the_forwarded_params(api_base, capturing_handler):
+async def test_config_pricing_extras_survive_the_forwarded_params(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
     """cost_tier and price_per_1000_text_records arrive as pydantic extras rather than declared
     fields, so forwarding only the params the config set must still carry them through."""
     handler, _ = capturing_handler

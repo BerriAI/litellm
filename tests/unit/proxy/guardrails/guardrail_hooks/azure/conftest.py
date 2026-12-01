@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Final
 
 import httpx
@@ -18,7 +18,7 @@ CLEAN_RESPONSE_FOR_BOTH_GUARDRAILS: Final = {
 
 
 @pytest.fixture(autouse=True)
-def clear_default_entra_provider_cache():
+def clear_default_entra_provider_cache() -> Iterator[None]:
     """A credential resolved elsewhere in the session would otherwise be reused here, masking
     the dependency and failure paths these tests assert."""
     _default_entra_token_provider.cache_clear()

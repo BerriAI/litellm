@@ -1,8 +1,12 @@
 import sys
 import threading
+from collections.abc import Callable, Sequence
 from typing import Final
 
+import httpx
 import pytest
+
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 from litellm.proxy.guardrails.guardrail_hooks.azure import base
 from litellm.proxy.guardrails.guardrail_hooks.azure.prompt_shield import (
@@ -11,6 +15,9 @@ from litellm.proxy.guardrails.guardrail_hooks.azure.prompt_shield import (
 from litellm.proxy.guardrails.guardrail_hooks.azure.text_moderation import (
     AzureContentSafetyTextModerationGuardrail,
 )
+
+GuardrailClass = type[AzureContentSafetyPromptShieldGuardrail] | type[AzureContentSafetyTextModerationGuardrail]
+CapturingHandler = tuple[AsyncHTTPHandler, Sequence[httpx.Request]]
 
 GUARDRAIL_CLASSES: Final = (
     AzureContentSafetyPromptShieldGuardrail,
@@ -21,8 +28,8 @@ GUARDRAIL_CLASSES: Final = (
 @pytest.mark.asyncio
 @pytest.mark.parametrize("guardrail_class", GUARDRAIL_CLASSES)
 async def test_api_key_rides_the_subscription_key_header_and_mints_no_token(
-    guardrail_class, api_base, capturing_handler
-):
+    guardrail_class: GuardrailClass, api_base: str, capturing_handler: CapturingHandler
+) -> None:
     handler, sent = capturing_handler
 
     def _must_not_mint() -> str:
@@ -46,7 +53,9 @@ async def test_api_key_rides_the_subscription_key_header_and_mints_no_token(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("guardrail_class", GUARDRAIL_CLASSES)
-async def test_omitted_api_key_rides_an_entra_bearer_token(guardrail_class, api_base, capturing_handler):
+async def test_omitted_api_key_rides_an_entra_bearer_token(
+    guardrail_class: GuardrailClass, api_base: str, capturing_handler: CapturingHandler
+) -> None:
     handler, sent = capturing_handler
 
     guardrail: Final = guardrail_class(
@@ -65,7 +74,7 @@ async def test_omitted_api_key_rides_an_entra_bearer_token(guardrail_class, api_
 
 
 @pytest.mark.asyncio
-async def test_blank_api_key_is_treated_as_absent(api_base, capturing_handler):
+async def test_blank_api_key_is_treated_as_absent(api_base: str, capturing_handler: CapturingHandler) -> None:
     """An `os.environ/` api_key resolving to an empty string must reach Entra, not send a blank key."""
     handler, sent = capturing_handler
 
@@ -84,7 +93,9 @@ async def test_blank_api_key_is_treated_as_absent(api_base, capturing_handler):
 
 
 @pytest.mark.asyncio
-async def test_token_minting_failure_reports_the_options_and_sends_nothing(api_base, capturing_handler):
+async def test_token_minting_failure_reports_the_options_and_sends_nothing(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
     handler, sent = capturing_handler
 
     def _fails() -> str:
@@ -105,7 +116,9 @@ async def test_token_minting_failure_reports_the_options_and_sends_nothing(api_b
 
 
 @pytest.mark.asyncio
-async def test_token_minting_failure_keeps_credential_detail_out_of_the_error(api_base, capturing_handler):
+async def test_token_minting_failure_keeps_credential_detail_out_of_the_error(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
     """azure-identity errors carry tenant and client ids, and this message reaches the API caller."""
     handler, _ = capturing_handler
 
@@ -126,7 +139,7 @@ async def test_token_minting_failure_keeps_credential_detail_out_of_the_error(ap
 
 
 @pytest.mark.asyncio
-async def test_token_is_minted_off_the_event_loop_thread(api_base, capturing_handler):
+async def test_token_is_minted_off_the_event_loop_thread(api_base: str, capturing_handler: CapturingHandler) -> None:
     """Credential sources block: IMDS probes time out and the az CLI credential spawns a subprocess."""
     handler, _ = capturing_handler
     minting_threads: Final[list[int]] = []  # mutable-ok: callee-filled thread log
@@ -148,11 +161,11 @@ async def test_token_is_minted_off_the_event_loop_thread(api_base, capturing_han
     assert minting_threads[0] != threading.get_ident()
 
 
-def test_default_credential_is_built_once_per_process(api_base, monkeypatch):
+def test_default_credential_is_built_once_per_process(api_base: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Rebuilding it per request costs a fresh credential and token round trip on every scan."""
     builds: Final[list[str]] = []  # mutable-ok: callee-filled scope log
 
-    def _build(azure_scope: str):
+    def _build(azure_scope: str) -> Callable[[], str]:
         builds.append(azure_scope)
         return lambda: "entra-token"
 
@@ -168,7 +181,9 @@ def test_default_credential_is_built_once_per_process(api_base, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_azure_scope_env_sets_the_token_audience_for_sovereign_clouds(capturing_handler, monkeypatch):
+async def test_azure_scope_env_sets_the_token_audience_for_sovereign_clouds(
+    capturing_handler: CapturingHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
     handler, sent = capturing_handler
     monkeypatch.setenv("AZURE_SCOPE", "https://cognitiveservices.azure.us/.default")
     monkeypatch.setattr(base, "get_azure_ad_token_provider", lambda azure_scope: lambda: f"token-for:{azure_scope}")
@@ -185,7 +200,9 @@ async def test_azure_scope_env_sets_the_token_audience_for_sovereign_clouds(capt
 
 
 @pytest.mark.parametrize("guardrail_class", GUARDRAIL_CLASSES)
-def test_keyless_guardrail_names_the_missing_dependency_at_startup(guardrail_class, api_base, monkeypatch):
+def test_keyless_guardrail_names_the_missing_dependency_at_startup(
+    guardrail_class: GuardrailClass, api_base: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setitem(sys.modules, "azure", None)
 
     with pytest.raises(ValueError, match="azure-identity"):
@@ -193,7 +210,9 @@ def test_keyless_guardrail_names_the_missing_dependency_at_startup(guardrail_cla
 
 
 @pytest.mark.asyncio
-async def test_api_key_guardrail_never_reaches_azure_identity(api_base, capturing_handler, monkeypatch):
+async def test_api_key_guardrail_never_reaches_azure_identity(
+    api_base: str, capturing_handler: CapturingHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """azure-identity ships in the proxy extra, so a key-based deployment must not depend on it."""
     handler, sent = capturing_handler
     monkeypatch.setitem(sys.modules, "azure", None)
@@ -219,7 +238,7 @@ async def test_api_key_guardrail_never_reaches_azure_identity(api_base, capturin
         "https://australiaeast.api.cognitive.microsoft.com",
     ],
 )
-def test_keyless_guardrail_refuses_a_non_azure_destination(bad_api_base):
+def test_keyless_guardrail_refuses_a_non_azure_destination(bad_api_base: str) -> None:
     """The Entra token covers every Cognitive Services resource the identity can reach, so a
     typo or a hijacked host would receive far more than one resource's key would give away."""
     with pytest.raises(ValueError, match="refusing to send a Microsoft Entra token") as exc_info:
@@ -237,7 +256,7 @@ def test_keyless_guardrail_refuses_a_non_azure_destination(bad_api_base):
         "https://contoso.cognitiveservices.azure.us",
     ],
 )
-def test_keyless_guardrail_accepts_azure_content_safety_endpoints(good_api_base):
+def test_keyless_guardrail_accepts_azure_content_safety_endpoints(good_api_base: str) -> None:
     guardrail: Final = AzureContentSafetyPromptShieldGuardrail(
         guardrail_name="azure-guard",
         api_base=good_api_base,
@@ -248,7 +267,7 @@ def test_keyless_guardrail_accepts_azure_content_safety_endpoints(good_api_base)
 
 
 @pytest.mark.asyncio
-async def test_api_key_guardrail_may_use_any_destination(capturing_handler):
+async def test_api_key_guardrail_may_use_any_destination(capturing_handler: CapturingHandler) -> None:
     """A key is scoped to one resource, so gateways and test doubles stay reachable with one."""
     handler, sent = capturing_handler
 
@@ -265,7 +284,9 @@ async def test_api_key_guardrail_may_use_any_destination(capturing_handler):
 
 
 @pytest.mark.asyncio
-async def test_clearing_api_key_cannot_send_a_token_to_a_non_azure_destination(capturing_handler):
+async def test_clearing_api_key_cannot_send_a_token_to_a_non_azure_destination(
+    capturing_handler: CapturingHandler,
+) -> None:
     """A guardrail admitted on its api_key must not start minting tokens for that same host."""
     handler, sent = capturing_handler
 
@@ -287,8 +308,8 @@ async def test_clearing_api_key_cannot_send_a_token_to_a_non_azure_destination(c
 @pytest.mark.asyncio
 @pytest.mark.parametrize("guardrail_class", GUARDRAIL_CLASSES)
 async def test_positional_name_key_and_endpoint_still_authenticate_with_the_key(
-    guardrail_class, api_base, capturing_handler
-):
+    guardrail_class: GuardrailClass, api_base: str, capturing_handler: CapturingHandler
+) -> None:
     handler, sent = capturing_handler
 
     guardrail: Final = guardrail_class("azure-guard", "secret-key", api_base)
@@ -301,6 +322,6 @@ async def test_positional_name_key_and_endpoint_still_authenticate_with_the_key(
 
 
 @pytest.mark.parametrize("guardrail_class", GUARDRAIL_CLASSES)
-def test_guardrail_without_an_endpoint_is_refused(guardrail_class):
+def test_guardrail_without_an_endpoint_is_refused(guardrail_class: GuardrailClass) -> None:
     with pytest.raises(ValueError, match="api_base is required"):
         guardrail_class(guardrail_name="azure-guard", api_key="secret-key")

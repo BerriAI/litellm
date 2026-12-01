@@ -1,5 +1,6 @@
 import json
 import logging
+from collections.abc import Sequence
 from typing import Final, cast
 from unittest.mock import Mock, patch
 
@@ -19,6 +20,9 @@ from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.types.guardrails import LitellmParams
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import CallTypesLiteral, Choices, Message, ModelResponse
+
+
+CapturingHandler = tuple[AsyncHTTPHandler, Sequence[httpx.Request]]
 
 
 @pytest.mark.asyncio
@@ -714,7 +718,9 @@ async def test_apply_guardrail_handles_missing_texts_key():
 
 
 @pytest.mark.asyncio
-async def test_initialize_guardrail_without_api_key_authenticates_with_entra(api_base, capturing_handler):
+async def test_initialize_guardrail_without_api_key_authenticates_with_entra(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
     """A keyless config entry yields a guardrail that authenticates with Entra."""
     handler, sent = capturing_handler
 
@@ -735,7 +741,9 @@ async def test_initialize_guardrail_without_api_key_authenticates_with_entra(api
 
 
 @pytest.mark.asyncio
-async def test_config_without_api_version_uses_the_content_safety_default(api_base, capturing_handler):
+async def test_config_without_api_version_uses_the_content_safety_default(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
     """A config that omits api_version gets the Content Safety default, not another guardrail's."""
     handler, sent = capturing_handler
 
@@ -752,7 +760,9 @@ async def test_config_without_api_version_uses_the_content_safety_default(api_ba
 
 
 @pytest.mark.asyncio
-async def test_config_moderation_options_still_reach_the_request(api_base, capturing_handler):
+async def test_config_moderation_options_still_reach_the_request(
+    api_base: str, capturing_handler: CapturingHandler
+) -> None:
     """Forwarding only params the config set must not drop the guardrail's own options."""
     handler, sent = capturing_handler
 
