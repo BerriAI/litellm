@@ -1,4 +1,4 @@
-use litellm_config::RbacRole;
+use litellm_config::{LitellmRole, RbacRole};
 use serde_json::Value;
 
 use super::{
@@ -164,6 +164,14 @@ pub(crate) async fn sync_user<H: AuthHost>(
     user: HostUser<H>,
     settings: &JwtSettings,
 ) -> Result<HostUser<H>, Error> {
+    if user
+        .user_role
+        .as_deref()
+        .and_then(|role| role.parse::<LitellmRole>().ok())
+        .is_some_and(LitellmRole::is_mcp_management)
+    {
+        return Ok(user);
+    }
     let new_role = claims::litellm_role(claims, settings)
         .filter(|role| user.user_role.as_deref() != Some(<&str>::from(*role)));
     let user = match new_role {

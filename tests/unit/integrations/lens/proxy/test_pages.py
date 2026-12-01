@@ -27,6 +27,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyException, UserAPIKeyAuth, hash_token
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.types.proxy.auth.user_roles import MCP_MANAGEMENT_ROLES
 from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.proxy.rust_auth_stores import FakeKeyStore, RustAuthStores, install_rust_auth_stores
 
@@ -373,10 +374,16 @@ async def test_a_key_is_used_instead_of_the_dashboard_login_when_one_is_sent() -
 @pytest.mark.usefixtures("dashboard_auth")
 @pytest.mark.parametrize("session_role", tuple(LitellmUserRoles), ids=str)
 @pytest.mark.parametrize(("method", "path"), (("GET", "/lens/auth/session"), ("POST", "/lens/datasets")))
-async def test_every_dashboard_role_can_use_its_existing_bearer_for_hosted_lens_routes(
+async def test_only_legacy_dashboard_roles_can_use_existing_bearers_for_hosted_lens_routes(
     session_role: LitellmUserRoles, method: str, path: str
 ) -> None:
-    auth: Final = await page_auth(_request(method, {"authorization": f"Bearer {SESSION_KEY}"}, path=path))
+    request: Final = _request(method, {"authorization": f"Bearer {SESSION_KEY}"}, path=path)
+    if session_role in MCP_MANAGEMENT_ROLES:
+        with pytest.raises(ProxyException, match="MCP management access denied") as error:
+            await page_auth(request)
+        assert error.value.code == "403"
+        return
+    auth: Final = await page_auth(request)
     assert (auth.user_id, auth.user_role) == ("alice", session_role)
 
 

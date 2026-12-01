@@ -22745,6 +22745,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/mcp/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Mcp Audit
+         * @description List MCP change events
+         */
+        get: operations["list_mcp_audit_v1_mcp_audit_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/audit/{event_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fetch Mcp Audit
+         * @description Get an MCP change event
+         */
+        get: operations["fetch_mcp_audit_v1_mcp_audit__event_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/mcp/discover": {
         parameters: {
             query?: never;
@@ -22779,6 +22819,26 @@ export interface paths {
          * @description Allows making MCP servers public for AI Hub
          */
         post: operations["make_mcp_servers_public_v1_mcp_make_public_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/management-capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Management Capabilities
+         * @description Get the current session's MCP management permissions
+         */
+        get: operations["management_capabilities_v1_mcp_management_capabilities_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -23011,6 +23071,26 @@ export interface paths {
          */
         put: operations["approve_mcp_server_submission_v1_mcp_server__server_id__approve_put"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/server/{server_id}/diagnostics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Diagnose Mcp Server
+         * @description Check a registered MCP server's connectivity
+         */
+        post: operations["diagnose_mcp_server_v1_mcp_server__server_id__diagnostics_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -33426,6 +33506,11 @@ export interface components {
              */
             enable_claude_code_gateway?: boolean | null;
             /**
+             * Enable Mcp Management Rbac
+             * @default false
+             */
+            enable_mcp_management_rbac: boolean;
+            /**
              * Enable Openai Websocket Passthrough
              * @description Serve the OpenAI pass-through WebSocket route, which relays frames to OpenAI under the proxy's own provider credential without reading them. Off by default.
              */
@@ -41550,7 +41635,7 @@ export interface components {
          *     CUSTOMER: External users -> these are customers
          * @enum {string}
          */
-        LitellmUserRoles: "proxy_admin" | "proxy_admin_viewer" | "org_admin" | "internal_user" | "internal_user_viewer" | "team" | "customer";
+        LitellmUserRoles: "proxy_admin" | "proxy_admin_viewer" | "org_admin" | "internal_user" | "internal_user_viewer" | "team" | "customer" | "mcp_admin" | "mcp_operator" | "mcp_security_reviewer" | "mcp_auditor";
         /** LocalEnvironment */
         LocalEnvironment: {
             /** Skills */
@@ -41731,6 +41816,76 @@ export interface components {
              */
             value: string;
         };
+        /** MCPAuditEvent */
+        MCPAuditEvent: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "created" | "updated" | "deleted";
+            /** Actor */
+            actor: string;
+            after?: components["schemas"]["MCPAuditTransition"] | null;
+            before?: components["schemas"]["MCPAuditTransition"] | null;
+            /**
+             * Changed Fields
+             * @default []
+             */
+            changed_fields: string[];
+            /** Effective Subject */
+            effective_subject: string;
+            /** Id */
+            id: string;
+            /** Object Id */
+            object_id: string;
+            /**
+             * Outcome
+             * @default committed
+             * @constant
+             */
+            outcome: "committed";
+            /** Table Name */
+            table_name: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /** MCPAuditPage */
+        MCPAuditPage: {
+            /** Events */
+            events: components["schemas"]["MCPAuditEvent"][];
+            /** Total */
+            total: number;
+        };
+        /** MCPAuditTransition */
+        MCPAuditTransition: {
+            /** Alias */
+            alias?: string | null;
+            /** Allow All Keys */
+            allow_all_keys?: boolean | null;
+            /** Allowed Tools */
+            allowed_tools?: string[] | null;
+            /** Approval Status */
+            approval_status?: ("active" | "approved" | "pending_review" | "rejected") | null;
+            /** Available On Public Internet */
+            available_on_public_internet?: boolean | null;
+            /** Description */
+            description?: string | null;
+            /** Max Concurrent Requests */
+            max_concurrent_requests?: number | null;
+            /** Origin */
+            origin?: string | null;
+            /** Rpm */
+            rpm?: number | null;
+            /** Server Name */
+            server_name?: string | null;
+            /** Timeout */
+            timeout?: number | null;
+            /** Transport */
+            transport?: ("http" | "sse" | "stdio") | null;
+        };
         /** MCPConnectorEntry */
         MCPConnectorEntry: {
             /** Args */
@@ -41855,6 +42010,36 @@ export interface components {
             upstream_resource?: string | null;
             /** Upstream Token Header */
             upstream_token_header?: string | null;
+        };
+        /** MCPDiagnosticsRequest */
+        MCPDiagnosticsRequest: {
+            /**
+             * Include Catalog Count
+             * @default false
+             */
+            include_catalog_count: boolean;
+        };
+        /** MCPDiagnosticsResult */
+        MCPDiagnosticsResult: {
+            /** Catalog Count */
+            catalog_count?: number | null;
+            /**
+             * Catalog Count Truncated
+             * @default false
+             */
+            catalog_count_truncated: boolean;
+            /**
+             * Checked At
+             * Format: date-time
+             */
+            checked_at: string;
+            /** Server Id */
+            server_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "healthy" | "unhealthy";
         };
         /**
          * MCPEnvVar
@@ -56512,6 +56697,15 @@ export interface components {
             result?: unknown | null;
         } & {
             [key: string]: unknown;
+        };
+        /** _ManagementCapabilities */
+        _ManagementCapabilities: {
+            /** Enabled */
+            enabled: boolean;
+            /** Permissions */
+            permissions: string[];
+            /** Scoped */
+            scoped: boolean;
         };
         /** ModelInfo */
         litellm__proxy___types__ModelInfo: {
@@ -90474,6 +90668,69 @@ export interface operations {
             };
         };
     };
+    list_mcp_audit_v1_mcp_audit_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPAuditPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fetch_mcp_audit_v1_mcp_audit__event_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                event_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPAuditEvent"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     discover_mcp_servers_v1_mcp_discover_get: {
         parameters: {
             query?: {
@@ -90537,6 +90794,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    management_capabilities_v1_mcp_management_capabilities_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["_ManagementCapabilities"];
                 };
             };
         };
@@ -90951,6 +91228,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LiteLLM_MCPServerTable"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    diagnose_mcp_server_v1_mcp_server__server_id__diagnostics_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["MCPDiagnosticsRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPDiagnosticsResult"];
                 };
             };
             /** @description Validation Error */

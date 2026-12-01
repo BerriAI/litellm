@@ -17,6 +17,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.mcp_management_policy import authorize_mcp_management_route, mcp_management_rbac_enabled
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -25,6 +26,7 @@ from litellm.rust_bridge._rust import (
     auth_route_matches_prefix,
     auth_route_matches_wildcard,
 )
+from litellm.types.proxy.auth.user_roles import MCP_MANAGEMENT_ROLES
 
 from .auth_checks_organization import (  # noqa: F401  # legacy module exports
     _user_is_org_admin,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -363,6 +365,19 @@ class RouteChecks:
         """
         Checks if Non Proxy Admin User is allowed to access the route
         """
+        if _user_role in MCP_MANAGEMENT_ROLES or valid_token.user_role in MCP_MANAGEMENT_ROLES:
+            from litellm.proxy.auth.auth_utils import get_request_route_template
+
+            authorize_mcp_management_route(
+                valid_token,
+                request.method,
+                get_request_route_template(request),
+                current_role=_user_role,
+                enabled=mcp_management_rbac_enabled(),
+            )
+            RouteChecks.custom_admin_only_route_check(route=route)
+            RouteChecks.should_call_route(route=route, valid_token=valid_token, request=request)
+            return
 
         # Check user has defined custom admin routes
         RouteChecks.custom_admin_only_route_check(

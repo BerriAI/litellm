@@ -91,7 +91,15 @@ pub enum RbacRole {
 }
 
 #[derive(
-    Clone, Copy, Debug, Deserialize, PartialEq, Eq, strum::IntoStaticStr, strum::EnumString,
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    PartialEq,
+    Eq,
+    strum::IntoStaticStr,
+    strum::EnumString,
+    strum::VariantArray,
 )]
 pub enum LitellmRole {
     #[serde(rename = "proxy_admin")]
@@ -115,6 +123,49 @@ pub enum LitellmRole {
     #[serde(rename = "customer")]
     #[strum(serialize = "customer")]
     Customer,
+    #[serde(rename = "mcp_admin")]
+    #[strum(serialize = "mcp_admin")]
+    McpAdmin,
+    #[serde(rename = "mcp_operator")]
+    #[strum(serialize = "mcp_operator")]
+    McpOperator,
+    #[serde(rename = "mcp_security_reviewer")]
+    #[strum(serialize = "mcp_security_reviewer")]
+    McpSecurityReviewer,
+    #[serde(rename = "mcp_auditor")]
+    #[strum(serialize = "mcp_auditor")]
+    McpAuditor,
+}
+
+impl LitellmRole {
+    pub fn is_mcp_management(self) -> bool {
+        matches!(
+            self,
+            Self::McpAdmin | Self::McpOperator | Self::McpSecurityReviewer | Self::McpAuditor
+        )
+    }
+}
+
+#[cfg(test)]
+mod mcp_role_tests {
+    use super::{LitellmRole, RbacRole};
+    use rstest::rstest;
+    use serde_json::json;
+
+    #[rstest]
+    #[case::admin("mcp_admin", LitellmRole::McpAdmin)]
+    #[case::operator("mcp_operator", LitellmRole::McpOperator)]
+    #[case::security_reviewer("mcp_security_reviewer", LitellmRole::McpSecurityReviewer)]
+    #[case::auditor("mcp_auditor", LitellmRole::McpAuditor)]
+    fn management_roles_are_user_roles_only(#[case] wire: &str, #[case] role: LitellmRole) {
+        assert_eq!(
+            serde_json::from_value::<LitellmRole>(json!(wire)).unwrap(),
+            role
+        );
+        assert_eq!(<&str>::from(role), wire);
+        assert_eq!(wire.parse(), Ok(role));
+        assert!(serde_json::from_value::<RbacRole>(json!(wire)).is_err());
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, strum::IntoStaticStr)]

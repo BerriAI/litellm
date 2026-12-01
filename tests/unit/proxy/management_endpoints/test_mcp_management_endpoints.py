@@ -155,6 +155,171 @@ def create_mcp_router_test_client() -> TestClient:
     return TestClient(app)
 
 
+@pytest.mark.parametrize(
+    ("role", "expected_config"),
+    [
+        (LitellmUserRoles.MCP_AUDITOR, None),
+        (LitellmUserRoles.MCP_ADMIN, {"origin": "https://mcp.example", "allowed_tools": ["ping"]}),
+    ],
+)
+def test_scoped_mcp_detail_returns_only_the_role_projection(
+    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, expected_config: dict[str, object] | None
+) -> None:
+    from litellm.proxy import proxy_server
+
+    row = LiteLLM_MCPServerTable(
+        server_id="server-1",
+        server_name="test_mcp",
+        transport=MCPTransport.http,
+        approval_status="active",
+        url="https://username:password@mcp.example/private?token=secret",
+        allowed_tools=["ping"],
+        health_check_error="secret upstream response",
+    )
+    prisma = setup_mock_prisma_client(MagicMock(), [], [row])
+    prisma.writer_db = prisma.db
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_mcp_management_rbac": True})
+    client = create_mcp_router_test_client()
+    client.app.dependency_overrides[mgmt_endpoints.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=role
+    ).with_verified_mcp_management_session(role)
+
+    response = client.get("/v1/mcp/server/server-1")
+
+    assert response.status_code == 200, response.text
+    expected = {
+        "server_id": "server-1",
+        "server_name": "test_mcp",
+        "transport": "http",
+        "source": "database",
+        "approval_status": "active",
+        **({"config": expected_config} if expected_config is not None else {}),
+    }
+    assert response.json() == expected
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {"transport": "stdio"},
+        {"headers": {"Authorization": "private"}},
+        {"available_on_public_internet": True},
+        {"allow_all_keys": True},
+        {"approval_status": "active"},
+        {"url": "https://unapproved.example/mcp"},
+    ],
+)
+def test_delegated_mcp_create_rejects_forbidden_fields_and_unapproved_destinations(
+    monkeypatch: pytest.MonkeyPatch, field: dict[str, object]
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_mcp_management_rbac": True})
+    monkeypatch.setattr(litellm, "provider_url_destination_allowed_hosts", [])
+    client = create_mcp_router_test_client()
+    role = LitellmUserRoles.MCP_ADMIN
+    client.app.dependency_overrides[mgmt_endpoints.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=role, user_id="mcp-admin"
+    ).with_verified_mcp_management_session(role)
+
+    response = client.post(
+        "/v1/mcp/server", json={"server_name": "managed_server", "url": "https://approved.example/mcp", **field}
+    )
+
+    assert response.status_code == (403 if "url" in field else 422), response.text
+
+
+@pytest.mark.parametrize(
+    ("role", "payload", "expected_status"),
+    (
+        (LitellmUserRoles.MCP_AUDITOR, {}, 403),
+        (LitellmUserRoles.MCP_OPERATOR, {"url": "https://other.example/mcp"}, 422),
+        (LitellmUserRoles.MCP_OPERATOR, {}, 503),
+    ),
+)
+def test_mcp_diagnostics_refuses_unapproved_requests_before_contacting_upstream(
+    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, payload: dict[str, str], expected_status: int
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_mcp_management_rbac": True})
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    client = create_mcp_router_test_client()
+    client.app.dependency_overrides[mgmt_endpoints.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=role, user_id="review-user"
+    ).with_verified_mcp_management_session(role)
+    result = client.post("/v1/mcp/server/registered-server/diagnostics", json=payload)
+
+    assert result.status_code == expected_status, result.text
+
+
+def test_mcp_audit_scopes_before_pagination_and_redacts_old_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from prisma.models import LiteLLM_AuditLog
+
+    from litellm.proxy import proxy_server
+
+    row = LiteLLM_AuditLog(
+        id="mcp-event",
+        updated_at="2026-01-01T00:00:00Z",
+        changed_by="reviewer",
+        changed_by_api_key="secret-key-hash",
+        action="updated",
+        table_name="LiteLLM_MCPServerTable",
+        object_id="server-1",
+        before_value='{"approval_status":"pending_review","credentials":{"api_key":"secret"}}',
+        updated_values='"{\\"approval_status\\":\\"rejected\\",\\"review_notes\\":\\"private\\"}"',
+    )
+    rows = (row.model_copy(update={"id": "foreign-event", "table_name": "LiteLLM_UserTable"}), row)
+
+    async def find_many(*, where, take, skip, order):
+        return tuple(item for item in rows if item.table_name in where["table_name"]["in"])[skip : skip + take]
+
+    async def count(*, where):
+        return sum(item.table_name in where["table_name"]["in"] for item in rows)
+
+    async def find_first(*, where):
+        return next(
+            (item for item in rows if item.id == where["id"] and item.table_name in where["table_name"]["in"]),
+            None,
+        )
+
+    table = SimpleNamespace(find_many=find_many, count=count, find_first=find_first)
+    monkeypatch.setattr(
+        proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(litellm_auditlog=table))
+    )
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_mcp_management_rbac": True})
+    client = create_mcp_router_test_client()
+    role = LitellmUserRoles.MCP_AUDITOR
+    client.app.dependency_overrides[mgmt_endpoints.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=role
+    ).with_verified_mcp_management_session(role)
+    event = {
+        "id": "mcp-event",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "actor": "reviewer",
+        "effective_subject": "reviewer",
+        "table_name": "LiteLLM_MCPServerTable",
+        "object_id": "server-1",
+        "action": "updated",
+        "outcome": "committed",
+        "changed_fields": ["approval_status"],
+        "before": {"approval_status": "pending_review"},
+        "after": {"approval_status": "rejected"},
+    }
+
+    listing = client.get("/v1/mcp/audit?limit=1")
+    detail = client.get("/v1/mcp/audit/mcp-event")
+    foreign = client.get("/v1/mcp/audit/foreign-event")
+    missing = client.get("/v1/mcp/audit/missing")
+
+    assert listing.json() == {"events": [event], "total": 1}
+    assert detail.json() == event
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.json() == missing.json()
+
+
 def patch_proxy_general_settings(settings: dict):
     fake_proxy_server_module = types.SimpleNamespace(general_settings=settings, prisma_client=None)
     return patch.dict(

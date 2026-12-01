@@ -143,10 +143,20 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     """
 
     api_key: str | None = None
+    _verified_mcp_management_session: LitellmUserRoles | None = PrivateAttr(default=None)
     _access_group_rule_grants: frozenset[str] = PrivateAttr(default=frozenset())
     _dashboard_session_origin: "UserAPIKeyAuth | None" = PrivateAttr(default=None)
     _dashboard_session_billing_team_id: str | None = PrivateAttr(default=None)
     _dashboard_session_model: str | None = PrivateAttr(default=None)
+
+    @property
+    def verified_mcp_management_session(self) -> LitellmUserRoles | None:
+        return self._verified_mcp_management_session
+
+    def with_verified_mcp_management_session(self, role: LitellmUserRoles) -> "UserAPIKeyAuth":
+        resolved: Final = self.model_copy()
+        resolved._verified_mcp_management_session = role
+        return resolved
 
     @property
     def dashboard_session_origin(self) -> "UserAPIKeyAuth | None":

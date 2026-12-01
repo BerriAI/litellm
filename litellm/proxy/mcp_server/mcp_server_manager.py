@@ -125,6 +125,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
 from litellm.proxy.mcp_server.faults.traversal import iter_exception_tree
 from litellm.proxy.mcp_server.interactions import bind_target
 from litellm.proxy.mcp_server.legacy_callbacks import get_scope_response, has_active_mcp_request_context
+from litellm.proxy.mcp_server.management_egress import DELEGATED_EGRESS_KEY, ManagementEgressTransport
 from litellm.proxy.mcp_server.mcp_debug import describe_upstream_http_failure, record_auth_resolution
 from litellm.proxy.mcp_server.oauth2_token_cache import (
     MCPPerUserTokenCache,
@@ -3538,17 +3539,21 @@ class MCPServerManager:
             manual_registration_url,
             mcp_server.alias or mcp_server.server_name or mcp_server.server_id,
         )
-        gated_oauth_metadata, _ = await self._resolve_table_oauth_metadata(
-            mcp_server=mcp_server,
-            auth_type=auth_type,
-            server_url=server_url,
-            manual_issuer=manual_issuer,
-            manual_authorization_url=manual_authorization_url,
-            manual_token_url=manual_token_url,
-            is_discovery_auth_type=is_discovery_auth_type,
-            use_issuer_anchor=use_issuer_anchor,
-            scopes=scopes,
-            token_exchange_endpoint=token_exchange_endpoint,
+        gated_oauth_metadata, _ = (
+            (None, False)
+            if _mcp_info.get(DELEGATED_EGRESS_KEY) is True
+            else await self._resolve_table_oauth_metadata(
+                mcp_server=mcp_server,
+                auth_type=auth_type,
+                server_url=server_url,
+                manual_issuer=manual_issuer,
+                manual_authorization_url=manual_authorization_url,
+                manual_token_url=manual_token_url,
+                is_discovery_auth_type=is_discovery_auth_type,
+                use_issuer_anchor=use_issuer_anchor,
+                scopes=scopes,
+                token_exchange_endpoint=token_exchange_endpoint,
+            )
         )
 
         resolved_scopes: Final = scopes or (gated_oauth_metadata.scopes if gated_oauth_metadata else None)
@@ -4598,7 +4603,16 @@ class MCPServerManager:
     ) -> MCPClient:
         self.catalog.assert_current(server)
         record_auth_resolution(server.server_id, AuthResolution.unresolved)
-        resolved_server: Final = await self.ensure_oauth_metadata_discovered(server)
+        management_egress: Final = (server.mcp_info or {}).get(DELEGATED_EGRESS_KEY) is True
+        if management_egress and (
+            server.transport not in (MCPTransport.http, MCPTransport.sse)
+            or server.auth_type not in (None, MCPAuth.none)
+        ):
+            raise ValueError("MCP managed upstream is not eligible")
+        resolved_server: Final = server if management_egress else await self.ensure_oauth_metadata_discovered(server)
+        transport: Final = (
+            ManagementEgressTransport(server.url or "") if management_egress else self._upstream_transport
+        )
         return await prepare_upstream_client(
             resolved_server,
             provider=cred_provider or self._cred_provider,
@@ -4627,7 +4641,7 @@ class MCPServerManager:
                 if resolved_server.allow_elicitation
                 else None
             ),
-            upstream_transport=self._upstream_transport,
+            upstream_transport=transport,
             for_tool_listing=for_tool_listing,
         )
 

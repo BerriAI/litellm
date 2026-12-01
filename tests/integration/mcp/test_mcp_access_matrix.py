@@ -9,10 +9,11 @@ from pathlib import Path
 from typing import Final, Literal
 
 import httpx
+import jwt
 import pytest
 import yaml
 from integration._support.client import JSON_OBJECT, Gateway, gateway_from_environment, object_value, string_value
-from integration._support.database import read_rows, scratch_database
+from integration._support.database import read_rows, scratch_database, write_rows
 from integration._support.mcp import (
     ENTRY_POINTS,
     EntryPoint,
@@ -33,8 +34,212 @@ from integration._support.mcp_grants import SUBJECTS, Subject, create_toolset, g
 from integration._support.process import owned_proxy
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
+from litellm.proxy.utils import hash_password
+
 CALLABLE: Final = {"add": {"a": 1, "b": 2}, "multiply": {"a": 2, "b": 3}}
 RESULTS: Final = {"add": "3", "multiply": "6"}
+
+_A: Final = "mcp_admin"
+_O: Final = "mcp_operator"
+_R: Final = "mcp_security_reviewer"
+_U: Final = "mcp_auditor"
+_ROLES: Final = (_A, _O, _R, _U)
+
+
+def _scoped_login(candidate: Gateway, database_url: str, role: str) -> str:
+    username: Final = f"{role}@example.test"
+    password: Final = uuid.uuid4().hex
+    write_rows(
+        'INSERT INTO "LiteLLM_UserTable" (user_id, user_email, user_role, password) VALUES (%s, %s, %s, %s)',
+        (role, username, role, hash_password(password)),
+        database_url=database_url,
+    )
+    signed_in: Final = candidate.request("POST", "/v2/login", {"username": username, "password": password})
+    assert signed_in.status_code == 200, signed_in.text
+    token: Final = string_value(JSON_OBJECT.validate_json(signed_in.content)["token"])
+    return string_value(jwt.decode(token, candidate.key, algorithms=["HS256"])["key"])
+
+
+def test_fixed_mcp_management_role_route_matrix(gateway: Gateway, tmp_path: Path) -> None:
+    with peer_of("http") as peer, scratch_database("mcp_roles") as database_url:
+        config: Final = JSON_OBJECT.validate_python(
+            yaml.safe_load((Path(__file__).resolve().parents[1] / "proxy_config.yaml").read_text())
+        )
+        host: Final = httpx.URL(peer.url).netloc.decode()
+        path: Final = tmp_path / "mcp-roles.yaml"
+        path.write_text(
+            yaml.safe_dump(
+                {
+                    **config,
+                    "general_settings": {
+                        **object_value(config["general_settings"]),
+                        "enable_mcp_management_rbac": True,
+                        "password_policy_check_breached_passwords": False,
+                    },
+                    "litellm_settings": {
+                        **object_value(config["litellm_settings"]),
+                        "provider_url_destination_allowed_hosts": [host],
+                        "user_url_allowed_hosts": [host],
+                    },
+                }
+            )
+        )
+        with (
+            owned_proxy(
+                gateway,
+                tmp_path,
+                {"DATABASE_URL": database_url},
+                config=path,
+                workers=2,
+                remove_environment=("DATABASE_URL_READ_REPLICA",),
+            ) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            keys: Final = tuple((role, _scoped_login(candidate, database_url, role)) for role in _ROLES)
+            active: Final = register_mcp(scenario, peer, "matrix_active", available_on_public_internet=False)
+            toolset: Final = create_toolset(scenario, ((active, "add"),))
+            audit_rows: Final = read_rows(
+                'SELECT id FROM "LiteLLM_AuditLog" WHERE object_id = %s', (active,), database_url=database_url
+            )
+            assert len(audit_rows) == 1, audit_rows
+            audit_id: Final = string_value(audit_rows[0]["id"])
+            pending: Final = (str(uuid.uuid4()), str(uuid.uuid4()))
+            for server_id in pending:
+                write_rows(
+                    """INSERT INTO "LiteLLM_MCPServerTable"
+                    (server_id, server_name, transport, url, available_on_public_internet,
+                     approval_status, submitted_by, submitted_at)
+                    VALUES (%s, %s, 'http', %s, false, 'pending_review', %s, now())""",
+                    (server_id, server_id, peer.url, _U),
+                    database_url=database_url,
+                )
+            _assert_fixed_mcp_routes(candidate, peer, keys, active, toolset, audit_id, pending)
+            assert read_rows(
+                'SELECT approval_status FROM "LiteLLM_MCPServerTable" WHERE server_id = %s',
+                (pending[0],),
+                database_url=database_url,
+            ) == [{"approval_status": "active"}]
+            assert read_rows(
+                'SELECT approval_status FROM "LiteLLM_MCPServerTable" WHERE server_id = %s',
+                (pending[1],),
+                database_url=database_url,
+            ) == [{"approval_status": "rejected"}]
+
+
+def _assert_fixed_mcp_routes(
+    candidate: Gateway,
+    peer: McpPeer,
+    keys: tuple[tuple[str, str], ...],
+    active: str,
+    toolset: str,
+    audit_id: str,
+    pending: tuple[str, str],
+) -> None:
+    prefix: Final = "/v1/mcp"
+    audits: Final = f"{prefix}/audit"
+    servers: Final = f"{prefix}/server"
+    tools: Final = f"{prefix}/toolset"
+    diagnostics: Final = f"{servers}/{active}/diagnostics"
+    payload: Final = {"server_name": "matrix_delegated", "url": peer.url, "transport": "http"}
+    routes: Final[tuple[tuple[str, str, Mapping[str, JsonValue] | None, tuple[str, ...], int], ...]] = (
+        ("GET", f"{prefix}/management-capabilities", None, _ROLES, 200),
+        ("GET", servers, None, _ROLES, 200),
+        ("GET", f"{servers}/health", None, _ROLES, 200),
+        ("GET", f"{servers}/{active}", None, _ROLES, 200),
+        ("GET", tools, None, (_A, _R, _U), 200),
+        ("GET", f"{tools}/{toolset}", None, (_A, _R, _U), 200),
+        ("GET", f"{servers}/submissions", None, (_R,), 200),
+        ("GET", audits, None, (_U,), 200),
+        ("GET", f"{audits}/{audit_id}", None, (_U,), 200),
+        ("GET", "/mcp-rest/tools/list", None, (), 403),
+        ("GET", f"{prefix}/tools", None, (), 403),
+        ("GET", "/user/info", None, (), 403),
+        ("POST", diagnostics, {"include_catalog_count": True}, (_O,), 200),
+        ("POST", servers, payload, (_A,), 201),
+        ("PUT", servers, {"server_id": active, "description": "Changed"}, (_A,), 202),
+        ("POST", f"{servers}/import", {"mcp_servers": [{"name": "matrix_import", "url": peer.url}]}, (_A,), 200),
+        ("PUT", f"{servers}/{pending[0]}/approve", {}, (_R,), 200),
+        ("PUT", f"{servers}/{pending[1]}/reject", {}, (_R,), 200),
+        ("DELETE", f"{servers}/{active}", None, (_A,), 202),
+    )
+    peer.drain()
+    for method, path, body, allowed, status in routes:
+        for role, key in keys:
+            response: Final = candidate.request(method, path, body, key=key)
+            expected: Final = status if role in allowed else 403
+            assert response.status_code == expected, (role, method, path, response.text)
+            if path == diagnostics and role == _O:
+                result: Final = JSON_OBJECT.validate_json(response.content)
+                assert result["status"] == "healthy", response.text
+                assert result["catalog_count"] == 3, response.text
+                assert candidate.request(method, path, body, key=key).status_code == 429
+            if method == "GET" and role == _U:
+                assert peer.drain() == (), path
+
+
+def test_strict_mcp_audit_insert_failure_rolls_back_server_create(gateway: Gateway, tmp_path: Path) -> None:
+    config: Final = JSON_OBJECT.validate_python(
+        yaml.safe_load((Path(__file__).resolve().parents[1] / "proxy_config.yaml").read_text())
+    )
+    path: Final = tmp_path / "mcp-audit.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                **config,
+                "general_settings": {
+                    **object_value(config["general_settings"]),
+                    "enable_mcp_management_rbac": True,
+                },
+            }
+        )
+    )
+    with (
+        peer_of("http") as peer,
+        scratch_database("mcp_audit") as database_url,
+        owned_proxy(
+            gateway,
+            tmp_path,
+            {"DATABASE_URL": database_url},
+            config=path,
+            remove_environment=("DATABASE_URL_READ_REPLICA",),
+        ) as candidate,
+    ):
+        payload: Final = {
+            **JSON_OBJECT.validate_python(peer.registration()),
+            "server_id": str(uuid.uuid4()),
+            "alias": "strict_audit",
+        }
+        write_rows(
+            """ALTER TABLE "LiteLLM_AuditLog" ADD CONSTRAINT reject_mcp_audit
+            CHECK (table_name <> 'LiteLLM_MCPServerTable')""",
+            (),
+            database_url=database_url,
+        )
+        failed: Final = candidate.request("POST", "/v1/mcp/server", payload)
+        assert failed.status_code == 500, failed.text
+        assert (
+            read_rows(
+                'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE alias = %s',
+                ("strict_audit",),
+                database_url=database_url,
+            )
+            == []
+        )
+
+        write_rows('ALTER TABLE "LiteLLM_AuditLog" DROP CONSTRAINT reject_mcp_audit', (), database_url=database_url)
+        succeeded: Final = candidate.request("POST", "/v1/mcp/server", payload)
+        assert succeeded.status_code == 201, succeeded.text
+        server_id: Final = string_value(JSON_OBJECT.validate_json(succeeded.content)["server_id"])
+        assert read_rows(
+            'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE alias = %s',
+            ("strict_audit",),
+            database_url=database_url,
+        ) == [{"server_id": server_id}]
+        assert read_rows(
+            'SELECT action, table_name FROM "LiteLLM_AuditLog" WHERE object_id = %s',
+            (server_id,),
+            database_url=database_url,
+        ) == [{"action": "created", "table_name": "LiteLLM_MCPServerTable"}]
 
 
 class TextBlock(BaseModel):

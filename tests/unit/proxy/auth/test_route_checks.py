@@ -20,8 +20,71 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_checks import _is_api_route_allowed
 from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
 from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
+from litellm.proxy.auth.mcp_management_policy import authorize_mcp_management_route
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
+
+
+@pytest.mark.parametrize(
+    ("method", "template", "allowed_roles"),
+    [
+        ("GET", "/v1/mcp/server", "AORU"),
+        ("GET", "/v1/mcp/server/{server_id}", "AORU"),
+        ("GET", "/v1/mcp/server/health", "AORU"),
+        ("POST", "/v1/mcp/server/{server_id}/diagnostics", "O"),
+        ("POST", "/v1/mcp/server", "A"),
+        ("PUT", "/v1/mcp/server", "A"),
+        ("DELETE", "/v1/mcp/server/{server_id}", "A"),
+        ("POST", "/v1/mcp/server/import", "A"),
+        ("GET", "/v1/mcp/server/submissions", "R"),
+        ("PUT", "/v1/mcp/server/{server_id}/approve", "R"),
+        ("PUT", "/v1/mcp/server/{server_id}/reject", "R"),
+        ("GET", "/v1/mcp/toolset", "ARU"),
+        ("GET", "/v1/mcp/toolset/{toolset_id}", "ARU"),
+        ("GET", "/v1/mcp/audit", "U"),
+        ("GET", "/v1/mcp/audit/{event_id}", "U"),
+        ("GET", "/v1/mcp/management-capabilities", "AORU"),
+        ("POST", "/v1/mcp/server/register", ""),
+        ("POST", "/v1/mcp/server/{server_id}/pin", ""),
+        ("POST", "/v1/chat/completions", ""),
+        ("GET", "/user/info", ""),
+        ("GET", "/audit", ""),
+        ("GET", "/mcp-rest/tools/list", ""),
+        ("GET", "/v1/mcp/server/instance-1", ""),
+        ("HEAD", "/v1/mcp/server", ""),
+        ("GET", None, ""),
+    ],
+)
+@pytest.mark.parametrize(
+    ("letter", "role"),
+    [
+        ("A", LitellmUserRoles.MCP_ADMIN),
+        ("O", LitellmUserRoles.MCP_OPERATOR),
+        ("R", LitellmUserRoles.MCP_SECURITY_REVIEWER),
+        ("U", LitellmUserRoles.MCP_AUDITOR),
+    ],
+)
+def test_scoped_mcp_route_matrix(
+    method: str, template: str | None, allowed_roles: str, letter: str, role: LitellmUserRoles
+) -> None:
+    auth = UserAPIKeyAuth(user_role=role).with_verified_mcp_management_session(role)
+    if letter in allowed_roles:
+        assert authorize_mcp_management_route(auth, method, template, enabled=True)
+        return
+    with pytest.raises(HTTPException) as denied:
+        authorize_mcp_management_route(auth, method, template, enabled=True)
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.parametrize(("enabled", "verified"), [(False, True), (True, False)])
+def test_scoped_mcp_requires_feature_and_verified_session(enabled: bool, verified: bool) -> None:
+    role = LitellmUserRoles.MCP_ADMIN
+    token = UserAPIKeyAuth(user_role=role)
+    auth = token.with_verified_mcp_management_session(role) if verified else token
+    with pytest.raises(HTTPException) as denied:
+        authorize_mcp_management_route(auth, "GET", "/v1/mcp/server", enabled=enabled)
+    assert denied.value.status_code == 403
+
 
 DAILY_ACTIVITY_ROUTE_PAIRS: Final[tuple[tuple[str, str], ...]] = (
     ("/user/daily/activity", "/user/daily/activity/aggregated"),

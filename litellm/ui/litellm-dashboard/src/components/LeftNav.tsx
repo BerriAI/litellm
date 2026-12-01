@@ -81,7 +81,7 @@ import { productNames } from "@/i18n/untranslated/productNames";
 import type { ParseKeys } from "i18next";
 import i18n from "@/i18n/i18n";
 import { cn } from "@/lib/cva.config";
-import { rolesWithCapability } from "../utils/capabilities";
+import { hasMcpPermission, rolesWithCapability, type McpManagementCapabilities } from "../utils/capabilities";
 import {
   all_admin_roles,
   formatUserRole,
@@ -133,6 +133,7 @@ export interface MenuVisibilityContext {
   isOrgAdmin: boolean;
   isTeamAdmin: boolean;
   hasAppGrant?: boolean;
+  mcpManagement?: { capabilities?: McpManagementCapabilities };
   enabledPagesInternalUsers?: string[] | null;
   disableAgentsForInternalUsers?: boolean;
   allowAgentsForTeamAdmins?: boolean;
@@ -208,7 +209,11 @@ export const visibleMenuGroups = (groups: readonly MenuGroup[], context: MenuVis
   const filterItems = (items: MenuItem[]): MenuItem[] =>
     items
       .map((item) => ({ ...item, children: item.children ? filterItems(item.children) : undefined }))
-      .filter((item) => menuItemIsVisible(item, context, isAdmin));
+      .filter((item) =>
+        context.mcpManagement
+          ? item.key === "mcp-servers" && hasMcpPermission(context.mcpManagement.capabilities, "workspace.read")
+          : menuItemIsVisible(item, context, isAdmin),
+      );
 
   return groups
     .filter((group) => !group.roles || group.roles.includes(context.userRole))
