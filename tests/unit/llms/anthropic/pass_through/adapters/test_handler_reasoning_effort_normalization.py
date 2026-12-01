@@ -393,7 +393,10 @@ REASONING_OTHER_PROVIDER_CHAT_TARGETS: Final = [
     ("fireworks_ai/kimi-k3", "fireworks_ai"),
     ("gemini/gemini-3.1-pro-preview", "gemini"),
 ]
-OTHER_PROVIDER_CHAT_TARGETS: Final = [*REASONING_OTHER_PROVIDER_CHAT_TARGETS, ("hosted_vllm/unmapped-model", "hosted_vllm")]
+OTHER_PROVIDER_CHAT_TARGETS: Final = [
+    *REASONING_OTHER_PROVIDER_CHAT_TARGETS,
+    ("hosted_vllm/unmapped-model", "hosted_vllm"),
+]
 
 
 def _chat_completion_kwargs(
@@ -451,9 +454,7 @@ class TestAnOpenAIChatRouteRequestGetsTheResponsesBridgeThinkingControls:
 
         assert sent["reasoning_effort"] == tier
 
-    @pytest.mark.parametrize(
-        "model", [*OPENAI_CHAT_TARGETS, "openai/gpt-6.1-sol", "openai/gpt-4.1", "openai/o3"]
-    )
+    @pytest.mark.parametrize("model", [*OPENAI_CHAT_TARGETS, "openai/gpt-6.1-sol", "openai/gpt-4.1", "openai/o3"])
     @pytest.mark.parametrize(
         "thinking",
         [{"type": "disabled"}, {"type": "between_tools", "summary": "concise"}],
@@ -539,9 +540,7 @@ class TestAnOpenAIChatRouteRequestGetsTheResponsesBridgeThinkingControls:
         assert sent.get("reasoning_effort") == (None if drop_params else "turbo")
 
     @pytest.mark.parametrize("model, provider", OTHER_PROVIDER_CHAT_TARGETS)
-    @pytest.mark.parametrize(
-        "messages", [TOOL_RESULT_TURN, MESSAGES], ids=["after-a-tool-result", "first-turn"]
-    )
+    @pytest.mark.parametrize("messages", [TOOL_RESULT_TURN, MESSAGES], ids=["after-a-tool-result", "first-turn"])
     def test_another_provider_keeps_ignoring_between_tools(
         self, local_model_cost_map: None, model: str, provider: str, messages: list[dict[str, object]]
     ) -> None:
@@ -713,7 +712,9 @@ class TestDisabledOnAnOffMapOpenAIDeployment:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "uses_chat_route, reasoning_key", [(True, "reasoning_effort"), (False, "reasoning")], ids=["chat-route", "responses-bridge"]
+        "uses_chat_route, reasoning_key",
+        [(True, "reasoning_effort"), (False, "reasoning")],
+        ids=["chat-route", "responses-bridge"],
     )
     async def test_a_first_turn_between_tools_leaves_reasoning_to_the_model(
         self,
@@ -747,7 +748,11 @@ async def _bodies_sent_alone_and_beside_a_sibling(
 ) -> tuple[Mapping[str, object], Mapping[str, object]]:
     route: Final = respx_mock.post(url__regex=upstream_url).mock(return_value=httpx.Response(200, json=upstream_body))
     deployment: Final = {"model_name": "group", "litellm_params": {**litellm_params}, "model_info": {}}
-    sibling: Final = {"model_name": "sibling", "litellm_params": {**litellm_params}, "model_info": {**sibling_model_info}}
+    sibling: Final = {
+        "model_name": "sibling",
+        "litellm_params": {**litellm_params},
+        "model_info": {**sibling_model_info},
+    }
     await Router(model_list=[deployment]).aanthropic_messages(
         model="group", messages=MESSAGES, max_tokens=4096, **messages_params
     )
@@ -767,13 +772,18 @@ class TestASiblingDeploymentLeavesTheOffSwitchAlone:
     @pytest.mark.parametrize(
         "litellm_params, api_base",
         [
-            ({**_OFF_MAP_OPENAI_DEPLOYMENT, "model": "openai/vendor/off-map-hybrid-reasoner"}, r"https://compatible\.example\.test/v1"),
+            (
+                {**_OFF_MAP_OPENAI_DEPLOYMENT, "model": "openai/vendor/off-map-hybrid-reasoner"},
+                r"https://compatible\.example\.test/v1",
+            ),
             ({"model": "openai/gpt-5-mini", "api_key": "fake-key"}, r"https://api\.openai\.com/v1"),
         ],
         ids=["off-map", "catalog"],
     )
     @pytest.mark.parametrize(
-        "uses_chat_route, reasoning_key", [(True, "reasoning_effort"), (False, "reasoning")], ids=["chat-route", "responses-bridge"]
+        "uses_chat_route, reasoning_key",
+        [(True, "reasoning_effort"), (False, "reasoning")],
+        ids=["chat-route", "responses-bridge"],
     )
     async def test_a_first_turn_between_tools_sends_what_the_deployment_sends_alone(
         self,
@@ -841,7 +851,9 @@ class TestAClientEffortNoneFollowsTheUnsupportedValueRule:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("messages_params", _CLIENT_EFFORT_NONE, ids=["adaptive", "bare"])
     @pytest.mark.parametrize(
-        "uses_chat_route, reasoning_key", [(True, "reasoning_effort"), (False, "reasoning")], ids=["chat-route", "responses-bridge"]
+        "uses_chat_route, reasoning_key",
+        [(True, "reasoning_effort"), (False, "reasoning")],
+        ids=["chat-route", "responses-bridge"],
     )
     async def test_drop_params_drops_it_on_a_model_that_refuses_none(
         self,
@@ -903,7 +915,9 @@ class TestTheOffSwitchUsesMinimalOnlyWhereTheDeploymentConfirmsIt:
         ],
         ids=["none-flag-only", "declared-levels"],
     )
-    @pytest.mark.parametrize("thinking", [{"type": "disabled"}, {"type": "between_tools"}], ids=["disabled", "between_tools"])
+    @pytest.mark.parametrize(
+        "thinking", [{"type": "disabled"}, {"type": "between_tools"}], ids=["disabled", "between_tools"]
+    )
     @pytest.mark.parametrize("uses_chat_route", [True, False], ids=["chat-route", "responses-bridge"])
     @pytest.mark.parametrize("drop_params", [False, True], ids=["no-drop_params", "drop_params"])
     async def test_an_o3_deployment_gets_the_lowest_level_it_confirms(
@@ -950,6 +964,7 @@ def test_an_explicit_effort_the_model_raises_beside_a_thinking_budget_is_sent_as
     )
     assert beside_a_budget is not None
     assert beside_a_budget == sent_effort({"type": "adaptive"})
+
 
 def test_drop_params_rounds_an_explicit_effort_the_model_can_take_instead_of_sending_the_budgets(
     azure_model_without_minimal: str,
@@ -1071,8 +1086,8 @@ class TestTheEffortBesideThinkingReachesTheTarget:
     @pytest.mark.parametrize("litellm_params, model_info, upstream_url, upstream_body", _EFFORT_TARGETS)
     @pytest.mark.parametrize(
         "deployment_effort, effort",
-        [("low", "low"), ("high", "high"), ({"effort": "high", "summary": "auto"}, "high")],
-        ids=["low", "high", "high-with-a-summary"],
+        [("low", "low"), ({"effort": "low", "summary": "auto"}, "low")],
+        ids=["low", "low-with-a-summary"],
     )
     async def test_effortless_adaptive_thinking_gets_the_deployment_reasoning_effort(
         self,
@@ -1109,7 +1124,7 @@ class TestTheEffortBesideThinkingReachesTheTarget:
         ],
         ids=["chat-route", "responses-bridge"],
     )
-    @pytest.mark.parametrize("deployment_effort", ["low", "high"])
+    @pytest.mark.parametrize("deployment_effort", ["low", "medium"])
     async def test_between_tools_after_a_tool_result_gets_the_deployment_reasoning_effort(
         self,
         respx_mock: respx.MockRouter,
@@ -1139,6 +1154,51 @@ class TestTheEffortBesideThinkingReachesTheTarget:
         assert await sent({**deployment, "reasoning_effort": deployment_effort}) == await sent(
             deployment, output_config={"effort": deployment_effort}
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "uses_chat_route, upstream_url, upstream_body",
+        [
+            (True, r"https://api\.openai\.com/v1/chat/completions", _CHAT_COMPLETION),
+            (False, r"https://api\.openai\.com/v1/responses", _RESPONSE),
+        ],
+        ids=["chat-route", "responses-bridge"],
+    )
+    @pytest.mark.parametrize(
+        "messages_params",
+        [
+            {"thinking": {"type": "adaptive"}},
+            {"thinking": {"type": "between_tools"}, "messages": TOOL_RESULT_TURN, "tools": [MULTIPLY_TOOL]},
+        ],
+        ids=["adaptive", "between-tools-after-a-tool-result"],
+    )
+    @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+    async def test_a_deployment_default_reasoning_effort_leaves_the_target_at_its_own_default(
+        self,
+        respx_mock: respx.MockRouter,
+        monkeypatch: pytest.MonkeyPatch,
+        uses_chat_route: bool,
+        upstream_url: str,
+        upstream_body: Mapping[str, object],
+        messages_params: Mapping[str, object],
+        drop_params: bool,
+    ) -> None:
+        monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", uses_chat_route)
+        body: Final = await _body_sent_upstream(
+            respx_mock,
+            {
+                "model": "openai/gpt-5-mini",
+                "api_key": "fake-key",
+                "reasoning_effort": "default",
+                "drop_params": drop_params,
+            },
+            {},
+            upstream_url,
+            upstream_body,
+            **messages_params,
+        )
+
+        assert _reasoning_in(body) is None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("litellm_params, model_info, upstream_url, upstream_body", _EFFORT_TARGETS)

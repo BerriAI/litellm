@@ -85,6 +85,14 @@ _STRUCTURED_OUTPUT_NAME: Final = "structured_output"
 _OBJECT_MAP: Final = TypeAdapter(Mapping[str, object])
 
 
+def _default_request_effort(deployment_effort: str | None) -> str | None:
+    return (
+        ANTHROPIC_DEFAULT_EFFORT
+        if deployment_effort is None
+        else requested_reasoning_effort_or(None, deployment_effort)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _Translation:
     fields: Mapping[str, object]
@@ -1101,7 +1109,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
     ) -> object:
         match thinking.get("type"):
             case "adaptive":
-                return configured_effort or default_effort or ANTHROPIC_DEFAULT_EFFORT
+                return configured_effort or _default_request_effort(default_effort)
             case "enabled":
                 raw_budget: Final = thinking.get("budget_tokens", 0)
                 budget_tokens: Final = raw_budget if isinstance(raw_budget, (int, float)) else 0
@@ -1112,7 +1120,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                 return REASONING_EFFORT_OFF
             case "between_tools":
                 return (
-                    (configured_effort or default_effort or ANTHROPIC_DEFAULT_EFFORT)
+                    (configured_effort or _default_request_effort(default_effort))
                     if between_tool_calls
                     else REASONING_EFFORT_OFF
                 )
