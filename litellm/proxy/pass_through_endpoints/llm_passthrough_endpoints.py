@@ -52,6 +52,10 @@ from litellm.constants import (
     AZURE_SPEECH_STT_DOMAIN,
     AZURE_SPEECH_SUBSCRIPTION_KEY_HEADER,
     BEDROCK_AGENT_RUNTIME_PASS_THROUGH_ROUTES,
+    GNANI_API_KEY_HEADER,
+    GNANI_BATCH_API_PATH,
+    GNANI_DEFAULT_API_BASE,
+    GNANI_PASS_THROUGH_ROUTE_PREFIX,
     PASS_THROUGH_HEADER_PREFIX,
 )
 from litellm.exceptions import (
@@ -2322,9 +2326,9 @@ def azure_speech_path_manages_shared_resources(endpoint_path: str) -> bool:
     )
 
 
-def canonical_azure_speech_endpoint_path(endpoint: str) -> str:
+def canonical_pass_through_endpoint_path(endpoint: str) -> str:
     """
-    The path Azure will actually serve, with ``.`` and ``..`` segments resolved, so the
+    The path the provider will actually serve, with ``.`` and ``..`` segments resolved, so the
     endpoint family and the admin guard are decided on the same path the upstream request uses.
     """
     raw_path: Final = httpx.URL(endpoint).path
@@ -2356,7 +2360,7 @@ async def azure_speech_proxy_route(
 
     [Docs](https://docs.litellm.ai/docs/pass_through/azure_speech)
     """
-    normalized_endpoint_path: Final = canonical_azure_speech_endpoint_path(endpoint)
+    normalized_endpoint_path: Final = canonical_pass_through_endpoint_path(endpoint)
     base_url: Final = resolve_azure_speech_base_url(
         endpoint_path=normalized_endpoint_path,
         api_base=get_secret_str(secret_name="AZURE_SPEECH_API_BASE"),
@@ -2415,6 +2419,105 @@ async def azure_speech_proxy_route(
         target=str(target_url),
         custom_headers=upstream_headers,
         custom_llm_provider=AZURE_SPEECH_CUSTOM_LLM_PROVIDER,
+    )
+    setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, raw_body)
+    return await endpoint_func(request, fastapi_response, user_api_key_dict)
+
+
+GNANI_FORWARDED_REQUEST_HEADERS: Final = ("content-type", "accept")
+
+
+@router.api_route(
+    f"{GNANI_PASS_THROUGH_ROUTE_PREFIX}{GNANI_BATCH_API_PATH}/{{endpoint:path}}",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
+    tags=["Gnani Pass-through", "pass-through"],
+    response_model=None,
+    openapi_extra={
+        "requestBody": {
+            "required": False,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "config": {
+                                "type": "string",
+                                "description": 'Job config as JSON, e.g. {"model": "prisma-v3.0", "language_code": "en-IN"}',
+                            },
+                            "files": {"type": "array", "items": {"type": "string", "format": "binary"}},
+                        },
+                    }
+                },
+                "application/json": {"schema": {"type": "object", "additionalProperties": True}},
+            },
+        }
+    },
+    responses={
+        200: {
+            "description": "Gnani's response, unmodified",
+            "content": {"application/json": {"schema": {"type": "object", "additionalProperties": True}}},
+        },
+        201: {
+            "description": "Gnani created the job, response unmodified",
+            "content": {"application/json": {"schema": {"type": "object", "additionalProperties": True}}},
+        },
+        202: {
+            "description": "Gnani accepted the job start, response unmodified",
+            "content": {"application/json": {"schema": {"type": "object", "additionalProperties": True}}},
+        },
+    },
+)
+async def gnani_batch_proxy_route(
+    endpoint: str,
+    request: Request,
+    fastapi_response: Response,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> object:
+    """
+    Pass-through for the Gnani batch speech-to-text API, e.g. `POST /gnani/stt/v3/batch/jobs` with a
+    multipart `config` and `files` upload, then `POST /gnani/stt/v3/batch/jobs/{job_id}/start` and
+    `GET /gnani/stt/v3/batch/jobs/{job_id}/files` for the transcripts.
+
+    Batch jobs belong to the proxy's Gnani account and are billed after they run, so the route is limited
+    to proxy admin keys. The body is forwarded byte for byte and the proxy injects its own `X-API-Key-ID`.
+    The caller's `Authorization` header is the LiteLLM key and is never forwarded.
+    """
+    batch_path: Final = f"{GNANI_BATCH_API_PATH}{canonical_pass_through_endpoint_path(endpoint)}"
+    if not is_proxy_admin(user_api_key_dict):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"{request.method} {GNANI_PASS_THROUGH_ROUTE_PREFIX}{batch_path} manages batch transcription jobs "
+                "that belong to the proxy's Gnani account and whose cost is unknown at request time, so it is "
+                "limited to proxy admin keys. Use /v1/audio/transcriptions with a gnani/ model for transcription "
+                "that is priced per request."
+            ),
+        )
+    gnani_credentials: Final = passthrough_endpoint_router.get_proxy_wide_credentials(
+        custom_llm_provider=LlmProviders.GNANI.value
+    )
+    if gnani_credentials is None:
+        raise HTTPException(status_code=503, detail="Gnani is not configured, set GNANI_API_KEY on the proxy")
+
+    base_url: Final = httpx.URL(
+        gnani_credentials.api_base or get_secret_str("GNANI_API_BASE") or GNANI_DEFAULT_API_BASE
+    )
+    target_url: Final = base_url.copy_with(
+        path=HttpPassThroughEndpointHelpers.join_base_and_endpoint_path(base_url, batch_path)
+    )
+    forwarded_headers: Final = {
+        header_name: request.headers[header_name]
+        for header_name in GNANI_FORWARDED_REQUEST_HEADERS
+        if header_name in request.headers
+    }
+    upstream_headers: Final = MappingProxyType({**forwarded_headers, GNANI_API_KEY_HEADER: gnani_credentials.api_key})
+    raw_body: Final = await request.body()
+
+    endpoint_func: Final = create_pass_through_route(
+        endpoint=endpoint,
+        target=str(target_url),
+        custom_headers=upstream_headers,
+        custom_llm_provider=LlmProviders.GNANI.value,
     )
     setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, raw_body)
     return await endpoint_func(request, fastapi_response, user_api_key_dict)

@@ -34669,6 +34669,498 @@
           ]
         }
       },
+      "/gnani/stt/v3/batch/{endpoint}": {
+        "delete": {
+          "description": "Pass-through for the Gnani batch speech-to-text API, e.g. `POST /gnani/stt/v3/batch/jobs` with a\nmultipart `config` and `files` upload, then `POST /gnani/stt/v3/batch/jobs/{job_id}/start` and\n`GET /gnani/stt/v3/batch/jobs/{job_id}/files` for the transcripts.\n\nBatch jobs belong to the proxy's Gnani account and are billed after they run, so the route is limited\nto proxy admin keys. The body is forwarded byte for byte and the proxy injects its own `X-API-Key-ID`.\nThe caller's `Authorization` header is the LiteLLM key and is never forwarded.",
+          "operationId": "gnani_batch_proxy_route_gnani_stt_v3_batch__endpoint__delete",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "endpoint",
+              "required": true,
+              "schema": {
+                "title": "Endpoint",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              },
+              "multipart/form-data": {
+                "schema": {
+                  "properties": {
+                    "config": {
+                      "description": "Job config as JSON, e.g. {\"model\": \"prisma-v3.0\", \"language_code\": \"en-IN\"}",
+                      "type": "string"
+                    },
+                    "files": {
+                      "items": {
+                        "format": "binary",
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "required": false
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani's response, unmodified"
+            },
+            "201": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani created the job, response unmodified"
+            },
+            "202": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani accepted the job start, response unmodified"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Gnani Batch Proxy Route",
+          "tags": [
+            "llm_passthrough"
+          ]
+        },
+        "get": {
+          "description": "Pass-through for the Gnani batch speech-to-text API, e.g. `POST /gnani/stt/v3/batch/jobs` with a\nmultipart `config` and `files` upload, then `POST /gnani/stt/v3/batch/jobs/{job_id}/start` and\n`GET /gnani/stt/v3/batch/jobs/{job_id}/files` for the transcripts.\n\nBatch jobs belong to the proxy's Gnani account and are billed after they run, so the route is limited\nto proxy admin keys. The body is forwarded byte for byte and the proxy injects its own `X-API-Key-ID`.\nThe caller's `Authorization` header is the LiteLLM key and is never forwarded.",
+          "operationId": "gnani_batch_proxy_route_gnani_stt_v3_batch__endpoint__get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "endpoint",
+              "required": true,
+              "schema": {
+                "title": "Endpoint",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              },
+              "multipart/form-data": {
+                "schema": {
+                  "properties": {
+                    "config": {
+                      "description": "Job config as JSON, e.g. {\"model\": \"prisma-v3.0\", \"language_code\": \"en-IN\"}",
+                      "type": "string"
+                    },
+                    "files": {
+                      "items": {
+                        "format": "binary",
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "required": false
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani's response, unmodified"
+            },
+            "201": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani created the job, response unmodified"
+            },
+            "202": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani accepted the job start, response unmodified"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Gnani Batch Proxy Route",
+          "tags": [
+            "llm_passthrough"
+          ]
+        },
+        "patch": {
+          "description": "Pass-through for the Gnani batch speech-to-text API, e.g. `POST /gnani/stt/v3/batch/jobs` with a\nmultipart `config` and `files` upload, then `POST /gnani/stt/v3/batch/jobs/{job_id}/start` and\n`GET /gnani/stt/v3/batch/jobs/{job_id}/files` for the transcripts.\n\nBatch jobs belong to the proxy's Gnani account and are billed after they run, so the route is limited\nto proxy admin keys. The body is forwarded byte for byte and the proxy injects its own `X-API-Key-ID`.\nThe caller's `Authorization` header is the LiteLLM key and is never forwarded.",
+          "operationId": "gnani_batch_proxy_route_gnani_stt_v3_batch__endpoint__patch",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "endpoint",
+              "required": true,
+              "schema": {
+                "title": "Endpoint",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              },
+              "multipart/form-data": {
+                "schema": {
+                  "properties": {
+                    "config": {
+                      "description": "Job config as JSON, e.g. {\"model\": \"prisma-v3.0\", \"language_code\": \"en-IN\"}",
+                      "type": "string"
+                    },
+                    "files": {
+                      "items": {
+                        "format": "binary",
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "required": false
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani's response, unmodified"
+            },
+            "201": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani created the job, response unmodified"
+            },
+            "202": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani accepted the job start, response unmodified"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Gnani Batch Proxy Route",
+          "tags": [
+            "llm_passthrough"
+          ]
+        },
+        "post": {
+          "description": "Pass-through for the Gnani batch speech-to-text API, e.g. `POST /gnani/stt/v3/batch/jobs` with a\nmultipart `config` and `files` upload, then `POST /gnani/stt/v3/batch/jobs/{job_id}/start` and\n`GET /gnani/stt/v3/batch/jobs/{job_id}/files` for the transcripts.\n\nBatch jobs belong to the proxy's Gnani account and are billed after they run, so the route is limited\nto proxy admin keys. The body is forwarded byte for byte and the proxy injects its own `X-API-Key-ID`.\nThe caller's `Authorization` header is the LiteLLM key and is never forwarded.",
+          "operationId": "gnani_batch_proxy_route_gnani_stt_v3_batch__endpoint__post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "endpoint",
+              "required": true,
+              "schema": {
+                "title": "Endpoint",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              },
+              "multipart/form-data": {
+                "schema": {
+                  "properties": {
+                    "config": {
+                      "description": "Job config as JSON, e.g. {\"model\": \"prisma-v3.0\", \"language_code\": \"en-IN\"}",
+                      "type": "string"
+                    },
+                    "files": {
+                      "items": {
+                        "format": "binary",
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "required": false
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani's response, unmodified"
+            },
+            "201": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani created the job, response unmodified"
+            },
+            "202": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani accepted the job start, response unmodified"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Gnani Batch Proxy Route",
+          "tags": [
+            "llm_passthrough"
+          ]
+        },
+        "put": {
+          "description": "Pass-through for the Gnani batch speech-to-text API, e.g. `POST /gnani/stt/v3/batch/jobs` with a\nmultipart `config` and `files` upload, then `POST /gnani/stt/v3/batch/jobs/{job_id}/start` and\n`GET /gnani/stt/v3/batch/jobs/{job_id}/files` for the transcripts.\n\nBatch jobs belong to the proxy's Gnani account and are billed after they run, so the route is limited\nto proxy admin keys. The body is forwarded byte for byte and the proxy injects its own `X-API-Key-ID`.\nThe caller's `Authorization` header is the LiteLLM key and is never forwarded.",
+          "operationId": "gnani_batch_proxy_route_gnani_stt_v3_batch__endpoint__put",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "endpoint",
+              "required": true,
+              "schema": {
+                "title": "Endpoint",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              },
+              "multipart/form-data": {
+                "schema": {
+                  "properties": {
+                    "config": {
+                      "description": "Job config as JSON, e.g. {\"model\": \"prisma-v3.0\", \"language_code\": \"en-IN\"}",
+                      "type": "string"
+                    },
+                    "files": {
+                      "items": {
+                        "format": "binary",
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "required": false
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani's response, unmodified"
+            },
+            "201": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani created the job, response unmodified"
+            },
+            "202": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Gnani accepted the job start, response unmodified"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Gnani Batch Proxy Route",
+          "tags": [
+            "llm_passthrough"
+          ]
+        }
+      },
       "/laya/v1/systemone": {
         "post": {
           "operationId": "laya_proxy_route_laya_v1_systemone_post",
