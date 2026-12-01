@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, TypedDict, TypeVar, cast
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import Never, ReadOnly
 
 import litellm
@@ -47,9 +47,18 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_without,
     is_allowed_tools_tool_choice,
 )
-from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, qualify_provider_stripped_model
+from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
+    drops_unsupported_params,
+    qualify_provider_stripped_model,
+)
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    RequestedReasoningEffort,
+    model_group_from_metadata,
+    resolve_chat_reasoning,
+)
 from litellm.llms.anthropic.messages.convertible_blocks import non_string_user_text_error
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.responses.bridge_check import (
@@ -250,7 +259,9 @@ def _as_str_mapping(value: object) -> Mapping[str, object] | None:
 _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH: Final = frozenset(
     {
         LlmProviders.ANTHROPIC.value,
+        LlmProviders.AZURE.value,
         LlmProviders.AZURE_AI.value,
+        LlmProviders.CHATGPT.value,
         LlmProviders.GEMINI.value,
         LlmProviders.OPENAI.value,
         LlmProviders.VERTEX_AI.value,
@@ -267,6 +278,7 @@ _SEARCH_LIMIT_REACHED: Final = SearchFailed(
 
 _TOOL_MAPPINGS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_THINKING: Final = TypeAdapter(AnthropicThinkingParam)
 
 
 def _agentic_loop_setting(kwargs: Mapping[str, object], key: str) -> object:
@@ -417,7 +429,6 @@ def _searches_through_web_search_options_on_the_responses_api(
     ):
         return False
     model_info: Final = str_keyed_mapping(kwargs.get("model_info"))
-    reasoning_effort: Final = kwargs.get("reasoning_effort")
     api_base: Final = _optional_str(kwargs.get("api_base"))
     return chat_completion_ends_in_responses_api(
         model,
@@ -425,14 +436,40 @@ def _searches_through_web_search_options_on_the_responses_api(
         model_info,
         tools=tools,
         reasoning_effort=bridge_reasoning_effort(
-            _optional_str(reasoning_effort) or str_keyed_mapping(reasoning_effort),
+            _reasoning_effort_the_deployment_is_sent(kwargs, model, custom_llm_provider, model_info),
             kwargs.get("extra_body"),
             custom_llm_provider=custom_llm_provider,
             api_base=api_base,
         ),
         reasoning_summary=peek_reasoning_summary_aliases(kwargs),
         api_base=api_base,
+        base_model=_optional_str(kwargs.get("base_model")),
     ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider, model_info)
+
+
+def _requested_thinking(thinking: object) -> AnthropicThinkingParam | None:
+    if thinking is None:
+        return None
+    try:
+        return _THINKING.validate_python(thinking)
+    except ValidationError:
+        return None
+
+
+def _reasoning_effort_the_deployment_is_sent(
+    kwargs: Mapping[str, object], model: str, custom_llm_provider: str, model_info: Mapping[str, object] | None
+) -> RequestedReasoningEffort:
+    reasoning_effort: Final = kwargs.get("reasoning_effort")
+    return resolve_chat_reasoning(
+        _optional_str(reasoning_effort) or str_keyed_mapping(reasoning_effort),
+        _requested_thinking(kwargs.get("thinking")),
+        str_keyed_mapping(kwargs.get("output_config")),
+        model=model.removeprefix(f"{custom_llm_provider}/"),
+        custom_llm_provider=custom_llm_provider,
+        deployment_model_info=model_info,
+        model_group=model_group_from_metadata(kwargs.get("metadata"), kwargs.get("litellm_metadata")),
+        drop_params=drops_unsupported_params(kwargs.get("drop_params")),
+    ).effort.value
 
 
 def _with_web_search_options_as_a_web_search_tool(

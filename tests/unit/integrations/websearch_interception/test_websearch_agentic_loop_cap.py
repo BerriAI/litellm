@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timezone
+from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, Final, TypedDict
 from unittest.mock import MagicMock, patch
@@ -2542,6 +2543,59 @@ async def test_chat_completion_bridged_for_a_reasoning_summary_bills_every_web_s
     assert sum(recorder.prompt_tokens) == _every_round_input_tokens(1)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streamed", "streamed"])
+@pytest.mark.parametrize(
+    ("model", "responses_url", "credentials"),
+    [
+        (
+            "azure/responses/gpt-5.6",
+            "https://litellm-qa.openai.azure.com/",
+            {"api_base": "https://litellm-qa.openai.azure.com", "api_key": "fake-key"},
+        ),
+        ("chatgpt/gpt-5.6", "https://chatgpt.com/backend-api/codex/responses", {}),
+    ],
+    ids=["azure", "chatgpt"],
+)
+async def test_web_search_options_turn_on_azure_and_chatgpt_answers_at_the_agentic_loop_cap(
+    model: str,
+    responses_url: str,
+    credentials: dict[str, str],
+    stream: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+    tmp_path: Path,
+):
+    for chatgpt_env in ("CHATGPT_AUTH_FILE", "CHATGPT_API_BASE", "OPENAI_CHATGPT_API_BASE"):
+        monkeypatch.delenv(chatgpt_env, raising=False)
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    (tmp_path / "auth.json").write_text(
+        json.dumps({"access_token": "token", "account_id": "acct", "expires_at": 4102444800})
+    )
+    monkeypatch.setattr(
+        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=[model.split("/", 1)[0]])]
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    responses_route: Final = respx_mock.post(url__startswith=responses_url).mock(
+        side_effect=_responses_reply_asking_for_another_search_until_enough_results
+    )
+
+    response: Final = await litellm.acompletion(
+        model=model,
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        web_search_options={},
+        allowed_openai_params=["web_search_options"],
+        max_agentic_loops=1,
+        stream=stream,
+        **credentials,
+    )
+
+    assert await _answer_text(response) == WORLD_CUP_ANSWER
+    assert perplexity_search.call_count == 1
+    assert len(responses_route.calls) == _model_calls_in_a_turn_that_reaches_the_cap(1)
+
+
 def _tool_names(tools: Sequence[Mapping[str, object]]) -> list[object]:
     return [tool["function"]["name"] if "function" in tool else tool.get("type") for tool in tools]
 
@@ -2594,6 +2648,78 @@ async def test_chat_completion_that_stays_on_chat_keeps_its_web_search_options()
     )
 
     assert converted is None
+
+
+LOOKUP_FUNCTION_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}},
+}
+
+
+@pytest.mark.asyncio
+async def test_base_model_param_that_sends_the_deployment_to_responses_turns_web_search_options_into_the_search_tool():
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=["azure_ai"]).async_pre_call_deployment_hook(
+        {
+            "model": "azure_ai/my-deploy",
+            "custom_llm_provider": "azure_ai",
+            "base_model": "azure_ai/gpt-5.6",
+            "messages": [{"role": "user", "content": "Who won the last World Cup?"}],
+            "tools": [LOOKUP_FUNCTION_TOOL],
+            "reasoning_effort": "high",
+            "web_search_options": {},
+            "allowed_openai_params": ["web_search_options"],
+        },
+        CallTypes.acompletion,
+    )
+
+    assert converted is not None
+    assert _tool_names(converted["tools"]) == ["lookup", INTERNAL_TOOL_NAME]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reasoning", "ends_in_responses"),
+    [
+        ({"reasoning_effort": "high", "drop_params": True, "model_info": {"reasoning_effort_levels": ["none"]}}, False),
+        (
+            {
+                "thinking": {"type": "enabled", "budget_tokens": 4000},
+                "model_info": {"reasoning_effort_levels": ["low", "high"]},
+            },
+            True,
+        ),
+        (
+            {
+                "thinking": {"type": "enabled", "budget_tokens": "lots"},
+                "drop_params": True,
+                "model_info": {"reasoning_effort_levels": ["low", "high"]},
+            },
+            False,
+        ),
+    ],
+    ids=[
+        "effort the deployment drops",
+        "thinking budget the deployment sends as effort",
+        "malformed thinking budget the deployment drops",
+    ],
+)
+async def test_web_search_options_follow_the_reasoning_effort_the_deployment_is_sent(
+    reasoning: dict[str, object], ends_in_responses: bool
+):
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=["openai"]).async_pre_call_deployment_hook(
+        {
+            "model": "openai/gpt-5.4",
+            "custom_llm_provider": "openai",
+            "messages": [{"role": "user", "content": "Who won the last World Cup?"}],
+            "tools": [LOOKUP_FUNCTION_TOOL],
+            "web_search_options": {},
+            "allowed_openai_params": ["web_search_options"],
+            **reasoning,
+        },
+        CallTypes.acompletion,
+    )
+
+    assert (converted is not None) == ends_in_responses
 
 
 @pytest.mark.asyncio
