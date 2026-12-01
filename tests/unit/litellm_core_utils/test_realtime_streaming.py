@@ -5603,7 +5603,12 @@ async def test_a_client_disconnect_before_the_completed_event_still_logs_its_usa
     batch: Final = [
         {"type": "conversation.item.input_audio_transcription.delta", "item_id": "turn_1", "delta": "Hello"},
         {"type": "input_audio_buffer.speech_stopped", "item_id": "turn_1"},
-        {"type": "conversation.item.input_audio_transcription.completed", "item_id": "turn_1", "transcript": "Hello.", "usage": usage},
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "turn_1",
+            "transcript": "Hello.",
+            "usage": usage,
+        },
     ]
     provider_config: Final = MagicMock()
     provider_config.requires_session_configuration.return_value = True
@@ -7168,6 +7173,75 @@ async def test_a_finished_realtime_turn_counts_toward_the_legacy_limiter_so_the_
     }
 
 
+def _legacy_limiter_minute(clock_at: datetime) -> tuple[PROXY_MaxParallelRequestsHandler, str]:
+    limiter: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: clock_at
+    )
+    return limiter, f"hashed-key::{clock_at.strftime('%Y-%m-%d-%H-%M')}::request_count"
+
+
+@pytest.mark.asyncio
+async def test_a_turn_the_provider_started_over_the_legacy_limiters_tpm_limit_is_cancelled_upstream() -> None:
+    legacy_limiter, bucket = _legacy_limiter_minute(datetime(2026, 1, 1, 12, 34, 56))
+    streaming, client_ws, backend_ws = _scripted_session(
+        legacy_limiter,
+        backend_frames=(_response_done(1000, "resp_1"), _response_created("resp_vad")),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [(frame["type"], frame.get("response_id")) for frame in _frames_sent(backend_ws.send)] == [
+        ("response.cancel", "resp_vad")
+    ]
+    assert [
+        error["type"] for frame in _frames_sent(client_ws.send_text) if (error := frame.get("error")) is not None
+    ] == ["rate_limit_exceeded"]
+    backend_ws.close.assert_not_awaited()
+    assert await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == {
+        "current_requests": 0,
+        "current_tpm": 1000,
+        "current_rpm": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_transcription_turn_over_the_legacy_limiters_tpm_limit_is_counted_and_ends_the_session() -> None:
+    legacy_limiter, bucket = _legacy_limiter_minute(datetime(2026, 1, 1, 12, 34, 56))
+    client_ws: Final = _ga_client_ws()
+    client_ws.close = AsyncMock()
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(
+        side_effect=[_transcription_completed(_TRANSCRIPTION_TOKEN_USAGE), ConnectionClosed(None, None)]
+    )
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        model="gpt-4o-transcribe",
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=100),
+        turn_limiters=lambda: (legacy_limiter,),
+        force_transcription_model="gpt-4o-transcribe",
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [frame["type"] for frame in _frames_sent(client_ws.send_text)] == [
+        "conversation.item.input_audio_transcription.completed",
+        "error",
+    ]
+    backend_ws.close.assert_awaited_once()
+    assert await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == {
+        "current_requests": 0,
+        "current_tpm": 120,
+        "current_rpm": 0,
+    }
+
+
+def _frames_sent(send: AsyncMock) -> list[_SentFrame]:
+    return [_SENT_FRAME.validate_json(call.args[0]) for call in send.await_args_list]
+
+
 @pytest.mark.asyncio
 async def test_a_response_the_provider_cannot_cancel_over_the_limit_ends_the_session_before_its_output(
     monkeypatch: pytest.MonkeyPatch,
@@ -7814,9 +7888,7 @@ async def test_a_batch_that_crosses_the_limit_bills_each_transcription_once() ->
     limiter: Final = _ScriptedTurnLimiter(
         check_error=RateLimitError(message="tpm limit reached", llm_provider="litellm_proxy", model="m")
     )
-    batch: Final = json.dumps(
-        [json.loads(_transcription_completed(_TRANSCRIPTION_TOKEN_USAGE)) for _ in range(2)]
-    )
+    batch: Final = json.dumps([json.loads(_transcription_completed(_TRANSCRIPTION_TOKEN_USAGE)) for _ in range(2)])
     client_ws: Final = _ga_client_ws()
     client_ws.close = AsyncMock()
     backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())

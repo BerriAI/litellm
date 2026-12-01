@@ -55,13 +55,7 @@ from litellm.types.llms.openai import (
     GenericChatCompletionMessage,
     ResponseInputParam,
 )
-from litellm.types.utils import (
-    RESPONSE_READ_CALL_TYPES,
-    CallTypes,
-    ChatCompletionMessageToolCall,
-    Message,
-    ModelResponse,
-)
+from litellm.types.utils import CallTypes, ChatCompletionMessageToolCall, Message, ModelResponse
 
 if TYPE_CHECKING:
     from litellm.proxy._types import SpendLogsMetadata
@@ -116,6 +110,9 @@ def _is_a_conversation_turn(spend_log: Mapping[str, object]) -> bool:
     return spend_log.get("call_type") not in _MCP_TOOL_CALL_TYPES and not _is_a_failed_turn(spend_log)
 
 
+_RESPONSE_READ_CALL_TYPES: Final = frozenset(("aget_responses", "acancel_responses"))
+
+
 def _output_item_id(item: object) -> str | None:
     match item:
         case {"id": str() as item_id}:
@@ -125,7 +122,7 @@ def _output_item_id(item: object) -> str | None:
 
 
 def _is_a_response_read(spend_log: Mapping[str, object]) -> bool:
-    return "call_type" in spend_log and spend_log["call_type"] in RESPONSE_READ_CALL_TYPES
+    return "call_type" in spend_log and spend_log["call_type"] in _RESPONSE_READ_CALL_TYPES
 
 
 def _stored_response(spend_log: Mapping[str, object]) -> object:

@@ -839,10 +839,6 @@ MCP_GUARDRAIL_CALL_TYPES: Final[frozenset[str]] = frozenset(
     {CallTypes.call_mcp_tool.value, CallTypes.list_mcp_tools.value}
 )
 
-RESPONSE_READ_CALL_TYPES: Final[frozenset[str]] = frozenset(
-    {CallTypes.aget_responses.value, CallTypes.acancel_responses.value}
-)
-
 # Mapping of API routes to their corresponding call types
 API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
     "/v1/realtime/translations/client_secrets": (CallTypes.acreate_realtime_translation_client_secret,),

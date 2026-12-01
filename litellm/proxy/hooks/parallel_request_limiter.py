@@ -18,6 +18,7 @@ from litellm.constants import USAGE_ONLY_SETTLEMENT_KEY
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_parent_otel_span_from_kwargs
+from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.proxy._types import CommonProxyErrors, CurrentItemRateLimit, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import (
     get_key_model_rpm_limit,
@@ -30,7 +31,7 @@ from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.openai import ResponsesAPIResponse
-from litellm.types.utils import RESPONSE_READ_CALL_TYPES, CallTypes, LLMResponseTypes, Usage
+from litellm.types.utils import CallTypes, LLMResponseTypes, Usage
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
@@ -67,7 +68,10 @@ def _logged_usage(kwargs: Mapping[str, object], response_obj: object) -> object:
 
 
 def _response_total_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
-    if kwargs.get("call_type") in RESPONSE_READ_CALL_TYPES:
+    call_type: Final = kwargs.get("call_type")
+    if is_unbilled_non_inference_call_from_params(
+        call_type if isinstance(call_type, str) else None, as_str_mapping(kwargs.get("litellm_params")), response_obj
+    ):
         return 0
     response_usage: Final = _logged_usage(kwargs, response_obj)
     usage: Final = (
