@@ -4232,7 +4232,7 @@ def _probe_environment(
         if key_check is not None:
             stack.enter_context(
                 patch(  # test-quality-ok: the access check needs a live router and DB, stubbed like the rest of this file
-                    "litellm.proxy.auth.auth_checks.can_key_call_model", key_check
+                    "litellm.proxy.auth.auth_checks.can_key_call_resolved_model", key_check
                 )
             )
         if user_lookup is not None:
@@ -4312,6 +4312,56 @@ async def test_test_model_connection_denies_internal_user_without_model_access()
         pytest.raises(HTTPException) as exc_info,
     ):
         await _probe_as_internal_user({"model": "openai/gpt-4o"})
+
+    assert exc_info.value.status_code == 403
+    assert "not allowed to access model" in exc_info.value.detail["error"]
+    health_check.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["team", "project"])
+async def test_test_model_connection_applies_team_and_project_model_scopes(scope: str) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import LiteLLM_ProjectTable, LiteLLM_TeamTable
+
+    token = UserAPIKeyAuth(
+        token="internal-user-token",
+        user_id="internal-user",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        models=["gpt-4o"],
+        team_id="team-a" if scope == "team" else None,
+        project_id="project-a" if scope == "project" else None,
+    )
+    denying_scope: Final = (
+        patch(  # test-quality-ok: the team lookup needs a live DB, stubbed like the surrounding team tests
+            "litellm.proxy.auth.auth_checks.get_team_object",
+            AsyncMock(return_value=LiteLLM_TeamTable(team_id="team-a", models=["other-model"])),
+        )
+        if scope == "team"
+        else patch(  # test-quality-ok: the project lookup needs a live DB, stubbed like the surrounding project tests
+            "litellm.proxy.auth.auth_checks.get_project_object",
+            AsyncMock(return_value=LiteLLM_ProjectTable(project_id="project-a", models=["other-model"])),
+        )
+    )
+    health_check = AsyncMock()
+
+    with (
+        _probe_environment(
+            _configured_non_team_deployment(),
+            user_lookup=AsyncMock(return_value=None),
+            health_check=health_check,
+        ),
+        denying_scope,
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await health_test_model_connection(
+            request=MagicMock(),
+            mode="chat",
+            litellm_params={"model": "openai/gpt-4o"},
+            model_info={"id": "non-team-deployment-id"},
+            user_api_key_dict=token,
+        )
 
     assert exc_info.value.status_code == 403
     assert "not allowed to access model" in exc_info.value.detail["error"]

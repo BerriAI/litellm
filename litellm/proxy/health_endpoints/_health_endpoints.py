@@ -2047,14 +2047,14 @@ async def _assert_caller_can_call_model(
 ) -> None:
     from litellm.proxy.auth.auth_checks import (
         UserNotFoundError,
-        can_key_call_model,
+        can_key_call_resolved_model,
         can_user_call_model,
         get_user_object,
     )
     from litellm.proxy.proxy_server import llm_model_list, user_api_key_cache
 
     try:
-        await can_key_call_model(
+        await can_key_call_resolved_model(
             model=model,
             llm_model_list=llm_model_list,
             valid_token=user_api_key_dict,
