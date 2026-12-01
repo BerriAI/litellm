@@ -4,7 +4,6 @@ use axum::{
     Json,
     response::{IntoResponse, Response},
 };
-use litellm_host::call::CallOutput;
 use litellm_inference_decisions::{
     DecisionsCall, DecisionsFormat, normalize_decisions, normalize_systemone, render_response,
 };
@@ -25,6 +24,7 @@ use crate::{
     routing::{self, Host, Prompt, RouteAttempt},
     serve::{self, Call, Endpoint},
     stream_event::Counts,
+    stream_outcome::RouteOutput,
 };
 
 pub(crate) async fn decisions<H: Host>(Checked { call, body }: Checked<H, JsonObject>) -> Response {
@@ -106,10 +106,10 @@ impl<H: Host> Endpoint for DecisionsAttempt<'_, H> {
     }
 
     fn render(output: Self::Output, reported: ReportedModel<'_>) -> Result<Response, Error> {
-        let answer: CallOutput<Value, (), litellm_framer::sse::SseBlock, std::convert::Infallible> =
-            CallOutput::Complete(output.body);
+        let answer: RouteOutput<Value, (), std::convert::Infallible> =
+            RouteOutput::Complete(output.body);
         let answer = reported.answer(answer, decision_stamp);
-        let CallOutput::Complete(answer) = answer else {
+        let RouteOutput::Complete(answer) = answer else {
             return Err(Error::Internal);
         };
         Ok(Json(answer).into_response())
