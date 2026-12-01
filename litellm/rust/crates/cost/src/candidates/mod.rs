@@ -85,7 +85,8 @@ pub enum RustRefusal {
     ModelName,
     /// A Bedrock inference profile or a `register_model` price on a Bedrock row, read by `_bedrock_pricing_info`
     BedrockPricing,
-    /// A `base_model` whose own provider's row would price it
+    /// A `base_model` some provider's row prices though the call's provider's does not, which Python may bill under
+    /// the base model's own provider, or a Bedrock ARN, which Python drops when the cost map does not price it
     BaseModelProvider,
     /// A hidden response model or region Python reads off the response
     HiddenParams,
@@ -131,6 +132,9 @@ pub trait CandidateTable {
     fn lookup(&self, model: &str, provider: &str) -> ModelInfoLookup;
     /// The row under exactly `key` declares a rate (`_cost_map_entry_prices_anything`)
     fn prices_anything(&self, key: &str) -> bool;
+    /// Some provider's row for `model`, or a capability rule matching it, declares a rate. The widest reading of
+    /// `_cost_map_model_info(model, None)`, whose provider `get_llm_provider` infers and this walk cannot
+    fn priced_under_some_provider(&self, model: &str) -> bool;
     /// What `register_model` wrote onto the row under exactly `key`
     fn registration(&self, key: &str) -> Registration;
     fn name_forms(&self, model: &str, provider: &str) -> NameForms;
@@ -194,6 +198,12 @@ pub fn priced_row<T: CandidateTable + ?Sized>(
     Walk { table }.priced_row(model, provider, region)
 }
 
+/// Any name holding `arn:`, a superset of Python's `contains_bedrock_arn`. Python's `base_model_for_pricing` drops such
+/// a base model when the cost map does not price it, which this walk does not port
+fn is_bedrock_arn(model: &str) -> bool {
+    model.contains("arn:")
+}
+
 struct Walk<'a, T: ?Sized> {
     table: &'a T,
 }
@@ -231,6 +241,7 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
         if let Some(base_model) = &call.base_model
             && !call.custom_pricing
             && !self.declares_rates(&self.lookup(base_model, p))
+            && (self.table.priced_under_some_provider(base_model) || is_bedrock_arn(base_model))
         {
             return Err(RustRefusal::BaseModelProvider);
         }

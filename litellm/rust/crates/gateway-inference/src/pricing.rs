@@ -366,9 +366,12 @@ mod tests {
         );
     }
 
-    /// The bundled cost map prices a Claude call at its row's own rates.
+    /// The bundled cost map prices a Claude call at its row's own rates, also when its deployment names a
+    /// `base_model` the cost map does not list, as Python prices it.
     #[rstest]
-    fn a_call_is_priced_at_its_cost_map_rows_rates() {
+    #[case::with_no_base_model(None)]
+    #[case::with_a_base_model_the_cost_map_does_not_list(Some("claude-unlisted-9"))]
+    fn a_call_is_priced_at_its_cost_map_rows_rates(#[case] base_model: Option<&str>) {
         let cost_map = CostMap::bundled();
         let row = cost_map.catalog().get("claude-opus-5-5").unwrap();
         let rate = |key: &str| row[key].as_f64().unwrap();
@@ -378,7 +381,15 @@ mod tests {
             CostConfig::default(),
         );
 
-        let receipt = pricing.price(&call("claude-opus-5-5")).unwrap();
+        let receipt = pricing
+            .price(&PricedCall {
+                identity: PricingIdentity {
+                    base_model: base_model.map(str::to_owned),
+                    ..call("claude-opus-5-5").identity
+                },
+                ..call("claude-opus-5-5")
+            })
+            .unwrap();
 
         assert!((receipt.total - listed).abs() < 1e-12);
     }

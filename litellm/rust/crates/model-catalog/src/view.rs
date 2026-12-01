@@ -146,6 +146,34 @@ impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
             .is_some_and(|row| prices_anything(&row))
     }
 
+    fn priced_under_some_provider(&self, model: &str) -> bool {
+        let unprefixed = model
+            .split_once('/')
+            .filter(|(provider, _)| self.is_provider(provider))
+            .map(|(_, rest)| rest);
+        let names = || [Some(model), unprefixed].into_iter().flatten();
+        let row_prices = |name: &str| {
+            self.table
+                .find_key(name)
+                .and_then(|key| self.table.fields(&key))
+                .is_some_and(|row| prices_anything(&row))
+        };
+        let prefixed_row_prices = |name: &str| {
+            self.context
+                .names
+                .providers
+                .iter()
+                .any(|provider| row_prices(&format!("{provider}/{name}")))
+        };
+        let rule_prices = |name: &str| {
+            self.context
+                .rules
+                .matching(name)
+                .is_some_and(|rule| prices_anything(&rule))
+        };
+        names().any(|name| row_prices(name) || prefixed_row_prices(name) || rule_prices(name))
+    }
+
     fn registration(&self, key: &str) -> Registration {
         let registered = self.table.registered_fields(key);
         let Some(row) = self.table.fields(key).filter(|_| !registered.is_empty()) else {

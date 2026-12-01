@@ -1,9 +1,8 @@
-# How a deployment says what its calls cost. One that names another model's prices with `base_model`,
-# in `litellm_params` or `model_info`, is priced natively from that model's cost map row. Python
-# prices a `base_model` the cost map does not list at the deployment's own model, and the native
-# route leaves such a call unpriced, so its group goes to Python for every caller. A deployment with
-# prices of its own goes to Python, since the native app builds no cost map row under its id, and so
-# does a group that falls back to one.
+# How a deployment says what its calls cost. One that names another model's prices with
+# `base_model`, in `litellm_params` or `model_info`, is priced natively from that model's cost map
+# row. A `base_model` the cost map does not list is priced at the deployment's own model, as Python
+# prices it. A deployment with prices of its own goes to Python, since the native app builds no cost
+# map row under its id, and so does a group that falls back to one.
 config:
   model_list:
     - model_name: claude
@@ -72,11 +71,9 @@ requests:
     expect: rust
 
   - name: a base_model the cost map does not price
-    headers: {authorization: Bearer gateway-key}
+    headers: {authorization: Bearer sk-budget}
     body: {model: claude-priced-as-an-unlisted-model, max_tokens: 16, messages: []}
-    expect: python
-    reason: model
-    over: unpriced model_list.litellm_params.model anthropic/claude-haiku-5-5
+    expect: rust
 
   - name: its own token prices in litellm_params
     headers: {authorization: Bearer gateway-key}
