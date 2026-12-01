@@ -145,3 +145,37 @@ documents and run `xtask sqlx-prepare` (many branches added `sqlx::query!` calls
    nobody downgrades it.
 10. **Register numbers**: `main` already repeats 55 to 63 (pre-existing); the numbers added here are
     98 to 102.
+
+## Second pass (coordinator list of 2026-12-01)
+
+1. Re-merged p10-pages (playground fix), p10-pages-data (register section 103) and mcp-oauth twice
+   (second time register section 104); no code conflicts.
+2. Semantic conflict 1 resolved: `PUT /admin/v1/access-groups/{id}/members` takes `model_group_ids` and
+   `mcp_server_ids` (a kind left out stays; at least one is required) and writes both in one
+   transaction with one owner revision bump. Ports: `MemberSet`, `set_members`, `mcp_server_owners`.
+   Server rule moved from the MCP service: live and approved (`approval_status = 'active'`), a global
+   group holds global servers, an organization group holds global servers and its own. The MCP access
+   group router, `AccessGroupService`, `AccessGroupRepo` and their routes are deleted; grants of
+   groups (`/admin/v1/mcp-grants`) stay. Left over: `AdminResource::McpAccessGroups` (and its
+   permission name `mcp_access_groups`) has no user now; removing it touches the authz matrix tests,
+   so it is left for the owner of that table. Authorization of the member write is the tenancy rule
+   (`AccessGroups`).
+3. Semantic conflict 3 resolved: `SealFailure` is `{StaleKek, Failed}`; `TeamSealer` reports a data key
+   the active KEK does not wrap (and "no active KEK known") as `StaleKek`; `UserCredentialError` gains
+   `StaleKek` for the organization key. Provider connections, agent secrets, memory values and per-user
+   MCP credentials answer 503 `kek_rotating` (`AdminError::kek_rotating`); the data-path users of the
+   team sealer (L2 cache, integration payloads, async jobs, request log bodies, responses) keep their
+   own degrade-or-retry behavior. One test per family: provider connections, agents, memory, MCP user
+   credentials. `me/provider-connections` is self-service for every console session (authz matrix, commit
+   578dd3ded6): the p10-pages `chat-credentials` page has no `requires`, which matches; its route names
+   in `specs/top.ts` are placeholders, the real ones are `me/provider-connections/{credential_name}/start`,
+   `/poll` and `DELETE .../{credential_name}`.
+4. Semantic conflict 4 resolved: `RequestLogWriter::fill` watches the shutdown token, the batch in flight
+   is written at once; `request_log.batch_interval` may not exceed `request_log.shutdown_grace`.
+5. `RbacCapabilities` replaces `PlatformCapabilities` (one type, wired in `startup.rs`). It is the
+   platform table (`[inference] capabilities`) as the base of every principal. NOT done: the per-key
+   and per-team lists (`api_keys.capabilities`, `teams.capabilities`, plan OD-17) because their
+   storage stays design-gated; `domain::permissions::effective_capabilities` is ready for them and
+   `Principal` carries no list yet. The plan's test text (a team's `capabilities` containing
+   `deployment_pin` lets that team's key pin a deployment) cannot be written without the columns; the
+   test `app::inference::controls::rbac_capabilities_replace_the_platform_table` pins the table form.

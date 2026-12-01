@@ -41,7 +41,7 @@ use litellm_app::guardrails::billing::GuardrailAttached;
 use litellm_app::guardrails::binder::GuardrailTranscriptionCheck;
 use litellm_app::inference::models::Models;
 use litellm_app::inference::{
-    BoundedCache, CredentialResolver, PipelineServices, PlatformCapabilities, Tokenizers,
+    BoundedCache, CredentialResolver, PipelineServices, RbacCapabilities, Tokenizers,
 };
 use litellm_app::integrations::{
     ContentRecorder, PayloadStore, PolicyEventControls, SnapshotPolicies,
@@ -1441,7 +1441,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         Exit::Other,
         "provenance_sealer_invalid",
     ))?;
-    let capabilities = PlatformCapabilities::new(cfg.inference.capabilities());
+    let capabilities = RbacCapabilities::new(cfg.inference.capabilities());
     tracing::info!(
         call_resolver = true,
         capability_source = true,
