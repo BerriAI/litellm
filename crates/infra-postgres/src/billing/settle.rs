@@ -1532,17 +1532,17 @@ fn add_rollups(
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct TokenColumns {
-    input: i64,
-    output: i64,
-    cache_read: i64,
-    cache_write: i64,
+pub(super) struct TokenColumns {
+    pub(super) input: i64,
+    pub(super) output: i64,
+    pub(super) cache_read: i64,
+    pub(super) cache_write: i64,
 }
 
 /// The rollup token columns: input = uncached text, audio, image and video input; output = text,
 /// reasoning, audio and image output; cache read = text, audio and image reads; cache write =
 /// every write TTL.
-fn token_columns(u: &Usage) -> Result<TokenColumns, BillingError> {
+pub(super) fn token_columns(u: &Usage) -> Result<TokenColumns, BillingError> {
     let sum = |parts: &[u64]| -> Result<i64, BillingError> {
         parts
             .iter()
@@ -1609,6 +1609,7 @@ fn usage_event(a: &Applied, s: &Settlement) -> Result<UsageEvent, DbError> {
         error: s.meta.error,
         adjusts_event_id: None,
         controls: EventControls::from_stored(r.event_controls.clone()),
+        imported: false,
         agent_actor_id: s.meta.agent.and_then(|agent| agent.actor),
         agent_target_id: s.meta.agent.and_then(|agent| agent.target),
         agent_billing_id: s.meta.agent.and_then(|agent| agent.billing()),
@@ -1617,7 +1618,7 @@ fn usage_event(a: &Applied, s: &Settlement) -> Result<UsageEvent, DbError> {
 
 /// The `requested_group_id`, `served_group_id` and `cache_hit` columns of a spend event: set by
 /// a model-group call, empty and false for every other kind of detail.
-fn group_columns(detail: &UsageDetail) -> (Option<Uuid>, Option<Uuid>, bool) {
+pub(super) fn group_columns(detail: &UsageDetail) -> (Option<Uuid>, Option<Uuid>, bool) {
     match detail {
         UsageDetail::Llm {
             requested_group,

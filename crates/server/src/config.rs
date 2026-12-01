@@ -1256,6 +1256,10 @@ pub(crate) struct BillingSection {
     #[serde(deserialize_with = "de_duration")]
     recovery_interval: Duration,
     recovery_batch: NonZeroU32,
+    /// Maintenance mode (design §8.7, §13.1): new billable calls are refused with 503 `maintenance`,
+    /// billing recovery is paused and readiness reports `maintenance`, while the management plane
+    /// keeps serving and in-flight settlements finish. Set out of band for a point-in-time restore.
+    pub(crate) maintenance: bool,
     /// UTC days a fixed-cost accrual may reach back: the PTU job's lookback and the ledger's
     /// accrual window are this one value (E-T22-1).
     pub(crate) accrual_lookback_days: u32,
@@ -1274,6 +1278,7 @@ impl Default for BillingSection {
             pg_failover_rto: Duration::from_secs(120),
             recovery_interval: Duration::from_secs(60),
             recovery_batch: NonZeroU32::new(100).unwrap_or(NonZeroU32::MIN),
+            maintenance: false,
             accrual_lookback_days: DEFAULT_PTU_LOOKBACK_DAYS,
             partition_lock_timeout: DEFAULT_LOCK_TIMEOUT,
             backlog: BacklogSection::default(),
@@ -1335,6 +1340,7 @@ impl BillingSection {
             interval: self.recovery_interval,
             batch: self.recovery_batch.get(),
             lease_ttl: self.lease_ttl,
+            paused: self.maintenance,
         }
     }
 

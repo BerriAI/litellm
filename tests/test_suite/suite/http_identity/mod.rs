@@ -4,6 +4,7 @@
 
 mod admin_agents;
 mod admin_audit;
+mod admin_billing_import;
 mod admin_budgets;
 mod admin_conventions;
 mod admin_diagnostics;

@@ -56,6 +56,9 @@ pub enum ReadyStatus {
     Ready,
     NotReady,
     ShuttingDown,
+    /// Maintenance mode (`billing.maintenance`): the instance is deliberately out of rotation, so
+    /// it reports not ready while it refuses new admissions and the admin plane keeps serving.
+    Maintenance,
 }
 
 impl ReadyStatus {
@@ -66,6 +69,7 @@ impl ReadyStatus {
             ReadyStatus::Ready => "ready",
             ReadyStatus::NotReady => "not_ready",
             ReadyStatus::ShuttingDown => "shutting_down",
+            ReadyStatus::Maintenance => "maintenance",
         }
     }
 }
@@ -80,6 +84,7 @@ pub struct ReadinessReport {
 struct State {
     started: bool,
     shutting_down: bool,
+    maintenance: bool,
     postgres: Option<(PostgresHealth, jiff::Timestamp)>,
     redis: RedisHealth,
     /// The guarded re-registration of this instance was refused (D42).
@@ -122,6 +127,7 @@ impl Readiness {
             state: Mutex::new(State {
                 started: false,
                 shutting_down: false,
+                maintenance: false,
                 postgres: None,
                 // Not confirmed up until the server reports it.
                 redis: RedisHealth::Down,
@@ -154,6 +160,12 @@ impl ReadinessWriter {
     /// Shutdown began; irreversible.
     pub fn set_shutting_down(&self) {
         self.inner.state().shutting_down = true;
+        self.inner.changed.notify_one();
+    }
+
+    /// Enters or leaves maintenance mode (`billing.maintenance`, set once from the bootstrap file).
+    pub fn set_maintenance(&self, on: bool) {
+        self.inner.state().maintenance = on;
         self.inner.changed.notify_one();
     }
 
@@ -216,11 +228,12 @@ impl ReadinessHandle {
     fn evaluate(&self) -> Evaluation {
         let inner = &self.inner;
         let now = inner.clock.now();
-        let (started, shutting_down, postgres, redis, registration_refused) = {
+        let (started, shutting_down, maintenance, postgres, redis, registration_refused) = {
             let state = inner.state();
             (
                 state.started,
                 state.shutting_down,
+                state.maintenance,
                 state.postgres.clone(),
                 state.redis,
                 state.registration_refused,
@@ -258,6 +271,8 @@ impl ReadinessHandle {
             ReadyStatus::ShuttingDown
         } else if !started {
             ReadyStatus::Starting
+        } else if maintenance {
+            ReadyStatus::Maintenance
         } else if [config, postgres, kek].iter().all(|check| *check == OK) {
             ReadyStatus::Ready
         } else {

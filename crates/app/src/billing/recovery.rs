@@ -31,6 +31,8 @@ pub struct RecoveryConfig {
     pub batch: u32,
     /// The lease TTL: the length of both grace windows.
     pub lease_ttl: Duration,
+    /// Maintenance mode: no pass runs, so no operation is moved while a restore is imported.
+    pub paused: bool,
 }
 
 /// A hook could not apply what an expired operation implies for the state it belongs to.
@@ -78,6 +80,10 @@ impl RecoveryLoop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
                 _ = ticker.tick() => {}
+            }
+            if cfg.paused {
+                tracing::info!(event = "billing_recovery_paused", %instance);
+                continue;
             }
             let recovered = pg_health.last_recovery();
             if recovered != seen_recovery {

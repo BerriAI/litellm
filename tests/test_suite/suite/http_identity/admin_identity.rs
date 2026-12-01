@@ -179,7 +179,7 @@ impl AdminRig {
     }
 
     pub(super) async fn with_invitations(case: &str, creation: InvitationCreation) -> AdminRig {
-        AdminRig::build(case, creation, None).await
+        AdminRig::build(case, creation, None, false).await
     }
 
     /// A rig whose management calls are counted against `limits` per principal.
@@ -187,13 +187,19 @@ impl AdminRig {
         case: &str,
         limits: litellm_app::admin::throttle::AdminThrottleConfig,
     ) -> AdminRig {
-        AdminRig::build(case, InvitationCreation::Mounted, Some(limits)).await
+        AdminRig::build(case, InvitationCreation::Mounted, Some(limits), false).await
+    }
+
+    /// A rig whose gateway runs in maintenance mode: ledger imports are accepted.
+    pub(super) async fn in_maintenance(case: &str) -> AdminRig {
+        AdminRig::build(case, InvitationCreation::Mounted, None, true).await
     }
 
     async fn build(
         case: &str,
         creation: InvitationCreation,
         throttle: Option<litellm_app::admin::throttle::AdminThrottleConfig>,
+        maintenance: bool,
     ) -> AdminRig {
         let base = Base::new(case).await;
         let public_edge = edge(&[], true, None);
@@ -343,6 +349,24 @@ impl AdminRig {
         let budget_routes = litellm_api_http::admin::budgets::router(
             admin_auth.clone(),
             budgets,
+            public_edge.clone(),
+        );
+        let billing_import_routes = litellm_api_http::admin::billing_import::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::billing_import::BillingImport::new(
+                litellm_infra_postgres::billing::PgBillingRepo::new(
+                    &base.pools,
+                    litellm_infra_postgres::billing::BillingConfig {
+                        lease_ttl: Duration::from_secs(600),
+                        accrual_lookback_days: 7,
+                    },
+                    Arc::new(UlidGen),
+                ),
+                PgIdempotencyRepo::new(&base.pools),
+                UlidGen,
+                maintenance,
+                10,
+            )),
             public_edge.clone(),
         );
         let settings = Arc::new(litellm_app::admin::settings::SettingsAdmin::new(
@@ -589,6 +613,7 @@ impl AdminRig {
             .merge(request_log_routes)
             .merge(budget_routes)
             .merge(spend_routes)
+            .merge(billing_import_routes)
             .merge(key_view_routes)
             .merge(team_routes)
             .merge(audit_routes)

@@ -12,6 +12,7 @@
 pub mod agents;
 pub mod audit;
 pub mod billing_ops;
+pub mod billing_import;
 pub mod bootstrap;
 pub mod budgets;
 pub mod cache;

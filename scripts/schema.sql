@@ -776,6 +776,12 @@ CREATE TABLE billing_resolutions (
   amount_before numeric NOT NULL, amount_after numeric NOT NULL, created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   CHECK ((decision = 'settled') = (verified_amount IS NOT NULL))
 );
+-- P10 Task 46b：账本导入的整条记录摘要（含 extra_scopes）；重复导入以摘要比对，内容不同为冲突，不覆盖
+CREATE TABLE billing_import_records (
+  operation_id uuid PRIMARY KEY,   -- 不建外键：operation 归档后记录保留
+  record_sha256 bytea NOT NULL CHECK (octet_length(record_sha256) = 32),
+  imported_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
 
 CREATE TABLE budget_accounts (
   id uuid PRIMARY KEY,                       -- domain::limits::account_id（D4）

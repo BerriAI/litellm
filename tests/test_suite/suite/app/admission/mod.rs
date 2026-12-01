@@ -452,6 +452,7 @@ fn failure_categories_for_p3() {
         AdmissionFailure::RateLimiterUnavailable,
         AdmissionFailure::BacklogBlocked(BacklogBlocked::Org),
         AdmissionFailure::NotReady,
+        AdmissionFailure::Maintenance,
         AdmissionFailure::LeaseLost,
     ] {
         assert!(failure.unavailable(), "{failure:?}");
@@ -554,6 +555,7 @@ fn every_failure_has_its_p3_code() {
             "persistence_unavailable",
         ),
         (AdmissionFailure::NotReady, "not_ready"),
+        (AdmissionFailure::Maintenance, "maintenance"),
         (AdmissionFailure::LeaseLost, "lease_lost"),
         (
             AdmissionFailure::Unboundable(Unboundable {
