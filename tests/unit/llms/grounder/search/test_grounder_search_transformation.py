@@ -155,11 +155,6 @@ def test_transform_search_request_omits_unset_fields():
     assert _config().transform_search_request("q", {}) == {"query": "q"}
 
 
-def test_transform_search_request_passes_native_recency_filter():
-    filters = {"recency": {"mode": "rolling", "days": 7}}
-    assert _config().transform_search_request("q", {"filters": filters})["filters"] == filters
-
-
 GROUNDER_FIELDS: Final = {
     "include_text": False,
     "reader": "hosted",
@@ -169,7 +164,6 @@ GROUNDER_FIELDS: Final = {
     "user_agent": "Mozilla/5.0",
     "signed_in": False,
     "purpose": "answer the user",
-    "filters": {"recency": {"mode": "rolling", "days": 7}},
     "context": {"prompt_content": "what did nasa launch this week?"},
 }
 
@@ -186,6 +180,7 @@ def test_transform_search_request_drops_params_grounder_does_not_take():
             "search_domain_filter": ["example.com"],
             "country": "us",
             "max_tokens_per_page": 100,
+            "filters": {"recency": {"mode": "rolling", "days": 7}},
             "requested_provider": "x",
             "mode": "grounder-direct",
             "share_usage_context": False,
@@ -495,6 +490,33 @@ def test_transform_search_response_adds_grounder_directs_note_after_the_topics()
     payload: Final = {**FIXTURE, "direct": {"note": "Read from the page itself."}}
     note: Final = _config().transform_search_response(_resp(payload), logging_obj=Mock()).provider_metadata["note"]
     assert note == METADATA["note"] + " Read from the page itself."
+
+
+CLOSED: Final = (
+    {"site": "news.example", "reason": "its robots.txt refuses AI crawlers"},
+    {"site": "", "reason": "no site named"},
+    {"site": "blank.example", "reason": ""},
+)
+FALLBACK_NOTE: Final = "The sources Grounder chose for this kind of question did not hold the answer, so these results come from a web search."
+
+
+def test_transform_search_response_names_closed_sites_then_the_answers_own_note():
+    payload: Final = {**FIXTURE, "closed": CLOSED, "note": f"  {FALLBACK_NOTE}  "}
+    note: Final = _config().transform_search_response(_resp(payload), logging_obj=Mock()).provider_metadata["note"]
+    assert (
+        note
+        == f"{METADATA['note']} news.example is closed to Grounder: its robots.txt refuses AI crawlers. {FALLBACK_NOTE}"
+    )
+
+
+def test_transform_search_response_with_no_topic_names_the_sites_closed_to_grounder():
+    payload: Final = {"results": [], "no_topic": True, "closed": CLOSED}
+    response: Final = _config().transform_search_response(_resp(payload), logging_obj=Mock())
+    assert response.results == []
+    assert response.provider_metadata == {
+        "note": "Nothing answered this question, so there are no results and nothing was charged. "
+        "news.example is closed to Grounder: its robots.txt refuses AI crawlers."
+    }
 
 
 def test_transform_search_response_reads_a_response_that_carries_no_request():

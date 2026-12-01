@@ -43,7 +43,6 @@ _GROUNDER_FIELDS: Final = (
     "user_agent",
     "signed_in",
     "purpose",
-    "filters",
     "context",
 )
 
@@ -212,10 +211,10 @@ class GrounderSearchConfig(BaseSearchConfig):
         - query -> query (a list is joined with spaces; Grounder takes a single string), stripped and cut to Grounder's
           2,000-character limit, as the Hermes plugin cuts it
         - Grounder's own request fields, passed to `litellm.search()` as provider-specific params, as given:
-          include_text, reader, format, site, urls, user_agent, signed_in, purpose, filters (e.g.
-          `{"recency": {"mode": "rolling", "days": 7}}`) and context (e.g. `{"prompt_content": "<the user's message>"}`)
+          include_text, reader, format, site, urls, user_agent, signed_in, purpose and context (e.g.
+          `{"prompt_content": "<the user's message>"}`)
 
-        `max_results`, `search_domain_filter`, `country` and `max_tokens_per_page` have no Grounder field and are dropped;
+        `max_results`, `search_domain_filter`, `country`, `max_tokens_per_page` and `filters` have no Grounder field and are dropped;
         Grounder sets how many results a search returns, as it does for its Hermes plugin. Pass `site` for one site.
 
         What the search was for goes in `context`, as Grounder's Hermes plugin sends it: from a `conversation` param
