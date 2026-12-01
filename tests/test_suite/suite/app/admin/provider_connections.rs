@@ -277,10 +277,7 @@ async fn rig(case: &str) -> Rig {
     let kek = KekId("kek-a".to_owned());
     let ring = KeyRing::from_material(kek.clone(), material()).unwrap();
     // The team data key is created up front; the snapshot below never loaded a KEK state.
-    PgKekStore::new(&fx.h.pools)
-        .initialize(&kek)
-        .await
-        .unwrap();
+    PgKekStore::new(&fx.h.pools).initialize(&kek).await.unwrap();
     let repo = PgTeamDekRepo::new(&fx.h.pools);
     for team in [fx.team] {
         repo.get_or_create(team, &kek, || ring.new_wrapped_data_key(&kek))
@@ -539,13 +536,15 @@ async fn token_never_returned_or_logged() {
         let rig = rig("pc_secret").await;
         let me = &rig.fx.member;
         connect(&rig, me).await;
-        let stored = sqlx::query_scalar!(
-            r#"SELECT convert_from(ciphertext, 'LATIN1') AS "t!" FROM user_provider_connections"#
+        let absent = sqlx::query_scalar!(
+            r#"SELECT (position(convert_to($1, 'UTF8') IN ciphertext) = 0) AS "absent!"
+                 FROM user_provider_connections"#,
+            TOKEN
         )
         .fetch_one(&rig.fx.h.pool)
         .await
         .unwrap();
-        assert!(!stored.contains(TOKEN), "the token is sealed at rest");
+        assert!(absent, "the token is sealed at rest");
         let audit = sqlx::query_scalar!(
             r#"SELECT coalesce(string_agg(details::text || target_id || actor_id, ' '), '') AS "t!"
                  FROM audit_log"#
