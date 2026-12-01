@@ -695,7 +695,10 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             # ------------
             # Update usage - model group + API Key
             # ------------
-            model_group: Final = get_model_group_from_litellm_kwargs(kwargs)
+            routed_model_group: Final = key_metadata.get("model_group")
+            model_group: Final = get_model_group_from_litellm_kwargs(kwargs) or (
+                routed_model_group if isinstance(routed_model_group, str) else None
+            )
             _success_tpm_limit: Final = (
                 get_key_model_tpm_limit(user_api_key_dict, model_name=model_group) if model_group is not None else None
             )

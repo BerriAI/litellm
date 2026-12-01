@@ -802,6 +802,7 @@ async def _admit_a_model_limited_key_on_a_litellm_metadata_route(
         "user_api_key_team_id": MODEL_LIMITED_TEAM,
         "user_api_key_metadata": MODEL_LIMITS,
         "user_api_key_model_max_budget": {},
+        "model_group": SOCKET_MODEL,
     }
     data: Final = {"model": SOCKET_MODEL, "litellm_metadata": litellm_metadata}
     await handler.async_pre_call_hook(
@@ -834,6 +835,7 @@ async def test_a_model_limited_key_on_a_litellm_metadata_route_counts_its_tokens
         )
 
     assert await minute(api_key) == {"current_requests": 0, "current_tpm": 1417, "current_rpm": 1}
+    assert await minute(f"{api_key}::{SOCKET_MODEL}") == {"current_requests": 0, "current_tpm": 1417, "current_rpm": 1}
     assert [(await minute(scope_id))["current_tpm"] for scope_id in (MODEL_LIMITED_USER, MODEL_LIMITED_TEAM)] == [
         1417,
         1417,
