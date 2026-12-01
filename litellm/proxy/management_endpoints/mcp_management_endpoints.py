@@ -218,6 +218,7 @@ if MCP_AVAILABLE:
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
         approve_mcp_server,
+        approve_pending_mcp_submission,
         create_draft_mcp_server,
         create_mcp_server_if_identifier_free,
         delete_mcp_server,
@@ -2121,6 +2122,23 @@ if MCP_AVAILABLE:
         """
         Admin approves a pending or previously-rejected MCP server — sets approval_status=active and loads it into the runtime registry.
         """
+        if _management_permissions(user_api_key_dict, MCPManagementPermission.SUBMISSION_DECIDE) is not None:
+            actor: Final = user_api_key_dict.user_id
+            if not actor:
+                raise HTTPException(status_code=403, detail="MCP management access denied")
+            scoped_result: Final = await approve_pending_mcp_submission(
+                get_prisma_client_or_throw("Database not connected"),
+                server_id,
+                audit=MCPAuditPrincipal(actor=actor, subject=actor),
+                protected=_protected_mcp_identifiers(),
+            )
+            try:
+                await global_mcp_server_manager.invalidate_byom_submitted_servers_cache(scoped_result.submitted_by)
+            except Exception:  # noqa: BLE001  # invalidation cannot roll back the committed review
+                verbose_proxy_logger.warning("MCP approval committed but BYOM cache invalidation failed")
+            await _refresh_delegated_registry()
+            return _delegated_server_response(scoped_result, status.HTTP_200_OK)
+
         if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -2183,6 +2201,7 @@ if MCP_AVAILABLE:
                 server_id,
                 actor=actor,
                 review_notes=payload.review_notes,
+                protected=_protected_mcp_identifiers(),
             )
             try:
                 await global_mcp_server_manager.invalidate_byom_submitted_servers_cache(submitted_by)

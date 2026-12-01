@@ -12,6 +12,7 @@ import asyncio
 import base64
 import itertools
 import json
+import socket
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -23,6 +24,7 @@ import pytest
 from fastapi import HTTPException
 from prisma.models import LiteLLM_MCPServerTable as PrismaMCPServer
 
+import litellm
 from litellm.proxy._types import LiteLLM_MCPServerTable, NewMCPServerRequest, UpdateMCPServerRequest
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     SecretMapDecodeError,
@@ -35,6 +37,7 @@ from litellm.proxy.mcp_server.db import (
     OAuthCredentialPayload,
     _decode_user_credential,
     _prepare_mcp_server_data,
+    approve_pending_mcp_submission,
     create_mcp_server,
     decrypt_credentials,
     delete_user_oauth_credential_if_grant_matches,
@@ -133,6 +136,74 @@ async def test_reviewer_rejection_commits_only_pending_submissions_with_audit(
         assert committed.audit["object_id"] == "server-1"
         assert json.loads(committed.audit["before_value"]) == {"approval_status": "pending_review"}
         assert json.loads(committed.audit["updated_values"]) == {"approval_status": "rejected"}
+
+
+@pytest.mark.parametrize(
+    ("initial_status", "submitted_by", "public", "expected"),
+    (
+        ("pending_review", "submitter", False, None),
+        ("pending_review", "submitter", True, 403),
+        ("pending_review", None, False, 404),
+        ("active", "submitter", False, 409),
+        ("rejected", "submitter", False, 409),
+    ),
+)
+async def test_reviewer_approval_only_activates_eligible_pending_submissions(
+    monkeypatch: pytest.MonkeyPatch, initial_status: str, submitted_by: str | None, public: bool, expected: int | None
+) -> None:
+    monkeypatch.setattr(litellm, "provider_url_destination_allowed_hosts", ["mcp.example"])
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))]
+    )
+    row = PrismaMCPServer.model_validate(
+        {
+            "server_id": "server-1",
+            "url": "https://mcp.example/mcp",
+            "transport": "http",
+            "allow_all_keys": False,
+            "available_on_public_internet": public,
+            "delegate_auth_to_upstream": False,
+            "oauth_passthrough": False,
+            "per_server_oauth_discovery": False,
+            "is_byok": False,
+            "mcp_access_groups": [],
+            "allowed_tools": [],
+            "extra_headers": [],
+            "args": [],
+            "byok_description": [],
+            "submitted_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+            "submitted_by": submitted_by,
+            "approval_status": initial_status,
+        }
+    )
+    locked = AsyncMock()
+    audit = AsyncMock()
+    table = SimpleNamespace(find_unique=AsyncMock(return_value=row), update=AsyncMock())
+    table.update.side_effect = lambda *, where, data: PrismaMCPServer.model_validate({**row.model_dump(), **data})
+
+    @asynccontextmanager
+    async def transaction():
+        yield SimpleNamespace(execute_raw=locked, litellm_mcpservertable=table, litellm_auditlog=audit)
+
+    action = approve_pending_mcp_submission(
+        MagicMock(writer_db=SimpleNamespace(tx=transaction)),
+        row.server_id,
+        audit=MCPAuditPrincipal(actor="reviewer", subject="reviewer"),
+        protected=frozenset(),
+    )
+    if expected is not None:
+        with pytest.raises(HTTPException) as denied:
+            await action
+        assert denied.value.status_code == expected
+        table.update.assert_not_awaited()
+        audit.create.assert_not_awaited()
+    else:
+        approved = await action
+        assert approved.approval_status == "active"
+        assert json.loads(audit.create.await_args.kwargs["data"]["updated_values"]) == {
+            "approval_status": "active",
+            "effective_subject": "reviewer",
+        }
 
 
 async def test_registry_audit_records_only_changed_safe_metadata() -> None:

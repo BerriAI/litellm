@@ -43,6 +43,8 @@ from litellm.proxy.mcp_server.management_audit import (
     audit_snapshot,
     changed_audit_fields,
 )
+from litellm.proxy.mcp_server.management_egress import DELEGATED_EGRESS_KEY
+from litellm.proxy.mcp_server.management_registry import require_eligible_remote_server, require_unprotected_server
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshTokenPresented,
     credential_binding_matches,
@@ -2751,6 +2753,35 @@ async def approve_mcp_server(
     return table
 
 
+async def approve_pending_mcp_submission(
+    prisma_client: PrismaClient,
+    server_id: str,
+    *,
+    audit: MCPAuditPrincipal,
+    protected: frozenset[str],
+) -> LiteLLM_MCPServerTable:
+    from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+
+    async with prisma_client.writer_db.tx() as tx:
+        await _lock_mcp_server_row(tx, server_id)
+        table: Final = tx.litellm_mcpservertable
+        before: Final = _require_pending_mcp_submission(await table.find_unique(where={"server_id": server_id}))
+        await require_eligible_remote_server(before, protected, status=MCPApprovalStatus.pending_review)
+        updated: Final = await table.update(
+            where={"server_id": server_id},
+            data={
+                "approval_status": MCPApprovalStatus.active,
+                "reviewed_at": datetime.now(timezone.utc),
+                "updated_by": audit.actor,
+                "mcp_info": safe_dumps({DELEGATED_EGRESS_KEY: True}),
+            },
+        )
+        if updated is None:
+            raise HTTPException(status_code=409, detail="MCP submission could not be updated")
+        await _write_registry_audit(tx, audit, "updated", before, updated)
+        return LiteLLM_MCPServerTable.model_validate(updated.model_dump())
+
+
 async def set_mcp_server_pinned_tools(
     prisma_client: PrismaClient,
     server_id: str,
@@ -2797,16 +2828,19 @@ async def reject_mcp_server(
 
 
 async def reject_pending_mcp_submission(
-    prisma_client: PrismaClient, server_id: str, *, actor: str, review_notes: str | None
+    prisma_client: PrismaClient,
+    server_id: str,
+    *,
+    actor: str,
+    review_notes: str | None,
+    protected: frozenset[str] | None = None,
 ) -> str:
     async with prisma_client.writer_db.tx() as tx:
-        await tx.execute_raw('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', server_id)
+        await _lock_mcp_server_row(tx, server_id)
         table: Final = tx.litellm_mcpservertable
-        row: Final = await table.find_unique(where={"server_id": server_id})
-        if row is None or row.submitted_at is None or not row.submitted_by:
-            raise HTTPException(status_code=404, detail="MCP submission not found")
-        if row.approval_status != MCPApprovalStatus.pending_review:
-            raise HTTPException(status_code=409, detail="MCP submission is not pending review")
+        row: Final = _require_pending_mcp_submission(await table.find_unique(where={"server_id": server_id}))
+        if protected is not None:
+            require_unprotected_server(row, protected)
         now: Final = datetime.now(timezone.utc)
         updated: Final = await table.update(
             where={"server_id": server_id},
@@ -2831,7 +2865,17 @@ async def reject_pending_mcp_submission(
                 "updated_values": MCPAuditTransition(approval_status="rejected").model_dump_json(exclude_none=True),
             }
         )
-        return row.submitted_by
+        return row.submitted_by or ""
+
+
+def _require_pending_mcp_submission(
+    row: "prisma_db_models.LiteLLM_MCPServerTable | None",
+) -> "prisma_db_models.LiteLLM_MCPServerTable":
+    if row is None or row.submitted_at is None or not row.submitted_by:
+        raise HTTPException(status_code=404, detail="MCP submission not found")
+    if row.approval_status != MCPApprovalStatus.pending_review:
+        raise HTTPException(status_code=409, detail="MCP submission is not pending review")
+    return row
 
 
 async def get_mcp_submissions(
