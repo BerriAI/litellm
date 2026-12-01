@@ -44419,6 +44419,262 @@
           "title": "LiteLLM_MCPServerTable",
           "type": "object"
         },
+        "MCPAuditEvent": {
+          "properties": {
+            "action": {
+              "enum": [
+                "created",
+                "updated",
+                "deleted"
+              ],
+              "title": "Action",
+              "type": "string"
+            },
+            "actor": {
+              "title": "Actor",
+              "type": "string"
+            },
+            "after": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPAuditTransition"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "before": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPAuditTransition"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "changed_fields": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Changed Fields",
+              "type": "array"
+            },
+            "effective_subject": {
+              "title": "Effective Subject",
+              "type": "string"
+            },
+            "id": {
+              "title": "Id",
+              "type": "string"
+            },
+            "object_id": {
+              "title": "Object Id",
+              "type": "string"
+            },
+            "outcome": {
+              "const": "committed",
+              "default": "committed",
+              "title": "Outcome",
+              "type": "string"
+            },
+            "table_name": {
+              "title": "Table Name",
+              "type": "string"
+            },
+            "updated_at": {
+              "format": "date-time",
+              "title": "Updated At",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "updated_at",
+            "actor",
+            "effective_subject",
+            "table_name",
+            "object_id",
+            "action"
+          ],
+          "title": "MCPAuditEvent",
+          "type": "object"
+        },
+        "MCPAuditPage": {
+          "properties": {
+            "events": {
+              "items": {
+                "$ref": "#/components/schemas/MCPAuditEvent"
+              },
+              "title": "Events",
+              "type": "array"
+            },
+            "total": {
+              "title": "Total",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "events",
+            "total"
+          ],
+          "title": "MCPAuditPage",
+          "type": "object"
+        },
+        "MCPAuditTransition": {
+          "properties": {
+            "alias": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Alias"
+            },
+            "allow_all_keys": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Allow All Keys"
+            },
+            "allowed_tools": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Allowed Tools"
+            },
+            "approval_status": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "active",
+                    "approved",
+                    "pending_review",
+                    "rejected"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Approval Status"
+            },
+            "available_on_public_internet": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Available On Public Internet"
+            },
+            "description": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Description"
+            },
+            "max_concurrent_requests": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Max Concurrent Requests"
+            },
+            "origin": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Origin"
+            },
+            "rpm": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Rpm"
+            },
+            "server_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Server Name"
+            },
+            "timeout": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Timeout"
+            },
+            "transport": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "http",
+                    "sse",
+                    "stdio"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Transport"
+            }
+          },
+          "title": "MCPAuditTransition",
+          "type": "object"
+        },
         "MCPConnectorEntry": {
           "properties": {
             "args": {
@@ -44969,6 +45225,62 @@
             }
           },
           "title": "MCPCredentials",
+          "type": "object"
+        },
+        "MCPDiagnosticsRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "include_catalog_count": {
+              "default": false,
+              "title": "Include Catalog Count",
+              "type": "boolean"
+            }
+          },
+          "title": "MCPDiagnosticsRequest",
+          "type": "object"
+        },
+        "MCPDiagnosticsResult": {
+          "properties": {
+            "catalog_count": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Catalog Count"
+            },
+            "catalog_count_truncated": {
+              "default": false,
+              "title": "Catalog Count Truncated",
+              "type": "boolean"
+            },
+            "checked_at": {
+              "format": "date-time",
+              "title": "Checked At",
+              "type": "string"
+            },
+            "server_id": {
+              "title": "Server Id",
+              "type": "string"
+            },
+            "status": {
+              "enum": [
+                "healthy",
+                "unhealthy"
+              ],
+              "title": "Status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "server_id",
+            "status",
+            "checked_at"
+          ],
+          "title": "MCPDiagnosticsResult",
           "type": "object"
         },
         "MCPEnvVar": {
@@ -46820,6 +47132,32 @@
           ],
           "title": "ValidationError",
           "type": "object"
+        },
+        "_ManagementCapabilities": {
+          "properties": {
+            "enabled": {
+              "title": "Enabled",
+              "type": "boolean"
+            },
+            "permissions": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Permissions",
+              "type": "array"
+            },
+            "scoped": {
+              "title": "Scoped",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "enabled",
+            "scoped",
+            "permissions"
+          ],
+          "title": "_ManagementCapabilities",
+          "type": "object"
         }
       }
     },
@@ -46844,6 +47182,117 @@
             }
           ],
           "summary": "Get Mcp Access Groups",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/audit": {
+        "get": {
+          "description": "List MCP change events",
+          "operationId": "list_mcp_audit_v1_mcp_audit_get",
+          "parameters": [
+            {
+              "in": "query",
+              "name": "limit",
+              "required": false,
+              "schema": {
+                "default": 50,
+                "maximum": 100,
+                "minimum": 1,
+                "title": "Limit",
+                "type": "integer"
+              }
+            },
+            {
+              "in": "query",
+              "name": "offset",
+              "required": false,
+              "schema": {
+                "default": 0,
+                "maximum": 10000,
+                "minimum": 0,
+                "title": "Offset",
+                "type": "integer"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/MCPAuditPage"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "List Mcp Audit",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/audit/{event_id}": {
+        "get": {
+          "description": "Get an MCP change event",
+          "operationId": "fetch_mcp_audit_v1_mcp_audit__event_id__get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "event_id",
+              "required": true,
+              "schema": {
+                "title": "Event Id",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/MCPAuditEvent"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Fetch Mcp Audit",
           "tags": [
             "mcp_management"
           ]
@@ -46962,6 +47411,33 @@
             }
           ],
           "summary": "Make Mcp Servers Public",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/management-capabilities": {
+        "get": {
+          "description": "Get the current session's MCP management permissions",
+          "operationId": "management_capabilities_v1_mcp_management_capabilities_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/_ManagementCapabilities"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Management Capabilities",
           "tags": [
             "mcp_management"
           ]
@@ -47679,6 +48155,71 @@
             }
           ],
           "summary": "Approve Mcp Server Submission",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/server/{server_id}/diagnostics": {
+        "post": {
+          "description": "Check a registered MCP server's connectivity",
+          "operationId": "diagnose_mcp_server_v1_mcp_server__server_id__diagnostics_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "server_id",
+              "required": true,
+              "schema": {
+                "title": "Server Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/MCPDiagnosticsRequest"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Payload"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/MCPDiagnosticsResult"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Diagnose Mcp Server",
           "tags": [
             "mcp_management"
           ]

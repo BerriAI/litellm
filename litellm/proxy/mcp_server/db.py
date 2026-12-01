@@ -1068,6 +1068,21 @@ async def get_mcp_server(prisma_client: PrismaClient, server_id: str) -> LiteLLM
     return table
 
 
+async def get_mcp_diagnostics_target(
+    prisma_client: PrismaClient, server_id: str, protected: frozenset[str]
+) -> tuple[str, MCPTransportType]:
+    stored: Final = await MCPServerRepository(prisma_client, use_writer=True).table.find_unique(
+        where={"server_id": server_id}
+    )
+    if stored is None:
+        raise HTTPException(status_code=404, detail="MCP server not found")
+    row: Final = LiteLLM_MCPServerTable.model_validate(stored.model_dump())
+    await require_eligible_remote_server(row, protected, status=MCPApprovalStatus.active)
+    if row.url is None:
+        raise HTTPException(status_code=403, detail="MCP server is not eligible")
+    return row.url, TypeAdapter[MCPTransportType](MCPTransportType).validate_python(row.transport)
+
+
 async def get_mcp_servers(prisma_client: PrismaClient, server_ids: Iterable[str]) -> list[LiteLLM_MCPServerTable]:
     """
     Returns the matching mcp servers from the db with the server_ids

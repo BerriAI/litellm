@@ -231,6 +231,30 @@ def test_delegated_mcp_create_rejects_forbidden_fields_and_unapproved_destinatio
     assert response.status_code == (403 if "url" in field else 422), response.text
 
 
+@pytest.mark.parametrize(
+    ("role", "payload", "expected_status"),
+    (
+        (LitellmUserRoles.MCP_AUDITOR, {}, 403),
+        (LitellmUserRoles.MCP_OPERATOR, {"url": "https://other.example/mcp"}, 422),
+        (LitellmUserRoles.MCP_OPERATOR, {}, 503),
+    ),
+)
+def test_mcp_diagnostics_refuses_unapproved_requests_before_contacting_upstream(
+    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, payload: dict[str, str], expected_status: int
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_mcp_management_rbac": True})
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    client = create_mcp_router_test_client()
+    client.app.dependency_overrides[mgmt_endpoints.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=role, user_id="review-user"
+    ).with_verified_mcp_management_session(role)
+    result = client.post("/v1/mcp/server/registered-server/diagnostics", json=payload)
+
+    assert result.status_code == expected_status, result.text
+
+
 def test_mcp_audit_scopes_before_pagination_and_redacts_old_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     from prisma.models import LiteLLM_AuditLog
 

@@ -227,6 +227,7 @@ if MCP_AVAILABLE:
         delete_user_oauth_credential_if_grant_matches,
         get_all_mcp_servers,
         get_draft_mcp_server,
+        get_mcp_diagnostics_target,
         get_mcp_management_rows,
         get_mcp_server,
         get_mcp_servers,
@@ -267,6 +268,12 @@ if MCP_AVAILABLE:
         MCPAuditPrincipal,
         get_mcp_audit_event,
         list_mcp_audit_events,
+    )
+    from litellm.proxy.mcp_server.management_diagnostics import (
+        MCPDiagnosticsRequest,
+        MCPDiagnosticsResult,
+        reserve_mcp_diagnostics,
+        run_mcp_diagnostics,
     )
     from litellm.proxy.mcp_server.management_registry import (
         delegated_create,
@@ -1846,6 +1853,28 @@ if MCP_AVAILABLE:
             {"server_id": server_id, "status": _mcp_health_status_for_response(status, include_reachability)}
             for server_id, status in server_status_map.items()
         ]
+
+    @router.post("/server/{server_id}/diagnostics", description="Check a registered MCP server's connectivity")
+    async def diagnose_mcp_server(
+        server_id: str,
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+        payload: MCPDiagnosticsRequest | None = None,
+    ) -> MCPDiagnosticsResult:
+        if not mcp_management_rbac_enabled():
+            raise HTTPException(status_code=404, detail="MCP diagnostics is not enabled")
+        if _management_permissions(user_api_key_dict, MCPManagementPermission.DIAGNOSTICS_RUN) is None:
+            raise HTTPException(status_code=403, detail="MCP management access denied")
+        caller: Final = user_api_key_dict.user_id
+        if not caller:
+            raise HTTPException(status_code=403, detail="MCP management access denied")
+        protected: Final = _protected_mcp_identifiers()
+        if normalize_server_name(server_id).lower() in protected:
+            raise HTTPException(status_code=403, detail="MCP server identifier is protected")
+        await reserve_mcp_diagnostics(caller, server_id)
+        url, transport = await get_mcp_diagnostics_target(
+            get_prisma_client_or_throw("Database not connected"), server_id, protected
+        )
+        return await run_mcp_diagnostics(server_id, url, transport, bool(payload and payload.include_catalog_count))
 
     @router.post(
         "/server/register",
