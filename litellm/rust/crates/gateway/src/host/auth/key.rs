@@ -48,7 +48,7 @@ pub struct Key {
     /// `key_budgets` declines.
     pub(super) budget: Option<&'static str>,
     /// The first of the key's own budget columns the row holds, which `BudgetCheck` enforces and
-    /// `key_budgets` declines while the budget reservation is on.
+    /// `key_budgets` declines while that check is not registered.
     pub(super) checked_budget: Option<&'static str>,
     /// The row maps model names, which `normalize_model` declines.
     pub(super) aliased: bool,

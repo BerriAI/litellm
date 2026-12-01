@@ -6,7 +6,7 @@
 //! The caller keys are what the call is charged to: the key, its owner's id, email, spend and
 //! budget, the team's id, alias, spend and budget, the organization and project ids and aliases,
 //! and the end user. Every input that would change a key from the value set here is one admit
-//! sends to Python: a key in a project, a budget Python reserves against, any `x-litellm-*` header
+//! sends to Python: a key in a project, any `x-litellm-*` header
 //! but the call id, body `metadata` beyond `user_id`, an MCP server that forwards headers, and any
 //! `litellm_settings` or `general_settings` key the config types do not name
 //! (`request_correlation_in_logs`, cold storage, `extra_spend_tag_headers`, guardrails, prompt

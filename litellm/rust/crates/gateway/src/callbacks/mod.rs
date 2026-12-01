@@ -7,6 +7,7 @@
 //! to builds the payload once from the record, for every such callback on it ([`payloads`]).
 
 pub mod budget_check;
+pub mod budget_reservation;
 pub(crate) mod budgets;
 mod fields;
 pub mod flushing;
@@ -248,15 +249,27 @@ pub struct Call {
     states: Vec<Option<RequestState>>,
 }
 
+/// `bind_budget_reservation_to_callbacks`: once the pre-call hooks pass, the call goes to its
+/// provider, so a reservation one of them took is settled by the success or failure hooks.
+fn bind_budget_reservation(entries: &mut CallState) {
+    if let Some(shared) = &entries.budget_reservation {
+        shared.bind_to_callbacks();
+    }
+}
+
 /// The exception Python raises for `abort`: its `ProxyRateLimitError` for a limiter's refusal,
 /// with the headers in the order the limiter lists them, its budget error for an over-budget
-/// caller, and the abort's own status and words for any other.
+/// caller, its auth error for a reservation it could not take, and the abort's own status and
+/// words for any other.
 fn refusal(abort: Abort) -> Refusal {
     if let Some(limited) = parallel_request_limiter::rate_limited(&abort) {
         return limited.into();
     }
     if let Some(over_budget) = budget_check::refusal(&abort) {
         return over_budget;
+    }
+    if let Some(unavailable) = budget_reservation::refusal(&abort) {
+        return unavailable;
     }
     Refusal {
         headers: abort.headers.into_iter().collect(),
@@ -377,7 +390,10 @@ impl CallHooks for Call {
             .or(unheld)
             .unwrap_or_default();
         if ran.is_ok() {
-            record::write(|entries| entries.api_call_start = Some(std::time::SystemTime::now()));
+            record::write(|entries| {
+                entries.api_call_start = Some(std::time::SystemTime::now());
+                bind_budget_reservation(entries);
+            });
         }
         ran.map(|()| body)
     }
