@@ -332,6 +332,8 @@ pub struct LiteLlmSettings {
     pub route_all_chat_openai_to_responses: Option<bool>,
     #[serde_as(as = "LaxBool")]
     pub gemini_live_defer_setup: Option<bool>,
+    #[serde_as(as = "LaxBool")]
+    pub return_response_headers: Option<bool>,
     pub anthropic_prompt_caching_ttl: Option<String>,
     pub model_cost_map_url: Option<SecretValue>,
     pub blog_posts_url: Option<SecretValue>,
