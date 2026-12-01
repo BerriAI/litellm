@@ -6,7 +6,7 @@ GET /guardrails/usage/overview, /guardrails/usage/detail/:id, /guardrails/usage/
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
-from itertools import groupby
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, overload
 
@@ -47,6 +47,7 @@ _EMPTY_UNITS: Final[Mapping[str, int]] = MappingProxyType({})
 _ACTION_SEVERITY: Final[Mapping[str, int]] = MappingProxyType({"not_run": 0, "passed": 1, "flagged": 2, "blocked": 3})
 
 _T = TypeVar("_T")
+_GroupRowT = TypeVar("_GroupRowT")
 _MetricsRowT = TypeVar("_MetricsRowT", bound="_DailyMetricsRow")
 
 _USAGE_MAX_RANGE_DAYS: Final = 366
@@ -201,12 +202,18 @@ def _sum_tracked_cost(rows: "Iterable[prisma_models.LiteLLM_DailyGuardrailUsageU
 
 
 def _by(
-    rows: "Sequence[prisma_models.LiteLLM_DailyGuardrailUsageUnits]",
-    key_of: "Callable[[prisma_models.LiteLLM_DailyGuardrailUsageUnits], str]",
-    reduce: "Callable[[Iterable[prisma_models.LiteLLM_DailyGuardrailUsageUnits]], _T]",
+    rows: Sequence[_GroupRowT],
+    key_of: Callable[[_GroupRowT], str],
+    reduce: Callable[[Iterable[_GroupRowT]], _T],
 ) -> Mapping[str, _T]:
     ordered: Final = sorted(rows, key=key_of)
     return MappingProxyType({key: reduce(group) for key, group in groupby(ordered, key=key_of)})
+
+
+def _average_guardrail_latency(rows: "Iterable[prisma_models.LiteLLM_DailyGuardrailMetrics]") -> float | None:
+    daily: Final = tuple(rows)
+    samples: Final = sum(row.latency_samples for row in daily)
+    return sum(row.latency_total_ms for row in daily) / samples if samples else None
 
 
 def _first_match(lookup_keys: Sequence[str], mapping: Mapping[str, _T], default: _T) -> _T:
@@ -459,6 +466,7 @@ def _guardrail_overview_rows(
     units_agg: Mapping[str, Mapping[str, int]],
     cost_agg: Mapping[str, float | None],
     untracked_agg: Mapping[str, Mapping[str, int]],
+    daily_by_guardrail: "Mapping[str, tuple[prisma_models.LiteLLM_DailyGuardrailMetrics, ...]]",
 ) -> list[UsageOverviewRow]:
     rows: Final[list[UsageOverviewRow]] = []
     covered_keys: Final[set[str]] = set()
@@ -493,7 +501,9 @@ def _guardrail_overview_rows(
                 requestsEvaluated=req,
                 failRate=round(fail_rate, 1),
                 avgScore=None,
-                avgLatency=None,
+                avgLatency=_average_guardrail_latency(
+                    chain.from_iterable(daily_by_guardrail.get(key, ()) for key in dict.fromkeys(lookup_keys))
+                ),
                 status=_status_from_fail_rate(fail_rate),
                 trend=trend,
                 usageUnits=_first_match(lookup_keys, units_agg, _EMPTY_UNITS),
@@ -518,7 +528,7 @@ def _guardrail_overview_rows(
                 requestsEvaluated=req,
                 failRate=round(fail_rate, 1),
                 avgScore=None,
-                avgLatency=None,
+                avgLatency=_average_guardrail_latency(daily_by_guardrail.get(agg_key, ())),
                 status=_status_from_fail_rate(fail_rate),
                 trend=trend,
                 usageUnits=units_agg.get(agg_key, _EMPTY_UNITS),
@@ -617,7 +627,10 @@ async def guardrails_usage_overview(
         total_requests: Final = sum(a["requests"] for a in agg.values())
         total_blocked: Final = sum(a["blocked"] for a in agg.values())
         pass_rate: Final = (100.0 * (total_requests - total_blocked) / total_requests) if total_requests else 100.0
-        rows: Final = _guardrail_overview_rows(guardrails, agg, prev_agg, units_agg, cost_agg, untracked_agg)
+        daily_by_guardrail: Final = _by(metrics, lambda m: m.guardrail_id, tuple)
+        rows: Final = _guardrail_overview_rows(
+            guardrails, agg, prev_agg, units_agg, cost_agg, untracked_agg, daily_by_guardrail
+        )
         return UsageOverviewResponse(
             rows=rows,
             chart=chart,
@@ -731,7 +744,7 @@ async def guardrails_usage_detail(
         requestsEvaluated=requests,
         failRate=round(fail_rate, 1),
         avgScore=None,
-        avgLatency=None,
+        avgLatency=_average_guardrail_latency(metrics),
         status=_status_from_fail_rate(fail_rate),
         trend=trend,
         description=guardrail_info.get("description"),

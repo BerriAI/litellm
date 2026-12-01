@@ -182,7 +182,7 @@
   },
   "src/app/(dashboard)/guardrails-monitor/_components/GuardrailsOverview.tsx": {
     "no-nested-ternary": {
-      "count": 5
+      "count": 2
     }
   },
   "src/app/(dashboard)/guardrails/_components/GuardrailTestPlayground.tsx": {

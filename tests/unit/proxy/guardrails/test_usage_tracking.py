@@ -201,6 +201,8 @@ async def test_persistent_upsert_failure_stops_after_three_retries():
             "passed_count": 1,
             "blocked_count": 0,
             "flagged_count": 0,
+            "latency_total_ms": 0.0,
+            "latency_samples": 0,
         }
     }
 

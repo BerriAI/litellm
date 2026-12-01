@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from datetime import datetime, timezone
 from functools import partial
 from itertools import groupby
+from sys import float_info
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypeVar
 
@@ -90,13 +91,13 @@ class PendingRollups:
 
     def __init__(self) -> None:
         self.lock: Final = asyncio.Lock()
-        self.metrics: Mapping[_MetricsKey, Mapping[str, int]] = MappingProxyType({})
+        self.metrics: Mapping[_MetricsKey, Mapping[str, int | float]] = MappingProxyType({})
         self.units: Mapping[UsageUnitKey, UsageUnitIncrement] = MappingProxyType({})
 
 
 _PENDING_ROLLUPS: Final = PendingRollups()
 
-_NO_COUNTERS: Final[Mapping[str, int]] = MappingProxyType({})
+_NO_COUNTERS: Final[Mapping[str, int | float]] = MappingProxyType({})
 _NO_INCREMENT: Final = UsageUnitIncrement(units=0, cost=0.0, untracked_units=0)
 
 
@@ -125,14 +126,15 @@ def _merged_unit_rows(
 
 
 def _merged_metric_rows(
-    base: Mapping[_MetricsKey, Mapping[str, int]], extra: Mapping[_MetricsKey, Mapping[str, int]]
-) -> Mapping[_MetricsKey, Mapping[str, int]]:
-    def merged_counters(key: _MetricsKey) -> Mapping[str, int]:
+    base: Mapping[_MetricsKey, Mapping[str, int | float]],
+    extra: Mapping[_MetricsKey, Mapping[str, int | float]],
+) -> Mapping[_MetricsKey, Mapping[str, int | float]]:
+    def merged_counters(key: _MetricsKey) -> Mapping[str, int | float]:
         base_counters: Final = base.get(key, _NO_COUNTERS)
         extra_counters: Final = extra.get(key, _NO_COUNTERS)
         return MappingProxyType(
             {
-                counter: int(base_counters.get(counter, 0)) + int(extra_counters.get(counter, 0))
+                counter: base_counters.get(counter, 0) + extra_counters.get(counter, 0)
                 for counter in _merged_keys(base_counters, extra_counters)
             }
         )
@@ -336,7 +338,7 @@ async def upsert_usage_unit_row(
     await table.upsert(where=where, data=data)
 
 
-async def _upsert_metrics_row(prisma_client: PrismaClient, key: _MetricsKey, agg: Mapping[str, int]) -> None:
+async def _upsert_metrics_row(prisma_client: PrismaClient, key: _MetricsKey, agg: Mapping[str, int | float]) -> None:
     n: Final = int(agg["requests_evaluated"])
     await DailyGuardrailMetricsRepository(prisma_client).table.upsert(
         where={"guardrail_id_date": {"guardrail_id": key.guardrail_id, "date": key.date}},
@@ -348,12 +350,16 @@ async def _upsert_metrics_row(prisma_client: PrismaClient, key: _MetricsKey, agg
                 "passed_count": int(agg["passed_count"]),
                 "blocked_count": int(agg["blocked_count"]),
                 "flagged_count": int(agg["flagged_count"]),
+                "latency_total_ms": float(agg["latency_total_ms"]),
+                "latency_samples": int(agg["latency_samples"]),
             },
             "update": {
                 "requests_evaluated": {"increment": n},
                 "passed_count": {"increment": int(agg["passed_count"])},
                 "blocked_count": {"increment": int(agg["blocked_count"])},
                 "flagged_count": {"increment": int(agg["flagged_count"])},
+                "latency_total_ms": {"increment": float(agg["latency_total_ms"])},
+                "latency_samples": {"increment": int(agg["latency_samples"])},
             },
         },
     )
@@ -390,13 +396,14 @@ async def _record_guardrail_usage(
     sleep: Callable[[float], Awaitable[None]],
     pending: PendingRollups,
 ) -> None:
-    # Aggregate daily metrics by (guardrail_id, date). Latency/score metrics dropped.
-    daily_guardrail: Final[dict[_MetricsKey, dict[str, int]]] = defaultdict(
+    daily_guardrail: Final[dict[_MetricsKey, dict[str, int | float]]] = defaultdict(
         lambda: {
             "requests_evaluated": 0,
             "passed_count": 0,
             "blocked_count": 0,
             "flagged_count": 0,
+            "latency_total_ms": 0.0,
+            "latency_samples": 0,
         }
     )
     index_rows_by_key: Final[dict[tuple[str, str], dict[str, object]]] = {}
@@ -432,6 +439,14 @@ async def _record_guardrail_usage(
                     daily_guardrail[key]["blocked_count"] += 1
                 else:
                     daily_guardrail[key]["flagged_count"] += 1
+                duration = entry.get("duration")
+                if (
+                    isinstance(duration, (int, float))
+                    and not isinstance(duration, bool)
+                    and 0 <= duration <= float_info.max / 1000
+                ):
+                    daily_guardrail[key]["latency_total_ms"] += duration * 1000.0
+                    daily_guardrail[key]["latency_samples"] += 1
             policy_id = entry.get("policy_id")
             prior = index_rows_by_key.get((request_id, guardrail_id))
             if prior is None or (prior["policy_id"] is None and policy_id is not None):
@@ -449,7 +464,6 @@ async def _record_guardrail_usage(
         pending.metrics = MappingProxyType({})
         pending.units = MappingProxyType({})
 
-    # Upsert daily guardrail metrics (counts only; latency/score dropped)
     evaluated_metrics: Final = MappingProxyType(
         {key: agg for key, agg in daily_guardrail.items() if int(agg["requests_evaluated"]) > 0}
     )

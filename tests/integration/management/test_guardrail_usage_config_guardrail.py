@@ -124,6 +124,40 @@ def _allows(request: Request) -> Reply:
     return Reply(body=json.dumps({"action": "NONE"}).encode())
 
 
+def test_usage_overview_and_detail_report_measured_guardrail_latency(gateway: Gateway, tmp_path: Path) -> None:
+    name: Final = f"measured-latency-{uuid.uuid4().hex}"
+    today: Final = datetime.now(timezone.utc).date()
+    window: Final = {
+        "start_date": (today - timedelta(days=1)).isoformat(),
+        "end_date": (today + timedelta(days=1)).isoformat(),
+    }
+    with wire_server(_allows) as vendor, scratch_database("guardrail_latency") as database_url:
+        config: Final = _config_file(tmp_path / "measured", _generic_api(name, vendor.url))
+        with owned_proxy(gateway, config.parent, {"DATABASE_URL": database_url}, config=config) as candidate:
+            guardrail_id: Final = string_value(listed_guardrail(candidate, name)["guardrail_id"])
+            with candidate.scenario() as scenario:
+                model: Final = scenario.model()
+                candidate.chat(model, text="Check this message")
+                candidate.chat(model, text="Check another message")
+                detail_path: Final = f"/guardrails/usage/detail/{guardrail_id}"
+                detail: Final = eventually(
+                    lambda: candidate.get(detail_path, window),
+                    lambda body: body["requestsEvaluated"] == 2,
+                    seconds=70,
+                )
+                logs: Final = candidate.get("/guardrails/usage/logs", {"guardrail_id": name})["logs"]
+                assert isinstance(logs, list) and len(logs) == 2, logs
+                logged_latencies: Final = tuple(object_value(log)["latency_ms"] for log in logs)
+                assert all(isinstance(value, (int, float)) for value in logged_latencies), logs
+                expected: Final = sum(value for value in logged_latencies if isinstance(value, (int, float))) / 2
+                rows: Final = candidate.get("/guardrails/usage/overview", window)["rows"]
+                assert isinstance(rows, list), rows
+                overview: Final = next(object_value(row) for row in rows if object_value(row)["id"] == guardrail_id)
+                assert overview["avgLatency"] == pytest.approx(expected, abs=0.5), overview
+                assert detail["avgLatency"] == overview["avgLatency"], detail
+                assert candidate.get(detail_path, WINDOW)["avgLatency"] is None
+
+
 def _rows_with_runs(
     gateway: Gateway, window: dict[str, str], ids: tuple[str, ...]
 ) -> list[tuple[JsonValue, JsonValue]]:
