@@ -427,6 +427,21 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
             F::NotFound => AdminError::not_found(),
             F::Forbidden => AdminError::forbidden(),
             F::VersionConflict => AdminError::version_conflict(),
+            F::LicenseLimit {
+                counter,
+                value,
+                limit,
+            } => AdminError::new(
+                StatusCode::FORBIDDEN,
+                "license_limit",
+                "the license limit is reached",
+            )
+            .with_details(json!({"counter": counter, "value": value, "limit": limit})),
+            F::Conflict => AdminError::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                "the change conflicts with an existing resource",
+            ),
             F::PreconditionRequired => AdminError::new(
                 StatusCode::PRECONDITION_REQUIRED,
                 "precondition_required",

@@ -14,9 +14,9 @@ use litellm_domain::ids::{ServiceAccountId, TagId, UserId};
 use litellm_domain::license::limits::LimitPoint;
 use litellm_ports::clock::IdGen;
 use litellm_ports::tenancy::{
-    Actor, BulkFailure, BulkNewUser, BulkUserUpdate, CascadeEffects, NewUser, ServiceAccountPatch,
-    ServiceAccountRow, ServiceAccountTagRepo, TagCleanup, TagRow, TenancyError, TenancyRepo,
-    UserAdminRepo, UserFilter, UserPatch, UserRow,
+    Actor, BulkFailure, BulkNewUser, BulkUserUpdate, CascadeEffects, NewServiceAccount, NewTag,
+    NewUser, ServiceAccountPatch, ServiceAccountRow, ServiceAccountTagRepo, TagCleanup, TagRow,
+    TenancyError, TenancyRepo, UserAdminRepo, UserFilter, UserPatch, UserRow,
 };
 
 use super::tenancy::{
@@ -90,6 +90,34 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Creates a user (platform administrators only; a platform role must fit the ceiling).
+    pub async fn create_user(&self, actor: &Actor, user: NewUser) -> Result<UserId, TenancyError> {
+        self.tenancy.create_user(actor, user).await
+    }
+
+    /// Disables a user by the cascade matrix (its keys are blocked, its sessions end).
+    pub async fn block_user(
+        &self,
+        actor: &Actor,
+        id: UserId,
+    ) -> Result<CascadeEffects, TenancyError> {
+        self.tenancy.disable_user(actor, id).await
+    }
+
+    /// Creates a ServiceAccount in a team, with a role no higher than the creator's.
+    pub async fn create_service_account(
+        &self,
+        actor: &Actor,
+        account: NewServiceAccount,
+    ) -> Result<ServiceAccountId, TenancyError> {
+        self.tenancy.create_service_account(actor, account).await
+    }
+
+    /// Creates a tag in an organization.
+    pub async fn create_tag(&self, actor: &Actor, tag: NewTag) -> Result<TagId, TenancyError> {
+        self.tenancy.create_tag(actor, tag).await
     }
 
     /// Changes a user at `expected_version`.
@@ -378,6 +406,10 @@ flows! {
     UserFlows for UserAdmin<R, U, S, G>,
     impl [R: TenancyRepo + 'static, U: UserAdminRepo + 'static, S: ServiceAccountTagRepo + 'static, G: IdGen + 'static]
     where [] {
+        fn create_user(&self, actor: &Actor, user: NewUser) -> Result<UserId, TenancyError>;
+        fn block_user(&self, actor: &Actor, id: UserId) -> Result<CascadeEffects, TenancyError>;
+        fn create_service_account(&self, actor: &Actor, account: NewServiceAccount) -> Result<ServiceAccountId, TenancyError>;
+        fn create_tag(&self, actor: &Actor, tag: NewTag) -> Result<TagId, TenancyError>;
         fn get_user(&self, actor: &Actor, id: UserId) -> Result<UserRow, TenancyError>;
         fn list_users(&self, actor: &Actor, filter: UserFilter, after: Option<UserId>, limit: u32) -> Result<Vec<UserRow>, TenancyError>;
         fn update_user(&self, actor: &Actor, id: UserId, expected_version: u64, patch: UserPatch) -> Result<u64, TenancyError>;
