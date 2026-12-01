@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
-          fetch-depth: 5
+          fetch-depth: 6
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -52,4 +52,4 @@ jobs:
               ps -eo rss,comm --sort=-rss | head -4 | awk '{printf "  TOP %d MB %s\n", $1/1024, $2}'
               sleep 1
             done ) &
-          python litellm/scripts/type_check_gate.py --base HEAD~4
+          python litellm/scripts/type_check_gate.py --base HEAD~5

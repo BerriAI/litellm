@@ -95,7 +95,31 @@ PRISMA_SCHEMA = REPO_ROOT / "litellm" / "proxy" / "schema.prisma"
 # caller-set value while preserving the caller's other NODE_OPTIONS flags.
 NODE_HEAP_OPTION = "--max-old-space-size=8192"
 
-BASEDPYRIGHT_THREADS: Final = min(os.cpu_count() or 1, 4)
+# Each basedpyright worker holds about 4-5 GB on this repo, and the main process
+# as much again. Four workers need about 19 GB, which is all the RAM and swap of
+# a 16 GB GitHub runner: the kernel OOM killer then takes the runner down
+# ("The runner has received a shutdown signal", exit 143). Two workers leave
+# about 4 GB free there and finish sooner than four that swap.
+BASEDPYRIGHT_MAX_THREADS: Final = 4
+BYTES_PER_BASEDPYRIGHT_THREAD: Final = 6 * 1024**3
+
+
+def physical_memory_bytes() -> int | None:
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+def basedpyright_threads(cpus: int | None, memory_bytes: int | None) -> int:
+    """Worker count that fits both the CPUs and the machine's physical memory."""
+    by_cpu: Final = min(cpus or 1, BASEDPYRIGHT_MAX_THREADS)
+    if memory_bytes is None:
+        return by_cpu
+    return max(1, min(by_cpu, memory_bytes // BYTES_PER_BASEDPYRIGHT_THREAD))
+
+
+BASEDPYRIGHT_THREADS: Final = basedpyright_threads(os.cpu_count(), physical_memory_bytes())
 
 # Bucket for a basedpyright diagnostic with no `rule`. Counted so it's gated.
 UNCODED = "<uncoded>"
