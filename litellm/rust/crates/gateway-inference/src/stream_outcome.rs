@@ -83,7 +83,7 @@ fn lost_connection() -> AttemptError {
 pub(crate) fn broke(error: &litellm_host_http::Error<InferenceError>) -> AttemptError {
     match error {
         litellm_host_http::Error::Call(route) => {
-            routing::route_failure(route, lost_connection).unwrap_or_else(lost_connection)
+            routing::route_failure(route, lost_connection()).unwrap_or_else(lost_connection)
         }
         litellm_host_http::Error::Protocol => lost_connection(),
     }
