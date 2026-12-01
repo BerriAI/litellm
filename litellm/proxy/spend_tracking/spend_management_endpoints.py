@@ -20,6 +20,7 @@ from typing import (
     TypeVar,
     cast,  # noqa: TID251  # custom-logger and cold-storage payloads are untyped JSON
 )
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -54,6 +55,7 @@ from litellm.proxy.auth.authorization_dependencies import (
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.openai_error_payload import error_status_code, openai_error_param, openai_error_type
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.spend_tracking.client_usage_aggregation import UsageClient, read_client_usage_groups
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_tracked, drop_committed_spend
 from litellm.proxy.spend_tracking.session_page import (
     AGENT_CALL_TYPE_SQL,
@@ -2710,6 +2712,8 @@ async def ui_view_spend_logs(
         default=False,
         description="Paginate over sessions instead of raw logs: one representative row per session, total counts sessions",
     ),
+    client_usage: Annotated[UsageClient | None, fastapi.Query(include_in_schema=False)] = None,
+    client_usage_timezone: Annotated[str, fastapi.Query(include_in_schema=False)] = "UTC",
     session_cursor: str | None = fastapi.Query(
         default=None,
         description=(
@@ -2752,6 +2756,13 @@ async def ui_view_spend_logs(
     from litellm.proxy.auth.auth_utils import get_request_route  # noqa: PLC0415
 
     is_v2: Final = "/spend/logs/v2" in get_request_route(request)
+    if client_usage is not None:
+        if is_v2 or not team_id or any((request_id is not None, group_by_session, search is not None)):
+            raise HTTPException(status_code=400, detail="Client usage requires a team and a date range on the UI route")
+        try:
+            ZoneInfo(client_usage_timezone)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise HTTPException(status_code=400, detail="Invalid client usage time zone") from error
 
     # Validate sort_by and sort_order
     valid_sort_fields: Final = {
@@ -2818,7 +2829,11 @@ async def ui_view_spend_logs(
                     param=None,
                     code=status.HTTP_400_BAD_REQUEST,
                 )
-            formats: Final = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d"] if is_v2 else ["%Y-%m-%d %H:%M:%S"]
+            formats: Final = (
+                "%Y-%m-%d %H:%M:%S",
+                *(("%Y-%m-%d",) if is_v2 else ()),
+                *(("%Y-%m-%d %H:%M:%S.%f",) if client_usage is not None else ()),
+            )
 
             def parse_date(date_str: str) -> datetime:
                 date_str = date_str.strip()
@@ -3089,6 +3104,11 @@ async def ui_view_spend_logs(
             sql_conditions.append(f"metadata->>'used_client_oauth_token' = ${p}")
             sql_params.append(json.dumps(used_client_oauth_token))
             p += 1
+
+        if client_usage is not None:
+            return await read_client_usage_groups(
+                prisma_client, sql_conditions, sql_params, client=client_usage, timezone_name=client_usage_timezone
+            )
 
         if (
             group_by_session is True

@@ -8889,6 +8889,70 @@ def _admin_auth() -> UserAPIKeyAuth:
     return UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user")
 
 
+@pytest.mark.parametrize("team_role", ["admin", "user"])
+def test_client_usage_uses_the_same_team_permissions_as_spend_logs(client, monkeypatch, team_role):
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_teamtable.find_unique = AsyncMock(
+        return_value=LiteLLM_TeamTable(team_id="team-1", members_with_roles=[Member(user_id="caller", role=team_role)])
+    )
+    group = {
+        "date": "2026-11-22",
+        "model": "test-model",
+        "model_group": "test-group",
+        "provider": "test-provider",
+        "spend": 250.25,
+        "guardrail_spend": 0.0,
+        "total_tokens": 100100,
+        "prompt_tokens": 80080,
+        "completion_tokens": 20020,
+        "api_requests": 1001,
+        "successful_requests": 1001,
+        "failed_requests": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "cache_available": False,
+        "total_response_time_ms": 0,
+        "timed_requests": 0,
+    }
+    query = AsyncMock(side_effect=[[], [group]])
+    statement_timeout_reads(prisma_client, query)
+    monkeypatch.setattr(ps, "prisma_client", prisma_client)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="caller"),
+    )
+
+    response = client.get(
+        "/spend/logs/ui",
+        params={
+            "team_id": "team-1",
+            "user_id": "member-1",
+            "client_usage": "claude-code",
+            "start_date": "2026-11-22 00:00:00.000",
+            "end_date": "2026-11-28 23:59:59.999",
+        },
+    )
+
+    if team_role == "user":
+        assert response.status_code == 403, response.text
+        query.assert_not_awaited()
+        return
+    assert response.status_code == 200, response.text
+    assert response.json() == [group]
+    sql, start, end, team_id, user_id, *client_params = query.await_args.args
+    assert '"startTime" >= ($1::timestamptz' in sql and '"startTime" <= ($2::timestamptz' in sql
+    assert 'team_id = $3 AND "user" = $4' in sql
+    assert "GROUP BY date, model" in sql
+    assert (start.isoformat(), end.isoformat(), team_id, user_id, client_params[-1]) == (
+        "2026-11-22T00:00:00+00:00",
+        "2026-11-28T23:59:59.999000+00:00",
+        "team-1",
+        "member-1",
+        "claude-code",
+    )
+
+
 def test_capture_rate_is_admin_only(client, monkeypatch):
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
     app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(

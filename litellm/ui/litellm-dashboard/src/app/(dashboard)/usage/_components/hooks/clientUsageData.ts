@@ -174,15 +174,16 @@ const metricsFor = (rows: readonly ClientLog[]): SpendMetrics => ({
   total_response_time_ms: sum(rows, (row) => (statusOf(row) === "success" ? row.request_duration_ms ?? 0 : 0)),
   timed_requests: rows.filter((row) => statusOf(row) === "success" && row.request_duration_ms != null).length,
 });
-const breakdownFor = (
-  rows: readonly ClientLog[],
-  dimension: (row: ClientLog) => string,
+const breakdownFor = <Row>(
+  rows: readonly Row[],
+  dimension: (row: Row) => string,
+  summarize: (rows: readonly Row[]) => SpendMetrics,
 ): Record<string, MetricWithMetadata> =>
   Object.fromEntries(
     [...new Set(rows.map(dimension))].map((name) => [
       name,
       {
-        metrics: metricsFor(rows.filter((row) => dimension(row) === name)),
+        metrics: summarize(rows.filter((row) => dimension(row) === name)),
         metadata: {},
         api_key_breakdown: {},
       },
@@ -199,9 +200,13 @@ const dailyData = (rows: readonly ClientLog[]): DailyData[] =>
       date,
       metrics: metricsFor(day),
       breakdown: {
-        models: breakdownFor(day, modelName),
-        model_groups: breakdownFor(day, (row) => row.model_group || modelName(row)),
-        providers: breakdownFor(day, (row) => row.custom_llm_provider || i18n.t("usage.clientUsage.unknownProvider")),
+        models: breakdownFor(day, modelName, metricsFor),
+        model_groups: breakdownFor(day, (row) => row.model_group || modelName(row), metricsFor),
+        providers: breakdownFor(
+          day,
+          (row) => row.custom_llm_provider || i18n.t("usage.clientUsage.unknownProvider"),
+          metricsFor,
+        ),
         api_keys: {},
         mcp_servers: {},
         entities: {},
@@ -209,6 +214,84 @@ const dailyData = (rows: readonly ClientLog[]): DailyData[] =>
       },
     };
   });
+
+const groupedMetricFields = {
+  spend: z.number().finite(),
+  guardrail_spend: z.number().finite(),
+  total_tokens: count,
+  prompt_tokens: count,
+  completion_tokens: count,
+  api_requests: count,
+  successful_requests: count,
+  failed_requests: count,
+  cache_read_input_tokens: count,
+  cache_creation_input_tokens: count,
+  total_response_time_ms: count,
+  timed_requests: count,
+};
+const groupedUsage = z.array(
+  z.object({
+    date: z.string(),
+    model: z.string(),
+    model_group: z.string(),
+    provider: z.string(),
+    cache_available: z.boolean(),
+    ...groupedMetricFields,
+  }),
+);
+type UsageGroup = z.infer<typeof groupedUsage>[number];
+
+const groupedMetrics = (rows: readonly UsageGroup[]): SpendMetrics =>
+  rows.reduce(
+    (metrics, row) => ({
+      ...metrics,
+      spend: metrics.spend + row.spend,
+      guardrail_spend: (metrics.guardrail_spend ?? 0) + row.guardrail_spend,
+      total_tokens: metrics.total_tokens + row.total_tokens,
+      prompt_tokens: metrics.prompt_tokens + row.prompt_tokens,
+      completion_tokens: metrics.completion_tokens + row.completion_tokens,
+      api_requests: metrics.api_requests + row.api_requests,
+      successful_requests: metrics.successful_requests + row.successful_requests,
+      failed_requests: metrics.failed_requests + row.failed_requests,
+      cache_read_input_tokens: metrics.cache_read_input_tokens + row.cache_read_input_tokens,
+      cache_creation_input_tokens: metrics.cache_creation_input_tokens + row.cache_creation_input_tokens,
+      total_response_time_ms: metrics.total_response_time_ms + row.total_response_time_ms,
+      timed_requests: metrics.timed_requests + row.timed_requests,
+    }),
+    metricsFor([]),
+  );
+
+export function clientUsageFromGroups(response: unknown): ClientUsageResult {
+  const parsed = groupedUsage.safeParse(response);
+  if (!parsed.success) return emptyClientUsage(i18n.t("usage.clientUsage.errors.incompleteData"));
+  const groups = parsed.data;
+  const model = (row: UsageGroup) => row.model || i18n.t("usage.clientUsage.unknownModel");
+  const results = [...new Set(groups.map((row) => row.date))].sort().map((date) => {
+    const day = groups.filter((row) => row.date === date);
+    return {
+      date,
+      metrics: groupedMetrics(day),
+      breakdown: {
+        models: breakdownFor(day, model, groupedMetrics),
+        model_groups: breakdownFor(day, (row) => row.model_group || model(row), groupedMetrics),
+        providers: breakdownFor(
+          day,
+          (row) => row.provider || i18n.t("usage.clientUsage.unknownProvider"),
+          groupedMetrics,
+        ),
+        api_keys: {},
+        mcp_servers: {},
+        entities: {},
+        endpoints: {},
+      },
+    };
+  });
+  return clientUsageResult(
+    results,
+    groupedMetrics(groups),
+    groups.every((row) => row.cache_available),
+  );
+}
 
 export function clientUsageFromLogs(response: unknown, scope: ClientUsageScope): ClientUsageResult {
   if (!scope.userId && !scope.teamId) return emptyClientUsage(i18n.t("usage.clientUsage.errors.selectUserOrTeam"));
@@ -232,10 +315,20 @@ export function clientUsageFromLogs(response: unknown, scope: ClientUsageScope):
       row.startTime <= scope.endTime &&
       identifyUsageClient(row.metadata?.user_agent, row.request_tags) === scope.client,
   );
-  const metrics = metricsFor(rows);
+  return clientUsageResult(
+    dailyData(rows),
+    metricsFor(rows),
+    rows.every((row) => {
+      const cache = cacheTokens(row);
+      return cache.cacheReadTokens !== undefined && cache.cacheCreationTokens !== undefined;
+    }),
+  );
+}
+
+function clientUsageResult(results: DailyData[], metrics: SpendMetrics, cacheAvailable: boolean): ClientUsageResult {
   return {
     data: {
-      results: dailyData(rows),
+      results,
       metadata: {
         ...EMPTY_DAILY_ACTIVITY_METADATA,
         total_spend: metrics.spend,
@@ -252,9 +345,6 @@ export function clientUsageFromLogs(response: unknown, scope: ClientUsageScope):
       },
     },
     error: null,
-    cacheAvailable: rows.every((row) => {
-      const cache = cacheTokens(row);
-      return cache.cacheReadTokens !== undefined && cache.cacheCreationTokens !== undefined;
-    }),
+    cacheAvailable,
   };
 }
