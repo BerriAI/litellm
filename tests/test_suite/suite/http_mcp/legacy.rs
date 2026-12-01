@@ -545,5 +545,16 @@ mod across_instances {
             .revoke(&sid)
             .await;
         assert!(stream_ends(&mut stream).await, "the stream is closed");
+        // The holder forgot the session: a message to it is refused, not handed to a dead service.
+        assert_eq!(
+            post(
+                &nodes.a,
+                &endpoint,
+                "good-a",
+                &initialize_body("2024-11-05")
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
     }
 }
