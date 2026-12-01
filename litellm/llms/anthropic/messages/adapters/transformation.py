@@ -1295,10 +1295,7 @@ class LiteLLMAnthropicMessagesAdapter:
             warn_dropped_reasoning("output_config.effort", normalized, model, drop_reason, drop_params_gated=True)
         if drop_reason is not None:
             return budget_effort
-        normalized_within_budget: Final = reasoning_effort_within_thinking_budget(
-            normalized, budget_effort, strongest_effort
-        )
-        return budget_effort if normalized_within_budget == budget_effort else effort
+        return reasoning_effort_within_thinking_budget(normalized, budget_effort, strongest_effort)
 
     @staticmethod
     def _between_tools_reasoning_effort(anthropic_message_request: Mapping[str, object], output_effort: object) -> str:

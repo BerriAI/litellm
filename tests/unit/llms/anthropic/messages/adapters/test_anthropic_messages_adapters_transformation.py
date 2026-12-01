@@ -15,7 +15,9 @@ import respx
 import litellm
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -28,6 +30,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH
 from litellm.llms.anthropic.messages.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
@@ -41,6 +44,7 @@ from litellm.llms.anthropic.messages.adapters.transformation import (
 from litellm.llms.anthropic.messages.native.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
 )
+from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_RANK
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.anthropic import (
     AnthopicMessagesAssistantMessageParam,
@@ -3563,6 +3567,48 @@ def test_translate_completion_input_params_drops_a_non_numeric_budget_under_drop
         fragment in drop_warnings[0]
         for fragment in (f"thinking.budget_tokens={budget!r}", "gemini-2.5-flash", "(drop_params=True)")
     )
+
+
+def _effort_sent_to_a_model_accepting(
+    levels: Sequence[str], budget_tokens: int, effort: str, monkeypatch: pytest.MonkeyPatch
+) -> str | None:
+    model: Final = "reasoning-chat-model-with-its-own-levels"
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {"litellm_provider": "openai", "mode": "chat", "supports_reasoning": True, "reasoning_effort_levels": [*levels]},
+    )
+    translated: Final = AnthropicAdapter().translate_completion_input_params(
+        {
+            "model": model,
+            "max_tokens": 32000,
+            "messages": [{"role": "user", "content": "Say ok"}],
+            "thinking": {"type": "enabled", "budget_tokens": budget_tokens},
+            "output_config": {"effort": effort},
+        }
+    )
+    assert translated is not None
+    return reasoning_effort_level(translated["reasoning_effort"])
+
+
+def test_translate_completion_input_params_lowers_max_effort_to_the_models_strongest_level_beside_a_big_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: Final = _effort_sent_to_a_model_accepting(
+        ("low", "medium", "high"), DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET, "max", monkeypatch
+    )
+    assert sent == "high"
+
+
+def test_translate_completion_input_params_stays_within_the_budget_when_the_model_accepts_only_stronger_levels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: Final = _effort_sent_to_a_model_accepting(
+        ("none", "max"), DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET, "xhigh", monkeypatch
+    )
+    assert sent is not None
+    assert REASONING_EFFORT_STRENGTH_RANK[sent] <= REASONING_EFFORT_STRENGTH_RANK["xhigh"]
 
 
 def test_translate_openai_content_to_anthropic_reasoning_content_without_thinking_blocks():

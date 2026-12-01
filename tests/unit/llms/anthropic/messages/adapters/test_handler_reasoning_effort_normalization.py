@@ -9,7 +9,7 @@ leaves the adapter, in the shape the target expects.
 import functools
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import httpx
@@ -20,7 +20,9 @@ import litellm
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
 )
 from litellm.llms.anthropic.messages.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
@@ -431,13 +433,14 @@ async def _body_sent_upstream(
     model_info: Mapping[str, object],
     upstream_url: str,
     upstream_body: Mapping[str, object],
+    messages: Sequence[Mapping[str, object]] = MESSAGES,
     **messages_params: object,
 ) -> Mapping[str, object]:
     route: Final = respx_mock.post(url__regex=upstream_url).mock(return_value=httpx.Response(200, json=upstream_body))
     router: Final = Router(
         model_list=[{"model_name": "group", "litellm_params": {**litellm_params}, "model_info": {**model_info}}]
     )
-    await router.aanthropic_messages(model="group", messages=MESSAGES, max_tokens=4096, **messages_params)
+    await router.aanthropic_messages(model="group", messages=messages, max_tokens=4096, **messages_params)
     return json.loads(route.calls.last.request.read())
 
 
@@ -1215,6 +1218,14 @@ _EFFORT_TARGETS: Final = [
     ),
 ]
 
+_MAX_EFFORT_TARGET: Final = pytest.param(
+    {"model": "openai/gpt-6-sol", "api_key": "fake-key"},
+    {},
+    r"https://api\.openai\.com/v1/responses",
+    _RESPONSE,
+    id="openai-responses-bridge-accepting-max",
+)
+
 
 def _reasoning_in(body: Mapping[str, object]) -> object:
     generation_config: Final = body.get("generationConfig")
@@ -1231,7 +1242,11 @@ class TestTheEffortBesideThinkingReachesTheTarget:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("litellm_params, model_info, upstream_url, upstream_body", _EFFORT_TARGETS)
-    @pytest.mark.parametrize("deployment_effort", ["low", "high"])
+    @pytest.mark.parametrize(
+        "deployment_effort, effort",
+        [("low", "low"), ("high", "high"), ({"effort": "high", "summary": "auto"}, "high")],
+        ids=["low", "high", "high-with-a-summary"],
+    )
     async def test_effortless_adaptive_thinking_gets_the_deployment_reasoning_effort(
         self,
         respx_mock: respx.MockRouter,
@@ -1239,7 +1254,8 @@ class TestTheEffortBesideThinkingReachesTheTarget:
         model_info: Mapping[str, object],
         upstream_url: str,
         upstream_body: Mapping[str, object],
-        deployment_effort: str,
+        deployment_effort: object,
+        effort: str,
     ) -> None:
         async def sent(deployment: Mapping[str, object], **messages_params: object) -> object:
             body: Final = await _body_sent_upstream(
@@ -1254,7 +1270,47 @@ class TestTheEffortBesideThinkingReachesTheTarget:
             return _reasoning_in(body)
 
         assert await sent({**litellm_params, "reasoning_effort": deployment_effort}) == await sent(
-            litellm_params, output_config={"effort": deployment_effort}
+            litellm_params, output_config={"effort": effort}
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "uses_chat_route, upstream_url, upstream_body",
+        [
+            (True, r"https://api\.openai\.com/v1/chat/completions", _CHAT_COMPLETION),
+            (False, r"https://api\.openai\.com/v1/responses", _RESPONSE),
+        ],
+        ids=["chat-route", "responses-bridge"],
+    )
+    @pytest.mark.parametrize("deployment_effort", ["low", "high"])
+    async def test_between_tools_after_a_tool_result_gets_the_deployment_reasoning_effort(
+        self,
+        respx_mock: respx.MockRouter,
+        monkeypatch: pytest.MonkeyPatch,
+        uses_chat_route: bool,
+        upstream_url: str,
+        upstream_body: Mapping[str, object],
+        deployment_effort: str,
+    ) -> None:
+        monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", uses_chat_route)
+        deployment: Final = {"model": "openai/gpt-5-mini", "api_key": "fake-key"}
+
+        async def sent(litellm_params: Mapping[str, object], **messages_params: object) -> object:
+            body: Final = await _body_sent_upstream(
+                respx_mock,
+                litellm_params,
+                {},
+                upstream_url,
+                upstream_body,
+                messages=TOOL_RESULT_TURN,
+                tools=[MULTIPLY_TOOL],
+                thinking={"type": "between_tools"},
+                **messages_params,
+            )
+            return _reasoning_in(body)
+
+        assert await sent({**deployment, "reasoning_effort": deployment_effort}) == await sent(
+            deployment, output_config={"effort": deployment_effort}
         )
 
     @pytest.mark.asyncio
@@ -1282,13 +1338,17 @@ class TestTheEffortBesideThinkingReachesTheTarget:
         assert await sent({**litellm_params, "reasoning_effort": "low"}) == await sent(litellm_params)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("litellm_params, model_info, upstream_url, upstream_body", _EFFORT_TARGETS)
+    @pytest.mark.parametrize(
+        "litellm_params, model_info, upstream_url, upstream_body", [*_EFFORT_TARGETS, _MAX_EFFORT_TARGET]
+    )
     @pytest.mark.parametrize(
         "budget_tokens, effort, effort_the_budget_reaches",
         [
-            pytest.param(31999, "xhigh", "xhigh", id="xhigh-within-a-large-budget"),
-            pytest.param(10000, "max", "xhigh", id="max-capped-at-xhigh"),
-            pytest.param(16384, "max", "max", id="max-within-the-max-budget"),
+            pytest.param(
+                DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET, "xhigh", "xhigh", id="xhigh-within-the-xhigh-budget"
+            ),
+            pytest.param(DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET - 1, "max", "xhigh", id="max-capped-at-xhigh"),
+            pytest.param(DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET, "max", "max", id="max-within-the-max-budget"),
             pytest.param(DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET, "high", "medium", id="high-capped-at-medium"),
         ],
     )

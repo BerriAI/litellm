@@ -133,7 +133,7 @@ def strongest_reasoning_effort_within_thinking_budget(thinking: object) -> str |
 
 
 def reasoning_effort_within_thinking_budget(
-    requested: object, budget_effort: str | None, strongest_effort: str | None
+    requested: object, budget_effort: str | None, strongest_effort: str | None = None
 ) -> str | None:
     ceiling: Final = strongest_effort or budget_effort
     ceiling_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(ceiling) if budget_effort and ceiling else None
