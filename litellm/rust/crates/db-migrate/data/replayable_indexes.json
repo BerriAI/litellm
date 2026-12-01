@@ -1,0 +1,52 @@
+[
+  {
+    "migration": "20260415120000_health_check_latest_per_model_index",
+    "checksum": "e5dce697bc2b61744f058f64892ebd7ef4112a46fc82ba42cd6104785e977ccb",
+    "name": "LiteLLM_HealthCheckTable_model_id_model_name_checked_at_idx",
+    "table": "LiteLLM_HealthCheckTable",
+    "definition": "btree (model_id, model_name, checked_at DESC)"
+  },
+  {
+    "migration": "20261003000000_add_managed_file_flat_ids_gin_index",
+    "checksum": "6a7ae2add00763cef3d22eca54ff4de8716e796055e24d75f3a4baf254555581",
+    "name": "LiteLLM_ManagedFileTable_flat_model_file_ids_idx",
+    "table": "LiteLLM_ManagedFileTable",
+    "definition": "gin (flat_model_file_ids)"
+  },
+  {
+    "migration": "20261005230000_lens_trace_findings_indexes",
+    "checksum": "0d8a4bb1f55b830ea44720588cdbde1d4196de7e689cd1e5c857093d5a1bc5e4",
+    "name": "LiteLLM_LensRun_completed_executions_idx",
+    "table": "LiteLLM_LensRun",
+    "definition": "gin ((((data -> 'sample'::text) -> 'executions'::text)) jsonb_path_ops)",
+    "predicate": "((data ->> 'status'::text) = 'completed'::text)"
+  },
+  {
+    "migration": "20261005230100_lens_current_findings_index",
+    "checksum": "5451ade10cbb9a6fb820668cfa72ac90300df52520e64dba4fc8e5dfab5eae05",
+    "name": "LiteLLM_Lens_jobs_idx",
+    "table": "LiteLLM_Lens",
+    "definition": "gin (((data -> 'jobs'::text)) jsonb_path_ops)"
+  },
+  {
+    "migration": "20261008000100_lens_due_at_index",
+    "checksum": "68d45aa95922ddf3047ea0856086df8a6633001e13a180ea5f0832f57673d677",
+    "name": "LiteLLM_Lens_due_at_idx",
+    "table": "LiteLLM_Lens",
+    "definition": "btree (due_at)"
+  },
+  {
+    "migration": "20261016000000_background_interaction_settlement_settled_at_index",
+    "checksum": "7607eff1009a6da6938dca9d89e4221850f36f2efb183713c18a2ea80ff9354a",
+    "name": "idx_background_interaction_settlement_settled_at",
+    "table": "LiteLLM_BackgroundInteractionSettlement",
+    "definition": "btree (settled_at)"
+  },
+  {
+    "migration": "20261021000000_managed_file_created_by_created_at_index",
+    "checksum": "20ce27dab417ac6d59452ae3ee02123d3f5744669de144cee8401d94bd40a4c7",
+    "name": "LiteLLM_ManagedFileTable_created_by_created_at_idx",
+    "table": "LiteLLM_ManagedFileTable",
+    "definition": "btree (created_by, created_at DESC)"
+  }
+]

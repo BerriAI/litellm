@@ -5,7 +5,7 @@ The connection side of the Rust database layer: `Endpoint`, `Pools`, error class
 - Never add a query, a row type or a `.sql` file here. A query needs a repository, so it goes in `crates/repositories`
 - Keep tests inline in their owning module and reuse the database fixture in `test_support`
 
-Database integration tests are ignored by default, but still compile in workspace checks. Run them explicitly against a local database already migrated by Prisma. Missing or invalid database configuration must fail the selected tests:
+Database integration tests are ignored by default, but still compile in workspace checks. Run them explicitly against a local database the migration engine has migrated, for example with `cargo run -p litellm-db-testing --bin migrate`. Missing or invalid database configuration must fail the selected tests:
 
 ```sh
 DATABASE_URL=postgresql://... cargo test -p litellm-db --locked -- --include-ignored
