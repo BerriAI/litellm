@@ -14,7 +14,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final
 
@@ -53,8 +53,11 @@ from models import (
     SpendTagsResponse,
     TagSpend,
     TeamInfoParams,
+    TeamMemberAddBody,
+    TeamMemberEntry,
     UserDeleteBody,
     UserDeleteResponse,
+    UserInfoParams,
     UserNewBody,
     UserNewResponse,
     UserRole,
@@ -71,6 +74,7 @@ __all__ = [
     "CallbackLogPayload",
     "ClientAttributionHeaders",
     "DailyActivityKeyBreakdown",
+    "DailySpendPage",
     "FileObject",
     "ProbeResult",
     "ResponseIdentity",
@@ -238,6 +242,44 @@ class TeamInfoSpendResponse(BaseModel):
 
 class CustomerSpendResponse(BaseModel):
     spend: float | None = None
+
+
+class UserInfoSpend(BaseModel, frozen=True):
+    spend: float | None = None
+
+
+class UserInfoSpendResponse(BaseModel, frozen=True):
+    user_info: UserInfoSpend
+
+
+class UserDailySpendParams(BaseModel, frozen=True):
+    start_date: str
+    end_date: str
+    user_id: str
+    page_size: int = 100
+
+
+class TeamDailySpendParams(BaseModel, frozen=True):
+    start_date: str
+    end_date: str
+    team_ids: str
+    page_size: int = 100
+
+
+class DailySpendMetrics(BaseModel, frozen=True):
+    spend: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    api_requests: int = 0
+    successful_requests: int = 0
+
+
+class DailySpendRow(BaseModel, frozen=True):
+    metrics: DailySpendMetrics
+
+
+class DailySpendPage(BaseModel, frozen=True):
+    results: tuple[DailySpendRow, ...] = ()
 
 
 def _chat_body(
@@ -480,15 +522,64 @@ class SpendClient:
         return outcome.result if isinstance(outcome, Converged) else outcome.last_result
 
     @step("Create an internal user with the role {role}")
-    def create_user(self, *, email: str, role: UserRole, user_id: str) -> str:
+    def create_user(
+        self, *, email: str, role: UserRole, user_id: str, auto_create_key: bool | None = None
+    ) -> str:
         return unwrap(
             self.proxy.transport.post(
                 "/user/new",
                 headers=self.proxy.transport.master,
-                json=UserNewBody(user_email=email, user_role=role, user_id=user_id),
+                json=UserNewBody(user_email=email, user_role=role, user_id=user_id, auto_create_key=auto_create_key),
                 response_type=UserNewResponse,
             )
         ).user_id
+
+    @step("Add the internal user {user_id} to the team {team_id}")
+    def add_team_member(self, team_id: str, user_id: str) -> None:
+        _ = unwrap(
+            self.proxy.transport.post(
+                "/team/member_add",
+                headers=self.proxy.transport.master,
+                json=TeamMemberAddBody(team_id=team_id, member=TeamMemberEntry(role="user", user_id=user_id)),
+                response_type=NoBody,
+            )
+        )
+
+    @step("Read the internal user's spend from /user/info")
+    def user_spend(self, user_id: str) -> float:
+        return (
+            unwrap(
+                self.proxy.transport.get(
+                    "/user/info",
+                    headers=self.proxy.transport.master,
+                    params=UserInfoParams(user_id=user_id),
+                    response_type=UserInfoSpendResponse,
+                )
+            ).user_info.spend
+            or 0.0
+        )
+
+    @step("Read the internal user's daily spend from /user/daily/activity")
+    def user_daily_spend(self, user_id: str, *, start: date, end: date) -> DailySpendPage:
+        return unwrap(
+            self.proxy.transport.get(
+                "/user/daily/activity",
+                headers=self.proxy.transport.master,
+                params=UserDailySpendParams(start_date=start.isoformat(), end_date=end.isoformat(), user_id=user_id),
+                response_type=DailySpendPage,
+            )
+        )
+
+    @step("Read the team's daily spend from /team/daily/activity")
+    def team_daily_spend(self, team_id: str, *, start: date, end: date) -> DailySpendPage:
+        return unwrap(
+            self.proxy.transport.get(
+                "/team/daily/activity",
+                headers=self.proxy.transport.master,
+                params=TeamDailySpendParams(start_date=start.isoformat(), end_date=end.isoformat(), team_ids=team_id),
+                response_type=DailySpendPage,
+            )
+        )
 
     @step("Delete the internal user")
     def delete_user(self, user_id: str) -> None:
