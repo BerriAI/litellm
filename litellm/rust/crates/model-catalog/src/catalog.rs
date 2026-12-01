@@ -550,7 +550,7 @@ fn read_row(fields: &Fields) -> RowRead {
         };
     }
     let aliases = wire.attributes.aliases.clone();
-    let timezone_error = unknown_timezone(&wire);
+    let timezone_error = validate_timezone(&wire).err();
     let problems = Model::try_from(wire)
         .err()
         .unwrap_or_default()
@@ -582,16 +582,24 @@ fn is_section(key: &str) -> bool {
     key == SAMPLE_SPEC || key == FALLBACK_GENERALIZATIONS
 }
 
-fn unknown_timezone(wire: &EntryWire) -> Option<Error> {
-    let zone = wire.off_peak.as_ref()?.weekday_timezone.as_deref()?.trim();
-    (!zone.is_empty() && jiff::tz::TimeZone::get(zone).is_err()).then(|| {
-        Error::from_path(
+fn validate_timezone(wire: &EntryWire) -> Result<(), Error> {
+    let Some(zone) = wire
+        .off_peak
+        .as_ref()
+        .and_then(|off_peak| off_peak.weekday_timezone.as_deref())
+        .map(str::trim)
+    else {
+        return Ok(());
+    };
+    if !zone.is_empty() && jiff::tz::TimeZone::get(zone).is_err() {
+        return Err(Error::from_path(
             "off_peak_pricing.weekday_timezone",
             Repr::UnknownTimezone {
                 zone: zone.to_owned(),
             },
-        )
-    })
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

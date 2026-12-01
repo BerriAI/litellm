@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 
+use litellm_core_utils::get_llm_provider_logic::get_llm_provider;
 use litellm_python_compat::{json, repr::float_repr, truthy::json_truthy};
 use litellm_router_types::{LitellmParams, RoutingGroupSpec, Spelled};
 use serde::Deserialize;
@@ -85,6 +86,23 @@ impl ModelInfo {
     }
 }
 
+/// What a deployment is called as: its provider, and its model as that provider is sent it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServedModel<'a> {
+    pub provider: Option<&'a str>,
+    pub model: &'a str,
+}
+
+pub fn parse_model_name(
+    name: &str,
+    is_provider: impl FnOnce(&str) -> bool,
+) -> (Option<&str>, &str) {
+    match name.split_once('/') {
+        Some((prefix, model)) if is_provider(prefix) => (Some(prefix), model),
+        _ => (None, name),
+    }
+}
+
 /// One configured deployment.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Deployment {
@@ -158,19 +176,25 @@ impl Deployment {
         })
     }
 
-    /// The provider: the one the host resolved when it built the deployment, else
-    /// `custom_llm_provider`, else the `model` prefix before `/`.
+    /// The provider and model `get_llm_provider` splits `litellm_params.model` into. A declared
+    /// `custom_llm_provider` drops only its own prefix, so a model id that holds a `/` (a Bedrock
+    /// ARN, a routed id) stays whole. The provider the host resolved wins over both.
+    pub fn served(&self) -> ServedModel<'_> {
+        let named = get_llm_provider(
+            &self.params.model,
+            self.params.custom_llm_provider.as_deref(),
+        );
+        ServedModel {
+            provider: self
+                .resolved_provider
+                .as_deref()
+                .or(named.map(|named| named.custom_llm_provider)),
+            model: named.map_or(self.params.model.as_str(), |named| named.model),
+        }
+    }
+
     pub fn provider(&self) -> &str {
-        self.resolved_provider
-            .as_deref()
-            .or(self.params.custom_llm_provider.as_deref())
-            .or_else(|| {
-                self.params
-                    .model
-                    .split_once('/')
-                    .map(|(provider, _)| provider)
-            })
-            .unwrap_or("openai")
+        self.served().provider.unwrap_or("openai")
     }
 
     /// A numeric `litellm_params` value, as `simple_shuffle._metric_weight` reads it.
@@ -1063,7 +1087,7 @@ impl Registry {
     }
 
     /// Whether any deployment is listed under a wildcard pattern.
-    pub(crate) fn has_wildcards(&self) -> bool {
+    pub fn has_wildcards(&self) -> bool {
         !self.wildcards.is_empty()
     }
 
@@ -1225,7 +1249,7 @@ pub fn deployment_id(model_group: &str, litellm_params: &Map<String, Value>) -> 
                 text.push_str(&json::dumps(&json::from_json(value.clone())).unwrap_or_default());
             }
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {
-                python_str(value, &mut text);
+                hash_text(value, &mut text);
             }
         }
     }
@@ -1244,20 +1268,22 @@ fn number(value: &serde_json::Number, out: &mut String) {
     }
 }
 
-/// Python's `str()` of a JSON value: `repr` for the items of a list or dict.
-fn python_str(value: &Value, out: &mut String) {
+/// The text `deployment_id` hashes for a non-string, non-dict param. Generated ids end up in batch
+/// and file handles, so this encoding stays fixed: strings escape only C0 controls and DEL, where
+/// `repr()` escapes more.
+fn hash_text(value: &Value, out: &mut String) {
     match value {
         Value::Null => out.push_str("None"),
         Value::Bool(flag) => out.push_str(if *flag { "True" } else { "False" }),
         Value::Number(value) => number(value, out),
-        Value::String(text) => python_repr_str(text, out),
+        Value::String(text) => hash_quoted(text, out),
         Value::Array(items) => {
             out.push('[');
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                python_str(item, out);
+                hash_text(item, out);
             }
             out.push(']');
         }
@@ -1267,16 +1293,16 @@ fn python_str(value: &Value, out: &mut String) {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                python_repr_str(key, out);
+                hash_quoted(key, out);
                 out.push_str(": ");
-                python_str(item, out);
+                hash_text(item, out);
             }
             out.push('}');
         }
     }
 }
 
-fn python_repr_str(text: &str, out: &mut String) {
+fn hash_quoted(text: &str, out: &mut String) {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
@@ -1314,6 +1340,50 @@ mod tests {
             "model_name": model_name, "litellm_params": params, "model_info": info,
         }))
         .unwrap()
+    }
+
+    #[rstest]
+    #[case::the_models_prefix(json!({"model": "anthropic/claude-x"}), None, (Some("anthropic"), "claude-x"))]
+    #[case::no_prefix(json!({"model": "claude-x"}), None, (None, "claude-x"))]
+    #[case::a_declared_provider_drops_its_own_prefix(
+        json!({"model": "bedrock/converse/claude-x", "custom_llm_provider": "bedrock"}),
+        None,
+        (Some("bedrock"), "converse/claude-x")
+    )]
+    #[case::a_declared_provider_keeps_another_prefix(
+        json!({"model": "arn:aws:bedrock:us-east-1:1:application-inference-profile/abc", "custom_llm_provider": "bedrock"}),
+        None,
+        (Some("bedrock"), "arn:aws:bedrock:us-east-1:1:application-inference-profile/abc")
+    )]
+    #[case::the_hosts_provider_wins(
+        json!({"model": "cohere/command-r"}),
+        Some("cohere_chat"),
+        (Some("cohere_chat"), "command-r")
+    )]
+    #[case::the_hosts_provider_for_a_bare_name(json!({"model": "gpt-x"}), Some("openai"), (Some("openai"), "gpt-x"))]
+    #[case::a_mantle_prefix_drops_the_region_it_routes_by(
+        json!({"model": "bedrock_mantle/eu-west-1/anthropic.claude-x"}),
+        None,
+        (Some("bedrock_mantle"), "anthropic.claude-x")
+    )]
+    #[case::only_mantle_drops_a_region(
+        json!({"model": "us-east-1/claude-x", "custom_llm_provider": "anthropic"}),
+        None,
+        (Some("anthropic"), "us-east-1/claude-x")
+    )]
+    fn a_deployment_is_served_as_its_provider_and_the_model_that_provider_is_sent(
+        #[case] params: Value,
+        #[case] resolved: Option<&str>,
+        #[case] expected: (Option<&str>, &str),
+    ) {
+        let deployment = Deployment::from_spec(DeploymentSpec {
+            provider: resolved.map(str::to_owned),
+            ..spec("group", params, json!({"id": "1"}))
+        })
+        .unwrap();
+        let served = deployment.served();
+        assert_eq!((served.provider, served.model), expected);
+        assert_eq!(deployment.provider(), expected.0.unwrap_or("openai"));
     }
 
     #[rstest]

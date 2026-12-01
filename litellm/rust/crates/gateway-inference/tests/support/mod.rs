@@ -126,7 +126,17 @@ pub fn app_with_callbacks(
     api_base: &str,
     callbacks: Vec<Arc<dyn ErasedCallback>>,
 ) -> Router {
-    mounted(Arc::new(hosted_gateway(
+    app_and_gateway_with_callbacks(model, api_base, callbacks).0
+}
+
+/// The app with `callbacks` run around each call, and the gateway it serves from, for a test that
+/// installs a cost map.
+pub fn app_and_gateway_with_callbacks(
+    model: &str,
+    api_base: &str,
+    callbacks: Vec<Arc<dyn ErasedCallback>>,
+) -> (Router, Arc<Gateway>) {
+    let gateway = Arc::new(hosted_gateway(
         public_model(test_params(model, api_base)),
         MessagesSettings::default(),
         None,
@@ -135,7 +145,8 @@ pub fn app_with_callbacks(
             Arc::default(),
         ),
         &RouterSettings::default(),
-    )))
+    ));
+    (mounted(gateway.clone()), gateway)
 }
 
 fn test_params(model: &str, api_base: &str) -> Map<String, Value> {
@@ -220,15 +231,15 @@ pub fn app_with_models(model_list: Value, router_settings: Value) -> Router {
     )))
 }
 
+pub fn master_key() -> Authenticated<NativeRows> {
+    Authenticated::from(Caller::master_key(None))
+}
+
 async fn as_the_master_key(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    request
-        .extensions_mut()
-        .insert(Authenticated::<NativeRows>::from(Caller::master_key(
-            Default::default(),
-        )));
+    request.extensions_mut().insert(master_key());
     next.run(request).await
 }
 

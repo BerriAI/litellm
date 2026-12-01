@@ -19,6 +19,7 @@ use aws_smithy_runtime_api::client::identity::Identity;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use litellm_auth_types::{AwsParams, AwsSessionTag, ParamSpec};
+use litellm_llms_types::providers::bedrock::is_bedrock_region;
 
 use super::constants::{
     AWS_ACCESS_KEY_ID, AWS_DEFAULT_REGION, AWS_EXTERNAL_ID, AWS_PROFILE_NAME, AWS_REGION,
@@ -296,7 +297,14 @@ pub enum AwsAuthFlow {
     DefaultChain,
 }
 
-fn role_identity(arn: &str) -> Option<(&str, &str, &str)> {
+#[derive(Debug, PartialEq, Eq)]
+struct RoleIdentity<'a> {
+    partition: &'a str,
+    account: &'a str,
+    role: &'a str,
+}
+
+fn role_identity(arn: &str) -> Option<RoleIdentity<'_>> {
     let mut parts = arn.splitn(6, ':');
     let ("arn", partition, _, _, account, resource) = (
         parts.next()?,
@@ -313,7 +321,11 @@ fn role_identity(arn: &str) -> Option<(&str, &str, &str)> {
     } else {
         resource.strip_prefix("assumed-role/")?.split('/').next()?
     };
-    Some((partition, account, role))
+    Some(RoleIdentity {
+        partition,
+        account,
+        role,
+    })
 }
 
 fn same_role_arns(target: &str, caller: &str) -> bool {
@@ -1086,14 +1098,6 @@ pub fn bedrock_model_id_and_region(model: &str) -> (String, Option<String>) {
             .map(str::to_string);
     }
     (stripped.to_string(), region)
-}
-
-pub fn is_bedrock_region(value: &str) -> bool {
-    value.len() > 3
-        && value.contains('-')
-        && value
-            .chars()
-            .all(|char| char.is_ascii_alphanumeric() || char == '-')
 }
 
 /// The region a caller configured: `aws_region_name`, then the model's own

@@ -352,7 +352,7 @@ impl SentinelConnection {
     }
 
     async fn discover(&self) -> RedisResult<redis::Client> {
-        let master = tokio::time::timeout(self.0.connect_timeout, self.ask_sentinels())
+        let master = tokio::time::timeout(self.0.connect_timeout, self.query_sentinels())
             .await
             .map_err(|_| timed_out("asking the Sentinels for the master timed out"))??;
         self.master_client(master.get_connection_info().addr())
@@ -361,7 +361,7 @@ impl SentinelConnection {
     /// redis-rs sends `ROLE` to the master a Sentinel names before trusting it, so that probe gets
     /// the data credentials and TLS a connection opened now would use. The Sentinel client is built
     /// per discovery since a provider's credentials change after `new`.
-    async fn ask_sentinels(&self) -> RedisResult<redis::Client> {
+    async fn query_sentinels(&self) -> RedisResult<redis::Client> {
         let data_auth =
             config::authenticated(RedisConnectionInfo::default(), &self.0.credentials).await?;
         self.0.sentinel_client(&data_auth)?.async_get_client().await
