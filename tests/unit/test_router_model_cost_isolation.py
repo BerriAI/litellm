@@ -4562,6 +4562,63 @@ def test_an_inherited_rate_register_model_overrode_on_the_backend_ignores_the_ba
         litellm.get_model_info.cache_clear()
 
 
+def test_an_inherited_clip_rate_follows_the_schedule_of_the_regional_row_that_supplied_it() -> None:
+    from datetime import datetime, timezone
+
+    from litellm._internal_context import pinned_billing_time
+    from litellm.litellm_core_utils.model_cost_table import priced_now
+
+    backend_key: Final = "bedrock/lit-clip-model"
+    regional_key: Final = "bedrock/ap-southeast-2/lit-clip-model"
+    model_id: Final = "clip-scheduled-payload"
+    model_cost_entries: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_key, regional_key, model_id)
+    }
+
+    def row(audio_rate: float, scheduled_audio_rate: float) -> dict[str, object]:
+        return {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+            "input_cost_per_audio_per_second": audio_rate,
+            "scheduled_pricing": [
+                {"effective_at": "2031-01-01", "input_cost_per_audio_per_second": scheduled_audio_rate}
+            ],
+        }
+
+    try:
+        litellm.model_cost[backend_key] = row(1e-05, 2e-05)
+        litellm.model_cost[regional_key] = row(3e-05, 4e-05)
+        litellm.get_model_info.cache_clear()
+        publish(litellm.model_cost)
+        with pinned_billing_time(datetime(2030, 6, 1, tzinfo=timezone.utc)):
+            Router(
+                model_list=[
+                    {
+                        "model_name": model_id,
+                        "litellm_params": {
+                            "model": backend_key,
+                            "aws_region_name": "ap-southeast-2",
+                            "input_cost_per_token": 5e-06,
+                            "output_cost_per_token": 6e-06,
+                        },
+                        "model_info": {"id": model_id},
+                    }
+                ]
+            )
+            before: Final = dict(priced_now(litellm.model_cost[model_id]))
+        with pinned_billing_time(datetime(2031, 6, 1, tzinfo=timezone.utc)):
+            after: Final = dict(priced_now(litellm.model_cost[model_id]))
+
+        assert before["input_cost_per_audio_per_second"] == 3e-05
+        assert after["input_cost_per_audio_per_second"] == 4e-05
+        assert after["input_cost_per_token"] == 5e-06
+    finally:
+        _restore_model_cost_entries(model_cost_entries)
+        litellm.get_model_info.cache_clear()
+
+
 def test_register_deployment_in_model_cost_writes_both_key_families():
     """
     A deployment contributes its full model_info under its unique id and the

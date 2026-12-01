@@ -237,6 +237,11 @@ mod tests {
     #[case::day_thirty_one_of_april("2026-04-31")]
     #[case::hour_twenty_five("2026-12-01T25:00:00Z")]
     #[case::leap_day("2028-02-29")]
+    #[case::a_space_before_the_time("2026-12-01 00:00:00Z")]
+    #[case::no_seconds("2026-12-01T00:00Z")]
+    #[case::an_offset_without_a_colon("2026-12-01T00:00:00+0530")]
+    #[case::an_offset_of_hours_only("2026-12-01T00:00:00+05")]
+    #[case::lowercase_letters("2026-12-01t00:00:00z")]
     #[case::words("next tuesday")]
     #[case::us_order("12/01/2026")]
     fn the_schema_accepts_the_effective_at_spellings_billing_reads(#[case] written: &str) {

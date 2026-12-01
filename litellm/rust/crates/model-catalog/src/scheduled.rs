@@ -183,7 +183,7 @@ impl<V: CatalogView + ?Sized> CatalogView for PricedAt<'_, V> {
         self.table.registered_fields(key)
     }
 
-    fn lowered(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
+    fn lower_row(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
         Some(Arc::new(LoweredRow::lower(self.fields(key)?, provider)))
     }
 }

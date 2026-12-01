@@ -7,7 +7,9 @@ import litellm
 from litellm._internal_context import pinned_billing_time
 from litellm.cost_calculator import cost_per_token
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
+from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, priced_now, publish, write
+from litellm.types.utils import Usage
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
 
@@ -92,6 +94,20 @@ def test_a_scheduled_price_is_billed_and_shown_from_its_effective_moment(
         assert _billed() == expected
         assert litellm.get_model_info(_MODEL)["input_cost_per_token"] == expected
         assert litellm.get_model_info(_MODEL)["output_cost_per_token"] == expected
+
+
+def test_a_call_given_its_own_billing_time_is_priced_at_that_time_not_the_pinned_one() -> None:
+    publish({**litellm.model_cost, _MODEL: _scheduled_row()})
+
+    with pinned_billing_time(_SWITCH - timedelta(hours=1)):
+        prompt, completion = generic_cost_per_token(
+            model=_MODEL,
+            usage=Usage(prompt_tokens=1, completion_tokens=0, total_tokens=1),
+            custom_llm_provider="openai",
+            current_time=_SWITCH + timedelta(hours=1),
+        )
+
+    assert prompt + completion == _REGULAR
 
 
 def test_a_price_read_before_the_switch_is_not_served_after_it() -> None:

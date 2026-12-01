@@ -350,22 +350,28 @@ def _inherited_clip_rates(
     missing_fields: Final = tuple(field for field in _CLIP_RATE_FIELDS if model_info.get(field) is None)
     if not missing_fields:
         return {}
+    regional_entry: Final = _regional_cost_entry(host, backend_model, provider, region)
+    try:
+        backend_info: Final = (
+            regional_entry if regional_entry is not None else _backend_model_info(host, backend_model, provider)
+        )
+    except Exception:  # noqa: BLE001  # an unmapped backend model contributes nothing
+        return {}
+    return {field: backend_info[field] for field in missing_fields if backend_info.get(field) is not None}
+
+
+def _regional_cost_entry(
+    host: "PythonHost", backend_model: str, provider: str | None, region: object
+) -> Mapping[str, object] | None:
+    """The cost map entry of ``backend_model`` in ``region`` as it prices now, or None when the region has none."""
     prefix, _, unprefixed_model = backend_model.partition("/")
     regional_key: Final = (
         f"{provider}/{region}/{backend_model.removeprefix(f'{provider}/')}"
         if provider
         else f"{prefix}/{region}/{unprefixed_model}"
     )
-    regional_entry: Final[object] = host.dynamic().model_cost.get(regional_key)
-    try:
-        backend_info: Final = (
-            _MODEL_INFO_ADAPTER.validate_python(regional_entry)
-            if isinstance(regional_entry, dict)
-            else _backend_model_info(host, backend_model, provider)
-        )
-    except Exception:  # noqa: BLE001  # an unmapped backend model contributes nothing
-        return {}
-    return {field: backend_info[field] for field in missing_fields if backend_info.get(field) is not None}
+    entry: Final[object] = host.dynamic().model_cost.get(regional_key)
+    return _MODEL_INFO_ADAPTER.validate_python(_without_overridden_schedule(entry)) if isinstance(entry, dict) else None
 
 
 def _inherited_service_tier_pricing(
@@ -515,13 +521,22 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
     )
     tiers: Final = {**cached, **_inherited_service_tier_pricing(host, cached, rates_model, provider)}
     tiered_output: Final = {**tiers, **_inherited_tiered_output_rate(host, tiers, rates_model, provider)}
-    payload: Final = {
-        **tiered_output,
-        **_inherited_clip_rates(host, tiered_output, rates_model, provider, params.get("aws_region_name")),
-    }
-    inherited: Final = frozenset(payload) - frozenset(with_profile) - {SCHEDULED_PRICING}
-    schedule: Final = _schedule_of(with_profile) + _inherited_schedule(
-        host, with_profile, inherited, rates_model, provider
+    region: Final = params.get("aws_region_name")
+    clip_rates: Final = _inherited_clip_rates(host, tiered_output, rates_model, provider, region)
+    payload: Final = {**tiered_output, **clip_rates}
+    regional_entry: Final = _regional_cost_entry(host, rates_model, provider, region) if clip_rates else None
+    regional: Final = frozenset(clip_rates) if regional_entry is not None else frozenset[str]()
+    own: Final = _schedule_of(with_profile)
+    inherited: Final = (
+        frozenset(payload)
+        - frozenset(with_profile)
+        - frozenset(itertools.chain.from_iterable(own))
+        - {SCHEDULED_PRICING}
+    )
+    schedule: Final = (
+        *own,
+        *_scheduled_changes(_backend_cost_entry(host, rates_model, provider), inherited - regional),
+        *_scheduled_changes(regional_entry, inherited & regional),
     )
     return {**without(payload, SCHEDULED_PRICING), **({SCHEDULED_PRICING: schedule} if schedule else {})}
 
@@ -537,20 +552,12 @@ def _schedule_of(row: Mapping[str, object] | None) -> tuple[Mapping[str, object]
     )
 
 
-def _inherited_schedule(
-    host: "PythonHost",
-    model_info: Mapping[str, object],
-    inherited: frozenset[str],
-    backend_model: str,
-    provider: str | None,
-) -> tuple[Mapping[str, object], ...]:
-    """The backend row's scheduled changes to the rates a deployment inherits from it, so an inherited rate switches
-    on the backend's dates. A rate the deployment sets, or schedules itself, is left out."""
-    own: Final = frozenset(itertools.chain.from_iterable(_schedule_of(model_info)))
-    names: Final = inherited - own
+def _scheduled_changes(row: Mapping[str, object] | None, names: frozenset[str]) -> tuple[Mapping[str, object], ...]:
+    """``row``'s scheduled changes to ``names``, the rates a deployment inherits from it, so an inherited rate
+    switches on the dates of the row that supplied it."""
     return tuple(
         {"effective_at": change["effective_at"], **rates}
-        for change in _schedule_of(_backend_cost_entry(host, backend_model, provider))
+        for change in _schedule_of(row)
         if "effective_at" in change and (rates := {name: value for name, value in change.items() if name in names})
     )
 
