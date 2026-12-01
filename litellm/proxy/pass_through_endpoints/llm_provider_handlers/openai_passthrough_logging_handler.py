@@ -1019,8 +1019,6 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
 
             # Prepare kwargs for logging
             stream: Final = litellm_logging_obj.model_call_details.get("stream")
-            if stream is True:
-                litellm_logging_obj.passthrough_stream = True
             kwargs: Final = {
                 "response_cost": response_cost,
                 SETTLES_BACKGROUND_RESPONSE_KWARG: settles_background_response,
@@ -1049,7 +1047,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
             # coerced to chat shape and serializes as total_tokens only,
             # zeroing the prompt/completion split in spend logs.
             standard_logging_object: Final = get_standard_logging_object_payload(
-                kwargs=kwargs,
+                kwargs={**kwargs, "complete_streaming_response": complete_response} if stream is True else kwargs,
                 init_response_obj=complete_response,
                 start_time=start_time,
                 end_time=end_time,
