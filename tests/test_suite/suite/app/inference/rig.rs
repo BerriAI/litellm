@@ -2577,15 +2577,21 @@ impl Rig {
         use crate::app::keys::{body, request};
 
         let fx = &self.stack.fx;
-        let issuing = litellm_app::admin::keys::KeyRequest {
-            allowed_routes: Some(routes.iter().map(|route| (*route).to_owned()).collect()),
-            ..request(fx.team, OwnerRef::User(fx.owner))
-        };
+        let owner = request(fx.team, OwnerRef::User(fx.owner));
         let issued = fx
             .keys
-            .create(&fx.admin, issuing, idem, &body(idem))
+            .create(&fx.member, owner, idem, &body(idem))
             .await
             .unwrap();
+        let routes: Vec<String> = routes.iter().map(|route| (*route).to_owned()).collect();
+        sqlx::query!(
+            "UPDATE api_keys SET allowed_routes = $2 WHERE id = $1",
+            to_uuid(issued.key.ulid()),
+            &routes
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
         self.publish().await;
         issued.secret
     }
