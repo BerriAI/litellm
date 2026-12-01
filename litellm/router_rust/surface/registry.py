@@ -101,6 +101,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     without_model_capability_flags,
 )
 from litellm.litellm_core_utils.routing_groups import apply_routing_group_priority
+from litellm.llms.bedrock.common_utils import is_bedrock_application_inference_profile_arn
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.redis.stores.connection import connect
@@ -464,6 +465,27 @@ def cost_map_backend_model(deployment: Deployment) -> str:
         if not isinstance(profile_info, ModelInfoLookupMiss) and cost_map_key_declared_prices(profile_info["key"]):
             return profile_model
     return model
+
+
+def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str | None:
+    model: Final = deployment.litellm_params.model
+    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
+    if not _bedrock_profile(params, model) or not is_bedrock_application_inference_profile_arn(
+        cost_map_backend_model(deployment)
+    ):
+        return None
+    if any(
+        params.get(field) is not None or deployment.model_info.get(field) is not None
+        for field in CustomPricingLiteLLMParams.model_fields
+    ):
+        return None
+    warning: Final = (
+        f"Deployment '{deployment.model_name}' calls the Bedrock application inference profile '{model}' with no "
+        "model_info.base_model. The profile ARN does not name a model, so litellm cannot price these calls and "
+        "records $0 spend for them. Set model_info.base_model to the profile's foundation model id to track their cost."
+    )
+    verbose_router_logger.warning(warning)
+    return warning
 
 
 def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) -> Mapping[str, object]:
@@ -1373,6 +1395,7 @@ class HostRegistry(HostModelInfo):
         )
         # The values as typed: a cost written as "inf", a share written as 1e20.
         refuse_unservable_numbers(deployment.to_json(exclude_none=True, warnings=False))
+        warn_on_unpriced_bedrock_application_profile(deployment)
         register_deployment_pricing(self._host, deployment)
         if model_info_is_active_for_environment(model_info=deployment.model_info) is not True:  # pyright: ignore[reportArgumentType]  # ModelInfo reads like a mapping
             verbose_router_logger.warning(
@@ -1407,6 +1430,7 @@ class HostRegistry(HostModelInfo):
         warn_on_unenforced_endpoint_flag(
             model_name=deployment.model_name, model_info=deployment.model_info.model_dump()
         )
+        warn_on_unpriced_bedrock_application_profile(deployment)
         served: Final = with_admin_api_key_secret_reference(without_model_capability_flags(deployment))
         build.pending = served  # rebind-ok: the build's state, which each step advances
         build.stored = served.to_json(exclude_none=True)  # rebind-ok: the build's state, which each step advances
