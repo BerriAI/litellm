@@ -32,7 +32,7 @@ class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
     )
     lookback_days: int = Field(7, ge=1, le=SPEND_CAPTURE_RATE_MAX_RANGE_DAYS)
     settle_days: int = Field(
-        1,
+        3,
         ge=1,
         le=SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS,
         description="Most recent UTC days left out of the window, today included, so a bill that lags is not read early",
