@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Final, TypeVar
 from mcp.types import CallToolResult, InputRequiredResult
 
 import litellm
+from litellm._internal_context import service_target
 from litellm.caching.base_cache import BaseCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 
 _Result = TypeVar("_Result", bound=CallToolResult | InputRequiredResult)
 _LOCAL_CACHE: Final = InMemoryCache()
+_CACHE_TARGET: Final = "mcp_tool_response"
 
 
 def _backend() -> BaseCache:
@@ -115,7 +117,8 @@ async def cached_tool_response(
 
     try:
         backend: Final = _backend()
-        entry: Final = await backend.async_get_cache(key)  # pyright: ignore[reportUnknownMemberType]  # legacy cache interface
+        with service_target(_CACHE_TARGET):
+            entry: Final = await backend.async_get_cache(key)  # pyright: ignore[reportUnknownMemberType]  # legacy cache interface
         hit: Final = None if entry is None else CallToolResult.model_validate(entry)
     except Exception:  # noqa: BLE001  # cache failures and stale payloads must not prevent tool execution
         return await call()
@@ -128,9 +131,10 @@ async def cached_tool_response(
     result: Final = await call()
     if isinstance(result, CallToolResult) and not result.is_error:
         try:
-            await backend.async_set_cache(  # pyright: ignore[reportUnknownMemberType]  # legacy cache interface
-                key, result.model_dump(mode="json", by_alias=True), ttl=config.ttl
-            )
+            with service_target(_CACHE_TARGET):
+                await backend.async_set_cache(  # pyright: ignore[reportUnknownMemberType]  # legacy cache interface
+                    key, result.model_dump(mode="json", by_alias=True), ttl=config.ttl
+                )
         except Exception:  # noqa: BLE001  # backend failure cannot turn an executed tool into a retry
             return result
     return result
