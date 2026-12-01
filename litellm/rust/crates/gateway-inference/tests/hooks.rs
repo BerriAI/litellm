@@ -141,7 +141,7 @@ fn app_of(model: &str, upstream: &MockServer, recording: &Arc<Recording>) -> Rou
     support::app_with_callbacks(model, &upstream.uri(), vec![callback])
 }
 
-async fn ask(app: Router, stream: bool) -> Response {
+async fn send_message(app: Router, stream: bool) -> Response {
     let body = json!({"model": "public/model", "messages": [{"role": "user", "content": "hi"}],
         "max_tokens": 16, "stream": stream});
     app.oneshot(
@@ -197,7 +197,7 @@ async fn a_complete_answer_runs_the_hooks_in_the_proxys_order_and_logs_what_it_u
     let upstream = answering(message()).await;
     let recording = Recording::silent();
 
-    let response = ask(app(&upstream, &recording), false).await;
+    let response = send_message(app(&upstream, &recording), false).await;
 
     assert_eq!(response.status(), 200);
     let seen = recording.seen(4).await;
@@ -222,7 +222,7 @@ async fn a_stream_is_logged_when_its_body_ends_and_never_reaches_post_call_succe
         answering(ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream")).await;
     let recording = Recording::silent();
 
-    let response = ask(app(&upstream, &recording), true).await;
+    let response = send_message(app(&upstream, &recording), true).await;
     let before_the_body = hooks(&recording.seen.lock());
     to_bytes(response.into_body(), 4096).await.unwrap();
 
@@ -276,7 +276,7 @@ async fn the_success_log_reads_the_price_of_what_the_call_used(
     );
     gateway.install(support::cost_map(rows));
 
-    let response = ask(app, stream).await;
+    let response = send_message(app, stream).await;
     to_bytes(response.into_body(), 4096).await.unwrap();
 
     let seen = recording.seen(if stream { 3 } else { 4 }).await;
@@ -298,7 +298,7 @@ async fn a_stream_the_client_drops_after_its_first_event_is_logged_once_with_wha
         answering(ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream")).await;
     let recording = Recording::silent();
 
-    let mut body = ask(app(&upstream, &recording), true)
+    let mut body = send_message(app(&upstream, &recording), true)
         .await
         .into_body()
         .into_data_stream();
@@ -327,7 +327,7 @@ async fn a_stream_the_client_drops_before_its_first_event_tells_neither_log() {
         answering(ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream")).await;
     let recording = Recording::silent();
 
-    drop(ask(app(&upstream, &recording), true).await);
+    drop(send_message(app(&upstream, &recording), true).await);
 
     assert_eq!(
         hooks(&recording.seen(3).await),
@@ -357,7 +357,7 @@ async fn what_the_hooks_change_reaches_the_provider_and_the_client() {
         })
     });
 
-    let response = ask(app(&upstream, &recording), false).await;
+    let response = send_message(app(&upstream, &recording), false).await;
 
     assert_eq!(
         (
@@ -399,7 +399,7 @@ async fn a_call_a_pre_call_hook_ends_is_answered_for_it_and_never_reaches_the_pr
     let upstream = answering(self::message()).await;
     let recording = Recording::answering(answer);
 
-    let response = ask(app(&upstream, &recording), false).await;
+    let response = send_message(app(&upstream, &recording), false).await;
 
     let status = response.status().as_u16();
     let body = support::json(response).await;
@@ -456,20 +456,20 @@ async fn a_call_that_fails_tells_the_failure_hooks_how_it_failed(
                 json!({"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}),
             ))
             .await;
-            ask(app(&upstream, &recording), false).await
+            send_message(app(&upstream, &recording), false).await
         }
         Fails::BreakingItsStream => {
             let base = support::truncating_upstream("event: message_start\ndata: {}\n\n").await;
             let callback: Arc<dyn ErasedCallback> = recording.clone();
             let app = support::app_with_callbacks("anthropic/test-model", &base, vec![callback]);
-            ask(app, true).await
+            send_message(app, true).await
         }
         Fails::SendingAnErrorEvent => {
             let upstream = answering(
                 ResponseTemplate::new(200).set_body_raw(ERROR_EVENT_STREAM, "text/event-stream"),
             )
             .await;
-            ask(app(&upstream, &recording), true).await
+            send_message(app(&upstream, &recording), true).await
         }
     };
     let _ = to_bytes(response.into_body(), 4096).await;
@@ -691,7 +691,7 @@ async fn the_success_log_is_told_who_called_which_deployment_answered_when_and_u
     let callback: Arc<dyn ErasedCallback> = facts.clone();
     let app = support::app_with_callbacks("anthropic/test-model", &upstream.uri(), vec![callback]);
 
-    let response = ask(app, stream).await;
+    let response = send_message(app, stream).await;
     to_bytes(response.into_body(), 4096).await.unwrap();
     let (read, call) = facts.seen().await;
 
