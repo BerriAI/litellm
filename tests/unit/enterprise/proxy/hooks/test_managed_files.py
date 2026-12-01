@@ -36,9 +36,11 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     encode_file_id_with_model,
     get_models_from_unified_file_id,
     is_base64_encoded_unified_file_id,
+    prepare_data_with_credentials,
     provider_file_id_from_managed_id,
 )
 from litellm.types.llms.openai import OpenAIFileObject
+from litellm.types.utils import CallTypesLiteral
 from tests.unit.litellm_core_utils.attribute_forwarder import AttributeForwarder
 
 
@@ -5794,6 +5796,115 @@ async def test_provider_format_file_without_ownership_row_stays_accessible():
     )
 
     assert result["file_id"] == RAW_PROVIDER_FILE_ID
+
+
+_DIRECT_S3_MODEL: Final = "bedrock/concrete-model"
+_DIRECT_S3_URI: Final = "s3://team-bucket/litellm-bedrock-files/input.jsonl"
+_DIRECT_S3_ID: Final = encode_file_id_with_model(_DIRECT_S3_URI, _DIRECT_S3_MODEL)
+
+
+def _direct_file_ownership_row(file_id: str, mappings: dict[str, str]) -> LiteLLM_ManagedFileTable:
+    return LiteLLM_ManagedFileTable(
+        unified_file_id=file_id,
+        model_mappings=mappings,
+        flat_model_file_ids=list(mappings.values()),
+        created_by="file-owner",
+        team_id="file-team",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ("afile_retrieve", "afile_content", "afile_delete"))
+@pytest.mark.parametrize("warm_cache", (False, True))
+@pytest.mark.parametrize(
+    ("provider_id", "stored_bucket"),
+    (
+        (_DIRECT_S3_URI, "team-bucket"),
+        ("s3://output-bucket/team-prefix/litellm-batch-outputs/job/input.jsonl.out", "output-bucket/team-prefix"),
+    ),
+)
+async def test_direct_s3_file_uses_recorded_bucket_without_changing_routing(
+    call_type: CallTypesLiteral, warm_cache: bool, provider_id: str, stored_bucket: str
+) -> None:
+    file_id: Final = encode_file_id_with_model(provider_id, _DIRECT_S3_MODEL)
+    row: Final = _direct_file_ownership_row(file_id, {_DIRECT_S3_MODEL: provider_id})
+    hook, table = _managed_files_with_fake_prisma(row)
+    if warm_cache:
+        await hook.internal_usage_cache.async_set_cache(key=file_id, value=row.model_dump())
+    original: Final = {
+        "file_id": file_id,
+        "model": "existing-model-context",
+        "aws_access_key_id": "test-access-key",
+        "aws_secret_access_key": "test-secret-key",
+        "aws_region_name": "test-region",
+        "s3_bucket_name": "configured-input",
+        "s3_output_bucket_name": "configured-output",
+        "s3_endpoint_url": "https://storage.example",
+        "metadata": {"keep": "unchanged"},
+    }
+    data: Final = dict(original)
+    result: Final = await hook.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(user_id="file-owner", team_id="file-team"),
+        cache=DualCache(), data=data, call_type=call_type,
+    )
+    restored: Final = TypeAdapter(dict[str, object]).validate_python(result)
+    assert restored == {**original, "stored_s3_bucket_name": stored_bucket}
+    assert data == original
+    credentials: Final = {"model": "bedrock/resolved-model", "aws_access_key_id": "current-deployment-key"}
+    prepare_data_with_credentials(data=restored, credentials=credentials, file_id=provider_id)
+    assert restored == {
+        **original, **credentials, "file_id": provider_id, "stored_s3_bucket_name": stored_bucket,
+    }
+    assert table.rows == {file_id: row}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ("afile_retrieve", "afile_content", "afile_delete"))
+@pytest.mark.parametrize(
+    ("file_id", "mappings"),
+    (
+        pytest.param(_DIRECT_S3_ID, None, id="missing-row"),
+        pytest.param(_DIRECT_S3_ID, {"other-model": _DIRECT_S3_URI}, id="wrong-model"),
+        pytest.param(_DIRECT_S3_ID, {_DIRECT_S3_MODEL: "s3://other-bucket/input.jsonl"}, id="wrong-uri"),
+        pytest.param(
+            encode_file_id_with_model("file-provider", _DIRECT_S3_MODEL),
+            {_DIRECT_S3_MODEL: "file-provider"}, id="non-s3",
+        ),
+        pytest.param(_DIRECT_S3_URI, {_DIRECT_S3_MODEL: _DIRECT_S3_URI}, id="raw-s3-id"),
+    ),
+)
+async def test_direct_s3_file_without_matching_record_keeps_existing_context(
+    call_type: CallTypesLiteral, file_id: str, mappings: dict[str, str] | None
+) -> None:
+    rows: Final = () if mappings is None else (_direct_file_ownership_row(file_id, mappings),)
+    hook, table = _managed_files_with_fake_prisma(*rows)
+    original: Final = {"file_id": file_id, "model": "existing-model-context", "s3_bucket_name": "configured-input"}
+    data: Final = dict(original)
+    result: Final = await hook.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(user_id="file-owner", team_id="file-team"),
+        cache=DualCache(), data=data, call_type=call_type,
+    )
+    assert result == original
+    assert data == original
+    assert table.rows == {row.unified_file_id: row for row in rows}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ("afile_retrieve", "afile_content", "afile_delete"))
+async def test_direct_s3_file_rejects_foreign_owner_before_restoring_bucket(call_type: CallTypesLiteral) -> None:
+    row: Final = _direct_file_ownership_row(_DIRECT_S3_ID, {_DIRECT_S3_MODEL: _DIRECT_S3_URI})
+    hook, table = _managed_files_with_fake_prisma(row)
+    await hook.internal_usage_cache.async_set_cache(key=_DIRECT_S3_ID, value=row.model_dump())
+    original: Final = {"file_id": _DIRECT_S3_ID, "model": "existing-model-context"}
+    data: Final = dict(original)
+    with pytest.raises(HTTPException) as rejection:
+        await hook.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(user_id="stranger", team_id="other-team"),
+            cache=DualCache(), data=data, call_type=call_type,
+        )
+    assert rejection.value.status_code == 403
+    assert data == original
+    assert table.rows == {_DIRECT_S3_ID: row}
 
 
 def _managed_output_file_id(provider_file_id: str) -> str:

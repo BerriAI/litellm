@@ -3,7 +3,9 @@ import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Final
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -17,8 +19,10 @@ from litellm.integrations.custom_logger_v2.field_sources import HookArgs
 from litellm.integrations.custom_logger_v2.rust import RustLogger
 from litellm.litellm_core_utils.llm_cost_calc.finalization import FinalizedCost, finalize_cost
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
+from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.hooks.rust_spend_logger import (
     _SPEND_LOG_CALL,  # pyright: ignore[reportPrivateUsage]  # the host reads the call it serves from here
     SpendLogHost,
@@ -26,6 +30,7 @@ from litellm.proxy.hooks.rust_spend_logger import (
     rust_spend_loggers,
     spend_logger,
 )
+from litellm.proxy.spend_tracking.ai_tool_budget import AIToolBudgetStore, ai_tool_counter, ai_tool_spend_key
 from litellm.proxy.spend_tracking.budget_reservation import BudgetCounter
 from litellm.proxy.spend_tracking.customer_cost_margin import (
     apply_customer_cost_margin,
@@ -34,7 +39,8 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
 from litellm.proxy.spend_tracking.native_budgets import reservation_inputs
 from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spend_log_success_input
 from litellm.proxy.utils import BilledFailedAttempt, PrismaClient
-from litellm.rust_bridge._native import DatabaseEndpoint, NativeDatabase, NativeSpendCounters, RustSpendLogWriter
+from litellm.responses.streaming_iterator import drain_logging_tasks
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustSpendLogWriter, SpendCounters
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from tests.unit.proxy.db.test_rust_spend_log_writer import FakePrismaClient
 
@@ -75,7 +81,7 @@ class Proxy:
 @pytest_asyncio.fixture(loop_scope="function")
 async def proxy(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Proxy]:
     monkeypatch.setattr(PrismaClient, "spend_log_queue_bytes", 0)
-    database: Final = await NativeDatabase.connect(
+    database: Final = await RustDatabase.connect(
         ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: None),
         await DatabaseEndpoint.resolve(_UNREACHABLE, 1),
         None,
@@ -84,7 +90,7 @@ async def proxy(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Proxy]:
     writer: Final = await install_rust_spend_log_writer(client, database, {"use_spend_logs_ledger": True})  # pyright: ignore[reportArgumentType]  # the fake stands in for the Prisma client
     assert writer is not None
     handle: Final = ps.spend_counter_store.handle
-    assert isinstance(handle, NativeSpendCounters)
+    assert isinstance(handle, SpendCounters)
     after_write: Final = AfterWrite([])
     monkeypatch.setattr(ps, "prisma_client", client)
     monkeypatch.setattr(ps, "general_settings", {"use_spend_logs_ledger": True})
@@ -354,7 +360,7 @@ async def test_a_claimed_cost_row_reaches_the_post_write_steps_with_its_accounti
     monkeypatch.setattr(ps.proxy_logging_obj.db_spend_update_writer, "record_after_ledger_row", after_write.record)
     token: Final = _SPEND_LOG_CALL.set(SpendLogCall(document={}, rows=({},), response=None))
     try:
-        SpendLogHost().after_write(
+        await SpendLogHost().after_write(
             {
                 "position": 0,
                 "row": {"request_id": "video_abc_video_cost"},
@@ -547,6 +553,56 @@ async def test_a_billed_failure_row_raises_the_spend_counters_through_the_proxy(
 
     assert len(await proxy.rows()) == 1
     assert ps.spend_counter_store.handle.get_local("spend:user:user-1") == 2.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rust_logger", [False, True], ids=["python", "rust"])
+async def test_a_billed_failure_counts_towards_the_ai_tool_budget_before_flush(
+    proxy: Proxy, monkeypatch: pytest.MonkeyPatch, rust_logger: bool
+) -> None:
+    writer: Final = DBSpendUpdateWriter()
+    monkeypatch.setattr(ps.proxy_logging_obj, "db_spend_update_writer", writer)
+
+    row: Final = SimpleNamespace(tool_id="claude-code", spend=0.25, max_budget=0.5)
+
+    class BudgetReader:
+        litellm_teamaitoolspend = SimpleNamespace(find_unique=AsyncMock(return_value=row))
+        litellm_teammemberaitoolspend = SimpleNamespace()
+        litellm_teammembership = SimpleNamespace(
+            find_unique=AsyncMock(return_value=SimpleNamespace(ai_tool_spend=(row,)))
+        )
+
+    monkeypatch.setattr(proxy.client, "writer_db", BudgetReader(), raising=False)
+    budget: Final = AIToolBudgetStore(proxy.client)  # pyright: ignore[reportArgumentType]  # fake Prisma budget reader
+    key: Final = ai_tool_spend_key("team-1", "user-1", "claude-code")
+    team_key: Final = ai_tool_spend_key("team-1", None, "claude-code")
+    await ps.spend_counter_store.delete(
+        (ai_tool_counter("team-1", "user-1", "claude-code"), ai_tool_counter("team-1", None, "claude-code"))
+    )
+    request: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "metadata": {},
+        "response_cost": 0.25,
+        "combined_usage_object": litellm.Usage(),
+        "proxy_server_request": {"headers": {"user-agent": "Claude-Code/2.1"}},
+    }
+    error: Final = ValueError("the stream broke")
+    if rust_logger:
+        await bill_failure_in_rust(_auth(), error, request)
+    else:
+        await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(request, error, _auth())
+    with pytest.raises(
+        litellm.BudgetExceededError, match="Budget exceeded for AI tool Claude Code for team"
+    ) as exceeded:
+        await budget.check("team-1", None, "Claude-Code/2.1")
+    assert exceeded.value.current_cost == pytest.approx(0.5)
+    await ps.spend_counter_store.delete((ai_tool_counter("team-1", None, "claude-code"),))
+    with pytest.raises(litellm.BudgetExceededError, match=r"Budget exceeded for AI tool Claude Code\.$") as member:
+        await budget.check("team-1", "user-1", "Claude-Code/2.1")
+    assert member.value.current_cost == pytest.approx(0.5)
+    await drain_logging_tasks()
+    updates: Final = await writer.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
+    assert updates.get("ai_tool_list_transactions") == {key: 0.25, team_key: 0.25}
 
 
 def _attempt(outcome: Outcome, metadata: Mapping[str, object]) -> HookArgs:

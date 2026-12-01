@@ -334,7 +334,7 @@ fn static_credentials(
 
 /// `settings` with the credentials a connection opened now sends. A provider is asked once for its
 /// current pair, which is when redis-py asks its `credential_provider`.
-pub(crate) async fn authenticated(
+pub(crate) async fn with_credentials(
     settings: RedisConnectionInfo,
     credentials: &Credentials,
 ) -> RedisResult<RedisConnectionInfo> {

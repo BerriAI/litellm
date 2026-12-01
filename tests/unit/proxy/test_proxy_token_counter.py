@@ -96,7 +96,7 @@ from litellm.proxy.proxy_server import (
 )
 from litellm.responses.litellm_completion_transformation.session_handler import ResponsesSessionHandler
 from litellm.responses.utils import ResponsesAPIRequestUtils
-from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
+from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES, AnthropicMessagesRequest
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import (
@@ -3722,7 +3722,7 @@ async def test_framed_count_loads_the_tokenizer_again_only_after_the_window_of_a
 
 
 async def _fork_guard_traceback_frames() -> int:
-    with pytest.raises(ForkedAfterNativeRuntimeStarted) as raised:
+    with pytest.raises(ForkedAfterRustRuntimeStarted) as raised:
         await count_request_tokens(
             request=TokenCountRequest(model="kimi", messages=[{"role": "user", "content": "What is new?"}]),
             call_endpoint=True,
@@ -3737,7 +3737,7 @@ async def test_fork_guard_error_while_loading_the_tokenizer_is_raised_to_every_c
     _framed_kimi(monkeypatch)
 
     def forked_load(model: str, custom_tokenizer: object = None) -> NoReturn:
-        raise ForkedAfterNativeRuntimeStarted("native runtime started before fork")
+        raise ForkedAfterRustRuntimeStarted("native runtime started before fork")
 
     monkeypatch.setattr(litellm.utils, "select_tokenizer", forked_load)
 
@@ -3783,9 +3783,9 @@ async def test_swallowed_estimate_error_is_logged_by_type_without_the_request_co
 @pytest.mark.asyncio
 async def test_fork_guard_error_in_the_estimate_is_never_answered_as_the_provider_error():
     async def forked_estimate() -> NoReturn:
-        raise ForkedAfterNativeRuntimeStarted("native runtime started before fork")
+        raise ForkedAfterRustRuntimeStarted("native runtime started before fork")
 
-    with pytest.raises(ForkedAfterNativeRuntimeStarted):
+    with pytest.raises(ForkedAfterRustRuntimeStarted):
         await _estimate_or_provider_error(
             forked_estimate(), provider_failure=ProviderCountFailure(status_code=400, message="scripted 400")
         )
@@ -7193,6 +7193,48 @@ async def test_responses_count_on_claude_counts_the_turns_previous_response_id_r
     ]
     assert [sorted(message) for message in messages if isinstance(message, dict)] == [["content", "role"]] * 3
     spend_logs.assert_awaited_once_with("chatcmpl-stored", ("chatcmpl-stored", "resp_client_form"))
+
+
+@pytest.mark.asyncio
+async def test_responses_count_on_claude_refuses_to_count_turns_stored_redacted_naming_previous_response_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redacted_turn: Final = {
+        "request_id": "chatcmpl-stored",
+        "call_type": "aresponses",
+        "session_id": "session-1",
+        "proxy_server_request": {
+            "messages": [{"role": "user", "content": "redacted-by-litellm"}],
+            "prompt": "",
+            "input": "",
+        },
+        "response": {
+            "id": "chatcmpl-stored",
+            "object": "chat.completion",
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": "redacted-by-litellm"}, "finish_reason": "stop"}
+            ],
+        },
+        "status": "success",
+    }
+
+    with (
+        patch.object(
+            ResponsesSessionHandler,
+            "get_all_spend_logs_for_previous_response_id",
+            new_callable=AsyncMock,
+            return_value=[redacted_turn],
+        ),
+        pytest.raises(ProxyException) as refused,
+    ):
+        await _claude_count(monkeypatch, {}, {"input": "And in 1999?", "previous_response_id": "chatcmpl-stored"})
+
+    assert (refused.value.code, refused.value.type, refused.value.param) == (
+        "400",
+        "invalid_request_error",
+        "previous_response_id",
+    )
+    assert "cannot be replayed" in refused.value.message
 
 
 @pytest.mark.asyncio
