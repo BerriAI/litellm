@@ -102,13 +102,10 @@ class _MessagesResponse(BaseModel):
 async def test_execute_code_loop_sends_pydantic_content_blocks_back_as_plain_dicts():
     hook = SkillsInjectionHook()
     text_block = _TextBlock(type="text", text="running it", citations=[_Citation(cited_text="docs")])
-    tool_block = _ToolUseBlock(type="tool_use", id="toolu_1", name=SKILL_TOOL_NAME, input={})
+    tool_block = _ToolUseBlock(type="tool_use", id="toolu_1", name="get_weather", input={})
     next_turn = AsyncMock(return_value={"stop_reason": "end_turn", "content": []})
 
-    with (
-        patch.object(hook, "_execute_skill_tool", new=AsyncMock(return_value="skill ran")),
-        patch("litellm.anthropic.acreate", new=next_turn),
-    ):
+    with patch("litellm.anthropic.acreate", new=next_turn):
         await hook._execute_code_loop_messages_api(
             data=_request_data(),
             response=_MessagesResponse(stop_reason="tool_use", content=[text_block, tool_block]),
@@ -120,6 +117,6 @@ async def test_execute_code_loop_sends_pydantic_content_blocks_back_as_plain_dic
         "role": "assistant",
         "content": [
             {"type": "text", "text": "running it", "citations": [{"cited_text": "docs"}]},
-            {"type": "tool_use", "id": "toolu_1", "name": SKILL_TOOL_NAME, "input": {}},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}},
         ],
     }, assistant_turn
