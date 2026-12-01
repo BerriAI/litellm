@@ -8,7 +8,7 @@ import { ApiError } from '../api/errors';
 import { clearBrowserCookies } from '../test/gateway';
 import { FakeModel, wireModel } from '../test/fakeModel';
 import { renderApp, signIn, strictI18n } from '../test/harness';
-import { definePageCases, entryOf, openAs, say, sectionOf, wire } from '../test/pages';
+import { definePageCases, entryOf, openAs, say, sectionOf, watchReplies, wire } from '../test/pages';
 
 let model: FakeModel;
 
@@ -141,7 +141,23 @@ describe('top', () => {
     wire();
     renderApp('/onboarding');
     const section = await sectionOf('onboarding', 'existing_account_accept');
-    within(section).getByText(say('kit.unavailable'));
+    // The invitation link is a secret: a masked field, and the form is there without a session.
+    const link = within(section).getByLabelText(say('fields.invitation_link'));
+    expect(link).toHaveAttribute('type', 'password');
+    expect(within(section).queryByText(say('kit.unavailable'))).toBeNull();
+  });
+
+  it('pages_top::accepting_an_invitation_without_a_session_is_refused_and_the_link_stays_out_of_the_page', async () => {
+    wire();
+    renderApp('/onboarding');
+    const section = await sectionOf('onboarding', 'existing_account_accept');
+    const link = 'https://example.invalid/onboarding?invite_link=never-shown-0123456789';
+    const user = userEvent.setup();
+    await user.type(within(section).getByLabelText(say('fields.invitation_link')), link);
+    await user.click(within(section).getByRole('button', { name: say('actions.accept_invitation') }));
+    // The gateway proves the address by the session cookie: no session, refused.
+    await within(section).findByRole('alert');
+    expect(document.body.textContent).not.toContain(link);
   });
 
   it('onboarding::sso_link_for_enforced_org', async () => {
@@ -212,6 +228,86 @@ describe('top', () => {
     const second = model.completions()[1]?.body;
     expect(second?.stream).toBe(true);
     expect(second?.messages?.map((message) => message.role)).toEqual(['user', 'assistant', 'user']);
+  });
+
+  it('pages_top::provider_connection_replies_carry_no_token_and_the_device_flow_handle_is_never_rendered', async () => {
+    // The seeded gateway has no per-user provider credential, so the list, the start and the polls
+    // are answered in the gateway's own shapes; the page's handling of the flow handle is checked.
+    const handle = 'sealed-flow-handle-0123456789abcdef';
+    const route = '/admin/v1/me/provider-connections';
+    const gateway = wire();
+    await signIn(gateway.member);
+    const polls: unknown[] = [];
+    const live = runtime.fetch;
+    let connected = false;
+    runtime.fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+      if (path === route) {
+        return json({
+          items: [
+            {
+              credential_name: 'copilot',
+              provider: 'github_copilot',
+              connected,
+              github_login: connected ? 'octo' : null,
+              connected_at: null,
+            },
+          ],
+        });
+      }
+      if (path === `${route}/copilot/start`) {
+        return json({
+          user_code: 'ABCD-1234',
+          verification_uri: 'https://github.com/login/device',
+          expires_in: 900,
+          interval: 1,
+          flow_handle: handle,
+        });
+      }
+      if (path === `${route}/copilot/poll`) {
+        polls.push(JSON.parse(String(init?.body)));
+        connected = true;
+        return json({ status: 'connected' });
+      }
+      return live(input, init);
+    };
+    renderApp('/chat/credentials');
+    const section = await sectionOf('chat-credentials', 'list_connections');
+    const user = userEvent.setup();
+    await user.click(await within(section).findByRole('button', { name: `${say('actions.connect')} copilot` }));
+    await within(section).findByText('ABCD-1234');
+    expect(document.body.textContent).not.toContain(handle);
+    await within(section).findByText('octo', undefined, { timeout: 4000 });
+    expect(polls).toEqual([{ flow_handle: handle }]);
+    expect(document.body.textContent).not.toContain(handle);
+  });
+
+  it('pages_top::provider_connections_list_reads_without_a_secret_in_the_reply', async () => {
+    const gateway = wire();
+    await signIn(gateway.member);
+    const replies = watchReplies();
+    renderApp('/chat/credentials');
+    const section = await sectionOf('chat-credentials', 'list_connections');
+    await within(section).findByRole('table');
+    expect(replies.secrets()).toEqual([]);
+  });
+
+  it('pages_top::mcp_keys_and_variables_are_typed_into_masked_fields_and_never_shown', async () => {
+    const { gateway } = await openAs('admin', 'connect');
+    expect(gateway.admin.email).not.toBe('');
+    const section = await sectionOf('connect', 'per_server_oauth_or_byok');
+    const typed = 'mcp-key-never-shown-0123456789';
+    const input = await within(section).findByLabelText(say('fields.mcp_key'));
+    expect(input).toHaveAttribute('type', 'password');
+    expect(within(section).getByLabelText(say('fields.values'))).toHaveAttribute('type', 'password');
+    const user = userEvent.setup();
+    await user.type(within(section).getAllByLabelText(say('fields.server_id'))[0] as HTMLElement, 'no-such-server');
+    await user.type(input, typed);
+    await user.click(within(section).getByRole('button', { name: say('actions.store_key') }));
+    await within(section).findByRole('alert');
+    expect(document.body.textContent).not.toContain(typed);
   });
 
   it('chat::mcp_attach', async () => {

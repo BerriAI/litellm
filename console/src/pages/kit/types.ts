@@ -7,6 +7,8 @@ export type FieldType = 'text' | 'number' | 'bool' | 'json' | 'list' | 'password
 
 export interface Field {
   name: string;
+  /** The `fields.<label>` text of the control, when the body name is not the right word for it. */
+  label?: string;
   type?: FieldType;
   required?: boolean;
 }
@@ -25,6 +27,9 @@ export interface Submit {
   secret?: string;
   /** A path to read first: its `ETag` becomes the `If-Match` of the write. */
   etagFrom?: string;
+  /** The row field or form field that holds the version the writer read (a list column): it becomes
+   * the `If-Match` of the write and is not part of the body. */
+  ifMatchFrom?: string;
   /** Row fields copied into the body of a row action (a catalog version's `doc_kind`). */
   rowFields?: readonly string[];
   /** A prefix the gateway-visible value of `field` always starts with (an integration's key name). */
@@ -100,6 +105,10 @@ export interface SettingPanel {
   version?: string;
   /** Fields of a reply that is the document itself which are not part of the document written back. */
   omit?: readonly string[];
+  /** A write the gateway refuses with `lockout_warning` (it would lock the caller out) is shown
+   * with the caller IP and the allowlist, and sent again with `X-Confirm-Lockout: true` only when
+   * the reader confirms. */
+  confirmLockout?: boolean;
   needs?: string;
   widens?: string;
 }
@@ -144,7 +153,8 @@ export type WidgetName =
   | 'api_reference'
   | 'transform_request'
   | 'release_notes'
-  | 'trace_link';
+  | 'trace_link'
+  | 'provider_connections';
 
 /** A control that is more than a request: one component of the console, named. */
 export interface WidgetPanel {

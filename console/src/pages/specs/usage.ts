@@ -1,5 +1,5 @@
 import type { ListPanel, PageSpec, WindowSpec } from '../kit/types';
-import { list, note, report, unavailable, widget } from './helpers';
+import { form, list, note, remove, report, unavailable, widget } from './helpers';
 
 /** Contracts below mirror feature/p10-reqlogs (request-logs, sessions, analytics), feature/p10-spend
  * (spend, spend exports) and feature/p10-tenancy (audit-logs, deleted keys and teams); the generated
@@ -8,7 +8,7 @@ import { list, note, report, unavailable, widget } from './helpers';
 const REQUEST_LOGS = '/admin/v1/request-logs';
 
 /** Analytics days, `to` included; the leak reports reach back at most 31 days. */
-const DAYS: WindowSpec = { days: 7, maxDays: 366, inclusive: true };
+export const DAYS: WindowSpec = { days: 7, maxDays: 366, inclusive: true };
 const MONTH: WindowSpec = { days: 7, maxDays: 31, inclusive: true };
 /** Spend rollups: `[from, to)` of whole days. */
 const SPEND: WindowSpec = { days: 30, maxDays: 366 };
@@ -62,11 +62,13 @@ const sessionLogs = (): ListPanel =>
   list('/admin/v1/sessions/{session_id}/request-logs', { idField: 'request_id', columns: LOG_COLUMNS, detail: DETAIL, flag: SAMPLED });
 
 /** Request logs of one narrowing, with each row's detail and, for who may read bodies, its body. */
-const logs = (path: string, rest: Omit<ListPanel, 'kind' | 'path'> = {}): ListPanel =>
+export const logs = (path: string, rest: Omit<ListPanel, 'kind' | 'path'> = {}): ListPanel =>
   list(path, { idField: 'request_id', columns: LOG_COLUMNS, window: INSTANTS, detail: DETAIL, flag: SAMPLED, ...rest });
 
-const spend = (): ListPanel =>
-  list('/admin/v1/spend?scope_type={scope_type}&scope_id={scope_id}', {
+export const spend = (
+  path = '/admin/v1/spend?scope_type={scope_type}&scope_id={scope_id}',
+): ListPanel =>
+  list(path, {
     idField: 'resource_id',
     filters: ['group_by', 'granularity'],
     columns: [
@@ -176,8 +178,41 @@ export const usageSpecs: Readonly<Record<string, PageSpec>> = {
     compliance_checks: unavailable('/admin/v1/compliance-checks'),
   },
   'tool-policies': {
-    registry_and_default_policy: unavailable('/admin/v1/tools', '/admin/v1/tools/{id}/policy'),
-    per_key_team_overrides: unavailable('/admin/v1/tools/{id}/overrides'),
+    registry_and_default_policy: [
+      list('/admin/v1/tools', {
+        filters: ['name'],
+        columns: ['id', 'name', 'kind', 'server_id', 'owner_org', 'policy'],
+      }),
+      report('/admin/v1/tools/policy-options'),
+      // The first policy of a tool is set without a version; a policy is replaced at the version read.
+      form('set_policy', {
+        method: 'PUT',
+        path: '/admin/v1/tools/{id}/policy',
+        needs: 'tools:write',
+        fields: [{ name: 'id', required: true }, { name: 'policy', required: true }],
+      }),
+      form('replace_policy', {
+        method: 'PUT',
+        path: '/admin/v1/tools/{id}/policy',
+        ifMatchFrom: 'version',
+        needs: 'tools:write',
+        fields: [
+          { name: 'id', required: true },
+          { name: 'version', type: 'number', required: true },
+          { name: 'policy', required: true },
+        ],
+      }),
+    ],
+    per_key_team_overrides: list('/admin/v1/tools/{tool_id}/overrides', {
+      columns: ['id', 'target', 'policy', 'version'],
+      create: {
+        method: 'POST',
+        path: '/admin/v1/tools/{tool_id}/overrides',
+        needs: 'tools:write',
+        fields: [{ name: 'key_id' }, { name: 'team_id' }, { name: 'policy', required: true }],
+      },
+      rowActions: [remove('/admin/v1/tools/{tool_id}/overrides/{id}', 'tools:write')],
+    }),
     detail_logs_and_spend: [
       report('/admin/v1/analytics/tools', { window: DAYS }),
       logs(`${REQUEST_LOGS}?tool={tool}`),

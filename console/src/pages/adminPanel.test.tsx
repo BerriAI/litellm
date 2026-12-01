@@ -1,4 +1,4 @@
-import { cleanup, screen, within } from '@testing-library/react';
+import { cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -75,5 +75,36 @@ describe('admin-panel', () => {
     await user.click(within(again).getByRole('button', { name: say('actions.load') }));
     await within(again).findByText('scim-9f1c');
     expect(document.body.textContent).not.toContain(token);
+  });
+
+  it('pages_admin_panel::a_write_that_would_lock_the_caller_out_is_sent_again_only_after_confirmation', async () => {
+    // The gateway answers `lockout_warning` with the caller address and the allowlist; the page
+    // shows both and repeats the write with `X-Confirm-Lockout: true` only on confirmation.
+    await openAs('admin', 'admin-panel', everyFeature());
+    const sent: { confirm: string | null }[] = [];
+    const live = runtime.fetch;
+    runtime.fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/admin/v1/platform-settings/auth' && init?.method === 'PATCH') {
+        const confirm = new Headers(init.headers).get('x-confirm-lockout');
+        sent.push({ confirm });
+        if (confirm !== 'true') {
+          return new Response(
+            JSON.stringify({ error: { code: 'lockout_warning', message: 'lock out', details: { client_ip: '203.0.113.9', allowlist: ['198.51.100.0/24'] } } }),
+            { status: 409, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ version: 2 }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return live(input, init);
+    };
+    const section = await sectionOf('admin-panel', 'platform_ip_allowlist_with_lockout_confirmation');
+    await settled(section);
+    const user = userEvent.setup();
+    await user.click(within(section).getByRole('button', { name: say('actions.save') }));
+    await within(section).findByText('198.51.100.0/24');
+    expect(sent).toEqual([{ confirm: null }]);
+    await user.click(within(section).getByRole('button', { name: say('actions.confirm_lockout') }));
+    await waitFor(() => expect(sent).toEqual([{ confirm: null }, { confirm: 'true' }]));
   });
 });

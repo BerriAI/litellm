@@ -222,7 +222,7 @@ export const modelSpecs: Readonly<Record<string, PageSpec>> = {
         path: '/admin/v1/access-groups/{id}/members',
         etagFrom: '/admin/v1/access-groups/{id}',
         needs: 'access_groups:write',
-        fields: [id, { name: 'model_group_ids', type: 'list', required: true }],
+        fields: [id, names('model_group_ids'), names('mcp_server_ids')],
       }),
     ],
     k8s_pods_poll_every_10s: list(`${DEPLOYMENTS}/{id}/k8s-pods`, { poll: 10 }),

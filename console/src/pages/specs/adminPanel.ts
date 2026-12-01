@@ -31,10 +31,14 @@ export const adminPanelSpecs: Readonly<Record<string, PageSpec>> = {
         row('revoke', 'POST', '/admin/v1/org-email-domains/{id}/revoke', { confirm: true, needs: 'email_domains:write' }),
       ],
     }),
-    platform_ip_allowlist_with_lockout_confirmation: [
-      setting(AUTH, { method: 'PATCH', value: 'settings', version: 'version', needs: 'auth_settings:write', widens: 'scoped_ip_allowlist' }),
-      unavailable('lockout confirmation: a write that excludes the caller IP needs the confirm round trip'),
-    ],
+    platform_ip_allowlist_with_lockout_confirmation: setting(AUTH, {
+      method: 'PATCH',
+      value: 'settings',
+      version: 'version',
+      confirmLockout: true,
+      needs: 'auth_settings:write',
+      widens: 'scoped_ip_allowlist',
+    }),
     login_throttle_and_password_policy: setting(AUTH, { method: 'PATCH', value: 'settings', version: 'version', needs: 'auth_settings:write' }),
     session_limits: setting(AUTH, { method: 'PATCH', value: 'settings', version: 'version', needs: 'auth_settings:write' }),
     scim_tokens_shown_once: list(`${IDP}/{idp_id}/scim-tokens`, {
@@ -81,7 +85,10 @@ export const adminPanelSpecs: Readonly<Record<string, PageSpec>> = {
       setting('/admin/v1/orgs/{org_id}/logging-policy', { value: 'policy', needs: 'settings:write' }),
       setting('/admin/v1/teams/{team_id}/logging-policy', { value: 'policy', needs: 'settings:write' }),
     ],
-    read_only_status_and_test: unavailable('/admin/v1/system/secret-backends'),
+    read_only_status_and_test: [
+      list('/admin/v1/system/secret-backends', { idField: 'name', columns: ['name', 'configured', 'reachable', 'latency_ms'] }),
+      form('test', { method: 'POST', path: '/admin/v1/system/secret-backends:test', needs: 'system:write' }),
+    ],
     plugin_list_and_enable: unavailable('/admin/v1/ui-plugins'),
     settings_read_write: setting('/admin/v1/settings/websearch-interception', { value: 'value', needs: 'settings:write' }),
   },
