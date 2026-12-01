@@ -3,7 +3,8 @@
 
 use http::{Method, StatusCode};
 use litellm_domain::authz::Role;
-use litellm_domain::ids::{OrgId, TeamId};
+use litellm_domain::ids::{OrgId, TeamId, UserId};
+use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::tenancy::{NewOrg, NewTeam};
 use serde_json::{Value, json};
 
@@ -99,7 +100,10 @@ async fn platform_creates_orgs_and_org_admin_updates_only_the_name_of_its_own() 
         json!({"name": "again"}),
     )
     .await;
-    assert_eq!((status, code(&body)), (StatusCode::PRECONDITION_REQUIRED, "precondition_required"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::PRECONDITION_REQUIRED, "precondition_required")
+    );
     let (status, body) = send(
         &rig,
         &boss,
@@ -109,7 +113,10 @@ async fn platform_creates_orgs_and_org_admin_updates_only_the_name_of_its_own() 
         json!({"name": "again"}),
     )
     .await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "version_conflict"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "version_conflict")
+    );
     // Any other field is the platform's: the allowlist of models stays refused for the organization
     // administrator, and so is another organization.
     let (status, _) = send(
@@ -186,7 +193,12 @@ async fn teams_crud_block_and_cascade_conflict_lists_the_blocker() {
     let other = rig
         .base
         .tenancy
-        .create_org(&rig.base.root, NewOrg { name: "other".into() })
+        .create_org(
+            &rig.base.root,
+            NewOrg {
+                name: "other".into(),
+            },
+        )
         .await
         .unwrap();
     let (status, _) = send(
@@ -221,7 +233,10 @@ async fn teams_crud_block_and_cascade_conflict_lists_the_blocker() {
         json!({}),
     )
     .await;
-    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "invalid_request"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "invalid_request")
+    );
 }
 
 #[tokio::test]
@@ -252,7 +267,10 @@ async fn projects_members_and_limit_policy_versions() {
         json!({"policy": null}),
     )
     .await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "version_conflict"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "version_conflict")
+    );
     let (status, _) = send(
         &rig,
         &boss,
@@ -324,7 +342,10 @@ async fn projects_members_and_limit_policy_versions() {
 async fn member_and_viewer_are_read_only_and_cross_org_ids_look_missing() {
     let rig = AdminRig::new("tenancy_http_readonly").await;
     let base = &rig.base;
-    for (email, role) in [("m@example.test", Role::Member), ("v@example.test", Role::Viewer)] {
+    for (email, role) in [
+        ("m@example.test", Role::Member),
+        ("v@example.test", Role::Viewer),
+    ] {
         let user = base.user_with_password(email, PASSWORD).await;
         base.tenancy
             .add_membership(
@@ -365,7 +386,12 @@ async fn member_and_viewer_are_read_only_and_cross_org_ids_look_missing() {
     let boss = rig.browser_with("oa@example.test", None, true).await;
     let foreign_org: OrgId = base
         .tenancy
-        .create_org(&base.root, NewOrg { name: "foreign".into() })
+        .create_org(
+            &base.root,
+            NewOrg {
+                name: "foreign".into(),
+            },
+        )
         .await
         .unwrap();
     let foreign_team: TeamId = base
@@ -407,4 +433,205 @@ async fn team_member_permissions_is_a_read_only_static_set() {
     );
     let (status, _) = send(&rig, &boss, Method::PUT, &uri, None, json!({})).await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+async fn bulk_members(
+    rig: &AdminRig,
+    who: &Browser,
+    team: TeamId,
+    key: Option<&str>,
+    members: Value,
+) -> (StatusCode, Value) {
+    let mut req = who.write(
+        Method::POST,
+        &format!("/admin/v1/teams/{team}/members/bulk"),
+    );
+    if let Some(key) = key {
+        req = req.header("idempotency-key", key);
+    }
+    let resp = req.json(&json!({"members": members})).send(&rig.app).await;
+    (resp.status(), body_json(resp).await)
+}
+
+async fn team_memberships(rig: &AdminRig, user: UserId, team: TeamId) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM memberships WHERE user_id = $1 AND team_id = $2"#,
+        to_uuid(user.ulid()),
+        to_uuid(team.ulid())
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn bulk_team_members_replay_by_key_and_one_refused_member_writes_nothing() {
+    let rig = AdminRig::new("tenancy_http_bulk_members").await;
+    let base = &rig.base;
+    let root = platform(&rig).await;
+    let [one, two, three] = [
+        base.user_with_password("m1@example.test", PASSWORD).await,
+        base.user_with_password("m2@example.test", PASSWORD).await,
+        base.user_with_password("m3@example.test", PASSWORD).await,
+    ];
+    let members = json!([
+        {"user_id": one.to_string(), "role": "member"},
+        {"user_id": two.to_string(), "role": "viewer"},
+    ]);
+
+    // The key is required.
+    let (status, body) = bulk_members(&rig, &root, base.team, None, members.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(code(&body), "idempotency_key_required");
+
+    // Both members are added, and a retry of the same request answers with the first reply.
+    let (status, first) =
+        bulk_members(&rig, &root, base.team, Some("bulk-1"), members.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(first["ids"].as_array().unwrap().len(), 2);
+    let (status, replay) =
+        bulk_members(&rig, &root, base.team, Some("bulk-1"), members.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(replay, first);
+    assert_eq!(team_memberships(&rig, one, base.team).await, 1);
+    assert_eq!(team_memberships(&rig, two, base.team).await, 1);
+
+    // The same key with another body is a mismatch and adds nobody.
+    let other = json!([{"user_id": three.to_string(), "role": "member"}]);
+    let (status, body) = bulk_members(&rig, &root, base.team, Some("bulk-1"), other.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code(&body), "idempotency_mismatch");
+    assert_eq!(team_memberships(&rig, three, base.team).await, 0);
+
+    // One member that is already in the team refuses the request: the new user is not added
+    // either, and the key is free again afterwards (the claim rolled back with the rest).
+    let clash = json!([
+        {"user_id": three.to_string(), "role": "member"},
+        {"user_id": one.to_string(), "role": "member"},
+    ]);
+    let (status, body) = bulk_members(&rig, &root, base.team, Some("bulk-2"), clash).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&body), "conflict");
+    assert_eq!(team_memberships(&rig, three, base.team).await, 0);
+    let (status, _) = bulk_members(&rig, &root, base.team, Some("bulk-2"), other).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(team_memberships(&rig, three, base.team).await, 1);
+
+    // A user twice in one request, an empty list and more than 100 entries are refused.
+    let twice = json!([
+        {"user_id": three.to_string(), "role": "member"},
+        {"user_id": three.to_string(), "role": "viewer"},
+    ]);
+    let (status, _) = bulk_members(&rig, &root, base.team, Some("bulk-3"), twice).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = bulk_members(&rig, &root, base.team, Some("bulk-4"), json!([])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let many: Vec<Value> = (0..101)
+        .map(|_| json!({"user_id": one.to_string(), "role": "member"}))
+        .collect();
+    let (status, _) =
+        bulk_members(&rig, &root, base.team, Some("bulk-5"), Value::Array(many)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn bulk_team_member_above_the_callers_ceiling_refuses_the_request_and_writes_nothing() {
+    let rig = AdminRig::new("tenancy_http_bulk_ceiling").await;
+    let base = &rig.base;
+    let lead = base.user_with_password("lead@example.test", PASSWORD).await;
+    base.tenancy
+        .add_membership(
+            &base.root,
+            litellm_ports::tenancy::NewMembership {
+                user: lead,
+                org: base.org,
+                team: Some(base.team),
+                project: None,
+                role: Role::TeamAdmin,
+            },
+        )
+        .await
+        .unwrap();
+    let lead = rig.login("lead@example.test", PASSWORD).await;
+    let [one, two, boss] = [
+        base.user_with_password("b1@example.test", PASSWORD).await,
+        base.user_with_password("b2@example.test", PASSWORD).await,
+        base.user_with_password("boss@example.test", PASSWORD).await,
+    ];
+    base.tenancy
+        .add_membership(
+            &base.root,
+            litellm_ports::tenancy::NewMembership {
+                user: boss,
+                org: base.org,
+                team: None,
+                project: None,
+                role: Role::OrgAdmin,
+            },
+        )
+        .await
+        .unwrap();
+
+    // A role above the caller's own refuses the whole request, the member before it included.
+    let above = json!([
+        {"user_id": one.to_string(), "role": "member"},
+        {"user_id": two.to_string(), "role": "org_admin"},
+    ]);
+    let (status, body) = bulk_members(&rig, &lead, base.team, Some("c-1"), above).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(code(&body), "forbidden");
+    assert_eq!(team_memberships(&rig, one, base.team).await, 0);
+    assert_eq!(team_memberships(&rig, two, base.team).await, 0);
+
+    // A user who holds a higher role in the organization cannot be touched by the caller.
+    let outranks = json!([
+        {"user_id": one.to_string(), "role": "member"},
+        {"user_id": boss.to_string(), "role": "member"},
+    ]);
+    let (status, _) = bulk_members(&rig, &lead, base.team, Some("c-2"), outranks).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(team_memberships(&rig, one, base.team).await, 0);
+    assert_eq!(team_memberships(&rig, boss, base.team).await, 0);
+
+    // Inside its ceiling the same caller adds both.
+    let inside = json!([
+        {"user_id": one.to_string(), "role": "member"},
+        {"user_id": two.to_string(), "role": "viewer"},
+    ]);
+    let (status, _) = bulk_members(&rig, &lead, base.team, Some("c-3"), inside).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(team_memberships(&rig, one, base.team).await, 1);
+    assert_eq!(team_memberships(&rig, two, base.team).await, 1);
+
+    // A plain member adds nobody.
+    let plain = base
+        .user_with_password("plain@example.test", PASSWORD)
+        .await;
+    base.tenancy
+        .add_membership(
+            &base.root,
+            litellm_ports::tenancy::NewMembership {
+                user: plain,
+                org: base.org,
+                team: Some(base.team),
+                project: None,
+                role: Role::Member,
+            },
+        )
+        .await
+        .unwrap();
+    let plain = rig.login("plain@example.test", PASSWORD).await;
+    let spare = base
+        .user_with_password("spare@example.test", PASSWORD)
+        .await;
+    let (status, _) = bulk_members(
+        &rig,
+        &plain,
+        base.team,
+        Some("c-4"),
+        json!([{"user_id": spare.to_string(), "role": "viewer"}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(team_memberships(&rig, spare, base.team).await, 0);
 }

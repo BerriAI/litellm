@@ -92,6 +92,66 @@ pub(crate) fn policy_json(
         .map_err(persistence)
 }
 
+/// Adds a membership inside the caller's transaction: the parent (team, else organization) must
+/// be live and a system team takes no members; bumps the organization revision and audits.
+pub(crate) async fn insert_membership(
+    conn: &mut PgConnection,
+    audit: &AuditEntry,
+    m: &NewMembership,
+    id: MembershipId,
+) -> Result<(), TenancyError> {
+    let org = to_uuid(m.org.ulid());
+    // The parent (team, else organization) must be live (C2); a system team takes no
+    // members (D30).
+    let system = match m.team {
+        Some(t) => sqlx::query_scalar!(
+            "SELECT is_system FROM teams WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL
+                FOR KEY SHARE",
+            to_uuid(t.ulid()),
+            org
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(persistence)?,
+        None => sqlx::query_scalar!(
+            r#"SELECT false AS "system!" FROM organizations WHERE id = $1 AND deleted_at IS NULL
+                FOR KEY SHARE"#,
+            org
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(persistence)?,
+    }
+    .ok_or(TenancyError::NotFound)?;
+    if system {
+        return Err(TenancyError::Validation(
+            "a system team has no members".to_owned(),
+        ));
+    }
+    sqlx::query!(
+        "INSERT INTO memberships (id, user_id, org_id, team_id, project_id, role)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        to_uuid(id.ulid()),
+        to_uuid(m.user.ulid()),
+        org,
+        m.team.map(|t| to_uuid(t.ulid())),
+        m.project.map(|p| to_uuid(p.ulid())),
+        m.role.name()
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(write_error)?;
+    bump_org(&mut *conn, m.org).await?;
+    let what = Audited {
+        action: "membership.add",
+        target_kind: "membership",
+        target_id: id.to_string(),
+        org: Some(m.org),
+        team: m.team,
+    };
+    record(&mut *conn, audit, what).await
+}
+
 pub(crate) async fn bump_org(conn: &mut PgConnection, org: OrgId) -> Result<(), TenancyError> {
     bump(conn, &ConfigScope::Org(org))
         .await
@@ -301,56 +361,7 @@ impl TenancyRepo for PgTenancyRepo {
         id: MembershipId,
     ) -> Result<(), TenancyError> {
         let mut tx = self.pool.begin().await.map_err(persistence)?;
-        let org = to_uuid(m.org.ulid());
-        // The parent (team, else organization) must be live (C2); a system team takes no
-        // members (D30).
-        let system = match m.team {
-            Some(t) => sqlx::query_scalar!(
-                "SELECT is_system FROM teams WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL
-                    FOR KEY SHARE",
-                to_uuid(t.ulid()),
-                org
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(persistence)?,
-            None => sqlx::query_scalar!(
-                r#"SELECT false AS "system!" FROM organizations WHERE id = $1 AND deleted_at IS NULL
-                    FOR KEY SHARE"#,
-                org
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(persistence)?,
-        }
-        .ok_or(TenancyError::NotFound)?;
-        if system {
-            return Err(TenancyError::Validation(
-                "a system team has no members".to_owned(),
-            ));
-        }
-        sqlx::query!(
-            "INSERT INTO memberships (id, user_id, org_id, team_id, project_id, role)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-            to_uuid(id.ulid()),
-            to_uuid(m.user.ulid()),
-            org,
-            m.team.map(|t| to_uuid(t.ulid())),
-            m.project.map(|p| to_uuid(p.ulid())),
-            m.role.name()
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(write_error)?;
-        bump_org(&mut tx, m.org).await?;
-        let what = Audited {
-            action: "membership.add",
-            target_kind: "membership",
-            target_id: id.to_string(),
-            org: Some(m.org),
-            team: m.team,
-        };
-        record(&mut tx, audit, what).await?;
+        insert_membership(&mut tx, audit, m, id).await?;
         commit(tx).await
     }
 

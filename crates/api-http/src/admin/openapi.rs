@@ -1400,6 +1400,7 @@ const TABLE_ROUTES: &[(&str, &str, &str, &str)] = &[
     ),
     ("GET", "/admin/v1/tenant-defaults/{kind}", "tenant-defaults", "read"),
     ("PUT", "/admin/v1/tenant-defaults/{kind}", "tenant-defaults", "write"),
+    ("POST", "/admin/v1/teams/{id}/members/bulk", "memberships", "bulk_add_team"),
 ];
 
 /// The document, as pretty JSON with a trailing newline (the committed file's exact form).

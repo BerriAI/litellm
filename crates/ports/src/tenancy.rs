@@ -18,6 +18,7 @@ use litellm_domain::license::limits::Limits;
 use litellm_domain::limits::LimitPolicy;
 
 use crate::config::Grantee;
+use crate::idempotency::IdempotencyKey;
 use crate::license::{LimitContext, LimitRejected};
 
 /// The caller of a tenancy use case: its authorization subject and the identity recorded in
@@ -506,11 +507,40 @@ pub struct ProjectPatch {
     pub allowed_harnesses: Option<Vec<String>>,
 }
 
+/// One member of a bulk addition, with the audit record and id of its own.
+#[derive(Debug, Clone)]
+pub struct BulkNewMember {
+    pub audit: AuditEntry,
+    pub membership: NewMembership,
+    pub id: MembershipId,
+}
+
+/// What a bulk addition of members came to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BulkMembersOutcome {
+    /// Every member was added and the reply stored under the idempotency key.
+    Applied,
+    /// The same request already ran: its stored reply.
+    Replayed(serde_json::Value),
+    /// The key was used with a different request.
+    Mismatch,
+}
+
 /// Updates of tenancy rows by version, in the shape the management API needs (plan P10 Task 8).
 /// Each is one transaction: version check, update, audit row and the organization revision bump;
 /// a stale `expected_version` is `Conflict`, a missing or deleted row `NotFound`. Returns the new
 /// version.
 pub trait TenancyAdminRepo: Send + Sync {
+    /// Adds every member in one transaction that also takes the idempotency slot and stores `reply`
+    /// under it: the first member that cannot be added (`BulkFailure.index`) rolls everything back,
+    /// the slot included, so nothing is written and the key can be retried.
+    fn add_members_bulk(
+        &self,
+        idem: &IdempotencyKey,
+        items: &[BulkNewMember],
+        reply: &serde_json::Value,
+    ) -> impl Future<Output = Result<BulkMembersOutcome, BulkFailure>> + Send;
+
     fn update_org(
         &self,
         audit: &AuditEntry,

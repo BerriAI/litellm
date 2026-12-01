@@ -24,20 +24,28 @@ use litellm_domain::license::gate::{Entitlement, entitled};
 use litellm_domain::license::limits::{LimitPoint, Limits};
 use litellm_domain::limits::LimitPolicy;
 use litellm_ports::clock::IdGen;
+use litellm_ports::idempotency::{IdempotencyKey, RequiredPolicy};
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::license::LimitContext;
 pub use litellm_ports::tenancy::TeamRow as ListedTeam;
 use litellm_ports::tenancy::{
-    Actor, AuditActorKind, AuditEntry, CascadeEffects, CascadeMode, LimitTarget, MemberRow,
-    NewGrant, NewMembership, NewOrg, NewProject, NewServiceAccount, NewTag, NewTeam, NewUser,
-    OrgPatch, OrgRow, ProjectPatch, ProjectRow, TeamDetail, TeamJoinRepo, TeamPatch, TeamRow,
-    TenancyAdminRepo, TenancyError, TenancyReadRepo, TenancyRepo,
+    Actor, AuditActorKind, AuditEntry, BulkMembersOutcome, BulkNewMember, CascadeEffects,
+    CascadeMode, LimitTarget, MemberRow, NewGrant, NewMembership, NewOrg, NewProject,
+    NewServiceAccount, NewTag, NewTeam, NewUser, OrgPatch, OrgRow, ProjectPatch, ProjectRow,
+    TeamDetail, TeamJoinRepo, TeamPatch, TeamRow, TenancyAdminRepo, TenancyError, TenancyReadRepo,
+    TenancyRepo,
 };
 
+use super::failure::AdminFailure;
+use super::idempotent::{principal_id, request_digest, resolve};
+use super::scope::failure;
 use super::settings::Namespace;
 use crate::license::{Gate, GatedObject, LicenseError};
 
 use crate::license::LicenseHandle;
+
+/// The most members one bulk addition may hold.
+pub const MEMBER_BULK_MAX: usize = 100;
 
 /// Organization, team, project, user, membership, ServiceAccount, tag, grant and limit
 /// writes.
@@ -597,6 +605,74 @@ where
             .await
     }
 
+    /// Adds users to a team in one request, all or nothing, under the caller's `Idempotency-Key`:
+    /// every member is held to the same checks as a single addition (the role within the caller's
+    /// ceiling, the caller outranking what the user already holds there), and one refused member
+    /// refuses the request with nothing written. A retry of the same request answers with the
+    /// stored reply; the same key with another request is a mismatch. `request` is the body as
+    /// received, for the digest.
+    pub async fn add_team_members_bulk(
+        &self,
+        actor: &Actor,
+        team: TeamId,
+        members: Vec<(UserId, Role)>,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<serde_json::Value, AdminFailure> {
+        let key = resolve(RequiredPolicy::Required, Some(idem_key))?
+            .ok_or(AdminFailure::IdempotencyKeyRequired)?;
+        if members.is_empty() || members.len() > MEMBER_BULK_MAX {
+            return Err(AdminFailure::InvalidRequest {
+                reason: format!("`members` holds 1 to {MEMBER_BULK_MAX} entries"),
+            });
+        }
+        let target = self
+            .tenancy
+            .authorized_target(actor, AdminResource::Memberships, LimitTarget::Team(team))
+            .await
+            .map_err(failure)?;
+        let org = target.org.ok_or(AdminFailure::Forbidden)?;
+        let mut seen = BTreeSet::new();
+        let mut items = Vec::with_capacity(members.len());
+        for (user, role) in members {
+            if !seen.insert(user) {
+                return Err(AdminFailure::InvalidRequest {
+                    reason: "a user appears more than once in `members`".to_owned(),
+                });
+            }
+            ceiling(actor, role, &target).map_err(failure)?;
+            self.tenancy
+                .check_member(actor, AdminResource::Memberships, user, &target)
+                .await
+                .map_err(failure)?;
+            items.push(BulkNewMember {
+                audit: self.tenancy.audit(actor),
+                membership: NewMembership {
+                    user,
+                    org,
+                    team: Some(team),
+                    project: None,
+                    role,
+                },
+                id: MembershipId::new(self.tenancy.next_ulid()),
+            });
+        }
+        let reply = serde_json::json!({
+            "ids": items.iter().map(|item| item.id.to_string()).collect::<Vec<_>>(),
+        });
+        let idem = IdempotencyKey {
+            principal_id: principal_id(actor),
+            key,
+            request_sha256: request_digest("team-members-bulk", Some(&team.to_string()), request),
+        };
+        match self.admin.add_members_bulk(&idem, &items, &reply).await {
+            Ok(BulkMembersOutcome::Applied) => Ok(reply),
+            Ok(BulkMembersOutcome::Replayed(original)) => Ok(original),
+            Ok(BulkMembersOutcome::Mismatch) => Err(AdminFailure::IdempotencyMismatch),
+            Err(refused) => Err(failure(refused.error)),
+        }
+    }
+
     pub fn new(tenancy: Tenancy<R, G>, admin: A, gate: Gate<L, G>) -> Self {
         Self {
             tenancy,
@@ -1033,6 +1109,7 @@ flows! {
         fn list_members(&self, actor: &Actor, org: Option<OrgId>, team: Option<TeamId>, after: Option<MembershipId>, limit: u32) -> Result<Vec<MemberRow>, TenancyError>;
         fn list_joinable_teams(&self, actor: &Actor, after: Option<(String, TeamId)>, limit: u32) -> Result<Vec<TeamRow>, TenancyError>;
         fn join_team(&self, actor: &Actor, team: TeamId) -> Result<MembershipId, TenancyError>;
+        fn add_team_members_bulk(&self, actor: &Actor, team: TeamId, members: Vec<(UserId, Role)>, idem_key: &str, request: &serde_json::Value) -> Result<serde_json::Value, AdminFailure>;
         fn update_org(&self, actor: &Actor, id: OrgId, expected_version: u64, patch: OrgPatch) -> Result<u64, TenancyError>;
         fn update_team(&self, actor: &Actor, id: TeamId, expected_version: u64, patch: TeamPatch) -> Result<u64, TenancyError>;
         fn update_project(&self, actor: &Actor, id: ProjectId, expected_version: u64, patch: ProjectPatch) -> Result<u64, TenancyError>;
