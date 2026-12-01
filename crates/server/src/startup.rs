@@ -91,6 +91,7 @@ use litellm_infra_http::{Egress, HttpClients, SystemResolver};
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::health_checks::PgHealthChecks;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::credentials::{PgCredentialRepo, PgOauthCredentialRepo};
 use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
@@ -172,6 +173,7 @@ use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
 use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
 use crate::mcp_gateway;
 use crate::mcp_wiring;
+use crate::ops_wiring::{self, OpsParts};
 use crate::p9_wiring;
 use crate::providers::{self, NativeDeps, ProductionCredentials};
 use crate::signals::ShutdownSignals;
@@ -681,6 +683,10 @@ async fn start(
     );
     let probe_providers = Arc::clone(&providers.registry);
     let probe_credentials = Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>;
+    let ops_providers = Arc::clone(&probe_providers);
+    let ops_credentials = Arc::clone(&probe_credentials);
+    let ops_health = Arc::clone(&health_store) as Arc<dyn HealthStore>;
+    let ops_billing = billing.clone();
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
@@ -781,6 +787,24 @@ async fn start(
         },
         life.tasks(),
     )?;
+    let ops_routes = ops_wiring::routes(OpsParts {
+        identity: &identity,
+        cfg,
+        pools: &pools,
+        http: boot.http.clone(),
+        redis: redis.clone(),
+        keys: keys.clone(),
+        readiness: readiness.handle.clone(),
+        health: ops_health,
+        billing: ops_billing,
+        instance,
+        snapshot: snapshot.clone(),
+        providers: ops_providers,
+        credentials: ops_credentials,
+        kek_ids: secrets.keyring.kek_ids(),
+        credential_service: Arc::clone(&credential_service),
+        team_sealer: Arc::clone(&team_sealer),
+    })?;
     let search_routes = serving.as_ref().map(|inference| {
         p9_wiring::search_routes(
             &pools,
@@ -819,7 +843,8 @@ async fn start(
                     pools: &pools,
                     redis: &mcp_redis,
                     keys: &mcp_keys,
-                })),
+                }))
+                .merge(ops_routes),
         )
         .await?,
     );
@@ -1166,7 +1191,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let health_view = HealthView::new(store.clone(), Arc::clone(&clock))
         .with_cooldown_metrics(snapshot.clone(), Arc::clone(&service_metrics))
         .with_cooldown_alerts(p8.ops())
-        .with_alert_windows(p8.windows(), snapshot.clone(), p8.slow_after());
+        .with_alert_windows(p8.windows(), snapshot.clone(), p8.slow_after())
+        .with_health_history(Arc::new(PgHealthChecks::new(pools)), instance);
     let health = Arc::new(if cfg.alerting.notify_recovery {
         health_view.with_recovery_alerts()
     } else {
@@ -2085,7 +2111,9 @@ fn scheduler(
         clock: Arc::new(SystemClock),
         ids: Arc::new(UlidGen),
         instance,
-    })));
+    })
+    .with_health_log(Arc::new(PgHealthChecks::new(pools))),
+    ));
     Ok(jobs)
 }
 

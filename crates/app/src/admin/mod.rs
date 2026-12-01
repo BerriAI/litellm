@@ -23,11 +23,13 @@ macro_rules! flows {
 pub mod audit;
 pub mod billing_ops;
 pub mod budgets;
+pub mod cache;
 pub mod cascade;
 pub mod end_user_admin;
 pub mod exports;
 pub mod failure;
 pub mod grants;
+pub mod health;
 pub mod idempotent;
 pub mod key_storage;
 pub mod key_views;
@@ -38,7 +40,9 @@ pub mod scope;
 pub mod settings;
 pub mod spend;
 pub mod throttle;
+pub mod system;
 pub mod me;
+pub mod provider_connections;
 pub mod tenancy;
 pub mod users;
 

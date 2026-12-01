@@ -220,7 +220,7 @@ impl AdminRig {
             Authenticator::new(
                 PgPrincipalRepo::new(&base.pools),
                 limiter,
-                snapshot,
+                snapshot.clone(),
                 SystemClock,
                 UlidGen,
                 AuthConfig {
@@ -259,6 +259,10 @@ impl AdminRig {
             OsSecretRng,
             BASE_URL,
         ));
+        let license_flows = Arc::new(LicenseApi::new(
+            Arc::clone(&base.service),
+            Arc::clone(&providers),
+        ));
         let (invitations, delivery) = build_onboarding(&base);
         let admin_auth = AdminAuth::new(
             Arc::new(ApiAuthenticator::new(Arc::clone(&authenticator))),
@@ -284,10 +288,7 @@ impl AdminRig {
                 Arc::clone(&authenticator),
                 Argon2Hasher::new(),
             )),
-            license: Arc::new(LicenseApi::new(
-                Arc::clone(&base.service),
-                Arc::clone(&providers),
-            )),
+            license: Arc::clone(&license_flows),
             providers,
             scim,
             domains: Arc::new(EmailDomains::new(
@@ -531,7 +532,24 @@ impl AdminRig {
             )),
             public_edge.clone(),
         ));
+
+        let me_routes = litellm_api_http::admin::me::profile_router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::me::MeService::new(
+                PgTenancyRepo::new(&base.pools),
+                Arc::clone(&license_flows),
+            )),
+            public_edge.clone(),
+        );
+        let ops_routes = super::admin_ops::routes(
+            &base,
+            snapshot,
+            admin_auth.clone(),
+            public_edge.clone(),
+        );
         let app = admin_router(state)
+            .merge(me_routes)
+            .merge(ops_routes)
             .merge(playground_router(
                 admin_auth,
                 Arc::clone(&playground_keys),

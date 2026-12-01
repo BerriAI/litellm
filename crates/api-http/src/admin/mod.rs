@@ -11,16 +11,16 @@
 
 pub mod agents;
 pub mod audit;
-
 pub mod billing_ops;
 pub mod bootstrap;
 pub mod budgets;
+pub mod cache;
 pub mod diagnostics;
 pub mod error;
 pub mod etag;
-
 pub mod exports;
 pub mod extract;
+pub mod health;
 pub mod identity;
 pub mod invitations;
 pub mod keys;
@@ -43,10 +43,12 @@ pub mod policies;
 pub mod policy_templates;
 pub mod projects;
 pub mod prompts;
+pub mod provider_connections;
 pub mod sandbox;
 pub mod search_tools;
 pub mod settings;
 pub mod spend;
+pub mod system;
 pub mod teams;
 pub mod tenant_objects;
 pub mod tools;

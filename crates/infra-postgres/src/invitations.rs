@@ -8,7 +8,8 @@ use jiff::Timestamp;
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{InvitationId, OrgId, TeamId};
 use litellm_ports::identity::{
-    ClaimError, IdentityRepoError, InvitationClaim, InvitationRepo, InvitationRow, NewInvitation,
+    AcceptError, ClaimError, ExistingAcceptance, IdentityRepoError, InvitationClaim,
+    InvitationRepo, InvitationRow, NewInvitation, TokenRotation,
 };
 use litellm_ports::license::LimitContext;
 use litellm_ports::tenancy::{AuditEntry, TenancyError};
@@ -184,7 +185,99 @@ fn invitation_write_error(e: sqlx::Error) -> IdentityRepoError {
     }
 }
 
+fn accept_failed(e: impl std::fmt::Display) -> AcceptError {
+    AcceptError::Persistence(e.to_string())
+}
+
 impl InvitationRepo for PgInvitationRepo {
+    async fn accept_existing(
+        &self,
+        audit: &AuditEntry,
+        now: Timestamp,
+        a: &ExistingAcceptance,
+    ) -> Result<(), AcceptError> {
+        let mut tx = self.admin.begin().await.map_err(accept_failed)?;
+        let invitation = to_uuid(a.invitation.ulid());
+        let accepted = accept(&mut tx, invitation, now)
+            .await
+            .map_err(accept_failed)?
+            .ok_or(AcceptError::NotAcceptable)?;
+        let inserted = sqlx::query!(
+            "INSERT INTO memberships (id, user_id, org_id, team_id, role)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+            to_uuid(a.membership.ulid()),
+            to_uuid(a.user.ulid()),
+            accepted.org_id,
+            accepted.team_id,
+            accepted.role
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(accept_failed)?;
+        if inserted.rows_affected() == 0 {
+            // Dropping the transaction rolls the acceptance back: the invitation stays pending.
+            return Err(AcceptError::AlreadyMember);
+        }
+        let org = org_id(accepted.org_id);
+        bump_org(&mut tx, org).await.map_err(accept_failed)?;
+        let details = json!({"user": a.user.to_string(), "role": accepted.role});
+        audit_invitation(
+            &mut tx,
+            audit,
+            "invitation.accept_existing",
+            (a.invitation, org, accepted.team_id.map(team_id)),
+            &details,
+        )
+        .await
+        .map_err(accept_failed)?;
+        tx.commit().await.map_err(accept_failed)
+    }
+
+    async fn rotate_token(
+        &self,
+        audit: &AuditEntry,
+        id: InvitationId,
+        expect: Option<&[u8; 32]>,
+        new: &[u8; 32],
+        why: TokenRotation,
+    ) -> Result<[u8; 32], IdentityRepoError> {
+        let mut tx = self.admin.begin().await.map_err(persistence)?;
+        let rotated = sqlx::query!(
+            r#"WITH previous AS (
+                 SELECT id, token_sha256 FROM invitations
+                  WHERE id = $1 AND ($2::bytea IS NULL OR token_sha256 = $2)
+                    AND accepted_at IS NULL AND revoked_at IS NULL
+                  FOR UPDATE)
+               UPDATE invitations i SET token_sha256 = $3
+                 FROM previous p WHERE i.id = p.id
+             RETURNING i.org_id, i.team_id, p.token_sha256 AS "previous!""#,
+            to_uuid(id.ulid()),
+            expect.map(<[u8; 32]>::as_slice),
+            new.as_slice()
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::NotFound)?;
+        let previous = <[u8; 32]>::try_from(rotated.previous.as_slice())
+            .map_err(|_| persistence("stored token hash has the wrong length"))?;
+        let action = match why {
+            TokenRotation::Resend => "invitation.resend",
+            TokenRotation::UndoResend => "invitation.resend_undelivered",
+        };
+        audit_invitation(
+            &mut tx,
+            audit,
+            action,
+            (id, org_id(rotated.org_id), rotated.team_id.map(team_id)),
+            &json!({}),
+        )
+        .await
+        .map_err(persistence)?;
+        tx.commit().await.map_err(persistence)?;
+        Ok(previous)
+    }
+
     async fn create(
         &self,
         audit: &AuditEntry,

@@ -159,6 +159,12 @@ pub struct MeReply {
     pub user_id: Option<String>,
     #[schema(value_type = Vec<Object>)]
     pub grants: Vec<serde_json::Value>,
+    pub permissions: Vec<String>,
+    pub features: std::collections::BTreeMap<String, bool>,
+    pub orgs: Vec<String>,
+    pub teams: Vec<String>,
+    #[schema(value_type = Vec<Object>)]
+    pub roles: Vec<serde_json::Value>,
 }
 
 #[derive(OpenApi)]
@@ -1426,6 +1432,58 @@ const TABLE_ROUTES: &[(&str, &str, &str, &str)] = &[
         "/admin/v1/billing-operations/{id}/resolve",
         "billing-operations",
         "resolve_operation",
+    ),
+    ("POST", "/admin/v1/invitations/{id}/resend", "invitations", "resend"),
+    ("POST", "/admin/v1/me/invitations/accept", "me", "accept_invitation"),
+    ("GET", "/admin/v1/deployments/{id}/health-checks", "health", "history"),
+    ("POST", "/admin/v1/deployments/{id}/health-checks", "health", "manual_check"),
+    ("GET", "/admin/v1/health/latest", "health", "latest"),
+    ("GET", "/admin/v1/deployments/{id}/contract-pause", "health", "contract_pause"),
+    (
+        "POST",
+        "/admin/v1/deployments/{id}/clear-contract-pause",
+        "health",
+        "clear_contract_pause",
+    ),
+    ("GET", "/admin/v1/deployments/{id}/k8s-pods", "health", "k8s_pods"),
+    ("GET", "/admin/v1/system/warnings", "system", "warnings"),
+    ("PATCH", "/admin/v1/system/warnings/{id}", "system", "acknowledge"),
+    ("GET", "/admin/v1/system/instances", "system", "instances"),
+    ("GET", "/admin/v1/system/dependencies", "system", "dependencies"),
+    ("POST", "/admin/v1/system/dependencies:test", "system", "dependencies_test"),
+    ("GET", "/admin/v1/system/secret-backends", "system", "secret_backends"),
+    (
+        "POST",
+        "/admin/v1/system/secret-backends:test",
+        "system",
+        "secret_backends_test",
+    ),
+    ("GET", "/admin/v1/system/egress-ips", "system", "egress_ips"),
+    ("GET", "/admin/v1/system/kek", "system", "kek"),
+    ("POST", "/admin/v1/system/kek", "system", "rotate_kek"),
+    ("GET", "/admin/v1/job-runs", "system", "job_runs"),
+    ("GET", "/admin/v1/cache/ping", "cache", "ping"),
+    ("GET", "/admin/v1/cache/info", "cache", "info"),
+    ("POST", "/admin/v1/cache/keys:delete", "cache", "delete_key"),
+    ("POST", "/admin/v1/cache/flush", "cache", "flush"),
+    ("GET", "/admin/v1/me/provider-connections", "me", "provider_connections"),
+    (
+        "POST",
+        "/admin/v1/me/provider-connections/{credential_name}/start",
+        "me",
+        "provider_connection_start",
+    ),
+    (
+        "POST",
+        "/admin/v1/me/provider-connections/{credential_name}/poll",
+        "me",
+        "provider_connection_poll",
+    ),
+    (
+        "DELETE",
+        "/admin/v1/me/provider-connections/{credential_name}",
+        "me",
+        "provider_connection_delete",
     ),
 ];
 

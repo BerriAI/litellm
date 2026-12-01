@@ -1213,3 +1213,9 @@ langgraph（`POST {base}/runs/wait`）、langflow（`POST {base}/api/v1/run/{flo
 ## 98. P10 页面批（p10-pages，Tasks 37、38、39、42、43，2026-12-01）
 
 欠账与未验证项：(1) SCIM 一次性明文：网关侧由 `http_identity::admin_scim::scim_token_plaintext_is_in_the_creating_response_only`（带 scim 授权的进程内 AdminRig）覆盖；页面侧 `pages_admin_panel::scim_token_plaintext_is_shown_once_and_not_after_reload` 里那一次 POST 的应答由测试按网关自己的形状给出，因为服务进程只信任生产授权公钥，进程里不可能存在带 scim 授权的提供方。(2) 自锁确认（allowlist 写入排除当前 IP）属 p10-tenancy 的 Task 6，页面保留"尚不可用"说明。(3) 所有"网关没有该路由"的功能页面显示"尚不可用"并列出所缺路由，路由到位后改成列表或表单，不虚构调用。(4) Playwright 三个页面用例只在浏览器可用时跑。(5) 未用真实应答验证的形状：`mcp-settings/semantic-filter` 与 `platform-settings/auth` 的版本号在应答体的 `version` 里（没有 ETag），已按处理器源码改为 If-Match 取自该字段。
+
+## 99. P10 运维面登记（Tasks 14、15、21、22、23；2026-12-01）
+
+欠账（均为代码已写、未经真实依赖验证）：(1) 邀请投递：测试网关没有邮件通道，`accept_existing` 与 `resend` 只经记录型假 `InvitationDelivery` 验证；真实 SMTP 或 API 投递后，需验证重发链接只到达被邀请地址、旧链接立即失效。(2) SSO 已验证邮箱：`SessionRecord.sso_verified_email` 只在可信 provider 断言 `email_verified = true` 的 SSO 登录写入（`LoginOrchestrator::asserted_verified_email`），需用真实 OIDC provider（如 Keycloak）走一遍“登录、接受邀请”；本批次没有为登录路径写 provider 级测试。(3) 手动健康检查：`ActiveProbe::check_now` 对真实上游的调用与计费（`platform-system`、`org-system` 团队）未经真实上游验证，live 用例 `live::health_admin::manual_check_against_a_real_upstream` 未写。(4) 手动检查每 deployment 每分钟 1 次：窗口以库中最近 `manual` 行与本实例内存共同判定，多个实例同一瞬间并发各可多放行 1 次。(5) K8s pod 发现：`GET /deployments/{id}/k8s-pods` 的新查询只经假 `PodLookup` 验证，未对真实 CoreDNS 验证。(6) Redis cache flush：用有界 `SCAN` + `UNLINK` 按 namespace 的 hash tag 清除；集群模式下的行为只经单节点 Redis 验证。(7) secret 后端连接测试：`POST /system/secret-backends:test` 只报告配置状态，因为各后端没有不解析引用的连通性接口，真实连通性未验证。(8) 个人 provider 连接（`/me/provider-connections`）整体未实现，原因见 progress ledger。
+
+(p10-ops 补充，2026-12-01) 个人 provider 连接：`live::provider_connections::github_device_flow`（真实 GitHub device flow、Copilot 席位检查与账户 login 查询）未写，现有测试只对本机假授权服务（`app::admin::provider_connections`）。手动健康检查的每分钟窗口由 Redis `SET NX PX` 保证，只经单个 Redis 与两个服务实例的测试验证；Redis 集群模式未验证。

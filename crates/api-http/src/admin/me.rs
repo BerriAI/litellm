@@ -8,7 +8,7 @@ use axum::extract::{Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use http::StatusCode;
-use litellm_app::admin::me::{KeyError, PlaygroundFlows};
+use litellm_app::admin::me::{KeyError, MeFlows, PlaygroundFlows};
 use litellm_app::identity::local::LocalFlows;
 use litellm_domain::authz::{Caller, RoleScope};
 use litellm_domain::ids::TeamId;
@@ -28,8 +28,22 @@ where
     Lo: LocalFlows,
 {
     Router::new()
-        .route("/admin/v1/me", get(me::<Au, Lo>))
         .route("/admin/v1/me/password", post(change_password::<Au, Lo>))
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+/// `GET /admin/v1/me`: the caller, its grants, permissions and licensed features.
+pub fn profile_router<Au, P>(auth: Au, service: Arc<P>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    P: MeFlows,
+{
+    Router::new()
+        .route("/admin/v1/me", get(me::<Au, P>))
         .with_state(Group {
             auth,
             service,
@@ -56,11 +70,12 @@ fn caller_kind(caller: &Caller) -> &'static str {
 }
 
 #[utoipa::path(get, path = "/admin/v1/me", tag = "me", responses((status = 200, body = crate::admin::openapi::MeReply), (status = 401, body = crate::admin::openapi::ErrorEnvelope)))]
-async fn me<Au: AdminAuthority, Lo: LocalFlows>(
-    State(_): State<Group<Au, Lo>>,
+async fn me<Au: AdminAuthority, P: MeFlows>(
+    State(st): State<Group<Au, P>>,
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     let actor = &caller.actor;
+    let profile = st.service.profile(actor).await;
     let grants: Vec<Value> = actor
         .subject
         .grants
@@ -71,6 +86,13 @@ async fn me<Au: AdminAuthority, Lo: LocalFlows>(
         "caller": caller_kind(&actor.subject.caller),
         "user_id": own_user(actor),
         "grants": grants,
+        "permissions": profile.permissions,
+        "features": profile.features,
+        "orgs": profile.orgs,
+        "teams": profile.teams,
+        "roles": profile.roles.iter()
+            .map(|grant| json!({"role": grant.role.name(), "scope": scope_json(grant.scope)}))
+            .collect::<Vec<_>>(),
     })))
 }
 

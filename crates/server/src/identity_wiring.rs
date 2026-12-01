@@ -25,6 +25,7 @@ use litellm_app::admin::limits::LimitTemplateAdmin;
 use litellm_app::admin::users::UserAdmin;
 use litellm_app::billing::ManualResolution;
 use litellm_app::admin::key_views::KeyViews;
+use litellm_app::admin::me::MeService;
 use litellm_app::admin::keys::{KeyStores, Keys};
 use litellm_app::admin::settings::SettingsAdmin;
 use litellm_app::admin::spend::SpendAdmin;
@@ -397,16 +398,25 @@ pub(crate) async fn build(
     ));
     let admin_auth = AdminAuth::new(Arc::clone(&api), Arc::clone(&sessions), edge.clone())
         .with_throttle(admin_throttle);
+    let license_api = Arc::new(LicenseApi::new(
+        Arc::clone(&service),
+        Arc::clone(&providers),
+    ));
+    let me_routes = admin::me::profile_router(
+        admin_auth.clone(),
+        Arc::new(MeService::new(
+            PgTenancyRepo::new(parts.pools),
+            Arc::clone(&license_api),
+        )),
+        edge.clone(),
+    );
     let admin = AdminState {
         auth: admin_auth.clone(),
         bootstrap: Arc::new(Bootstrapper::new(
             Arc::clone(parts.authenticator),
             Argon2Hasher::new(),
         )),
-        license: Arc::new(LicenseApi::new(
-            Arc::clone(&service),
-            Arc::clone(&providers),
-        )),
+        license: Arc::clone(&license_api),
         providers,
         scim: Arc::clone(&scim),
         domains: Arc::new(EmailDomains::new(
@@ -658,6 +668,7 @@ pub(crate) async fn build(
         edge,
     }))
     .merge(admin::router(admin))
+    .merge(me_routes)
     .merge(playground_routes)
     .merge(settings_routes)
     .merge(budget_routes)
@@ -712,6 +723,11 @@ impl Identity {
 
     pub(crate) fn edge(&self) -> PublicEdge {
         self.edge.clone()
+    }
+
+    /// The published license evaluation, for the system warnings.
+    pub(crate) fn license(&self) -> LicenseHandle {
+        self.license.clone()
     }
 
     /// The leader-elected jobs of the license and the identity domain claims (§8.16, D35), on

@@ -12,6 +12,7 @@ mod identity_wiring;
 mod mcp_adapters;
 mod mcp_gateway;
 mod mcp_wiring;
+mod ops_wiring;
 mod p4_wiring;
 mod p8_wiring;
 mod p9_wiring;
