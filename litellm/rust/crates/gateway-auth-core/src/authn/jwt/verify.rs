@@ -1,8 +1,16 @@
+#[cfg(feature = "fips")]
+use std::sync::LazyLock;
 use std::{collections::HashSet, iter, time::Duration};
 
 use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{
     Algorithm, AlgorithmFamily, DecodingKey, Header, Validation, dangerous::insecure_decode_claims,
+};
+#[cfg(feature = "fips")]
+use jsonwebtoken::{
+    DecodingKeyKind,
+    crypto::{CryptoProvider, JwtVerifier, aws_lc},
+    signature,
 };
 use litellm_config::{JwtIssuerConfig, OneOrMany};
 use serde_json::{Map, Value, json};
@@ -590,7 +598,7 @@ fn decode(
     checks: &Checks<'_>,
 ) -> Result<Map<String, Value>, TokenError> {
     #[cfg(feature = "fips")]
-    let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+    let _ = FIPS_PROVIDER.install_default();
     let (key, validation) = verifier(jwk)?;
     let payload = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation)?.claims;
     validate_claims(&payload, checks)?;
@@ -761,20 +769,67 @@ fn verifier(key: &Map<String, Value>) -> Result<(DecodingKey, Validation), KeyEr
 }
 
 /// The key AWS-LC's FIPS module verifies with: `n` and `e` without leading zero bytes, which it refuses, and `n` of an
-/// even number of bits, the modulus length FIPS 186-5 specifies and the module's service indicator approves.
+/// even number of bits, the modulus length FIPS 186-5 specifies and the module's service indicator approves. A key over
+/// [`RSA_MAX_BITS`] is left to [`FIPS_PROVIDER`], so it fails as in the default build whatever its parity.
 #[cfg(feature = "fips")]
 fn fips_rsa_key(key: DecodingKey) -> Result<DecodingKey, KeyError> {
-    let jsonwebtoken::DecodingKeyKind::RsaModulusExponent { n, e } = key.kind() else {
+    let DecodingKeyKind::RsaModulusExponent { n, e } = key.kind() else {
         return Ok(key);
     };
     let (n, e) = (without_leading_zeros(n), without_leading_zeros(e));
-    let bits = n
-        .first()
-        .map_or(0, |top| n.len() * 8 - top.leading_zeros() as usize);
-    if bits % 2 == 1 {
+    let bits = rsa_bits(n);
+    if bits % 2 == 1 && bits <= RSA_MAX_BITS {
         return Err(KeyError::OddRsaKeySize { bits });
     }
     Ok(DecodingKey::from_rsa_raw_components(n, e))
+}
+
+/// The largest RSA modulus the default build verifies, the RustCrypto `rsa` crate's `RsaPublicKey::MAX_SIZE`.
+#[cfg(feature = "fips")]
+const RSA_MAX_BITS: usize = 4096;
+
+/// jsonwebtoken's AWS-LC provider, except that an RSA key over [`RSA_MAX_BITS`] never verifies. The default build's
+/// `rsa` crate refuses such a key when it checks the signature, after every header check, and so does this.
+#[cfg(feature = "fips")]
+static FIPS_PROVIDER: LazyLock<CryptoProvider> = LazyLock::new(|| CryptoProvider {
+    verifier_factory: fips_verifier,
+    ..aws_lc::DEFAULT_PROVIDER.clone()
+});
+
+#[cfg(feature = "fips")]
+fn fips_verifier(
+    algorithm: &Algorithm,
+    key: &DecodingKey,
+) -> jsonwebtoken::errors::Result<Box<dyn JwtVerifier>> {
+    match key.kind() {
+        DecodingKeyKind::RsaModulusExponent { n, .. } if rsa_bits(n) > RSA_MAX_BITS => {
+            Ok(Box::new(OversizedRsaKey(*algorithm)))
+        }
+        _ => (aws_lc::DEFAULT_PROVIDER.verifier_factory)(algorithm, key),
+    }
+}
+
+#[cfg(feature = "fips")]
+struct OversizedRsaKey(Algorithm);
+
+#[cfg(feature = "fips")]
+impl signature::Verifier<Vec<u8>> for OversizedRsaKey {
+    fn verify(&self, _: &[u8], _: &Vec<u8>) -> Result<(), signature::Error> {
+        Err(signature::Error::new())
+    }
+}
+
+#[cfg(feature = "fips")]
+impl JwtVerifier for OversizedRsaKey {
+    fn algorithm(&self) -> Algorithm {
+        self.0
+    }
+}
+
+#[cfg(feature = "fips")]
+fn rsa_bits(n: &[u8]) -> usize {
+    n.first()
+        .map_or(0, |top| n.len() * 8 - top.leading_zeros() as usize)
 }
 
 #[cfg(feature = "fips")]
@@ -949,6 +1004,114 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
 -----END PRIVATE KEY-----
 ";
     const RSA_2049_N: &str = "AXOGo05uzQP3iy1rXmNuwv7dUyssHD0azGGOOR5pH_8i1kmAMDT2TGSh77qFb0b8IelvHX6n-YriDFARkYa509SWrSw9pnJ3mEC28anI-JzDcKvX1MFadOTmJq7KVZdjNpnGFubTWJlTJ0moKvdzx3IcHx9Otf4Y81gKmJA_Qgt00V9Of7IeOePqIY6bdXF8JXO8AjbY1G6JJTqlHaSKojBlH1DQ0x3lkosAQNn5i0-gL5RjRnZI6MUcYI4JkVf94c7anRC2q5k0PqZ_wd2HmIgwqiuutPR1_QgRcGm7iMQYx8g9KQMjR6gsSkLUWZlSMJ14k3qLzExuZaoUcfn0w90";
+    const RSA_4096_PEM: &str = "-----BEGIN PRIVATE KEY-----
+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
+Cjd9Fsj/D+878sX+cv7D+7KBOn9BMQ==
+-----END PRIVATE KEY-----
+";
+    const RSA_4096_N: &str = "x6uJIN1NNXThfHOOjwiQFUoB-PRXrGssGgv9j802z4oJ9H0Ljt5KQ8IQwNvjoKxAkmxrK26VJcWh4ZjRKVzAkY-dzHKm09GeWDBItbfZ3L-ZFKwGF84AXQQbSuSiR1pOVNZ6qfaGQAGJbvdlpM4-ihyMegwFedC3ULJ_UlK5igTKTQUFbIs6WQmZT-MQr-XByAyPYXSTp8Pabwa_HBBdnBWRRnj0PXZiC_B_CtZuyvJhl-vt0bZ0ESKV4aejedkTEtq8qyZv4r2C8GW0HcFO68EmrDLTdWj_NcljXzBfaTafAd7nhezX1zzd7-fk9SFobCENi3thcnz0rmDW2YaKB0uQXvUPAkryHLhzRcTl4v2PzS8IFz1Cai_fBzN4006NghJssFfd_I1CVA-mkSRWFg8s5rk8IpNP8vybY-rx0Qs4BWdCp2JGa-MmIcuu6YJBTBUYOrA5FMoBLh6KsCL8RyUbr35xQL9MU61E-pNSjpd7twjyO7TDC6EBCw3y1l8_-exZF-vrU5Q6O-M0LwK4sqk1jPwBWCC41A9bIfVgaR0-p06qBkLrZwXY4BS30rSbVu9s4W7Gr-vYePBrvD74f_bp_MZEdzYJLLMidwEjEzAHBBSwymBJ9ATJfOYUoJxqasKiNJTRRjt7l9UwxJkepaEXJa1WOmXxzPpOYjDvEac";
+    const RSA_4097_PEM: &str = "-----BEGIN PRIVATE KEY-----
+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
+TxTXpWYCaYLW5xaYIZpnw1GpjbHIsX3M
+-----END PRIVATE KEY-----
+";
+    const RSA_4097_N: &str = "AeUyqQBdMJlwkCMxKDyMVj_zUAzshlCjdG0ipxBQX02LLtVizhGl84zsFF3p2ih1ah2YFCb_hlCww-BEfw7hLvgY08xc0giqYIzjYe9FsV70tGRmdRqP30dU9awwhUU7by3XilkNQebI_2sNrxP7-tDbEYlkCCjNk8ieBSSM3PpU2Ppmk8t_PxCQSDa6TRJ1hKJ8n63mStQXGmqD5BGfId6O1FRnK02Na2Vjan4Pa1HFiICeua4z5z-HdDh_em3bPdF2hVtJmIRMU5ZlDLUBQO-uqcz41_rrpWZnEWFwI6S3fYO9OA29Nx7vKR1OU8g_JxcPVrvjX1QXLVdFZfgnTZn3EvfJo7DWCsaATDWLDSgP_VzQczj6YI8oLNtBd1XsRRpdo4Q9tNIOqtZgBOdfm4gR7m5CmKWA3SL-1YDHc8ilcVrncqnr5C4-zNHyXv7fiUWu4CEkkdSg9iyOnokrJiTxMruYCScv348ViKVe9gmhsX0bJw1HREY_NTVFxzWZydYL3e3uy5IKqin6EnURTYmqtxahnGi8C58S8_6zMatER32ktEZw_uSutMngFCjHbGmcnFin35SOlMvko7AXFW6E3g27rvirBZ5Yze7Ueod9685KVDjY0P7kuavP3y9SU5s_fE2Zu7hasYJgrLJdp1aEjAfoh8rbSzd5_9QUt6-l";
 
     #[derive(Clone, Copy)]
     enum Signer {
@@ -959,6 +1122,8 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
         Secret,
         Rsa1024,
         Rsa2049,
+        Rsa4096,
+        Rsa4097,
     }
 
     fn b64(value: &Value) -> String {
@@ -974,6 +1139,8 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             Signer::Secret => Ok(EncodingKey::from_secret(b"shared-secret")),
             Signer::Rsa1024 => EncodingKey::from_rsa_pem(RSA_1024_PEM.as_bytes()),
             Signer::Rsa2049 => EncodingKey::from_rsa_pem(RSA_2049_PEM.as_bytes()),
+            Signer::Rsa4096 => EncodingKey::from_rsa_pem(RSA_4096_PEM.as_bytes()),
+            Signer::Rsa4097 => EncodingKey::from_rsa_pem(RSA_4097_PEM.as_bytes()),
         }
         .unwrap();
         let input = format!("{}.{}", b64(&header), b64(&claims));
@@ -1156,6 +1323,35 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             Err(VerifyDenial::Invalid(refusal_in_fips_build).into())
         } else {
             Ok(Claims(object(claims)))
+        };
+        assert_eq!(verified, expected);
+    }
+
+    #[rstest]
+    #[case::rsa_4096(Signer::Rsa4096, RSA_4096_N, true)]
+    #[case::rsa_4097(Signer::Rsa4097, RSA_4097_N, false)]
+    #[tokio::test]
+    async fn both_builds_verify_rsa_keys_up_to_4096_bits_and_no_larger(
+        settings: JwtSettings,
+        #[case] signer: Signer,
+        #[case] n: &str,
+        #[case] verifies: bool,
+    ) {
+        let claims = json!({"sub": "user"});
+        let host = host(&[(JWKS, jwks(&[rsa_jwk("k", n)]))]);
+
+        let verified = verify(
+            &host,
+            &token(Algorithm::RS256, signer, Some("k"), claims.clone()),
+            &settings,
+            AT,
+        )
+        .await;
+
+        let expected = if verifies {
+            Ok(Claims(object(claims)))
+        } else {
+            Err(VerifyDenial::Invalid(TokenError::Jwt(ErrorKind::InvalidSignature.into())).into())
         };
         assert_eq!(verified, expected);
     }
