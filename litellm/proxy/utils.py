@@ -20,12 +20,14 @@ from collections.abc import (
     Awaitable,
     Callable,
     Coroutine,
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
 )
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
@@ -2101,46 +2103,78 @@ def _record_suppressed_guardrail_metrics() -> bool:
     )
 
 
-async def _queue_guardrail_evaluations(entries: object, start_time: datetime) -> None:
+async def _queue_guardrail_evaluations(
+    entries: object, start_time: datetime, kept_row_evaluations: Iterable[tuple[str, str]] = ()
+) -> None:
     from litellm.proxy.guardrails.usage_tracking import queue_unlogged_guardrail_metrics
 
     try:
-        await queue_unlogged_guardrail_metrics(entries, start_time)
+        await queue_unlogged_guardrail_metrics(entries, start_time, kept_row_evaluations=kept_row_evaluations)
     except (AttributeError, TypeError, ValueError):
         verbose_proxy_logger.warning("Skipped malformed guardrail evaluations for the Guardrails Monitor")
 
 
-async def queue_suppressed_failure_guardrail_metrics(
+@dataclass(slots=True)
+class _KeptFailureGuardrailEvaluations:
+    call_id: str
+    actions: tuple[tuple[str, str], ...] = ()
+
+
+_kept_failure_spend_log: Final[ContextVar[_KeptFailureGuardrailEvaluations | None]] = ContextVar(
+    "kept_failure_spend_log", default=None
+)
+
+
+def note_kept_failure_spend_log(request: Mapping[str, object], payload: Mapping[str, object]) -> None:
+    kept: Final = _kept_failure_spend_log.get()
+    if kept is not None and kept.call_id == (request.get("parent_request_id") or request.get("litellm_call_id")):
+        from litellm.proxy.guardrails.usage_tracking import spend_log_guardrail_actions
+
+        try:
+            kept.actions += spend_log_guardrail_actions(payload)
+        except (AttributeError, TypeError, ValueError):
+            verbose_proxy_logger.warning("Skipped malformed spend-log evaluations for the Guardrails Monitor")
+
+
+@contextlib.asynccontextmanager
+async def record_suppressed_failure_guardrail_metrics(
     request: Mapping[str, object],
     start_time: datetime,
     original_exception: Exception,
     *,
     request_evaluations: Sequence[StandardLoggingGuardrailInformation] | None = None,
-) -> None:
+) -> AsyncIterator[None]:
     from litellm.proxy.auth.auth_utils import is_authentication_failure
 
     if not _record_suppressed_guardrail_metrics():
+        yield
         return
     if (
         is_authentication_failure(original_exception)
         or request.get(FAILURE_ROW_ALREADY_WRITTEN_KEY) is FAILURE_ROW_ALREADY_WRITTEN
     ):
+        yield
         return
     metadata: Final = _as_str_mapping(request.get(get_metadata_variable_name_from_kwargs(request)))
     entries: Final = (
         metadata.get("standard_logging_guardrail_information") if request_evaluations is None else request_evaluations
     )
-    await _queue_guardrail_evaluations(entries, start_time)
     logging_obj: Final = request.get("litellm_logging_obj")
-    if isinstance(logging_obj, Logging) and logging_obj.raw_guardrail_evaluations:
-        recorded: Final = (
-            recorded_guardrail_information(request) if request_evaluations is None else request_evaluations
-        )
-        recorded_ids: Final = frozenset(map(id, recorded))
-        await _queue_guardrail_evaluations(
-            tuple(entry for entry in logging_obj.raw_guardrail_evaluations if id(entry) not in recorded_ids),
-            start_time,
-        )
+    raw: Final = logging_obj.raw_guardrail_evaluations if isinstance(logging_obj, Logging) else ()
+    call_id: Final = request.get("litellm_call_id")
+    if not entries and not raw:
+        yield
+        return
+    recorded: Final = recorded_guardrail_information(request) if request_evaluations is None else request_evaluations
+    recorded_ids: Final = frozenset(map(id, recorded))
+    kept: Final = _KeptFailureGuardrailEvaluations(call_id if isinstance(call_id, str) else "")
+    token: Final = _kept_failure_spend_log.set(kept if kept.call_id else None)
+    try:
+        yield
+    finally:
+        _kept_failure_spend_log.reset(token)
+        await _queue_guardrail_evaluations(entries, start_time, kept.actions)
+        await _queue_guardrail_evaluations(tuple(entry for entry in raw if id(entry) not in recorded_ids), start_time)
 
 
 def _proxy_only_error_logged_metadata_keys(*, authenticated: bool, past_pre_call: bool) -> frozenset[str]:
@@ -4877,14 +4911,30 @@ class ProxyLogging:
         )
 
         record_suppressed_metrics: Final = record_guardrail_metrics and not reply_logs_success
-        if isinstance(logging_obj, Logging) and record_suppressed_metrics and error_type != ProxyErrorTypes.auth_error:
-            await queue_suppressed_failure_guardrail_metrics(
+        async with (
+            record_suppressed_failure_guardrail_metrics(
                 cast(Mapping[str, object], request_data),  # cast-ok: proxy request bodies have string keys
                 logging_obj.start_time,
                 original_exception,
                 request_evaluations=guardrail_evaluations,
             )
+            if isinstance(logging_obj, Logging)
+            and record_suppressed_metrics
+            and error_type != ProxyErrorTypes.auth_error
+            else contextlib.nullcontext()
+        ):
+            return await self._dispatch_post_call_failure_hooks(
+                request_data, original_exception, user_api_key_dict, traceback_str, logging_obj
+            )
 
+    async def _dispatch_post_call_failure_hooks(
+        self,
+        request_data: dict[str, object],  # mutable-ok: failure callbacks use the shared request
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None,
+        logging_obj: object,
+    ) -> HTTPException | None:
         # Remove before callbacks iterate — not serialisable
         request_data.pop("litellm_logging_obj", None)
 
@@ -4905,7 +4955,7 @@ class ProxyLogging:
                 DERIVED_POST_CALL_FAILURE_PROXY_FIELDS,
                 HookArgs(
                     auth=user_api_key_dict,
-                    request=request_data,  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request dict
+                    request=request_data,
                     result=original_exception,
                     traceback_str=redacted_traceback_str,
                 ),

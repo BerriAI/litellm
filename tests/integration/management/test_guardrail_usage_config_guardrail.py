@@ -196,12 +196,13 @@ def test_usage_detail_serves_the_stored_runs_of_a_guardrail_removed_from_config(
 
 
 @pytest.mark.parametrize(
-    ("disable_error_logs", "raw_input_mode"),
+    ("disable_error_logs", "raw_input_mode", "enable_error_logs_during_failure"),
     [
-        pytest.param(True, None, id="no-error-logs"),
-        pytest.param(False, None, id="error-logs"),
-        pytest.param(True, "sequential", id="raw-input"),
-        pytest.param(True, "parallel", id="parallel-raw-input"),
+        pytest.param(True, None, False, id="no-error-logs"),
+        pytest.param(False, None, False, id="error-logs"),
+        pytest.param(True, "sequential", False, id="raw-input"),
+        pytest.param(True, "parallel", False, id="parallel-raw-input"),
+        pytest.param(True, None, True, id="enable-error-logs-during-failure"),
     ],
 )
 @pytest.mark.parametrize("use_spend_logs_ledger", [True, False], ids=["rust-writer", "python-writer"])
@@ -211,6 +212,7 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
     disable_error_logs: bool,
     use_spend_logs_ledger: bool,
     raw_input_mode: str | None,
+    enable_error_logs_during_failure: bool,
 ) -> None:
     reply: Final = Reply(
         body=json.dumps(
@@ -233,6 +235,22 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
     config["general_settings"]["disable_error_logs"] = disable_error_logs
     config["general_settings"]["use_spend_logs_ledger"] = use_spend_logs_ledger
     config["litellm_settings"]["cache"] = False
+    if enable_error_logs_during_failure:
+        (tmp_path / "reload_logging.py").write_text(
+            """
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy import proxy_server
+
+
+class EnableErrorLogs(CustomLogger):
+    async def async_post_call_failure_hook(self, **kwargs):
+        proxy_server.general_settings["disable_error_logs"] = False
+
+
+logger = EnableErrorLogs()
+"""
+        )
+        config["litellm_settings"]["callbacks"] = ["reload_logging.logger"]
     config["guardrails"] = [
         {
             "guardrail_name": name,
@@ -283,7 +301,7 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
 
             overview: Final = eventually(
                 lambda: proxy.get("/guardrails/usage/overview", window),
-                lambda body: (body["totalRequests"], body["totalBlocked"], body["passRate"]) == (3, 2, 33.3),
+                lambda body: body["totalRequests"] >= 3,
                 seconds=35,
                 return_last_on_timeout=True,
             )
@@ -294,10 +312,11 @@ def test_blocked_guardrails_are_counted_with_or_without_error_logs(
                 (model,),
                 database_url=database_url,
             )
-            assert logs == ([] if disable_error_logs else [{"status": "failure"}] * 2)
+            logs_enabled: Final = not disable_error_logs or enable_error_logs_during_failure
+            assert logs == ([{"status": "failure"}] * 2 if logs_enabled else [])
             output_id: Final = string_value(listed_guardrail(proxy, "output-filter")["guardrail_id"])
             indexed: Final = proxy.get("/guardrails/usage/logs", {"guardrail_id": output_id})
-            assert indexed["total"] == (0 if disable_error_logs else 1), indexed
+            assert indexed["total"] == (1 if logs_enabled else 0), indexed
 
 
 def test_copied_raw_policy_pipeline_blocks_are_counted_without_failure_logs(gateway: Gateway, tmp_path: Path) -> None:

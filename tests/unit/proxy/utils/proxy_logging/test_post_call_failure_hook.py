@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -1224,6 +1224,63 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     assert recorded == ["failure"]
+
+
+@pytest.mark.asyncio
+async def test_enabling_error_logs_during_guardrail_failure_counts_the_kept_row_once(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.guardrails import usage_tracking
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+    class EnableErrorLogs(CustomLogger):
+        async def async_post_call_failure_hook(self, **kwargs):
+            proxy_server.general_settings["disable_error_logs"] = False
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"disable_error_logs": True, "use_spend_logs_ledger": False})
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
+    prisma = MagicMock()
+    prisma.spend_log_transactions = []
+    prisma._spend_log_transactions_lock = asyncio.Lock()
+    prisma.db.litellm_dailyguardrailmetrics.upsert = AsyncMock()
+    prisma.db.litellm_spendlogguardrailindex.create_many = AsyncMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr("litellm.proxy.utils.PrismaClient.spend_log_queue_bytes", 0)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [EnableErrorLogs(), ProxyDBLogger(spend_writer=lambda: proxy_logging.db_spend_update_writer)],
+    )
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime(2026, 1, 2, tzinfo=timezone.utc),
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "blocked"}],
+        litellm_call_id="blocked-during-error-log-reload",
+        metadata={
+            "standard_logging_guardrail_information": [
+                {"guardrail_name": "local-block", "guardrail_status": "guardrail_intervened"}
+            ]
+        },
+    )
+    request["litellm_logging_obj"] = logging_obj
+
+    await proxy_logging.post_call_failure_hook(
+        request_data=request,
+        original_exception=GuardrailRaisedException(guardrail_name="local-block", message="blocked"),
+        user_api_key_dict=make_user_api_key_auth(request_route="/chat/completions"),
+    )
+
+    assert [row["status"] for row in prisma.spend_log_transactions] == ["failure"]
+    await usage_tracking.process_spend_logs_guardrail_usage(prisma, prisma.spend_log_transactions)
+    counts = [
+        (create["requests_evaluated"], create["blocked_count"])
+        for call in prisma.db.litellm_dailyguardrailmetrics.upsert.call_args_list
+        if (create := call.kwargs["data"]["create"])["guardrail_id"] == "local-block"
+    ]
+    assert counts == [(1, 1)]
 
 
 @pytest.mark.asyncio

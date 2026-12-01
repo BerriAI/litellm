@@ -4,6 +4,7 @@ import copy
 import json
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -119,7 +120,7 @@ from litellm.proxy.utils import (
     FAILURE_ROW_ALREADY_WRITTEN_KEY,
     count_request_input_tokens,
     handle_exception_on_proxy,
-    queue_suppressed_failure_guardrail_metrics,
+    record_suppressed_failure_guardrail_metrics,
 )
 from litellm.responses.input_items_query import INPUT_ITEMS_QUERY_KEYS
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
@@ -2795,8 +2796,8 @@ async def _bill_rejected_frame(
     connection's slot and TPM reservation, alerting) belong to the live connection, which stays open. Billing never
     replaces the guardrail's own error."""
     start_time: Final = frame_data.get("start_time")
-    if isinstance(start_time, datetime):
-        await queue_suppressed_failure_guardrail_metrics(
+    async with (
+        record_suppressed_failure_guardrail_metrics(
             frame_data,
             start_time,
             exception,
@@ -2809,20 +2810,25 @@ async def _bill_rejected_frame(
                 else None
             ),
         )
-    for callback in litellm.callbacks:
-        if isinstance(callback, ProxyDBLogger):
-            try:
-                await callback.async_post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # bare dict
-                    request_data=frame_data, original_exception=exception, user_api_key_dict=user_api_key_dict
-                )
-            except Exception:  # noqa: BLE001  # billing never replaces the guardrail's own error
-                verbose_proxy_logger.exception("[Non-Blocking] Responses WebSocket: billing a rejected frame failed")
-    from litellm.proxy.hooks.rust_spend_logger import bill_failure_in_rust
+        if isinstance(start_time, datetime)
+        else nullcontext()
+    ):
+        for callback in litellm.callbacks:
+            if isinstance(callback, ProxyDBLogger):
+                try:
+                    await callback.async_post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # bare dict
+                        request_data=frame_data, original_exception=exception, user_api_key_dict=user_api_key_dict
+                    )
+                except Exception:  # noqa: BLE001  # billing never replaces the guardrail's own error
+                    verbose_proxy_logger.exception(
+                        "[Non-Blocking] Responses WebSocket: billing a rejected frame failed"
+                    )
+        from litellm.proxy.hooks.rust_spend_logger import bill_failure_in_rust
 
-    try:
-        await bill_failure_in_rust(user_api_key_dict, exception, frame_data)
-    except Exception:  # noqa: BLE001  # billing never replaces the guardrail's own error
-        verbose_proxy_logger.exception("[Non-Blocking] Responses WebSocket: billing a rejected frame failed")
+        try:
+            await bill_failure_in_rust(user_api_key_dict, exception, frame_data)
+        except Exception:  # noqa: BLE001  # billing never replaces the guardrail's own error
+            verbose_proxy_logger.exception("[Non-Blocking] Responses WebSocket: billing a rejected frame failed")
 
 
 def _recorded_pii_tokens(metadata: object) -> Mapping[str, str]:

@@ -17,7 +17,7 @@ from collections.abc import (
     MutableMapping,
     Sequence,
 )
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import reduce
@@ -192,7 +192,7 @@ from litellm.proxy.route_priority import (
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
 from litellm.proxy.utils import (
     normalize_route_for_root_path,
-    queue_suppressed_failure_guardrail_metrics,
+    record_suppressed_failure_guardrail_metrics,
 )
 from litellm.repositories.team_repository import TeamRepository
 from litellm.secret_managers.main import get_secret_str
@@ -1644,13 +1644,13 @@ def _observed_failure_evaluations(
     return merge_guardrail_evaluation_copies(observed, recorded_guardrail_information(request, include_tuples=True))
 
 
-async def _queue_passthrough_guardrail_block(
+def _record_passthrough_guardrail_block(
     error: "ModifyResponseException",
     logging_obj: LiteLLMLoggingObj,
     payload: Mapping[str, object],
     post_call_data: Mapping[str, object] | None,
     observed_evaluations: Sequence[StandardLoggingGuardrailInformation],
-) -> None:
+) -> AbstractAsyncContextManager[None]:
     live_raw_evaluations: Final = error.raw_scan_live_evaluations
     carried_evaluations: Final = (
         merge_guardrail_evaluation_copies(
@@ -1660,7 +1660,7 @@ async def _queue_passthrough_guardrail_block(
         if live_raw_evaluations is None
         else live_raw_evaluations
     )
-    await queue_suppressed_failure_guardrail_metrics(
+    return record_suppressed_failure_guardrail_metrics(
         {**payload, "litellm_logging_obj": logging_obj},
         logging_obj.start_time,
         error,
@@ -2570,20 +2570,23 @@ async def pass_through_request(
                 url=url,
                 builtin_provider_route=builtin_provider_route,
             )
-            if logging_obj is not None:
-                await _queue_passthrough_guardrail_block(
+            async with (
+                _record_passthrough_guardrail_block(
                     e,
                     logging_obj,
                     modified_response_payload,
                     post_call_guardrail_data,
                     observed_evaluations,
                 )
-            await proxy_logging_obj.post_call_failure_hook(
-                user_api_key_dict=user_api_key_dict,
-                original_exception=e,
-                request_data=modified_response_payload,
-                record_guardrail_metrics=False,
-            )
+                if logging_obj is not None
+                else nullcontext()
+            ):
+                await proxy_logging_obj.post_call_failure_hook(
+                    user_api_key_dict=user_api_key_dict,
+                    original_exception=e,
+                    request_data=modified_response_payload,
+                    record_guardrail_metrics=False,
+                )
         except Exception:
             verbose_proxy_logger.warning(
                 "pass_through_endpoint: post_call_failure_hook raised during guardrail block",

@@ -5,6 +5,7 @@ insert into SpendLogGuardrailIndex when spend logs are written.
 
 import asyncio
 import json
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
@@ -541,25 +542,38 @@ def _evaluation_counts(actions: Iterable[str]) -> Mapping[str, int]:
 
 
 async def queue_unlogged_guardrail_metrics(
-    guardrail_information: object, start_time: datetime, pending: PendingRollups = _PENDING_ROLLUPS
+    guardrail_information: object,
+    start_time: datetime,
+    pending: PendingRollups = _PENDING_ROLLUPS,
+    *,
+    kept_row_evaluations: Iterable[tuple[str, str]] = (),
 ) -> None:
     if not guardrail_information:
         return
     date: Final = _date_str(start_time)
-    evaluations: Final = sorted(
+    evaluations: Final = Counter(
         (guardrail_id, action)
         for guardrail_id, action, _ in _guardrail_evaluations(_GUARDRAIL_ENTRIES.validate_python(guardrail_information))
         if action != "not_run"
     )
+    unlogged: Final = evaluations - Counter(kept_row_evaluations)
     counts: Final = MappingProxyType(
         {
             _MetricsKey(guardrail_id, date): _evaluation_counts(action for _, action in group)
-            for guardrail_id, group in groupby(evaluations, key=lambda evaluation: evaluation[0])
+            for guardrail_id, group in groupby(sorted(unlogged.elements()), key=lambda evaluation: evaluation[0])
         }
     )
     if counts:
         async with pending.lock:
             pending.merge_metrics(counts)
+
+
+def spend_log_guardrail_actions(payload: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (guardrail_id, action)
+        for guardrail_id, action, _ in _guardrail_evaluations(_parse_guardrail_info_from_payload(payload))
+        if action != "not_run"
+    )
 
 
 async def _record_guardrail_usage(

@@ -248,17 +248,23 @@ class SpendLogHost:
 
     def after_write(self, request: Mapping[str, object]) -> None:
         from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj
+        from litellm.proxy.utils import note_kept_failure_spend_log
 
+        payload: Final = _payload(_written_row(request))
+        kept: Final = request.get("spend_logs_kept") is True
+        kwargs: Final = _row_kwargs(request.get("position"))
+        if kept and payload.get("status") == "failure":
+            note_kept_failure_spend_log(kwargs, payload)
         _spawn(
             proxy_logging_obj.db_spend_update_writer.record_after_ledger_row(
-                payload=_payload(_written_row(request)),
+                payload=payload,
                 prisma_client=prisma_client,
-                kwargs=_row_kwargs(request.get("position")),
+                kwargs=kwargs,
                 completion_response=_response(),
                 hashed_token=_text(request.get("token")),
                 team_id=_text(request.get("team_id")),
                 billable_cost=_cost(request.get("billable_cost")),
-                spend_logs_kept=request.get("spend_logs_kept") is True,
+                spend_logs_kept=kept,
                 claimed=request.get("claimed") is True,
             ),
             "spend log post-write",
