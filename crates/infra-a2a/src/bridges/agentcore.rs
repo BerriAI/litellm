@@ -228,7 +228,7 @@ fn reply_of(answer: &Map<String, Value>) -> Result<BridgeReply, A2aError> {
     if text.is_empty() && state_of(result).is_some_and(|state| FAILED_STATES.contains(&state)) {
         return Err(A2aError::Status { status: 502 });
     }
-    Ok(BridgeReply { text })
+    Ok(BridgeReply { text, usage: None })
 }
 
 impl AgentBridge for AgentCoreBridge {

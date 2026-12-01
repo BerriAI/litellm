@@ -213,6 +213,12 @@ impl BoundGuardrails {
         self.buffered.contains(plugin_id)
     }
 
+    /// Whether a `post_call` pipeline holds the response of this stream. Such a pipeline reads the
+    /// text of the response only, so a request that offers the model tools cannot be streamed.
+    pub fn buffers_any_response(&self) -> bool {
+        !self.buffered.is_empty()
+    }
+
     /// The error a stream the guard stopped ends with. A stop no guardrail's check caused, or one
     /// caused by a guardrail this request is not bound to, fails closed.
     pub fn stream_abort_error(&self, abort: StreamAbort) -> AppError {

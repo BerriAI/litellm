@@ -2030,3 +2030,47 @@ async fn a_pipeline_steps_guardrail_is_not_also_checked_on_the_stream_by_itself(
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_streamed_request_that_offers_tools_is_refused_while_a_post_call_pipeline_checks_the_response()
+ {
+    bounded(async {
+        let mut rig = Rig::open("binder_pipeline_stream_tools", Setup::default()).await;
+        let _seen = streamed_pipeline_world(
+            &mut rig,
+            "home-stream-tools",
+            json!({ "guardrail": "pipeline-probe" }),
+        )
+        .await;
+        let tool = json!({"type": "function", "function": {"name": "send", "parameters": {"type": "object"}}});
+        let streamed = json!({
+            "model": "home-stream-tools",
+            "stream": true,
+            "tools": [tool],
+            "messages": [{ "role": "user", "content": "hi" }],
+        });
+        let (_request, outcome) = call(&rig, streamed).await;
+        assert!(
+            matches!(outcome, Err(AppError::InvalidRequest { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(rig.stack.operations().await, 0, "refused before admission");
+
+        let empty = json!({
+            "model": "home-stream-tools",
+            "stream": true,
+            "tools": [],
+            "messages": [{ "role": "user", "content": "hi" }],
+        });
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            delta(json!({ "role": "assistant", "content": "" })),
+            delta(json!({ "content": "fine" })),
+            finish(),
+        ]);
+        let (_request, outcome) = call(&rig, empty).await;
+        assert!(outcome.is_ok(), "an empty tool list offers nothing: {:?}", outcome.err());
+        rig.close().await;
+    })
+    .await;
+}

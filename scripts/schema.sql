@@ -194,6 +194,8 @@ CREATE TABLE agents (
   secrets bytea, secrets_team uuid REFERENCES teams (id),
   enabled boolean NOT NULL DEFAULT true, execution_mode text NOT NULL DEFAULT 'autonomous' CHECK (execution_mode IN ('autonomous','delegated')),
   price jsonb, require_trace_id boolean NOT NULL DEFAULT false, guardrails text[] NOT NULL DEFAULT '{}', limit_policy jsonb,
+  bridge_config jsonb,   -- the platform parameters of a bridged agent, typed per backend_kind (§8.23.7); NULL for a2a
+  CHECK (backend_kind <> 'a2a' OR bridge_config IS NULL),
   visibility text NOT NULL DEFAULT 'private' CHECK (visibility IN ('private','public')), public boolean NOT NULL DEFAULT false,
   identity_managed boolean NOT NULL DEFAULT false, created_by_user_id uuid REFERENCES users (id),
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),

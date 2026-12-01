@@ -180,7 +180,7 @@ impl WatsonxOrchestrateBridge {
             return Err(A2aError::Status { status: 502 });
         }
         let text = result_text(&run).ok_or(A2aError::Malformed)?;
-        Ok(BridgeReply { text })
+        Ok(BridgeReply { text, usage: None })
     }
 
     async fn send(
