@@ -55,7 +55,6 @@ _DRAIN_LOG_INTERVAL: Final = 5.0
 _CONNECTION: Final = b"connection"
 _CONNECTION_CLOSE: Final = (_CONNECTION, b"close")
 _HTTP1_VERSIONS: Final = frozenset(("1.0", "1.1"))
-_HANDSHAKE_ANSWERS: Final = frozenset(("websocket.accept", "websocket.close"))
 
 
 def _parse_float(raw: str) -> float | None:
@@ -412,7 +411,7 @@ class _HandshakeAwareSend:
         GracefulShutdownManager.request_started()
 
     async def __call__(self, message: Message) -> None:
-        if message["type"] in _HANDSHAKE_ANSWERS:
+        if message["type"] in ("websocket.accept", "websocket.close"):
             self.end()
         await self._send(message)
         if message["type"] == "websocket.http.response.body" and not message.get("more_body", False):

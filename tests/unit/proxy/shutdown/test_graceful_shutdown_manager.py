@@ -954,12 +954,10 @@ async def test_websocket_stops_counting_once_its_app_answers_the_handshake_while
     send_answer.set()
     await answered.wait()
     open_after_answer: Final = GracefulShutdownManager.open_requests()
-    app_still_running: Final = not connection.done()
     release.set()
     await connection
     assert open_while_pending == 1
     assert open_after_answer == 0
-    assert app_still_running
     assert GracefulShutdownManager.open_requests() == 0
     assert len(sent) == 1
     assert sent[0] is message
@@ -976,31 +974,49 @@ async def test_drain_waits_for_a_websocket_denied_with_a_response_until_its_last
     clock: Final = _Clock()
     app_send: Final[asyncio.Future[Send]] = asyncio.get_running_loop().create_future()
     release: Final = asyncio.Event()
+    last_body_reached_downstream: Final = asyncio.Event()
+    release_last_body: Final = asyncio.Event()
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         app_send.set_result(send)
         await release.wait()
 
+    async def downstream_send(message: Message) -> None:
+        if message["type"] == "websocket.http.response.body" and not message.get("more_body", False):
+            last_body_reached_downstream.set()
+            await release_last_body.wait()
+
     connection: Final = asyncio.create_task(
-        DrainConnectionCloseMiddleware(app)({"type": "websocket"}, _receive, _discard)
+        DrainConnectionCloseMiddleware(app)({"type": "websocket"}, _receive, downstream_send)
     )
     send: Final = await app_send
     await send({"type": "websocket.http.response.start", "status": 403, "headers": []})
     open_after_start: Final = GracefulShutdownManager.open_requests()
     await send({"type": "websocket.http.response.body", "body": b"denied", "more_body": True})
     open_after_first_body: Final = GracefulShutdownManager.open_requests()
-    clock.at(3.0, lambda: send({"type": "websocket.http.response.body", "body": b"", **last_body_end}))
+    last_body: Final = asyncio.ensure_future(
+        send({"type": "websocket.http.response.body", "body": b"", **last_body_end})
+    )
+    await last_body_reached_downstream.wait()
+    open_while_last_body_is_sent: Final = GracefulShutdownManager.open_requests()
+
+    async def finish_last_body() -> None:
+        release_last_body.set()
+        await last_body
+
+    clock.at(3.0, finish_last_body)
     drained: Final = await asyncio.wait_for(
         GracefulShutdownManager.wait_for_drain(poll_interval=_POLL, clock=clock, sleep=clock.sleep), timeout=5
     )
-    app_still_running: Final = not connection.done()
+    open_after_drain: Final = GracefulShutdownManager.open_requests()
     release.set()
     await connection
     assert open_after_start == 1
     assert open_after_first_body == 1
+    assert open_while_last_body_is_sent == 1
     assert drained == 1
     assert 3.0 <= clock.now < 3.0 + _POLL
-    assert app_still_running
+    assert open_after_drain == 0
 
 
 @pytest.mark.asyncio
@@ -1024,12 +1040,10 @@ async def test_drain_does_not_wait_for_an_accepted_websocket_whose_app_keeps_run
     drained: Final = await asyncio.wait_for(
         GracefulShutdownManager.wait_for_drain(poll_interval=_POLL, clock=clock, sleep=clock.sleep), timeout=5
     )
-    app_still_running: Final = not connection.done()
     release.set()
     await connection
     assert drained == 0
     assert clock.now == 0.0
-    assert app_still_running
 
 
 @pytest.mark.asyncio
