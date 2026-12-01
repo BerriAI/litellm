@@ -711,7 +711,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         anthropic_messages_optional_request_params: dict,
         litellm_params: GenericLiteLLMParams,
         headers: dict,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         No transformation is needed for Anthropic messages
 
@@ -826,7 +826,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             anthropic_messages_optional_request_params.get("thread")  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict
         ):
             messages = strip_advisor_blocks_from_messages(
-                messages, drop_params=getattr(litellm_params, "drop_params", None)
+                messages, drop_params=getattr(litellm_params, "drop_params", None), model=model
             )
 
         gated: Final = (

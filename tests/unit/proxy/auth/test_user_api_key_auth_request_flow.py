@@ -25,7 +25,7 @@ from starlette.routing import Route
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import RustTeamMembershipRepository
+from litellm.rust_bridge._rust import RustTeamMembershipRepository
 from tests.unit.proxy.rust_auth_stores import (
     FakeTeamMembershipStore,
     FakeTeamStore,

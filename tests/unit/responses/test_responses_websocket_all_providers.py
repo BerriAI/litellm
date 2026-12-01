@@ -357,6 +357,55 @@ class TestManagedWebSocketHandlerIntegration:
         ]
 
     @pytest.mark.asyncio
+    async def test_managed_socket_reports_a_turn_s_client_error_with_its_openai_type_code_and_param(self, monkeypatch):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        import litellm
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+        not_found: Final = litellm.BadRequestError(
+            message="Previous response with id 'resp_gone' not found.",
+            model="anthropic/claude-sonnet-4-5",
+            llm_provider="anthropic",
+            body={
+                "message": "Previous response with id 'resp_gone' not found.",
+                "type": "invalid_request_error",
+                "param": "previous_response_id",
+                "code": "previous_response_not_found",
+            },
+        )
+        monkeypatch.setattr(litellm, "aresponses", AsyncMock(side_effect=not_found))
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        handler: Final = ManagedResponsesWebSocketHandler(
+            websocket=websocket,
+            model="anthropic/claude-sonnet-4-5",
+            logging_obj=Logging(
+                model="anthropic/claude-sonnet-4-5",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="test-id",
+                function_id="test-func",
+            ),
+        )
+
+        await handler._process_response_create(
+            json.dumps({"type": "response.create", "input": "hi", "previous_response_id": "resp_gone"})
+        )
+
+        error_event: Final = json.loads(websocket.send_text.await_args_list[-1].args[0])
+        assert error_event["status"] == 400
+        assert {key: error_event["error"][key] for key in ("type", "code", "param")} == {
+            "type": "invalid_request_error",
+            "code": "previous_response_not_found",
+            "param": "previous_response_id",
+        }
+
+    @pytest.mark.asyncio
     async def test_managed_socket_unmasks_the_reply_with_the_frame_guard_s_pii_tokens(self, monkeypatch):
         import json
         from unittest.mock import AsyncMock, MagicMock
@@ -1702,12 +1751,20 @@ class TestWebSocketErrorHandling:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("provider_answer", "expected_status"),
+        ("provider_answer", "expected_status", "expected_type"),
         [
-            (httpx.Response(400, json={"error": {"message": "bad input", "type": "invalid_request_error"}}), 400),
-            (httpx.Response(429, json={"error": {"message": "slow down", "type": "rate_limit_error"}}), 429),
-            (httpx.Response(503, json={"error": {"message": "overloaded", "type": "server_error"}}), 503),
-            (httpx.ConnectError("connection refused"), 500),
+            (
+                httpx.Response(400, json={"error": {"message": "bad input", "type": "invalid_request_error"}}),
+                400,
+                "invalid_request_error",
+            ),
+            (
+                httpx.Response(429, json={"error": {"message": "slow down", "type": "rate_limit_error"}}),
+                429,
+                "rate_limit_exceeded",
+            ),
+            (httpx.Response(503, json={"error": {"message": "overloaded", "type": "server_error"}}), 503, "server_error"),
+            (httpx.ConnectError("connection refused"), 500, "server_error"),
         ],
         ids=["400", "429", "503", "transport-error"],
     )
@@ -1717,6 +1774,7 @@ class TestWebSocketErrorHandling:
         respx_mock: respx.MockRouter,
         provider_answer: httpx.Response | httpx.ConnectError,
         expected_status: int,
+        expected_type: str,
     ) -> None:
         """Codex ignores error frames without a top-level status and hangs until its idle timeout."""
         import litellm
@@ -1752,7 +1810,7 @@ class TestWebSocketErrorHandling:
         assert (error_event["type"], error_event["status"], error_event["error"]["type"]) == (
             "error",
             expected_status,
-            "server_error",
+            expected_type,
         )
 
     @pytest.mark.asyncio
@@ -3245,6 +3303,68 @@ class TestWebSocketTurnAdmission:
         assert [frame["input"] for frame in provider.sent] == forwarded
         assert token_limits.checked == ([(user_api_key_dict, "gpt-5.4")] * 2 if keyed else [])
         assert [(status, error["type"]) for status, error in _errors(websocket)] == ([refusal_frame] if refused else [])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "minute_tokens, forwarded, refusals",
+        [(999, ["one", "two", "three"], []), (1000, ["one"], [(429, "rate_limit_exceeded")] * 2)],
+        ids=["below-the-key-tpm-limit", "at-the-key-tpm-limit"],
+    )
+    async def test_native_socket_refuses_later_turns_once_the_legacy_limiter_sees_the_key_minute_at_its_tpm_limit(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        minute_tokens: int,
+        forwarded: list[str],
+        refusals: list[tuple[int, str]],
+    ) -> None:
+        from unittest.mock import patch
+
+        import litellm
+        from litellm.caching.caching import DualCache
+        from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
+        from litellm.proxy.utils import InternalUsageCache
+
+        opened_at: Final = datetime(2026, 1, 1, 12, 34, 56)
+        legacy_limiter: Final = PROXY_MaxParallelRequestsHandler(
+            internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: opened_at
+        )
+        bucket: Final = f"hashed-key::{opened_at.strftime('%Y-%m-%d-%H-%M')}::request_count"
+        minute_usage: Final = {"current_requests": 1, "current_tpm": minute_tokens, "current_rpm": 1}
+        await legacy_limiter.internal_usage_cache.async_set_cache(
+            key=bucket, value=dict(minute_usage), litellm_parent_otel_span=None
+        )
+        monkeypatch.setattr(litellm, "callbacks", [legacy_limiter])
+        provider: Final = _ProviderResponsesSocket()
+        config: Final = MagicMock(spec=OpenAIResponsesAPIConfig)
+        config.supports_native_websocket.return_value = True
+        config.model_in_websocket_url.return_value = True
+        config.get_websocket_url.return_value = "wss://api.openai.com/v1/responses"
+        config.validate_environment.return_value = {}
+        logging_obj: Final = MagicMock()
+        logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
+        first, second, third = _turn_frames()
+        websocket: Final = _ClientSocket(second, third)
+
+        with patch("websockets.connect", provider.connect):
+            await BaseLLMHTTPHandler().async_responses_websocket(
+                model="gpt-5.4",
+                websocket=websocket,
+                logging_obj=logging_obj,
+                responses_api_provider_config=config,
+                api_key="sk-test",
+                user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+                first_message=first,
+            )
+
+        assert [frame["input"] for frame in provider.sent] == forwarded
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == refusals
+        assert (
+            await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None)
+            == minute_usage
+        )
 
     @pytest.mark.asyncio
     async def test_native_relay_runs_the_guardrail_before_the_deployment_counts_a_turn(self):
@@ -5988,6 +6108,46 @@ class TestNativeWebSocketEncryptedContentAffinity:
         assert connection_logging.litellm_call_id == "connection-call"
         assert reservations[first_turn] == (reservation, reservation)
         assert reservations[second_turn] == (None, None)
+
+    @pytest.mark.parametrize("nested", [False, True], ids=["flat-frame", "nested-frame"])
+    def test_each_turn_logs_every_input_item_of_its_frame(self, nested: bool) -> None:
+        from litellm.integrations.custom_logger import CustomLogger
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.types.utils import CallTypes
+
+        class PreCallRecorder(CustomLogger):
+            def __init__(self) -> None:
+                super().__init__()
+                self.logged_messages: tuple[tuple[object, object], ...] = ()
+
+            def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
+                self.logged_messages = (*self.logged_messages, (messages, kwargs["messages"]))
+
+        turn_input: Final = [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Weather in Bogota?"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Bogota"}'},
+            {"type": "function_call_output", "call_id": "call_1", "output": '{"temp_c": 14}'},
+        ]
+        recorder: Final = PreCallRecorder()
+        connection_logging: Final = Logging(
+            model="gpt-5.4",
+            messages=[],
+            stream=False,
+            call_type=CallTypes.aresponses_websocket.value,
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            litellm_call_id="connection-call",
+            function_id="connection-call",
+            dynamic_input_callbacks=[recorder],
+        )
+        connection_logging.litellm_params = {"metadata": {}}
+        handler: Final = _make_streaming(logging_obj=connection_logging, request_data={})
+
+        params: Final = {"input": turn_input}
+        frame: Final = {"type": "response.create", "response": params} if nested else {"type": "response.create", **params}
+
+        handler._record_client_frame(json.dumps(frame))
+
+        assert recorder.logged_messages == ((turn_input, turn_input),)
 
     @pytest.mark.asyncio
     async def test_bidirectional_forward_returns_the_provider_failure(self):

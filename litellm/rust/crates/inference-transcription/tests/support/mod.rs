@@ -125,7 +125,7 @@ impl TraceCapture {
 }
 
 impl litellm_tracing::Sink for TraceCapture {
-    fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+    fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
         metadata.target().starts_with("litellm_inference")
     }
 

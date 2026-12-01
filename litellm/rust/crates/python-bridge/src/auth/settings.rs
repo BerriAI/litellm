@@ -95,7 +95,7 @@ fn general_settings(
 #[pyclass(
     frozen,
     name = "RustAuthSettings",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct AuthSettings(pub(crate) Settings);
 
