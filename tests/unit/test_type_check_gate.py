@@ -91,6 +91,25 @@ def _stub_env(tmp_path, script_body):
     return tmp_path
 
 
+@pytest.mark.parametrize(
+    ("cpus", "memory_gib", "expected"),
+    [
+        (4, 15.6, 2),  # GitHub ubuntu-latest: four workers exhaust RAM and swap
+        (8, 31.0, 4),
+        (4, 7.5, 1),
+        (16, 2.0, 1),
+        (2, 64.0, 2),
+        (None, 64.0, 1),
+    ],
+)
+def test_basedpyright_threads_fit_cpus_and_physical_memory(cpus, memory_gib, expected):
+    assert gate.basedpyright_threads(cpus, int(memory_gib * 1024**3)) == expected
+
+
+def test_basedpyright_threads_fall_back_to_cpus_when_memory_is_unknown():
+    assert gate.basedpyright_threads(8, None) == 4
+
+
 def test_run_basedpyright_exports_the_raised_heap_to_the_child(tmp_path, monkeypatch):
     captured = tmp_path / "node_options.txt"
     env_dir = _stub_env(
