@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 
 import { Failure } from '../kit/Failure';
 import { PanelView } from '../kit/Panels';
-import { ChatPane, usePlayground } from './playground';
+import { ChatPane, usePlayground } from './playgroundState';
 
 /** Chat with a model the caller may call, through the data plane, with a short-lived key held
  * in memory only. */

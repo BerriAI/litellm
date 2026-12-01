@@ -2,7 +2,7 @@ import { useTranslation } from 'react-i18next';
 
 import { Text } from '../../components/Text';
 import { Failure } from '../kit/Failure';
-import { usePlayground } from './playground';
+import { usePlayground } from './playgroundState';
 
 /** The model ids the caller may call, as the data plane lists them. The page shows no price or
  * context window: `GET /v1/models` does not return one. */

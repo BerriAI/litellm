@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -12,9 +12,22 @@ import { Failure } from './Failure';
 import { IntegrationForm } from './IntegrationForm';
 import { SecretOnce } from './SecretOnce';
 import { useLoad } from './useLoad';
-import type { Field, ListPanel, Panel, RowAction, SettingPanel, Submit, UploadPanel } from './types';
+import type {
+  Field,
+  ListPanel,
+  Panel,
+  ReportPanel,
+  RowAction,
+  RowDetail,
+  SettingPanel,
+  Submit,
+  UploadPanel,
+  WindowSpec,
+} from './types';
+import { defaultWindow, windowFault } from './window';
 import { FieldError, fillPath, pathParams, perform } from './write';
 import type { Values } from './write';
+import { WidgetView } from '../widgets/WidgetView';
 
 type Row = Record<string, unknown>;
 
@@ -127,6 +140,7 @@ function FieldInput({
       );
       break;
     case 'password':
+    case 'secret_json':
       input = (
         <input
           id={id}
@@ -311,23 +325,286 @@ function ParamGate({
   );
 }
 
+/** The `from` and `to` of a window, prefilled; a window the gateway would refuse is refused here,
+ * and nothing is sent. */
+function WindowBar({
+  spec,
+  applied,
+  onApply,
+}: {
+  spec: WindowSpec;
+  applied: Values;
+  onApply: (values: Values) => void;
+}) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState<Values>(applied);
+  const [fault, setFault] = useState<ReturnType<typeof windowFault>>(undefined);
+  return (
+    <form
+      aria-label={t('kit.window')}
+      onSubmit={(event) => {
+        event.preventDefault();
+        const found = windowFault(spec, draft);
+        setFault(found);
+        if (found === undefined) {
+          onApply({ from: (draft['from'] ?? '').trim(), to: (draft['to'] ?? '').trim() });
+        }
+      }}
+    >
+      {(['from', 'to'] as const).map((name) => (
+        <FieldInput
+          key={name}
+          field={{ name }}
+          value={draft[name] ?? ''}
+          onChange={(value) => setDraft((held) => ({ ...held, [name]: value }))}
+          invalid={fault !== undefined}
+        />
+      ))}
+      <button type="submit">{t('actions.apply_window')}</button>
+      {fault === undefined ? null : (
+        <p role="alert">
+          {fault === 'long'
+            ? t('kit.windowTooLong', { days: spec.maxDays })
+            : fault === 'order'
+              ? t('kit.windowOrder')
+              : t('kit.windowInvalid')}
+        </p>
+      )}
+    </form>
+  );
+}
+
+/** The query parameters a reader may set, sent only when filled in. */
+function FilterBar({ names, onApply }: { names: readonly string[]; onApply: (values: Values) => void }) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState<Values>({});
+  if (names.length === 0) return null;
+  return (
+    <form
+      role="search"
+      aria-label={t('kit.filter')}
+      onSubmit={(event) => {
+        event.preventDefault();
+        onApply(draft);
+      }}
+    >
+      {names.map((name) => (
+        <FieldInput
+          key={name}
+          field={{ name }}
+          value={draft[name] ?? ''}
+          onChange={(value) => setDraft((held) => ({ ...held, [name]: value }))}
+          invalid={false}
+        />
+      ))}
+      <button type="submit">{t('actions.filter')}</button>
+    </form>
+  );
+}
+
+function RowsTable({
+  caption,
+  rows,
+  columns,
+  idField,
+  withActions,
+  renderActions,
+}: {
+  caption: string;
+  rows: readonly Row[];
+  columns: readonly string[];
+  idField: string;
+  withActions: boolean;
+  renderActions: (row: Row) => ReactNode;
+}) {
+  const { t } = useTranslation();
+  return (
+    <table>
+      <caption>
+        <Text>{caption}</Text>
+      </caption>
+      <thead>
+        <tr>
+          {columns.map((name) => (
+            <th key={name} scope="col">
+              <Text>{name}</Text>
+            </th>
+          ))}
+          {withActions ? <th scope="col">{t('kit.actions')}</th> : null}
+        </tr>
+      </thead>
+      <tbody>
+        {rows.length === 0 ? (
+          <tr>
+            <td colSpan={Math.max(1, columns.length + (withActions ? 1 : 0))}>{t('table.empty')}</td>
+          </tr>
+        ) : (
+          rows.map((row, at) => (
+            <tr key={scalar(row[idField]) || String(at)}>
+              {columns.map((name) => (
+                <td key={name}>
+                  <Text>{scalar(row[name])}</Text>
+                </td>
+              ))}
+              {withActions ? <td>{renderActions(row)}</td> : null}
+            </tr>
+          ))
+        )}
+      </tbody>
+    </table>
+  );
+}
+
+/** The series of a reply value: rows, or the `items` of an object that holds them. */
+function seriesOf(value: unknown): Row[] | undefined {
+  if (Array.isArray(value)) return value.every(isRow) ? (value as Row[]) : undefined;
+  if (isRow(value) && Array.isArray(value['items'])) return value['items'].filter(isRow);
+  return undefined;
+}
+
+/** A report reply: every series as a table of its own, every other field as text. */
+function ReplyTables({ data, caption }: { data: unknown; caption: string }) {
+  const noActions = () => null;
+  const whole = seriesOf(data);
+  if (whole !== undefined) {
+    return (
+      <RowsTable
+        caption={caption}
+        rows={whole}
+        columns={columnsOf(whole, undefined)}
+        idField="id"
+        withActions={false}
+        renderActions={noActions}
+      />
+    );
+  }
+  if (!isRow(data)) return <ReplyDocument data={data} />;
+  const series = Object.entries(data).flatMap(([name, value]) => {
+    const rows = seriesOf(value);
+    return rows === undefined ? [] : [[name, rows] as const];
+  });
+  const scalars = Object.fromEntries(Object.entries(data).filter(([, value]) => seriesOf(value) === undefined));
+  return (
+    <>
+      {Object.keys(scalars).length === 0 ? null : <ReplyDocument data={scalars} />}
+      {series.map(([name, rows]) => (
+        <RowsTable
+          key={name}
+          caption={name}
+          rows={rows}
+          columns={columnsOf(rows, undefined)}
+          idField="id"
+          withActions={false}
+          renderActions={noActions}
+        />
+      ))}
+    </>
+  );
+}
+
+const BODY_CHARS = 20_000;
+
+/** A row's own document, and its body for a caller who may read bodies: always text, cut at a
+ * fixed length. */
+function RowDetailView({
+  detail,
+  row,
+  context,
+  onClose,
+}: {
+  detail: RowDetail;
+  row: Row;
+  context: Readonly<Record<string, string>>;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const { can } = useMe();
+  const path = fillPath(detail.path, { ...context, ...row });
+  const { state } = useLoad(async (signal) => (await request<unknown>('GET', path, { signal })).data, path);
+  const [shown, setShown] = useState<string | undefined>(undefined);
+  const [failure, setFailure] = useState<unknown>(undefined);
+  const bodyRoute = detail.body !== undefined && can(detail.body.needs) ? detail.body.path : undefined;
+
+  async function readBody(route: string) {
+    setFailure(undefined);
+    try {
+      const reply = await request<unknown>('GET', fillPath(route, { ...context, ...row }));
+      setShown(JSON.stringify(reply.data, null, 2).slice(0, BODY_CHARS));
+    } catch (error) {
+      setFailure(error);
+    }
+  }
+
+  let content: ReactNode;
+  if (state.status === 'loading') content = <p role="status">{t('shell.loading')}</p>;
+  else if (state.status === 'error') content = <Failure error={state.error} />;
+  else content = <ReplyDocument data={state.data} />;
+  return (
+    <div role="group" aria-label={t('kit.detail')}>
+      {content}
+      {bodyRoute === undefined ? null : (
+        <button type="button" onClick={() => void readBody(bodyRoute)}>
+          {t('actions.view_body')}
+        </button>
+      )}
+      {failure === undefined ? null : <Failure error={failure} />}
+      {shown === undefined ? null : (
+        <pre>
+          <Text>{shown}</Text>
+        </pre>
+      )}
+      <button type="button" onClick={onClose}>
+        {t('actions.close')}
+      </button>
+    </div>
+  );
+}
+
 function ListView({ panel }: { panel: ListPanel }) {
   return <ParamGate path={panel.path}>{(context) => <ListData panel={panel} context={context} />}</ParamGate>;
+}
+
+/** The cursor a reply names for its next page. */
+function nextCursor(data: unknown): string | undefined {
+  const held = isRow(data) ? data['next_cursor'] : undefined;
+  return typeof held === 'string' && held !== '' ? held : undefined;
 }
 
 function ListData({ panel, context }: { panel: ListPanel; context: Readonly<Record<string, string>> }) {
   const { t } = useTranslation();
   const offered = useOffered();
   const base = fillPath(panel.path, context);
-  const [draft, setDraft] = useState<Values>({});
   const [applied, setApplied] = useState<Values>({});
-  const path = withQuery(base, applied);
+  const [span, setSpan] = useState<Values>(() =>
+    panel.window === undefined ? {} : defaultWindow(panel.window),
+  );
+  const path = withQuery(base, { ...span, ...applied });
   const { state, reload } = useLoad(
     async (signal) => (await request<unknown>('GET', path, { signal })).data,
     path,
+    panel.poll === undefined ? undefined : panel.poll * 1000,
   );
   const [secret, setSecret] = useState<string | undefined>(undefined);
+  const [selected, setSelected] = useState<Row | undefined>(undefined);
+  // The pages after the first, read by following the cursor; a fresh read drops them.
+  const [extra, setExtra] = useState<{ rows: Row[]; next: string | undefined } | undefined>(undefined);
+  const [moreFailure, setMoreFailure] = useState<unknown>(undefined);
+  useEffect(() => {
+    setExtra(undefined);
+    setMoreFailure(undefined);
+    setSelected(undefined);
+  }, [state]);
   const idField = panel.idField ?? 'id';
+
+  async function loadMore(cursor: string) {
+    setMoreFailure(undefined);
+    try {
+      const reply = (await request<unknown>('GET', withQuery(path, { cursor }))).data;
+      setExtra({ rows: [...(extra?.rows ?? []), ...(rowsOf(reply, panel.items) ?? [])], next: nextCursor(reply) });
+    } catch (error) {
+      setMoreFailure(error);
+    }
+  }
 
   let body: ReactNode;
   if (state.status === 'loading') {
@@ -335,91 +612,75 @@ function ListData({ panel, context }: { panel: ListPanel; context: Readonly<Reco
   } else if (state.status === 'error') {
     body = <Failure error={state.error} />;
   } else {
-    const rows = rowsOf(state.data, panel.items);
-    if (rows === undefined) {
+    const first = rowsOf(state.data, panel.items);
+    if (first === undefined) {
       body = <ReplyDocument data={state.data} />;
     } else {
+      const rows = [...first, ...(extra?.rows ?? [])];
+      const next = extra === undefined ? nextCursor(state.data) : extra.next;
       const columns = columnsOf(rows, panel.columns);
       const actions = (panel.rowActions ?? []).filter(offered);
+      const flagged = panel.flag !== undefined && rows.some((row) => Boolean(row[panel.flag?.field ?? '']));
       body = (
-        <table>
-          <caption>
-            <Text>{path}</Text>
-          </caption>
-          <thead>
-            <tr>
-              {columns.map((name) => (
-                <th key={name} scope="col">
-                  <Text>{name}</Text>
-                </th>
-              ))}
-              {actions.length === 0 ? null : (
-                <th scope="col">{t('kit.actions')}</th>
-              )}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.length === 0 ? (
-              <tr>
-                <td colSpan={Math.max(1, columns.length + (actions.length === 0 ? 0 : 1))}>
-                  {t('table.empty')}
-                </td>
-              </tr>
-            ) : (
-              rows.map((row, at) => (
-                <tr key={scalar(row[idField]) || String(at)}>
-                  {columns.map((name) => (
-                    <td key={name}>
-                      <Text>{scalar(row[name])}</Text>
-                    </td>
-                  ))}
-                  {actions.length === 0 ? null : (
-                    <td>
-                      {actions.map((action) => (
-                        <RowButton
-                          key={action.key}
-                          action={action}
-                          row={row}
-                          idField={idField}
-                          context={context}
-                          onDone={reload}
-                          onSecret={setSecret}
-                        />
-                      ))}
-                    </td>
-                  )}
-                </tr>
-              ))
+        <>
+          {panel.flag !== undefined && flagged ? <p data-notice={panel.flag.field}>{t(panel.flag.text)}</p> : null}
+          <RowsTable
+            caption={path}
+            rows={rows}
+            columns={columns}
+            idField={idField}
+            withActions={actions.length > 0 || panel.detail !== undefined}
+            renderActions={(row) => (
+              <>
+                {panel.detail === undefined ? null : (
+                  <button
+                    type="button"
+                    aria-label={`${t('actions.details')} ${scalar(row[idField])}`}
+                    onClick={() => setSelected(row)}
+                  >
+                    {t('actions.details')}
+                  </button>
+                )}
+                {actions.map((action) => (
+                  <RowButton
+                    key={action.key}
+                    action={action}
+                    row={row}
+                    idField={idField}
+                    context={context}
+                    onDone={reload}
+                    onSecret={setSecret}
+                  />
+                ))}
+              </>
             )}
-          </tbody>
-        </table>
+          />
+          {next === undefined ? null : (
+            <button type="button" onClick={() => void loadMore(next)}>
+              {t('actions.load_more')}
+            </button>
+          )}
+          {moreFailure === undefined ? null : <Failure error={moreFailure} />}
+          {panel.detail === undefined || selected === undefined ? null : (
+            <RowDetailView
+              key={scalar(selected[idField])}
+              detail={panel.detail}
+              row={selected}
+              context={context}
+              onClose={() => setSelected(undefined)}
+            />
+          )}
+        </>
       );
     }
   }
 
   return (
     <>
-      {(panel.filters ?? []).length === 0 ? null : (
-        <form
-          role="search"
-          aria-label={t('kit.filter')}
-          onSubmit={(event) => {
-            event.preventDefault();
-            setApplied(draft);
-          }}
-        >
-          {(panel.filters ?? []).map((name) => (
-            <FieldInput
-              key={name}
-              field={{ name }}
-              value={draft[name] ?? ''}
-              onChange={(value) => setDraft((held) => ({ ...held, [name]: value }))}
-              invalid={false}
-            />
-          ))}
-          <button type="submit">{t('actions.filter')}</button>
-        </form>
+      {panel.window === undefined || panel.window.fixed === true ? null : (
+        <WindowBar spec={panel.window} applied={span} onApply={setSpan} />
       )}
+      <FilterBar names={panel.filters ?? []} onApply={setApplied} />
       {panel.create === undefined || !offered(panel.create) ? null : (
         <WriteForm actionKey="create" submit={panel.create} onDone={reload} context={context} />
       )}
@@ -427,6 +688,34 @@ function ListData({ panel, context }: { panel: ListPanel; context: Readonly<Reco
         <p data-gated={panel.create.widens}>{t('kit.licenseLocked', { feature: panel.create.widens })}</p>
       ) : null}
       {secret === undefined ? null : <SecretOnce secret={secret} onDismiss={() => setSecret(undefined)} />}
+      {body}
+    </>
+  );
+}
+
+function ReportView({ panel }: { panel: ReportPanel }) {
+  return <ParamGate path={panel.path}>{(context) => <ReportData panel={panel} context={context} />}</ParamGate>;
+}
+
+function ReportData({ panel, context }: { panel: ReportPanel; context: Readonly<Record<string, string>> }) {
+  const { t } = useTranslation();
+  const base = fillPath(panel.path, context);
+  const [applied, setApplied] = useState<Values>({});
+  const [span, setSpan] = useState<Values>(() =>
+    panel.window === undefined ? {} : defaultWindow(panel.window),
+  );
+  const path = withQuery(base, { ...span, ...applied });
+  const { state } = useLoad(async (signal) => (await request<unknown>('GET', path, { signal })).data, path);
+  let body: ReactNode;
+  if (state.status === 'loading') body = <p role="status">{t('shell.loading')}</p>;
+  else if (state.status === 'error') body = <Failure error={state.error} />;
+  else body = <ReplyTables data={state.data} caption={path} />;
+  return (
+    <>
+      {panel.window === undefined || panel.window.fixed === true ? null : (
+        <WindowBar spec={panel.window} applied={span} onApply={setSpan} />
+      )}
+      <FilterBar names={panel.filters ?? []} onApply={setApplied} />
       {body}
     </>
   );
@@ -448,7 +737,11 @@ function SettingData({ panel, path }: { panel: SettingPanel; path: string }) {
   if (state.status === 'loading') return <p role="status">{t('shell.loading')}</p>;
   if (state.status === 'error') return <Failure error={state.error} />;
   const { data, etag } = state.data;
-  const held = panel.value !== undefined && isRow(data) ? data[panel.value] : data;
+  const whole = panel.value !== undefined && isRow(data) ? data[panel.value] : data;
+  const held =
+    panel.omit !== undefined && isRow(whole)
+      ? Object.fromEntries(Object.entries(whole).filter(([name]) => !(panel.omit ?? []).includes(name)))
+      : whole;
   const stored = panel.version !== undefined && isRow(data) ? data[panel.version] : undefined;
   const ifMatch =
     etag ?? (typeof stored === 'number' && stored > 0 ? `"${String(stored)}"` : undefined);
@@ -572,6 +865,10 @@ export function PanelView({ panel }: { panel: Panel }) {
       return <IntegrationForm panel={panel} />;
     case 'note':
       return <p>{t(panel.text)}</p>;
+    case 'report':
+      return <ReportView panel={panel} />;
+    case 'widget':
+      return <WidgetView panel={panel} />;
     case 'unavailable':
       return (
         <div role="status" data-unavailable="true">
