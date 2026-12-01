@@ -1483,6 +1483,7 @@ CREATE INDEX oauth_clients_last_used ON oauth_clients (last_used_at);
 CREATE TABLE oauth_grants (
   id uuid PRIMARY KEY, family_id uuid NOT NULL, client_id text NOT NULL REFERENCES oauth_clients (client_id),
   user_id uuid NOT NULL REFERENCES users (id), team_id uuid REFERENCES teams (id), kind text NOT NULL CHECK (kind IN ('mcp','cli')),
+  api_key_id uuid REFERENCES api_keys (id),   -- the key a jwt_key_mappings row mapped the assertion to: the grant carries that key's limits
   scopes text[] NOT NULL, resource text NOT NULL,
   refresh_token_sha256 bytea NOT NULL UNIQUE CHECK (octet_length(refresh_token_sha256) = 32), replaced_by uuid REFERENCES oauth_grants (id),
   expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), last_used_at timestamptz, revoked_at timestamptz
@@ -1490,6 +1491,7 @@ CREATE TABLE oauth_grants (
 CREATE INDEX oauth_grants_family ON oauth_grants (family_id);
 CREATE INDEX oauth_grants_user ON oauth_grants (user_id);
 CREATE INDEX oauth_grants_client ON oauth_grants (client_id);
+CREATE INDEX oauth_grants_key ON oauth_grants (api_key_id) WHERE api_key_id IS NOT NULL;
 CREATE TABLE access_group_members (
   id uuid PRIMARY KEY, access_group_id uuid NOT NULL REFERENCES access_groups (id) ON DELETE CASCADE,
   model_group_id uuid REFERENCES model_groups (id), mcp_server_id uuid REFERENCES mcp_servers (id), agent_id uuid REFERENCES agents (id),

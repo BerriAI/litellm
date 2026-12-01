@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use litellm_domain::ids::{OAuthGrantId, TeamId, UserId};
+use litellm_domain::ids::{ApiKeyId, OAuthGrantId, TeamId, UserId};
 use litellm_domain::oauth::grant::{GrantKind, GrantRow, RefreshOutcome, access_ttl, refresh_ttl};
 use litellm_domain::oauth::scope::OAuthScope;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
@@ -30,6 +30,8 @@ pub struct NewGrant<'a> {
     pub user: UserId,
     pub client: &'a ClientRecord,
     pub team: TeamId,
+    /// The key the grant stands for when a `jwt_key_mappings` row decided the principal.
+    pub key: Option<ApiKeyId>,
     pub kind: GrantKind,
     pub scopes: BTreeSet<OAuthScope>,
     pub audience: Url,
@@ -113,6 +115,7 @@ impl<G: GrantRepo> GrantService<G> {
             user: new.user,
             client: new.client.id,
             team: new.team,
+            key: new.key,
             kind: new.kind,
             scopes: new.scopes,
             audience: new.audience,

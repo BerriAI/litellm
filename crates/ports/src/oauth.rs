@@ -9,7 +9,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use litellm_domain::ids::{OAuthClientId, OAuthGrantId, TeamId, UserId};
+use litellm_domain::ids::{ApiKeyId, OAuthClientId, OAuthGrantId, TeamId, UserId};
 use litellm_domain::oauth::client::RegisteredClient;
 use litellm_domain::oauth::grant::{GrantKind, GrantRow, RefreshOutcome};
 use litellm_domain::oauth::scope::OAuthScope;
@@ -64,6 +64,8 @@ pub struct GrantRecord {
     pub user: UserId,
     pub client: OAuthClientId,
     pub team: TeamId,
+    /// The key a mapped assertion stands for: its state and limits apply to every use of the grant.
+    pub key: Option<ApiKeyId>,
     pub kind: GrantKind,
     pub scopes: BTreeSet<OAuthScope>,
     pub audience: Url,

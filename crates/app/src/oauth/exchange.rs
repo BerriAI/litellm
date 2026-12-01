@@ -15,7 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_domain::ids::{IdentityProviderId, TeamId, UserId};
+use litellm_domain::ids::{ApiKeyId, IdentityProviderId, TeamId, UserId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::oauth::grant::GrantKind;
 use litellm_domain::oauth::scope::OAuthScope;
@@ -26,9 +26,18 @@ use litellm_util::secret::SecretValue;
 use serde_json::{Map, Value};
 use url::Url;
 
+use litellm_domain::identity::jwt::JwtRejection;
+use litellm_domain::identity::provider::{JwtConfig, ProviderConfig};
+use litellm_ports::identity::{IdentityRepo, IdentityRepoError, JwksSource, VerifiedJwt};
+
+use super::authorize::UserTeams;
 use super::grants::{GrantService, IssuedTokens, NewGrant};
 use super::registration::ClientResolver;
 use super::{OAuthConfig, OAuthError, OAuthErrorKind};
+use crate::auth::{AuthError, Selected};
+use crate::identity::bearer::{assertion as jwt_assertion, claim_values, jwt_team};
+use crate::identity::directory::{IdentityDirectory, LoadedProvider};
+use crate::identity::login::{LoginFailure, UserResolver};
 use crate::license::{RuntimeDecision, RuntimeGate};
 
 pub const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -92,6 +101,8 @@ pub trait AssertionVerifier: Send + Sync {
 pub struct Principal {
     pub user: UserId,
     pub team: TeamId,
+    /// The key a `jwt_key_mappings` row mapped the assertion to; the grant carries its limits.
+    pub key: Option<ApiKeyId>,
 }
 
 /// Which gateway principal the claims of a verified assertion stand for.
@@ -282,6 +293,7 @@ where
                 user: principal.user,
                 client: &record,
                 team: principal.team,
+                key: principal.key,
                 kind: GrantKind::Mcp,
                 audience: self.audience(&scopes)?,
                 scopes,
@@ -433,4 +445,244 @@ fn form_decode(raw: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+/// The identity provider side of the exchange grants over the gateway's own JWT authentication:
+/// the provider directory, the JWK Set verification and the login resolver that API requests
+/// authenticate with. An assertion is judged by the very rules a bearer token is, and the licence
+/// of the provider's JWT authentication applies to it.
+pub struct IdentityAssertions<R, J, U, T> {
+    directory: IdentityDirectory<R>,
+    jwks: J,
+    users: Arc<U>,
+    teams: T,
+    gate: Arc<dyn RuntimeGate>,
+}
+
+impl<R, J, U, T> IdentityAssertions<R, J, U, T> {
+    pub fn new(
+        directory: IdentityDirectory<R>,
+        jwks: J,
+        users: Arc<U>,
+        teams: T,
+        gate: Arc<dyn RuntimeGate>,
+    ) -> IdentityAssertions<R, J, U, T> {
+        IdentityAssertions {
+            directory,
+            jwks,
+            users,
+            teams,
+            gate,
+        }
+    }
+}
+
+fn identity_unavailable(error: impl std::fmt::Display) -> OAuthError {
+    tracing::error!(event = "oauth_identity_lookup_failed", %error);
+    OAuthError::unavailable()
+}
+
+impl<R, J, U, T> IdentityAssertions<R, J, U, T>
+where
+    R: IdentityRepo,
+    J: JwksSource,
+    U: UserResolver,
+    T: UserTeams,
+{
+    /// The JWT provider of an assertion's verified provider id.
+    fn jwt_provider(
+        &self,
+        assertion: &VerifiedAssertion,
+    ) -> Result<(Arc<LoadedProvider>, JwtConfig), OAuthError> {
+        let provider = self
+            .directory
+            .provider(assertion.provider)
+            .ok_or_else(|| OAuthError::invalid_grant("the identity provider is gone"))?;
+        match &provider.config {
+            ProviderConfig::Jwt(cfg) => {
+                let cfg = cfg.clone();
+                Ok((provider, cfg))
+            }
+            _ => Err(OAuthError::invalid_grant("the identity provider is gone")),
+        }
+    }
+
+    /// The team a user acts in when no key decides it: what the claims and the provider's default
+    /// name, else the one team the user belongs to.
+    async fn team_of(
+        &self,
+        provider: &LoadedProvider,
+        cfg: &JwtConfig,
+        assertion: &VerifiedAssertion,
+        user: UserId,
+    ) -> Result<TeamId, OAuthError> {
+        let selected = jwt_team(
+            self.directory.repo(),
+            provider,
+            cfg,
+            &assertion.claims,
+            user,
+        )
+        .await
+        .map_err(|error| match error {
+            AuthError::Unavailable => OAuthError::unavailable(),
+            _ => OAuthError::invalid_grant("the team of the assertion is not available"),
+        })?;
+        match selected {
+            Selected::User {
+                team: Some(team), ..
+            }
+            | Selected::DefaultTeam { team, .. } => Ok(team),
+            _ => match self.teams.teams(user).await?.as_slice() {
+                [only] => Ok(only.id),
+                _ => Err(OAuthError::invalid_grant(
+                    "no team can be chosen for the subject",
+                )),
+            },
+        }
+    }
+}
+
+impl<R, J, U, T> AssertionVerifier for IdentityAssertions<R, J, U, T>
+where
+    R: IdentityRepo + 'static,
+    J: JwksSource + 'static,
+    U: UserResolver + 'static,
+    T: UserTeams + 'static,
+{
+    fn verify(
+        &self,
+        assertion: &SecretValue,
+        audiences: Option<&[String]>,
+        now: Timestamp,
+    ) -> BoxFuture<'_, Result<VerifiedAssertion, AssertionRefusal>> {
+        let token = assertion.clone();
+        let allowed = audiences.map(<[String]>::to_vec);
+        Box::pin(async move {
+            let refused = |reason: &'static str| {
+                tracing::info!(event = "oauth_assertion_rejected", reason);
+                AssertionRefusal::Invalid
+            };
+            let jwt = self.jwks.peek(&token).ok_or_else(|| refused("not_a_jwt"))?;
+            let provider = jwt
+                .audiences
+                .iter()
+                .filter(|audience| allowed.as_ref().is_none_or(|set| set.contains(audience)))
+                .find_map(|audience| self.directory.jwt_provider_for(&jwt.issuer, audience))
+                .ok_or_else(|| refused("issuer_or_audience"))?;
+            let ProviderConfig::Jwt(cfg) = &provider.config else {
+                return Err(refused("provider_kind"));
+            };
+            match self
+                .gate
+                .runtime(FeatureId::JwtAuth, &provider.row.id.to_string())
+            {
+                RuntimeDecision::Allowed => {}
+                RuntimeDecision::Skip | RuntimeDecision::Block => return Err(refused("licence")),
+            }
+            let verified = self
+                .jwks
+                .verify_jwt(&provider.row, cfg, &token, now)
+                .await
+                .map_err(|rejection| match rejection {
+                    JwtRejection::JwksUnavailable => {
+                        tracing::error!(event = "jwt_keys_unavailable", provider = %provider.row.id);
+                        AssertionRefusal::Unavailable
+                    }
+                    other => {
+                        tracing::info!(event = "oauth_assertion_rejected", check = ?other, provider = %provider.row.id);
+                        AssertionRefusal::Invalid
+                    }
+                })?;
+            Ok(VerifiedAssertion {
+                provider: provider.row.id,
+                subject: verified.subject,
+                claims: verified.claims,
+                expires_at: verified.expires_at,
+            })
+        })
+    }
+}
+
+impl<R, J, U, T> PrincipalDirectory for IdentityAssertions<R, J, U, T>
+where
+    R: IdentityRepo + 'static,
+    J: JwksSource + 'static,
+    U: UserResolver + 'static,
+    T: UserTeams + 'static,
+{
+    fn mapped(
+        &self,
+        assertion: &VerifiedAssertion,
+    ) -> BoxFuture<'_, Result<Option<Principal>, OAuthError>> {
+        let assertion = assertion.clone();
+        Box::pin(async move {
+            let (provider, _) = self.jwt_provider(&assertion)?;
+            let mappings = self
+                .directory
+                .repo()
+                .list_jwt_key_mappings(provider.row.id)
+                .await
+                .map_err(identity_unavailable)?;
+            let Some(mapping) = mappings.iter().find(|row| {
+                claim_values(&assertion.claims, &row.claim_name).contains(&row.claim_value)
+            }) else {
+                return Ok(None);
+            };
+            let refused = || OAuthError::invalid_grant("the mapped key cannot be used");
+            let key = match self.directory.repo().mapped_key(mapping.key_id).await {
+                Ok(key) => key,
+                Err(IdentityRepoError::NotFound) => return Err(refused()),
+                Err(error) => return Err(identity_unavailable(error)),
+            };
+            // A key outside the provider's scope is refused even if a row names it, and so is a
+            // key that is blocked, revoked or expired, and one with no user to hold the grant.
+            if provider.row.owner_org.is_some_and(|owner| owner != key.org) || !key.active {
+                tracing::warn!(event = "oauth_mapped_key_refused", provider = %provider.row.id, key = %mapping.key_id);
+                return Err(refused());
+            }
+            let user = key.owner_user.ok_or_else(refused)?;
+            Ok(Some(Principal {
+                user,
+                team: key.team,
+                key: Some(mapping.key_id),
+            }))
+        })
+    }
+
+    fn by_claims(
+        &self,
+        assertion: &VerifiedAssertion,
+    ) -> BoxFuture<'_, Result<Option<Principal>, OAuthError>> {
+        let assertion = assertion.clone();
+        Box::pin(async move {
+            let (provider, cfg) = self.jwt_provider(&assertion)?;
+            let verified = VerifiedJwt {
+                provider: provider.row.id,
+                subject: assertion.subject.clone(),
+                claims: assertion.claims.clone(),
+                expires_at: assertion.expires_at,
+            };
+            let user = match self
+                .users
+                .resolve_user(jwt_assertion(&provider, &verified, &cfg))
+                .await
+            {
+                Ok(user) => user,
+                Err(LoginFailure::Unavailable | LoginFailure::WebhookFailed) => {
+                    return Err(OAuthError::unavailable());
+                }
+                Err(failure) => {
+                    tracing::info!(event = "oauth_assertion_user_refused", failure = ?failure, provider = %provider.row.id);
+                    return Ok(None);
+                }
+            };
+            let team = self.team_of(&provider, &cfg, &assertion, user).await?;
+            Ok(Some(Principal {
+                user,
+                team,
+                key: None,
+            }))
+        })
+    }
 }

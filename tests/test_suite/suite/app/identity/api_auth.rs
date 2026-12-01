@@ -27,6 +27,11 @@ use litellm_app::identity::directory::IdentityDirectory;
 use litellm_app::identity::login::{LoginOrchestrator, NoSsoWebhook};
 use litellm_app::identity::sessions::Sessions;
 use litellm_app::license::{Gate, GateCounters, LicenseEvaluator, LicenseHandle, LicenseService};
+use litellm_app::oauth::OAuthErrorKind;
+use litellm_app::oauth::authorize::TeamChoice;
+use litellm_app::oauth::exchange::{
+    AssertionRefusal, AssertionVerifier, IdentityAssertions, PrincipalDirectory,
+};
 use litellm_domain::authz::{
     Action, AdminResource, AuthMethod, Caller, Decision, DenyReason, KeyScope, Role, RoleGrant,
     RoleScope, Target, authorize,
@@ -70,6 +75,7 @@ use url::Url;
 
 use crate::app::auth::{CountingRepo, Running, random_key, start};
 use crate::app::keys::{Fx, TestClock, body, fixture, request};
+use crate::app::oauth::support::Teams;
 use crate::infra_identity::webhook::{
     Redirected, SECRET, StaticSecrets, loopback_policy, provider_row,
 };
@@ -1322,6 +1328,7 @@ type Tokens = TokenAuth<
     Gate<PgLicenseRepo, UlidGen>,
     TestClock,
 >;
+type Assertions = IdentityAssertions<PgIdentityRepo, RedirectedJwks, Orch, Teams>;
 type TokenApi =
     ApiAuthenticator<CountingRepo, RedisLimiter, TestClock, UlidGen, NoExternalAuth, Tokens>;
 
@@ -1385,8 +1392,15 @@ impl JwtRig {
             directory.clone(),
             fx.clock.clone(),
         );
+        let sessions = Arc::new(sessions);
         let orchestrator =
-            LoginOrchestrator::new(Arc::new(sessions), handle, UlidGen, NoSsoWebhook);
+            LoginOrchestrator::new(Arc::clone(&sessions), handle.clone(), UlidGen, NoSsoWebhook);
+        let exchange_users = Arc::new(LoginOrchestrator::new(
+            sessions,
+            handle,
+            UlidGen,
+            NoSsoWebhook,
+        ));
         let http = HttpClients::new(HttpConfig::default()).unwrap();
         let jwks = RedirectedJwks {
             inner: JwtVerifier::with_settings(
@@ -1406,6 +1420,16 @@ impl JwtRig {
                 request_timeout: Duration::from_secs(5),
                 ..IntrospectionSettings::default()
             },
+        );
+        let assertions = IdentityAssertions::new(
+            directory.clone(),
+            jwks.clone(),
+            exchange_users,
+            Teams(vec![TeamChoice {
+                id: fx.team,
+                name: "core".to_owned(),
+            }]),
+            Arc::new(gate.clone()),
         );
         let tokens = TokenAuth::new(
             directory.clone(),
@@ -1427,6 +1451,7 @@ impl JwtRig {
             keys,
             service,
             evaluator,
+            assertions,
             _redis: session_redis,
         }
     }
@@ -1952,6 +1977,145 @@ async fn jwt_key_mapping_uses_mapped_key_limits() {
         assert_eq!(
             rig.inference(&token).await.map(|_| ()),
             Err(AuthError::Unauthenticated)
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn exchange_assertions_are_judged_like_bearer_tokens_and_a_mapping_selects_the_key() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_exchange_assertions").await;
+        let audiences = [AUD.to_owned()];
+        let now = rig.fx.clock.now();
+        let provider = rig
+            .jwt_provider(None, json!({"team_id": "team"}), json!({}), Role::Member)
+            .await;
+        rig.link(provider, rig.fx.owner, "alice").await;
+        let team = rig.fx.team.to_string();
+        let token = |extra: Value| SecretValue::new(rig.jwt(extra));
+
+        // Without the licence of the JWT authentication nothing is accepted.
+        assert_eq!(
+            rig.assertions
+                .verify(&token(json!({"team": team})), Some(&audiences), now)
+                .await
+                .unwrap_err(),
+            AssertionRefusal::Invalid
+        );
+        rig.grant(&["jwt_auth", "jwt_key_mapping"], json!({})).await;
+
+        let verified = rig
+            .assertions
+            .verify(&token(json!({"team": team})), Some(&audiences), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            (verified.provider, verified.subject.as_str()),
+            (provider, "alice")
+        );
+        assert!(verified.expires_at > now);
+
+        // An ID-JAG names an audience of the gateway's: a token for another one is refused, a
+        // subject token of a token exchange leaves the audience to the provider.
+        let elsewhere = ["https://other.example.test".to_owned()];
+        assert_eq!(
+            rig.assertions
+                .verify(&token(json!({})), Some(&elsewhere), now)
+                .await
+                .unwrap_err(),
+            AssertionRefusal::Invalid
+        );
+        assert!(
+            rig.assertions
+                .verify(&token(json!({})), None, now)
+                .await
+                .is_ok()
+        );
+        for refused in [
+            SecretValue::new(rig.tampered(json!({}))),
+            SecretValue::new("not-a-jwt"),
+        ] {
+            assert_eq!(
+                rig.assertions
+                    .verify(&refused, Some(&audiences), now)
+                    .await
+                    .unwrap_err(),
+                AssertionRefusal::Invalid
+            );
+        }
+
+        // Without a mapping the claims select the linked user and the team they name.
+        assert!(rig.assertions.mapped(&verified).await.unwrap().is_none());
+        let principal = rig.assertions.by_claims(&verified).await.unwrap().unwrap();
+        assert_eq!(
+            (principal.user, principal.team, principal.key),
+            (rig.fx.owner, rig.fx.team, None)
+        );
+        let stranger = rig
+            .assertions
+            .verify(
+                &token(json!({"sub": "mallory", "team": team})),
+                Some(&audiences),
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            rig.assertions.by_claims(&stranger).await.unwrap().is_none(),
+            "a subject nobody linked is no gateway user"
+        );
+
+        // A mapping row decides first: the principal is the mapped key's owner and team, and the
+        // key rides along so its limits apply.
+        let issued = rig.fx.issue("mapped").await;
+        let mapping = JwtKeyMappingRow {
+            id: JwtKeyMappingId::new(Ulid::new()),
+            provider_id: provider,
+            claim_name: "client_id".to_owned(),
+            claim_value: "svc-a".to_owned(),
+            key_id: issued.key,
+            created_by: "test".to_owned(),
+            version: 1,
+        };
+        rig.repo
+            .create_jwt_key_mapping(&mapping_audit(), &mapping, None)
+            .await
+            .unwrap();
+        let mapped_assertion = rig
+            .assertions
+            .verify(&token(json!({"client_id": "svc-a"})), Some(&audiences), now)
+            .await
+            .unwrap();
+        let mapped = rig
+            .assertions
+            .mapped(&mapped_assertion)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (mapped.user, mapped.team, mapped.key),
+            (rig.fx.owner, rig.fx.team, Some(issued.key))
+        );
+
+        // A key that is revoked, like one blocked or expired, is refused, not replaced by the
+        // claim user.
+        sqlx::query!(
+            "UPDATE api_keys SET state = 'revoked' WHERE id = $1",
+            to_uuid(issued.key.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.assertions
+                .mapped(&mapped_assertion)
+                .await
+                .unwrap_err()
+                .kind,
+            OAuthErrorKind::InvalidGrant
         );
         rig.stop().await;
     })

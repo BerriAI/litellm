@@ -92,7 +92,7 @@ use litellm_infra_redis::{
 };
 use litellm_infra_secrets::{KeyRing, KeyRingSubkeys, Resolver};
 use litellm_ports::mcp::{LoginCaptureSink, LoginIdpKinds, UpstreamConnector};
-use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
+use litellm_ports::secrets::{SecretResolver, SubkeyPurpose, SubkeySource};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -1123,6 +1123,20 @@ where
         actors: UserActors(PgMcpDirectory::new(pools)),
     };
     let subkeys: Arc<dyn SubkeySource> = identity.subkeys();
+    let exchange = exchange_service(
+        ExchangeParts {
+            cfg,
+            pools,
+            identity,
+            resolver,
+            registration: &registration,
+            grants: &grants,
+            oauth_cfg: &oauth_cfg,
+        },
+        Shared(Arc::new(RedisFlowStore::new(redis.clone(), keys.clone()))),
+        Arc::clone(&clock),
+    )
+    .await?;
     let server = Arc::new(litellm_app::oauth::OAuthServer::new(
         oauth_cfg,
         registration,
@@ -1132,7 +1146,7 @@ where
         connect,
         SnapshotResources(snapshot.clone()),
         byok,
-        None,
+        exchange,
         Arc::clone(&gateway_keys) as Arc<dyn litellm_ports::oauth::EnvelopeJws>,
         litellm_app::oauth::SharedKeys(subkeys),
         Arc::new(OsSecretRng),
@@ -1153,5 +1167,73 @@ where
         identity.admin_auth(),
         limiter,
         edge,
+    )))
+}
+
+/// What the exchange grants are assembled from.
+struct ExchangeParts<'a, C, G> {
+    cfg: &'a BootstrapConfig,
+    pools: &'a PgPools,
+    identity: &'a Identity,
+    resolver: &'a Arc<Resolver>,
+    registration: &'a Arc<C>,
+    grants: &'a Arc<litellm_app::oauth::grants::GrantService<G>>,
+    oauth_cfg: &'a Arc<litellm_app::oauth::OAuthConfig>,
+}
+
+/// The ID-JAG and token exchange grants (design §8.10.12, §8.21.11): served only for the
+/// applications `oauth.idjag_apps` names, over the identity providers' JWT authentication, and
+/// gated by the licence at every use. Without an application the grants answer
+/// `unsupported_grant_type`.
+async fn exchange_service<C, G, P>(
+    parts: ExchangeParts<'_, C, G>,
+    replay: P,
+    clock: Arc<dyn litellm_ports::clock::Clock>,
+) -> Result<Option<Arc<dyn litellm_app::oauth::exchange::IdentityExchange>>, StartupError>
+where
+    C: litellm_app::oauth::registration::ClientResolver + 'static,
+    G: litellm_ports::oauth::GrantRepo + 'static,
+    P: litellm_ports::sessions::ReplayGuard + 'static,
+{
+    let ExchangeParts {
+        cfg,
+        pools,
+        identity,
+        resolver,
+        registration,
+        grants,
+        oauth_cfg,
+    } = parts;
+    if cfg.oauth.idjag_apps.is_empty() {
+        return Ok(None);
+    }
+    let mut apps = Vec::with_capacity(cfg.oauth.idjag_apps.len());
+    for app in &cfg.oauth.idjag_apps {
+        let secret = match &app.secret_ref {
+            Some(reference) => Some(resolver.resolve(reference).await.map_err(|error| {
+                startup_failure("oauth_idjag_secret_unavailable")(error.to_string())
+            })?),
+            None => None,
+        };
+        apps.push(litellm_app::oauth::exchange::ExchangeApp {
+            client_id: app.client_id.clone(),
+            secret,
+        });
+    }
+    let assertions = identity.assertions(PgTeams(litellm_infra_postgres::oauth::PgUserTeams::new(
+        pools,
+    )));
+    Ok(Some(Arc::new(
+        litellm_app::oauth::exchange::ExchangeService::new(
+            Arc::clone(registration),
+            Arc::clone(grants),
+            Arc::clone(&assertions) as Arc<dyn litellm_app::oauth::exchange::AssertionVerifier>,
+            assertions as Arc<dyn litellm_app::oauth::exchange::PrincipalDirectory>,
+            replay,
+            Arc::new(identity.gate.clone()),
+            apps,
+            clock,
+            Arc::clone(oauth_cfg),
+        ),
     )))
 }
