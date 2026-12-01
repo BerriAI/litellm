@@ -23487,6 +23487,10 @@ app.include_router(ui_discovery_endpoints_router)
 app.include_router(agent_skills_discovery_router)
 # Eager: /models/{name}:method overlaps with the OpenAI /models endpoint.
 app.include_router(google_router)
+if get_secret_bool("LITELLM_EXPLORE_CHAT_STEP_LOOP") is True:
+    from litellm.proxy.chat_step_loop.main import router as chat_step_loop_router
+
+    app.include_router(chat_step_loop_router)
 
 attach_lazy_features(app)
 app.router.routes = hot_routes_first(app.router.routes)
