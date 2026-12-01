@@ -361,17 +361,7 @@ async fn fetch_tool_policies(
 async fn fetch_tool_overrides(
     conn: &mut PgConnection,
     org_ids: &[Uuid],
-) -> Result<
-    Vec<(
-        OrgId,
-        McpServerId,
-        String,
-        Option<ApiKeyId>,
-        Option<TeamId>,
-        ToolPolicy,
-    )>,
-    SnapshotError,
-> {
+) -> Result<Vec<OverrideRow>, SnapshotError> {
     let rows = sqlx::query!(
         r#"SELECT m.server_id, m.tool_name, o.key_id, o.team_id, o.policy,
                   COALESCE(k.org_id, tm.org_id) AS "org_id!"
@@ -591,16 +581,19 @@ async fn fetch_permissions(
 }
 
 /// The MCP sections of the global scope (when `want_global`) and of each requested organization.
+/// One override row: the organization of its key or team, the tool, and the policy.
+type OverrideRow = (
+    OrgId,
+    McpServerId,
+    String,
+    Option<ApiKeyId>,
+    Option<TeamId>,
+    ToolPolicy,
+);
+
 /// The overrides of the keys and teams of `org`, by (server, tool).
 fn tool_overrides_of(
-    rows: &[(
-        OrgId,
-        McpServerId,
-        String,
-        Option<ApiKeyId>,
-        Option<TeamId>,
-        ToolPolicy,
-    )],
+    rows: &[OverrideRow],
     org: OrgId,
 ) -> BTreeMap<(McpServerId, String), McpToolOverrides> {
     let mut out: BTreeMap<(McpServerId, String), McpToolOverrides> = BTreeMap::new();

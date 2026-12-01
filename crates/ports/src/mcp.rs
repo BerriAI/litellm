@@ -1479,16 +1479,14 @@ pub struct DirectoryError(pub String);
 /// The roles users hold now, as `authz::owner_reach` takes them (every role row with the
 /// organization of its membership, `None` for a platform role), read from the database and never
 /// from a request. A user that does not exist has no entry.
+/// The role rows of each user, with the organization of each membership.
+pub type HeldRoles = BTreeMap<UserId, Vec<(litellm_domain::authz::RoleGrant, Option<OrgId>)>>;
+
 pub trait UserRoles: Send + Sync {
     fn held(
         &self,
         users: &[UserId],
-    ) -> impl Future<
-        Output = Result<
-            BTreeMap<UserId, Vec<(litellm_domain::authz::RoleGrant, Option<OrgId>)>>,
-            DirectoryError,
-        >,
-    > + Send;
+    ) -> impl Future<Output = Result<HeldRoles, DirectoryError>> + Send;
 }
 
 /// What the public registry shows of one server: the name and the description, nothing that

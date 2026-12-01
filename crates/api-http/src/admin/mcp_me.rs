@@ -138,8 +138,10 @@ fn info_json(info: &CredentialInfo) -> Value {
 
 fn row_json(row: &UserCredentialRow) -> Value {
     let mut body = info_json(&row.info);
-    body["user_id"] = json!(row.user.to_string());
-    body["org_id"] = json!(row.org.to_string());
+    if let Some(map) = body.as_object_mut() {
+        map.insert("user_id".to_owned(), json!(row.user.to_string()));
+        map.insert("org_id".to_owned(), json!(row.org.to_string()));
+    }
     body
 }
 

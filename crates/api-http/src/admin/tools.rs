@@ -77,7 +77,12 @@ fn override_json(row: &ToolOverrideRow) -> Value {
 
 fn detail_json(detail: &ToolDetail) -> Value {
     let mut body = tool_json(&detail.tool);
-    body["overrides"] = Value::Array(detail.overrides.iter().map(override_json).collect());
+    if let Some(map) = body.as_object_mut() {
+        map.insert(
+            "overrides".to_owned(),
+            Value::Array(detail.overrides.iter().map(override_json).collect()),
+        );
+    }
     body
 }
 
