@@ -80,10 +80,10 @@ from tests._support.parallel_request_limiter_golden import Golden, Ttl
 from tests._support.rust_parallel_request_limiter import declared_reads
 from tests.unit.proxy.hooks.native_capacity_handler import NativeDynamicRateLimitHandler
 
-pytest.importorskip("litellm.rust_bridge._native")
+pytest.importorskip("litellm.rust_bridge._rust")
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import NativeParallelRequestLimiterState
+    from litellm.rust_bridge._rust import ParallelRequestLimiterState
 
 _ADMIT_ERROR: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("admit_error")
 _NO_CALL_ID: Final = object()
@@ -330,7 +330,7 @@ async def _admit(side: Side, index: int, request: Request) -> object:
             stash = get_request_stash()
             owner = (stash.native_state if stash is not None else None) if request.nested else state.handle
             assert owner is not None or request.nested
-            assert owner is None or side.native.bridge.owned(owner)  # pyright: ignore[reportArgumentType]  # the handle is the bridge state
+            assert owner is None or side.native.bridge.is_owned(owner)  # pyright: ignore[reportArgumentType]  # the handle is the bridge state
             if isinstance(outcome, Abort):
                 assert outcome.exception is not None
                 raise outcome.exception
@@ -1794,7 +1794,7 @@ _AUTH_VARIANTS: Final[tuple[Mapping[str, object], ...]] = (
 
 async def _native_first_pass(
     side: Side, request: Request, data: dict[str, object]
-) -> "NativeParallelRequestLimiterState":
+) -> "ParallelRequestLimiterState":
     native: Final = side.native
     assert native is not None
     request_state: Final = native.request_state
@@ -2184,7 +2184,7 @@ async def test_fail_closed_refuses_in_a_request_batch_with_the_breaker_open_like
         health = redis_cache._health  # pyright: ignore[reportPrivateUsage]  # the breaker every client on this Redis shares
         assert health is not None
         for _ in range(REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD):
-            health.breaker.failed(False)
+            health.breaker.record_failure(False)
         assert health.breaker.state == "open"
         with request_redis_batch_scope():
             outcomes.append(await _run(side, 0, _admit, request))

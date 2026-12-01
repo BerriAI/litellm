@@ -93,13 +93,13 @@ def check_import() -> str:
 
 def check_native_extension() -> str:
     import litellm
-    from litellm.rust_bridge import _native
+    from litellm.rust_bridge import _rust
 
-    native_path: Final = Path(_native.__file__).resolve()
+    native_path: Final = Path(_rust.__file__).resolve()
     package_path: Final = Path(litellm.__file__).resolve().parent
     _require(native_path.parent == package_path / "rust_bridge", "native extension is outside the SDK package")
     _require(any(str(native_path).endswith(suffix) for suffix in EXTENSION_SUFFIXES), "native module is not compiled")
-    _require(_native.trace_encode_error("ping") == b"\x12\x04ping", "native OTLP error encoding failed")
+    _require(_rust.trace_encode_error("ping") == b"\x12\x04ping", "native OTLP error encoding failed")
     return f"loaded and exercised {native_path}"
 
 

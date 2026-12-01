@@ -20,7 +20,7 @@ impl ObjectPermissions {
     /// The permission `id` names, or `None` for no id or no row. A row that cannot be read, or
     /// that the model would refuse, leaves a replica read without it, so one bad permission never
     /// takes down the object that points at it, and fails a writer read.
-    pub(crate) async fn nested(
+    pub(crate) async fn find_object_permission(
         &self,
         id: Option<&str>,
         side: Side,

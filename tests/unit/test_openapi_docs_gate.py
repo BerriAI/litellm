@@ -87,7 +87,7 @@ def test_introduced_does_not_match_a_path_that_is_only_a_prefix_of_an_added_one(
 
 _CHECKER_THAT_NEEDS_THE_NATIVE_MODULE: Final = (
     "from pathlib import Path\n"
-    "native = Path('litellm/rust_bridge/_native.abi3.so')\n"
+    "native = Path('litellm/rust_bridge/_rust.abi3.so')\n"
     "print('POST /v1/test OA001' if native.read_bytes() == b'head build' else '')\n"
 )
 
@@ -112,7 +112,7 @@ def _repo_with_a_built_native_module(tmp_path: Path) -> tuple[Path, Path]:
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "base")
-    (repo / "litellm/rust_bridge/_native.abi3.so").write_bytes(b"head build")
+    (repo / "litellm/rust_bridge/_rust.abi3.so").write_bytes(b"head build")
     checker: Final = tmp_path / "check_openapi_docs.py"
     checker.write_text(_CHECKER_THAT_NEEDS_THE_NATIVE_MODULE)
     return repo, checker
@@ -129,7 +129,7 @@ def test_base_counts_reuses_the_head_native_module_when_the_rust_build_inputs_ma
     (
         lambda repo: (repo / "litellm/rust/crates/lib.rs").write_text("pub fn bridge_v2() {}\n"),
         lambda repo: (repo / "pyproject.toml").write_text("still not a valid pyproject\n"),
-        lambda repo: (repo / "litellm/rust_bridge/_native.abi3.so").unlink(),
+        lambda repo: (repo / "litellm/rust_bridge/_rust.abi3.so").unlink(),
     ),
     ids=("rust source changed", "pyproject changed", "no head build"),
 )
