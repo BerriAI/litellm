@@ -53,6 +53,16 @@ pub struct ResponseEnd {
     pub ttft_ms: Option<u32>,
 }
 
+/// Whether the guardrails that apply to a request are known. A body is kept only once they are:
+/// `Free` is the explicit result of a resolution that completed with nothing to run.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum GuardrailKnowledge {
+    #[default]
+    Unknown,
+    Free,
+    Bound,
+}
+
 #[derive(Default)]
 struct Facts {
     principal: Option<PrincipalFacts>,
@@ -75,13 +85,12 @@ struct Facts {
     usage: Option<Usage>,
     cost: Option<Money>,
     guardrails: Vec<GuardrailDecision>,
-    /// The body handed over with `set_bodies` is the version a guardrail edit produced: set in the
-    /// same call that supplies it, never earlier.
-    bodies_masked: bool,
-    /// A guardrail edit was applied to the request; the next body handed over carries it.
-    mask_pending: bool,
-    /// At least one guardrail was bound for this request.
-    guardrails_bound: bool,
+    /// Guardrail edits applied to the request so far, and how many of them the body handed over with
+    /// `set_bodies` carries: the body is the edited version only while the two are equal.
+    edits_applied: u32,
+    edits_in_body: u32,
+    /// What is known of the guardrails of this request: nothing until resolution completed.
+    guardrail_state: GuardrailKnowledge,
     error: Option<(String, String)>,
     /// The request as it was parsed, before any plugin or guardrail saw it; used only when no
     /// guardrail was bound.
@@ -349,21 +358,31 @@ impl RequestLogContext {
                 f.request_body = None;
                 f.response_body = None;
                 f.upstream_request = None;
-                f.bodies_masked = false;
-                f.mask_pending = false;
+                f.edits_applied = 0;
+                f.edits_in_body = 0;
             }
         });
     }
 
     /// A guardrail edit was applied to the request: the body handed over next is the edited version.
     pub fn note_guardrail_edit(&self) {
-        self.with(|f| f.mask_pending = true);
+        self.with(|f| f.edits_applied = f.edits_applied.saturating_add(1));
     }
 
     /// A guardrail is bound for this request: its body is kept only in the version the plugin stage
     /// hands over, never the one read before it.
     pub fn set_guardrails_bound(&self) {
-        self.with(|f| f.guardrails_bound = true);
+        self.with(|f| f.guardrail_state = GuardrailKnowledge::Bound);
+    }
+
+    /// Resolution completed and no guardrail applies, so the body read before the plugin stage may be
+    /// kept. A request already known to be bound stays bound.
+    pub fn set_guardrails_free(&self) {
+        self.with(|f| {
+            if f.guardrail_state != GuardrailKnowledge::Bound {
+                f.guardrail_state = GuardrailKnowledge::Free;
+            }
+        });
     }
 
     /// The request as parsed, before the plugin stage; see `early_request_body`.
@@ -409,7 +428,7 @@ impl RequestLogContext {
     pub fn set_bodies(&self, request: Option<Bytes>, response: Option<Bytes>) {
         self.with(|f| {
             if request.is_some() {
-                f.bodies_masked |= f.mask_pending;
+                f.edits_in_body = f.edits_applied;
             }
             f.request_body = request.or(f.request_body.take());
             f.response_body = response.or(f.response_body.take());
@@ -490,7 +509,9 @@ impl RequestLogContext {
         };
         // A body a guardrail masked is kept only in the version the guardrail produced; when the
         // pipeline did not hand that version over, nothing is kept (fail closed).
-        if masked_only && !facts.bodies_masked {
+        // The body carries every edit applied so far, and one kept as masked carries at least one.
+        let current = facts.edits_in_body == facts.edits_applied;
+        if !current || (masked_only && facts.edits_applied == 0) {
             return (false, None);
         }
         let Ok(redactor) = BodyRedactor::new(&self.hook.redactor, policy) else {
@@ -508,15 +529,15 @@ impl RequestLogContext {
             hits = hits.saturating_add(n);
             redacted.into_bytes()
         };
-        // With a guardrail bound only the version the plugin stage handed over may be kept; the copy read
-        // before it is for requests no guardrail ever saw.
-        let request_source = if facts.guardrails_bound {
-            facts.request_body.as_ref()
-        } else {
-            facts
+        // Unknown guardrails keep nothing; bound ones keep only the version the plugin stage handed
+        // over; the copy read before it is for requests whose resolution completed with none.
+        let request_source = match facts.guardrail_state {
+            GuardrailKnowledge::Unknown => return (false, None),
+            GuardrailKnowledge::Bound => facts.request_body.as_ref(),
+            GuardrailKnowledge::Free => facts
                 .request_body
                 .as_ref()
-                .or(facts.early_request_body.as_ref())
+                .or(facts.early_request_body.as_ref()),
         };
         let request = part(request_source);
         let response = part(facts.response_body.as_ref());

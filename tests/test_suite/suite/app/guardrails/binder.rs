@@ -2074,3 +2074,84 @@ async fn a_streamed_request_that_offers_tools_is_refused_while_a_post_call_pipel
     })
     .await;
 }
+
+/// Whether anything guardrails the principal's own scopes before its model is known: the request
+/// log keeps the body read before the plugin stage only when the answer is none.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn guardrails_of_the_principals_scopes_are_known_before_the_model_is() {
+    bounded(async {
+        let mut rig = Rig::open("binder_none_apply", Setup::default()).await;
+        let principal = rig.stack.principal().await;
+        let controls = litellm_domain::controls::RequestControls::default();
+        let early = |group| litellm_app::guardrails::binder::EarlyBindCtx {
+            principal: &principal,
+            group,
+            controls: &controls,
+            model: Some("no-such-model"),
+        };
+        let driver = |name: &'static str| {
+            (
+                name,
+                Arc::new(RouteDriver {
+                    name,
+                    target: ModelGroupId::new(ulid::Ulid::new()),
+                    marker: None,
+                    calls: Arc::new(AtomicU64::new(0)),
+                }),
+            )
+        };
+
+        // Nothing is mounted anywhere: resolution completes with an empty set.
+        let (binder, _) = wire_with(
+            &rig,
+            (
+                StaticGuardrailRegistry::new(),
+                Arc::new(LoopbackEgressProvider::new()),
+            ),
+            (Arc::new(NoModelCalls), None),
+        );
+        assert!(binder.none_apply(&early(None)).await);
+
+        // A guardrail mounted on the principal's key applies to whatever model it names, and is
+        // found without any model group.
+        let (name, probe) = driver("mask-on-key");
+        let id = GuardrailFixture::instance(
+            rig.pg(),
+            &InstanceSpec {
+                name: name.to_owned(),
+                driver: name.to_owned(),
+                owner_org: Some(rig.stack.fx.org),
+                group_name: None,
+                default_on: false,
+                enforced: false,
+                priority: 0,
+                weight: 1,
+                status: "active".to_owned(),
+                modes: vec!["pre_call".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+        GuardrailFixture::mount(rig.pg(), "key", rig.stack.key.key.ulid(), id)
+            .await
+            .unwrap();
+        publish_all(&mut rig).await;
+        let (binder, _) = wire_with(
+            &rig,
+            (
+                StaticGuardrailRegistry::new()
+                    .register(&[name], probe)
+                    .unwrap(),
+                Arc::new(LoopbackEgressProvider::new()),
+            ),
+            (Arc::new(NoModelCalls), None),
+        );
+        assert!(
+            !binder.none_apply(&early(None)).await,
+            "a guardrail of the key is not none"
+        );
+        rig.close().await;
+    })
+    .await;
+}

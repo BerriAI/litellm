@@ -67,6 +67,15 @@ pub struct CallerFacts<'a> {
 
 /// What the binder needs of one request. The guardrail fields of the body are in
 /// `controls.guardrails`.
+/// What is known of a request before its model group is settled.
+pub struct EarlyBindCtx<'a> {
+    pub principal: &'a Principal,
+    pub group: Option<ModelGroupId>,
+    pub controls: &'a RequestControls,
+    /// The model name the client asked for.
+    pub model: Option<&'a str>,
+}
+
 pub struct BindCtx<'a> {
     pub caller: CallerFacts<'a>,
     pub request_id: RequestId,
@@ -335,6 +344,14 @@ pub trait GuardrailBinder: Send + Sync {
         &'a self,
         ctx: &'a BindCtx<'a>,
     ) -> BoxFuture<'a, Result<BoundGuardrails, GuardrailBindError>>;
+
+    /// Whether resolution of the guardrails of a request completes with nothing to run, for the
+    /// scopes known before the request is routed: the principal's own (global, organization, team,
+    /// project, key, policies, what the request names) and the model group when there is one. A
+    /// resolution that fails or cannot be done answers `false`: unknown is not "none".
+    fn none_apply<'a>(&'a self, _ctx: &'a EarlyBindCtx<'a>) -> BoxFuture<'a, bool> {
+        Box::pin(std::future::ready(false))
+    }
 }
 
 /// The binder of a request that has no guardrails (static pipelines, tests of other features).
@@ -347,6 +364,10 @@ impl GuardrailBinder for NoGuardrails {
         _ctx: &'a BindCtx<'a>,
     ) -> BoxFuture<'a, Result<BoundGuardrails, GuardrailBindError>> {
         Box::pin(std::future::ready(Ok(BoundGuardrails::none())))
+    }
+
+    fn none_apply<'a>(&'a self, _ctx: &'a EarlyBindCtx<'a>) -> BoxFuture<'a, bool> {
+        Box::pin(std::future::ready(true))
     }
 }
 
@@ -750,6 +771,45 @@ impl SnapshotGuardrailBinder {
 }
 
 impl GuardrailBinder for SnapshotGuardrailBinder {
+    fn none_apply<'a>(&'a self, ctx: &'a EarlyBindCtx<'a>) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let facts = ResolveCtx {
+                org: Some(ctx.principal.org),
+                team: Some(ctx.principal.team),
+                project: ctx.principal.project,
+                key: ctx.principal.key,
+                model_group: ctx.group,
+                tags: ctx.controls.tags.clone(),
+                policy: PolicyFacts {
+                    key_alias: ctx.principal.key_alias.clone(),
+                    model: ctx.model.map(str::to_owned),
+                    route: None,
+                    metadata: ctx.controls.metadata.clone().unwrap_or_default(),
+                    direct: ctx.principal.policies.clone(),
+                    requested: ctx.controls.guardrails.policies.clone(),
+                    may_test: may_test_policies(ctx.principal),
+                },
+            };
+            let resolved = self
+                .resolver
+                .resolve(&ResolveRequest {
+                    ctx: &facts,
+                    stage: ResolveStage::PreCall,
+                    team: TeamGuardrailFlags {
+                        allow_request_modification: false,
+                    },
+                    opts: ResolveOptions::default(),
+                    fields: ctx.controls.guardrails.fields,
+                    requested: &ctx.controls.guardrails.requested,
+                })
+                .await;
+            matches!(resolved, Ok(resolved)
+                if resolved.set.members().is_empty()
+                    && resolved.pipelines.is_empty()
+                    && resolved.policies.is_empty())
+        })
+    }
+
     fn bind<'a>(
         &'a self,
         ctx: &'a BindCtx<'a>,
