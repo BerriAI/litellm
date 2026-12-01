@@ -80,7 +80,7 @@ pub(crate) struct NativeRateCard {
 }
 
 /// `cost_discount_config` and `cost_margin_config` read the way `_apply_cost_discount` and `_apply_cost_margin` read
-/// them. A discount main could not multiply is left out
+/// them. A discount Python could not multiply is left out
 pub(crate) fn adjustment_config(
     discount: &Bound<'_, PyAny>,
     margin: &Bound<'_, PyAny>,
@@ -135,7 +135,7 @@ pub(crate) fn price<V: CatalogView + ?Sized>(
 
 /// The Messages route's pricing over the snapshot taken when the call was set up. Each call reads that snapshot
 /// through one `CostLookup`, and `litellm_inference_messages::price_call` reads the call the way `completion_cost`
-/// reads a native `/v1/messages` result on main
+/// reads a native `/v1/messages` result in Python
 pub(crate) struct RoutePricing {
     snapshot: Arc<CostSnapshot>,
 }
@@ -155,7 +155,7 @@ impl litellm_inference_messages::Pricing for RoutePricing {
 }
 
 /// The legacy budget hold and input floor, `(None, None)` when no shape prices. `rows` are the model info mappings
-/// the shapes read, as main read them, so they are priced for this call alone
+/// the shapes read, as Python read them, so they are priced for this call alone
 pub(crate) fn bound<V: CatalogView + ?Sized>(
     lookup: &CostLookup<'_, V>,
     document: &Bound<'_, PyAny>,
@@ -240,15 +240,31 @@ pub(crate) fn rates<V: CatalogView + ?Sized>(
     })
 }
 
-/// `_apply_cost_discount` then `_apply_cost_margin`: the adjusted cost, the discount percent and amount, and the
-/// margin percent, fixed amount and total
+/// A cost after `_apply_cost_discount` then `_apply_cost_margin`
+#[pyclass(
+    frozen,
+    get_all,
+    name = "AdjustedCost",
+    module = "litellm.rust_bridge._native"
+)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct AdjustedCost {
+    cost: f64,
+    discount_percent: f64,
+    discount_amount: f64,
+    margin_percent: f64,
+    margin_fixed_amount: f64,
+    margin_total_amount: f64,
+}
+
+/// `_apply_cost_discount` then `_apply_cost_margin`
 pub(crate) fn adjust(
     config: &CostConfig,
     cost: f64,
     provider: Option<&str>,
     model: Option<&str>,
     region: Option<&str>,
-) -> (f64, f64, f64, f64, f64, f64) {
+) -> AdjustedCost {
     let applied = adjusted(
         &config.discounts,
         &config.margins,
@@ -259,14 +275,14 @@ pub(crate) fn adjust(
             region,
         },
     );
-    (
-        applied.cost,
-        applied.discount.percent,
-        applied.discount.amount,
-        applied.margin.percent,
-        applied.margin.fixed,
-        applied.margin.total,
-    )
+    AdjustedCost {
+        cost: applied.cost,
+        discount_percent: applied.discount.percent,
+        discount_amount: applied.discount.amount,
+        margin_percent: applied.margin.percent,
+        margin_fixed_amount: applied.margin.fixed,
+        margin_total_amount: applied.margin.total,
+    }
 }
 
 #[cfg(test)]

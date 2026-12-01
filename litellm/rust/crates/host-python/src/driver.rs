@@ -14,11 +14,13 @@ use litellm_host::{
     lifecycle::{CallEvent, ExecutionEvent, FailureOrigin, Timing, epoch_seconds},
     machine::{HostFailure, Machine, MachineStep},
     observation::ObservationSender,
-    protocol::{HostRequest, InterceptRequest, Protocol, Reply, StreamDelivery, UnobservedTail},
+    protocol::{
+        HostRequest, InterceptRequest, Offered, Protocol, Reply, StreamDelivery, UnobservedTail,
+    },
 };
 
 use crate::PythonHostCalls;
-use crate::caller::{Answer, PythonCaller, Yielded};
+use crate::caller::{PythonCaller, PythonResult, Yielded};
 use crate::handle::{Execution, ExecutionBody, ExecutionStep, StepTypes};
 use crate::hooks::{HookStep, PythonCallEvent, PythonCallHooks};
 use crate::native::{NativeMachine, NativePoll};
@@ -222,10 +224,10 @@ where
                 HookStep::Ready(value) => return Ok(value),
                 HookStep::Await(awaitable, resume) => (awaitable, resume),
             };
-            let answer = self.caller.await_python(awaitable).await;
+            let result = self.caller.await_python(awaitable).await;
             step = {
                 let mut parts = self.parts();
-                Python::attach(|py| resume(&mut parts.hooks, py, answer))?
+                Python::attach(|py| resume(&mut parts.hooks, py, result))?
             };
         }
     }
@@ -259,7 +261,7 @@ where
                 }
                 Err(error) => return self.machine_failed(error).await,
             };
-            interruption = match self.answer(op).await {
+            interruption = match self.handle_op(op).await {
                 Ok(()) => None,
                 Err(InvokeError::Native(error)) => Some(HostFailure::Error(error)),
                 Err(InvokeError::Python(error)) => Some(self.interrupt(error)),
@@ -290,7 +292,7 @@ where
 
     /// Answers one machine op. A Python error interrupts the call as raised, a native
     /// rejection resumes the machine with it.
-    async fn answer(
+    async fn handle_op(
         &mut self,
         op: HostRequest<ProtocolOf<H>>,
     ) -> Result<(), InvokeError<ErrorOf<H>>> {
@@ -331,6 +333,10 @@ where
                 ))
                 .await?;
                 reply.send(Ok(()));
+                Ok(())
+            }
+            HostRequest::Stream(StreamDelivery::Offer(head, chunks, reply)) => {
+                reply.send(Offered::Declined(head, chunks));
                 Ok(())
             }
             HostRequest::Stream(StreamDelivery::Open(head, reply)) => {
@@ -411,7 +417,9 @@ where
         self.parts().observation.ended_at = Some(epoch_seconds());
         let response = match completion {
             HostedCompletion::Complete(response) => response,
-            HostedCompletion::StreamEnded | HostedCompletion::Detached => {
+            HostedCompletion::StreamEnded
+            | HostedCompletion::Detached
+            | HostedCompletion::HandedOver => {
                 let none = Python::attach(|py| py.None());
                 let succeeded = self.succeeded(none).await;
                 let cancelled = self.parts().interrupted.take();
@@ -551,7 +559,7 @@ where
     L: PythonCallHooks,
 {
     body: Mutex<Body>,
-    reply: Option<Reply<Answer>>,
+    reply: Option<Reply<PythonResult>>,
     parts: SharedParts<H, L>,
 }
 
@@ -590,9 +598,9 @@ where
     H: PythonBinding + 'static,
     L: PythonCallHooks + 'static,
 {
-    fn resume(&mut self, answer: Option<Answer>) -> PyResult<ExecutionStep> {
-        match (self.reply.take(), answer) {
-            (Some(reply), Some(answer)) => reply.send(answer),
+    fn resume(&mut self, result: Option<PythonResult>) -> PyResult<ExecutionStep> {
+        match (self.reply.take(), result) {
+            (Some(reply), Some(result)) => reply.send(result),
             (None, None) => {}
             (Some(_), None) | (None, Some(_)) => return Err(Error::MissingState.into()),
         }

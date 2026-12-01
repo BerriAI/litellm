@@ -700,19 +700,19 @@ pub(crate) async fn reseed_reserved(
     held: &Held,
     reseeds: &[engine::Reseed],
 ) -> Result<(), Failure> {
-    let asked: Vec<(&SpendCounter, f64)> = reseeds
+    let to_read: Vec<(&SpendCounter, f64)> = reseeds
         .iter()
         .filter_map(|reseed| {
             held_counter(held, &reseed.counter_key).map(|counter| (counter, reseed.actual_cost))
         })
         .filter(|(counter, _)| has_stored_spend(counter))
         .collect();
-    if asked.is_empty() {
+    if to_read.is_empty() {
         return Ok(());
     }
     let stored = host
         .call(StoredSpend {
-            counters: asked
+            counters: to_read
                 .iter()
                 .map(|(counter, _)| StoredCounter::Entity {
                     counter_key: counter.key(),
@@ -721,7 +721,7 @@ pub(crate) async fn reseed_reserved(
         })
         .await
         .map_err(host_failure)?;
-    for ((counter, actual_cost), spend) in asked.into_iter().zip(stored) {
+    for ((counter, actual_cost), spend) in to_read.into_iter().zip(stored) {
         let Some(spend) = spend else { continue };
         if let Err(error) = store.set_max(counter, Number::Float(spend)).await {
             tracing::debug!(%error, counter = %counter.key(), "Unable to repair stale spend counter in Redis");
@@ -810,7 +810,7 @@ async fn seed_cold_counters(
     reads: &Reads,
     warmed: &mut [Option<Warmed>],
 ) -> Vec<usize> {
-    let mut asked = Vec::new();
+    let mut to_read = Vec::new();
     let mut seeds = Vec::new();
     let mut fallback = Vec::new();
     for (index, unit) in units.iter().enumerate() {
@@ -861,23 +861,23 @@ async fn seed_cold_counters(
             }),
         };
         if let Some(stored) = stored {
-            asked.push((index, stored));
+            to_read.push((index, stored));
         }
     }
-    if !asked.is_empty() {
+    if !to_read.is_empty() {
         let request = StoredSpend {
-            counters: asked.iter().map(|(_, stored)| stored.clone()).collect(),
+            counters: to_read.iter().map(|(_, stored)| stored.clone()).collect(),
         };
         match host.call(request).await {
             Ok(spends) => seeds.extend(
-                asked
+                to_read
                     .iter()
                     .map(|(index, _)| *index)
                     .zip(spends.into_iter().chain(std::iter::repeat(None))),
             ),
             Err(error) => {
                 let failure = host_failure(error);
-                for (index, _) in &asked {
+                for (index, _) in &to_read {
                     warmed[*index] = Some(Warmed::Failed(failure.clone()));
                 }
             }
@@ -923,7 +923,7 @@ async fn seed(store: &SpendCounters, unit: &Unit, spend: Option<f64>) -> Seeded 
         (Unit::Counter { .. }, None) => Seeded::Fallback,
         (Unit::Counter { counter, .. }, Some(spend)) => Seeded::Done(
             match store
-                .seed(counter, Number::Float(spend), LostSeed::Answer)
+                .seed(counter, Number::Float(spend), LostSeed::ReturnSeed)
                 .await
             {
                 Ok(_) => Warmed::Charge,
@@ -954,7 +954,7 @@ async fn seed(store: &SpendCounters, unit: &Unit, spend: Option<f64>) -> Seeded 
         ),
         (Unit::Customer { counter, spend }, _) => Seeded::Done(
             match store
-                .seed(counter, Number::Float(*spend), LostSeed::Answer)
+                .seed(counter, Number::Float(*spend), LostSeed::ReturnSeed)
                 .await
             {
                 Ok(_) => Warmed::Charge,
@@ -964,7 +964,7 @@ async fn seed(store: &SpendCounters, unit: &Unit, spend: Option<f64>) -> Seeded 
         (Unit::Committed { .. }, None) => Seeded::Done(Warmed::Skip),
         (Unit::Committed { twin, .. }, Some(spend)) => Seeded::Done(
             match store
-                .seed(twin, Number::Float(spend), LostSeed::Answer)
+                .seed(twin, Number::Float(spend), LostSeed::ReturnSeed)
                 .await
             {
                 Ok(_) => Warmed::Charge,

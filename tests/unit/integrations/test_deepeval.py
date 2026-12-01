@@ -5,8 +5,10 @@ from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from litellm.integrations.deepeval.api import Endpoints, HttpMethods
-from litellm.integrations.deepeval.deepeval import DeepEvalLogger
+from litellm.integrations.deepeval.deepeval import DeepEvalLogger, _usage_and_completion
 from litellm.integrations.deepeval.types import SpanApiType, TraceSpanApiStatus
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.litellm_core_utils.internal_call_metadata import BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
@@ -153,3 +155,21 @@ class TestDeepEvalLogger(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ({"choices": [{"message": {"content": "hi"}}], "usage": {"prompt_tokens": 1}}, ({"prompt_tokens": 1}, "hi")),
+        ({"choices": [{"message": {}}]}, ({}, "NO_OUTPUT")),
+        ({"data": [{"embedding": [0.1]}], "usage": {"prompt_tokens": 2}}, ({"prompt_tokens": 2}, "NO_OUTPUT")),
+        ({"id": "file-1"}, ({}, "NO_OUTPUT")),
+        ({"id": "resp_1", "usage": {"prompt_tokens": 4}}, ({"prompt_tokens": 4}, "NO_OUTPUT")),
+        ("redacted-by-litellm", ({}, "NO_OUTPUT")),
+        (None, ({}, "NO_OUTPUT")),
+    ],
+)
+def test_usage_and_completion_come_from_the_logged_response_arm(
+    response: object, expected: tuple[object, object]
+) -> None:
+    assert _usage_and_completion(response) == expected

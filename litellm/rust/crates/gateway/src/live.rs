@@ -139,7 +139,7 @@ mod tests {
     use super::*;
 
     /// A native app that answers every request with its own `name`, once `release` has a permit.
-    fn answering(
+    fn serving(
         name: &'static str,
         release: Arc<Semaphore>,
     ) -> impl Service<Request, Response = Response, Error = Infallible, Future: Send + 'static>
@@ -180,14 +180,10 @@ mod tests {
             &config,
             vec![(model.to_owned(), Ok(LlmProviders::Anthropic))],
         );
-        Served::new(
-            state,
-            Some(Arc::new(admit)),
-            answering(name, release.clone()),
-        )
+        Served::new(state, Some(Arc::new(admit)), serving(name, release.clone()))
     }
 
-    fn asking_for(model: &str) -> Request {
+    fn request_for(model: &str) -> Request {
         Request::post("/v1/messages")
             .header("authorization", "Bearer gateway-key")
             .body(Body::from(format!(
@@ -196,7 +192,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn answered_by(response: Response) -> String {
+    async fn served_by(response: Response) -> String {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -215,12 +211,12 @@ mod tests {
         released: Arc<Semaphore>,
     ) {
         let live = Arc::new(Live::new(served("before", "claude", &released).await));
-        let admitted = live.clone().admitted(asking_for("claude")).await.unwrap();
+        let admitted = live.clone().admitted(request_for("claude")).await.unwrap();
 
         swapped_to(&live, served("after", "sonnet", &released).await).await;
         let response = live.clone().native().oneshot(admitted).await.unwrap();
 
-        assert_eq!(answered_by(response).await, "before");
+        assert_eq!(served_by(response).await, "before");
     }
 
     #[rstest]
@@ -235,7 +231,7 @@ mod tests {
         let live = Arc::new(Live::new(served("before", "claude", &released).await));
 
         swapped_to(&live, served("after", "sonnet", &released).await).await;
-        let admitted = live.clone().admitted(asking_for(model)).await;
+        let admitted = live.clone().admitted(request_for(model)).await;
 
         assert_eq!(admitted.as_ref().err().map(|(_, why)| *why), refused);
     }
@@ -248,10 +244,10 @@ mod tests {
         let live = Arc::new(Live::new(served("before", "claude", &released).await));
         swapped_to(&live, served("after", "sonnet", &released).await).await;
 
-        let admitted = live.clone().admitted(asking_for("sonnet")).await.unwrap();
+        let admitted = live.clone().admitted(request_for("sonnet")).await.unwrap();
         let response = live.clone().native().oneshot(admitted).await.unwrap();
 
-        assert_eq!(answered_by(response).await, "after");
+        assert_eq!(served_by(response).await, "after");
     }
 
     #[rstest]
@@ -261,18 +257,18 @@ mod tests {
         released: Arc<Semaphore>,
     ) {
         let live = Arc::new(Live::new(served("before", "claude", &held).await));
-        let admitted = live.clone().admitted(asking_for("claude")).await.unwrap();
+        let admitted = live.clone().admitted(request_for("claude")).await.unwrap();
         let in_flight = tokio::spawn(live.clone().native().oneshot(admitted));
         tokio::time::sleep(Duration::from_millis(10)).await;
 
         swapped_to(&live, served("after", "claude", &released).await).await;
-        let after = live.clone().admitted(asking_for("claude")).await.unwrap();
+        let after = live.clone().admitted(request_for("claude")).await.unwrap();
         let after = live.clone().native().oneshot(after).await.unwrap();
         held.add_permits(1);
         let before = in_flight.await.unwrap().unwrap();
 
         assert_eq!(
-            (answered_by(before).await, answered_by(after).await),
+            (served_by(before).await, served_by(after).await),
             ("before".to_owned(), "after".to_owned())
         );
     }
@@ -287,11 +283,11 @@ mod tests {
         let failed = live
             .swap(|_| async { Err::<Served, _>("unbuildable") })
             .await;
-        let admitted = live.clone().admitted(asking_for("claude")).await.unwrap();
+        let admitted = live.clone().admitted(request_for("claude")).await.unwrap();
         let response = live.clone().native().oneshot(admitted).await.unwrap();
 
         assert_eq!(
-            (failed.err(), answered_by(response).await.as_str()),
+            (failed.err(), served_by(response).await.as_str()),
             (Some("unbuildable"), "before")
         );
     }
@@ -301,10 +297,10 @@ mod tests {
         let response = served
             .native
             .clone()
-            .oneshot(asking_for("claude"))
+            .oneshot(request_for("claude"))
             .await
             .unwrap();
-        answered_by(response).await
+        served_by(response).await
     }
 
     /// A swap built from the current [`Served`], whose native app answers with the name of the

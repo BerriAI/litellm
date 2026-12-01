@@ -1,6 +1,6 @@
 //! `bound`: what to hold against a budget before a call runs, a parity port of `estimate_request_max_cost`,
 //! `estimate_request_input_cost` and their helpers in `proxy/spend_tracking/budget_reservation.py`. Policy `Legacy`
-//! keeps main's heuristic exactly, including where it under-holds: uplifts, discount and margin never reach the hold,
+//! keeps Python's heuristic exactly, including where it under-holds: uplifts, discount and margin never reach the hold,
 //! and only a Gemini body that was counted reads the `_above_<n>_tokens` prices. A true worst case is a later,
 //! separate change
 //!
@@ -191,7 +191,7 @@ fn highest(estimates: impl Iterator<Item = f64>) -> Option<f64> {
 }
 
 impl<'a> Shape<'a> {
-    /// `None` where main's `_get_model_pricing` raises and holds nothing for the shape
+    /// `None` where Python's `_get_model_pricing` raises and holds nothing for the shape
     fn read<S: RowSource>(source: &'a S, shape: &'a CostShape) -> Option<Self> {
         let tiers = shape
             .tiers
@@ -508,7 +508,7 @@ fn image_cost(prices: &Prices) -> Option<f64> {
 
 #[cfg(test)]
 mod parity {
-    //! Parity with main's legacy budget hold. `fixtures/bound_parity.json` was captured once from main's Python
+    //! Parity with Python's legacy budget hold. `fixtures/bound_parity.json` was captured once from Python
     //! (f631dbd13213, `LITELLM_LOCAL_MODEL_COST_MAP=True`): `estimate_request_max_cost` and `estimate_request_input_cost`
     //! on catalog rows without a router, and `_max_cost_for_cost_info` and `_input_cost_for_cost_info` on the group rates
     //! a router reports
@@ -654,33 +654,33 @@ mod tests {
 
     /// What the adapter reads off the request for one model
     #[derive(Clone, Copy)]
-    struct Ask {
+    struct Requested {
         output: i64,
         multiplier: i64,
         request: RequestCaps,
     }
 
-    fn capped(output: i64) -> Ask {
-        Ask {
+    fn capped(output: i64) -> Requested {
+        Requested {
             output,
             multiplier: 1,
             request: RequestCaps::default(),
         }
     }
 
-    fn model(counted: Option<i64>, shapes: Vec<CostShape>, ask: Ask) -> BoundModel {
+    fn model(counted: Option<i64>, shapes: Vec<CostShape>, requested: Requested) -> BoundModel {
         BoundModel {
             counted_input: counted,
-            requested_output: ask.output,
-            output_multiplier: ask.multiplier,
+            requested_output: requested.output,
+            output_multiplier: requested.multiplier,
             candidates: shapes,
         }
     }
 
-    fn query(counted: Option<i64>, shapes: Vec<CostShape>, ask: Ask) -> BoundQuery {
+    fn query(counted: Option<i64>, shapes: Vec<CostShape>, requested: Requested) -> BoundQuery {
         BoundQuery {
-            models: vec![model(counted, shapes, ask)],
-            request: ask.request,
+            models: vec![model(counted, shapes, requested)],
+            request: requested.request,
             policy: BoundPolicy::Legacy,
         }
     }
@@ -757,24 +757,24 @@ mod tests {
     )]
     #[case::the_multiplier_multiplies_output(
         Some(10),
-        Ask { multiplier: 3, ..capped(5) },
+        Requested { multiplier: 3, ..capped(5) },
         Some(10.0 + 60.0)
     )]
     #[case::input_only_route(
         Some(10),
-        Ask { request: RequestCaps { input_only: true, ..RequestCaps::default() }, ..capped(5) },
+        Requested { request: RequestCaps { input_only: true, ..RequestCaps::default() }, ..capped(5) },
         Some(10.0)
     )]
     fn the_hold_is_input_plus_capped_output(
         #[case] counted: Option<i64>,
-        #[case] ask: Ask,
+        #[case] requested: Requested,
         #[case] expected: Option<f64>,
     ) {
         let source = TestSource::default();
         assert_eq!(
             bound(
                 &source,
-                &query(counted, vec![group(Some(1.0), Some(4.0))], ask)
+                &query(counted, vec![group(Some(1.0), Some(4.0))], requested)
             )
             .max,
             expected
@@ -844,7 +844,7 @@ mod tests {
                     model(
                         Some(10),
                         vec![group(Some(1.0), Some(1.0))],
-                        Ask {
+                        Requested {
                             multiplier: 2,
                             ..capped(50)
                         },
@@ -906,12 +906,12 @@ mod tests {
         #[case] expected: Option<f64>,
     ) {
         let source = TestSource::with_row("banded", banded());
-        let ask = Ask {
+        let requested = Requested {
             request,
             ..capped(5)
         };
         assert_eq!(
-            bound(&source, &query(counted, vec![row("banded")], ask)).max,
+            bound(&source, &query(counted, vec![row("banded")], requested)).max,
             expected
         );
     }
@@ -927,11 +927,11 @@ mod tests {
             ]),
         );
         let shape = with_deployments(group(Some(1.0), Some(4.0)), &["long_context"]);
-        let ask = Ask {
+        let requested = Requested {
             request: gemini(false, false),
             ..capped(5)
         };
-        let bound = bound(&source, &query(Some(200), vec![shape], ask));
+        let bound = bound(&source, &query(Some(200), vec![shape], requested));
         assert_eq!(
             (bound.max, bound.input_floor),
             (Some(200.0 * 3.0 + 5.0 * 9.0), Some(600.0))
@@ -951,12 +951,12 @@ mod tests {
         .and_row("text_only", priced(&[(Meter::TEXT_INPUT, BASE, 5.0)]))
         .and_row("cheap_audio", priced(&[(AUDIO_INPUT, BASE, 0.5)]));
         let shape = with_deployments(group(Some(2.0), Some(4.0)), deployments);
-        let ask = Ask {
+        let requested = Requested {
             request: gemini(true, false),
             ..capped(0)
         };
         assert_eq!(
-            bound(&source, &query(Some(10), vec![shape], ask)).input_floor,
+            bound(&source, &query(Some(10), vec![shape], requested)).input_floor,
             expected
         );
     }
@@ -965,12 +965,12 @@ mod tests {
     fn an_audio_rate_a_deployment_cannot_price_leaves_the_text_rate() {
         let source = TestSource::with_row("unpriced", priced(&[]));
         let shape = with_deployments(group(None, Some(4.0)), &["unpriced"]);
-        let ask = Ask {
+        let requested = Requested {
             request: gemini(true, false),
             ..capped(0)
         };
         assert_eq!(
-            bound(&source, &query(Some(0), vec![shape], ask)).input_floor,
+            bound(&source, &query(Some(0), vec![shape], requested)).input_floor,
             Some(0.0)
         );
     }
@@ -998,12 +998,12 @@ mod tests {
         #[case] expected: Option<f64>,
     ) {
         let source = TestSource::with_row("cached", windowed(row_prices, 100));
-        let ask = Ask {
+        let requested = Requested {
             request: gemini(false, true),
             ..capped(0)
         };
         assert_eq!(
-            bound(&source, &query(Some(10), vec![row("cached")], ask)).input_floor,
+            bound(&source, &query(Some(10), vec![row("cached")], requested)).input_floor,
             expected
         );
     }
@@ -1017,12 +1017,16 @@ mod tests {
                 (Meter::CACHE_READ, BASE, 0.25),
             ]),
         );
-        let ask = Ask {
+        let requested = Requested {
             request: gemini(false, true),
             ..capped(0)
         };
         assert_eq!(
-            bound(&source, &query(Some(10), vec![row("unwindowed")], ask)).input_floor,
+            bound(
+                &source,
+                &query(Some(10), vec![row("unwindowed")], requested)
+            )
+            .input_floor,
             Some(10.0)
         );
     }
@@ -1038,12 +1042,12 @@ mod tests {
             tiers: None,
             deployments: vec![row_ref("unpriced")],
         };
-        let ask = Ask {
+        let requested = Requested {
             request: gemini(false, true),
             ..capped(0)
         };
         assert_eq!(
-            bound(&source, &query(Some(0), vec![shape], ask)).input_floor,
+            bound(&source, &query(Some(0), vec![shape], requested)).input_floor,
             None
         );
     }
@@ -1109,12 +1113,12 @@ mod tests {
     )]
     fn a_gemini_body_holds_its_tier_at(#[case] request: RequestCaps, #[case] floor: Option<f64>) {
         let source = TestSource::with_row("tiered", tiered());
-        let ask = Ask {
+        let requested = Requested {
             request,
             ..capped(0)
         };
         assert_eq!(
-            bound(&source, &query(Some(100), vec![row("tiered")], ask)).input_floor,
+            bound(&source, &query(Some(100), vec![row("tiered")], requested)).input_floor,
             floor
         );
     }
@@ -1132,12 +1136,12 @@ mod tests {
                 ..TestRow::default()
             },
         );
-        let ask = Ask {
+        let requested = Requested {
             request: gemini(false, true),
             ..capped(0)
         };
         assert_eq!(
-            bound(&source, &query(Some(10), vec![row("tiered")], ask)).input_floor,
+            bound(&source, &query(Some(10), vec![row("tiered")], requested)).input_floor,
             Some(10.0 * 2.0 + 90.0 * 2.0)
         );
     }
@@ -1166,7 +1170,7 @@ mod tests {
                 ..TestRow::default()
             },
         );
-        let ask = Ask {
+        let requested = Requested {
             request: RequestCaps {
                 n,
                 ..RequestCaps::default()
@@ -1174,7 +1178,7 @@ mod tests {
             ..capped(5)
         };
         assert_eq!(
-            bound(&source, &query(Some(0), vec![row("painter")], ask)).max,
+            bound(&source, &query(Some(0), vec![row("painter")], requested)).max,
             expected
         );
     }

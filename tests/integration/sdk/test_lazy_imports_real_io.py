@@ -5,6 +5,7 @@ from typing import Final
 
 import litellm
 import litellm.utils
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 
 def test_import_litellm_does_not_load_fastapi_or_bpe_table():
@@ -21,3 +22,34 @@ def test_import_litellm_does_not_load_fastapi_or_bpe_table():
     )
 
     assert result.stdout.strip() == ""
+
+
+def test_fine_tuning_entry_points_load_their_module_on_first_access():
+    result: Final = run_child_interpreter(
+        "import sys, litellm\n"
+        "loaded_at_import = 'litellm.fine_tuning.main' in sys.modules\n"
+        "from litellm import create_fine_tuning_job\n"
+        "print(loaded_at_import, create_fine_tuning_job.__module__ in sys.modules)\n",
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "False True"
+
+
+def test_oci_chat_config_loads_its_module_on_first_access():
+    result: Final = run_child_interpreter(
+        "import sys, litellm\n"
+        "lazy = 'litellm.llms.oci.chat.transformation'\n"
+        "loaded_at_import = lazy in sys.modules\n"
+        "from litellm.types.utils import LlmProviders\n"
+        "from litellm.utils import ProviderConfigManager\n"
+        "config = ProviderConfigManager.get_provider_chat_config('any-model', LlmProviders.OCI)\n"
+        "print(loaded_at_import, type(config) is sys.modules[lazy].OCIChatConfig)\n",
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "False True"

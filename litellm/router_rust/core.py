@@ -120,6 +120,7 @@ from litellm.router_rust.invoke.endpoints import (
     pinned_video_deployment,
     plan_for,
     python_handler_name,
+    realtime_session_refusal,
     reports_own_success,
     scoped_fallback_fields,
     selection_endpoint,
@@ -1664,7 +1665,15 @@ class RustCore(
         self._rebuild()
         self._join_callback_holders()
         self._checks: Final = OptionalChecks(
-            self, host, self._cache, self._usage, self._session_pins, self._hosted, ctx, config.arguments
+            self,
+            host,
+            self._cache,
+            self._usage,
+            self._session_pins,
+            self._hosted,
+            ctx,
+            config.arguments,
+            self._prefetch_strategy_and_selector,
         )
         self._hosted.checks = self._checks
         strategies.ensure_affinity = self._checks.ensure_deployment_affinity_callback
@@ -4414,7 +4423,7 @@ class _Selection:
                     outcome = await core._answer_cache(step)  # pyright: ignore[reportPrivateUsage]  # see above
                 case "select" if step.get("stage") == "callback_filters":
                     outcome, self._filter_error = await core._answer_callback_filters(  # pyright: ignore[reportPrivateUsage]  # see above
-                        step, self._request, self._messages
+                        step, self._request, self._messages, self._input
                     )
                 case "select":
                     outcome = await core._answer_select(  # pyright: ignore[reportPrivateUsage]  # see above
@@ -5421,10 +5430,10 @@ class _Driver:
             "uncounted_request": self._plan.sync
             or is_batch_retrieve_call_type(logged.get("call_type"))
             or _raised_before_provider(error),
-            "answered_tokens": self._billed_answer_tokens(call, error),
+            "billed_response_tokens": self._billed_response_tokens(call, error),
         }
 
-    def _billed_answer_tokens(self, call: "AttemptCall | None", error: BaseException) -> int:
+    def _billed_response_tokens(self, call: "AttemptCall | None", error: BaseException) -> int:
         billed_answer: Final[object] = getattr(error, "billed_answer", None)
         if call is None or billed_answer is None or not self._tracks_usage(call, billed_answer, False):
             return 0
@@ -5853,10 +5862,20 @@ class _Driver:
         # The session re-pin the Python core's success callback runs; a wrapped stream runs it when it ends.
         if not served.get("deferred") and self._core.outcome_callbacks(call.kwargs, sync=False).get("success", True):
             await self._core.repin_after_success(stream.logged(), response)
+        await self._count_realtime_session(call, stream)
+        return served
+
+    async def _count_realtime_session(self, call: AttemptCall, stream: StreamAttempt) -> None:
         session_deployment: Final = clean_realtime_session_deployment(call)
         if session_deployment is not None:
             await self._core.count_realtime_session_success(session_deployment)
-        return served
+        refusal: Final = realtime_session_refusal(call)
+        if refusal is not None:
+            await self._core.count_realtime_session_refusal(
+                stream.failure_logged(refusal),
+                self._core.outcome_callbacks(call.kwargs, sync=False),
+                sent=stream.request,
+            )
 
     def attempt_sync(self, step: Mapping[str, object]) -> Mapping[str, object]:
         step = self._resolve_pods_sync(step)  # rebind-ok: see attempt
@@ -5909,7 +5928,7 @@ class _Driver:
         request: Final = self._request
         messages, input = self._plan.pick_input(request)
         if step.get("stage") == "callback_filters":
-            answer, error = await self._core._answer_callback_filters(step, request, messages)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+            answer, error = await self._core._answer_callback_filters(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             if isinstance(error, Exception):
                 # The try failed with the filter's error: the level raises it if nothing else serves.
                 _ = self._pick_raised(error, logged=True)

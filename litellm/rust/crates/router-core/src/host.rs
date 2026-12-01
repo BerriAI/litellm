@@ -199,7 +199,7 @@ pub enum BuildPath {
 
 /// What the build asks the host about one deployment.
 #[derive(Clone, Debug)]
-pub struct BuildAsk<'a> {
+pub struct DeploymentBuildCall<'a> {
     pub path: BuildPath,
     /// The entry's position in the list the build was given.
     pub index: usize,
@@ -256,8 +256,6 @@ pub enum ModelInfoLookup {
     /// The deployments a wildcard pattern routes `name` to: answered with `[{id, model}]`, or
     /// `None` when no pattern matches.
     PatternModels { name: String },
-    /// The base model a bedrock model id names (`get_bedrock_base_model`).
-    BedrockBase { model_id: String },
     /// The limits the background model-info refresh discovered for deployment `id`.
     Discovered { id: Value },
     /// The queried deployment's own `model_info`, read when the merge reaches it (a malformed one
@@ -722,14 +720,14 @@ pub trait RouterHost: Send + Sync {
         candidates: Vec<Arc<Deployment>>,
     ) -> impl Future<Output = Result<Vec<Arc<Deployment>>, Error>> + Send;
 
-    /// Pre-routing before a pick resolves `ask.name`: the model group to resolve instead, a
+    /// Pre-routing before a pick resolves `pre_route.name`: the model group to resolve instead, a
     /// custom strategy's deployment to serve, or `None` to resolve the name itself. Asked only
     /// for picks that pre-route (`pre_routes`).
     fn pre_route(
         &self,
-        ask: &PreRoute<'_>,
+        pre_route: &PreRoute<'_>,
     ) -> impl Future<Output = Result<Option<PreRouted>, Error>> + Send {
-        let _ = ask;
+        let _ = pre_route;
         async { Ok(None) }
     }
 
@@ -754,11 +752,6 @@ pub trait RouterHost: Send + Sync {
     ) -> impl Future<Output = Result<PreCallFacts, Error>> + Send {
         let _ = (ctx, candidates);
         async { Ok(PreCallFacts::default()) }
-    }
-
-    fn provider_model_id<'a>(&self, model_id: &'a str, provider: &str) -> &'a str {
-        let _ = provider;
-        model_id
     }
 
     /// `f"{provider}/{model}"` for `ctx.name`, which `PatternMatchRouter.get_pattern` tries when
@@ -802,9 +795,12 @@ pub trait RouterHost: Send + Sync {
         target: &str,
     ) -> impl Future<Output = Result<bool, AttemptError>> + Send;
 
-    // TODO: a pure check of each dict target's keys, which moves into the core
-    /// Whether `run_async_fallback` refuses a chain for one of its dict `targets`, a server-owned
-    /// federation field or an `oidc/` api key. The chain is walked by `level`.
+    // TODO: decided by the host until the server-owned field names and the stored credentials a
+    // target names are facts the core reads
+    /// Whether `run_async_fallback` refuses a chain for one of its dict `targets`: a server-owned
+    /// federation field, an `oidc/` api key, or a `litellm_credential_name` naming a stored
+    /// credential that holds one. The host keeps the error it raises. The chain is walked by
+    /// `level`.
     fn refuses_fallbacks(
         &self,
         level: u32,
@@ -843,16 +839,22 @@ pub trait RegistryHost: Send + Sync {
     /// Check one deployment before it is added, and answer the entry as the host normalized it,
     /// a skip (the deployment is left out), or [`Built::Invalid`] (it failed and the router
     /// ignores invalid deployments). A host without checks accepts the entry as given.
-    fn validate(&self, ask: &BuildAsk<'_>) -> impl Future<Output = Result<Built, Error>> + Send {
-        let built = Built::Entry(ask.entry.clone());
+    fn validate(
+        &self,
+        call: &DeploymentBuildCall<'_>,
+    ) -> impl Future<Output = Result<Built, Error>> + Send {
+        let built = Built::Entry(call.entry.clone());
         async { Ok(built) }
     }
 
     /// The provider that serves one validated deployment (`get_llm_provider`), `None` for one
     /// served without a provider (a prompt-management model), or [`Provided::Invalid`]. A host
     /// without provider resolution answers `None`, so [`Deployment::provider`] reads the model.
-    fn provider(&self, ask: &BuildAsk<'_>) -> impl Future<Output = Result<Provided, Error>> + Send {
-        let _ = ask;
+    fn provider(
+        &self,
+        call: &DeploymentBuildCall<'_>,
+    ) -> impl Future<Output = Result<Provided, Error>> + Send {
+        let _ = call;
         async { Ok(Provided::Provider(None)) }
     }
 
@@ -860,11 +862,11 @@ pub trait RegistryHost: Send + Sync {
     /// registry stores it. A host without side effects stores the entry it validated.
     fn added(
         &self,
-        ask: &BuildAsk<'_>,
+        call: &DeploymentBuildCall<'_>,
         provider: Option<&str>,
     ) -> impl Future<Output = Result<Built, Error>> + Send {
         let _ = provider;
-        let built = Built::Entry(ask.entry.clone());
+        let built = Built::Entry(call.entry.clone());
         async { Ok(built) }
     }
 

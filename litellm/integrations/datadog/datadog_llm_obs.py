@@ -32,6 +32,7 @@ from litellm.integrations.datadog.datadog_mock_client import (
     create_mock_datadog_client,
     should_use_datadog_mock,
 )
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.llm_cost_calc.cache_tokens import (
     extract_cache_creation_tokens,
@@ -50,6 +51,17 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.types.integrations.datadog_llm_obs import *
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedChoice,
+    LoggedEmbeddingResponse,
+    LoggedImageResponse,
+    LoggedItemsResponse,
+    LoggedOtherResponse,
+    LoggedRerankResponse,
+    LoggedTextResponse,
+    parse_logged_response,
+)
 from litellm.types.utils import (
     AUDIT_GUARDRAIL_FIELDS,
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
@@ -851,11 +863,22 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         ]:
             try:
                 # Safely extract message from response_obj, handle failure cases
-                if isinstance(response_obj, dict) and "choices" in response_obj:
-                    choices: Final = response_obj["choices"]
-                    if choices and len(choices) > 0 and "message" in choices[0]:
-                        return _to_dd_messages([choices[0]["message"]])
-                return ()
+                match parse_logged_response(response_obj):
+                    case LoggedChatResponse(choices=(LoggedChoice(message=message, extra=extra), *_)):
+                        if message is not None:
+                            return _to_dd_messages([message])
+                        return _to_dd_messages([extra["message"]]) if "message" in extra else ()
+                    case (
+                        LoggedChatResponse()
+                        | LoggedEmbeddingResponse()
+                        | LoggedImageResponse()
+                        | LoggedRerankResponse()
+                        | LoggedTextResponse()
+                        | LoggedItemsResponse()
+                        | LoggedOtherResponse()
+                        | None
+                    ):
+                        return ()
             except (KeyError, IndexError, TypeError):
                 # In case of any error accessing the response structure, return empty list
                 return ()
@@ -1051,8 +1074,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             return True
 
         # Fallback to model_parameters.stream for original request parameters
-        model_params: Final = standard_logging_payload.get("model_parameters", {})
-        if isinstance(model_params, dict):
+        model_params: Final = as_str_mapping(standard_logging_payload.get("model_parameters", {}))
+        if model_params is not None:
             stream_value = model_params.get("stream")
             if stream_value is True:
                 return True

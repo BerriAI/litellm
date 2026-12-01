@@ -13,7 +13,7 @@ CODE_MODE_GPT_GAP: Final = (
     "Codex's bundled entry for this GPT model, which LiteLLM's model list serves, turns on use_responses_lite,"
     " and in that mode Codex sends no web search tool."
 )
-IDENTITY_MAY_NOT_SEARCH: Final = "web search is not authorized for this identity"
+IDENTITY_MAY_NOT_SEARCH: Final = "not authorized for this identity"
 SETUPS_WITHOUT_WEB_SEARCH: Final = with_expected_failures(
     {
         "openai": CODE_MODE_GPT_GAP,
@@ -25,7 +25,6 @@ SETUPS_WITHOUT_WEB_SEARCH: Final = with_expected_failures(
         "claude_bedrock": (
             "LiteLLM's Responses to chat bridge drops web search for Bedrock Converse, which supports it only on Nova."
         ),
-        "vertex_ai": "LiteLLM drops Gemini's search tool from any request that also carries function tools.",
     }
 )
 

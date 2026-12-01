@@ -122,7 +122,7 @@ struct Spent {
 /// take-over ended on with the deployment that attempt ran on, `None` when it ends on the
 /// stream's own failure.
 #[derive(Debug, PartialEq)]
-pub struct Unanswered<F> {
+pub struct NoResponse<F> {
     pub raised: Option<Raised<F>>,
 }
 
@@ -524,14 +524,14 @@ impl TakeOver<'_> {
         self,
         host: &H,
         op: Op,
-    ) -> Result<super::RouterResponse<H::Response>, Unanswered<H::Failure>> {
+    ) -> Result<super::RouterResponse<H::Response>, NoResponse<H::Failure>> {
         let Self {
             router,
             request,
             origin,
             failure,
         } = self;
-        router.live().map_err(|_| Unanswered { raised: None })?;
+        router.live().map_err(|_| NoResponse { raised: None })?;
         let call = Call::new(&router.core, host);
         let snapshot = router.core.snapshot.load_full();
         let request = Arc::new(request);
@@ -543,7 +543,7 @@ impl TakeOver<'_> {
             .retry_in_group(&snapshot, &op, &request, &origin, failure)
             .await
         {
-            Ok(answer) => return Ok(answer),
+            Ok(response) => return Ok(response),
             Err(spent) => spent,
         };
         call.fall_back_from(
@@ -555,11 +555,11 @@ impl TakeOver<'_> {
             provider_refused_window,
         )
         .await
-        .map(|answer| super::RouterResponse {
-            max_retries: answer.max_retries.or(committed_budget),
-            ..answer
+        .map(|response| super::RouterResponse {
+            max_retries: response.max_retries.or(committed_budget),
+            ..response
         })
-        .map_err(|error| Unanswered {
+        .map_err(|error| NoResponse {
             raised: call.ended(error).raised,
         })
     }

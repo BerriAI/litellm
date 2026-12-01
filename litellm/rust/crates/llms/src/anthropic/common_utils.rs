@@ -697,7 +697,7 @@ pub fn strip_billing_metadata_from_system(
 }
 
 /// Blocks carrying another provider's encrypted reasoning go, and a message left with no blocks
-/// goes with them, as main's native route strips them.
+/// goes with them, as Python's native route strips them.
 pub fn strip_encrypted_reasoning_blocks(messages: Vec<Message>) -> Vec<Message> {
     retain_blocks(messages, |_, block| !is_encrypted_reasoning_block(block))
 }
@@ -815,7 +815,52 @@ fn is_advisor_block(block: &ContentBlock) -> bool {
         || block.is_type(ContentBlockType::AdvisorToolResult)
 }
 
-pub fn drop_advisor_blocks(messages: Vec<Message>) -> Vec<Message> {
+pub fn drop_unpaired_advisor_blocks(
+    messages: Vec<Recognized<Message>>,
+    model: &str,
+) -> Vec<Recognized<Message>> {
+    let stripped = map_messages(messages, strip_advisor_blocks, strip_raw_advisor_blocks);
+    let unpaired = count_advisor_blocks(&stripped);
+    if unpaired == 0 {
+        return stripped;
+    }
+    tracing::warn!(
+        "Dropping {unpaired} advisor block(s) from the message history for model={model} (drop_params=True): their id is not a non-empty string or matches no other advisor block, so the provider would reject them."
+    );
+    map_messages(stripped, drop_advisor_blocks, drop_raw_advisor_blocks)
+}
+
+fn count_advisor_blocks(messages: &[Recognized<Message>]) -> usize {
+    messages
+        .iter()
+        .map(|message| match message {
+            Recognized::Known(Message {
+                role,
+                content: MessageContent::Blocks(blocks),
+                ..
+            }) if role == "assistant" => blocks
+                .iter()
+                .filter(|block| is_advisor_block(block))
+                .count(),
+            Recognized::Unrecognized(message)
+                if message.get("role").and_then(Value::as_str) == Some("assistant") =>
+            {
+                message
+                    .get(CONTENT)
+                    .and_then(Value::as_array)
+                    .map_or(0, |blocks| {
+                        blocks
+                            .iter()
+                            .filter(|block| is_raw_advisor_block(block))
+                            .count()
+                    })
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+fn drop_advisor_blocks(messages: Vec<Message>) -> Vec<Message> {
     messages
         .into_iter()
         .map(|message| {
@@ -1295,16 +1340,16 @@ pub fn strip_raw_advisor_blocks(message: Value) -> Option<Value> {
             .filter_map(|block| block.get("id").and_then(Value::as_str))
             .filter(|id| !id.is_empty())
             .collect();
-        let answers_advisor = |id: Option<&Value>| {
+        let matches_advisor = |id: Option<&Value>| {
             id.and_then(Value::as_str)
                 .is_some_and(|id| advisor_ids.contains(id))
         };
         let kept = blocks
             .iter()
             .filter(|block| {
-                let advisor_use = is_raw_advisor_use(block) && answers_advisor(block.get("id"));
+                let advisor_use = is_raw_advisor_use(block) && matches_advisor(block.get("id"));
                 let advisor_result = raw_block_type(block) == Some("advisor_tool_result")
-                    && answers_advisor(block.get("tool_use_id"));
+                    && matches_advisor(block.get("tool_use_id"));
                 !advisor_use && !advisor_result
             })
             .cloned()
@@ -1317,7 +1362,7 @@ fn is_raw_advisor_block(block: &Value) -> bool {
     is_raw_advisor_use(block) || raw_block_type(block) == Some("advisor_tool_result")
 }
 
-pub fn drop_raw_advisor_blocks(message: Value) -> Option<Value> {
+fn drop_raw_advisor_blocks(message: Value) -> Option<Value> {
     if message.get("role").and_then(Value::as_str) != Some("assistant") {
         return Some(message);
     }
