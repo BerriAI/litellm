@@ -12,6 +12,7 @@ mod identity;
 mod ids;
 mod instances;
 mod integrations;
+mod adaptive;
 mod jobs;
 mod license;
 mod mcp;

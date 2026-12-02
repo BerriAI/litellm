@@ -1,15 +1,15 @@
 # Legacy smart routing routes (appendix A.2 g31) and where the design (8.24, 8.23 route table)
 # puts them. Only the validation route is served by the router profile resources today; the rest
-# are named by the design and not served yet.
+# are named by the design and not served yet (test_routing and the shadow_eval routes).
 rows = [
   ["POST", "/auto_router/validate_complexity_router_config", "route", "POST /admin/v1/router-profiles/validate"],
   ["POST", "/auto_router/test_routing", "other_phase", "router-profiles test-routing (design 8.24.5), not served yet"],
-  ["GET", "/auto_router/session", "other_phase", "router-profiles session (design 8.24.5), not served yet"],
-  ["POST", "/auto_router/availability", "other_phase", "router-profiles availability (design 8.24.5), not served yet"],
-  ["GET", "/auto_router/benchmarks", "other_phase", "router-profiles benchmarks (design 8.24.7), not served yet"],
+  ["GET", "/auto_router/session", "route", "GET /admin/v1/router-profiles/session"],
+  ["POST", "/auto_router/availability", "route", "POST /admin/v1/router-profiles/availability"],
+  ["GET", "/auto_router/benchmarks", "route", "GET /admin/v1/router-profiles/{id}/benchmarks"],
   ["GET", "/auto_router/shadow_eval", "other_phase", "shadow-evals list (design 8.24.7), not served yet"],
   ["POST", "/auto_router/shadow_eval/start", "other_phase", "shadow-evals start (design 8.24.7), not served yet"],
   ["GET", "/auto_router/shadow_eval/{job_id}", "other_phase", "shadow-evals get (design 8.24.7), not served yet"],
   ["POST", "/auto_router/shadow_eval/{job_id}/stop", "other_phase", "shadow-evals stop (design 8.24.7), not served yet"],
-  ["GET", "/adaptive_router/state", "other_phase", "router-profiles adaptive-state (design 8.24.4), not served yet"],
+  ["GET", "/adaptive_router/state", "route", "GET /admin/v1/router-profiles/adaptive-state"],
 ]
