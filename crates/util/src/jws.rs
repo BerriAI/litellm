@@ -383,6 +383,26 @@ impl SigningKey {
         }))
     }
 
+    /// The public half of an RSA key as an `RS256` JWK for a JWK Set (RFC 7518 section 6.3);
+    /// `None` for the other families and for a key below the minimum size, which
+    /// [`sign_compact`] refuses to sign with.
+    pub fn rsa_public_jwk(&self, kid: &str) -> Option<Value> {
+        let SigningKey::Rsa(key) = self else {
+            return None;
+        };
+        if key.n().bits() < MIN_RSA_BITS {
+            return None;
+        }
+        Some(serde_json::json!({
+            "kty": "RSA",
+            "n": URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()),
+            "e": URL_SAFE_NO_PAD.encode(key.e().to_bytes_be()),
+            "kid": kid,
+            "alg": Algorithm::Rs256.name(),
+            "use": "sig",
+        }))
+    }
+
     /// Parses an unencrypted PEM private key: PKCS#8 of any family, SEC1 `EC PRIVATE KEY` (P-256)
     /// or PKCS#1 `RSA PRIVATE KEY`. `None` for anything else, including public keys.
     pub fn from_pem(pem: &str) -> Option<SigningKey> {

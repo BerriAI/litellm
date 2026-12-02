@@ -114,7 +114,8 @@ impl HeaderBuilder {
         forward(spec.forward_headers, ctx, &mut out);
         static_headers(spec, &mut out)?;
         let signer = authenticate(spec, secret, ctx, &mut out)?;
-        if signer.is_none() {
+        // A signed identity is the gateway's own: a caller's credential never replaces it.
+        if signer.is_none() && !matches!(spec.auth, UpstreamAuth::JwtSigner { .. }) {
             caller_override(spec, ctx, &mut out);
         }
         if ctx.headers.contains_key(GLOBAL_OVERRIDE) {
@@ -271,7 +272,8 @@ fn authenticate(
         UpstreamAuth::Oauth2ClientCredentials { .. }
         | UpstreamAuth::Oauth2AuthorizationCode { .. }
         | UpstreamAuth::Oauth2TokenExchange { .. }
-        | UpstreamAuth::Oauth2IdJag { .. } => {
+        | UpstreamAuth::Oauth2IdJag { .. }
+        | UpstreamAuth::JwtSigner { .. } => {
             bearer(secret, out)?;
             Ok(None)
         }
