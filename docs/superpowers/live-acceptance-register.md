@@ -1371,3 +1371,22 @@ Not covered by any case (open, with the reason):
 - Task 36 permission: the plan says `billing_admin`, the design (8.11, ruling of 2026-12-01) and the code say `platform_admin` only. The existing cases assert the ruling.
 - Task 37: rows of A.3.10 and of the section 8.16 table without a `JobName` (per-instance loops and not implemented tasks) cannot be checked against the scheduler registry. They are listed in `app::jobs_inventory` (`InstanceLoop`, `NOT_A_SCHEDULED_JOB`) and stay open in the design (`未开始` rows 1, 2, 3, 14, 20). Design rows 1, 14 and 17 look stale against the code (the model info loop and the heartbeat cleanup exist). The roadmap prose list of job ownership is not parsed; the section 8.16 table is.
 - The frozen RTO values of plan OD-5 are still proposals: PostgreSQL 120 s, Redis 30 s.
+
+## 26. Amazon Transcribe passthrough (DESIGN-GAP, 2026-12-02)
+
+Item `A1:transcribe` (provider ledger row `transcribe`, `tests/test_suite/fixtures/provider_ledger.toml`, mode `deferred`, status `n/a`, `deferred_to = "P4"`). The ledger row stays unchanged: `deferred_rows_name_the_owning_phase` and the `note` pin in `suite/app/providers/p5_ledger.rs` forbid a note on any row but `assemblyai`.
+
+Findings against the tree at `989c3bd317` (read, nothing built):
+- The ledger text "no AWS Transcribe usage parser" is stale. `crates/domain/src/passthrough/usage/unit.rs` `Transcribe` (`applies` = POST with `X-Amz-Target: Transcribe.StartTranscriptionJob`) exists and answers `Unparsed::Pending`, so the job bills the declared bound at creation (task-25 report: "comprehend_medical, tinyfish and transcribe bill the bound until a rate source exists"). Route prefix `/transcribe` and the `x-amz-target` header declaration are in `crates/domain/src/passthrough/provider.rs`.
+- Transcribe is a passthrough route only (design appendix row, `llm_passthrough_endpoints.py:2018`), not an audio-transcription family provider: there is no spec TOML, no `AudioProvider` row, and no provider driver to extend. Job polling is not a provider-driver concern here; the design registers only provider batch creation as AsyncJob (design 8.18.9 usage paragraph), and Transcribe is not in that list.
+- Design 8.18.9 UD-28 item 4 rules that SigV4 credentials (`transcribe`, `comprehendmedical`) cannot be injected by `PassthroughCredentials` and fail closed (`crates/app/src/passthrough/mod.rs:565`, `ResolvedCredentials` has only Header and Query forms). A working Transcribe route therefore needs a SigV4 injection port for passthrough that the design does not define.
+- The Python reference (`a713ed6bab:litellm/proxy/pass_through_endpoints/llm_provider_handlers/transcribe_passthrough_logging_handler.py`, `llm_passthrough_endpoints.py:~1990-2080`) prices `StartTranscriptionJob` per second from the measured media length (S3 or HTTPS media fetch, soundfile probe, media-bucket allowlist, owner tags `litellm-owner`, job polling until COMPLETED/FAILED, refusal of unpriced operations and surcharge members). The Rust design has no contract for any of: media probing, owner-tagged jobs, the `transcribe_media_buckets` setting, the terminal-job poll, or a `transcribe/StartTranscriptionJob` per-second price entry. Implementing them would invent a contract, so nothing was written.
+
+Open decisions for the design owner (each needs a design line before code):
+1. Does the passthrough port gain SigV4 signing (reuse the existing SigV4 signer of `infra-providers-aws`), replacing the fail-closed rule of UD-28 item 4 for `transcribe`?
+2. Is billing by measured media seconds required (needs the media probe and bucket allowlist and a per-second price for `transcribe/StartTranscriptionJob`, unpriced refused at admission), or does the declared bound at creation stay the settlement until a rate source exists?
+3. Are `GetTranscriptionJob` and `DeleteTranscriptionJob` owner-scoped (Python tags jobs with the owner) and is a job poll registered as AsyncJob?
+
+Live debt (blocked until 1 and 2 are decided and a real AWS account exists): `StartTranscriptionJob` through `/transcribe` with real SigV4 credentials, the billed seconds against the AWS invoice, and the provider error mapping (`BadRequestException`, `NotFoundException`, throttling).
+
+Fake-server tests, the unpriced-model admission refusal and the error mapping tests named in the assignment were not written because no code path exists to exercise them (the route fails closed at credential injection before any upstream call).
