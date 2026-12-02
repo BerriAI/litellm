@@ -2524,8 +2524,8 @@ BATCH_ENQUEUED_TOKEN_TTL_SECONDS: Final[int] = 8 * 24 * 60 * 60
 
 # Key/team metadata field that opts batches into enqueued-token limiting, and its
 # per-model counterpart accepted in team and project metadata. Only proxy admins may
-# write them. A key or team limit, or a team per-model limit on every model the batch
-# runs, replaces the standard batch rate-limit checks. A project per-model limit on
+# write them. A key or team limit replaces the standard batch rate-limit checks, and a
+# team per-model limit only caps the team's batches. A project per-model limit on
 # every model the batch runs replaces the per-minute checks, and daily caps still apply.
 # The same batch_enqueued_token_limit name in a model_list entry's model_info sets the
 # model group's pool, shared by every caller. It replaces no check, and the team and

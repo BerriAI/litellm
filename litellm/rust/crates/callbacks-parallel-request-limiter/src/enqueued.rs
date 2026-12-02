@@ -1,10 +1,11 @@
 use std::{
+    iter,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
 use litellm_redis_store::{
-    Number,
+    Number, Pending,
     rate_limits::{EnqueuedReply, Local, RateLimits},
 };
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,21 @@ impl EnqueuedScope {
             _ => RecordField::Scopes,
         }
     }
+
+    fn expires_one_by_one(&self) -> bool {
+        self.record_field() == RecordField::ModelScopes
+    }
+
+    fn member(&self, batch_tokens: i64, reservation_id: &str) -> String {
+        format!("{}:{reservation_id}", self.charge(batch_tokens))
+    }
+}
+
+fn member_charge(member: &str) -> i64 {
+    member
+        .split_once(':')
+        .and_then(|(charge, _)| charge.parse().ok())
+        .unwrap_or_default()
 }
 
 const PROJECT_MODEL_SCOPE: &str = "project_model";
@@ -67,6 +83,8 @@ pub struct EnqueuedReservation {
     #[serde(default)]
     pub owner: String,
     #[serde(default)]
+    pub reservation_id: String,
+    #[serde(default)]
     pub reserved_at_monotonic: Option<f64>,
 }
 
@@ -82,6 +100,8 @@ struct StoredReservation {
     project_scopes: Vec<EnqueuedScope>,
     #[serde(default)]
     model_scopes: Vec<EnqueuedScope>,
+    #[serde(default)]
+    reservation_id: String,
 }
 
 impl StoredReservation {
@@ -101,6 +121,7 @@ impl StoredReservation {
             owner: reservation.owner.clone(),
             project_scopes: scopes_in(RecordField::ProjectScopes),
             model_scopes: scopes_in(RecordField::ModelScopes),
+            reservation_id: reservation.reservation_id.clone(),
         }
     }
 
@@ -115,6 +136,7 @@ impl StoredReservation {
                 .collect(),
             backend: self.backend,
             owner: self.owner,
+            reservation_id: self.reservation_id,
             reserved_at_monotonic: Some(reserved_at),
         }
     }
@@ -137,6 +159,10 @@ fn counter_key(scope: &EnqueuedScope) -> String {
     format!("batch_enqueued_tokens:{}:{}", scope.key, scope.value)
 }
 
+fn reservations_key(scope: &EnqueuedScope) -> String {
+    format!("batch_enqueued_reservations:{}:{}", scope.key, scope.value)
+}
+
 fn record_key(batch_id: &str) -> String {
     format!("batch_enqueued_token_reservation:{batch_id}")
 }
@@ -148,19 +174,25 @@ fn ttl() -> Duration {
 pub struct EnqueuedTokens {
     store: Arc<RateLimits>,
     owner: String,
+    now: Now,
     monotonic: Now,
 }
 
 impl EnqueuedTokens {
-    pub fn new(store: Arc<RateLimits>, monotonic: Now) -> Self {
+    pub fn new(store: Arc<RateLimits>, now: Now, monotonic: Now) -> Self {
         Self {
             store,
             owner: uuid::Uuid::new_v4().simple().to_string(),
+            now,
             monotonic,
         }
     }
 
-    fn now(&self) -> f64 {
+    fn wall_now(&self) -> f64 {
+        (self.now)()
+    }
+
+    fn monotonic_now(&self) -> f64 {
         (self.monotonic)()
     }
 
@@ -171,11 +203,20 @@ impl EnqueuedTokens {
                 scopes,
                 backend: ReservationBackend::Redis,
                 owner: String::new(),
-                reserved_at_monotonic: Some(self.now()),
+                reservation_id: String::new(),
+                reserved_at_monotonic: Some(self.monotonic_now()),
             });
         }
+        let pending = EnqueuedReservation {
+            tokens,
+            scopes,
+            backend: ReservationBackend::Redis,
+            owner: String::new(),
+            reservation_id: uuid::Uuid::new_v4().simple().to_string(),
+            reserved_at_monotonic: Some(self.monotonic_now()),
+        };
         if self.store.has_redis() {
-            match self.reserve_via_redis(tokens, &scopes).await {
+            match self.reserve_via_redis(&pending).await {
                 Ok(outcome) => return outcome,
                 Err(error) => redis_failure!(
                     &error,
@@ -183,23 +224,17 @@ impl EnqueuedTokens {
                 ),
             }
         }
-        self.reserve_in_memory(tokens, scopes)
+        self.reserve_in_memory(pending)
     }
 
     async fn reserve_via_redis(
         &self,
-        tokens: i64,
-        scopes: &[EnqueuedScope],
+        pending: &EnqueuedReservation,
     ) -> Result<EnqueuedOutcome, Failure> {
-        let started = self.now();
-        for (index, scope) in scopes.iter().enumerate() {
-            let reply = match self.store.enqueued_reserve(
-                &counter_key(scope),
-                scope.charge(tokens),
-                ENQUEUED_TTL_SECONDS,
-                scope.limit,
-            ) {
-                Some(pending) => pending.await.map_err(Failure::from),
+        let now = self.wall_now();
+        for (index, scope) in pending.scopes.iter().enumerate() {
+            let reply = match self.reserve_scope_via_redis(pending, scope, now) {
+                Some(reply) => reply.await.map_err(Failure::from),
                 None => Err(Failure::raised(
                     "RuntimeError",
                     "no Redis client for the enqueued-token store",
@@ -208,41 +243,69 @@ impl EnqueuedTokens {
             let reply: EnqueuedReply = match reply {
                 Ok(reply) => reply,
                 Err(error) => {
-                    self.rollback(tokens, &scopes[..index]).await;
+                    self.rollback(pending, &pending.scopes[..index]).await;
                     return Err(error);
                 }
             };
             if !reply.reserved {
-                self.rollback(tokens, &scopes[..index]).await;
+                self.rollback(pending, &pending.scopes[..index]).await;
                 return Ok(EnqueuedOutcome::OverLimit {
                     scope: scope.clone(),
                     enqueued: reply.count,
                 });
             }
         }
-        Ok(EnqueuedOutcome::Reservation(EnqueuedReservation {
-            tokens,
-            scopes: scopes.to_vec(),
-            backend: ReservationBackend::Redis,
-            owner: String::new(),
-            reserved_at_monotonic: Some(started),
-        }))
+        Ok(EnqueuedOutcome::Reservation(pending.clone()))
     }
 
-    async fn rollback(&self, tokens: i64, scopes: &[EnqueuedScope]) {
-        if let Err(error) = self.refund_via_redis(tokens, scopes).await {
+    fn reserve_scope_via_redis(
+        &self,
+        pending: &EnqueuedReservation,
+        scope: &EnqueuedScope,
+        now: f64,
+    ) -> Option<Pending<EnqueuedReply>> {
+        if scope.expires_one_by_one() {
+            return self.store.enqueued_reserve_expiring(
+                &reservations_key(scope),
+                scope.charge(pending.tokens),
+                ENQUEUED_TTL_SECONDS,
+                scope.limit,
+                now,
+                &scope.member(pending.tokens, &pending.reservation_id),
+            );
+        }
+        self.store.enqueued_reserve(
+            &counter_key(scope),
+            scope.charge(pending.tokens),
+            ENQUEUED_TTL_SECONDS,
+            scope.limit,
+        )
+    }
+
+    async fn rollback(&self, pending: &EnqueuedReservation, scopes: &[EnqueuedScope]) {
+        if let Err(error) = self.refund_via_redis(pending, scopes).await {
             tracing::warn!(
                 "Rollback of partially reserved enqueued tokens failed; leaked increments expire with the TTL: {error}"
             );
         }
     }
 
-    async fn refund_via_redis(&self, tokens: i64, scopes: &[EnqueuedScope]) -> Result<(), Failure> {
+    async fn refund_via_redis(
+        &self,
+        reservation: &EnqueuedReservation,
+        scopes: &[EnqueuedScope],
+    ) -> Result<(), Failure> {
         for scope in scopes {
-            match self
-                .store
-                .enqueued_refund(&counter_key(scope), scope.charge(tokens))
-            {
+            let released = if scope.expires_one_by_one() {
+                self.store.enqueued_release(
+                    &reservations_key(scope),
+                    &scope.member(reservation.tokens, &reservation.reservation_id),
+                )
+            } else {
+                self.store
+                    .enqueued_refund(&counter_key(scope), scope.charge(reservation.tokens))
+            };
+            match released {
                 Some(pending) => pending.await.map_err(Failure::from)?,
                 None => {
                     return Err(Failure::raised(
@@ -277,34 +340,115 @@ impl EnqueuedTokens {
         }
     }
 
-    fn reserve_in_memory(&self, tokens: i64, scopes: Vec<EnqueuedScope>) -> EnqueuedOutcome {
-        let started = self.now();
+    fn live_reservations(&self, scope: &EnqueuedScope, now: f64) -> Vec<(String, f64)> {
+        match self.store.get_raw_local(&reservations_key(scope)) {
+            Ok(Some(Local::Slots(slots))) => slots
+                .into_iter()
+                .filter(|(_, expires_at)| *expires_at > now)
+                .collect(),
+            Ok(_) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, "enqueued-token memory read failed");
+                Vec::new()
+            }
+        }
+    }
+
+    fn local_enqueued(&self, scope: &EnqueuedScope, now: f64) -> i64 {
+        if scope.expires_one_by_one() {
+            return self
+                .live_reservations(scope, now)
+                .iter()
+                .map(|(member, _)| member_charge(member))
+                .sum();
+        }
+        self.local_counter(scope)
+    }
+
+    fn charge_local(
+        &self,
+        scope: &EnqueuedScope,
+        pending: &EnqueuedReservation,
+        current: i64,
+        now: f64,
+    ) {
+        if !scope.expires_one_by_one() {
+            self.set_local_counter(scope, current + scope.charge(pending.tokens));
+            return;
+        }
+        let entry = (
+            scope.member(pending.tokens, &pending.reservation_id),
+            now + ENQUEUED_TTL_SECONDS as f64,
+        );
+        let slots = self
+            .live_reservations(scope, now)
+            .into_iter()
+            .chain(iter::once(entry))
+            .collect();
+        if let Err(error) =
+            self.store
+                .refresh_raw_local(&reservations_key(scope), Local::Slots(slots), ttl())
+        {
+            tracing::warn!(%error, "enqueued-token memory write failed");
+        }
+    }
+
+    fn release_local(&self, scope: &EnqueuedScope, reservation: &EnqueuedReservation, now: f64) {
+        if !scope.expires_one_by_one() {
+            let remaining = self.local_counter(scope) - scope.charge(reservation.tokens);
+            if remaining > 0 {
+                self.set_local_counter(scope, remaining);
+            } else if let Err(error) = self.store.delete_raw_local(&counter_key(scope)) {
+                tracing::warn!(%error, "enqueued-token memory delete failed");
+            }
+            return;
+        }
+        let member = scope.member(reservation.tokens, &reservation.reservation_id);
+        let remaining: Vec<(String, f64)> = self
+            .live_reservations(scope, now)
+            .into_iter()
+            .filter(|(held, _)| *held != member)
+            .collect();
+        let key = reservations_key(scope);
+        let written = if remaining.is_empty() {
+            self.store.delete_raw_local(&key)
+        } else {
+            self.store
+                .set_raw_local(&key, Local::Slots(remaining), ttl())
+        };
+        if let Err(error) = written {
+            tracing::warn!(%error, "enqueued-token memory write failed");
+        }
+    }
+
+    fn reserve_in_memory(&self, pending: EnqueuedReservation) -> EnqueuedOutcome {
+        let now = self.wall_now();
         {
             let _guard = self.store.enqueued_guard();
-            let currents: Vec<i64> = scopes
+            let currents: Vec<i64> = pending
+                .scopes
                 .iter()
-                .map(|scope| self.local_counter(scope))
+                .map(|scope| self.local_enqueued(scope, now))
                 .collect();
-            if let Some((scope, current)) = scopes
+            if let Some((scope, current)) = pending
+                .scopes
                 .iter()
                 .zip(&currents)
-                .find(|(scope, current)| **current + scope.charge(tokens) > scope.limit)
+                .find(|(scope, current)| **current + scope.charge(pending.tokens) > scope.limit)
             {
                 return EnqueuedOutcome::OverLimit {
                     scope: scope.clone(),
                     enqueued: *current,
                 };
             }
-            for (scope, current) in scopes.iter().zip(&currents) {
-                self.set_local_counter(scope, current + scope.charge(tokens));
+            for (scope, current) in pending.scopes.iter().zip(&currents) {
+                self.charge_local(scope, &pending, *current, now);
             }
         }
         EnqueuedOutcome::Reservation(EnqueuedReservation {
-            tokens,
-            scopes,
             backend: ReservationBackend::Memory,
             owner: self.owner.clone(),
-            reserved_at_monotonic: Some(started),
+            ..pending
         })
     }
 
@@ -320,7 +464,7 @@ impl EnqueuedTokens {
                 return;
             }
             if let Err(error) = self
-                .refund_via_redis(reservation.tokens, &reservation.scopes)
+                .refund_via_redis(reservation, &reservation.scopes)
                 .await
             {
                 tracing::warn!(
@@ -335,25 +479,19 @@ impl EnqueuedTokens {
             );
             return;
         }
+        let now = self.wall_now();
         let _guard = self.store.enqueued_guard();
         for scope in &reservation.scopes {
-            let remaining = self.local_counter(scope) - scope.charge(reservation.tokens);
-            if remaining <= 0 {
-                if let Err(error) = self.store.delete_raw_local(&counter_key(scope)) {
-                    tracing::warn!(%error, "enqueued-token memory delete failed");
-                }
-            } else {
-                self.set_local_counter(scope, remaining);
-            }
+            self.release_local(scope, reservation, now);
         }
     }
 
     pub async fn save(&self, batch_id: &str, reservation: &EnqueuedReservation) {
         let reserved_at = reservation
             .reserved_at_monotonic
-            .unwrap_or_else(|| self.now());
+            .unwrap_or_else(|| self.monotonic_now());
         let serialized = serialize_reservation(reservation);
-        let elapsed = self.now() - reserved_at;
+        let elapsed = self.monotonic_now() - reserved_at;
         let ttl_seconds = (ENQUEUED_TTL_SECONDS - elapsed.ceil() as i64).max(1);
         let key = record_key(batch_id);
         if let Some(pending) = self
@@ -402,7 +540,7 @@ impl EnqueuedTokens {
             Local::Number(_) | Local::Slots(_) => None,
         };
         match parsed {
-            Some(stored) => Some(stored.into_reservation(self.now())),
+            Some(stored) => Some(stored.into_reservation(self.monotonic_now())),
             None => {
                 tracing::warn!(
                     batch_id,
@@ -429,13 +567,37 @@ pub fn serialize_reservation(reservation: &EnqueuedReservation) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
 
     fn tokens() -> EnqueuedTokens {
-        EnqueuedTokens::new(Arc::new(RateLimits::new(None, None)), Arc::new(|| 100.0))
+        WallClock::at(1_000.0).tokens()
+    }
+
+    #[derive(Clone)]
+    struct WallClock(Arc<Mutex<f64>>);
+
+    impl WallClock {
+        fn at(seconds: f64) -> Self {
+            Self(Arc::new(Mutex::new(seconds)))
+        }
+
+        fn set(&self, seconds: f64) {
+            *self.0.lock().unwrap() = seconds;
+        }
+
+        fn tokens(&self) -> EnqueuedTokens {
+            let clock = Arc::clone(&self.0);
+            EnqueuedTokens::new(
+                Arc::new(RateLimits::new(None, None)),
+                Arc::new(move || *clock.lock().unwrap()),
+                Arc::new(|| 100.0),
+            )
+        }
     }
 
     fn scope(key: &str, limit: i64) -> EnqueuedScope {
@@ -495,10 +657,12 @@ mod tests {
         else {
             panic!("fits");
         };
+        assert_eq!(granted.reservation_id.len(), 32);
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&serialize_reservation(&granted)).unwrap(),
             json!({"tokens": 10, "scopes": [{"key": "api_key", "value": "v", "limit": 100, "tokens": null}],
-                   "backend": "memory", "owner": store.owner, "project_scopes": [], "model_scopes": []})
+                   "backend": "memory", "owner": store.owner, "project_scopes": [], "model_scopes": [],
+                   "reservation_id": granted.reservation_id})
         );
         store.save("b", &granted).await;
         assert_eq!(store.pop("b").await, Some(granted));
@@ -602,6 +766,57 @@ mod tests {
             store.pop("b").await.unwrap().scopes,
             vec![scope("team", 100), project_scope(100, 40)]
         );
+    }
+
+    #[rstest]
+    #[case::model_pool("model", "gpt-5.5")]
+    #[case::team_allocation("team_model", "team-1:gpt-5.5")]
+    #[tokio::test]
+    async fn each_reservation_expires_on_its_own_however_many_later_reservations_touch_the_scope(
+        #[case] key: &str,
+        #[case] value: &str,
+    ) {
+        let clock = WallClock::at(1_000.0);
+        let store = clock.tokens();
+        let pool = |tokens| model_scope(key, value, 2000, tokens);
+        let expires = 1_000.0 + ENQUEUED_TTL_SECONDS as f64;
+        let EnqueuedOutcome::Reservation(_) = store.reserve(1224, vec![pool(1224)]).await else {
+            panic!("the never-refunded reservation fits");
+        };
+        clock.set(expires - 1.0);
+        let EnqueuedOutcome::Reservation(late) = store.reserve(500, vec![pool(500)]).await else {
+            panic!("the later reservation fits");
+        };
+        store.refund(&late).await;
+        assert_eq!(
+            store.reserve(1224, vec![pool(1224)]).await,
+            EnqueuedOutcome::OverLimit {
+                scope: pool(1224),
+                enqueued: 1224,
+            }
+        );
+        clock.set(expires + 1.0);
+        let EnqueuedOutcome::Reservation(_) = store.reserve(1224, vec![pool(1224)]).await else {
+            panic!("the first reservation expired TTL seconds after it was made");
+        };
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_popped_record_keeps_its_reservation_id_so_its_refund_releases_the_pool() {
+        let store = tokens();
+        let pool = |tokens| model_scope("model", "gpt-5.5", 2000, tokens);
+        let EnqueuedOutcome::Reservation(granted) = store.reserve(1224, vec![pool(1224)]).await
+        else {
+            panic!("fits");
+        };
+        store.save("b", &granted).await;
+        let popped = store.pop("b").await.unwrap();
+        assert_eq!(popped.reservation_id, granted.reservation_id);
+        store.refund(&popped).await;
+        let EnqueuedOutcome::Reservation(_) = store.reserve(2000, vec![pool(2000)]).await else {
+            panic!("the refunded reservation no longer holds pool tokens");
+        };
     }
 
     #[rstest]

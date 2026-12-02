@@ -133,7 +133,11 @@ async def test_in_memory_project_model_scope_is_charged_its_own_tokens_and_refun
     await store.save_reservation("batch_project_model", reservation)
     popped: Final = await store.pop_reservation("batch_project_model")
     assert popped == BatchEnqueuedTokenReservation(
-        tokens=100, scopes=(key_scope, model_scope), backend="memory", owner=reservation.owner
+        tokens=100,
+        scopes=(key_scope, model_scope),
+        backend="memory",
+        owner=reservation.owner,
+        reservation_id=reservation.reservation_id,
     )
     await store.refund(popped)
     assert isinstance(await store.reserve(tokens=1000, scopes=(key_scope,)), BatchEnqueuedTokenReservation)
@@ -491,12 +495,37 @@ async def test_a_pool_only_batch_still_hits_the_per_minute_counters_and_its_pool
 
 
 @pytest.mark.asyncio
-async def test_a_team_allocation_on_every_model_the_batch_runs_lifts_the_per_minute_and_daily_counters(
+async def test_pooled_team_allocations_on_every_model_the_batch_runs_keep_the_per_minute_limits_and_refund_the_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from starlette.exceptions import HTTPException
+
+    _counted_batch(monkeypatch)
+    handler: Final = _pooled_native_handler(MappingProxyType({"gpt-4o": 10_000}))
+    auth: Final = _team_batch_auth("team-a", {"gpt-4o": 10_000}, rpm_limit=1, tpm_limit=10, tpd_limit=10)
+
+    with pytest.raises(HTTPException) as exc:
+        await _submit_batch(handler, auth)
+
+    assert exc.value.status_code == 429
+    assert "Batch enqueued token limit" not in str(exc.value.detail)
+    assert await _pool_enqueued(handler) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_team_wide_enqueued_token_limit_lifts_the_per_minute_and_daily_counters(
     monkeypatch: pytest.MonkeyPatch,
 ):
     _counted_batch(monkeypatch)
     handler: Final = _pooled_native_handler(MappingProxyType({"gpt-4o": 10_000}))
-    auth: Final = _team_batch_auth("team-a", {"gpt-4o": 10_000}, rpm_limit=1, tpm_limit=10, tpd_limit=10)
+    auth: Final = UserAPIKeyAuth(
+        api_key=f"team-batch-{uuid.uuid4().hex}",
+        team_id="team-a",
+        team_metadata={"batch_enqueued_token_limit": 10_000, "model_batch_enqueued_token_limit": {"gpt-4o": 10_000}},
+        rpm_limit=1,
+        tpm_limit=10,
+        tpd_limit=10,
+    )
 
     await _submit_batch(handler, auth)
     await _submit_batch(handler, auth)

@@ -2789,43 +2789,40 @@ def _capped_team_user(team_limits: Mapping[str, int]) -> UserAPIKeyAuth:
 
 
 @pytest.mark.asyncio
-async def test_a_team_allocation_on_every_model_the_batch_runs_lifts_the_per_minute_and_daily_counters():
+async def test_pooled_team_allocations_on_every_model_the_batch_runs_keep_the_per_minute_counters():
     rate_limiter, local_cache = _enqueued_rate_limiter(
         model_batch_enqueued_token_pools=MappingProxyType({"gpt-4o-mini": 10**7, "gpt-5.5": 10**7})
     )
     capped: Final = _capped_team_user({"gpt-4o-mini": 10**6, "gpt-5.5": 10**6})
 
+    with pytest.raises(HTTPException) as exc:
+        await _submit_batch(rate_limiter, local_cache, capped, _MIXED_MODEL_BATCH_FILE_CONTENT)
+
+    assert exc.value.status_code == 429
+    assert "Batch enqueued token limit" not in str(exc.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_a_team_wide_enqueued_token_limit_lifts_the_per_minute_and_daily_counters():
+    rate_limiter, local_cache = _enqueued_rate_limiter(
+        model_batch_enqueued_token_pools=MappingProxyType({"gpt-4o-mini": 10**7, "gpt-5.5": 10**7})
+    )
+    capped: Final = UserAPIKeyAuth(
+        api_key="sk-team-a",
+        models=["*"],
+        team_id="team-a",
+        team_metadata={
+            "batch_enqueued_token_limit": 10**7,
+            "model_batch_enqueued_token_limit": {"gpt-4o-mini": 10**6, "gpt-5.5": 10**6},
+        },
+        rpm_limit=1,
+        tpm_limit=10,
+        tpd_limit=10,
+    )
+
     data: Final = await _submit_batch(rate_limiter, local_cache, capped, _MIXED_MODEL_BATCH_FILE_CONTENT)
 
     assert data["_batch_token_count"] > 10
-
-
-@pytest.mark.asyncio
-async def test_a_team_allocation_stored_on_a_model_without_a_pool_keeps_the_per_minute_counters():
-    rate_limiter, local_cache = _enqueued_rate_limiter(
-        model_batch_enqueued_token_pools=MappingProxyType({"gpt-4o-mini": 10**7})
-    )
-    capped: Final = _capped_team_user({"gpt-4o-mini": 10**6, "gpt-5.5": 10**12})
-
-    with pytest.raises(HTTPException) as exc:
-        await _submit_batch(rate_limiter, local_cache, capped, _MIXED_MODEL_BATCH_FILE_CONTENT)
-
-    assert exc.value.status_code == 429
-    assert "Batch enqueued token limit" not in str(exc.value.detail)
-
-
-@pytest.mark.asyncio
-async def test_a_team_allocation_on_only_some_models_the_batch_runs_keeps_the_per_minute_counters():
-    rate_limiter, local_cache = _enqueued_rate_limiter(
-        model_batch_enqueued_token_pools=MappingProxyType({"gpt-4o-mini": 10**7})
-    )
-    capped: Final = _capped_team_user({"gpt-4o-mini": 10**6})
-
-    with pytest.raises(HTTPException) as exc:
-        await _submit_batch(rate_limiter, local_cache, capped, _MIXED_MODEL_BATCH_FILE_CONTENT)
-
-    assert exc.value.status_code == 429
-    assert "Batch enqueued token limit" not in str(exc.value.detail)
 
 
 @pytest.mark.asyncio

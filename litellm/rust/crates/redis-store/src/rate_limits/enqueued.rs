@@ -29,6 +29,29 @@ end
 return 1
 "#;
 
+const RESERVE_EXPIRING_ENQUEUED_TOKENS: &str = r#"
+local charge = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local now = tonumber(ARGV[4])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+local current = 0
+for _, member in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
+    current = current + tonumber(string.match(member, '^(%d+):'))
+end
+if current + charge > limit then
+    return {0, current}
+end
+redis.call('ZADD', KEYS[1], now + ttl, ARGV[5])
+redis.call('EXPIRE', KEYS[1], ttl)
+return {1, current + charge}
+"#;
+
+const RELEASE_ENQUEUED_TOKENS: &str = r#"
+redis.call('ZREM', KEYS[1], ARGV[1])
+return 1
+"#;
+
 const SAVE_RESERVATION: &str = r#"
 redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
 return 1
@@ -44,6 +67,9 @@ return value
 
 static RESERVE: LazyLock<Script> = LazyLock::new(|| Script::new(RESERVE_ENQUEUED_TOKENS));
 static REFUND: LazyLock<Script> = LazyLock::new(|| Script::new(REFUND_ENQUEUED_TOKENS));
+static RESERVE_EXPIRING: LazyLock<Script> =
+    LazyLock::new(|| Script::new(RESERVE_EXPIRING_ENQUEUED_TOKENS));
+static RELEASE: LazyLock<Script> = LazyLock::new(|| Script::new(RELEASE_ENQUEUED_TOKENS));
 static SAVE: LazyLock<Script> = LazyLock::new(|| Script::new(SAVE_RESERVATION));
 static POP: LazyLock<Script> = LazyLock::new(|| Script::new(POP_RESERVATION));
 
@@ -74,6 +100,33 @@ impl RateLimits {
     pub fn enqueued_refund(&self, key: &str, amount: i64) -> Option<Pending<()>> {
         Some(pending(self.batch(Send::Now)?.add(
             commands::eval::<Value>(&REFUND, &[key], vec![amount.to_string()]).map(ignore_reply),
+        )))
+    }
+
+    pub fn enqueued_reserve_expiring(
+        &self,
+        key: &str,
+        charge: i64,
+        ttl_seconds: i64,
+        limit: i64,
+        now: f64,
+        member: &str,
+    ) -> Option<Pending<EnqueuedReply>> {
+        let args = vec![
+            charge.to_string(),
+            ttl_seconds.to_string(),
+            limit.to_string(),
+            now.to_string(),
+            member.to_owned(),
+        ];
+        Some(pending(self.batch(Send::Now)?.add(
+            commands::eval::<Value>(&RESERVE_EXPIRING, &[key], args).map(enqueued_reply),
+        )))
+    }
+
+    pub fn enqueued_release(&self, key: &str, member: &str) -> Option<Pending<()>> {
+        Some(pending(self.batch(Send::Now)?.add(
+            commands::eval::<Value>(&RELEASE, &[key], vec![member.to_owned()]).map(ignore_reply),
         )))
     }
 
@@ -109,6 +162,10 @@ impl RateLimits {
 
     pub fn set_raw_local(&self, key: &str, value: Local, ttl: Duration) -> Result<(), Error> {
         Ok(self.cache.memory().set(key, value, Some(ttl))?)
+    }
+
+    pub fn refresh_raw_local(&self, key: &str, value: Local, ttl: Duration) -> Result<(), Error> {
+        Ok(self.cache.memory().refresh(key, value, ttl)?)
     }
 
     pub fn delete_raw_local(&self, key: &str) -> Result<(), Error> {

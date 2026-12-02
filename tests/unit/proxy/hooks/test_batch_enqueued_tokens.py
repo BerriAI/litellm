@@ -376,22 +376,17 @@ def test_a_batch_a_named_snapshot_entry_serves_never_draws_from_the_wildcard_poo
 
 
 @pytest.mark.parametrize(
-    ("team_limits", "pools", "lifts_all"),
+    ("key_and_team_scopes", "lifts_all"),
     [
-        ({"gpt-5.5": 1000, "gpt-5.4-nano": 1000}, {"gpt-5.5": 2000, "gpt-5.4-nano": 2000}, True),
-        ({"gpt-5.5": 1000}, {"gpt-5.5": 2000, "gpt-5.4-nano": 2000}, False),
-        ({"gpt-5.5": 1000, "gpt-5.4-nano": 10**12}, {"gpt-5.5": 2000}, False),
+        ((), False),
+        ((BatchEnqueuedTokenScope(key="team", value="team-1", limit=10**6),), True),
     ],
-    ids=[
-        "every model the batch runs, each with a pool",
-        "only some models the batch runs",
-        "every model the batch runs, one without a pool",
-    ],
+    ids=["team allocations on every pooled model the batch runs", "a team-wide limit"],
 )
-def test_only_a_team_allocation_on_every_pooled_model_lifts_the_per_minute_counters(team_limits, pools, lifts_all):
+def test_only_a_key_or_team_wide_limit_lifts_the_per_minute_counters(key_and_team_scopes, lifts_all):
     plan: Final = plan_batch_enqueued_tokens(
-        _team_user("team-1", team_limits),
-        BatchEnqueuedTokenLimits((), MappingProxyType(pools)),
+        _team_user("team-1", {"gpt-5.5": 1000, "gpt-5.4-nano": 1000}),
+        BatchEnqueuedTokenLimits(key_and_team_scopes, MappingProxyType({"gpt-5.5": 2000, "gpt-5.4-nano": 2000})),
         row_tokens_by_model={"gpt-5.4-nano": 20},
         row_tokens_by_serving_model={"gpt-5.4-nano": 20},
         routing_model="gpt-5.5",
@@ -401,41 +396,6 @@ def test_only_a_team_allocation_on_every_pooled_model_lifts_the_per_minute_count
     )
     assert plan.lifts_all is lifts_all
     assert plan.project_covers_batch is False
-
-
-def test_a_team_allocation_lifts_the_per_minute_counters_when_a_model_routed_upload_rewrote_its_rows():
-    plan: Final = plan_batch_enqueued_tokens(
-        _team_user("team-1", {"batch-pool-gpt": 1000}),
-        BatchEnqueuedTokenLimits((), MappingProxyType({"batch-pool-gpt": 2000})),
-        row_tokens_by_model={"gpt-5.4-mini": 30},
-        row_tokens_by_serving_model={"batch-pool-gpt": 30},
-        routing_model="batch-pool-gpt",
-        batch_tokens=30,
-        model_group_of=str,
-        pool_group_of=str,
-    )
-    assert plan.lifts_all is True
-
-
-@pytest.mark.parametrize(
-    ("named_pools", "lifts_all"),
-    [({}, False), ({"openai/gpt-5.5-2026-04-23": 3000}, True)],
-    ids=["named entry without a pool", "named entry with its own pool"],
-)
-def test_a_team_allocation_on_a_short_name_lifts_limits_only_when_the_named_snapshot_entry_serving_it_has_a_pool(
-    named_pools, lifts_all
-):
-    plan: Final = plan_batch_enqueued_tokens(
-        _team_user("team-1", {"openai/gpt-5.5": 1500}),
-        BatchEnqueuedTokenLimits((), MappingProxyType({"openai/*": 2000, **named_pools})),
-        row_tokens_by_model={"openai/gpt-5.5-2026-04-23": 30},
-        row_tokens_by_serving_model={"openai/gpt-5.5-2026-04-23": 30},
-        routing_model="openai/gpt-5.5-2026-04-23",
-        batch_tokens=30,
-        model_group_of=str,
-        pool_group_of=_named_snapshot_beside_openai_wildcard,
-    )
-    assert plan.lifts_all is lifts_all
 
 
 @pytest.mark.parametrize(
@@ -583,6 +543,7 @@ class _SingleKeyRedisFake:
         self.script_calls: tuple[tuple[str, tuple[str, ...]], ...] = ()
         self.save_ttls: tuple[int, ...] = ()
         self.counters: Mapping[str, int] = MappingProxyType({})
+        self.sorted_sets: Mapping[str, Mapping[str, float]] = MappingProxyType({})
         self.records: Mapping[str, str] = MappingProxyType({})
         self.fail_reserve_keys = fail_reserve_keys
         self.fail_refund_keys = fail_refund_keys
@@ -591,7 +552,11 @@ class _SingleKeyRedisFake:
 
     def async_register_script(self, script: str):
         kind: Final = (
-            "reserve"
+            "reserve_expiring"
+            if "ZADD" in script
+            else "release"
+            if "ZREM" in script
+            else "reserve"
             if "INCRBY" in script
             else "refund"
             if "DECRBY" in script
@@ -606,7 +571,33 @@ class _SingleKeyRedisFake:
 
         return run
 
+    def _store_sorted_set(self, key: str, members: Mapping[str, float]) -> None:
+        self.sorted_sets = MappingProxyType(
+            {
+                **{held: value for held, value in self.sorted_sets.items() if held != key},
+                **({key: members} if members else {}),
+            }
+        )
+
     def _run(self, kind: str, keys: tuple[str, ...], args: tuple[str | bytes | int | float, ...]) -> object:
+        if kind == "reserve_expiring":
+            if keys[0] in self.fail_reserve_keys:
+                raise ConnectionError(f"simulated redis failure for {keys[0]}")
+            charge, ttl, limit, now, member = int(args[0]), int(args[1]), int(args[2]), float(args[3]), str(args[4])
+            live: Final = {held: expiry for held, expiry in self.sorted_sets.get(keys[0], {}).items() if expiry > now}
+            enqueued: Final = sum(int(held.partition(":")[0]) for held in live)
+            if enqueued + charge > limit:
+                self._store_sorted_set(keys[0], live)
+                return (0, enqueued)
+            self._store_sorted_set(keys[0], {**live, member: now + ttl})
+            return (1, enqueued + charge)
+        if kind == "release":
+            if keys[0] in self.fail_refund_keys:
+                raise ConnectionError(f"simulated redis failure for {keys[0]}")
+            self._store_sorted_set(
+                keys[0], {held: expiry for held, expiry in self.sorted_sets.get(keys[0], {}).items() if held != args[0]}
+            )
+            return 1
         if kind == "reserve":
             if keys[0] in self.fail_reserve_keys:
                 raise ConnectionError(f"simulated redis failure for {keys[0]}")
@@ -782,6 +773,7 @@ async def test_a_saved_record_keeps_model_scopes_in_their_own_field_and_refunds_
     assert popped == reservation
     await store.refund(popped)
     assert not fake.counters
+    assert not fake.sorted_sets
 
 
 @pytest.mark.asyncio
