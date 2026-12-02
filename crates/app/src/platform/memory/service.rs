@@ -206,7 +206,10 @@ fn valid_key(key: &str) -> bool {
         && !key.chars().any(char::is_control)
 }
 
-fn within_limits(value: Option<&str>, metadata: Option<&Value>) -> Result<(), MemoryError> {
+pub(super) fn within_limits(
+    value: Option<&str>,
+    metadata: Option<&Value>,
+) -> Result<(), MemoryError> {
     let value_ok = value.is_none_or(|value| value.len() <= MAX_MEMORY_VALUE_BYTES);
     let metadata_ok = metadata.is_none_or(|metadata| {
         serde_json::to_vec(metadata).map_or(usize::MAX, |bytes| bytes.len())
@@ -219,7 +222,7 @@ fn within_limits(value: Option<&str>, metadata: Option<&Value>) -> Result<(), Me
     }
 }
 
-fn aad(org: OrgId, id: MemoryId) -> Vec<u8> {
+pub(super) fn aad(org: OrgId, id: MemoryId) -> Vec<u8> {
     let (org, id) = (org.ulid().to_bytes(), id.ulid().to_bytes());
     [AAD_TAG, org.as_slice(), id.as_slice()].concat()
 }
