@@ -3845,7 +3845,7 @@
           "key": "Send a request with that key",
           "customer": "Send a request for that customer",
           "organization": "Create a key in that organization and send a request with it",
-          "project": "Create a key in that project and send a request with it",
+          "project": "Create a key in that project and its team, then send a request with it",
           "tag": "Send a request with that tag"
         },
         "openaiSdk": "Send a request for that customer with the OpenAI SDK"

@@ -9,9 +9,9 @@ const chatCompletionBody = (extraField = ""): string => `{
     "messages": [{"role": "user", "content": "Hey, how is it going?"}]${extraField}
   }`;
 
-const requestWithNewKey = (keyField: string): string =>
+const requestWithNewKey = (keyBody: string): string =>
   [
-    curlPost("/key/generate", `{"${keyField}": "<${keyField.toUpperCase()}>"}`),
+    curlPost("/key/generate", keyBody),
     curlPost("/chat/completions", chatCompletionBody(), "<key-from-the-response-above>"),
   ].join("\n\n");
 
@@ -52,14 +52,14 @@ export const BUDGET_EXAMPLES: Record<BudgetExampleTarget, BudgetExample> = {
   },
   organization: {
     assign: curlPost("/organization/new", `{"organization_alias": "my-organization", "budget_id": "<BUDGET_ID>"}`),
-    request: requestWithNewKey("organization_id"),
+    request: requestWithNewKey(`{"organization_id": "<ORGANIZATION_ID>"}`),
   },
   project: {
     assign: curlPost(
       "/project/new",
       `{"project_alias": "my-project", "team_id": "<TEAM_ID>", "budget_id": "<BUDGET_ID>"}`,
     ),
-    request: requestWithNewKey("project_id"),
+    request: requestWithNewKey(`{"project_id": "<PROJECT_ID>", "team_id": "<TEAM_ID>"}`),
   },
   tag: {
     assign: curlPost("/tag/new", `{"name": "my-tag", "budget_id": "<BUDGET_ID>"}`),
