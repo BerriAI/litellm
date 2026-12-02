@@ -8,7 +8,7 @@ use litellm_domain::controls::{
     CacheControls, ControlContext, ControlError, DisabledIntegrations, FaultInjection, FaultKind,
     HeaderControls, LoggingControls, MockControls, PriorityInputs, RequestControls,
     RequestCredentials, ResponseControls, TraceControls, UsedControl, check_controls,
-    is_never_forwarded, parse_controls,
+    is_cache_control_name, is_never_forwarded, parse_controls,
 };
 use litellm_domain::ids::DeploymentId;
 use litellm_domain::router::Timeouts;
@@ -48,6 +48,7 @@ fn ctx() -> ControlContext {
         group_cache_ttl: Some(Duration::from_secs(600)),
         priority: key_class("high"),
         key_regions: Some(BTreeSet::from(["eu".to_owned()])),
+        key_cache_controls: None,
         platform_allow_fault_injection: false,
     }
 }
@@ -1667,4 +1668,89 @@ fn open_fields_need_no_grant() {
     .unwrap();
     assert!(used.iter().all(|u| u.rule == ControlRule::Open));
     assert_eq!(used.len(), 23);
+}
+
+fn listed(names: &[&str]) -> ControlContext {
+    ControlContext {
+        key_cache_controls: Some(names.iter().map(|n| (*n).to_owned()).collect()),
+        ..ctx()
+    }
+}
+
+fn forbidden(control: &str) -> Result<Vec<UsedControl>, ControlError> {
+    Err(ControlError::CacheControlForbidden {
+        name: name(control),
+    })
+}
+
+#[test]
+fn key_without_a_cache_control_list_may_set_every_cache_control() {
+    let all = json!({ "cache": { "no_cache": true, "no_store": true, "ttl": 60, "max_age": 30 } });
+    assert!(check(all.clone(), &ctx()).is_ok());
+    assert!(
+        check(all, &listed(&[])).is_err(),
+        "an explicit empty set allows none"
+    );
+}
+
+#[test]
+fn each_cache_control_needs_its_own_entry_in_the_key_list() {
+    let cases = [
+        (
+            "no-cache",
+            json!({ "cache": { "no_cache": true } }),
+            "cache.no_cache",
+        ),
+        (
+            "no-store",
+            json!({ "cache": { "no_store": true } }),
+            "cache.no_store",
+        ),
+        ("ttl", json!({ "cache": { "ttl": 60 } }), "cache.ttl"),
+        (
+            "s-maxage",
+            json!({ "cache": { "max_age": 30 } }),
+            "cache.max_age",
+        ),
+    ];
+    for (entry, request, path) in cases {
+        assert!(
+            check(request.clone(), &listed(&[entry])).is_ok(),
+            "{entry} listed allows {path}"
+        );
+        let others: Vec<&str> = cases
+            .iter()
+            .map(|(other, _, _)| *other)
+            .filter(|other| *other != entry)
+            .collect();
+        assert_eq!(
+            check(request, &listed(&others)),
+            forbidden(path),
+            "every entry but {entry} still refuses {path}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_cache_control_is_named_and_the_rest_of_the_request_is_unaffected() {
+    let request = json!({ "cache": { "no_cache": true, "ttl": 60 }, "num_retries": 1 });
+    assert_eq!(
+        check(request.clone(), &listed(&["no-cache"])),
+        forbidden("cache.ttl")
+    );
+    assert!(check(request, &listed(&["no-cache", "ttl"])).is_ok());
+    assert!(
+        check(json!({ "num_retries": 1 }), &listed(&["no-cache"])).is_ok(),
+        "a request without cache controls is not judged by the list"
+    );
+}
+
+#[test]
+fn key_list_names_are_the_four_legacy_cache_controls() {
+    for accepted in ["no-cache", "no-store", "ttl", "s-maxage"] {
+        assert!(is_cache_control_name(accepted), "{accepted}");
+    }
+    for refused in ["namespace", "no_cache", "max_age", "caching", "", "TTL"] {
+        assert!(!is_cache_control_name(refused), "{refused}");
+    }
 }

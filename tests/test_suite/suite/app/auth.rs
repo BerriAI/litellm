@@ -1368,3 +1368,55 @@ async fn deny_by_default_needs_every_layer_to_list_the_search_tool() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn key_cache_control_list_reaches_the_principal_and_an_empty_list_is_no_list() {
+    bounded(async {
+        let fx = fixture("auth_cache_controls").await;
+        let unlisted = fx.issue("k-none").await;
+        let listed = fx.issue("k-list").await;
+        let empty = fx.issue("k-empty").await;
+        for (issued, list) in [
+            (&listed, Some(names(&["no-cache", "ttl"]))),
+            (&empty, Some(Vec::new())),
+        ] {
+            sqlx::query!(
+                "UPDATE api_keys SET allowed_cache_controls = $2 WHERE id = $1",
+                to_uuid(issued.key.ulid()),
+                list.as_deref()
+            )
+            .execute(&fx.h.pool)
+            .await
+            .unwrap();
+        }
+        let run = start(&fx, "auth_cache_controls", AuthConfig::default()).await;
+        assert_eq!(
+            run.auth(&unlisted.secret)
+                .await
+                .unwrap()
+                .key_admission
+                .cache_controls,
+            None
+        );
+        assert_eq!(
+            run.auth(&listed.secret)
+                .await
+                .unwrap()
+                .key_admission
+                .cache_controls,
+            Some(["no-cache".to_owned(), "ttl".to_owned()].into())
+        );
+        assert_eq!(
+            run.auth(&empty.secret)
+                .await
+                .unwrap()
+                .key_admission
+                .cache_controls,
+            None,
+            "a stored empty list is no list"
+        );
+        run.stop().await;
+    })
+    .await;
+}

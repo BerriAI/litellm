@@ -201,6 +201,7 @@ fn control_label(error: &ControlError) -> &'static str {
         | ControlError::Widening { name }
         | ControlError::NotPermitted { name, .. }
         | ControlError::Rejected { name }
+        | ControlError::CacheControlForbidden { name }
         | ControlError::TooLarge { name, .. }
         | ControlError::Invalid { name } => name.as_str(),
     };

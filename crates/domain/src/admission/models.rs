@@ -169,6 +169,20 @@ impl Resolution {
     }
 }
 
+/// The prefix of a model name that addresses a model through the agent model resolver
+/// (`litellm_agent/<model>`, A.3.1 `litellm_agent`).
+pub const LITELLM_AGENT_PREFIX: &str = "litellm_agent/";
+
+/// The model name a request asks for once the resolver's prefix is removed (design A.3.1). Only one
+/// leading prefix goes: the legacy resolver replaced the first occurrence anywhere in the name, so
+/// `x/litellm_agent/y` became `x/y`; here such a name stays as written and resolves to nothing.
+/// The result is resolved and authorized like any other requested name, never granted by the prefix.
+pub fn strip_agent_model_prefix(requested: &str) -> &str {
+    requested
+        .strip_prefix(LITELLM_AGENT_PREFIX)
+        .unwrap_or(requested)
+}
+
 pub fn resolve_model_group(
     requested: &str,
     team_aliases: &BTreeMap<String, ModelGroupId>,

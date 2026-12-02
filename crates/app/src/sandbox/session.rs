@@ -397,6 +397,7 @@ where
             rotation_interval: None,
             allowed_cidrs: None,
             allowed_routes: Some(vec![SESSION_ROUTES.to_owned()]),
+            allowed_cache_controls: None,
             kind: KeyKind::SandboxSession,
             origin: KeyOrigin::Manual,
         };

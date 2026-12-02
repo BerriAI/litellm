@@ -786,6 +786,7 @@ impl AdminRig {
             rotation_interval: None,
             allowed_cidrs: None,
             allowed_routes: None,
+            allowed_cache_controls: None,
         };
         keys.create(
             &actor,
