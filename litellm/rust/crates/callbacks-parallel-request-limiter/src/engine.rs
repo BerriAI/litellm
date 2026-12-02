@@ -52,6 +52,7 @@ pub struct Unverifiable;
 pub struct SlotAcquisition {
     pub slot_id: String,
     pub gauges: Vec<Scope>,
+    pub force_grouping: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -946,13 +947,11 @@ impl Engine {
         if gauges.is_empty() {
             return;
         }
-        self.release_slots(
-            &SlotAcquisition {
-                slot_id: slot_id.to_owned(),
-                gauges,
-            },
-            policy,
-        )
+        self.release_slots(&SlotAcquisition {
+            slot_id: slot_id.to_owned(),
+            gauges,
+            force_grouping: policy.force_grouping,
+        })
         .await;
     }
 
@@ -997,9 +996,9 @@ impl Engine {
         Response::ok(statuses)
     }
 
-    /// Gives back the slots one cluster slot at a time. A gauge whose script fails is released in
-    /// memory only, and Redis frees it when the slot expires.
-    pub async fn release_slots(&self, acquisition: &SlotAcquisition, policy: Policy) {
+    /// Gives back the slots grouped the way they were taken. A gauge whose script fails is released
+    /// in memory only, and Redis frees it when the slot expires.
+    pub async fn release_slots(&self, acquisition: &SlotAcquisition) {
         if acquisition.gauges.is_empty() || acquisition.slot_id.is_empty() {
             return;
         }
@@ -1009,7 +1008,10 @@ impl Engine {
         }
         let ttl = Some(Duration::from_secs(SLOT_TTL_SECONDS as u64));
         let mut unreleased: Vec<Scope> = Vec::new();
-        for group in self.slot_groups(&acquisition.gauges, policy) {
+        for group in self
+            .store
+            .slot_groups(&acquisition.gauges, acquisition.force_grouping)
+        {
             let members: Vec<Scope> = group
                 .iter()
                 .map(|&index| acquisition.gauges[index].clone())
@@ -1049,6 +1051,7 @@ impl Engine {
         self.release_in_memory(&SlotAcquisition {
             slot_id: acquisition.slot_id.clone(),
             gauges: unreleased,
+            force_grouping: acquisition.force_grouping,
         })
         .await;
     }
@@ -1062,7 +1065,8 @@ impl Engine {
         }
         self.release_in_memory(acquisition).await;
         let declared: Vec<bool> = self
-            .slot_groups(&acquisition.gauges, ctx.policy)
+            .store
+            .slot_groups(&acquisition.gauges, acquisition.force_grouping)
             .into_iter()
             .map(|group| {
                 let members: Vec<Scope> = group

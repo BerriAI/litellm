@@ -613,7 +613,7 @@ impl ParallelRequestLimiter {
         };
         let deferred = in_logging_callback && self.engine.defer_release(&acquisition, ctx).await;
         if !deferred {
-            self.engine.release_slots(&acquisition, ctx.policy).await;
+            self.engine.release_slots(&acquisition).await;
         }
         state.stash().parallel_slot = None;
     }
@@ -787,7 +787,11 @@ impl ParallelRequestLimiter {
                 stash.rate_limit_response = Some(response);
             }
             if let Some(slot_id) = slot_id {
-                stash.parallel_slot = Some(SlotAcquisition { slot_id, gauges });
+                stash.parallel_slot = Some(SlotAcquisition {
+                    slot_id,
+                    gauges,
+                    force_grouping: ctx.policy.force_grouping,
+                });
             }
         }
         Ok(None)

@@ -646,14 +646,12 @@ impl PyParallelRequestLimiter {
                 .into_iter()
                 .map(|(descriptor, value)| Scope { descriptor, value })
                 .collect(),
+            force_grouping: policy.force_grouping,
         };
         let limiter = Arc::clone(&self.limiter);
         let in_memory = !limiter.engine().has_redis();
         limiter_admission(py, in_memory, async move {
-            limiter
-                .engine()
-                .release_slots(&acquisition, policy.into())
-                .await;
+            limiter.engine().release_slots(&acquisition).await;
             Ok(())
         })
     }

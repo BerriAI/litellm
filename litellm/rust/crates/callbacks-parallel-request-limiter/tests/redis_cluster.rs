@@ -157,13 +157,11 @@ async fn releasing_the_team_slot_on_one_pod_admits_the_team_on_another(
     );
 
     first
-        .release_slots(
-            &SlotAcquisition {
-                slot_id: "slot-1".into(),
-                gauges: scopes("key-1"),
-            },
-            ctx(false).policy,
-        )
+        .release_slots(&SlotAcquisition {
+            slot_id: "slot-1".into(),
+            gauges: scopes("key-1"),
+            force_grouping: false,
+        })
         .await;
 
     assert_eq!(
@@ -194,13 +192,11 @@ async fn a_refusal_by_the_team_gives_back_the_key_slot_it_already_took(
     );
 
     holder
-        .release_slots(
-            &SlotAcquisition {
-                slot_id: "slot-1".into(),
-                gauges: scopes("key-1"),
-            },
-            ctx(false).policy,
-        )
+        .release_slots(&SlotAcquisition {
+            slot_id: "slot-1".into(),
+            gauges: scopes("key-1"),
+            force_grouping: false,
+        })
         .await;
 
     assert_eq!(
@@ -232,6 +228,7 @@ async fn a_deferred_release_frees_the_team_slot_for_another_pod(
             &SlotAcquisition {
                 slot_id: "slot-1".into(),
                 gauges: scopes("key-1"),
+                force_grouping: false,
             },
             Ctx {
                 request: Some(&request),
