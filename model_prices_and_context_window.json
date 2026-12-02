@@ -52680,10 +52680,13 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/canopylabs/orpheus-3b-0.1-ft": {
+        "deprecation_date": "2026-12-01",
+        "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "input_cost_per_character": 0.000015,
         "litellm_provider": "together_ai",
         "mode": "audio_speech",
-        "source": "https://www.together.ai/pricing"
+        "source": "https://www.together.ai/pricing",
+        "successor_model": "together_ai/hexgrad/Kokoro-82M"
     },
     "together_ai/cartesia/sonic": {
         "input_cost_per_character": 0.000065,
