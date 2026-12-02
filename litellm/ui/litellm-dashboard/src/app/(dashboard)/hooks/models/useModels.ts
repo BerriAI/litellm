@@ -212,8 +212,24 @@ export const autoRouterListKey = (userId: string | null, userRole: string | null
     },
   });
 
+export const AUTO_ROUTER_CREATE_POLL_MS = 2_000;
+
+/**
+ * Each proxy worker serves /v2/model/info from its own router, and a worker other than the one
+ * that took the create only loads the new row on its next DB reload (30 s by default). Until the
+ * awaited id is listed, keep refetching so a request that lands on a not-yet-reloaded worker
+ * does not leave the list stale.
+ */
+const pollUntilListed =
+  (awaitedModelId: string | null) =>
+  (query: { state: { data?: AutoRouterDeployment[] } }): number | false =>
+    awaitedModelId !== null && !query.state.data?.some((deployment) => deployment.model_info?.id === awaitedModelId)
+      ? AUTO_ROUTER_CREATE_POLL_MS
+      : false;
+
 const useDeployments = <TSelected>(
   select: (deployments: AutoRouterDeployment[]) => TSelected,
+  awaitedModelId: string | null = null,
 ): UseQueryResult<TSelected, Error> => {
   const { accessToken, userId, userRole } = useAuthorized();
   return useQuery<AutoRouterDeployment[], Error, TSelected>({
@@ -221,6 +237,7 @@ const useDeployments = <TSelected>(
     queryFn: async () => await fetchAllModelDeployments(accessToken!, userId!, userRole!),
     enabled: Boolean(accessToken && userId && userRole),
     select,
+    refetchInterval: pollUntilListed(awaitedModelId),
   });
 };
 
@@ -236,8 +253,8 @@ export const usePlainChatModelGroups = (): ReadonlySet<string> =>
 export const usePlainChatModelDeployments = (): AutoRouterDeployment[] =>
   useDeployments(selectPlainChatModelDeployments).data ?? NO_DEPLOYMENTS;
 
-export const useAutoRouters = (): UseQueryResult<AutoRouterDeployment[], Error> =>
-  useDeployments(selectAutoRouterDeployments);
+export const useAutoRouters = (awaitedModelId: string | null = null): UseQueryResult<AutoRouterDeployment[], Error> =>
+  useDeployments(selectAutoRouterDeployments, awaitedModelId);
 
 export const useInvalidateAutoRouters = (): (() => Promise<void>) => {
   const queryClient = useQueryClient();

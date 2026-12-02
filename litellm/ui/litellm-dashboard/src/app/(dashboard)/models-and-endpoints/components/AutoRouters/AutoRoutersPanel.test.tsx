@@ -1,9 +1,10 @@
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { renderWithProviders, screen, testQueryClient, waitFor } from "@/../tests/test-utils";
+import { AUTO_ROUTER_CREATE_POLL_MS } from "@/app/(dashboard)/hooks/models/useModels";
+import { act, fireEvent, renderWithProviders, screen, testQueryClient, waitFor } from "@/../tests/test-utils";
 
-import { AutoRoutersPanel } from "./AutoRoutersPanel";
+import { AUTO_ROUTER_CREATE_WAIT_MS, AutoRoutersPanel } from "./AutoRoutersPanel";
 
 const { modelInfoCall, modelDeleteCall } = vi.hoisted(() => ({
   modelInfoCall: vi.fn(),
@@ -36,10 +37,12 @@ vi.mock("@/components/edit_auto_router/edit_auto_router_modal", () => ({
   ),
 }));
 
+const createResult = vi.hoisted(() => ({ modelId: "auto-new" as string | null }));
+
 vi.mock("@/components/add_model/add_auto_router_tab", () => ({
   __esModule: true,
-  default: ({ handleOk }: { handleOk: () => void }) => (
-    <button type="button" onClick={handleOk}>
+  default: ({ handleOk }: { handleOk: (createdModelId: string | null) => void }) => (
+    <button type="button" onClick={() => handleOk(createResult.modelId)}>
       Submit auto router
     </button>
   ),
@@ -95,7 +98,16 @@ const DEPLOYMENTS = [
   },
 ];
 
-const pageOf = (data: typeof DEPLOYMENTS) => ({
+const CREATED_ROUTER = {
+  model_name: "new-heuristic-router",
+  litellm_params: {
+    model: "auto_router/complexity_router",
+    complexity_router_config: { tiers: {}, classifier_type: "heuristic" },
+  },
+  model_info: { id: "auto-new", db_model: true, created_at: "2026-08-01T00:00:00.000000+00:00" },
+};
+
+const pageOf = <T,>(data: T[]) => ({
   data,
   total_count: data.length,
   current_page: 1,
@@ -154,6 +166,7 @@ describe("AutoRoutersPanel", () => {
     modelInfoCall.mockReset();
     modelDeleteCall.mockClear();
     openModel.mockClear();
+    createResult.modelId = "auto-new";
     mockDeploymentsPage();
   });
 
@@ -312,5 +325,82 @@ describe("AutoRoutersPanel", () => {
     // Page one holds the ten newest, so the two oldest are the ones pushed off it.
     expect(screen.queryByRole("button", { name: "router-01-oldest" })).not.toBeInTheDocument();
     expect(routerNamesInOrder()[0]).toBe("router-12-newest");
+  });
+
+  // With two or more proxy workers, the refetch right after a create can land on a worker that
+  // has not reloaded the new DB row yet. The list has to keep asking until the router is there.
+  describe("after a create on a multi-worker proxy", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const submitCreate = async () => {
+      const user = userEvent.setup();
+      const view = renderPanel();
+      await screen.findByText("tri-tier-router");
+      await user.click(screen.getByRole("button", { name: "Add Auto Router" }));
+      const submit = await screen.findByRole("button", { name: "Submit auto router" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+      const callsBeforeCreate = modelInfoCall.mock.calls.length;
+      fireEvent.click(submit);
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      return { view, callsBeforeCreate };
+    };
+
+    const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+    it("shows the new router once a later refetch reaches a worker that lists it", async () => {
+      // Initial load, the refetch right after the create, and the first poll all hit stale workers.
+      modelInfoCall
+        .mockResolvedValueOnce(pageOf(DEPLOYMENTS))
+        .mockResolvedValueOnce(pageOf(DEPLOYMENTS))
+        .mockResolvedValueOnce(pageOf(DEPLOYMENTS))
+        .mockResolvedValue(pageOf([...DEPLOYMENTS, CREATED_ROUTER]));
+
+      await submitCreate();
+      expect(screen.queryByRole("button", { name: "new-heuristic-router" })).not.toBeInTheDocument();
+
+      await advance(AUTO_ROUTER_CREATE_POLL_MS);
+      expect(screen.queryByRole("button", { name: "new-heuristic-router" })).not.toBeInTheDocument();
+
+      await advance(AUTO_ROUTER_CREATE_POLL_MS);
+      expect(screen.getByRole("button", { name: "new-heuristic-router" })).toBeInTheDocument();
+      expect(routerNamesInOrder()[0]).toBe("new-heuristic-router");
+
+      const callsOnceListed = modelInfoCall.mock.calls.length;
+      await advance(AUTO_ROUTER_CREATE_WAIT_MS);
+      expect(modelInfoCall).toHaveBeenCalledTimes(callsOnceListed);
+    });
+
+    it("gives up after the wait when the router never appears", async () => {
+      const { callsBeforeCreate } = await submitCreate();
+
+      await advance(AUTO_ROUTER_CREATE_WAIT_MS);
+      const callsAtGiveUp = modelInfoCall.mock.calls.length;
+      expect(callsAtGiveUp).toBeGreaterThan(callsBeforeCreate + 1);
+
+      await advance(AUTO_ROUTER_CREATE_WAIT_MS);
+      expect(modelInfoCall).toHaveBeenCalledTimes(callsAtGiveUp);
+      expect(screen.getByText("tri-tier-router")).toBeInTheDocument();
+    });
+
+    it("refetches once and does not poll when the create response carries no model id", async () => {
+      createResult.modelId = null;
+
+      const { callsBeforeCreate } = await submitCreate();
+      await advance(AUTO_ROUTER_CREATE_WAIT_MS);
+
+      expect(modelInfoCall).toHaveBeenCalledTimes(callsBeforeCreate + 1);
+    });
+
+    it("stops refetching when the panel unmounts", async () => {
+      const { view } = await submitCreate();
+      const callsAtUnmount = modelInfoCall.mock.calls.length;
+
+      view.unmount();
+      await advance(AUTO_ROUTER_CREATE_WAIT_MS);
+
+      expect(modelInfoCall).toHaveBeenCalledTimes(callsAtUnmount);
+    });
   });
 });

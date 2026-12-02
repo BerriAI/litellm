@@ -1,7 +1,7 @@
 "use client";
 
 import { Plus } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { useAutoRouters, useInvalidateAutoRouters } from "@/app/(dashboard)/hooks/models/useModels";
@@ -28,6 +28,9 @@ interface AutoRoutersPanelProps {
   createScope: ModelWriteScope;
 }
 
+/** Outlasts the proxy's default 30 s DB reload, after which every worker lists the new router. */
+export const AUTO_ROUTER_CREATE_WAIT_MS = 45_000;
+
 export function AutoRoutersPanel({
   accessToken,
   userRole,
@@ -38,7 +41,8 @@ export function AutoRoutersPanel({
 }: AutoRoutersPanelProps) {
   const { t } = useTranslation();
   const canCreate = createScope !== "forbidden";
-  const { data: deployments, isLoading } = useAutoRouters();
+  const [awaitedRouterId, setAwaitedRouterId] = useState<string | null>(null);
+  const { data: deployments, isLoading } = useAutoRouters(awaitedRouterId);
   const invalidateAutoRouters = useInvalidateAutoRouters();
   // Clicking a router opens the same ?model= drill-in the Deployed Models table uses, so an auto
   // router gets the full ModelInfoView: Model Settings, Edit Settings, Edit Auto Router and
@@ -53,8 +57,15 @@ export function AutoRoutersPanel({
     [deployments, userRole, userID, isViewOnly, teams],
   );
 
-  const handleCreated = () => {
+  useEffect(() => {
+    if (awaitedRouterId === null) return;
+    const giveUp = setTimeout(() => setAwaitedRouterId(null), AUTO_ROUTER_CREATE_WAIT_MS);
+    return () => clearTimeout(giveUp);
+  }, [awaitedRouterId]);
+
+  const handleCreated = (createdModelId: string | null) => {
     setIsCreating(false);
+    setAwaitedRouterId(createdModelId);
     void invalidateAutoRouters();
   };
 

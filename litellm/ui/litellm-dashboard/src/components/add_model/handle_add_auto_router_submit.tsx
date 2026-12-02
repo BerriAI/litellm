@@ -14,11 +14,18 @@ export interface AddAutoRouterValues extends AutoRouterCompressionLitellmParams 
   model_access_group?: string[];
 }
 
+export type AutoRouterCreated = (createdModelId: string | null) => void;
+
+const createdModelId = (response: unknown): string | null =>
+  typeof response === "object" && response !== null && "model_id" in response && typeof response.model_id === "string"
+    ? response.model_id
+    : null;
+
 export const handleAddAutoRouterSubmit = async (
   values: AddAutoRouterValues,
   accessToken: string,
   resetForm: () => void,
-  callback?: () => void,
+  callback?: AutoRouterCreated,
 ) => {
   try {
     const autoRouterConfig = {
@@ -44,14 +51,14 @@ export const handleAddAutoRouterSubmit = async (
       },
     };
 
-    await modelCreateCall(accessToken, autoRouterConfig);
+    const created = await modelCreateCall(accessToken, autoRouterConfig);
 
     toast.success(i18n.t("addModel.handleAddAutoRouterSubmit.created", { name: values.auto_router_name }));
 
     resetForm();
 
     if (callback) {
-      callback();
+      callback(createdModelId(created));
     }
   } catch (error) {
     console.error("Failed to add auto router:", error);
@@ -68,18 +75,18 @@ export const handleAddSwitchyardSubmit = async (
   draft: { name: string; config: SwitchyardConfig; toolSemanticsError: string | null; modelInfo: SwitchyardModelInfo },
   accessToken: string,
   resetForm: () => void,
-  callback: () => void,
+  callback: AutoRouterCreated,
 ) => {
   const invalid = draft.toolSemanticsError ?? switchyardSaveError(draft.name, draft.config);
   if (invalid) return toast.fromError(invalid);
   try {
-    await modelCreateCall(accessToken, {
+    const created = await modelCreateCall(accessToken, {
       ...switchyardRouterPayload(draft.name, draft.config),
       model_info: draft.modelInfo,
     });
     toast.success(i18n.t("addModel.handleAddAutoRouterSubmit.created", { name: draft.name }));
     resetForm();
-    callback();
+    callback(createdModelId(created));
   } catch (error) {
     toast.fromError(i18n.t("addModel.handleAddAutoRouterSubmit.failed", { error: String(error) }));
   }
