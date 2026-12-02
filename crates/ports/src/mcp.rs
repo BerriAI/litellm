@@ -1366,6 +1366,15 @@ pub trait UpstreamTokens: Send + Sync {
         subject: &SubjectToken,
         client: &OAuthClientSecret,
     ) -> impl Future<Output = Result<SecretValue, UpstreamTokenError>> + Send;
+
+    /// A JWT the gateway signs for `server` (a `jwt_signer` server) with `key`, on behalf of the
+    /// caller `sub`. Everything else in the token comes from the server's configuration.
+    fn jwt_signer(
+        &self,
+        server: &McpServerDef,
+        key: &ClientKey,
+        sub: &str,
+    ) -> Result<SecretValue, UpstreamTokenError>;
 }
 
 /// What launching a stdio server needs, resolved for one call: the spec version, the instance

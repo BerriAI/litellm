@@ -99,6 +99,15 @@ impl<T: UpstreamTokens> UpstreamTokens for Shared<T> {
     ) -> impl Future<Output = Result<SecretValue, UpstreamTokenError>> + Send {
         self.0.id_jag(user, server_id, server, subject, client)
     }
+
+    fn jwt_signer(
+        &self,
+        server: &litellm_domain::mcp::server::McpServerDef,
+        key: &litellm_ports::mcp::ClientKey,
+        sub: &str,
+    ) -> Result<SecretValue, UpstreamTokenError> {
+        self.0.jwt_signer(server, key, sub)
+    }
 }
 
 impl<T: UserUpstream> UserUpstream for Shared<T> {
