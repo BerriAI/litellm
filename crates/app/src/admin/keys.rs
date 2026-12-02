@@ -19,8 +19,8 @@ use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::admission::tags::{check_key_tags, validate_tag_name};
 use litellm_domain::authz::{
-    Action, AdminResource, Caller, Decision, KeyScope, Role, Target, authorize, may_manage_member,
-    role_ceiling_allows,
+    Action, AdminResource, AuthMethod, Caller, Decision, KeyScope, Role, Subject, Target,
+    authorize, may_manage_member, role_ceiling_allows,
 };
 use litellm_domain::identity::network::{
     allowlist_entry_valid, cidrs_within, route_pattern_valid, route_pattern_within,
@@ -41,7 +41,7 @@ use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo, RequiredPolicy};
 use litellm_ports::keys::{
     Issued, IssuedSecret, KeyError, KeyIssue, KeyIssuedHook, KeyKind, KeyNetworkUse, KeyOrigin,
-    KeyOwner, KeyRepo, KeyWrite, NewKey, StoredKey,
+    KeyOwner, KeyRepo, KeyWrite, NewKey, ReplaceScope, StoredKey,
 };
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::tenancy::{Actor, LimitTarget, TenancyError, TenancyRepo};
@@ -62,6 +62,12 @@ const RENDER_ATTEMPTS: usize = 4;
 const PLAYGROUND_TTL: Duration = Duration::from_secs(3600);
 /// The name every playground key carries.
 const PLAYGROUND_KEY_NAME: &str = "playground";
+/// How long a CLI login key lives unless `[keys] cli_login_ttl` says otherwise (§8.11.3).
+pub const CLI_LOGIN_DEFAULT_TTL: Duration = Duration::from_secs(30 * 86_400);
+/// The longest a CLI login key may live: such a key never has an unlimited lifetime.
+pub const CLI_LOGIN_MAX_TTL: Duration = Duration::from_secs(365 * 86_400);
+/// Longest accepted key name of a CLI login key.
+const CLI_LOGIN_NAME_MAX: usize = 200;
 
 /// Who a requested key belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +111,17 @@ pub struct PlaygroundKey {
     pub expires_at: Timestamp,
 }
 
+/// A freshly minted CLI login key: the one response that carries its plaintext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliLoginKey {
+    pub key: ApiKeyId,
+    pub secret: SecretValue,
+    pub expires_at: Timestamp,
+    pub scopes: BTreeSet<KeyScope>,
+    /// The earlier keys of the same owner and name that this issue revoked.
+    pub replaced: Vec<ApiKeyId>,
+}
+
 /// The persistence a [`Keys`] works over.
 pub struct KeyStores<R, I, T> {
     pub repo: R,
@@ -123,6 +140,7 @@ pub struct Keys<R, I, T, S, C, G, L> {
     policy: RotationPolicy,
     gate: Gate<L, G>,
     issued_hook: Option<Arc<dyn KeyIssuedHook>>,
+    cli_login_ttl: Duration,
 }
 
 impl<R, I, T, S, C, G, L> Keys<R, I, T, S, C, G, L>
@@ -158,7 +176,20 @@ where
             policy,
             gate,
             issued_hook: None,
+            cli_login_ttl: CLI_LOGIN_DEFAULT_TTL,
         }
+    }
+
+    /// Sets the lifetime of CLI login keys; zero and anything beyond [`CLI_LOGIN_MAX_TTL`] are
+    /// refused, because such a key never lives forever.
+    pub fn with_cli_login_ttl(mut self, ttl: Duration) -> Result<Self, KeyError> {
+        if ttl.is_zero() || ttl > CLI_LOGIN_MAX_TTL {
+            return Err(KeyError::Validation(
+                "the CLI login key lifetime must be positive and at most 365 days".to_owned(),
+            ));
+        }
+        self.cli_login_ttl = ttl;
+        Ok(self)
     }
 
     /// Runs `hook` with the plaintext of every key issued, rotated or claimed once its
@@ -320,32 +351,20 @@ where
             .checked_add(PLAYGROUND_TTL)
             .map_err(|e| KeyError::Validation(e.to_string()))?;
         let id = ApiKeyId::new(self.ids.ulid());
-        let key = NewKey {
+        let key = user_key(
             id,
             team,
-            project: None,
-            owner: KeyOwner::User(user),
-            name: PLAYGROUND_KEY_NAME.to_owned(),
-            scopes: BTreeSet::from([KeyScope::Inference, KeyScope::Mcp]),
-            allowed_models: Vec::new(),
-            allowed_prompts: Vec::new(),
-            allowed_search_tools: Vec::new(),
-            policies: Vec::new(),
-            allowed_tags: Vec::new(),
-            default_tags: Vec::new(),
-            limit_policy: None,
-            expires_at: Some(expires_at),
-            rotation_interval: None,
-            allowed_cidrs: None,
-            allowed_routes: None,
-            kind: KeyKind::Standard,
-            origin: KeyOrigin::Playground,
-        };
+            user,
+            PLAYGROUND_KEY_NAME,
+            BTreeSet::from([KeyScope::Inference, KeyScope::Mcp]),
+            expires_at,
+            KeyOrigin::Playground,
+        );
         let (secret, s) = self.render()?;
         let next_write = || self.write(actor, now);
         let revoked = self
             .repo
-            .replace_playground(&next_write(), &key, &s, &next_write)
+            .replace_session_key(&next_write(), &key, &s, ReplaceScope::SameTeam, &next_write)
             .await?;
         tracing::info!(
             event = "playground_key_issued", key = %id, prefix = %s.prefix,
@@ -355,6 +374,71 @@ where
             key: id,
             secret,
             expires_at,
+        })
+    }
+
+    /// Mints the CLI login key of the calling user for `team` under the name
+    /// `integration:<agent>:<host>` (design §8.11.3, §8.27.1): scopes `inference`, plus `admin:read`
+    /// when asked for and the user's own roles grant admin reads there; never more than the
+    /// user's roles allow nor than the token that asks carries. Only a console session or a gateway
+    /// OAuth access token of the CLI login flow asks, for themselves and for a team they could
+    /// issue their own key in; a virtual key, the master key or any other external caller is
+    /// refused. The user's earlier key of that name, in any team, is revoked in the same
+    /// transaction, and the key expires after the configured lifetime.
+    pub async fn issue_cli_login(
+        &self,
+        actor: &Actor,
+        team: TeamId,
+        name: &str,
+        admin_read: bool,
+    ) -> Result<CliLoginKey, KeyError> {
+        let user = cli_login_user(&actor.subject.caller).ok_or(KeyError::Forbidden)?;
+        validate_integration_name(name)?;
+        let now = self.clock.now();
+        let place = self
+            .tenancy
+            .load_target(LimitTarget::Team(team))
+            .await
+            .map_err(|e| hide(actor, e.into()))?;
+        let target = Target {
+            owner_user: Some(user),
+            ..place
+        };
+        permit_key(actor, Action::Write(AdminResource::Keys), &target)?;
+        if target.team != Some(team) {
+            return Err(KeyError::Forbidden);
+        }
+        let scopes = cli_login_scopes(actor, user, &target, admin_read)?;
+        let expires_at = now
+            .checked_add(self.cli_login_ttl)
+            .map_err(|e| KeyError::Validation(e.to_string()))?;
+        let id = ApiKeyId::new(self.ids.ulid());
+        let key = user_key(
+            id,
+            team,
+            user,
+            name,
+            scopes.clone(),
+            expires_at,
+            KeyOrigin::CliLogin,
+        );
+        let (secret, s) = self.render()?;
+        let next_write = || self.write(actor, now);
+        let replaced = self
+            .repo
+            .replace_session_key(&next_write(), &key, &s, ReplaceScope::AnyTeam, &next_write)
+            .await?;
+        tracing::info!(
+            event = "cli_login_key_issued", key = %id, prefix = %s.prefix, user = %user,
+            team = %team, name, admin_read = scopes.contains(&KeyScope::AdminRead),
+            replaced = replaced.len()
+        );
+        Ok(CliLoginKey {
+            key: id,
+            secret,
+            expires_at,
+            scopes,
+            replaced,
         })
     }
 
@@ -754,6 +838,106 @@ fn gate_error(e: LicenseError) -> KeyError {
         LicenseError::LicenseRequired { feature } => KeyError::LicenseRequired { feature },
         other => KeyError::Persistence(other.to_string()),
     }
+}
+
+/// A user-owned, project-less, unrestricted-models key of origin `origin` (playground, CLI login).
+fn user_key(
+    id: ApiKeyId,
+    team: TeamId,
+    user: UserId,
+    name: &str,
+    scopes: BTreeSet<KeyScope>,
+    expires_at: Timestamp,
+    origin: KeyOrigin,
+) -> NewKey {
+    NewKey {
+        id,
+        team,
+        project: None,
+        owner: KeyOwner::User(user),
+        name: name.to_owned(),
+        scopes,
+        allowed_models: Vec::new(),
+        allowed_prompts: Vec::new(),
+        allowed_search_tools: Vec::new(),
+        policies: Vec::new(),
+        allowed_tags: Vec::new(),
+        default_tags: Vec::new(),
+        limit_policy: None,
+        expires_at: Some(expires_at),
+        rotation_interval: None,
+        allowed_cidrs: None,
+        allowed_routes: None,
+        kind: KeyKind::Standard,
+        origin,
+    }
+}
+
+/// The user a CLI login key may be issued to: the signed-in console user, or the user behind a
+/// gateway OAuth access token (the CLI login flow). Keys, the master key and every other external
+/// method have none.
+fn cli_login_user(caller: &Caller) -> Option<UserId> {
+    match caller {
+        Caller::Session { user } => Some(*user),
+        Caller::External {
+            user: Some(user),
+            method: AuthMethod::GatewayOAuth { .. },
+            ..
+        } => Some(*user),
+        _ => None,
+    }
+}
+
+/// The scopes of a CLI login key: `inference` when the user's own roles allow inference at
+/// `target`, and `admin:read` when asked for, when the user's roles and the asking token both
+/// grant admin reads. The roles are judged as the user's (a session), never through the token's
+/// scopes, which only limit what the token can hand on.
+fn cli_login_scopes(
+    actor: &Actor,
+    user: UserId,
+    target: &Target,
+    admin_read: bool,
+) -> Result<BTreeSet<KeyScope>, KeyError> {
+    let as_user = Subject {
+        caller: Caller::Session { user },
+        grants: actor.subject.grants.clone(),
+    };
+    let allows = |action: Action| authorize(&as_user, &action, target) == Decision::Allow;
+    if !allows(Action::Inference) {
+        return Err(KeyError::Forbidden);
+    }
+    let mut scopes = BTreeSet::from([KeyScope::Inference]);
+    if admin_read {
+        let token_allows = match &actor.subject.caller {
+            Caller::External { scopes, .. } => scopes.contains(&KeyScope::AdminRead),
+            _ => true,
+        };
+        if !token_allows || !allows(Action::Read(AdminResource::Keys)) {
+            return Err(KeyError::Forbidden);
+        }
+        scopes.insert(KeyScope::AdminRead);
+    }
+    Ok(scopes)
+}
+
+/// `integration:<agent>:<host>`: the name a CLI login key carries, one live key per user and name.
+fn validate_integration_name(name: &str) -> Result<(), KeyError> {
+    let invalid = |why: &str| Err(KeyError::Validation(why.to_owned()));
+    let mut parts = name.splitn(3, ':');
+    let (Some("integration"), Some(agent), Some(host)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return invalid("the key name must be integration:<agent>:<host>");
+    };
+    let agent_ok = !agent.is_empty()
+        && agent.len() <= 64
+        && agent.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        });
+    let host_ok = !host.is_empty() && host.bytes().all(|b| b.is_ascii_graphic());
+    if !agent_ok || !host_ok || name.len() > CLI_LOGIN_NAME_MAX {
+        return invalid("the key name must be integration:<agent>:<host>");
+    }
+    Ok(())
 }
 
 fn permit_key(actor: &Actor, action: Action, target: &Target) -> Result<(), KeyError> {

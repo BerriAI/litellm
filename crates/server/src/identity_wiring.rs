@@ -461,18 +461,22 @@ pub(crate) async fn build(
         invitation_creation: InvitationCreation::Mounted,
         edge: edge.clone(),
     };
-    let playground = Arc::new(Keys::new(
-        KeyStores {
-            repo: PgKeyRepo::new(parts.pools),
-            idempotency: PgIdempotencyRepo::new(parts.pools),
-            tenancy: PgTenancyRepo::new(parts.pools),
-        },
-        OsSecretRng,
-        SystemClock,
-        UlidGen,
-        cfg.keys.rotation_policy(),
-        gate.clone(),
-    ));
+    let playground = Arc::new(
+        Keys::new(
+            KeyStores {
+                repo: PgKeyRepo::new(parts.pools),
+                idempotency: PgIdempotencyRepo::new(parts.pools),
+                tenancy: PgTenancyRepo::new(parts.pools),
+            },
+            OsSecretRng,
+            SystemClock,
+            UlidGen,
+            cfg.keys.rotation_policy(),
+            gate.clone(),
+        )
+        .with_cli_login_ttl(cfg.keys.cli_login_ttl)
+        .map_err(fail(LICENSE_EVALUATION, Exit::Config, "config_invalid"))?,
+    );
     let key_views = Arc::new(KeyViews::new(
         PgKeyAdminRepo::new(parts.pools),
         PgIdempotencyRepo::new(parts.pools),

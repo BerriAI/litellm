@@ -39,6 +39,15 @@ pub struct PlaygroundKeyReply {
     pub expires_at: String,
 }
 
+#[derive(Serialize, ToSchema)]
+pub struct CliLoginKeyReply {
+    pub key_id: String,
+    pub secret: String,
+    pub expires_at: String,
+    pub scopes: Vec<String>,
+    pub replaced_key_ids: Vec<String>,
+}
+
 /// A key as listed and shown: never its hash or secret.
 #[derive(Serialize, ToSchema)]
 pub struct KeyView {
@@ -247,6 +256,7 @@ pub struct GrantBody {
         super::teams::join,
         super::me::me,
         super::me::playground_key,
+        super::me::cli_login_key,
         crate::ui_config::config,
         super::request_logs::list,
         super::request_logs::detail,
@@ -295,7 +305,7 @@ pub struct GrantBody {
         super::plugins::remove,
     ),
     components(schemas(
-        ErrorEnvelope, ErrorBody, IssuedSecret, PlaygroundKeyReply, KeyView, KeyPage, VersionReply,
+        ErrorEnvelope, ErrorBody, IssuedSecret, PlaygroundKeyReply, CliLoginKeyReply, KeyView, KeyPage, VersionReply,
         BulkResult, BulkReply, BalanceView, BalancePage, AdjustReply, SettingReply, TeamView,
         TeamPage, JoinReply, UiConfigReply, MeReply, super::request_logs::ErasureBody,
         ImportResultView, ImportReply, IdReply, GranteeView, GrantView, GrantList, GrantBody,

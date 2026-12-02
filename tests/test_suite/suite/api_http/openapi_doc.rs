@@ -43,6 +43,7 @@ fn the_document_is_openapi_3_1_and_lists_every_p10_route() {
         "POST /admin/v1/teams/{id}/join",
         "GET /admin/v1/me",
         "POST /admin/v1/me/playground-keys",
+        "POST /admin/v1/me/cli-keys",
         "GET /ui/v1/config",
         "GET /ui/v1/logo",
         "GET /ui/v1/favicon",
@@ -79,7 +80,7 @@ fn writes_that_must_be_idempotent_declare_the_header_and_no_reply_carries_a_hash
         .collect();
     assert_eq!(
         with_secret,
-        BTreeSet::from(["IssuedSecret", "PlaygroundKeyReply"])
+        BTreeSet::from(["CliLoginKeyReply", "IssuedSecret", "PlaygroundKeyReply"])
     );
 }
 
