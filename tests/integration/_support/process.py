@@ -28,10 +28,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from pydantic import TypeAdapter
+from redis import Redis
 
 from litellm.proxy.db.connection_budget import MIN_CONNECTION_LIMIT, ConnectionBudget, rust_writer_reserve
 from tests.integration._support.budget import import_seconds, readiness_for, readiness_seconds
-from tests.integration._support.client import GATEWAY_LIMITS, Gateway, gateway_from_environment
+from tests.integration._support.client import GATEWAY_LIMITS, Gateway, eventually, gateway_from_environment
 from tests.integration._support.database import scratch_database
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.redis_process import owned_redis
@@ -45,6 +46,7 @@ MIGRATE_DEPLOY: Final = ()
 LEGACY_MIGRATE_DEPLOY: Final = ("--use_legacy_migration_resolver",)
 CONFIGURATION: Final = TypeAdapter(dict[str, object])
 _DEPLOYMENT_IDS: Final = TypeAdapter(dict[str, list[str]])
+_SUBSCRIBER_COUNTS: Final = TypeAdapter(tuple[tuple[str, int], ...])
 MCP_COVERAGE_CONFIG: Final = Path(__file__).resolve().parents[1] / "mcp_coverage.toml"
 OWNED_STATE_VARIABLE: Final = "INTEGRATION_OWNED_STATE"
 
@@ -460,6 +462,39 @@ def owned_proxy(
         state=state,
     ) as owned:
         yield owned.gateway
+
+
+@contextmanager
+def isolated_proxy_pair(
+    gateway: Gateway,
+    directory: Path,
+    *,
+    database_prefix: str,
+    channel: str,
+    config: Path,
+    overrides: Mapping[str, str] = MappingProxyType({}),
+    preserve_replica: bool = False,
+) -> Iterator[tuple[Gateway, Gateway]]:
+    with scratch_database(database_prefix) as database, owned_redis(directory) as coordination:
+        replica: Final = replica_urls(database) if preserve_replica and gateway_profile(os.environ).replica else None
+        shared_stores: Final = {
+            **overrides,
+            "DATABASE_URL": database if replica is None else replica["INTEGRATION_PROXY_DATABASE_URL"],
+            **({"DATABASE_URL_READ_REPLICA": replica["INTEGRATION_PROXY_READ_REPLICA_URL"]} if replica else {}),
+            "REDIS_HOST": coordination.host,
+            "REDIS_PORT": str(coordination.port),
+        }
+        with (
+            owned_proxy(gateway, directory / "writer", shared_stores, config=config) as writer,
+            owned_proxy(gateway, directory / "peer", shared_stores, config=config) as peer,
+            Redis(host=coordination.host, port=coordination.port, socket_timeout=2) as redis,
+        ):
+            eventually(
+                lambda: _SUBSCRIBER_COUNTS.validate_python(redis.pubsub_numsub(channel))[0][1],
+                lambda count: count >= 2,
+                seconds=30,
+            )
+            yield writer, peer
 
 
 @contextmanager
