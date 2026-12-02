@@ -2,20 +2,25 @@
 //! apart by name, so a field added to the cached key does not compile here until it is honored,
 //! left to a host step or named as one no step is asked about.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use litellm_gateway_auth_core::{
     KeyHash, StoredKey,
     authn::key::{KeyRecord, Keyed},
     authz::ModelList,
-    record::Budget,
+    record::{Budget, BudgetWindow, ModelBudget},
 };
+use litellm_python_compat::Value;
 use litellm_python_compat::datetime::IsoDateTime;
-use litellm_redis_store::auth_cache::KeyEntry;
+use litellm_redis_store::{
+    FromValue,
+    auth_cache::{BudgetLimitEntry, KeyEntry},
+};
 use serde_json::Map;
 
 use super::{
+    affiliation::{read_bag, windows},
     carried::{Carried, carried, newer},
     metadata::{self, Metadata},
 };
@@ -44,6 +49,10 @@ pub struct Key {
     name: Option<Arc<str>>,
     /// The key's own budget, which its budget counter is planned from.
     own_budget: Budget,
+    end_user_budget_id: Option<Arc<str>>,
+    budget_windows: Arc<[BudgetWindow]>,
+    model_max_budget: Arc<BTreeMap<String, ModelBudget>>,
+    budget_fallbacks: Arc<BTreeMap<String, Vec<String>>>,
     /// The first budget column the row holds that the Rust app never enforces, which
     /// `key_budgets` declines.
     pub(super) budget: Option<&'static str>,
@@ -97,6 +106,22 @@ impl Key {
     pub(crate) fn metadata(&self) -> &Map<String, serde_json::Value> {
         &self.metadata
     }
+
+    pub(crate) fn end_user_budget_id(&self) -> Option<&str> {
+        self.end_user_budget_id.as_deref()
+    }
+
+    pub(crate) fn budget_windows(&self) -> &[BudgetWindow] {
+        &self.budget_windows
+    }
+
+    pub(crate) fn model_max_budget(&self) -> &Arc<BTreeMap<String, ModelBudget>> {
+        &self.model_max_budget
+    }
+
+    pub(crate) fn budget_fallbacks(&self, model: &str) -> &[String] {
+        self.budget_fallbacks.get(model).map_or(&[], Vec::as_slice)
+    }
 }
 
 #[cfg(test)]
@@ -113,6 +138,10 @@ impl Key {
             alias: alias.map(Arc::from),
             name: None,
             own_budget: Budget::default(),
+            end_user_budget_id: None,
+            budget_windows: Arc::default(),
+            model_max_budget: Arc::default(),
+            budget_fallbacks: Arc::default(),
             budget: None,
             checked_budget: None,
             aliased: false,
@@ -149,6 +178,10 @@ impl Key {
             alias: None,
             name: None,
             own_budget: Budget::default(),
+            end_user_budget_id: None,
+            budget_windows: Arc::default(),
+            model_max_budget: Arc::default(),
+            budget_fallbacks: Arc::default(),
             budget: None,
             checked_budget: None,
             aliased: false,
@@ -243,10 +276,10 @@ fn classify_key_fields(key: &KeyEntry) -> Held {
         soft_budget,
         budget_duration,
         budget_reset_at,
-        budget_limits,
-        budget_fallbacks,
-        budget_id,
-        model_max_budget,
+        budget_limits: _,
+        budget_fallbacks: _,
+        budget_id: _,
+        model_max_budget: _,
         allowed_cache_controls,
         allowed_routes,
         access_group_ids,
@@ -334,14 +367,7 @@ fn classify_key_fields(key: &KeyEntry) -> Held {
                     unread,
                 ]
             }),
-        budget: carried![
-            soft_budget_cooldown,
-            soft_budget,
-            budget_limits,
-            budget_fallbacks,
-            budget_id,
-            model_max_budget,
-        ],
+        budget: carried![soft_budget_cooldown, soft_budget],
         checked_budget: carried![max_budget, budget_duration, budget_reset_at],
         aliased: aliases.is_carried(),
     }
@@ -359,6 +385,18 @@ fn expiry(text: &str) -> Result<Timestamp, &'static str> {
         .map_err(|_| "expires")
 }
 
+pub(crate) fn key_budget_windows(key: &KeyEntry) -> Result<Vec<BudgetWindow>, &'static str> {
+    let limits = key
+        .budget_limits
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|bag| BudgetLimitEntry::from_value(&Value::Dict(bag.entries().to_vec())))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "budget_limits")?;
+    windows(Some(&limits))
+}
+
 /// `key` as the core takes it. `Err` names a field that holds something no host step is asked
 /// about. A blocked key is the core's to deny, whatever else it holds.
 pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
@@ -369,6 +407,8 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
         checked_budget,
         aliased,
     } = classify_key_fields(key);
+    let model_max_budget = read_bag::<BTreeMap<String, ModelBudget>>(&key.model_max_budget);
+    let budget_windows = key_budget_windows(key);
     let metadata = Metadata::read(&key.metadata);
     let unread = metadata.is_none().then_some("metadata");
     if let Some(field) = unasked.or(unread).filter(|_| !blocked) {
@@ -378,6 +418,15 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
         .as_ref()
         .map_or_else(Map::new, |_| metadata::to_logged_json(&key.metadata));
     let metadata = metadata.unwrap_or_default();
+    let unread_model_budget = model_max_budget.as_ref().is_none_or(|budgets| {
+        budgets.values().any(|budget| match budget {
+            ModelBudget::Amount(_) => false,
+            ModelBudget::Config(config) => {
+                (metadata.model_rpm_limit.is_empty() && config.rpm_limit.is_some())
+                    || (metadata.model_tpm_limit.is_empty() && config.tpm_limit.is_some())
+            }
+        })
+    });
     let expires = key.expires.as_deref().map(expiry).transpose()?;
     let record = KeyRecord {
         token: Some(KeyHash::new(key.token.clone().ok_or("token")?)),
@@ -410,7 +459,17 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
                 max: key.max_budget,
                 spend: key.spend,
             },
-            budget,
+            end_user_budget_id: metadata
+                .end_user_budget_id
+                .filter(|id| !id.is_empty())
+                .map(Arc::from),
+            budget: budget
+                .or(budget_windows.as_ref().err().copied())
+                .or_else(|| key.budget_id.is_carried().then_some("budget_id"))
+                .or(unread_model_budget.then_some("model_max_budget")),
+            budget_windows: Arc::from(budget_windows.unwrap_or_default()),
+            model_max_budget: Arc::new(model_max_budget.unwrap_or_default()),
+            budget_fallbacks: Arc::new(key.budget_fallbacks.0.iter().cloned().collect()),
             checked_budget,
             aliased,
             budget_reset_at: key.budget_reset_at,
@@ -599,10 +658,11 @@ mod tests {
     #[case::a_reset_time_alone(json!({"budget_reset_at": "2100-01-01T00:00:00Z"}), None, Some("budget_reset_at"))]
     #[case::a_soft_budget(json!({"max_budget": 5.0, "soft_budget": 4.0}), Some("soft_budget"), Some("max_budget"))]
     #[case::a_soft_budget_alert_cooldown(json!({"max_budget": 5.0, "soft_budget_cooldown": true}), Some("soft_budget_cooldown"), Some("max_budget"))]
-    #[case::a_budget_window(json!({"max_budget": 5.0, "budget_limits": [{"budget_duration": "1d", "max_budget": 1.0}]}), Some("budget_limits"), Some("max_budget"))]
-    #[case::a_budget_fallback(json!({"max_budget": 5.0, "budget_fallbacks": {"claude": ["haiku"]}}), Some("budget_fallbacks"), Some("max_budget"))]
+    #[case::a_budget_window(json!({"max_budget": 5.0, "budget_limits": [{"budget_duration": "1d", "max_budget": 1.0}]}), None, Some("max_budget"))]
+    #[case::a_budget_fallback(json!({"max_budget": 5.0, "budget_fallbacks": {"claude": ["haiku"]}}), None, Some("max_budget"))]
     #[case::a_budget_row(json!({"budget_id": "budget"}), Some("budget_id"), None)]
-    #[case::a_per_model_budget(json!({"max_budget": 5.0, "model_max_budget": {"claude": {"budget_limit": 1.0}}}), Some("model_max_budget"), Some("max_budget"))]
+    #[case::a_per_model_budget(json!({"max_budget": 5.0, "model_max_budget": {"claude": {"budget_limit": 1.0}}}), None, Some("max_budget"))]
+    #[case::a_malformed_per_model_budget(json!({"model_max_budget": {"claude": []}}), Some("model_max_budget"), None)]
     fn only_a_keys_own_budget_is_one_the_read_time_check_enforces(
         #[case] change: Fields,
         #[case] declined: Option<&str>,

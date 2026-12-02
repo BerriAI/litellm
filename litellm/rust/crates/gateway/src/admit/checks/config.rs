@@ -2,13 +2,6 @@
 //! field by field, so a new field does not compile until it is honored (`field: _`) or named. A
 //! key the config types do not name is always named.
 
-use axum::http::request::Parts;
-use litellm_config::{
-    Config, Environment, GeneralSettings, LiteLlmSettings, PriorityReservationSettings,
-    RouterSettings,
-    db::switches::{DbObject, SupportedDbObjects},
-};
-
 use super::{
     Admit, Reason, Refused,
     fields::{IsSet, other, unknown},
@@ -20,6 +13,12 @@ use crate::{
         s3_log,
     },
     stored::holds,
+};
+use axum::http::request::Parts;
+use litellm_config::{
+    Config, Environment, GeneralSettings, LiteLlmSettings, PriorityReservationSettings,
+    RouterSettings,
+    db::switches::{DbObject, SupportedDbObjects},
 };
 
 const STORE_MODEL_IN_DB: &str = "store_model_in_db";
@@ -478,6 +477,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         anthropic_prompt_caching_ttl,
         model_cost_map_url,
         anthropic_beta_headers_url,
+        max_end_user_budget_id,
         additional_fields,
     } = &config.litellm_settings;
     set!(
@@ -492,12 +492,19 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         by: [
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
-            model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config)
+            model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config),
+            max_end_user_budget_id => |id: &Option<litellm_config::EndUserBudgetId>| id.as_ref().is_some_and(|id| id.as_str().is_none())
         ]
     )
     .chain(other(
         "litellm_settings.",
-        additional_fields.keys(),
+        additional_fields.keys().filter(|key| {
+            key.as_str() != "budget_rollover"
+                || additional_fields
+                    .get(key)
+                    .and_then(|value| value.as_bool())
+                    .is_none()
+        }),
         &[s3_log::PARAMS],
     ))
     .map(|key| to_origin_name(config, key))
@@ -698,8 +705,8 @@ mod tests {
         "router_settings:\n  optional_pre_call_checks: [enforce_model_rate_limits, prompt_caching]\n",
         "router_settings.optional_pre_call_checks"
     )]
-    #[case::a_default_end_user_budget(
-        "litellm_settings:\n  max_end_user_budget_id: b-1\n",
+    #[case::a_malformed_default_end_user_budget(
+        "litellm_settings:\n  max_end_user_budget_id: [b-1]\n",
         "litellm_settings.max_end_user_budget_id"
     )]
     #[case::end_users_checked_against_the_database(
@@ -763,6 +770,7 @@ mod tests {
     #[case::a_request_timeout("litellm_settings:\n  request_timeout: 30\n")]
     #[case::a_request_timeout_as_text("litellm_settings:\n  request_timeout: \"2.5\"\n")]
     #[case::the_routers_timeout_alone("router_settings:\n  timeout: 10\n")]
+    #[case::a_default_end_user_budget("litellm_settings:\n  max_end_user_budget_id: b-1\n")]
     #[case::a_request_timeout_beside_the_routers_timeout(
         "litellm_settings:\n  request_timeout: 30\nrouter_settings:\n  timeout: 10\n"
     )]

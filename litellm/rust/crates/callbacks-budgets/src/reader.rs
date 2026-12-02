@@ -22,12 +22,31 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use litellm_redis_store::{
     Error, Number,
-    spend_counters::{FLOOR_TTL, LostSeed, SpendCounter, SpendCounters},
+    spend_counters::{FLOOR_TTL, LostSeed, Reading, SpendCounter, SpendCounters},
 };
+
+use crate::CustomerWindow;
 
 /// The spend a counter's row holds, `None` when it has no row or the read failed.
 pub trait RowSpend: Send + Sync {
     fn find_spend<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>>;
+
+    /// Authoritative window spend, zero after a successful read of an empty window,
+    /// and `None` if the spend could not be read.
+    fn window<'a>(
+        &'a self,
+        counter: &'a SpendCounter,
+        _start: &'a str,
+    ) -> BoxFuture<'a, Option<f64>> {
+        self.find_spend(counter)
+    }
+
+    fn customer_window<'a>(&'a self, window: &'a CustomerWindow) -> BoxFuture<'a, Option<f64>> {
+        Box::pin(async move {
+            self.window(&window.counter_key, window.window_start.as_deref()?)
+                .await
+        })
+    }
 }
 
 /// Reads a counter's current spend from the store the spend log charges, seeding and repairing it
@@ -64,7 +83,7 @@ impl SpendReader {
     ) -> f64 {
         let current = match self.read_cached_spend(counter).await {
             Some(current) => current,
-            None => match self.seed(counter).await {
+            None => match self.seed(counter, None).await {
                 Seed::Warm(current) => current,
                 Seed::FromRow { spend, seeded } => seeded.map_or(spend, Number::as_f64),
                 Seed::NoRow => fallback_spend,
@@ -83,6 +102,57 @@ impl SpendReader {
         }
     }
 
+    pub async fn current_window(&self, counter: &SpendCounter, start: &str) -> Option<f64> {
+        match self.read_cached_spend(counter).await {
+            Some(spend) => Some(spend),
+            None => match self.seed(counter, Some(start)).await {
+                Seed::Warm(current) => Some(current),
+                Seed::FromRow { spend, seeded } => Some(seeded.map_or(spend, Number::as_f64)),
+                Seed::NoRow => None,
+            },
+        }
+    }
+
+    /// Customer windows require authoritative spend, including outstanding cross-pod holds.
+    pub async fn current_customer_window(&self, window: &CustomerWindow) -> Option<f64> {
+        let counter = &window.counter_key;
+        let _locks = self.store.lock_seeds(std::slice::from_ref(counter)).await;
+        let reading = self.store.read(counter).await.ok()?;
+        if self.store.has_redis() && matches!(reading, Reading::Memory(_)) {
+            return None;
+        }
+        if let Some(spend) = reading.value() {
+            return Some(spend.as_f64());
+        }
+        let recorded = self.rows.customer_window(window).await?;
+        self.store
+            .seed(counter, Number::Float(recorded), LostSeed::Increment)
+            .await
+            .ok()
+            .map(Number::as_f64)
+    }
+
+    pub async fn current_customer_lifetime(
+        &self,
+        counter: &SpendCounter,
+        recorded: f64,
+    ) -> Option<f64> {
+        let _locks = self.store.lock_seeds(std::slice::from_ref(counter)).await;
+        let reading = self.store.read(counter).await.ok()?;
+        if self.store.has_redis() && matches!(reading, Reading::Memory(_)) {
+            return None;
+        }
+        let spend = match reading.value() {
+            Some(spend) => spend,
+            None => self
+                .store
+                .seed(counter, Number::Float(recorded), LostSeed::ReturnSeed)
+                .await
+                .ok()?,
+        };
+        Some(recorded.max(spend.as_f64()))
+    }
+
     async fn read_cached_spend(&self, counter: &SpendCounter) -> Option<f64> {
         let read = self.store.read(counter).await.ok()?;
         read.value().map(Number::as_f64)
@@ -90,16 +160,17 @@ impl SpendReader {
 
     /// `SpendCounterReseed.coalesced`: seeds a cold counter from its row under the counter's seed
     /// lock, so concurrent seeds in this process read the row once.
-    async fn seed(&self, counter: &SpendCounter) -> Seed {
+    async fn seed(&self, counter: &SpendCounter, window_start: Option<&str>) -> Seed {
         let locks = self.store.lock_seeds(std::slice::from_ref(counter)).await;
         if locks.has_waited()
             && let Some(current) = self.read_cached_spend(counter).await
         {
             return Seed::Warm(current);
         }
-        let stored = match counter {
-            SpendCounter::EndUser(_) => None,
-            _ => self.rows.find_spend(counter).await,
+        let stored = match (counter, window_start) {
+            (_, Some(start)) => self.rows.window(counter, start).await,
+            (SpendCounter::EndUser(_), None) => None,
+            (_, None) => self.rows.find_spend(counter).await,
         };
         match stored {
             Some(spend) => Seed::FromRow {
@@ -293,6 +364,26 @@ mod tests {
         assert_eq!((read, in_redis(&server, &team()).await), (4.0, Some(4.0)));
     }
 
+    #[rstest]
+    #[case::persisted_spend(Some(4.0), 4.0, Some(Number::Float(4.0)))]
+    #[case::missing_row(None, 1.0, None)]
+    #[tokio::test]
+    async fn a_cold_team_counter_without_redis_reads_the_row_before_the_callers_spend(
+        #[case] row: Option<f64>,
+        #[case] expected: f64,
+        #[case] cached: Option<Number>,
+    ) {
+        let store = Arc::new(SpendCounters::new(None));
+        let reader = SpendReader::new(store.clone(), Rows::holding(&team(), row));
+
+        let read = reader.current(&team(), 1.0, Some(5.0)).await;
+
+        assert_eq!(
+            (read, store.get_local(&team()).unwrap()),
+            (expected, cached)
+        );
+    }
+
     /// `get_current_spend` answers the caller's spend for a counter with no row and writes
     /// nothing, as only `ensure_spend_counter_initialized` seeds a counter from it.
     #[rstest]
@@ -443,5 +534,54 @@ mod tests {
         let reader = SpendReader::new(store, Rows::holding(&team(), Some(1.0)));
 
         assert_eq!(reader.current(&team(), 0.0, None).await, 3.0);
+    }
+
+    fn customer_window() -> CustomerWindow {
+        CustomerWindow {
+            counter_key: SpendCounter::parse(
+                "spend:customer_member:m:window:1d@2026-01-01T00:00:00+00:00",
+            )
+            .unwrap(),
+            entity_type: "customer_member".to_owned(),
+            entity_id: "m".to_owned(),
+            window_duration: Some("1d".to_owned()),
+            window_start: Some("2026-01-01T00:00:00+00:00".to_owned()),
+        }
+    }
+
+    #[rstest]
+    #[case::cold_row(None, Some(7.5), Some(7.5))]
+    #[case::warmer_than_row(Some(12.0), Some(7.5), Some(12.0))]
+    #[case::unreadable_row(None, None, None)]
+    #[tokio::test]
+    async fn reads_customer_window_spend_or_refuses_an_unreadable_balance(
+        #[case] local: Option<f64>,
+        #[case] stored: Option<f64>,
+        #[case] expected: Option<f64>,
+    ) {
+        let window = customer_window();
+        let store = Arc::new(SpendCounters::new(None));
+        if let Some(local) = local {
+            held(&store, &window.counter_key, local).await;
+        }
+        let rows = Rows::holding(&window.counter_key, stored);
+        let reader = SpendReader::new(store, rows);
+
+        assert_eq!(reader.current_customer_window(&window).await, expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_customer_window_does_not_use_local_spend_when_redis_is_unreachable(
+        #[future] server: RedisServer,
+    ) {
+        let server = server.await;
+        let store = store(&server);
+        let window = customer_window();
+        held(&store, &window.counter_key, 3.0).await;
+        server.stop().await.unwrap();
+        let reader = SpendReader::new(store, Rows::holding(&window.counter_key, Some(1.0)));
+
+        assert_eq!(reader.current_customer_window(&window).await, None);
     }
 }

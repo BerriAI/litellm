@@ -1,18 +1,20 @@
 //! The end user a request names, read through the store and turned into the core's record. The
-//! Rust app charges and limits no end user. A column a plain value holds is copied onto the
+//! Rust app charges end users and checks their lifetime and per-model budgets. A column a plain value holds is copied onto the
 //! record, and [`unserved`] names the first one nothing Rust reads yet, which `admit` sends the
 //! request to Python over. A column that holds a structure, or a value whose type the record has no
 //! counterpart for, is declined here, naming the field.
 
 use litellm_gateway_auth_core::{
     Error,
-    record::{Budget, EndUserRecord, MinuteLimits, ModelRegion},
+    record::{EndUserRecord, MinuteLimits, ModelRegion},
 };
-use litellm_redis_store::auth_cache::{EndUserEntry, ModelRegion as StoredModelRegion};
+use litellm_redis_store::auth_cache::{
+    BudgetEntry, EndUserEntry, ModelRegion as StoredModelRegion,
+};
 
 use super::{
     AuthStore,
-    affiliation::{BudgetRow, budget_row_or_spend, unserved_budget_extras},
+    affiliation::{BudgetRow, budget_row_or_spend, unserved_affiliation_budget_extras},
     carried::{Carried, carried, newer},
     object_permission,
     store::EndUserRead,
@@ -24,42 +26,88 @@ use super::{
 pub(crate) async fn find_end_user(
     store: Option<&AuthStore>,
     end_user_id: &str,
+    key_default: Option<&str>,
+    proxy_default: Option<&str>,
 ) -> Result<EndUserRecord, Error> {
-    let unrestricted = || EndUserRecord {
-        end_user_id: Some(end_user_id.to_owned()),
-        ..EndUserRecord::default()
-    };
     let Some(store) = store else {
-        return Ok(unrestricted());
+        return record(end_user_id, None, None).or_else(super::decline);
     };
-    match store.find_end_user(end_user_id).await {
-        EndUserRead::NoRow => Ok(unrestricted()),
-        EndUserRead::Row(end_user) => record(&end_user).map_err(|field| {
-            tracing::debug!(
-                field,
-                "the end user's row holds what only the proxy applies"
-            );
-            Error::NeedsPython
-        }),
-        EndUserRead::Unread => Err(Error::HostFailed),
+    let row = match store
+        .find_end_user(
+            end_user_id,
+            key_default.is_some() || proxy_default.is_some(),
+        )
+        .await
+    {
+        EndUserRead::NoRow => None,
+        EndUserRead::Row(row) => Some(row),
+        EndUserRead::Unread => return Err(Error::HostFailed),
+    };
+    if let Some(row) = row.as_deref()
+        && row.budget_id.is_some()
+        && row.litellm_budget_table.is_some()
+    {
+        return record(end_user_id, Some(row), row.litellm_budget_table.as_ref())
+            .or_else(super::decline);
     }
+    for id in [
+        key_default,
+        proxy_default.filter(|id| Some(*id) != key_default),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let budget =
+            super::unless_failed(store.end_user_default(id).await, "default_end_user_budget")?;
+        if let Some(budget) = budget {
+            return record(end_user_id, row.as_deref(), Some(&budget)).or_else(super::decline);
+        }
+    }
+    record(end_user_id, row.as_deref(), None).or_else(super::decline)
 }
 
 /// The entry is taken apart by name, so a field added to it does not compile here until it is
 /// copied onto the record, read for nothing or declined. The alias describes the end user. The
 /// block, the default model, the model list and the plain values of its budget row, with the spend
 /// against it, are copied onto the record.
-fn record(end_user: &EndUserEntry) -> Result<EndUserRecord, &'static str> {
+fn record(
+    end_user_id: &str,
+    end_user: Option<&EndUserEntry>,
+    budget_entry: Option<&BudgetEntry>,
+) -> Result<EndUserRecord, &'static str> {
+    let BudgetRow {
+        limits,
+        budget,
+        soft_budget,
+        tpd_limit,
+        max_parallel_requests,
+        budget_duration,
+        budget_extras,
+    } = budget_row_or_spend(budget_entry, end_user.map_or(0.0, |row| row.spend))?;
+    let record = EndUserRecord {
+        end_user_id: Some(end_user_id.to_owned()),
+        limits,
+        budget,
+        soft_budget,
+        tpd_limit,
+        max_parallel_requests,
+        budget_duration,
+        budget_extras,
+        ..EndUserRecord::default()
+    };
+    let Some(end_user) = end_user else {
+        return Ok(record);
+    };
     let EndUserEntry {
-        user_id,
+        user_id: _,
         blocked,
         alias: _,
-        spend,
+        spend: _,
         allowed_model_region,
         default_model,
         models,
         budget_id: _,
-        litellm_budget_table,
+        litellm_budget_table: _,
         object_permission_id,
         object_permission,
         unread,
@@ -69,17 +117,7 @@ fn record(end_user: &EndUserEntry) -> Result<EndUserRecord, &'static str> {
     if let Some(field) = held {
         return Err(field);
     }
-    let BudgetRow {
-        limits,
-        budget,
-        soft_budget,
-        tpd_limit,
-        max_parallel_requests,
-        budget_duration,
-        budget_extras,
-    } = budget_row_or_spend(litellm_budget_table.as_ref(), *spend)?;
     Ok(EndUserRecord {
-        end_user_id: Some(user_id.clone()),
         object_permission: object_permission::record(
             object_permission_id.as_deref(),
             object_permission.as_ref(),
@@ -88,17 +126,11 @@ fn record(end_user: &EndUserEntry) -> Result<EndUserRecord, &'static str> {
         blocked: *blocked,
         default_model: default_model.clone(),
         models: models.clone(),
-        limits,
-        budget,
-        soft_budget,
-        tpd_limit,
-        max_parallel_requests,
-        budget_duration,
-        budget_extras,
         allowed_model_region: allowed_model_region.map(|region| match region {
             StoredModelRegion::Eu => ModelRegion::Eu,
             StoredModelRegion::Us => ModelRegion::Us,
         }),
+        ..record
     })
 }
 
@@ -118,20 +150,17 @@ pub(crate) fn unserved_end_user(end_user: &EndUserRecord) -> Option<&'static str
             rpm: rpm_limit,
             tpm: tpm_limit,
         },
-        budget: Budget {
-            max: max_budget,
-            spend: _,
-        },
+        budget: _,
         soft_budget,
         tpd_limit,
         max_parallel_requests,
         budget_duration,
-        allowed_model_region,
+        allowed_model_region: _,
         budget_extras,
     } = end_user;
     let object_permission = &object_permission.is_some();
     carried![object_permission]
-        .or_else(|| unserved_budget_extras(budget_extras))
+        .or_else(|| unserved_affiliation_budget_extras(budget_extras, true, true))
         .or_else(|| {
             carried![
                 blocked,
@@ -139,12 +168,10 @@ pub(crate) fn unserved_end_user(end_user: &EndUserRecord) -> Option<&'static str
                 models,
                 rpm_limit,
                 tpm_limit,
-                max_budget,
                 soft_budget,
                 tpd_limit,
                 max_parallel_requests,
                 budget_duration,
-                allowed_model_region,
             ]
         })
 }
@@ -164,7 +191,7 @@ mod tests {
         let store = AuthStore::new(keys::memory_cache(), keys::unreachable());
 
         assert_eq!(
-            find_end_user(Some(&store), "eu-1").await,
+            find_end_user(Some(&store), "eu-1", None, None).await,
             Err(Error::HostFailed)
         );
     }
@@ -177,11 +204,16 @@ mod tests {
         EndUserEntry::from_value(&litellm_python_compat::json::from_json(row)).unwrap()
     }
 
+    fn stored_record(row: &EndUserEntry) -> Result<EndUserRecord, &'static str> {
+        record(&row.user_id, Some(row), row.litellm_budget_table.as_ref())
+    }
+
     #[rstest]
     #[case::nothing_else(json!({}))]
     #[case::what_it_spent_and_is_called(json!({"spend": 12.5, "alias": "acme"}))]
+    #[case::a_budget(json!({"litellm_budget_table": {"max_budget": 1.0}}))]
     fn a_row_that_only_describes_the_end_user_is_served(#[case] columns: Value) {
-        let record = record(&stored(columns)).unwrap();
+        let record = stored_record(&stored(columns)).unwrap();
 
         assert_eq!(
             (
@@ -197,27 +229,26 @@ mod tests {
     #[case::a_block(json!({"blocked": true}), "blocked")]
     #[case::a_default_model(json!({"default_model": "claude"}), "default_model")]
     #[case::a_model_list(json!({"models": ["claude"]}), "models")]
-    #[case::a_budget(json!({"litellm_budget_table": {"max_budget": 1.0}}), "max_budget")]
     #[case::a_rate_limit_in_its_budget(json!({"litellm_budget_table": {"tpm_limit": 10}}), "tpm_limit")]
     fn a_plain_column_the_row_holds_is_copied_and_named_unserved(
         #[case] columns: Value,
         #[case] column: &str,
     ) {
         assert_eq!(
-            unserved_end_user(&record(&stored(columns)).unwrap()),
+            unserved_end_user(&stored_record(&stored(columns)).unwrap()),
             Some(column)
         );
     }
 
     #[rstest]
-    #[case::a_region(json!({"allowed_model_region": "eu"}), Some(ModelRegion::Eu), Some("allowed_model_region"))]
+    #[case::a_region(json!({"allowed_model_region": "eu"}), Some(ModelRegion::Eu), None)]
     #[case::null(json!({"allowed_model_region": null}), None, None)]
-    fn an_end_users_region_is_read_but_not_enforced(
+    fn an_end_users_region_is_read_and_admitted(
         #[case] columns: Value,
         #[case] region: Option<ModelRegion>,
         #[case] field: Option<&str>,
     ) {
-        let end_user = record(&stored(columns)).unwrap();
+        let end_user = stored_record(&stored(columns)).unwrap();
         assert_eq!(
             (end_user.allowed_model_region, unserved_end_user(&end_user)),
             (region, field)
@@ -225,14 +256,14 @@ mod tests {
     }
 
     #[rstest]
-    fn an_end_users_per_model_budget_is_read_but_not_enforced() {
+    fn an_end_users_per_model_budget_is_read_and_served() {
         let entry = stored(json!({"litellm_budget_table": {"model_max_budget": {"claude": 1.0}}}));
-        let row = record(&entry).unwrap();
+        let row = stored_record(&entry).unwrap();
         assert_eq!(
             row.budget_extras.model_max_budget["claude"],
             litellm_gateway_auth_core::record::ModelBudget::Amount(1.0),
         );
-        assert_eq!(unserved_end_user(&row), Some("model_max_budget"));
+        assert_eq!(unserved_end_user(&row), None);
     }
 
     #[rstest]
@@ -249,7 +280,7 @@ mod tests {
         #[case] columns: Value,
         #[case] field: &str,
     ) {
-        let row = record(&stored(columns));
+        let row = stored_record(&stored(columns));
         assert_eq!(
             row.as_ref()
                 .map_or_else(|field| Some(*field), unserved_end_user),

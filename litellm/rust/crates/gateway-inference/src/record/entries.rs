@@ -3,7 +3,8 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use litellm_gateway_auth_core::record::Label;
+use litellm_callbacks::BudgetReservation;
+use litellm_gateway_auth_core::{customer::CustomerHierarchy, record::Label};
 use serde_json::{Map, Value};
 
 use super::{AttemptRecord, CallFailure, RequestFacts, ServedDeployment, ServedMessage};
@@ -94,6 +95,7 @@ pub struct Charged {
     pub key_hash: Option<String>,
     pub key_alias: Option<String>,
     pub user_id: Option<String>,
+    pub user_email: Option<String>,
     pub team: Option<Label>,
     pub org: Option<Label>,
     pub project: Option<Label>,
@@ -106,6 +108,9 @@ pub struct Charged {
     pub budget_reset_at: Option<String>,
     /// The key's `metadata` without its callback settings, `user_api_key_auth_metadata`.
     pub metadata: Option<Map<String, Value>>,
+
+    pub end_user_max_budget: Option<f64>,
+    pub customer_hierarchy: Option<Box<CustomerHierarchy>>,
 }
 
 /// One call as it stands.
@@ -130,6 +135,7 @@ pub struct CallState {
     started: Instant,
     request: Request,
     pub rate_limit_statuses: Option<Value>,
+    pub budget_reservation: Option<BudgetReservation>,
     response_headers: ResponseHeaders,
     served: Option<ServedCall>,
     /// What a stream that broke part way had counted.
@@ -188,6 +194,7 @@ impl CallState {
                 stream: false,
             },
             rate_limit_statuses: None,
+            budget_reservation: None,
             response_headers: ResponseHeaders::default(),
             served: None,
             broke: None,

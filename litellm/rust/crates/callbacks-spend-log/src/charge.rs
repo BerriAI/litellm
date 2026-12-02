@@ -598,6 +598,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
                 org_id: identity.org_id.clone(),
                 end_user_id: identity.end_user_id.clone(),
                 charges: billable.is_some_and(|cost| cost != 0.0),
+                customer_windows: write.request.customer_windows.clone(),
                 warm_committed: write.request.committed_tracked.is_none()
                     && billable.is_some_and(|cost| cost > 0.0),
             })

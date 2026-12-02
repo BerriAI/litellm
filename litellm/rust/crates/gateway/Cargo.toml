@@ -25,9 +25,11 @@ thiserror.workspace = true
 futures-util.workspace = true
 litellm-gateway-auth.workspace = true
 litellm-gateway-auth-core.workspace = true
+chrono.workspace = true
 jiff.workspace = true
 litellm-callbacks.workspace = true
 litellm-callbacks-spend-log.workspace = true
+litellm-spend-log-row.workspace = true
 litellm-coroutine.workspace = true
 litellm-callbacks-budgets.workspace = true
 litellm-spend-log-writer.workspace = true
@@ -97,7 +99,6 @@ litellm-callbacks-prometheus = { workspace = true, features = ["test-support"] }
 rcgen = "0.14.10"
 rstest.workspace = true
 litellm-cost = { workspace = true, features = ["test-support"] }
-litellm-spend-log-row.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["sync", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }

@@ -13,20 +13,27 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwap;
 use litellm_callbacks::ErasedCallback;
 use litellm_callbacks_budgets::{Budgets, SpendReader};
 use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
 use litellm_config::Environment;
+use litellm_model_catalog::CostMap;
 use litellm_redaction::TokenRedactor;
 use litellm_redis_store::{Remote, auth_cache::AuthCache, spend_counters::SpendCounters};
-use litellm_repositories::{Database, SpendLogRepository};
+use litellm_repositories::{BudgetResetRepository, Database, SpendLogRepository};
+use litellm_router_core::Router;
 use litellm_spend_log_writer::{
     LedgerStore, PgLedgerStore, SpendLogFlusher, SpendLogWriter, WriterSettings,
 };
 use rand::Rng;
 use tokio::sync::Notify;
 
-use super::{Registered, budget_check::BudgetCheck, parallel_request_limiter::REDIS_DEFAULT_TTL};
+use super::{
+    Registered,
+    budget_check::{BudgetCheck, Reserve},
+    parallel_request_limiter::REDIS_DEFAULT_TTL,
+};
 use crate::{
     RedisClients,
     host::{FreeModels, Rows, RustSpendLogHost},
@@ -77,6 +84,9 @@ pub struct SpendLogs<S: LedgerStore = PgLedgerStore> {
 /// same callback again, so no row queued under the old config is lost.
 pub struct SpendLog {
     logs: Arc<SpendLogs>,
+    pub(crate) repository: SpendLogRepository,
+    pub(crate) budget_resets: BudgetResetRepository,
+    pub(crate) model_budgets: Arc<litellm_redis_store::model_budgets::ModelBudgets>,
     callback: Arc<dyn ErasedCallback>,
     host: Arc<RustSpendLogHost>,
     /// The spend counters the callback charges.
@@ -96,10 +106,8 @@ impl SpendLog {
         auth_cache: Arc<AuthCache>,
     ) -> Self {
         let settings = settings(environment);
-        let store = PgLedgerStore::new(
-            SpendLogRepository::new(database.clone()),
-            settings.transaction_timeout,
-        );
+        let repository = SpendLogRepository::new(database.clone());
+        let store = PgLedgerStore::new(repository.clone(), settings.transaction_timeout);
         let interval = environment
             .proxy_batch_write_at
             .map_or(BATCH_WRITE_AT, Duration::from_secs);
@@ -117,6 +125,14 @@ impl SpendLog {
         });
         Self {
             logs,
+            repository,
+            budget_resets: BudgetResetRepository::new(database.clone()),
+            model_budgets: Arc::new(litellm_redis_store::model_budgets::ModelBudgets::new(
+                redis.coordination.clone().map(|client| Remote {
+                    client,
+                    default_ttl: REDIS_DEFAULT_TTL,
+                }),
+            )),
             callback: Arc::new(callback),
             host: Arc::new(RustSpendLogHost::new(Some(rows.clone()), Some(auth_cache))),
             budgets,
@@ -132,11 +148,25 @@ impl SpendLog {
 
     /// The budget checks over the counters this callback charges, so a check reads what every
     /// served call charged, skipped for a call to a model `free` holds free.
-    pub(crate) fn budget_check(&self, free: Arc<FreeModels>) -> Arc<BudgetCheck> {
-        BudgetCheck::new(
-            SpendReader::new(self.budgets.store().clone(), self.rows.clone()),
-            free,
-        )
+    pub(crate) fn budget_check(
+        &self,
+        free: Arc<FreeModels>,
+        reservation: Option<(Router, Arc<ArcSwap<CostMap>>)>,
+    ) -> Arc<BudgetCheck> {
+        let spend = SpendReader::new(self.budgets.store().clone(), self.rows.clone());
+        match reservation {
+            Some((router, prices)) => BudgetCheck::with_reservation(
+                spend,
+                free,
+                Reserve {
+                    router,
+                    prices,
+                    budgets: self.budgets.clone(),
+                    host: self.host.clone(),
+                },
+            ),
+            None => BudgetCheck::new(spend, free),
+        }
     }
 
     /// The callback as one config's callback stage runs it.

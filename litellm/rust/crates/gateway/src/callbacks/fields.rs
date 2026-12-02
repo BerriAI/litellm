@@ -52,6 +52,8 @@ pub enum Unwritable {
     Set(Field),
     #[error("a model is a name, never {0}")]
     Model(Value),
+    #[error("a budget reservation patch is not a valid reservation")]
+    BudgetReservation,
     #[error("{0:?} is part of the request body, which the route already has")]
     Routed(Field),
     #[error(transparent)]
@@ -75,7 +77,7 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
                 project,
             },
         end_user,
-        customer_hierarchy: _,
+        customer_hierarchy,
     } = &**identity;
     let (key_hash, key_alias, user_id, budget, budget_reset_at, metadata) = match credential {
         Credential::MasterKey => (
@@ -107,6 +109,10 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
         key_hash,
         key_alias,
         user_id,
+        user_email: holder
+            .user()
+            .and_then(Named::as_stored)
+            .and_then(|user| user.record.user_email.clone()),
         team: holder.team().map(Team::label),
         org: org.as_ref().map(Named::label),
         project: project.as_ref().map(Named::label),
@@ -117,6 +123,8 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
         max_budget: budget.and_then(|budget| budget.max),
         budget_reset_at,
         metadata,
+        end_user_max_budget: end_user.as_ref().and_then(|end_user| end_user.budget.max),
+        customer_hierarchy: customer_hierarchy.clone(),
     }
 }
 
@@ -310,9 +318,10 @@ fn timing(entries: &CallState) -> AttemptTiming {
     }
 }
 
-/// What a served call is charged, as its `Charge` holds it. A cache hit cost nothing. `None` for
-/// a call the route left unpriced.
-fn cost(entries: &CallState) -> Option<Cost> {
+/// What the served attempt's route settled the call's cost as. A cache hit cost nothing, and a
+/// stream's price is read off its meter once the stream ended. `None` for a call the route left
+/// unpriced.
+pub(super) fn cost(entries: &CallState) -> Option<Cost> {
     let amount = match entries.served_call()?.charge.cost.as_ref()? {
         Settled::Reported { amount } => Scalar::Float(amount.as_f64()?),
         Settled::Priced(priced) => Scalar::Float(priced.receipt.total),
@@ -334,6 +343,7 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
         call_type,
         route: route(call_type),
         charged: &entries.charged,
+        reservation: entries.budget_reservation.as_ref(),
         call_id: entries.call_id.as_deref(),
         trace_id: &entries.trace_id,
         stream: entries.stream(),
@@ -351,6 +361,7 @@ fn read(entries: &CallState, field: Field) -> Option<Value> {
         Field::Model => entries.model().map(Value::from),
         Field::RequestBody => entries.body().cloned().map(Value::Object),
         Field::RateLimitStatuses => entries.rate_limit_statuses.clone(),
+        Field::BudgetReservation => record(entries.budget_reservation.as_ref()?),
         Field::ResponseHeaders => Some(Value::Object(entries.response_headers().clone())),
         Field::Outcome => record(outcome(entries.ended()?)),
         Field::Error => entries
@@ -489,11 +500,18 @@ pub fn write(entries: &mut CallState, op: PatchOp) -> Result<(), Unwritable> {
             value,
         } => entries.rate_limit_statuses = Some(value),
         PatchOp::Set {
+            field: Field::BudgetReservation,
+            value,
+        } => {
+            entries.budget_reservation =
+                serde_json::from_value(value).map_err(|_| Unwritable::BudgetReservation)?;
+        }
+        PatchOp::Set {
             field: field @ (Field::OptionalParams | Field::ResponseHeaders),
             ..
         } => return Err(Unwritable::Set(field)),
         PatchOp::Merge {
-            field: field @ (Field::Model | Field::RateLimitStatuses),
+            field: field @ (Field::Model | Field::RateLimitStatuses | Field::BudgetReservation),
             ..
         } => return Err(Unwritable::Merge(field)),
         PatchOp::Set { field, .. } | PatchOp::Merge { field, .. } => {
@@ -521,6 +539,47 @@ mod tests {
 
     use super::*;
     use crate::{callbacks::payloads::LoggingPayloads, host::auth::UserRow};
+
+    #[rstest]
+    #[case::failure(Hook::PostCallFailure)]
+    #[case::success(Hook::AttemptEnded)]
+    fn settlement_receives_a_budget_hold_and_later_callbacks_see_it_finalized(#[case] hook: Hook) {
+        on_a_call(|entries| {
+            let reservation = litellm_callbacks::BudgetReservation {
+                reserved_cost: Some(1.5),
+                entries: Some(vec![Some(litellm_callbacks::ReservationEntry {
+                    counter_key: Some("spend:team:marketing".to_owned()),
+                    reserved_cost: Some(1.5),
+                    ..Default::default()
+                })]),
+                ..Default::default()
+            };
+            let patch = |reservation: &litellm_callbacks::BudgetReservation| PatchOp::Set {
+                field: Field::BudgetReservation,
+                value: serde_json::to_value(reservation).unwrap(),
+            };
+            let held = |entries: &CallState| {
+                input(
+                    entries,
+                    hook,
+                    FieldSet::of(&[Field::BudgetReservation]),
+                    None,
+                )
+                .fields
+                .get::<litellm_callbacks::typed::BudgetReservation>()
+                .unwrap()
+            };
+            write(entries, patch(&reservation)).unwrap();
+            assert_eq!(held(entries), Some(reservation.clone()));
+
+            let finalized = litellm_callbacks::BudgetReservation {
+                finalized: Some(true),
+                ..reservation
+            };
+            write(entries, patch(&finalized)).unwrap();
+            assert_eq!(held(entries), Some(finalized));
+        });
+    }
 
     /// Runs `look` on a fresh record of a Messages call holding a body that names `claude`.
     fn on_a_call<R>(look: impl FnOnce(&mut CallState) -> R) -> R {
@@ -852,6 +911,7 @@ mod tests {
                 holder: Holder::Member {
                     user: Named::Stored(UserRow::from(UserRecord {
                         user_id: "u1".to_owned(),
+                        user_email: Some("owner@example.invalid".to_owned()),
                         ..UserRecord::default()
                     })),
                     team: Team::Row(TeamRecord {
@@ -874,6 +934,10 @@ mod tests {
             },
             EndUserRecord {
                 end_user_id: Some("e1".to_owned()),
+                budget: litellm_gateway_auth_core::record::Budget {
+                    max: Some(2.0),
+                    spend: 0.0,
+                },
                 ..EndUserRecord::default()
             },
         )
@@ -944,6 +1008,7 @@ mod tests {
         Charged {
             key_hash: Some("stored".to_owned()),
             key_alias: Some("ci".to_owned()),
+            user_email: Some("owner@example.invalid".to_owned()),
             team: Some(Label {
                 id: "t1".to_owned(),
                 alias: Some("team one".to_owned()),
@@ -959,6 +1024,7 @@ mod tests {
             end_user_id: Some("e1".to_owned()),
             spend: Some(0.0),
             metadata: Some(Map::new()),
+            end_user_max_budget: Some(2.0),
             ..Charged::default()
         }
     )]
@@ -1065,5 +1131,30 @@ mod tests {
             ),
             (expected.clone(), expected, Some(Scalar::from("e1")))
         );
+    }
+
+    #[rstest]
+    fn spend_log_input_carries_the_end_user_cap_and_resets_in_reservation_order() {
+        let reset = "2026-11-18T12:00:00+00:00";
+        let input = on_a_call(|entries| {
+            entries.call_type = Some(CallType::AnthropicMessages);
+            entries.charged = to_charged(&member());
+            entries.budget_reservation = Some(litellm_callbacks::BudgetReservation {
+                entries: Some(vec![
+                    Some(litellm_callbacks::ReservationEntry::default()),
+                    Some(litellm_callbacks::ReservationEntry {
+                        window_reset_at: Some(reset.to_owned()),
+                        ..Default::default()
+                    }),
+                ]),
+                finalized: Some(true),
+                ..Default::default()
+            });
+            entries.release();
+            entries.serve(served(Some("msg_1")));
+            spend_log_input(entries).unwrap()
+        });
+        assert_eq!(input["end_user_max_budget"], json!(2.0));
+        assert_eq!(input["window_resets"], json!([null, reset]));
     }
 }

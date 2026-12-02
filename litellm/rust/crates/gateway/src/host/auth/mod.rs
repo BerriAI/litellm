@@ -56,10 +56,12 @@ use serde_json::Value;
 use affiliation::ReadTeam;
 pub(crate) use affiliation::{
     unserved_membership, unserved_org, unserved_project, unserved_team, unserved_user,
+    windows as budget_windows,
 };
 pub(crate) use end_user::{find_end_user, unserved_end_user};
 pub use jwt_io::{JwtIo, client_config as jwt_client_config};
 pub use key::Key;
+pub(crate) use key::key_budget_windows;
 pub(crate) use models::{allowed_models, layers};
 use sign_in::Owed;
 pub use sign_in::UserRow;
@@ -553,7 +555,7 @@ impl AuthHost for RustAuthHost {
     /// read here, whether or not the key's owner has a membership that sets its own.
     async fn find_key_team(&self, team_id: &str) -> Result<Option<KeyTeam<TeamRecord>>, Error> {
         let store = self.store("key_team")?;
-        let read = store.find_team(team_id).await;
+        let read = Box::pin(store.find_team(team_id)).await;
         let Some(team) = unless_failed(read, "key_team")? else {
             return decline("team_id");
         };
@@ -562,7 +564,7 @@ impl AuthHost for RustAuthHost {
             member_budget_id,
         } = affiliation::team(&team).or_else(decline)?;
         let default_budget = match member_budget_id {
-            Some(budget_id) => Box::pin(member_default_budget(store, &budget_id)).await?,
+            Some(budget_id) => member_default_budget(store, &budget_id).await?,
             None => affiliation::BudgetRow::default(),
         };
         Ok(Some(KeyTeam {
@@ -1147,9 +1149,8 @@ mod tests {
     #[case::budget_duration(json!({"budget_duration": "30d"}))]
     #[case::budget_reset_at(json!({"budget_reset_at": "1970-01-01T00:00:09"}))]
     #[case::budget_limits(json!({"budget_limits": [{"a": 1}]}))]
-    #[case::budget_fallbacks(json!({"budget_fallbacks": {"a": ["b"]}}))]
     #[case::budget_id(json!({"budget_id": "budget"}))]
-    #[case::model_max_budget(json!({"model_max_budget": {"claude": 1}}))]
+    #[case::malformed_model_max_budget(json!({"model_max_budget": {"claude": []}}))]
     #[case::allowed_cache_controls(json!({"allowed_cache_controls": ["no-cache"]}))]
     #[case::allowed_routes(json!({"allowed_routes": ["/v1/messages"]}))]
     #[case::access_group_ids(json!({"access_group_ids": ["group"]}))]
@@ -1174,9 +1175,9 @@ mod tests {
     )]
     #[case::soft_budget_cooldown(json!({"max_budget": 5.0, "soft_budget_cooldown": true}), false)]
     #[case::budget_limits(json!({"max_budget": 5.0, "budget_limits": [{"a": 1}]}), false)]
-    #[case::budget_fallbacks(json!({"max_budget": 5.0, "budget_fallbacks": {"a": ["b"]}}), false)]
+    #[case::budget_fallbacks(json!({"max_budget": 5.0, "budget_fallbacks": {"a": ["b"]}}), true)]
     #[case::budget_id(json!({"max_budget": 5.0, "budget_id": "budget"}), false)]
-    #[case::model_max_budget(json!({"max_budget": 5.0, "model_max_budget": {"claude": 1}}), false)]
+    #[case::model_max_budget(json!({"max_budget": 5.0, "model_max_budget": {"claude": 1}}), true)]
     #[case::a_temporary_increase(
         json!({"max_budget": 5.0, "metadata": {"temp_budget_increase": 5.0, "temp_budget_expiry": FAR_FUTURE}}),
         false
@@ -1362,8 +1363,8 @@ mod tests {
     #[case::max_budget(json!({"max_budget": 5.0}), "max_budget")]
     #[case::soft_budget(json!({"soft_budget": 1.0}), "soft_budget")]
     #[case::budget_duration(json!({"budget_duration": "30d"}), "budget_duration")]
-    #[case::model_max_budget(json!({"model_max_budget": {"claude": 1}}), "model_max_budget")]
-    #[case::model_aliases(json!({"model_id": 7}), "model_id")]
+    #[case::model_max_budget(json!({"model_max_budget": {"claude": 1}}), None::<&str>)]
+    #[case::model_aliases(json!({"model_id": 7}), None::<&str>)]
     #[case::router_settings(json!({"router_settings": {"a": 1}}), "router_settings")]
     #[case::tpm_limit(json!({"tpm_limit": 100}), "tpm_limit")]
     #[case::rpm_limit(json!({"rpm_limit": 10}), "rpm_limit")]
@@ -1388,7 +1389,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_key_in_a_team_copies_each_plain_column_its_team_holds_and_names_it_unserved(
         #[case] team: Columns,
-        #[case] column: &str,
+        #[case] column: impl Into<Option<&'static str>>,
     ) {
         let held = in_team(json!({}), team).await;
 
@@ -1397,7 +1398,7 @@ mod tests {
         let Some(Team::Row(team)) = caller.affiliation.holder.team() else {
             panic!("the key holds no team row");
         };
-        assert_eq!(unserved_team(team), Some(column));
+        assert_eq!(unserved_team(team), column.into());
     }
 
     /// The database holding [`VIRTUAL_KEY`], owned by a user whose row has `owner` set on it.
@@ -1422,10 +1423,6 @@ mod tests {
     #[case::rpm_limit(json!({"rpm_limit": 10}), "rpm_limit")]
     #[case::a_limit_of_zero(json!({"rpm_limit": 0}), "rpm_limit")]
     #[case::max_parallel_requests(json!({"max_parallel_requests": 1}), "max_parallel_requests")]
-    #[case::max_budget(json!({"max_budget": 5.0}), "max_budget")]
-    #[case::rollover_max_budget(json!({"rollover_max_budget": 5.0}), "rollover_max_budget")]
-    #[case::rollover_credit(json!({"rollover_credit": 1.5}), "rollover_credit")]
-    #[case::budget_duration(json!({"budget_duration": "30d"}), "budget_duration")]
     #[case::allowed_cache_controls(
         json!({"allowed_cache_controls": ["no-cache"]}),
         "allowed_cache_controls"
@@ -1444,6 +1441,21 @@ mod tests {
             panic!("the key holds no owner row");
         };
         assert_eq!(unserved_user(&owner.record), Some(column));
+    }
+
+    #[rstest]
+    #[case::max_budget(json!({"max_budget": 5.0}))]
+    #[case::rollover_max_budget(json!({"rollover_max_budget": 5.0}))]
+    #[case::rollover_credit(json!({"rollover_credit": 1.5}))]
+    #[case::budget_duration(json!({"budget_duration": "30d"}))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owners_lifetime_budget_settings_are_served(#[case] owner: Columns) {
+        let held = owned_by(owner).await;
+        let caller = presenting(held.database(), VIRTUAL_KEY).await.unwrap();
+        let Some(Named::Stored(owner)) = caller.affiliation.holder.user() else {
+            panic!("the key holds no owner row");
+        };
+        assert_eq!(unserved_user(&owner.record), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

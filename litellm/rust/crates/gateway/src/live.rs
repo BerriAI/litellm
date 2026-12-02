@@ -11,9 +11,10 @@ use std::{convert::Infallible, sync::Arc};
 
 use arc_swap::ArcSwap;
 use axum::{extract::Request, response::Response};
+use litellm_config::Config;
 use tower::{Service, ServiceExt, util::BoxCloneSyncService};
 
-use crate::{Admit, AppState, Refused};
+use crate::{Admit, AppState, PeriodicJob, Refused};
 
 type Rust = BoxCloneSyncService<Request, Response, Infallible>;
 
@@ -80,6 +81,19 @@ impl Live {
     /// What new requests are served from.
     pub fn current(&self) -> Arc<Served> {
         self.current.load_full()
+    }
+
+    /// Starts the standalone reset job. Each sweep uses the currently served rollover setting.
+    pub fn start_standalone_budget_reset(self: &Arc<Self>, config: &Config) -> Option<PeriodicJob> {
+        let live = self.clone();
+        self.current()
+            .state
+            .start_standalone_budget_reset(config, move || {
+                live.current()
+                    .admit
+                    .as_deref()
+                    .is_some_and(Admit::budget_rollover)
+            })
     }
 
     /// Replaces what new requests are served from with what `next` builds from the current one,

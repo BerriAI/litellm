@@ -18,14 +18,18 @@ use axum::{body::Body, extract::Request, http::request::Parts};
 use litellm_config::{Config, Environment};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_gateway_auth::{Auth, Authenticated, Preauthenticated};
-use litellm_gateway_auth_core::{Allowlists, Caller, Credential, Model, authz::ModelList};
+use litellm_gateway_auth_core::{Allowlists, Caller, Credential, Model, Team, authz::ModelList};
 use litellm_gateway_inference::{JsonObject, MAX_BODY_BYTES, routing};
-use litellm_router_core::{Router, registry::DeploymentFilter};
+use litellm_redis_store::model_budgets::Scope;
+use litellm_router_core::{
+    Router,
+    registry::{DeploymentFilter, ResolveScope},
+};
 use serde_json::Value;
 
 use crate::{
     AppState, Gateway, McpServers, StoredConfig,
-    callbacks::{budgets, parallel_request_limiter, registration},
+    callbacks::{budgets, model_budget, parallel_request_limiter, registration},
     host::{self, RustHost, RustRows, auth::AuthStore},
     middleware::{body_limit, request_allowlist, root_path},
 };
@@ -219,6 +223,15 @@ impl Admit {
             )
     }
 
+    pub(crate) fn budget_rollover(&self) -> bool {
+        self.config
+            .litellm_settings
+            .additional_fields
+            .get("budget_rollover")
+            .and_then(litellm_config::Value::as_bool)
+            == Some(true)
+    }
+
     /// A caller whose model lists do not reach the model it asks for goes to Python, which
     /// answers the refusal itself. The Rust route asks the same question of the same router,
     /// and the auth core answers both.
@@ -231,14 +244,172 @@ impl Admit {
         (!allowed).then(|| Reason::new(Refused::Credential, "models"))
     }
 
-    /// A key whose model list names a model access group goes to Python, which checks the
+    fn team_alias(
+        &self,
+        caller: &Authenticated<RustRows>,
+        fields: &mut Fields,
+    ) -> Result<(), Reason> {
+        let (Some(Team::Row(team)), Some(requested)) = (
+            caller.affiliation.holder.team(),
+            fields.get("model").and_then(Value::as_str),
+        ) else {
+            return Ok(());
+        };
+        let settings = team
+            .router_settings
+            .as_ref()
+            .and_then(|settings| settings.model_group_alias.as_ref());
+        let settings_target = |model: &str| {
+            let entry = settings?.get(model)?;
+            entry
+                .get("model")
+                .unwrap_or(entry)
+                .as_str()
+                .filter(|name| !name.is_empty())
+        };
+        let model = settings_target(requested).unwrap_or(requested);
+        let registry = self.router.registry();
+        let table_target = team
+            .litellm_model_table
+            .as_ref()
+            .and_then(|table| table.model_aliases.get(model));
+        let model = match table_target {
+            Some(target) if target.starts_with(&format!("model_name_{}_", team.team_id)) => {
+                if registry.group(target).is_some() {
+                    return Err(Reason::new(Refused::Model, "team_scoped_alias"));
+                }
+                model
+            }
+            Some(target) => target,
+            None => model,
+        };
+        let model = settings_target(model).unwrap_or(model);
+        if model != requested {
+            if registry.group(model).is_none() && registry.alias_of(model).is_none() {
+                return Err(Reason::new(Refused::Model, "team_alias_target"));
+            }
+            fields.insert("model".to_owned(), Value::from(model));
+        }
+        Ok(())
+    }
+
+    /// Select and check the final body before inference runs any reservation or routing hooks.
+    async fn budget_fallback(
+        &self,
+        caller: &Authenticated<RustRows>,
+        fields: &Fields,
+        path: &str,
+    ) -> Result<Option<Fields>, Reason> {
+        let (Some(budget), Some(inference), Some(model)) = (
+            self.host.model_budget.as_ref(),
+            self.inference.as_ref(),
+            fields.get("model").and_then(Value::as_str),
+        ) else {
+            return Ok(None);
+        };
+        if checks::references_provider_resource(fields) {
+            return Ok(None);
+        }
+        let key_targets = match &caller.credential {
+            Credential::Key { key, .. } => key.budget_fallbacks(model),
+            Credential::MasterKey | Credential::Jwt { .. } => &[],
+        };
+        let registry = self.router.registry();
+        let member_targets = model_budget::member_entries(&caller.affiliation.holder)
+            .map(|_| self.router.budget_fallback_targets(model))
+            .unwrap_or_default();
+        if key_targets.is_empty() && member_targets.is_empty() {
+            return Ok(None);
+        }
+        let reason = || Reason::new(Refused::Credential, "budget_fallbacks");
+        let Some((scope, true, _)) = budget
+            .exceeded(model, caller, None)
+            .await
+            .map_err(|_| reason())?
+        else {
+            return Ok(None);
+        };
+        let targets = match scope {
+            Scope::Key => key_targets,
+            Scope::TeamMember => &member_targets,
+            _ => return Ok(None),
+        };
+        if targets.is_empty() || inference.check_body(caller, path, fields).await.is_err() {
+            return Ok(None);
+        }
+        'candidates: for target in targets {
+            let selected = if scope == Scope::Key {
+                target.as_str()
+            } else {
+                registry.alias_of(target).unwrap_or(target)
+            };
+            let key_only = (scope == Scope::Key).then_some(Scope::Key);
+            if selected == model
+                || budget
+                    .exceeded(target, caller, key_only)
+                    .await
+                    .map_err(|_| reason())?
+                    .is_some()
+            {
+                continue;
+            }
+            let resolved = registry.resolve(selected, ResolveScope::default());
+            for name in [
+                Some(selected),
+                resolved.as_ref().map(|route| route.group.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|name| *name != target)
+            {
+                if budget
+                    .exceeded(name, caller, key_only)
+                    .await
+                    .map_err(|_| reason())?
+                    .is_some()
+                {
+                    if scope == Scope::Key {
+                        return Ok(None);
+                    }
+                    continue 'candidates;
+                }
+            }
+            let mut rewritten = fields.clone();
+            rewritten.insert("model".to_owned(), Value::from(selected));
+            if let Some(reason) = checks::BODY
+                .iter()
+                .find_map(|check| check(self, &rewritten, caller))
+            {
+                return Err(reason);
+            }
+            if self.model_access(caller, &rewritten).is_none()
+                && inference.check_body(caller, path, &rewritten).await.is_ok()
+            {
+                return Ok(Some(rewritten));
+            }
+            if scope == Scope::Key {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
+    /// A caller whose model lists name a model access group goes to Python, which checks the
     /// budget the proxy's database may hold for that group (`_model_access_group_max_budget_check`).
     /// The gateway reads no group budget, so every group the router knows is taken as budgeted,
     /// even one that does not serve the model asked for.
     fn access_group_budget(&self, caller: &Authenticated<RustRows>) -> Option<Reason> {
         let groups = self.router.registry().access_groups();
+        let member_models = caller
+            .affiliation
+            .holder
+            .membership()
+            .map_or(&[][..], |member| {
+                member.budget_extras.allowed_models.as_slice()
+            });
         host::auth::allowed_models(caller)
             .iter()
+            .chain(member_models)
             .any(|name| groups.contains_key(name))
             .then(|| Reason::new(Refused::Credential, "model_access_group_budget"))
     }
@@ -251,7 +422,9 @@ impl Admit {
     /// search. One unpriced deployment anywhere in the group or its fallbacks sends the whole
     /// call to Python on purpose, since that is the safe direction for budgets.
     fn unpriced_reason(&self, caller: &Authenticated<RustRows>, fields: &Fields) -> Option<Reason> {
-        if budgets::counters(caller, budgets::Settings::default()).is_empty() {
+        if budgets::counters(caller, budgets::Settings::default(), jiff::Timestamp::now())
+            .is_empty()
+        {
             return None;
         }
         if let Some(unpriced) = litellm_inference_messages::detect_unpriced(fields) {
@@ -297,7 +470,24 @@ impl Admit {
             EndUsers::NoDatabase => None,
             EndUsers::Unread => return Err(Reason::new(Refused::Body, "end_user")),
         };
-        let Ok(end_user) = Box::pin(host::auth::find_end_user(store, end_user_id)).await else {
+        let key_default = match &caller.credential {
+            Credential::Key { key, .. } => key.end_user_budget_id(),
+            Credential::MasterKey | Credential::Jwt { .. } => None,
+        };
+        let proxy_default = self
+            .config
+            .litellm_settings
+            .max_end_user_budget_id
+            .as_ref()
+            .and_then(litellm_config::EndUserBudgetId::as_str);
+        let Ok(end_user) = Box::pin(host::auth::find_end_user(
+            store,
+            end_user_id,
+            key_default,
+            proxy_default,
+        ))
+        .await
+        else {
             return Err(Reason::new(Refused::Body, "end_user"));
         };
         if let Some(column) = host::auth::unserved_end_user(&end_user) {
@@ -325,6 +515,28 @@ impl Admit {
             fields.insert("model".to_owned(), Value::String(route));
         }
         (body, Some(fields))
+    }
+
+    async fn with_customer(
+        &self,
+        caller: Authenticated<RustRows>,
+        identity: &litellm_gateway_auth_core::customer::CustomerIdentity,
+    ) -> Result<Authenticated<RustRows>, Reason> {
+        let EndUsers::Store(store) = &self.end_users else {
+            return Err(Reason::new(Refused::Credential, "customer_hierarchy"));
+        };
+        let caller = store
+            .with_customer_hierarchy(Caller::clone(&caller), identity)
+            .await
+            .map_err(|_| Reason::new(Refused::Credential, "customer_hierarchy"))?;
+        if caller
+            .customer_hierarchy
+            .as_deref()
+            .is_none_or(|hierarchy| !crate::callbacks::customer::supported(hierarchy))
+        {
+            return Err(Reason::new(Refused::Credential, "customer_policy"));
+        }
+        Ok(caller.into())
     }
 
     /// The body is read only for a request that passes every other check, and parsed once: an
@@ -364,6 +576,10 @@ impl Admit {
         {
             return Ok(Request::from_parts(parts, body));
         }
+        let customer = match checks::customer_identity(&parts.headers) {
+            Ok(customer) => customer,
+            Err(reason) => return Err(refuse(parts, body, reason)),
+        };
         let body_first = self.auth.reads_model(&parts);
         let (body, read_first) = match body_first {
             true => {
@@ -391,6 +607,11 @@ impl Admit {
                 Reason::new(Refused::Body, "unreadable"),
             ));
         };
+        if let Ok(caller) = &authenticated
+            && let Err(reason) = self.team_alias(caller, &mut fields)
+        {
+            return Err(refuse(parts, body, reason));
+        }
         if let Some(reason) = checks::body_fields(&self, &fields) {
             return Err(refuse(parts, body, reason));
         }
@@ -415,16 +636,37 @@ impl Admit {
             self.model_access(caller, &fields)
                 .or_else(|| self.access_group_budget(caller))
                 .or_else(|| self.unpriced_reason(caller, &fields))
-                .or_else(|| token_estimate(caller, parts.uri.path(), &mut fields))
         });
         if let Some(reason) = over_its_caller {
             return Err(refuse(parts, body, reason));
         }
         let authenticated = match authenticated {
-            Ok(caller) => match self.with_end_user(caller, &fields).await {
-                Ok(caller) => Some(caller),
-                Err(reason) => return Err(refuse(parts, body, reason)),
-            },
+            Ok(caller) => {
+                let caller = match customer.as_ref() {
+                    Some(identity) => match Box::pin(self.with_customer(caller, identity)).await {
+                        Ok(caller) => caller,
+                        Err(reason) => return Err(refuse(parts, body, reason)),
+                    },
+                    None => caller,
+                };
+                match self.with_end_user(caller, &fields).await {
+                    Ok(caller) => {
+                        if let Some(reason) = token_estimate(&caller, parts.uri.path(), &mut fields)
+                        {
+                            return Err(refuse(parts, body, reason));
+                        }
+                        match Box::pin(self.budget_fallback(&caller, &fields, parts.uri.path()))
+                            .await
+                        {
+                            Ok(Some(rewritten)) => fields = rewritten,
+                            Ok(None) => {}
+                            Err(reason) => return Err(refuse(parts, body, reason)),
+                        }
+                        Some(caller)
+                    }
+                    Err(reason) => return Err(refuse(parts, body, reason)),
+                }
+            }
             Err(_) => None,
         };
         if let Some(owed) = authenticated

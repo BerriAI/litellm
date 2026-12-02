@@ -30,7 +30,12 @@ const MESSAGES_PROVIDERS: [LlmProviders; 5] = [
 
 /// The `litellm_params` beyond the typed ones that the router or the messages call reads as
 /// Python's does.
-const HONORED_EXTRA_PARAMS: [&str; 3] = ["weight", "additional_drop_params", "request_timeout"];
+const HONORED_EXTRA_PARAMS: [&str; 4] = [
+    "weight",
+    "additional_drop_params",
+    "request_timeout",
+    "region_name",
+];
 
 /// The `model_info` keys the router reads as Python's does. `access_groups` only decides which
 /// models a caller other than the master key may call, and `max_input_tokens` is the context

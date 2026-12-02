@@ -230,6 +230,7 @@ fn denied_type(list: DeniedList) -> &'static str {
     match list {
         DeniedList::Key => "key_model_access_denied",
         DeniedList::Team => "team_model_access_denied",
+        DeniedList::TeamMember => "team_model_access_denied",
     }
 }
 
@@ -783,6 +784,20 @@ mod tests {
                 Some("403_MODEL_ACCESS_DENIED"),
                 Some(""),
             )
+        );
+    }
+
+    #[rstest]
+    fn a_refused_team_member_model_uses_the_python_team_error_type() {
+        let error = Error::ModelAccess(AuthzDenial::ModelAccess {
+            list: DeniedList::TeamMember,
+            model: "claude".into(),
+        });
+        let (exception, _) = logged(&error, None);
+
+        assert_eq!(
+            exception.proxy_type.as_deref(),
+            Some("team_model_access_denied")
         );
     }
 

@@ -119,7 +119,7 @@ async fn merged_window(catalog: &Catalog, deployment: &Deployment) -> Option<i64
 
 /// `get_router_model_info` for `deployment`: its own `model_info` over the cost map's row, or
 /// `None` when the deployment cannot be resolved.
-pub(super) async fn merged_info(
+pub(crate) async fn merged_info(
     catalog: &Catalog,
     deployment: &Deployment,
 ) -> Option<Map<String, Value>> {
@@ -154,11 +154,6 @@ async fn tokens(prompt: &Prompt<'_>) -> Option<i64> {
         .flatten()
 }
 
-/// No region. Only the request's end user sets `allowed_model_region`, and the gateway reads no
-/// end user yet, so the region stage is not wired here. `admit` sends a key that carries a region
-/// to Python.
-const ALLOWED_MODEL_REGION: Option<Value> = None;
-
 /// No requested param. `response_format` is the one param the check filters on, and `admit`
 /// sends a body that names it to Python, so no Rust call sends one.
 const REQUESTED_PARAMS: Vec<String> = Vec::new();
@@ -185,7 +180,7 @@ pub(super) async fn facts(
     PreCallFacts {
         has_input: true,
         countable: true,
-        allowed_model_region: ALLOWED_MODEL_REGION,
+        allowed_model_region: None,
         requested_params: REQUESTED_PARAMS,
         deployments: candidates
             .iter()

@@ -32,7 +32,7 @@ use super::{
 /// The `metadata` key SCIM sets to `False` on a user it deactivated.
 const SCIM_ACTIVE: &str = "scim_active";
 
-fn read_bag<T: DeserializeOwned>(bag: &Bag) -> Option<T> {
+pub(super) fn read_bag<T: DeserializeOwned>(bag: &Bag) -> Option<T> {
     serde_json::from_str(&json::dumps(&Value::Dict(bag.entries().to_vec())).ok()?).ok()
 }
 
@@ -43,7 +43,7 @@ fn column<T: Default + DeserializeOwned>(
     bag.map_or_else(|| Ok(T::default()), |bag| read_bag(bag).ok_or(field))
 }
 
-pub(super) fn windows(
+pub(crate) fn windows(
     windows: Option<&[BudgetLimitEntry]>,
 ) -> Result<Vec<BudgetWindow>, &'static str> {
     windows
@@ -227,25 +227,28 @@ pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
         },
         soft_budget,
         budget_duration,
-        budget_limits,
-        model_max_budget,
+        budget_limits: _,
+        model_max_budget: _,
         model_spend: _,
-        model_id,
-        litellm_model_table,
+        model_id: _,
+        litellm_model_table: _,
         router_settings,
         blocked,
         access_group_ids,
         default_team_member_models,
         policies,
         allow_team_guardrail_config,
-        model_rpm_limit,
-        model_tpm_limit,
+        model_rpm_limit: _,
+        model_tpm_limit: _,
         priority,
-        member_max_budget,
+        member_max_budget: _,
         member_budget_extras,
     } = team;
-    let litellm_model_table = &litellm_model_table.is_some();
-    let router_settings = &router_settings.is_some();
+    let router_settings = &router_settings.as_ref().is_some_and(|settings| {
+        let mut unsupported = settings.clone();
+        unsupported.model_group_alias = None;
+        unsupported != Default::default()
+    });
     let object_permission = &object_permission.is_some();
     let metadata = &metadata.is_some();
     carried![
@@ -259,22 +262,15 @@ pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
         max_budget,
         soft_budget,
         budget_duration,
-        budget_limits,
-        model_max_budget,
-        model_id,
-        litellm_model_table,
         router_settings,
         blocked,
         access_group_ids,
         default_team_member_models,
         policies,
         allow_team_guardrail_config,
-        model_rpm_limit,
-        model_tpm_limit,
         priority,
     ]
-    .or_else(|| unserved_budget_extras(member_budget_extras))
-    .or_else(|| carried![member_max_budget])
+    .or_else(|| unserved_budget_extras(member_budget_extras, true))
 }
 
 /// The user's record, or the first field it holds that the Rust gateway cannot handle yet.
@@ -391,15 +387,12 @@ pub(crate) fn unserved_user(user: &UserRecord) -> Option<&'static str> {
             tpm: tpm_limit,
         },
         max_parallel_requests,
-        budget: Budget {
-            max: max_budget,
-            spend: _,
-        },
-        rollover_max_budget,
-        rollover_credit,
-        budget_duration,
-        budget_limits,
-        model_max_budget,
+        budget: _,
+        rollover_max_budget: _,
+        rollover_credit: _,
+        budget_duration: _,
+        budget_limits: _,
+        model_max_budget: _,
         model_spend: _,
         allowed_cache_controls,
         policies,
@@ -413,12 +406,6 @@ pub(crate) fn unserved_user(user: &UserRecord) -> Option<&'static str> {
         tpm_limit,
         rpm_limit,
         max_parallel_requests,
-        max_budget,
-        rollover_max_budget,
-        rollover_credit,
-        budget_duration,
-        budget_limits,
-        model_max_budget,
         allowed_cache_controls,
         policies,
     ]
@@ -487,29 +474,32 @@ pub(crate) fn unserved_membership(membership: &MembershipRecord) -> Option<&'sta
             rpm: rpm_limit,
             tpm: tpm_limit,
         },
-        budget: Budget {
-            max: max_budget,
-            spend: _,
-        },
-        rollover_credit,
+        budget: _,
+        rollover_credit: _,
         soft_budget,
         tpd_limit,
         max_parallel_requests,
-        budget_duration,
-        budget_extras,
+        budget_duration: _,
+        budget_extras:
+            BudgetExtras {
+                model_max_budget: _,
+                model_rpm_limit,
+                model_tpm_limit,
+                allowed_models: _,
+                rollover_max_budget: _,
+                temp_budget_increase: _,
+                temp_budget_expiry: _,
+            },
     } = membership;
-    unserved_budget_extras(budget_extras).or_else(|| {
-        carried![
-            rollover_credit,
-            max_budget,
-            soft_budget,
-            rpm_limit,
-            tpm_limit,
-            tpd_limit,
-            max_parallel_requests,
-            budget_duration
-        ]
-    })
+    carried![
+        model_rpm_limit,
+        model_tpm_limit,
+        soft_budget,
+        rpm_limit,
+        tpm_limit,
+        tpd_limit,
+        max_parallel_requests
+    ]
 }
 
 /// The organization's record, or the first field it or its budget row holds that no record field
@@ -658,7 +648,27 @@ fn budget_row(entry: &BudgetEntry, spend: f64) -> Result<BudgetRow, &'static str
     })
 }
 
-pub(super) fn unserved_budget_extras(extras: &BudgetExtras) -> Option<&'static str> {
+pub(super) fn unserved_budget_extras(
+    extras: &BudgetExtras,
+    serves_model_budget: bool,
+) -> Option<&'static str> {
+    unserved_budget_extras_for(extras, serves_model_budget, false, true)
+}
+
+pub(super) fn unserved_affiliation_budget_extras(
+    extras: &BudgetExtras,
+    serves_model_budget: bool,
+    serves_model_rates: bool,
+) -> Option<&'static str> {
+    unserved_budget_extras_for(extras, serves_model_budget, serves_model_rates, false)
+}
+
+fn unserved_budget_extras_for(
+    extras: &BudgetExtras,
+    serves_model_budget: bool,
+    serves_model_rates: bool,
+    checks_lifetime_extras: bool,
+) -> Option<&'static str> {
     let BudgetExtras {
         model_max_budget,
         model_rpm_limit,
@@ -668,16 +678,22 @@ pub(super) fn unserved_budget_extras(extras: &BudgetExtras) -> Option<&'static s
         temp_budget_increase,
         temp_budget_expiry,
     } = extras;
-    let temp_budget_expiry = &temp_budget_expiry.is_some();
+    let model_max_budget = &(!serves_model_budget && !model_max_budget.is_empty());
+    let model_tpm_limit = &(!serves_model_rates && !model_tpm_limit.is_empty());
+    let model_rpm_limit = &(!serves_model_rates && !model_rpm_limit.is_empty());
+    let rollover_max_budget = &rollover_max_budget.filter(|_| checks_lifetime_extras);
     carried![
         rollover_max_budget,
         model_max_budget,
         model_tpm_limit,
-        model_rpm_limit,
-        allowed_models,
-        temp_budget_increase,
-        temp_budget_expiry,
+        model_rpm_limit
     ]
+    .or_else(|| {
+        let temp_budget_expiry = &temp_budget_expiry.is_some();
+        checks_lifetime_extras
+            .then(|| carried![allowed_models, temp_budget_increase, temp_budget_expiry])
+            .flatten()
+    })
 }
 
 /// The first column of `org` that holds something nothing in the Rust app reads yet, which
@@ -685,15 +701,12 @@ pub(super) fn unserved_budget_extras(extras: &BudgetExtras) -> Option<&'static s
 pub(crate) fn unserved_org(org: &OrgRecord) -> Option<&'static str> {
     let OrgRecord {
         object_permission,
-        metadata,
+        metadata: _,
         model_spend: _,
         organization_id: _,
         organization_alias: _,
         models,
-        budget: Budget {
-            max: max_budget,
-            spend: _,
-        },
+        budget: _,
         soft_budget,
         limits: MinuteLimits {
             rpm: rpm_limit,
@@ -705,13 +718,11 @@ pub(crate) fn unserved_org(org: &OrgRecord) -> Option<&'static str> {
         budget_extras,
     } = org;
     let object_permission = &object_permission.is_some();
-    let metadata = &metadata.is_some();
-    carried![object_permission, metadata]
-        .or_else(|| unserved_budget_extras(budget_extras))
+    carried![object_permission]
+        .or_else(|| unserved_affiliation_budget_extras(budget_extras, false, false))
         .or_else(|| {
             carried![
                 models,
-                max_budget,
                 soft_budget,
                 rpm_limit,
                 tpm_limit,
@@ -803,10 +814,7 @@ pub(crate) fn unserved_project(project: &ProjectRecord) -> Option<&'static str> 
             rpm: rpm_limit,
             tpm: tpm_limit,
         },
-        budget: Budget {
-            max: max_budget,
-            spend: _,
-        },
+        budget: _,
         soft_budget,
         tpd_limit,
         max_parallel_requests,
@@ -814,15 +822,29 @@ pub(crate) fn unserved_project(project: &ProjectRecord) -> Option<&'static str> 
         budget_extras,
     } = project;
     let object_permission = &object_permission.is_some();
-    let metadata = &metadata.is_some();
+    let metadata = &metadata.as_ref().is_some_and(|metadata| {
+        let litellm_gateway_auth_core::record::ProjectMetadata {
+            guardrails,
+            policies,
+            model_rpm_limit: _,
+            model_tpm_limit: _,
+            model_itpm_limit,
+            model_otpm_limit,
+            model_config,
+        } = metadata.as_ref();
+        guardrails.is_some()
+            || policies.is_some()
+            || model_itpm_limit.is_some()
+            || model_otpm_limit.is_some()
+            || model_config.is_some()
+    });
     carried![object_permission, metadata]
-        .or_else(|| unserved_budget_extras(budget_extras))
+        .or_else(|| unserved_affiliation_budget_extras(budget_extras, false, false))
         .or_else(|| {
             carried![
                 team_id,
                 models,
                 blocked,
-                max_budget,
                 soft_budget,
                 rpm_limit,
                 tpm_limit,
@@ -872,7 +894,7 @@ mod tests {
     fn budget_extras_are_read_and_named_unserved(#[case] input: &str, #[case] field: Option<&str>) {
         let entry = BudgetEntry::from_value(&json::loads(input).unwrap()).unwrap();
         let row = budget_row(&entry, 3.0).unwrap();
-        assert_eq!(unserved_budget_extras(&row.budget_extras), field);
+        assert_eq!(unserved_budget_extras(&row.budget_extras, false), field);
         assert_eq!(row.budget.spend, 3.0);
     }
 
@@ -918,12 +940,12 @@ mod tests {
     #[rstest]
     #[case::budget_limits(
         r#"{"budget_limits": [{"budget_duration": "30d", "max_budget": 5.0}]}"#,
-        "budget_limits"
+        None
     )]
-    #[case::model_max_budget(r#"{"model_max_budget": {"claude": 1.0}}"#, "model_max_budget")]
-    fn a_users_budget_policies_are_copied_and_named_unserved(
+    #[case::model_max_budget(r#"{"model_max_budget": {"claude": 1.0}}"#, None)]
+    fn a_users_budget_policies_are_copied_and_served(
         #[case] held: &str,
-        #[case] field: &str,
+        #[case] field: Option<&str>,
     ) {
         let entry = held.replacen(
             '{',
@@ -932,7 +954,7 @@ mod tests {
         );
         let owner = user(&cached_user(&entry)).unwrap().row;
         assert_eq!(owner.model_spend["claude"], 0.5);
-        assert_eq!(unserved_user(&owner), Some(field));
+        assert_eq!(unserved_user(&owner), field);
     }
 
     #[rstest]
@@ -1152,7 +1174,7 @@ mod tests {
         });
         assert_eq!(read, expected);
         if let Ok(row) = &row {
-            assert_eq!(unserved_org(row), expected.unwrap().map(|_| "metadata"));
+            assert_eq!(unserved_org(row), None);
         }
     }
 

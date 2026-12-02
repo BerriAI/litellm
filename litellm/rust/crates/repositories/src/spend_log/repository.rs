@@ -10,18 +10,20 @@
 //! that a pre-ledger cost row already charged loses its delivery again, and only the logs whose
 //! delivery this commit accepted are written, all inside one transaction with its own deadline.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 
 use chrono::{DateTime, Utc};
 use litellm_db::Call;
-use litellm_db::{Error, Statements};
+use litellm_db::{Error, ErrorKind, Statements};
 use serde::Serialize;
 use serde_json::{Value, value::RawValue};
 use sqlx::{PgConnection, types::Json};
 
+use super::accounting::rollups::Rollups;
+use super::accounting::{self, AccountingCacheEntry, EntityCharges, Payload};
 use super::queries;
 use super::record::{SpendLogDelivery, SpendLogRecord, SpendLogWrite};
-use crate::{Database, Side};
+use crate::{Database, Side, database::Connections};
 
 const WINDOW_SPEND: Call = Call {
     call_type: "group_by",
@@ -29,11 +31,52 @@ const WINDOW_SPEND: Call = Call {
     operation: Some("group_by"),
 };
 
+const CURRENT_WINDOW_SPEND: Call = Call {
+    call_type: "find_unique",
+    table: Some("LiteLLM_BudgetWindowSpend"),
+    operation: Some("find_unique"),
+};
+
+const WRITE_MODEL_BUDGET_WINDOW: Call = Call {
+    call_type: "upsert",
+    table: Some("LiteLLM_BudgetWindowSpend"),
+    operation: Some("upsert"),
+};
+
 const INSERT_SPEND_LOGS: Call = Call {
     call_type: "insert_spend_logs",
     table: Some("LiteLLM_SpendLogs"),
     operation: None,
 };
+
+const APPLY_ACCOUNTING: Call = Call {
+    call_type: "apply_accounting_deliveries",
+    table: Some("LiteLLM_SpendLogDelivery"),
+    operation: None,
+};
+
+const RETRY_ACCOUNTING: Call = Call {
+    call_type: "retry_accounting_deliveries",
+    table: Some("LiteLLM_SpendLogDelivery"),
+    operation: None,
+};
+
+const CLEANUP_ACCOUNTING: Call = Call {
+    call_type: "cleanup_accounting_deliveries",
+    table: Some("LiteLLM_SpendLogDelivery"),
+    operation: None,
+};
+
+const ACCOUNTING_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Progress of one fresh or retry accounting batch.
+#[derive(Default)]
+pub struct AccountingBatch {
+    pub applied: usize,
+    pub parked: usize,
+    pub failed: usize,
+    pub cache_entries: Vec<AccountingCacheEntry>,
+}
 
 /// Whose spend a window sum adds up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,9 +87,77 @@ pub enum SpendLogOwner {
     User,
 }
 
+async fn apply_affiliation(
+    transaction: &mut impl Connections,
+    payloads: &[Payload],
+) -> Result<Vec<AccountingCacheEntry>, Error> {
+    let charges = EntityCharges::project(payloads);
+    let teams = charges.teams();
+    if !teams.is_empty() {
+        transaction
+            .with(Side::Writer, async |executor| {
+                queries::lock_teams(executor, &teams).await
+            })
+            .await?;
+    }
+    for (entity, charges) in charges.groups() {
+        let charges = json(&charges)?;
+        transaction
+            .with(Side::Writer, async |executor| {
+                queries::update_entities(executor, entity, &charges).await
+            })
+            .await?;
+    }
+    let rollups = Rollups::project(payloads)?;
+    for (table, rows) in rollups.daily() {
+        let rows = json(&rows.collect::<Vec<_>>())?;
+        transaction
+            .with(Side::Writer, async |executor| {
+                queries::apply_daily_spend(executor, table, &rows).await
+            })
+            .await?;
+    }
+    if let Some(rows) = rollups.models() {
+        let rows = json(&rows)?;
+        transaction
+            .with(Side::Writer, async |executor| {
+                queries::apply_model_usage(executor, &rows).await
+            })
+            .await?;
+    }
+    if let Some(rows) = rollups.guardrails() {
+        let rows = json(&rows)?;
+        transaction
+            .with(Side::Writer, async |executor| {
+                queries::apply_guardrail_usage(executor, &rows).await
+            })
+            .await?;
+    }
+    let windows = accounting::windows(payloads)?;
+    let mut seeds = Vec::with_capacity(windows.len());
+    for (key, charge) in &windows {
+        seeds.push(
+            transaction
+                .with(Side::Writer, async |executor| {
+                    queries::window_seed_base(executor, key, charge).await
+                })
+                .await?,
+        );
+    }
+    for ((key, charge), seed) in windows.iter().zip(seeds) {
+        transaction
+            .with(Side::Writer, async |executor| {
+                queries::apply_window(executor, key, charge, seed).await
+            })
+            .await?;
+    }
+    Ok(charges.cache_entries())
+}
+
 /// Reads `LiteLLM_SpendLogs`.
 ///
 /// Also writes request logs and their ledger deliveries on the writer.
+#[derive(Clone)]
 pub struct SpendLogRepository {
     database: Database,
 }
@@ -54,6 +165,128 @@ pub struct SpendLogRepository {
 impl SpendLogRepository {
     pub fn new(database: Database) -> Self {
         Self { database }
+    }
+
+    /// Removes one batch of expired applied deliveries, keeping settle-once batch identities.
+    pub async fn cleanup_accounting_deliveries(&self, days: i32, limit: i32) -> Result<u64, Error> {
+        self.database
+            .run(CLEANUP_ACCOUNTING, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                queries::cleanup_accounting_deliveries(
+                    session.executor(),
+                    days.max(1),
+                    limit.max(1),
+                )
+                .await
+            })
+            .await
+    }
+
+    /// Claims one batch, applies its projections and marks it applied in the same writer transaction.
+    pub async fn apply_accounting_batch(
+        &self,
+        limit: i32,
+        retry: bool,
+        lock_timeout_ms: u64,
+    ) -> Result<AccountingBatch, Error> {
+        let lock_timeout = format!("{}ms", lock_timeout_ms.max(1));
+        let claimed = Mutex::new(Vec::new());
+        let result = self
+            .database
+            .run(APPLY_ACCOUNTING, || async {
+                claimed.lock().expect("accounting claims lock").clear();
+                tokio::time::timeout(
+                    ACCOUNTING_TIMEOUT,
+                    self.database.transaction(async |transaction| {
+                        let rows = transaction
+                            .with(Side::Writer, async |executor| {
+                                queries::claim_deliveries(
+                                    executor,
+                                    if retry { 1 } else { limit.max(1) },
+                                    retry,
+                                )
+                                .await
+                            })
+                            .await?;
+                        let mut undecodable = Vec::new();
+                        let mut ids = Vec::new();
+                        let mut payloads = Vec::new();
+                        let mut attempts = Vec::new();
+                        for row in rows {
+                            match Payload::decode(row.accounting_payload) {
+                                Ok(payload) => {
+                                    ids.push(row.delivery_id.clone());
+                                    attempts.push(queries::DeliveryAttempt {
+                                        delivery_id: row.delivery_id,
+                                        attempts: row.attempts,
+                                    });
+                                    payloads.push(payload);
+                                }
+                                Err(_) => undecodable.push(row.delivery_id),
+                            }
+                        }
+                        if !undecodable.is_empty() {
+                            transaction
+                                .with(Side::Writer, async |executor| {
+                                    queries::park_undecodable(executor, &undecodable).await
+                                })
+                                .await?;
+                        }
+                        let cache_entries = if payloads.is_empty() {
+                            Vec::new()
+                        } else {
+                            *claimed.lock().expect("accounting claims lock") = attempts;
+                            transaction
+                                .with(Side::Writer, async |executor| {
+                                    queries::set_accounting_lock_timeout(executor, &lock_timeout)
+                                        .await
+                                })
+                                .await?;
+                            let cache_entries = apply_affiliation(transaction, &payloads).await?;
+                            transaction
+                                .with(Side::Writer, async |executor| {
+                                    queries::mark_applied(executor, &ids).await
+                                })
+                                .await?;
+                            cache_entries
+                        };
+                        Ok(AccountingBatch {
+                            applied: ids.len(),
+                            parked: undecodable.len(),
+                            failed: 0,
+                            cache_entries,
+                        })
+                    }),
+                )
+                .await
+                .map_err(|_| Error::TransactionTimedOut)?
+            })
+            .await;
+        let claimed = claimed.into_inner().expect("accounting claims lock");
+        let error = match result {
+            Ok(batch) => return Ok(batch),
+            Err(error) if claimed.is_empty() => return Err(error),
+            Err(error) => error,
+        };
+        let park = claimed.len() == 1
+            && claimed[0].attempts >= 4
+            && (error.kind() == ErrorKind::DataRejected
+                || matches!(error, Error::Query(sqlx::Error::Encode(_))));
+        let error_name: &str = error.kind().into();
+        let attempts = json(&claimed)?;
+        let updated = self
+            .database
+            .run(RETRY_ACCOUNTING, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                queries::record_retry(session.executor(), &attempts, error_name, park).await
+            })
+            .await?;
+        Ok(AccountingBatch {
+            applied: 0,
+            parked: if park { updated } else { 0 },
+            failed: claimed.len(),
+            cache_entries: Vec::new(),
+        })
     }
 
     /// The total spend `owner_id` logged at or after `since`, zero when it logged none.
@@ -70,6 +303,116 @@ impl SpendLogRepository {
                 queries::window_spend(session.executor(), owner, owner_id, since).await
             })
             .await
+    }
+
+    pub async fn read_model_budget_window(
+        &self,
+        id: &str,
+        duration: &str,
+    ) -> Result<Option<(DateTime<Utc>, f64)>, Error> {
+        self.database
+            .run(CURRENT_WINDOW_SPEND, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                Ok(
+                    queries::read_model_budget_window(session.executor(), id, duration)
+                        .await?
+                        .map(|(start, spend)| (start.and_utc(), spend)),
+                )
+            })
+            .await
+    }
+
+    pub async fn open_model_budget_window(
+        &self,
+        id: &str,
+        duration: &str,
+        now: DateTime<Utc>,
+        replaces: Option<DateTime<Utc>>,
+    ) -> Result<(), Error> {
+        self.database
+            .run(WRITE_MODEL_BUDGET_WINDOW, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                queries::open_model_budget_window(
+                    session.executor(),
+                    id,
+                    duration,
+                    now.naive_utc(),
+                    replaces.map(|start| start.naive_utc()),
+                )
+                .await
+            })
+            .await
+    }
+
+    pub async fn charge_model_budget_window(
+        &self,
+        id: &str,
+        duration: &str,
+        start: DateTime<Utc>,
+        spend: f64,
+    ) -> Result<(), Error> {
+        self.database
+            .run(WRITE_MODEL_BUDGET_WINDOW, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                queries::apply_window(
+                    session.executor(),
+                    &accounting::WindowKey {
+                        entity_type: "model_max_budget",
+                        entity_id: id,
+                        duration,
+                        starts_at: start.naive_utc(),
+                    },
+                    &accounting::WindowCharge {
+                        spend,
+                        earliest_request: None,
+                    },
+                    0.0,
+                )
+                .await
+            })
+            .await
+    }
+
+    /// The Redis seed for a window. A current maintained row takes precedence over the log scan.
+    pub async fn window_seed(
+        &self,
+        owner: Option<SpendLogOwner>,
+        entity_type: &str,
+        owner_id: &str,
+        duration: Option<&str>,
+        since: DateTime<Utc>,
+    ) -> Result<Option<f64>, Error> {
+        if let Some(duration) = duration {
+            let maintained = self
+                .database
+                .run(CURRENT_WINDOW_SPEND, || async {
+                    let mut session = self.database.open_session(Side::Read).await?;
+                    queries::current_window_spend(
+                        session.executor(),
+                        entity_type,
+                        owner_id,
+                        duration,
+                        since.naive_utc(),
+                    )
+                    .await
+                })
+                .await;
+            match maintained {
+                Ok(Some(spend)) => return Ok(Some(spend)),
+                Ok(None) if owner.is_none() => return Ok(Some(0.0)),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "Could not read maintained budget window spend")
+                }
+            }
+        }
+        match owner {
+            Some(owner) => self
+                .find_window_spend(owner, owner_id, since)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Writes one statement's worth of requests as one reported operation: logs with no delivery
@@ -232,10 +575,13 @@ mod tests {
     use serde_json::{Map, Value, json};
     use sqlx::{PgExecutor, PgPool};
 
-    use super::{commit_ledger, first_write_per_delivery, json_text, queries, write_ledger};
+    use super::{
+        Payload, apply_affiliation, commit_ledger, first_write_per_delivery, json_text, queries,
+        write_ledger,
+    };
     use crate::{
         spend_log::record::{JsonText, SpendLogDelivery, SpendLogRecord, SpendLogWrite},
-        test_support::database_pool,
+        test_support::{OneTransaction, database_pool},
     };
 
     fn at(text: &str) -> NaiveDateTime {
@@ -244,6 +590,106 @@ mod tests {
 
     fn text(value: Value) -> JsonText {
         JsonText::new(value.to_string()).expect("JSON text")
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn applying_affiliation_spend_updates_members_and_preserves_window_history(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        #[expect(clippy::disallowed_methods, reason = "Fixture inserts are outside the compile-checked query set")]
+        sqlx::raw_sql(r#"
+            INSERT INTO "LiteLLM_UserTable" (user_id, spend) VALUES ('accounting-owner', 8);
+            INSERT INTO "LiteLLM_TeamTable" (team_id, members_with_roles)
+            VALUES ('accounting-team', '[{"user_id":"accounting-owner"}]');
+            INSERT INTO "LiteLLM_SpendLogs"
+                (request_id, call_type, team_id, spend, "startTime", "endTime", updated_at)
+            VALUES ('accounting-earlier', 'acompletion', 'accounting-team', 6, '2026-11-01 03:00', '2026-11-01 03:00', '2026-11-01'),
+                   ('accounting-current', 'acompletion', 'accounting-team', 2, '2026-11-01 04:00', '2026-11-01 04:00', '2026-11-01');
+        "#).execute(&mut *tx).await?;
+        let delivery = |cost, start: &str| {
+            Payload::decode(json!({
+                "spend": cost, "startTime": start,
+                "request_id": "accounting-request",
+                "call_type": "acompletion",
+                "api_key": "accounting-key",
+                "model": "accounting-model",
+                "model_group": "accounting-group",
+                "custom_llm_provider": "openai",
+                "user": "accounting-owner",
+                "team_id": "accounting-team",
+                "end_user": "accounting-end-user",
+                "agent_id": "accounting-agent",
+                "request_tags": ["task:classification", "accounting-tag"],
+                "status": "success",
+                "prompt_tokens": 8,
+                "metadata": {
+                    "accounting_entities": {"user": "accounting-owner", "team_id": "accounting-team", "organization_id": "accounting-org", "customer_org_id": "accounting-customer-org"},
+                    "guardrail_information": [{"guardrail_id": "accounting-guardrail", "guardrail_usage": {"calls": 2}}],
+                    "accounting_windows": [{
+                        "entity_type": "team", "entity_id": "accounting-team",
+                        "window_duration": "1d", "window_start": "2026-11-01T00:00:00Z",
+                    }],
+                },
+            }))
+        };
+
+        apply_affiliation(
+            &mut OneTransaction(&mut tx),
+            &[delivery(2.0, "2026-11-01T04:00:00Z")?],
+        )
+        .await?;
+        apply_affiliation(
+            &mut OneTransaction(&mut tx),
+            &[delivery(3.0, "2026-11-01T05:00:00Z")?],
+        )
+        .await?;
+
+        #[expect(clippy::disallowed_methods, reason = "Fixture assertions are outside the compile-checked query set")]
+        let spend = sqlx::query_as::<_, (f64, f64, f64, f64, f64)>(r#"
+            SELECT owner.spend, team.spend, member.spend, member.total_spend, budget_window.spend
+            FROM "LiteLLM_UserTable" AS owner
+            JOIN "LiteLLM_TeamMembership" AS member ON member.user_id = owner.user_id
+            JOIN "LiteLLM_TeamTable" AS team ON team.team_id = member.team_id
+            JOIN "LiteLLM_BudgetWindowSpend" AS budget_window ON budget_window.entity_id = team.team_id
+            WHERE owner.user_id = 'accounting-owner' AND team.team_id = 'accounting-team'
+        "#).fetch_one(&mut *tx).await?;
+        assert_eq!(spend, (13.0, 5.0, 5.0, 5.0, 11.0));
+        #[expect(clippy::disallowed_methods, reason = "Fixture assertions are outside the compile-checked query set")]
+        let daily = sqlx::query_as::<_, (f64, f64, f64, f64, f64, f64, f64)>(r#"
+            SELECT
+                (SELECT spend FROM "LiteLLM_DailyUserSpend" WHERE user_id = 'accounting-owner'),
+                (SELECT spend FROM "LiteLLM_DailyTeamSpend" WHERE team_id = 'accounting-team'),
+                (SELECT spend FROM "LiteLLM_DailyEndUserSpend" WHERE end_user_id = 'accounting-end-user'),
+                (SELECT spend FROM "LiteLLM_DailyAgentSpend" WHERE agent_id = 'accounting-agent'),
+                (SELECT spend FROM "LiteLLM_DailyOrganizationSpend" WHERE organization_id = 'accounting-org'),
+                (SELECT spend FROM "LiteLLM_DailyCustomerMemberSpend" WHERE customer_org_id = 'accounting-customer-org'),
+                (SELECT spend FROM "LiteLLM_DailyTagSpend" WHERE tag = 'accounting-tag')
+        "#).fetch_one(&mut *tx).await?;
+        assert_eq!(daily, (5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0));
+        #[expect(clippy::disallowed_methods, reason = "Fixture assertions are outside the compile-checked query set")]
+        let model = sqlx::query_as::<_, (f64, i64, i64)>(r#"
+            SELECT spend, prompt_tokens, successful_requests
+            FROM "LiteLLM_DailyModelUsage" WHERE model = 'accounting-model' AND task_type = 'classification'
+        "#).fetch_one(&mut *tx).await?;
+        assert_eq!(model, (5.0, 16, 2));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture assertions are outside the compile-checked query set"
+        )]
+        let guardrail = sqlx::query_as::<_, (i64, f64, i64)>(
+            r#"
+            SELECT units, cost, untracked_units FROM "LiteLLM_DailyGuardrailUsageUnits"
+            WHERE guardrail_id = 'accounting-guardrail' AND usage_unit = 'calls'
+        "#,
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        assert_eq!(guardrail, (4, 0.0, 4));
+        Ok(())
     }
 
     fn object(value: Value) -> Map<String, Value> {

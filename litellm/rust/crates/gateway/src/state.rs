@@ -239,11 +239,48 @@ impl AppState {
     /// the ones it replaced, for up to [`CALLBACK_DRAIN_DEADLINE`] in all, drains the spend logs still queued, writes the gateway request counts
     /// still in memory, then closes the database pools.
     pub async fn close(&self) {
+        self.close_with_accounting(None).await;
+    }
+
+    /// Standalone owns the applier. Python owns it when the gateway is running in front.
+    pub fn start_standalone_accounting(&self) -> Option<PeriodicJob> {
+        let logs = self.spend_logs.as_ref()?;
+        Some(crate::accounting::start(
+            logs.repository.clone(),
+            self.auth_store.as_ref()?.clone(),
+            &self.variables,
+            &*self.environment,
+        ))
+    }
+
+    /// Only the standalone entry point starts this scheduler.
+    pub(crate) fn start_standalone_budget_reset(
+        &self,
+        config: &Config,
+        rollover: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Option<PeriodicJob> {
+        let logs = self.spend_logs.as_ref()?;
+        crate::budget_reset::start(
+            config,
+            &*self.environment,
+            logs.budget_resets.clone(),
+            self.auth_store.clone()?,
+            logs.spend_counters().clone(),
+            self.redis.coordination.clone()?,
+            rollover,
+        )
+    }
+
+    /// Runs the applier's last pass after all locally queued deliveries are durable.
+    pub async fn close_with_accounting(&self, accounting: Option<PeriodicJob>) {
         self.flushes
             .close(tokio::time::Instant::now() + CALLBACK_DRAIN_DEADLINE)
             .await;
         if let Some(spend_logs) = &self.spend_logs {
             spend_logs.drain().await;
+        }
+        if let Some(accounting) = accounting {
+            accounting.close().await;
         }
         if let Some(flush) = &self.gateway_requests_flush {
             flush.close().await;

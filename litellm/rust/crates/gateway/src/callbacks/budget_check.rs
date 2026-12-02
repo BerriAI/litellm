@@ -13,27 +13,36 @@
 //! or `alerting` goes to Python, and a decision of either fails the call rather than letting it
 //! through unchecked.
 //!
-//! Only the budgets `budgets::counters` plans are checked. A `budget_limits` window, soft budget,
-//! tag, model access group, per-model budget, temporary increase, throttle, budget alert or the
+//! A soft budget, tag, model access group, per-model budget, throttle, budget alert or the
 //! proxy-wide budget is never checked here, since the key column, request or setting that asks
 //! for one sends the call to Python first.
 
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use axum::http::StatusCode;
 use futures_util::future::{BoxFuture, join_all};
 use litellm_callbacks::{
-    Abort, AbortError, Callback, CallbackError, Field, FieldSet, Hook, HookInput, HookOutput,
-    Manifest, Selection, Subscription, Verdict, typed,
+    Abort, AbortError, BudgetPlanCounter, Callback, CallbackError, Field, FieldSet, Hook,
+    HookInput, HookOutput, Manifest, Patch, Selection, Subscription, Verdict, typed,
 };
-use litellm_callbacks_budgets::{Check, Decision, PyNumber, SpendReader, decide};
+use litellm_callbacks_budgets::{
+    Admission, BudgetCounterSpend, BudgetPlan, BudgetReservation, Budgets, Check, CustomerWindow,
+    Decision, PlannedCounter, PyNumber, SpendReader, decide, post_call,
+};
 use litellm_gateway_auth::Authenticated;
-use litellm_gateway_auth_core::Credential;
-use litellm_gateway_inference::Refusal;
-use litellm_redis_store::spend_counters::SpendCounter;
+use litellm_gateway_auth_core::{Credential, Named, Team, record::BudgetWindow};
+use litellm_gateway_inference::{CallType, Refusal, record};
+use litellm_model_catalog::CostMap;
+use litellm_redis_store::{
+    Number,
+    spend_counters::{LostSeed, SpendCounter},
+};
+use litellm_router_core::Router;
+use parking_lot::Mutex;
 use serde_json::{Map, Value};
 
-use super::{Registered, budgets};
+use super::{Registered, budget_price, budgets, customer, hosted, windows};
 use crate::host::{FreeModels, RustRows};
 
 pub(crate) const NAME: &str = "budget_check";
@@ -47,6 +56,63 @@ pub struct BudgetCheck {
     manifest: Manifest,
     spend: SpendReader,
     free: Arc<FreeModels>,
+    reserve: Option<Arc<Reserve>>,
+}
+
+/// The live routing and spend services used by pre-call reservations.
+pub(super) struct Reserve {
+    pub(super) router: Router,
+    pub(super) prices: Arc<ArcSwap<CostMap>>,
+    pub(super) budgets: Arc<Budgets>,
+    pub(super) host: Arc<dyn hosted::HostCallHandler>,
+}
+
+/// Owns a hold until the spend log finalizes it or the request is dropped.
+struct Hold {
+    reservation: Option<BudgetReservation>,
+    budget: Arc<Reserve>,
+    disconnected: bool,
+}
+
+impl Hold {
+    async fn finish(mut self, actual: f64) -> Option<BudgetReservation> {
+        let budget = self.budget.clone();
+        let mut reservation = self.reservation.take()?;
+        hosted::run(budget.host.as_ref(), {
+            let budgets = budget.budgets.clone();
+            move |host| async move {
+                if let Err(error) =
+                    post_call::settle_cost(&budgets, &host, &mut reservation, &[], actual).await
+                {
+                    tracing::error!(%error, "Failed to settle request budget reservation");
+                    post_call::invalidate(budgets.store(), &reservation).await;
+                    reservation.finalized = Some(true);
+                }
+                reservation
+            }
+        })
+        .await
+        .ok()
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let Some(reservation) = self.reservation.take() else {
+            return;
+        };
+        let actual = if self.disconnected {
+            reservation.input_cost.unwrap_or_default()
+        } else {
+            0.0
+        };
+        let hold = Self {
+            reservation: Some(reservation),
+            budget: self.budget.clone(),
+            disconnected: false,
+        };
+        litellm_call_scope::spawn_in_call(hold.finish(actual));
+    }
 }
 
 /// What a budget is checked as. The variants are in the order Python checks them.
@@ -62,9 +128,12 @@ enum Entity {
         alias: Option<String>,
         name: Option<String>,
     },
+    KeyWindow(String, String),
     Project(String),
     Team(String),
+    TeamWindow(String, String),
     Organization(String),
+    UserWindow(String, String),
     User(String),
     /// `_check_team_member_budget`: the member's own budget or its team's default.
     Member {
@@ -92,6 +161,12 @@ impl Entity {
                 key_name: name,
                 throttle_pct: None,
             },
+            Self::KeyWindow(token, budget_duration) => Check::KeyWindow {
+                spend,
+                max_budget,
+                budget_duration,
+                token: Some(token),
+            },
             Self::Project(project_id) => Check::ProjectMax {
                 spend,
                 max_budget,
@@ -100,6 +175,12 @@ impl Entity {
             Self::Team(team_id) => Check::TeamMax {
                 spend,
                 max_budget,
+                team_id: Some(team_id),
+            },
+            Self::TeamWindow(team_id, budget_duration) => Check::TeamWindow {
+                spend,
+                max_budget,
+                budget_duration,
                 team_id: Some(team_id),
             },
             Self::Organization(org_id) => Check::Organization {
@@ -111,6 +192,12 @@ impl Entity {
                 spend,
                 max_budget,
                 user_id: Some(user_id),
+            },
+            Self::UserWindow(user_id, budget_duration) => Check::UserWindow {
+                spend,
+                max_budget,
+                budget_duration,
+                user_id,
             },
             Self::Member { user_id, team_id } => Check::TeamMember {
                 spend,
@@ -129,15 +216,82 @@ impl Entity {
 
 /// One budget the caller holds: the counter its spend is read from, and what it is checked as.
 struct Held {
+    planned: PlannedCounter,
     counter: SpendCounter,
     fallback_spend: f64,
     max_budget: f64,
     entities: Vec<Entity>,
+    window: Option<Window>,
+}
+
+struct Window {
+    start: String,
+    reset_at: Option<String>,
+    customer: Option<CustomerWindow>,
+}
+
+fn held_window(
+    entity: windows::Entity,
+    id: &str,
+    window: &BudgetWindow,
+    now: jiff::Timestamp,
+) -> Option<Held> {
+    let start = windows::start(window, now)?.to_string();
+    let duration = &window.budget_duration;
+    let counter = entity.counter(id, duration);
+    let (check, entity_type) = match entity {
+        windows::Entity::Team => (Entity::TeamWindow(id.to_owned(), duration.clone()), "Team"),
+        windows::Entity::User => (Entity::UserWindow(id.to_owned(), duration.clone()), "User"),
+        windows::Entity::Key => (Entity::KeyWindow(id.to_owned(), duration.clone()), "Key"),
+    };
+    Some(Held {
+        planned: PlannedCounter {
+            counter_key: counter.key(),
+            max_budget: window.max_budget,
+            fallback_spend: 0.0,
+            entity_type: entity_type.to_owned(),
+            entity_id: format!("{id}:{duration}"),
+            spend_log_entity_id: Some(id.to_owned()),
+        },
+        counter,
+        fallback_spend: 0.0,
+        max_budget: window.max_budget,
+        entities: vec![check],
+        window: Some(Window {
+            start,
+            reset_at: window.reset_at.map(|reset| reset.to_string()),
+            customer: None,
+        }),
+    })
 }
 
 /// The budgets one request's caller is checked against.
 pub struct Budgeted {
     held: Vec<Held>,
+    customers: Vec<Held>,
+    reservation: Arc<Mutex<Option<Hold>>>,
+    team_id: Option<String>,
+}
+
+impl Budgeted {
+    pub(super) fn response_headers(&self) {
+        if let Some(hold) = self.reservation.lock().as_mut() {
+            hold.disconnected = true;
+        }
+    }
+
+    pub(super) async fn finish(&self, finalized: bool, actual: f64) {
+        let hold = self.reservation.lock().take();
+        if let Some(mut hold) = hold {
+            if finalized {
+                hold.reservation = None;
+            } else if let Ok(Some(reservation)) =
+                litellm_call_scope::spawn_in_call(hold.finish(actual)).await
+            {
+                record::write(|entries| entries.budget_reservation = Some(reservation));
+            }
+        }
+    }
 }
 
 fn entities(identity: &Authenticated<RustRows>, counter: &SpendCounter) -> Vec<Entity> {
@@ -178,7 +332,14 @@ fn entities(identity: &Authenticated<RustRows>, counter: &SpendCounter) -> Vec<E
             }
         }
         SpendCounter::User(user_id) => vec![Entity::User(user_id)],
-        SpendCounter::EndUser(end_user_id) => vec![Entity::EndUser(end_user_id)],
+        SpendCounter::EndUser(end_user_id)
+            if identity
+                .end_user
+                .as_ref()
+                .is_some_and(|end_user| end_user.found) =>
+        {
+            vec![Entity::EndUser(end_user_id)]
+        }
         SpendCounter::Org(org_id) => vec![Entity::Organization(org_id)],
         SpendCounter::Project(project_id) => vec![Entity::Project(project_id)],
         _ => Vec::new(),
@@ -186,7 +347,8 @@ fn entities(identity: &Authenticated<RustRows>, counter: &SpendCounter) -> Vec<E
 }
 
 fn held_budgets(identity: &Authenticated<RustRows>) -> Budgeted {
-    let held = budgets::counters(identity, budgets::Settings::default())
+    let now = jiff::Timestamp::now();
+    let mut held: Vec<_> = budgets::counters(identity, budgets::Settings::default(), now)
         .into_iter()
         .filter_map(|planned| {
             let counter = SpendCounter::parse(&planned.counter_key).ok()?;
@@ -195,14 +357,98 @@ fn held_budgets(identity: &Authenticated<RustRows>) -> Budgeted {
                 counter,
                 fallback_spend: planned.fallback_spend,
                 max_budget: planned.max_budget,
+                planned,
+                window: None,
             })
         })
         .collect();
-    Budgeted { held }
+    if let (Credential::Key { key, .. }, Some(hash)) = (&identity.credential, identity.hash()) {
+        held.extend(
+            key.budget_windows()
+                .iter()
+                .filter_map(|window| held_window(windows::Entity::Key, hash.as_str(), window, now)),
+        );
+    }
+    let holder = &identity.affiliation.holder;
+    if let Some(Team::Row(team)) = holder.team() {
+        held.extend(
+            team.budget_limits.iter().filter_map(|window| {
+                held_window(windows::Entity::Team, &team.team_id, window, now)
+            }),
+        );
+    }
+    if holder.team().is_none()
+        && let Some(user) = holder.user().and_then(Named::as_stored)
+    {
+        held.extend(user.record.budget_limits.iter().filter_map(|window| {
+            held_window(windows::Entity::User, &user.record.user_id, window, now)
+        }));
+    }
+    let customers = identity
+        .customer_hierarchy
+        .as_deref()
+        .into_iter()
+        .flat_map(customer::scopes)
+        .flat_map(|(kind, scope)| {
+            let lifetime = scope.max_budget.map(|max_budget| {
+                let counter =
+                    SpendCounter::customer_lifetime(kind.clone(), &scope.id, scope.budget_reset_at);
+                Held {
+                    planned: PlannedCounter {
+                        counter_key: counter.key(),
+                        entity_type: kind.to_string(),
+                        entity_id: scope.id.clone(),
+                        spend_log_entity_id: Some(scope.id.clone()),
+                        fallback_spend: scope.spend,
+                        max_budget,
+                    },
+                    counter,
+                    fallback_spend: scope.spend,
+                    max_budget,
+                    entities: Vec::new(),
+                    window: None,
+                }
+            });
+            lifetime
+                .into_iter()
+                .chain(scope.budget_limits.iter().filter_map(move |budget| {
+                    let window = customer::window(kind.clone(), scope, budget)?;
+                    Some(Held {
+                        planned: PlannedCounter {
+                            counter_key: window.counter_key.key(),
+                            entity_type: window.entity_type.clone(),
+                            entity_id: window.entity_id.clone(),
+                            spend_log_entity_id: Some(window.entity_id.clone()),
+                            fallback_spend: 0.0,
+                            max_budget: budget.max_budget,
+                        },
+                        counter: window.counter_key.clone(),
+                        fallback_spend: 0.0,
+                        max_budget: budget.max_budget,
+                        entities: Vec::new(),
+                        window: Some(Window {
+                            start: window.window_start.clone()?,
+                            reset_at: budget.reset_at.map(|reset| reset.to_string()),
+                            customer: Some(window),
+                        }),
+                    })
+                }))
+        })
+        .collect();
+    Budgeted {
+        held,
+        customers,
+        reservation: Default::default(),
+        team_id: identity
+            .affiliation
+            .holder
+            .team()
+            .map(|team| team.id().to_owned()),
+    }
 }
 
 /// Python's `BudgetExceededError` for an over-budget caller, as an abort.
-fn over_budget(fields: Map<String, Value>) -> Abort {
+pub(super) fn over_budget(fields: Map<String, Value>) -> Abort {
     let message = fields
         .get("message")
         .and_then(Value::as_str)
@@ -257,7 +503,8 @@ fn manifest() -> Manifest {
     Manifest {
         selection: Selection::with_name(NAME),
         subscriptions: vec![Subscription {
-            reads: FieldSet::of(&[Field::Model]),
+            reads: FieldSet::of(&[Field::Model, Field::RequestBody]),
+            writes: FieldSet::of(&[Field::BudgetReservation]),
             may_abort: true,
             ..Subscription::on(Hook::PreCall)
         }],
@@ -271,6 +518,20 @@ impl BudgetCheck {
             manifest: manifest(),
             spend,
             free,
+            reserve: None,
+        })
+    }
+
+    pub(super) fn with_reservation(
+        spend: SpendReader,
+        free: Arc<FreeModels>,
+        reserve: Reserve,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            manifest: manifest(),
+            spend,
+            free,
+            reserve: Some(Arc::new(reserve)),
         })
     }
 
@@ -278,32 +539,233 @@ impl BudgetCheck {
         Registered::for_caller(self.clone(), held_budgets)
     }
 
-    async fn pre_call(&self, model: Option<&str>, budgeted: &Budgeted) -> HookOutput {
-        if model.is_some_and(|model| self.free.is_free(model)) {
-            return Ok(None);
-        }
-        let spends = join_all(budgeted.held.iter().map(|held| {
-            self.spend
-                .current(&held.counter, held.fallback_spend, Some(held.max_budget))
+    async fn pre_call(
+        &self,
+        model: Option<&str>,
+        body: Option<&Map<String, Value>>,
+        budgeted: &Budgeted,
+    ) -> HookOutput {
+        let customer_spends = join_all(budgeted.customers.iter().map(|held| async {
+            match held
+                .window
+                .as_ref()
+                .and_then(|window| window.customer.as_ref())
+            {
+                Some(window) => self.spend.current_customer_window(window).await,
+                None => {
+                    self.spend
+                        .current_customer_lifetime(&held.counter, held.fallback_spend)
+                        .await
+                }
+            }
         }))
         .await;
-        let mut checks = budgeted
-            .held
-            .iter()
-            .zip(spends)
+        let customers = || budgeted.customers.iter().zip(&customer_spends);
+        if let Some((held, spend)) = customers()
+            .filter_map(|(held, spend)| {
+                spend
+                    .filter(|spend| *spend >= held.max_budget)
+                    .map(|spend| (held, spend))
+            })
+            .min_by_key(|(held, _)| held.window.is_some())
+        {
+            let message = format!(
+                "ExceededBudget: {}={} over budget. Spend={spend}, Budget={}.",
+                held.planned.entity_type, held.planned.entity_id, held.max_budget,
+            );
+            return Ok(Some(Verdict::Abort(over_budget(Map::from_iter([
+                ("message".to_owned(), Value::String(message)),
+                (
+                    "entity_type".to_owned(),
+                    Value::String(held.planned.entity_type.clone()),
+                ),
+                (
+                    "entity_id".to_owned(),
+                    Value::String(held.planned.entity_id.clone()),
+                ),
+            ])))));
+        }
+        if customer_spends.iter().any(Option::is_none) {
+            return Ok(Some(Verdict::Abort(Abort::new(
+                503,
+                "Customer budget spend could not be verified",
+            ))));
+        }
+        let free = model.is_some_and(|model| self.free.is_free(model));
+        if free && budgeted.customers.is_empty() {
+            return Ok(None);
+        }
+        let ordinary = budgeted.held.iter().filter(|_| !free);
+        let spends = join_all(ordinary.clone().map(|held| async {
+            match &held.window {
+                Some(window) => {
+                    self.spend
+                        .current_window(&held.counter, &window.start)
+                        .await
+                }
+                None => Some(
+                    self.spend
+                        .current(&held.counter, held.fallback_spend, Some(held.max_budget))
+                        .await,
+                ),
+            }
+        }))
+        .await
+        .into_iter()
+        .collect::<Option<Vec<_>>>();
+        let Some(spends) = spends else {
+            return Ok(Some(Verdict::Abort(Abort::new(
+                503,
+                "Budget window spend could not be verified",
+            ))));
+        };
+        let mut checks = ordinary
+            .clone()
+            .zip(spends.iter().copied())
             .flat_map(|(held, spend)| {
                 held.entities
                     .iter()
                     .map(move |entity| (entity, spend, held.max_budget))
             })
             .collect::<Vec<_>>();
-        checks.sort_by_key(|&(entity, ..)| entity);
-        checks
-            .into_iter()
-            .find_map(|(entity, spend, max_budget)| {
-                verdict(decide(&entity.check(spend, max_budget)))
+        checks.sort_by(|(left, ..), (right, ..)| {
+            if std::mem::discriminant(*left) == std::mem::discriminant(*right) {
+                std::cmp::Ordering::Equal
+            } else {
+                left.cmp(right)
+            }
+        });
+        if let Some(outcome) = checks.into_iter().find_map(|(entity, spend, max_budget)| {
+            verdict(decide(&entity.check(spend, max_budget)))
+        }) {
+            return outcome;
+        }
+        let Some((reserve, body)) = self.reserve.as_ref().zip(body) else {
+            return Ok(None);
+        };
+        if (budgeted.held.is_empty() && budgeted.customers.is_empty())
+            || record::read(|entries| entries.call_type) != Some(Some(CallType::AnthropicMessages))
+        {
+            return Ok(None);
+        }
+        let Some((bound, input_tokens)) = budget_price::estimate(
+            &reserve.router,
+            &reserve.prices.load_full(),
+            body,
+            budgeted.team_id.as_deref(),
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        let Some(max) = bound.max.filter(|max| max.is_finite() && *max > 0.0) else {
+            return Ok(None);
+        };
+        let pairs = customers()
+            .filter(|(held, _)| held.window.is_some())
+            .filter_map(|(held, spend)| Some((held, (*spend)?)))
+            .chain(ordinary.zip(spends))
+            .filter(|(held, _)| {
+                held.max_budget > 0.0
+                    && (held.window.is_some()
+                        || matches!(
+                            held.counter,
+                            SpendCounter::TeamMember { .. }
+                                | SpendCounter::User(_)
+                                | SpendCounter::EndUser(_)
+                                | SpendCounter::Org(_)
+                                | SpendCounter::Project(_)
+                        ))
             })
-            .unwrap_or(Ok(None))
+            .map(|(held, spend)| {
+                (
+                    held.counter.clone(),
+                    held.planned.clone(),
+                    spend,
+                    held.window
+                        .as_ref()
+                        .and_then(|window| window.reset_at.clone()),
+                )
+            })
+            .collect::<Vec<_>>();
+        if pairs.is_empty() {
+            return Ok(None);
+        }
+        let reserve = reserve.clone();
+        let held = budgeted.reservation.clone();
+        let admission = litellm_call_scope::spawn_in_call(async move {
+            for (counter, _, spend, _) in &pairs {
+                if *spend > 0.0 {
+                    let _ = reserve
+                        .budgets
+                        .store()
+                        .seed(counter, Number::Float(*spend), LostSeed::ReturnSeed)
+                        .await;
+                }
+            }
+            let observed = pairs
+                .iter()
+                .map(|(_, plan, spend, _)| BudgetCounterSpend {
+                    counter_key: Some(plan.counter_key.clone()),
+                    spend: Some(*spend),
+                })
+                .collect::<Vec<_>>();
+            let plan = BudgetPlan {
+                counters: Some(
+                    pairs
+                        .iter()
+                        .map(|(_, plan, _, _)| BudgetPlanCounter {
+                            counter_key: Some(plan.counter_key.clone()),
+                            max_budget: Some(plan.max_budget),
+                            fallback_spend: Some(plan.fallback_spend),
+                            entity_type: Some(plan.entity_type.clone()),
+                            entity_id: Some(plan.entity_id.clone()),
+                            spend_log_entity_id: plan.spend_log_entity_id.clone(),
+                        })
+                        .collect(),
+                ),
+                reservation_cost: Some(max),
+                input_cost: Some(bound.input_floor.unwrap_or_default()),
+                input_tokens,
+                status_code: Some(BUDGET_EXCEEDED_STATUS),
+                ..BudgetPlan::default()
+            };
+            let mut admission = reserve.budgets.admit(plan, &observed).await?;
+            if let Admission::Held { reservation } = &mut admission {
+                for entry in reservation.entries.iter_mut().flatten().flatten() {
+                    let Some((_, _, _, reset_at)) = pairs.iter().find(|(_, plan, _, _)| {
+                        entry.counter_key.as_deref() == Some(plan.counter_key.as_str())
+                    }) else {
+                        continue;
+                    };
+                    entry.window_reset_at.clone_from(reset_at);
+                }
+                *held.lock() = Some(Hold {
+                    budget: reserve,
+                    reservation: Some(reservation.clone()),
+                    disconnected: false,
+                });
+            }
+            Ok::<_, String>(admission)
+        })
+        .await
+        .map_err(|error| CallbackError::Failed(error.to_string()))?
+        .map_err(CallbackError::Failed)?;
+        match admission {
+            Admission::Skipped => Ok(None),
+            Admission::Held { reservation } => {
+                let value = serde_json::to_value(reservation)
+                    .map_err(|error| CallbackError::Failed(error.to_string()))?;
+                Ok(Some(Verdict::Patch(
+                    Patch::default().set(Field::BudgetReservation, value),
+                )))
+            }
+            Admission::Refused {
+                kind: BUDGET_EXCEEDED,
+                fields,
+            } => Ok(Some(Verdict::Abort(over_budget(fields)))),
+            Admission::Refused { kind, .. } => Err(CallbackError::Failed(kind.to_owned())),
+        }
     }
 }
 
@@ -323,7 +785,13 @@ impl Callback for BudgetCheck {
             match (input.hook, state) {
                 (Hook::PreCall, Some(budgeted)) => {
                     let model = input.fields.get::<typed::Model>()?;
-                    self.pre_call(model.as_deref(), budgeted).await
+                    let body = input.fields.get::<typed::RequestBody>()?;
+                    self.pre_call(
+                        model.as_deref(),
+                        body.as_ref().and_then(Value::as_object),
+                        budgeted,
+                    )
+                    .await
                 }
                 _ => Ok(None),
             }
@@ -359,6 +827,18 @@ mod tests {
     impl RowSpend for NoRow {
         fn find_spend<'a>(&'a self, _: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
             Box::pin(async { None })
+        }
+    }
+
+    struct WindowSpend(Option<f64>);
+
+    impl RowSpend for WindowSpend {
+        fn find_spend<'a>(&'a self, _: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
+            Box::pin(async { None })
+        }
+
+        fn window<'a>(&'a self, _: &'a SpendCounter, _: &'a str) -> BoxFuture<'a, Option<f64>> {
+            Box::pin(async { self.0 })
         }
     }
 
@@ -529,7 +1009,7 @@ mod tests {
     async fn checked(identity: &Authenticated<RustRows>) -> Option<(StatusCode, String, String)> {
         let check = check(&Arc::new(SpendCounters::new(None)), FreeModels::default());
         let verdict = check
-            .pre_call(Some("held-model"), &held_budgets(identity))
+            .pre_call(Some("held-model"), None, &held_budgets(identity))
             .await
             .unwrap();
         match verdict {
@@ -537,6 +1017,44 @@ mod tests {
             Some(Verdict::Abort(abort)) => Some(refused(&abort)),
             Some(other) => panic!("the check answered {other:?}"),
         }
+    }
+
+    #[rstest]
+    #[case::unreadable(None, Some(503))]
+    #[case::empty(Some(0.0), None)]
+    #[tokio::test]
+    async fn a_window_requires_a_successful_spend_read(
+        #[case] spend: Option<f64>,
+        #[case] status: Option<u16>,
+    ) {
+        let check = BudgetCheck::new(
+            SpendReader::new(
+                Arc::new(SpendCounters::new(None)),
+                Arc::new(WindowSpend(spend)),
+            ),
+            Arc::new(FreeModels::default()),
+        );
+        let now = jiff::Timestamp::now();
+        let window = BudgetWindow {
+            budget_duration: "1d".to_owned(),
+            max_budget: MAX,
+            reset_at: None,
+            window_start: Some(now),
+        };
+        let mut budgets = held_budgets(&caller(Holds::default()));
+        budgets
+            .held
+            .push(held_window(windows::Entity::Key, "key", &window, now).unwrap());
+        let verdict = check
+            .pre_call(Some("held-model"), None, &budgets)
+            .await
+            .unwrap();
+        let actual = match verdict {
+            Some(Verdict::Abort(abort)) => Some(abort.status),
+            None => None,
+            Some(other) => panic!("the check answered {other:?}"),
+        };
+        assert_eq!(actual, status);
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -736,5 +1254,145 @@ mod tests {
         let refusal = refused_by_the_stage(budget(MAX, MAX + 1.0), model).await;
 
         assert_eq!(refusal.is_some(), refused, "{refusal:?}");
+    }
+
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        Success,
+        Failure,
+        Disconnect,
+    }
+
+    #[rstest]
+    #[case::owner_success(false, Outcome::Success)]
+    #[case::member_success(true, Outcome::Success)]
+    #[case::owner_failure(false, Outcome::Failure)]
+    #[case::member_failure(true, Outcome::Failure)]
+    #[case::owner_disconnect(false, Outcome::Disconnect)]
+    #[case::member_disconnect(true, Outcome::Disconnect)]
+    #[tokio::test]
+    async fn a_request_holds_then_reconciles_its_shared_counter(
+        #[case] member: bool,
+        #[case] outcome: Outcome,
+    ) {
+        let store = Arc::new(SpendCounters::new(None));
+        let config = litellm_config::Config::from_value(
+            serde_yaml_ng::from_str(
+                "model_list:
+  - model_name: metered
+    litellm_params: {model: anthropic/claude-test}
+    model_info: {input_cost_per_token: 0.01, output_cost_per_token: 0.02}",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let check = BudgetCheck::with_reservation(
+            SpendReader::new(store.clone(), Arc::new(NoRow)),
+            Arc::new(FreeModels::default()),
+            Reserve {
+                router: crate::boot::router(&config).await.unwrap(),
+                prices: Arc::new(ArcSwap::from_pointee(CostMap::from_bundled())),
+                budgets: Arc::new(Budgets::new(store.clone())),
+                host: Arc::new(crate::host::RustSpendLogHost::new(None, None)),
+            },
+        );
+        let callbacks = Arc::new(Callbacks::new(vec![check.to_registered()]).unwrap());
+        let known_spend = 2.0;
+        let budget = budget(MAX, known_spend);
+        let (caller, counter) = if member {
+            (
+                caller(own_member(budget)),
+                SpendCounter::TeamMember {
+                    user_id: "u1".to_owned(),
+                    team_id: "t1".to_owned(),
+                },
+            )
+        } else {
+            (caller(user(budget)), SpendCounter::User("u1".to_owned()))
+        };
+        let read = || async {
+            store
+                .read(&counter)
+                .await
+                .unwrap()
+                .value()
+                .unwrap()
+                .as_f64()
+        };
+        let actual = record::scope(CallRecord::new(), async {
+            record::write(|entries| entries.call_type = Some(CallType::AnthropicMessages));
+            let call = callbacks.begin(&caller);
+            let body = json!({
+                "model": "metered",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hello there"}],
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            call.pre_call(body.clone()).await.unwrap();
+            let hold = record::read(|entries| entries.budget_reservation.clone())
+                .flatten()
+                .expect("the call reserved before dispatch");
+            let input_tokens = crate::prompt_estimate::Countable::of(
+                &litellm_gateway_inference::routing::Prompt::Messages(&body),
+            )
+            .and_then(|prompt| prompt.tokens())
+            .unwrap();
+            let input_cost = input_tokens as f64 * 0.01;
+            assert!((read().await - (known_spend + input_cost + 16.0 * 0.02)).abs() < 1e-9);
+
+            let actual = match outcome {
+                Outcome::Success => {
+                    let deployment = litellm_gateway_inference::record::test_deployment("metered");
+                    let amount = serde_json::Number::from_f64(0.25).unwrap();
+                    record::write(|entries| {
+                        let mut attempt = litellm_gateway_inference::record::AttemptRecord::on(
+                            deployment.clone(),
+                        );
+                        attempt.cost = Some(litellm_host::interceptors::Cost::Reported {
+                            amount: amount.clone(),
+                        });
+                        entries.attempt = Some(attempt);
+                        entries.serve(litellm_gateway_inference::ServedCall {
+                            model_group: "metered".to_owned(),
+                            deployment,
+                            response_id: None,
+                            charge: litellm_gateway_inference::Charge {
+                                cost: Some(litellm_host::interceptors::Cost::Reported { amount }),
+                                ..Default::default()
+                            },
+                            first_event: None,
+                        });
+                    });
+                    call.post_call_success().await.unwrap();
+                    call.log_success().await;
+                    0.25
+                }
+                Outcome::Failure => {
+                    call.log_failure().await;
+                    0.0
+                }
+                Outcome::Disconnect => {
+                    call.response_headers().await;
+                    drop(call);
+                    input_cost
+                }
+            };
+            assert!((hold.input_cost.unwrap() - input_cost).abs() < 1e-9);
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while (read().await - (known_spend + actual)).abs() >= 1e-9 {
+                    if !matches!(outcome, Outcome::Disconnect) {
+                        panic!("the terminal hook did not reconcile the hold");
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("disconnect settled the input cost");
+            actual
+        })
+        .await;
+        assert!((read().await - (known_spend + actual)).abs() < 1e-9);
     }
 }

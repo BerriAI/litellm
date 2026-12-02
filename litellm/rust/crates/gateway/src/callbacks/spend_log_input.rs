@@ -9,12 +9,18 @@
 use std::time::SystemTime;
 
 use jiff::{Timestamp, tz::TimeZone};
+use litellm_callbacks::BudgetReservation;
+use litellm_callbacks_budgets::CustomerScopeSpend;
 use litellm_gateway_inference::{
     CallType, ServedCall,
     record::{Charged, unix},
 };
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
+use litellm_redis_store::spend_counters::SpendCounter;
+use litellm_spend_log_row::AccountingWindow;
 use serde::Serialize;
+
+use super::customer;
 
 /// `cache_key` of a request the proxy's cache did not see.
 const CACHE_OFF: &str = "Cache OFF";
@@ -32,10 +38,6 @@ const CACHE_OFF: &str = "Cache OFF";
 ///   no prompt is stored, the row is written, and nothing is charged to a proxy budget. `BACKGROUND_INTERACTION_COST_POLLING_ENABLED` is a variable `Environment` does not
 ///   read, so admit cannot see it, but it only reaches background Responses jobs, which this
 ///   route never serves.
-/// - `end_user_max_budget` and `window_resets`: none. `host/auth` and `admit` send to Python any
-///   key with a team, owner, budget or access group, any JWT whose user, team or membership holds
-///   a budget, and any end user whose row holds a budget, so no served caller has a budget window
-///   or an end user that holds a budget.
 /// - `batch_accounting`: false. `/v1/messages` is the only route served, and it runs no batch.
 /// - `response` and `kwargs_response_cost`: none. The gateway builds no logging payload yet, and
 ///   the cost comes from `Field::Cost`, which the served attempt's settled cost fills.
@@ -47,6 +49,8 @@ enum SpendLogInput<'a> {
         call_type: &'static str,
         stream: bool,
         stream_complete: bool,
+        end_user_max_budget: Option<f64>,
+        window_resets: Vec<Option<&'a str>>,
         row: RowRequest<'a>,
     },
 }
@@ -68,6 +72,10 @@ struct Identity<'a> {
 #[derive(Serialize)]
 struct RowRequest<'a> {
     row: Row<'a>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    customer_hierarchy: Vec<CustomerScopeSpend>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    customer_windows: Vec<AccountingWindow>,
 }
 
 /// A time of the call as the row builder reads a Python `datetime`: `raw` is `isoformat()` of
@@ -102,6 +110,7 @@ struct Metadata<'a> {
     user_api_key_hash: Option<&'a str>,
     user_api_key_alias: Option<&'a str>,
     user_api_key_user_id: Option<&'a str>,
+    user_api_key_user_email: Option<&'a str>,
     user_api_key_team_id: Option<&'a str>,
     user_api_key_team_alias: Option<&'a str>,
     user_api_key_org_id: Option<&'a str>,
@@ -109,6 +118,18 @@ struct Metadata<'a> {
     user_api_key_project_id: Option<&'a str>,
     user_api_key_project_alias: Option<&'a str>,
     user_api_key_end_user_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_api_key_customer_org_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_api_key_customer_org_alias: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_api_key_customer_team_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_api_key_customer_team_alias: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_api_key_customer_member_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_api_key_customer_member_alias: Option<&'a str>,
     user_api_key_request_route: &'static str,
     model_group: &'a str,
     model_info: ModelInfo<'a>,
@@ -173,6 +194,7 @@ pub(super) struct Served<'a> {
     pub(super) call_type: CallType,
     pub(super) route: &'static str,
     pub(super) charged: &'a Charged,
+    pub(super) reservation: Option<&'a BudgetReservation>,
     pub(super) call_id: Option<&'a str>,
     /// The request's `litellm_trace_id`, which a row that names no session is grouped under.
     pub(super) trace_id: &'a str,
@@ -190,6 +212,10 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
     let deployment = &served.call.deployment;
     let model = deployment.params.model.as_str();
     let charged = served.charged;
+    let hierarchy = charged.customer_hierarchy.as_deref();
+    let organization = hierarchy.map(|h| &h.organization);
+    let team = hierarchy.and_then(|h| h.team());
+    let member = hierarchy.and_then(|h| h.member.as_ref());
     let now = SystemTime::now();
     let row = Row {
         call_type: served.call_type.into(),
@@ -206,6 +232,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
             user_api_key_hash: charged.key_hash.as_deref(),
             user_api_key_alias: charged.key_alias.as_deref(),
             user_api_key_user_id: charged.user_id.as_deref(),
+            user_api_key_user_email: charged.user_email.as_deref(),
             user_api_key_team_id: charged.team.as_ref().map(|team| team.id.as_str()),
             user_api_key_team_alias: charged.team.as_ref().and_then(|team| team.alias.as_deref()),
             user_api_key_org_id: charged.org.as_ref().map(|org| org.id.as_str()),
@@ -216,6 +243,12 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
                 .as_ref()
                 .and_then(|project| project.alias.as_deref()),
             user_api_key_end_user_id: charged.end_user_id.as_deref(),
+            user_api_key_customer_org_id: organization.map(|scope| scope.id.as_str()),
+            user_api_key_customer_org_alias: organization.and_then(|scope| scope.alias.as_deref()),
+            user_api_key_customer_team_id: team.map(|scope| scope.id.as_str()),
+            user_api_key_customer_team_alias: team.and_then(|scope| scope.alias.as_deref()),
+            user_api_key_customer_member_id: member.map(|scope| scope.id.as_str()),
+            user_api_key_customer_member_alias: member.and_then(|scope| scope.alias.as_deref()),
             user_api_key_request_route: served.route,
             model_group: &served.call.model_group,
             model_info: ModelInfo { id: &deployment.id },
@@ -254,7 +287,49 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
         call_type: served.call_type.into(),
         stream: served.stream,
         stream_complete: served.stream,
-        row: RowRequest { row },
+        end_user_max_budget: charged.end_user_max_budget,
+        window_resets: served
+            .reservation
+            .and_then(|reservation| reservation.entries.as_ref())
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                entry
+                    .as_ref()
+                    .and_then(|entry| entry.window_reset_at.as_deref())
+            })
+            .collect(),
+        row: RowRequest {
+            row,
+            customer_hierarchy: hierarchy
+                .into_iter()
+                .flat_map(customer::scopes)
+                .map(|(kind, scope)| CustomerScopeSpend {
+                    counter_key: SpendCounter::customer_lifetime(
+                        kind,
+                        &scope.id,
+                        scope.budget_reset_at,
+                    ),
+                    spend: scope.spend,
+                })
+                .collect(),
+            customer_windows: hierarchy
+                .into_iter()
+                .flat_map(customer::scopes)
+                .flat_map(|(kind, scope)| {
+                    scope.budget_limits.iter().filter_map(move |budget| {
+                        let window = customer::window(kind.clone(), scope, budget)?;
+                        Some(AccountingWindow {
+                            entity_type: window.entity_type,
+                            entity_id: window.entity_id,
+                            window_start: window.window_start?,
+                            window_duration: window.window_duration?,
+                            reset_at: budget.reset_at.map(|reset| reset.to_string()),
+                        })
+                    })
+                })
+                .collect(),
+        },
     };
     serde_json::to_value(input).ok()
 }
@@ -347,6 +422,7 @@ mod tests {
             call_type: CallType::AnthropicMessages,
             route: "/v1/messages",
             charged,
+            reservation: None,
             call_id: Some("call-1"),
             trace_id: "trace-1",
             stream,

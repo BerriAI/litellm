@@ -33,10 +33,10 @@ use litellm_redis_store::{
     },
 };
 use litellm_repositories::{
-    BudgetRepository, CustomerHierarchyRepository, Database, EndUserRepository, Inserted,
-    JwtKeyMappingRepository, KeyRepository, NewUserDefaults, ObjectPermissionRepository,
-    OrganizationRepository, ProjectRepository, Side, SignIn, TeamMembershipRepository,
-    TeamRepository, UserRepository,
+    AccountingCacheEntry, BudgetRepository, CustomerHierarchyRepository, Database,
+    EndUserRepository, Inserted, JwtKeyMappingRepository, KeyRepository, NewUserDefaults,
+    ObjectPermissionRepository, OrganizationRepository, ProjectRepository, Side, SignIn,
+    TeamMembershipRepository, TeamRepository, UserRepository,
 };
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -90,6 +90,35 @@ pub enum EndUserRead {
 }
 
 impl AuthStore {
+    pub(crate) async fn invalidate_reset_entry(&self, entry: AuthObject) {
+        if let Err(error) = self.cache.delete(&[entry.key()]).await {
+            tracing::warn!(
+                error = %litellm_error::Report::new(&error),
+                "Committed budget reset entry could not be evicted from the auth cache"
+            );
+        }
+    }
+
+    pub(crate) async fn invalidate_accounting_entries(&self, entries: Vec<AccountingCacheEntry>) {
+        let keys: Vec<_> = entries
+            .into_iter()
+            .map(|entry| match entry {
+                AccountingCacheEntry::Project(id) => AuthObject::Project(id).key(),
+                AccountingCacheEntry::TeamMembership { team_id, user_id } => {
+                    AuthObject::TeamMembershipReservation { team_id, user_id }.key()
+                }
+            })
+            .collect();
+        if !keys.is_empty()
+            && let Err(error) = self.cache.delete(&keys).await
+        {
+            tracing::warn!(
+                error = %litellm_error::Report::new(&error),
+                "Committed accounting entries could not be evicted from the auth cache"
+            );
+        }
+    }
+
     /// The store over `database`, with a repository for each object it reads.
     pub fn new(cache: Arc<AuthCache>, database: Database) -> Self {
         let object_permissions = Arc::new(ObjectPermissionRepository::new(database.clone()));
@@ -313,9 +342,10 @@ impl AuthStore {
         if let Some(budget) = self.read(&object).await {
             return Ok(Some(budget));
         }
-        let read = self.budgets.team_member_default(budget_id);
-        let budget =
-            litellm_db::within(Some(self.lookup_deadline), async { Ok(read.await) }).await??;
+        let budget = litellm_db::within(Some(self.lookup_deadline), async {
+            Ok(Box::pin(self.budgets.team_member_default(budget_id)).await)
+        })
+        .await??;
         if let Some(budget) = &budget {
             self.write(&object, budget.clone(), None).await;
         }
@@ -567,13 +597,17 @@ impl AuthStore {
     /// An id the restricted ids leave out has no row or a row that restricts nothing, so a request
     /// that names such an end user costs no database read. A missing row is not cached, so a row
     /// created later is read on that end user's next request.
-    pub async fn find_end_user(&self, end_user_id: &str) -> EndUserRead {
+    pub async fn find_end_user(&self, end_user_id: &str, has_default: bool) -> EndUserRead {
         let object = AuthObject::EndUser(end_user_id.to_owned());
         if let Some(end_user) = self.read::<EndUserEntry>(&object).await {
             return EndUserRead::Row(Box::new(end_user));
         }
-        let restricted = self.restricted_ids().await;
-        if restricted.is_some_and(|ids| !ids.iter().any(|id| id == end_user_id)) {
+        if !has_default
+            && self
+                .restricted_ids()
+                .await
+                .is_some_and(|ids| !ids.iter().any(|id| id == end_user_id))
+        {
             return EndUserRead::NoRow;
         }
         let row = self.end_users.find_end_user(end_user_id);
@@ -585,6 +619,23 @@ impl AuthStore {
             Some(None) => EndUserRead::NoRow,
             None => EndUserRead::Unread,
         }
+    }
+
+    pub(super) async fn end_user_default(
+        &self,
+        budget_id: &str,
+    ) -> Result<Option<BudgetEntry>, Error> {
+        let object = AuthObject::DefaultEndUserBudget(budget_id.to_owned());
+        if let Some(budget) = self.read(&object).await {
+            return Ok(Some(budget));
+        }
+        let read = self.budgets.end_user_default(budget_id);
+        let budget =
+            litellm_db::within(Some(self.lookup_deadline), async { Ok(read.await) }).await??;
+        if let Some(budget) = &budget {
+            self.write(&object, budget.clone(), None).await;
+        }
+        Ok(budget)
     }
 
     /// `_load_end_user_restricted_registry`: the ids of the end users whose row restricts
@@ -858,7 +909,7 @@ mod tests {
     /// The spend of the row `store` reads for `end_user_id`, `None` when it reads no row, and
     /// an error when the database did not give it.
     async fn spend(store: &AuthStore, end_user_id: &str) -> Result<Option<f64>, ()> {
-        match store.find_end_user(end_user_id).await {
+        match store.find_end_user(end_user_id, false).await {
             EndUserRead::Row(end_user) => Ok(Some(end_user.spend)),
             EndUserRead::NoRow => Ok(None),
             EndUserRead::Unread => Err(()),

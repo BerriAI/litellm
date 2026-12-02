@@ -1,5 +1,7 @@
+mod accounting;
 mod admit;
 mod boot;
+mod budget_reset;
 mod callbacks;
 mod config_sync;
 mod cost_map;
@@ -50,6 +52,7 @@ pub type Gateway = litellm_gateway_inference::Gateway<host::RustHost>;
 
 use std::{path::Path, sync::Arc};
 
+use arc_swap::ArcSwap;
 use axum::Router;
 
 use litellm_config::{Config, Environment};
@@ -60,7 +63,7 @@ use litellm_http::{
     ClientVariant, HttpClientPool, HttpSettings, HttpSettingsLayer, Resolution,
     media::PublicDnsResolver,
 };
-use litellm_model_catalog::{BUNDLED_REGISTRY, Catalog};
+use litellm_model_catalog::{BUNDLED_REGISTRY, Catalog, CostMap};
 use litellm_redis_store::{Remote, active_teams::ActiveTeams, rate_limits::RateLimits};
 use litellm_router_core::registry::DeploymentFilter;
 use litellm_secrets::{OidcResolver, SecretManagerState, SecretResolver};
@@ -167,7 +170,26 @@ pub(crate) async fn inference_over(
         }));
         ModelCapacity::new(read, counters, active, router.clone())
     });
-    let budget_check = spend_log.map(|spend_log| spend_log.budget_check(free));
+    let cost_map = Arc::new(ArcSwap::from_pointee(CostMap::from_bundled()));
+    let model_budget = spend_log.map(|spend_log| {
+        callbacks::model_budget::ModelBudget::new(
+            spend_log.model_budgets.clone(),
+            redis
+                .coordination
+                .is_none()
+                .then(|| spend_log.repository.clone()),
+            router.clone(),
+            cost_map.clone(),
+            free.clone(),
+        )
+    });
+    let budget_check = spend_log.map(|spend_log| {
+        spend_log.budget_check(
+            free,
+            (!config.general_settings.disable_budget_reservation)
+                .then(|| (router.clone(), cost_map.clone())),
+        )
+    });
     let s3_log = callbacks::s3_log::build(config, resources, variables, flushes).await?;
     let configured = in_config_order(
         config,
@@ -190,9 +212,10 @@ pub(crate) async fn inference_over(
             .collect(),
     );
     let callbacks = Callbacks::new(
-        budget_check
+        model_budget
             .iter()
-            .map(BudgetCheck::to_registered)
+            .map(callbacks::model_budget::ModelBudget::registered)
+            .chain(budget_check.iter().map(BudgetCheck::to_registered))
             .chain(configured)
             .chain([key_limiter.to_registered()])
             .chain(spend_log.map(SpendLog::to_registered))
@@ -206,8 +229,9 @@ pub(crate) async fn inference_over(
         router,
         boot::configured(&config.litellm_settings, variables),
         routing,
-        host::RustHost::new(Arc::new(callbacks), Arc::new(windows)),
+        host::RustHost::new(Arc::new(callbacks), Arc::new(windows)).with_model_budget(model_budget),
     )?
+    .with_cost_map(cost_map)
     .with_body_check(litellm_gateway_inference::BodyCheck::new(
         &config.general_settings,
     ))

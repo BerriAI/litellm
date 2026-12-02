@@ -112,6 +112,8 @@ async fn standalone(
     let admit = Arc::new(Admit::new(&config, &state, stored));
     refresh_cost_map(environment, &state, &config)?;
     let in_flight = InFlight::new();
+    let listener = tokio::net::TcpListener::bind((settings.host.as_str(), settings.port)).await?;
+    let accounting = state.start_standalone_accounting();
     let live = Arc::new(Live::new(build_served(
         state,
         Some(admit),
@@ -119,9 +121,9 @@ async fn standalone(
         environment,
         &in_flight,
     )));
+    let budget_reset = live.start_standalone_budget_reset(&config);
     let poller = start_config_poller(source, &config, &live, environment, &in_flight);
     let app = alone(live.clone());
-    let listener = tokio::net::TcpListener::bind((settings.host.as_str(), settings.port)).await?;
 
     tracing::info!(address = %listener.local_addr()?, models = config.model_list.len(), log_level = %log_level, "gateway listening");
 
@@ -131,7 +133,10 @@ async fn standalone(
     )
     .with_graceful_shutdown(shutdown_signal())
     .await;
-    shut_down(poller, &live).await;
+    if let Some(budget_reset) = budget_reset {
+        budget_reset.stop().await;
+    }
+    shut_down(poller, &live, accounting).await;
     Ok(served?)
 }
 
@@ -288,7 +293,7 @@ async fn in_front_of_python(
         },
     )
     .await;
-    shut_down(poller, &live).await;
+    shut_down(poller, &live, None).await;
     Ok(ran?)
 }
 
@@ -326,11 +331,15 @@ fn start_config_poller(
 }
 
 /// Stops the poller before the database pools close, so no read is left on a closed pool.
-async fn shut_down(poller: Option<Poller>, live: &Live) {
+async fn shut_down(
+    poller: Option<Poller>,
+    live: &Live,
+    accounting: Option<litellm_gateway::PeriodicJob>,
+) {
     if let Some(poller) = poller {
         poller.stop().await;
     }
-    live.current().state.close().await;
+    live.current().state.close_with_accounting(accounting).await;
 }
 
 /// What both modes serve from `config`: the Rust app built from `state`, with `admit` deciding

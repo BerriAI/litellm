@@ -22,7 +22,10 @@ use serde_json::{Map, Value};
 use super::{Admit, Refused};
 use crate::host::RustRows;
 
-pub(super) use body::{end_user_id, fields as body_fields};
+pub(super) type BodyCheck = fn(&Admit, &Fields, &Authenticated<RustRows>) -> Option<Reason>;
+
+pub(super) use body::{end_user_id, fields as body_fields, references_provider_resource};
+pub(super) use head::customer_identity;
 pub(super) use model::model;
 
 /// Why one request goes to Python: the reason the client is told, and the setting or trait behind
@@ -61,3 +64,13 @@ pub(super) const SCRAPE: &[fn(&Admit, &Parts) -> Option<Reason>] =
 pub(super) const CALLER: &[CallerCheck] = &[caller::caller, |admit, _, authentication| {
     caller::budgets(admit, authentication)
 }];
+pub(super) const BODY: &[BodyCheck] = &[
+    |admit, fields, _| body::fields(admit, fields),
+    |admit, fields, caller| {
+        model::model(
+            admit,
+            fields,
+            caller.affiliation.holder.team().map(|team| team.id()),
+        )
+    },
+];

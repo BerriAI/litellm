@@ -17,6 +17,7 @@ mod access_group;
 mod agent_identity;
 mod audit_log;
 mod budget;
+mod budget_reset;
 mod config;
 mod credential;
 mod customer_hierarchy;
@@ -49,6 +50,9 @@ pub use access_group::{AccessGroup, AccessGroupRepository};
 pub use agent_identity::AgentIdentityRepository;
 pub use audit_log::{AuditLogRepository, NewAuditLog};
 pub use budget::{Budget, BudgetRepository};
+pub use budget_reset::{
+    BudgetResetRepository, BudgetWindows, LifetimeBudget, ResetEntity, WindowAdvance, WindowOwner,
+};
 pub use config::{ConfigParam, ConfigRepository};
 pub use credential::{Credential, CredentialRepository};
 pub use customer_hierarchy::{
@@ -69,7 +73,8 @@ pub use project::{Project, ProjectRepository};
 pub use proxy_model::{ProxyModel, ProxyModelRepository};
 pub use raw_json::RawJson;
 pub use spend_log::{
-    JsonText, SpendLogDelivery, SpendLogOwner, SpendLogRecord, SpendLogRepository, SpendLogWrite,
+    AccountingBatch, AccountingCacheEntry, JsonText, SpendLogDelivery, SpendLogOwner,
+    SpendLogRecord, SpendLogRepository, SpendLogWrite,
 };
 pub use stored_objects::{StoredObjects, StoredObjectsRepository};
 pub use tag::{Tag, TagRepository};

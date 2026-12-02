@@ -13,13 +13,16 @@
 
 use std::sync::Arc;
 
+use chrono::DateTime;
 use futures_util::future::{BoxFuture, join_all};
+use litellm_auth_store::{KeyDatabase, TeamDatabase, UserDatabase};
 use litellm_callbacks::{HostCall, HostFault, HostReply};
-use litellm_callbacks_budgets::RowSpend;
+use litellm_callbacks_budgets::{CustomerWindow, RowSpend};
 use litellm_callbacks_spend_log::host::{
     AccountingContext, AfterCharge, AfterWrite, BatchAccounting, EnrichKeyIdentity,
     FailedTrackingAlert, IncrementSearchFreeTier, LoggedCost,
 };
+use litellm_gateway_auth_core::{KeyHash, record::BudgetWindow};
 use litellm_python_compat::Value as CachedValue;
 use litellm_redis_store::{
     Number,
@@ -27,14 +30,17 @@ use litellm_redis_store::{
     spend_counters::SpendCounter,
 };
 use litellm_repositories::{
-    Database, EndUserRecord, EndUserRepository, KeyRepository, Organization,
-    OrganizationRepository, Project, ProjectRepository, Side, SignIn, Team, TeamMembership,
-    TeamMembershipRepository, TeamRepository, User, UserRepository,
+    Database, EndUserRecord, EndUserRepository, KeyRepository, ObjectPermissionRepository,
+    Organization, OrganizationRepository, Project, ProjectRepository, Side, SignIn, SpendLogOwner,
+    SpendLogRepository, Team, TeamMembership, TeamMembershipRepository, TeamRepository, User,
+    UserRepository,
 };
+use litellm_spend_log_row::AccountingWindow;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::callbacks::hosted::HostCallHandler;
+use super::auth::{budget_windows, key_budget_windows};
+use crate::callbacks::{hosted::HostCallHandler, windows};
 
 /// The counter step's host calls, which `litellm-callbacks-budgets` names but does not export.
 const BUDGET_WINDOWS: &str = "budget_windows";
@@ -53,9 +59,51 @@ struct KeyIdentity {
 /// A request that asks one answer of each of its entries.
 #[derive(Deserialize)]
 struct Entities {
-    entities: Vec<serde::de::IgnoredAny>,
+    entities: Vec<WindowEntity>,
 }
 
+#[derive(Deserialize)]
+struct WindowEntity {
+    entity_type: windows::Entity,
+    entity_id: String,
+}
+
+#[derive(Deserialize)]
+struct AccountingRequest {
+    token: Option<String>,
+    team_id: Option<String>,
+    user_id: Option<String>,
+    charges: bool,
+    built: Option<BuiltAccountingRow>,
+    #[serde(default)]
+    customer_windows: Vec<AccountingWindow>,
+}
+
+#[derive(Deserialize)]
+struct BuiltAccountingRow {
+    metadata: String,
+}
+
+#[derive(Default, Deserialize)]
+struct CustomerAttribution {
+    user_api_key_customer_org_id: Option<String>,
+    user_api_key_customer_team_id: Option<String>,
+    user_api_key_customer_member_id: Option<String>,
+}
+
+impl CustomerAttribution {
+    fn entities(self) -> Vec<(String, Option<String>)> {
+        [
+            ("customer_org_id", self.user_api_key_customer_org_id),
+            ("customer_team_id", self.user_api_key_customer_team_id),
+            ("customer_member_id", self.user_api_key_customer_member_id),
+        ]
+        .into_iter()
+        .filter(|(_, id)| id.is_some())
+        .map(|(key, id)| (key.to_owned(), id))
+        .collect()
+    }
+}
 #[derive(Deserialize)]
 struct Sources {
     sources: Vec<Vec<AuthObject>>,
@@ -64,8 +112,15 @@ struct Sources {
 #[derive(Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 enum StoredCounter {
-    Entity { counter_key: String },
-    Window {},
+    Entity {
+        counter_key: String,
+    },
+    Window {
+        entity_type: String,
+        entity_id: String,
+        window_duration: Option<String>,
+        window_start: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -99,26 +154,75 @@ fn parse_request<T: DeserializeOwned>(request: Value) -> Result<T, HostFault> {
 /// `end_user_from_db` read them: the key, team, user, team member, organization, project and end
 /// user rows. A budget window, a committed twin and every other counter have no row here.
 pub struct Rows {
-    keys: KeyRepository,
+    keys: Arc<KeyRepository>,
     teams: TeamRepository,
     users: UserRepository,
     members: TeamMembershipRepository,
     orgs: OrganizationRepository,
     projects: ProjectRepository,
     end_users: EndUserRepository,
+    spend_logs: SpendLogRepository,
+    key_auth: KeyDatabase,
+    team_auth: TeamDatabase,
+    user_auth: UserDatabase,
 }
 
 impl Rows {
     pub fn new(database: Database) -> Self {
+        let keys = Arc::new(KeyRepository::new(database.clone()));
         Self {
-            keys: KeyRepository::new(database.clone()),
+            keys: keys.clone(),
             teams: TeamRepository::new(database.clone()),
             users: UserRepository::new(database.clone()),
             members: TeamMembershipRepository::new(database.clone()),
             orgs: OrganizationRepository::new(database.clone()),
             projects: ProjectRepository::new(database.clone()),
-            end_users: EndUserRepository::new(database),
+            end_users: EndUserRepository::new(database.clone()),
+            key_auth: KeyDatabase::new(
+                keys,
+                Arc::new(ObjectPermissionRepository::new(database.clone())),
+            ),
+            team_auth: TeamDatabase::new(
+                Arc::new(TeamRepository::new(database.clone())),
+                Arc::new(ObjectPermissionRepository::new(database.clone())),
+            ),
+            user_auth: UserDatabase::new(Arc::new(UserRepository::new(database.clone()))),
+            spend_logs: SpendLogRepository::new(database),
         }
+    }
+
+    async fn windows(&self, entity: windows::Entity, id: &str) -> Vec<BudgetWindow> {
+        let entries = match entity {
+            windows::Entity::Key => {
+                return match self.key_auth.find_key(&KeyHash::new(id), Side::Read).await {
+                    Ok(key) => key
+                        .and_then(|key| key_budget_windows(&key).ok())
+                        .unwrap_or_default(),
+                    Err(error) => {
+                        tracing::warn!(%error, "Budget windows could not be read");
+                        Vec::new()
+                    }
+                };
+            }
+            windows::Entity::Team => self
+                .team_auth
+                .find_with_object_permission(id, Side::Read)
+                .await
+                .map(|team| team.and_then(|team| team.budget_limits)),
+            windows::Entity::User => self
+                .user_auth
+                .find_by_id(id, Side::Read)
+                .await
+                .map(|user| user.and_then(|user| user.budget_limits)),
+        };
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(%error, "Budget windows could not be read");
+                return Vec::new();
+            }
+        };
+        budget_windows(entries.as_deref()).unwrap_or_default()
     }
 
     /// The spend `counter`'s row holds, `None` without a row or when the read failed.
@@ -178,6 +282,59 @@ impl RowSpend for Rows {
     fn find_spend<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
         Box::pin(self.find_spend(counter))
     }
+
+    fn window<'a>(
+        &'a self,
+        counter: &'a SpendCounter,
+        start: &'a str,
+    ) -> BoxFuture<'a, Option<f64>> {
+        Box::pin(async move {
+            let (owner, entity, id, duration) = match counter {
+                SpendCounter::Key {
+                    token,
+                    window: Some(window),
+                } => (SpendLogOwner::Key, "key", token, window),
+                SpendCounter::Team {
+                    team_id,
+                    window: Some(window),
+                } => (SpendLogOwner::Team, "team", team_id, window),
+                SpendCounter::UserWindow { user_id, window } => {
+                    (SpendLogOwner::User, "user", user_id, window)
+                }
+                _ => return None,
+            };
+            self.spend_logs
+                .window_seed(
+                    Some(owner),
+                    entity,
+                    id,
+                    Some(duration),
+                    DateTime::parse_from_rfc3339(start).ok()?.to_utc(),
+                )
+                .await
+                .ok()
+                .flatten()
+        })
+    }
+
+    fn customer_window<'a>(&'a self, window: &'a CustomerWindow) -> BoxFuture<'a, Option<f64>> {
+        Box::pin(async move {
+            let start = DateTime::parse_from_rfc3339(window.window_start.as_deref()?)
+                .ok()?
+                .to_utc();
+            self.spend_logs
+                .window_seed(
+                    None,
+                    &window.entity_type,
+                    &window.entity_id,
+                    window.window_duration.as_deref(),
+                    start,
+                )
+                .await
+                .ok()
+                .flatten()
+        })
+    }
 }
 
 /// Answers the spend log callback's host calls from the gateway's database and auth cache, each
@@ -211,13 +368,45 @@ impl RustSpendLogHost {
     }
 
     async fn find_stored_spend(&self, counter: StoredCounter) -> Option<f64> {
-        let StoredCounter::Entity { counter_key } = counter else {
-            return None;
-        };
-        self.rows
-            .as_ref()?
-            .find_spend(&SpendCounter::parse(&counter_key).ok()?)
-            .await
+        let rows = self.rows.as_ref()?;
+        match counter {
+            StoredCounter::Entity { counter_key } => {
+                rows.find_spend(&SpendCounter::parse(&counter_key).ok()?)
+                    .await
+            }
+            StoredCounter::Window {
+                entity_type,
+                entity_id,
+                window_duration,
+                window_start,
+            } => {
+                let (entity_type, owner) = match entity_type.as_str() {
+                    "Key" => ("key", Some(SpendLogOwner::Key)),
+                    "Team" => ("team", Some(SpendLogOwner::Team)),
+                    "User" => ("user", Some(SpendLogOwner::User)),
+                    "customer_org"
+                    | "customer_team"
+                    | "customer_member"
+                    | "app"
+                    | "app_customer_org"
+                    | "app_customer_member"
+                    | "app_group"
+                    | "app_group_customer_org" => (entity_type.as_str(), None),
+                    _ => return None,
+                };
+                rows.spend_logs
+                    .window_seed(
+                        owner,
+                        entity_type,
+                        &entity_id,
+                        window_duration.as_deref(),
+                        DateTime::parse_from_rfc3339(&window_start).ok()?.to_utc(),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        }
     }
 
     async fn reply(&self, call: &'static str, request: Value) -> HostReply {
@@ -232,10 +421,92 @@ impl RustSpendLogHost {
                     "project_id": known.project_id,
                 }))
             }
-            AccountingContext::NAME => Ok(json!({})),
+            AccountingContext::NAME => {
+                let asked: AccountingRequest = parse_request(request)?;
+                let Some(rows) = self.rows.as_ref().filter(|_| asked.charges) else {
+                    return Ok(json!({}));
+                };
+                let now = jiff::Timestamp::now();
+                let customer_entities = asked
+                    .built
+                    .as_ref()
+                    .and_then(|row| serde_json::from_str::<CustomerAttribution>(&row.metadata).ok())
+                    .unwrap_or_default()
+                    .entities();
+                let customer_windows = asked
+                    .customer_windows
+                    .iter()
+                    .filter_map(|window| {
+                        let scope = window.entity_type.parse().ok()?;
+                        Some(CustomerWindow {
+                            counter_key: SpendCounter::customer_window(
+                                scope,
+                                &window.entity_id,
+                                &window.window_duration,
+                                window.window_start.parse().ok()?,
+                            ),
+                            entity_type: window.entity_type.clone(),
+                            entity_id: window.entity_id.clone(),
+                            window_duration: Some(window.window_duration.clone()),
+                            window_start: Some(window.window_start.clone()),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let accounting = join_all(
+                    [
+                        (windows::Entity::Key, asked.token),
+                        (windows::Entity::Team, asked.team_id),
+                        (windows::Entity::User, asked.user_id),
+                    ]
+                    .into_iter()
+                    .filter_map(|(entity, id)| Some((entity, id?)))
+                    .map(|(entity, entity_id)| async move {
+                        rows.windows(entity, &entity_id)
+                            .await
+                            .into_iter()
+                            .filter_map(|window| {
+                                window.reset_at?;
+                                Some(AccountingWindow {
+                                    entity_type: <&str>::from(entity).to_owned(),
+                                    entity_id: entity_id.clone(),
+                                    window_start: windows::start(&window, now)?.to_string(),
+                                    window_duration: window.budget_duration,
+                                    reset_at: None,
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .await
+                .into_iter()
+                .flatten()
+                .chain(asked.customer_windows)
+                .collect::<Vec<_>>();
+                Ok(
+                    json!({ "windows": accounting, "customer_entities": customer_entities, "customer_windows": customer_windows }),
+                )
+            }
             BUDGET_WINDOWS => {
-                let body: Entities = parse_request(request)?;
-                Ok(json!(vec![json!([]); body.entities.len()]))
+                let asked: Entities = parse_request(request)?;
+                let now = jiff::Timestamp::now();
+                let windows = join_all(asked.entities.into_iter().map(|entity| async move {
+                    let Some(rows) = &self.rows else {
+                        return Vec::new();
+                    };
+                    rows.windows(entity.entity_type, &entity.entity_id)
+                        .await
+                        .into_iter()
+                        .map(|window| {
+                            let start = windows::start(&window, now).map(|start| start.to_string());
+                            json!({
+                                "budget_duration": window.budget_duration,
+                                "window_start": start,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                }))
+                .await;
+                Ok(json!(windows))
             }
             STORED_SPEND => {
                 let body: StoredSpend = parse_request(request)?;
@@ -527,7 +798,13 @@ mod tests {
         let request = json!({"counters": counters
             .iter()
             .map(|counter_key| json!({"source": "entity", "counter_key": counter_key}))
-            .chain([json!({"source": "window"})])
+            .chain([json!({
+                "source": "window",
+                "entity_type": "customer_member",
+                "entity_id": "missing",
+                "window_duration": null,
+                "window_start": "2026-01-02T00:00:00Z",
+            })])
             .collect::<Vec<_>>()});
         let member = SpendCounter::parse("spend:team_member:user:team").unwrap();
 
@@ -540,6 +817,41 @@ mod tests {
                 json!([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, null, null, null, null]),
                 Some(4.5),
             )
+        );
+    }
+
+    #[rstest]
+    #[case::maintained("Team", "2026-01-02T00:00:00Z", 9.5)]
+    #[case::stale("Team", "2026-01-03T00:00:00Z", 3.5)]
+    #[case::missing_customer("customer_member", "2026-01-03T00:00:00Z", 0.0)]
+    #[tokio::test]
+    async fn a_window_reseeds_from_its_current_row_or_the_spend_logs(
+        #[case] entity_type: &str,
+        #[case] window_start: &str,
+        #[case] spend: f64,
+    ) {
+        let held = Held::holding(TOKEN, json!({})).await;
+        held.execute(r#"
+            INSERT INTO "LiteLLM_BudgetWindowSpend"
+                (entity_type, entity_id, window_duration, window_start, spend, updated_at)
+            VALUES ('team', 'team', '1d', '2026-01-02', 9.5, '2026-01-02');
+            INSERT INTO "LiteLLM_SpendLogs"
+                (request_id, call_type, api_key, team_id, spend, "startTime", "endTime", updated_at)
+            VALUES ('window', 'messages', 'key', 'team', 3.5, '2026-01-03', '2026-01-03', '2026-01-03');
+        "#).await;
+        let host = RustSpendLogHost::new(Some(Arc::new(Rows::new(held.database()))), None);
+
+        let request = json!({"counters": [{
+            "source": "window",
+            "entity_type": entity_type,
+            "entity_id": "team",
+            "window_duration": "1d",
+            "window_start": window_start,
+        }]});
+
+        assert_eq!(
+            host.reply(STORED_SPEND, request).await.unwrap(),
+            json!([spend])
         );
     }
 

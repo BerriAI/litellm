@@ -1,5 +1,6 @@
 pub mod active_teams;
 pub mod auth_cache;
+pub mod budget_reset_lease;
 pub mod cache_invalidation;
 mod codec;
 pub mod config_sync;
@@ -8,6 +9,7 @@ mod dual_cache;
 mod error;
 mod failure_log;
 mod memory;
+pub mod model_budgets;
 mod number;
 pub mod rate_limits;
 mod remote;
