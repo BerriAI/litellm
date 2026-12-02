@@ -1,7 +1,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 
 use litellm_cli::cmd::agents::integration_key_name;
-use litellm_cli::store::{CredentialStore, FileStore};
+use litellm_cli::store::{CredentialStore, FileStore, SavedKey};
 use litellm_util::secret::SecretValue;
 
 use super::{Home, run_cli, stderr, stdout};
@@ -30,7 +30,11 @@ async fn injected_env_has_base_url_and_token_but_args_do_not() {
     let script = Script::start(|_| Reply::json(200, "{}")).await;
     let home = Home::new("cli_agents_env");
     FileStore::new(&home.config_dir())
-        .save_key("default", &integration_key_name("claude"), &SecretValue::new(KEY))
+        .save_key(
+            "default",
+            &integration_key_name("claude"),
+            &SavedKey { secret: SecretValue::new(KEY), expires_at: None },
+        )
         .unwrap();
     let path = fake_agent(&home, "claude", 3);
     let output = run_cli(
@@ -54,7 +58,7 @@ async fn injected_env_has_base_url_and_token_but_args_do_not() {
 async fn reuses_the_integration_key_instead_of_creating_a_new_one_each_run() {
     let script = Script::start(|seen| {
         if seen.method == "POST" {
-            Reply::json(201, &format!(r#"{{"key_id":"k1","secret":"{KEY}"}}"#))
+            Reply::json(201, &format!(r#"{{"key_id":"k1","secret":"{KEY}","expires_at":"2099-01-01T00:00:00Z","scopes":["inference"],"replaced_key_ids":[]}}"#))
         } else if seen.target.starts_with("/admin/v1/me") {
             Reply::json(200, r#"{"teams":["t1"]}"#)
         } else {
@@ -70,27 +74,34 @@ async fn reuses_the_integration_key_instead_of_creating_a_new_one_each_run() {
         assert!(output.status.success(), "{}", stderr(&output));
         assert!(stdout(&output).contains(&format!("TOKEN={KEY}")));
     }
-    let creates = script.seen().iter().filter(|s| s.method == "POST").count();
-    assert_eq!(creates, 1, "the second run uses the key saved by the first");
-    let body = script.seen().iter().find(|s| s.method == "POST").unwrap().body.clone();
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let posts: Vec<_> = script.seen().into_iter().filter(|s| s.method == "POST").collect();
+    assert_eq!(posts.len(), 1, "the second run uses the key saved by the first");
+    assert_eq!(posts[0].target, "/admin/v1/me/cli-keys");
+    let body: serde_json::Value = serde_json::from_slice(&posts[0].body).unwrap();
+    assert_eq!(body["team_id"], "t1");
     assert!(body["name"].as_str().unwrap().starts_with("integration:claude:"));
-    assert_eq!(body["scopes"], serde_json::json!(["inference"]));
+    // Integration keys are never made through the generic key route (that makes `manual` keys).
+    assert!(script.seen().iter().all(|s| s.target != "/admin/v1/keys"));
 }
 
 #[tokio::test]
-async fn an_existing_key_without_a_local_copy_is_rotated_not_duplicated() {
-    let name = integration_key_name("claude");
-    let listing = format!(r#"{{"items":[{{"id":"k9","name":"{name}"}}],"next_cursor":null}}"#);
-    let script = Script::start(move |seen| {
+async fn a_saved_key_near_expiry_is_issued_again_through_the_cli_key_route() {
+    let script = Script::start(|seen| {
         if seen.method == "POST" {
-            Reply::json(201, &format!(r#"{{"key_id":"k9","secret":"{KEY}"}}"#))
+            Reply::json(201, &format!(r#"{{"key_id":"k2","secret":"{KEY}","expires_at":"2099-01-01T00:00:00Z","scopes":["inference"],"replaced_key_ids":["k1"]}}"#))
         } else {
-            Reply::json(200, &listing)
+            Reply::json(200, r#"{"teams":["t1"]}"#)
         }
     })
     .await;
-    let home = Home::new("cli_agents_rotate");
+    let home = Home::new("cli_agents_reissue");
+    FileStore::new(&home.config_dir())
+        .save_key(
+            "default",
+            &integration_key_name("claude"),
+            &SavedKey { secret: SecretValue::new("sk-old"), expires_at: Some(1) },
+        )
+        .unwrap();
     let path = fake_agent(&home, "claude", 0);
     let output = run_cli(
         &home,
@@ -101,6 +112,7 @@ async fn an_existing_key_without_a_local_copy_is_rotated_not_duplicated() {
     )
     .await;
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains(&format!("TOKEN={KEY}")));
     let posts: Vec<String> = script.seen().iter().filter(|s| s.method == "POST").map(|s| s.target.clone()).collect();
-    assert_eq!(posts, ["/admin/v1/keys/k9/rotate"]);
+    assert_eq!(posts, ["/admin/v1/me/cli-keys"]);
 }

@@ -1,15 +1,16 @@
 use clap::Args;
 use http::Method;
-use litellm_client::{Client, encode_path};
+use litellm_client::{Client, WriteOptions};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 
-use super::keys::{create_body, resolve_team};
-use super::{Ctx, write_opts_with_key};
+use super::Ctx;
+use super::keys::resolve_team;
 use crate::exit::CliError;
-use crate::store::CredentialStore;
+use crate::oauth::now_seconds;
+use crate::store::{CredentialStore, SavedKey};
 
-const KEYS: &str = "/admin/v1/keys";
+const CLI_KEYS: &str = "/admin/v1/me/cli-keys";
 const CODEX_KEY_VARIABLE: &str = "LITELLM_API_KEY";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,10 +57,14 @@ fn secret_of(issued: &Value) -> Result<SecretValue, CliError> {
         .ok_or_else(|| CliError::other("the gateway issued a key without a secret"))
 }
 
-/// The virtual key a tool runs with. The login token cannot call inference, so the CLI holds a
-/// key named `integration:<agent>:<host>`: the one saved locally when there is one, else (the
-/// secret is shown only once, so a key that exists without a local copy) a rotation of the
-/// existing key, else a new key. The gateway records its origin as `cli_login`, owned by you.
+/// A saved key is reused until a day before it expires.
+const REISSUE_MARGIN_SECONDS: u64 = 24 * 60 * 60;
+
+/// The virtual key a tool runs with. The login token cannot call inference, so the gateway issues
+/// the CLI a key named `integration:<agent>:<host>` through `POST /admin/v1/me/cli-keys`: one
+/// transaction on the server replaces the earlier key of that name and records its origin as
+/// `cli_login`. The key is saved locally (the secret is shown once) and reused until it nears its
+/// expiry. Contract: feature/server-cli, `me.rs` `cli_login_key`.
 pub async fn ensure_integration_key(
     ctx: &Ctx,
     client: &Client,
@@ -67,41 +72,30 @@ pub async fn ensure_integration_key(
 ) -> Result<SecretValue, CliError> {
     let name = integration_key_name(agent);
     if let Some(saved) = ctx.store.load_key(&ctx.profile_name, &name)? {
-        return Ok(saved);
+        let fresh = saved
+            .expires_at
+            .is_none_or(|at| now_seconds() + REISSUE_MARGIN_SECONDS < at);
+        if fresh {
+            return Ok(saved.secret);
+        }
     }
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("q", &name)
-        .append_pair("owner", "me")
-        .finish();
-    let (found, _) = client.admin().get(&format!("{KEYS}?{query}")).await?;
-    let existing = found
-        .get("items")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|item| item.get("name").and_then(Value::as_str) == Some(name.as_str()))
-        .and_then(|item| item.get("id").and_then(Value::as_str).map(str::to_owned));
-    let issued = match existing {
-        Some(id) => {
-            let path = encode_path(&["admin", "v1", "keys", &id, "rotate"]);
-            client
-                .admin()
-                .send(Method::POST, &path, Some(&json!({})), &write_opts_with_key())
-                .await?
-                .0
-        }
-        None => {
-            let team = resolve_team(ctx, client, None).await?;
-            let body = create_body(&team, &name, &[], &[]);
-            client
-                .admin()
-                .send(Method::POST, KEYS, Some(&body), &write_opts_with_key())
-                .await?
-                .0
-        }
-    };
+    let team = resolve_team(ctx, client, None).await?;
+    let body = json!({"team_id": team, "name": name});
+    let (issued, _) = client
+        .admin()
+        .send(Method::POST, CLI_KEYS, Some(&body), &WriteOptions::default())
+        .await?;
     let secret = secret_of(&issued)?;
-    ctx.store.save_key(&ctx.profile_name, &name, &secret)?;
+    let expires_at = issued
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .and_then(|text| text.parse::<jiff::Timestamp>().ok())
+        .and_then(|at| u64::try_from(at.as_second()).ok());
+    let saved = SavedKey {
+        secret: secret.clone(),
+        expires_at,
+    };
+    ctx.store.save_key(&ctx.profile_name, &name, &saved)?;
     Ok(secret)
 }
 

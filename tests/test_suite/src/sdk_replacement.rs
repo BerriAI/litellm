@@ -35,13 +35,13 @@ pub const SDK_REPLACEMENTS: &[(&str, &[&str])] = &[
     (
         "validate_environment",
         &[
-            "POST /admin/v1/credentials/{id}/test",
-            "POST /admin/v1/deployments/{id}/test",
+            "POST /admin/v1/deployments/{id}/test-connection",
+            "POST /admin/v1/deployments:test-connection",
         ],
     ),
     (
         "health_check",
-        &["POST /admin/v1/deployments/{id}/health-check"],
+        &["POST /admin/v1/deployments/{id}/test-connection"],
     ),
     ("completion_with_retries", &[]),
     ("batch_completion", &[]),

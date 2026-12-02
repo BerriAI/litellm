@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod agents;
 pub mod auth;
+pub mod autoroute;
 pub mod config;
 pub mod configure;
 pub mod debug;
@@ -112,6 +113,9 @@ pub enum Command {
     /// Administration of the gateway itself.
     #[command(subcommand)]
     Admin(admin::AdminCommand),
+    /// Router profile helpers. `start` and `stop` do not exist: the gateway runs the router.
+    #[command(subcommand)]
+    Autoroute(autoroute::AutorouteCommand),
 }
 
 /// What a command knows about the run: where config lives, which profile, which gateway.
@@ -286,5 +290,6 @@ pub async fn run(cli: Cli, env: Box<dyn EnvSource>) -> Result<(), CliError> {
         Command::Statusline(args) => statusline::run(&ctx, &args).await,
         Command::Debug(command) => debug::run(&ctx, command).await,
         Command::Admin(command) => admin::run(&ctx, command).await,
+        Command::Autoroute(command) => autoroute::run(&ctx, command).await,
     }
 }

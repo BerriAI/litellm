@@ -73,7 +73,8 @@ async fn fetch(ctx: &Ctx, session: &str, agent: Agent) -> Option<Cached> {
     let key = ctx
         .store
         .load_key(&ctx.profile_name, &integration_key_name(agent.name()))
-        .ok()??;
+        .ok()??
+        .secret;
     let client = ctx.client_with_key(key).ok()?;
     let summary = client.data().session_summary(session).await.ok()?;
     Some(Cached {
