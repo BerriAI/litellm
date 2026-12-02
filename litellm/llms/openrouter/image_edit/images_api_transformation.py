@@ -47,7 +47,7 @@ class OpenRouterImagesAPIEditConfig(OpenRouterImageEditConfig):
         supported_params: Final = frozenset(self.get_supported_openai_params(model))
         return dict(
             chain.from_iterable(
-                images_api_param(key, value, self._map_size_to_aspect_ratio, self._map_quality_to_image_size).items()
+                images_api_param(key, value, self._map_size_to_aspect_ratio).items()
                 for key, value in image_edit_optional_params.items()
                 if key in supported_params
             )

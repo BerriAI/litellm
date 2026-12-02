@@ -25,6 +25,7 @@ def _data_url(mime: str, raw: bytes) -> str:
         (IMAGES_API_ONLY_MODEL, None, "https://openrouter.ai/api/v1/images"),
         (f"openrouter/{IMAGES_API_ONLY_MODEL}", None, "https://openrouter.ai/api/v1/images"),
         (IMAGES_API_ONLY_MODEL, "https://proxy.example/api/v1", "https://proxy.example/api/v1/images"),
+        (IMAGES_API_ONLY_MODEL, "https://proxy.example/api/v1/chat/completions", "https://proxy.example/api/v1/images"),
         (CHAT_MODEL, None, "https://openrouter.ai/api/v1/chat/completions"),
     ],
 )
@@ -69,7 +70,7 @@ def test_chat_model_edit_request_keeps_the_chat_completions_body():
         (
             "Make it blue",
             {"size": "1536x1024", "quality": "hd", "n": 2, "mask": b"ignored"},
-            {"prompt": "Make it blue", "aspect_ratio": "3:2", "quality": "high", "resolution": "4K", "n": 2},
+            {"prompt": "Make it blue", "aspect_ratio": "3:2", "quality": "high", "n": 2},
         ),
     ],
 )

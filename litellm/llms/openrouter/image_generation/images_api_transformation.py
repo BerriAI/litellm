@@ -63,29 +63,17 @@ def requires_images_api(model: str) -> bool:
 
 
 def images_api_url(api_base: str | None) -> str:
-    return ensure_api_route(
-        api_base or get_secret_str("OPENROUTER_API_BASE") or "https://openrouter.ai/api/v1", "images"
-    )
+    base: Final = api_base or get_secret_str("OPENROUTER_API_BASE") or "https://openrouter.ai/api/v1"
+    return ensure_api_route(base.rstrip("/").removesuffix("/chat/completions"), "images")
 
 
-def images_api_param(
-    key: str,
-    value: object,
-    to_aspect_ratio: Callable[[str], str],
-    to_resolution: Callable[[str], str | None],
-) -> Mapping[str, object]:
-    """
-    `quality` reaches the models with a quality knob (GPT Image) and `resolution` reaches the ones
-    with resolution tiers (Flux, Qwen). A model ignores the one it does not support.
-    """
+def images_api_param(key: str, value: object, to_aspect_ratio: Callable[[str], str]) -> Mapping[str, object]:
+    if key in ("size", "quality") and value == "auto":
+        return {}
     if key == "size":
         return {"aspect_ratio": to_aspect_ratio(str(value))}
     if key == "quality":
-        resolution: Final = to_resolution(str(value))
-        return {
-            "quality": _DALLE_QUALITY_ALIASES.get(str(value), value),
-            **({"resolution": resolution} if resolution else {}),
-        }
+        return {"quality": _DALLE_QUALITY_ALIASES.get(str(value), value)}
     return {key: value}
 
 
@@ -118,10 +106,7 @@ class OpenRouterImagesAPIGenerationConfig(OpenRouterImageGenerationConfig):
             **optional_params,
             **dict(
                 chain.from_iterable(
-                    images_api_param(
-                        key, value, self._map_size_to_aspect_ratio, self._map_quality_to_image_size
-                    ).items()
-                    for key, value in sent_params
+                    images_api_param(key, value, self._map_size_to_aspect_ratio).items() for key, value in sent_params
                 )
             ),
         }
