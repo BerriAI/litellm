@@ -3305,6 +3305,68 @@ class TestWebSocketTurnAdmission:
         assert [(status, error["type"]) for status, error in _errors(websocket)] == ([refusal_frame] if refused else [])
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "minute_tokens, forwarded, refusals",
+        [(999, ["one", "two", "three"], []), (1000, ["one"], [(429, "rate_limit_exceeded")] * 2)],
+        ids=["below-the-key-tpm-limit", "at-the-key-tpm-limit"],
+    )
+    async def test_native_socket_refuses_later_turns_once_the_legacy_limiter_sees_the_key_minute_at_its_tpm_limit(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        minute_tokens: int,
+        forwarded: list[str],
+        refusals: list[tuple[int, str]],
+    ) -> None:
+        from unittest.mock import patch
+
+        import litellm
+        from litellm.caching.caching import DualCache
+        from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
+        from litellm.proxy.utils import InternalUsageCache
+
+        opened_at: Final = datetime(2026, 1, 1, 12, 34, 56)
+        legacy_limiter: Final = PROXY_MaxParallelRequestsHandler(
+            internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: opened_at
+        )
+        bucket: Final = f"hashed-key::{opened_at.strftime('%Y-%m-%d-%H-%M')}::request_count"
+        minute_usage: Final = {"current_requests": 1, "current_tpm": minute_tokens, "current_rpm": 1}
+        await legacy_limiter.internal_usage_cache.async_set_cache(
+            key=bucket, value=dict(minute_usage), litellm_parent_otel_span=None
+        )
+        monkeypatch.setattr(litellm, "callbacks", [legacy_limiter])
+        provider: Final = _ProviderResponsesSocket()
+        config: Final = MagicMock(spec=OpenAIResponsesAPIConfig)
+        config.supports_native_websocket.return_value = True
+        config.model_in_websocket_url.return_value = True
+        config.get_websocket_url.return_value = "wss://api.openai.com/v1/responses"
+        config.validate_environment.return_value = {}
+        logging_obj: Final = MagicMock()
+        logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
+        first, second, third = _turn_frames()
+        websocket: Final = _ClientSocket(second, third)
+
+        with patch("websockets.connect", provider.connect):
+            await BaseLLMHTTPHandler().async_responses_websocket(
+                model="gpt-5.4",
+                websocket=websocket,
+                logging_obj=logging_obj,
+                responses_api_provider_config=config,
+                api_key="sk-test",
+                user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+                first_message=first,
+            )
+
+        assert [frame["input"] for frame in provider.sent] == forwarded
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == refusals
+        assert (
+            await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None)
+            == minute_usage
+        )
+
+    @pytest.mark.asyncio
     async def test_native_relay_runs_the_guardrail_before_the_deployment_counts_a_turn(self):
         from unittest.mock import AsyncMock
 

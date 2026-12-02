@@ -35,7 +35,7 @@ impl Failure {
 
     pub fn exception(&self) -> &'static str {
         match self {
-            Self::Store(_) => "NativeRedisStoreError",
+            Self::Store(_) => "RedisStoreError",
             Self::Raised { exception, .. } => exception,
         }
     }

@@ -1573,7 +1573,6 @@ from .images.main import *
 from .videos.main import *
 from .batch_completion.main import *
 from .rerank_api.main import *
-from .messages.dispatch import *
 from .responses.dispatch import *
 from .responses.main import (
     acancel_responses,
@@ -1648,7 +1647,6 @@ from .scheduler import *
 
 ### ADAPTERS ###
 from .types.adapter import AdapterItem
-import litellm.anthropic_interface as anthropic
 
 adapters: List[AdapterItem] = []
 
@@ -1709,7 +1707,14 @@ def set_global_gitlab_config(config: Mapping[str, object]) -> None:
 
 if TYPE_CHECKING:
     from . import fine_tuning as fine_tuning
+    from . import anthropic_interface as anthropic
+    from . import anthropic_interface as anthropic_interface
     from . import guardrails as guardrails
+    from . import messages as messages
+    from .messages.dispatch import (
+        anthropic_messages as anthropic_messages,
+        anthropic_messages_handler as anthropic_messages_handler,
+    )
     from .fine_tuning.main import (
         acancel_fine_tuning_job as acancel_fine_tuning_job,
         acreate_fine_tuning_job as acreate_fine_tuning_job,
@@ -2459,6 +2464,9 @@ if TYPE_CHECKING:
     from litellm.types.utils import ModelResponse as _ModelResponseType
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper as _CustomStreamWrapperType
     from litellm.proxy_auth import ProxyAuthHandler as _ProxyAuthHandlerType
+    from litellm.litellm_core_utils.tokenizer import Encoding as _Tokenizer
+
+    encoding: _Tokenizer
 
     # Cost calculator functions
     cost_per_token: Callable[..., Tuple[float, float]]

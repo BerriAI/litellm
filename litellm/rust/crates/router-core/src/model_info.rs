@@ -2,7 +2,7 @@
 //! cost map, what the background refresh discovered, and the deployment's own `model_info`.
 //!
 //! The merge rules are the Python router core's (`get_router_model_info`,
-//! `get_deployment_model_info`); every cost-map read is a [`RegistryHost::model_info`] lookup asked while
+//! `get_deployment_model_info`); every cost-map read is a [`RegistryHost::find_model_info`] lookup asked while
 //! the query runs, so a price reload or a registration the host made since the router was built is
 //! what the next query reads. The host keeps choosing the keys a lookup tries (`get_model_info`);
 //! the core chooses which lookups a query makes.
@@ -52,15 +52,15 @@ pub struct MergedModelInfo {
     pub user_keys: Vec<String>,
 }
 
-pub(crate) fn raised(exception: &'static str, detail: impl Into<String>) -> Error {
+pub(crate) fn model_info_error(exception: &'static str, detail: impl Into<String>) -> Error {
     Error::ModelInfo {
         exception,
         detail: detail.into(),
     }
 }
 
-pub(crate) fn malformed(lookup: &str) -> Error {
-    raised(
+pub(crate) fn malformed_lookup_error(lookup: &str) -> Error {
+    model_info_error(
         "ValueError",
         format!("the host answered a `{lookup}` lookup malformed"),
     )
@@ -78,7 +78,7 @@ pub(crate) async fn lookup(
     host: &impl RegistryHost,
     lookup: ModelInfoLookup,
 ) -> Result<Value, Error> {
-    host.model_info(&lookup).await
+    host.find_model_info(&lookup).await
 }
 
 /// `get_model_info(model=...)`: the row, or `None` when the lookup tolerates a failure and failed.
@@ -100,7 +100,7 @@ async fn catalog_row(
         Value::Null => Ok(None),
         Value::Object(row) if tolerate && row.get("failed") == Some(&Value::Bool(true)) => Ok(None),
         Value::Object(row) => Ok(Some(row)),
-        _ => Err(malformed("model_info")),
+        _ => Err(malformed_lookup_error("model_info")),
     }
 }
 
@@ -121,18 +121,18 @@ async fn cost_entry(
     {
         Value::Null => Ok(None),
         Value::Object(mut looked_up) => Ok(Some(looked_up.remove("entry").unwrap_or(Value::Null))),
-        _ => Err(malformed("cost_entry")),
+        _ => Err(malformed_lookup_error("cost_entry")),
     }
 }
 
-pub(crate) async fn discovered(
+pub(crate) async fn find_discovered_info(
     host: &impl RegistryHost,
     id: Value,
 ) -> Result<Map<String, Value>, Error> {
     match lookup(host, ModelInfoLookup::Discovered { id }).await? {
         Value::Null => Ok(Map::new()),
         Value::Object(limits) => Ok(limits),
-        _ => Err(malformed("discovered")),
+        _ => Err(malformed_lookup_error("discovered")),
     }
 }
 
@@ -198,8 +198,8 @@ async fn base_model_widened_window(
     };
     let route_key = match route.get("key") {
         Some(Value::String(key)) => key.clone(),
-        Some(_) => return Err(raised("AttributeError", "key")),
-        None => return Err(raised("KeyError", "key")),
+        Some(_) => return Err(model_info_error("AttributeError", "key")),
+        None => return Err(model_info_error("KeyError", "key")),
     };
     let route_id = provider_model_id(&route_key, provider);
     let base_id = provider_model_id(base_model, provider);
@@ -213,7 +213,7 @@ async fn base_model_widened_window(
     match (base_max.as_f64(), route_max.as_f64()) {
         (Some(base), Some(route)) if base > route => Ok(Some(base_max)),
         (Some(_), Some(_)) => Ok(None),
-        _ => Err(raised(
+        _ => Err(model_info_error(
             "TypeError",
             "'<=' not supported between the base model's and the route's max_input_tokens",
         )),
@@ -252,9 +252,9 @@ pub async fn router_model_info(
             [Value::String(model), Value::String(provider), ..] => {
                 (model.clone(), provider.clone())
             }
-            _ => return Err(malformed("provider")),
+            _ => return Err(malformed_lookup_error("provider")),
         },
-        _ => return Err(malformed("provider")),
+        _ => return Err(malformed_lookup_error("provider")),
     };
 
     if provider == "azure" && base_model.is_null() {
@@ -306,7 +306,7 @@ pub async fn router_model_info(
         model = Value::String(resolved_model);
     }
     let Value::String(model) = model else {
-        return Err(raised(
+        return Err(model_info_error(
             "AttributeError",
             format!(
                 "'{}' object has no attribute 'startswith'",
@@ -327,14 +327,14 @@ pub async fn router_model_info(
     let user_model_info = match lookup(host, ModelInfoLookup::UserModelInfo).await? {
         Value::Object(info) => info,
         Value::Null => Map::new(),
-        _ => return Err(malformed("user_model_info")),
+        _ => return Err(malformed_lookup_error("user_model_info")),
     };
     let declared = user_model_info
         .get("base_model")
         .and_then(declared_base_model)
         .or_else(|| declared_base_model(&query.extra_base_model));
     let widened = base_model_widened_window(host, &row, declared, &provider).await?;
-    let discovered = discovered(host, query.deployment_id.clone()).await?;
+    let discovered = find_discovered_info(host, query.deployment_id.clone()).await?;
 
     let mut info = row;
     if let Some(max_input_tokens) = widened {
@@ -438,7 +438,7 @@ pub async fn deployment_model_info(
             Some(Map::new())
         };
         if let Some(mut entry) = entry {
-            entry.extend(discovered(host, Value::String(model_id.to_owned())).await?);
+            entry.extend(find_discovered_info(host, Value::String(model_id.to_owned())).await?);
             custom = Some(entry);
         }
     }
@@ -509,7 +509,7 @@ mod tests {
     }
 
     impl RegistryHost for Catalog {
-        async fn model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
+        async fn find_model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
             self.lookups
                 .lock()
                 .unwrap()
@@ -520,7 +520,7 @@ mod tests {
                 } => match model.as_str().and_then(|model| self.rows.get(model)) {
                     Some(row) => row.clone(),
                     None if *tolerate => json!({"failed": true}),
-                    None => return Err(raised("ValueError", "unmapped")),
+                    None => return Err(model_info_error("ValueError", "unmapped")),
                 },
                 ModelInfoLookup::CostEntry { key, .. } => self
                     .rows

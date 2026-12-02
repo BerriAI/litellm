@@ -86,7 +86,7 @@ pub struct Scoped {
     pub outcome: Outcome,
 }
 
-fn failed(what: &str, error: impl std::fmt::Display) -> CallbackError {
+fn decode_error(what: &str, error: impl std::fmt::Display) -> CallbackError {
     CallbackError::Failed(format!("the scoped limiter {what} do not decode: {error}"))
 }
 
@@ -166,7 +166,7 @@ impl ParallelRequestLimiter {
                 let message = error.to_string();
                 match python_int_error(&message) {
                     Some((exception, raised)) => Ok(Err(refusal::python_error(exception, raised))),
-                    None => Err(failed("descriptors", message)),
+                    None => Err(decode_error("descriptors", message)),
                 }
             }
         }
@@ -174,7 +174,7 @@ impl ParallelRequestLimiter {
 
     /// Build an entry point's descriptors and run its action on the shared engine. An empty set
     /// is never sent to the engine: it admits.
-    pub async fn scoped(
+    pub async fn run_scoped(
         &self,
         inputs: ScopedInputs,
         state: Option<&LimiterState>,

@@ -13,7 +13,7 @@ use std::{
 
 use litellm_callbacks::{
     BudgetReservation, Callback, Field, FieldSet, FieldValues, Hook, HookInput, HostRequest,
-    PatchOp, ReservationEntry, Verdict, hosted,
+    PatchOp, ReservationEntry, Verdict, hosted_coroutine,
 };
 use litellm_callbacks_budgets::{Budgets, CounterStep, charge_counters};
 use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
@@ -215,7 +215,9 @@ async fn run_on(
     let callback = Arc::clone(&harness.callback);
     let batch = redis.clone();
     let mut body =
-        hosted(|host| async move { callback.handle_with(&input, host, batch.as_ref()).await });
+        hosted_coroutine(
+            |host| async move { callback.handle_with(&input, host, batch.as_ref()).await },
+        );
     let mut calls = Vec::new();
     loop {
         match body.resume().await.unwrap() {
@@ -295,7 +297,7 @@ async fn charge_as_the_proxy(
     for step in steps {
         let store = Arc::clone(counters);
         let batch = redis.cloned();
-        let mut body = hosted(|host| async move {
+        let mut body = hosted_coroutine(|host| async move {
             charge_counters(&store, &host, batch.as_ref(), &step, None)
                 .await
                 .error
@@ -707,6 +709,39 @@ async fn a_failed_attempt_is_left_to_the_fallback(golden: (Json, Json)) {
     run(&harness, hook, false).await;
 
     assert!(queued(&harness).is_empty());
+}
+
+#[rstest]
+#[case::above_u64("12345678901234567890123")]
+#[case::below_i64("-9223372036854775809")]
+#[tokio::test]
+async fn an_integer_beyond_64_bits_in_the_request_body_is_stored_as_the_number_the_caller_sent(
+    golden: (Json, Json),
+    #[case] digits: &str,
+) {
+    let (config, mut row) = golden;
+    row["stores_prompts"] = json!(true);
+    row["litellm_params"]["proxy_server_request"] =
+        json!({"body": {"count": litellm_host::raw_json::encode(digits)}});
+    let harness = harness(Store::default());
+
+    run(
+        &harness,
+        input(
+            Hook::AttemptEnded,
+            success(&config, row),
+            priced(0.25),
+            None,
+        ),
+        false,
+    )
+    .await;
+
+    let stored = row_json(&queued(&harness)[0])["proxy_server_request"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(stored, format!("{{\"count\": {digits}}}"));
 }
 
 #[rstest]

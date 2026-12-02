@@ -114,7 +114,7 @@ pub enum Pass<'a, R> {
 }
 
 impl<R> Pass<'_, R> {
-    pub fn landed(&self) -> &[Landed] {
+    pub fn landed_registrations(&self) -> &[Landed] {
         match self {
             Pass::Finished { landed, .. } | Pass::Swapped { landed } => landed,
         }

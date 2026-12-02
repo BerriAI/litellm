@@ -61,7 +61,7 @@ pub(crate) struct Failed<E> {
 
 impl<E: Send + 'static> Failed<E> {
     /// The stream from its first byte, its failure where it came.
-    pub(crate) fn replayed(self) -> Chunks<E> {
+    pub(crate) fn into_replay(self) -> Chunks<E> {
         let failure = match self.cause {
             Cause::ErrorEvent { sent, .. } => Ok(sent),
             Cause::Broke(error) => Err(error),
@@ -71,7 +71,7 @@ impl<E: Send + 'static> Failed<E> {
     }
 
     /// How the stream failed, with the stream itself closed.
-    pub(crate) fn closed(self) -> Cause<E> {
+    pub(crate) fn into_cause(self) -> Cause<E> {
         self.cause
     }
 }
@@ -197,7 +197,7 @@ mod tests {
                     Cause::ErrorEvent { status, .. } => Failure::ErrorEvent(*status),
                     Cause::Broke(Dropped) => Failure::Broke,
                 };
-                (Some(failure), failed.replayed())
+                (Some(failure), failed.into_replay())
             }
         };
         let sent = sent.map(|block| block.map(|block| block.bytes));

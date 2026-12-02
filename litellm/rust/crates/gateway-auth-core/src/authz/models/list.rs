@@ -60,7 +60,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::authz::models::owned;
+    use crate::authz::models::to_strings;
 
     #[rstest]
     #[case::an_empty_list(&[], ModelList::Every)]
@@ -71,6 +71,6 @@ mod tests {
     #[case::no_default_models(&["gpt", "no-default-models"], ModelList::Unread)]
     #[case::a_pattern(&["anthropic/*"], ModelList::Unread)]
     fn a_list_is_read_by_its_special_values(#[case] models: &[&str], #[case] read: ModelList<'_>) {
-        assert_eq!(ModelList::read(&owned(models)), read);
+        assert_eq!(ModelList::read(&to_strings(models)), read);
     }
 }

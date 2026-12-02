@@ -77,7 +77,7 @@ impl RedisClient {
     }
 
     pub async fn ping(&self) -> Result<(), Error> {
-        self.guarded(Operation::Command("PING"), async {
+        self.run_guarded(Operation::Command("PING"), async {
             commands::ping()
                 .query_async(&mut self.0.connection.clone())
                 .await
@@ -95,7 +95,7 @@ impl RedisClient {
         let Op {
             operation, plan, ..
         } = op;
-        self.guarded(operation, async {
+        self.run_guarded(operation, async {
             let mut connection = self.0.connection.clone();
             match plan {
                 Plan::Reply(value) => Ok(value),
@@ -249,7 +249,7 @@ impl RedisClient {
         results
     }
 
-    async fn guarded<T>(
+    async fn run_guarded<T>(
         &self,
         operation: Operation,
         call: impl Future<Output = Result<T, RedisError>>,
@@ -326,12 +326,12 @@ fn settle(admission: Option<Admission>, error: Option<&Error>) {
         return;
     };
     match error {
-        None => admission.succeeded(),
+        None => admission.record_success(),
         Some(Error::Transport(error)) if error.is_timeout() => {
-            admission.failed(Failure::Timeout, Instant::now())
+            admission.record_failure(Failure::Timeout, Instant::now())
         }
-        Some(Error::Transport(_)) => admission.failed(Failure::Hard, Instant::now()),
-        Some(Error::Server(error)) if proves_redis_responds(error) => admission.succeeded(),
+        Some(Error::Transport(_)) => admission.record_failure(Failure::Hard, Instant::now()),
+        Some(Error::Server(error)) if proves_redis_responds(error) => admission.record_success(),
         Some(Error::Server(_) | Error::Decode(_) | Error::BreakerOpen) => drop(admission),
     }
 }

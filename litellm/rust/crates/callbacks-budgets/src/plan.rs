@@ -31,7 +31,7 @@ impl std::fmt::Display for MissingMember {
     }
 }
 
-fn required<T>(value: Option<T>, member: &'static str) -> Result<T, MissingMember> {
+fn require_member<T>(value: Option<T>, member: &'static str) -> Result<T, MissingMember> {
     value.ok_or(MissingMember(member))
 }
 
@@ -40,11 +40,11 @@ impl TryFrom<BudgetPlanCounter> for PlannedCounter {
 
     fn try_from(counter: BudgetPlanCounter) -> Result<Self, Self::Error> {
         Ok(Self {
-            counter_key: required(counter.counter_key, "counters[].counter_key")?,
-            max_budget: required(counter.max_budget, "counters[].max_budget")?,
-            fallback_spend: required(counter.fallback_spend, "counters[].fallback_spend")?,
-            entity_type: required(counter.entity_type, "counters[].entity_type")?,
-            entity_id: required(counter.entity_id, "counters[].entity_id")?,
+            counter_key: require_member(counter.counter_key, "counters[].counter_key")?,
+            max_budget: require_member(counter.max_budget, "counters[].max_budget")?,
+            fallback_spend: require_member(counter.fallback_spend, "counters[].fallback_spend")?,
+            entity_type: require_member(counter.entity_type, "counters[].entity_type")?,
+            entity_id: require_member(counter.entity_id, "counters[].entity_id")?,
             spend_log_entity_id: counter.spend_log_entity_id,
         })
     }
@@ -55,16 +55,16 @@ impl TryFrom<BudgetPlan> for Plan {
 
     fn try_from(plan: BudgetPlan) -> Result<Self, Self::Error> {
         Ok(Self {
-            counters: required(plan.counters, "counters")?
+            counters: require_member(plan.counters, "counters")?
                 .into_iter()
                 .map(PlannedCounter::try_from)
                 .collect::<Result<_, _>>()?,
-            reservation_cost: required(plan.reservation_cost, "reservation_cost")?,
-            input_cost: required(plan.input_cost, "input_cost")?,
+            reservation_cost: require_member(plan.reservation_cost, "reservation_cost")?,
+            input_cost: require_member(plan.input_cost, "input_cost")?,
             input_tokens: plan.input_tokens,
             throttle_counter: plan.throttle_counter,
             fail_closed: plan.fail_closed.unwrap_or_default(),
-            status_code: required(plan.status_code, "status_code")?,
+            status_code: require_member(plan.status_code, "status_code")?,
         })
     }
 }
