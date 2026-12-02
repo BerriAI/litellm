@@ -2261,6 +2261,33 @@ def test_invoke_stream_decoder_carries_the_guardrail_trace_of_the_message_stop_c
     assert traced.provider_specific_fields["amazon-bedrock-trace"] == trace
 
 
+@pytest.mark.parametrize(("billed", "expected"), [(1489, 1489), (1297, 1297), (None, 1297)])
+def test_invoke_stream_decoder_reports_the_billed_output_tokens(billed: int | None, expected: int) -> None:
+    """With summarized thinking, Bedrock's ``message_delta`` reports fewer output tokens than it bills (a live
+    Claude Sonnet 5 call: 1297 against 1489). ``message_stop`` carries the billed count in
+    ``amazon-bedrock-invocationMetrics``; the stream reports it when it is higher, and keeps the
+    ``message_delta`` count otherwise."""
+    decoder = AmazonAnthropicClaudeStreamDecoder(model="anthropic.claude-sonnet-5-v1:0", sync_stream=True)
+    decoder._chunk_parser(
+        {"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 66, "output_tokens": 2}}}
+    )
+    delta = decoder._chunk_parser(
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 1297, "output_tokens_details": {"thinking_tokens": 488}},
+        }
+    )
+    metrics = {"inputTokenCount": 66} | ({} if billed is None else {"outputTokenCount": billed})
+    stop = decoder._chunk_parser({"type": "message_stop", "amazon-bedrock-invocationMetrics": metrics})
+
+    assert delta.usage is not None
+    assert delta.usage.completion_tokens == 1297
+    final = stop.usage or delta.usage
+    assert final.completion_tokens == expected
+    assert final.prompt_tokens == 66
+
+
 NOVA_INVOKE_STREAM_EVENTS: Final = (
     {"messageStart": {"role": "assistant"}},
     {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}},

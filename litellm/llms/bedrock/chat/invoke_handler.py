@@ -911,7 +911,9 @@ class AmazonAnthropicClaudeStreamDecoder(AWSEventStreamDecoder):
         )
 
     def _chunk_parser(self, chunk_data: dict[str, object]) -> ModelResponseStream:
-        parsed: Final = self.anthropic_model_response_iterator.chunk_parser(chunk=chunk_data)
+        parsed: Final = self._with_billed_output_tokens(
+            chunk_data, self.anthropic_model_response_iterator.chunk_parser(chunk=chunk_data)
+        )
         trace: Final = object_mapping(chunk_data.get(BEDROCK_INVOKE_TRACE_FIELD))
         if trace is None:
             return parsed
@@ -923,6 +925,25 @@ class AmazonAnthropicClaudeStreamDecoder(AWSEventStreamDecoder):
                 }
             }
         )
+
+    def _with_billed_output_tokens(
+        self, chunk_data: Mapping[str, object], parsed: ModelResponseStream
+    ) -> ModelResponseStream:
+        """Report the output tokens Bedrock bills when they exceed the stream's ``message_delta`` count.
+
+        With summarized thinking (``thinking.display: "summarized"``), ``message_delta`` reports fewer
+        output tokens than Bedrock bills. The billed count arrives last, as ``outputTokenCount`` in the
+        ``message_stop`` chunk's ``amazon-bedrock-invocationMetrics``, which CloudWatch also reports.
+        """
+        if chunk_data.get("type") != "message_stop":
+            return parsed
+        metrics: Final = object_mapping(chunk_data.get("amazon-bedrock-invocationMetrics")) or {}
+        billed: Final = metrics.get("outputTokenCount")
+        iterator: Final = self.anthropic_model_response_iterator
+        reported: Final = iterator._cumulative_usage.get("output_tokens")
+        if not isinstance(billed, int) or not isinstance(reported, int) or billed <= reported:
+            return parsed
+        return parsed.model_copy(update={"usage": iterator._handle_usage({"output_tokens": billed})})
 
     def _stream_end_chunk(self) -> ModelResponseStream | None:
         return self.anthropic_model_response_iterator.cut_stream_chunk()
