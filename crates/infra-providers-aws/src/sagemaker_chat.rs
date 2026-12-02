@@ -570,9 +570,15 @@ impl CostBoundProvider for SagemakerChatAdapter {
     }
 }
 
-/// Whether `rest` is the beginning of a framing token whose remaining bytes have not arrived.
+/// Whether `rest` is the beginning of a framing token whose remaining bytes have not arrived, or
+/// a comment, `event:`, `id:` or `retry:` line whose end has not arrived.
 fn partial_framing(rest: &str) -> bool {
-    [DONE, "data:", "event:", "id:", "retry:"]
-        .iter()
-        .any(|token| token.len() > rest.len() && token.starts_with(rest))
+    let unfinished_line = !rest.contains('\n')
+        && [":", "event:", "id:", "retry:"]
+            .iter()
+            .any(|prefix| rest.starts_with(prefix));
+    unfinished_line
+        || [DONE, "data:", "event:", "id:", "retry:"]
+            .iter()
+            .any(|token| token.len() > rest.len() && token.starts_with(rest))
 }
