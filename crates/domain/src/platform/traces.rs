@@ -7,7 +7,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::admin::{VisibleScope, visible_scope};
 use crate::authz::{AdminResource, Caller, Subject};
-use crate::ids::{ApiKeyId, UserId};
+use crate::ids::ApiKeyId;
 
 /// Hours a read covers when the caller names no window.
 pub const DEFAULT_WINDOW_HOURS: i64 = 24;
@@ -21,31 +21,29 @@ pub const PAGE_MAX: u32 = 200;
 pub enum TraceScope {
     /// Every trace: platform roles that read the request log.
     All,
-    /// The rows `visible` allows (the organization or team a role administers), and in any case
-    /// the caller's own: the rows of its user and of its key.
-    Owned {
-        visible: VisibleScope,
-        user: Option<UserId>,
-        key: Option<ApiKeyId>,
-    },
+    /// Exactly the rows the request log shows the caller (`visible_scope` of the request log
+    /// resource, own-object access included); never `Platform` or `Nothing`.
+    Visible(VisibleScope),
+    /// Only the rows of this one key: a key that may not read the request log as an administrator
+    /// sees its own traffic and nothing of its owner's other keys.
+    Key(ApiKeyId),
+    /// Nothing.
+    Nothing,
 }
 
-/// The scope of `subject`. A key or external caller without the admin-read scope gets no
-/// administrative view, only its own rows.
+/// The scope of `subject`, derived from the request log's visible scope so that a trace is
+/// visible exactly where its request log row is. A key (or external caller) without the
+/// admin-read scope has no such scope; a key then reads its own rows, no other row of its owner.
 pub fn scope_of(subject: &Subject) -> TraceScope {
-    let visible = visible_scope(subject, AdminResource::RequestLogs);
-    if visible == VisibleScope::Platform {
-        return TraceScope::All;
-    }
-    let (user, key) = match &subject.caller {
-        Caller::Session { user } => (Some(*user), None),
-        Caller::Key {
-            key, owner_user, ..
-        } => (*owner_user, Some(*key)),
-        Caller::External { user, .. } => (*user, None),
-        Caller::MasterKey => (None, None),
+    let own_key = match &subject.caller {
+        Caller::Key { key, .. } => Some(*key),
+        _ => None,
     };
-    TraceScope::Owned { visible, user, key }
+    match visible_scope(subject, AdminResource::RequestLogs) {
+        VisibleScope::Platform => TraceScope::All,
+        VisibleScope::Nothing => own_key.map_or(TraceScope::Nothing, TraceScope::Key),
+        visible => TraceScope::Visible(visible),
+    }
 }
 
 /// A half-open time window `[from, to)`.
