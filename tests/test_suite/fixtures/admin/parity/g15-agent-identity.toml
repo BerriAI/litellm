@@ -1,0 +1,8 @@
+# Legacy agent identity routes (appendix A.2 g15) and where they went. DEPENDENCY: the identity
+# routes live on feature/routing-subscriptions (crates/api-http/src/admin/agent_identity.rs); the
+# documented-operation check of these rows resolves after that branch merges.
+rows = [
+  ["GET", "/v1/agents/identity/providers", "route", "GET /admin/v1/agents/identity-providers"],
+  ["GET", "/v1/agents/{agent_id}/identity", "route", "GET /admin/v1/agents/{id}/identity"],
+  ["POST", "/v1/agents/make_public", "route", "POST /admin/v1/agents/{id}/make-public"],
+]
