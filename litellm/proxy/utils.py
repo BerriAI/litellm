@@ -1685,12 +1685,18 @@ def _priced_input_cost(pricing_model: str, custom_llm_provider: str | None, prom
 def _cost_map_knows(model: str, custom_llm_provider: str | None) -> bool:
     """The router registers every deployment model in the cost map with no rates, and ``get_model_info``
     fills absent rates with 0, so only a raw entry that declares an input rate counts as known."""
-    try:
-        resolved_key: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)["key"]
-    except Exception:  # noqa: BLE001  # get_model_info raises for a model the cost map does not know
+    model_info: Final = _published_model_info(model, custom_llm_provider)
+    if model_info is None:
         return False
-    registered: Final = _as_str_mapping(model_cost_table.published().get(resolved_key))
+    registered: Final = _as_str_mapping(model_cost_table.published().get(model_info["key"]))
     return registered.get("input_cost_per_token") is not None
+
+
+def _published_model_info(model: str, custom_llm_provider: str | None) -> ModelInfo | None:
+    try:
+        return litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:  # noqa: BLE001  # get_model_info raises for a model the cost map does not know
+        return None
 
 
 def _estimated_input_cost(
@@ -1823,11 +1829,8 @@ def _cost_per_query(model_cost_key: str) -> float | None:
 
 
 def _published_cost_per_query(model: str, custom_llm_provider: str | None) -> float | None:
-    try:
-        model_info: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
-    except Exception:  # noqa: BLE001  # get_model_info raises for a model the cost map does not know
-        return None
-    return model_info.get("input_cost_per_query")
+    model_info: Final = _published_model_info(model, custom_llm_provider)
+    return None if model_info is None else model_info.get("input_cost_per_query")
 
 
 def _estimated_token_input_cost(
