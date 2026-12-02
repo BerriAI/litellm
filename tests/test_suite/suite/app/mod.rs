@@ -50,6 +50,6 @@ pub(crate) mod sandbox;
 mod scheduler;
 mod seed;
 pub(crate) mod session;
-mod subcall;
+pub(crate) mod subcall;
 mod tenancy;
 mod uploads;

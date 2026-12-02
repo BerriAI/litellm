@@ -6,6 +6,7 @@ pub mod async_job_seed;
 pub mod bench_dataset;
 pub mod billing;
 pub mod browser;
+pub mod canary;
 pub mod catalog_fixture;
 pub mod console;
 pub mod drill_probe;
