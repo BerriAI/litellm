@@ -1766,9 +1766,8 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                 </p>
               )}
               {canEditTeam && (
-                <div className="mt-4 space-y-4">
+                <div className="mt-4">
                   <AIToolBudgets key={teamId} teamId={teamId} />
-                  <AgentBudgets key={`agent-${teamId}`} teamId={teamId} />
                 </div>
               )}
             </div>
@@ -1996,6 +1995,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           setIsAddMemberModalVisible={setIsAddMemberModalVisible}
         />
       ),
+    },
+    {
+      key: TEAM_INFO_TAB_KEYS.AGENT_BUDGETS,
+      label: t(TEAM_INFO_TAB_LABELS[TEAM_INFO_TAB_KEYS.AGENT_BUDGETS]),
+      children: <AgentBudgets key={`agent-${teamId}`} teamId={teamId} />,
     },
     {
       key: TEAM_INFO_TAB_KEYS.MEMBER_DEFAULTS,

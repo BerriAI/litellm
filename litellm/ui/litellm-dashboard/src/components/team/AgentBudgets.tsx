@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot } from "lucide-react";
+import { Bot, Plus, Search } from "lucide-react";
 import { useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
@@ -12,6 +12,8 @@ import { formatNumberWithCommas } from "@/utils/dataUtils";
 
 const teamPath = "/team/{team_id}/agent_budgets";
 const memberPath = "/team/{team_id}/member/{user_id}/agent_budgets";
+const userPath = "/user/{user_id}/agent_budgets";
+
 type AgentBudget = components["schemas"]["AgentBudget"];
 type AgentBudgetDuration = NonNullable<AgentBudget["budget_duration"]>;
 const budgetDurations = ["1d", "7d", "30d"] as const satisfies readonly AgentBudgetDuration[];
@@ -31,10 +33,10 @@ const parseAmount = (draft: string | undefined, saved: number | null) => {
 };
 const isInvalidLimit = (amount: number | null) => amount !== null && (!Number.isFinite(amount) || amount < 0);
 
-function emptyAgentBudget(agentId: string, agentName: string): AgentBudget {
+function emptyAgentBudget(agentId: string, agentName?: string | null): AgentBudget {
   return {
     agent_id: agentId,
-    agent_name: agentName,
+    agent_name: agentName ?? null,
     spend: 0,
     max_budget: null,
     default_member_max_budget: null,
@@ -153,49 +155,143 @@ function AgentBudgetEditor({
   );
 }
 
-export function AgentBudgets({ teamId, userId }: { teamId: string; userId?: string }) {
+function AgentPicker({
+  existingIds,
+  onSelect,
+  onClose,
+}: {
+  existingIds: Set<string>;
+  onSelect: (agentId: string, agentName?: string | null) => void;
+  onClose: () => void;
+}) {
   const { t } = useTranslation();
-  const queryClient = useQueryClient();
-  const [editing, setEditing] = useState<string>();
-  const isTeam = userId === undefined;
-  const queryKey = ["agent-budgets", teamId, userId] as const;
+  const [search, setSearch] = useState("");
+  const trimmed = search.trim();
 
-  const budgets = useQuery({
-    queryKey,
-    staleTime: 15_000,
+  const results = useQuery({
+    queryKey: ["agent-catalog-search", trimmed] as const,
+    staleTime: 10_000,
     queryFn: async ({ signal }) => {
-      const { data, error } = isTeam
-        ? await backgroundFetchClient.GET(teamPath, { params: { path: { team_id: teamId } }, signal })
-        : await backgroundFetchClient.GET(memberPath, {
-            params: { path: { team_id: teamId, user_id: userId } },
-            signal,
-          });
-      if (!data) throw error ?? new Error("Agent budgets unavailable");
-      return data;
-    },
-  });
-
-  const registeredAgents = useQuery({
-    queryKey: ["registered-agents-for-budgets"] as const,
-    staleTime: 30_000,
-    queryFn: async ({ signal }) => {
-      const { data } = await backgroundFetchClient.GET("/v1/agents", { signal });
+      const { data } = await backgroundFetchClient.GET("/v1/agents/search", {
+        params: { query: { search: trimmed || undefined, include_discovered: true, limit: 25 } },
+        signal,
+      });
       return data ?? [];
     },
   });
 
+  const candidates = (results.data ?? []).filter((item) => !existingIds.has(item.agent_id));
+  const exactMatch = (results.data ?? []).some((item) => item.agent_id === trimmed || item.agent_name === trimmed);
+
+  return (
+    <div className="space-y-2 rounded-md border bg-background p-3">
+      <div className="flex items-center gap-2">
+        <Search className="size-4 text-muted-foreground" />
+        <Input
+          autoFocus
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          placeholder={t("teams.agentBudgets.searchPlaceholder")}
+          className="h-8"
+        />
+        <Button size="sm" variant="ghost" type="button" onClick={onClose}>
+          {t("teams.agentBudgets.close")}
+        </Button>
+      </div>
+      <div className="max-h-48 divide-y overflow-y-auto">
+        {candidates.map((item) => (
+          <button
+            key={item.agent_id}
+            type="button"
+            onClick={() => onSelect(item.agent_id, item.agent_name)}
+            className="flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left text-sm hover:bg-muted"
+          >
+            <div className="flex items-center gap-2">
+              <span className="font-medium">{item.agent_name || item.agent_id}</span>
+              <Badge variant={item.registered ? "secondary" : "outline"}>
+                {item.registered ? t("teams.agentBudgets.registered") : t("teams.agentBudgets.unregistered")}
+              </Badge>
+            </div>
+            <span className="text-xs text-muted-foreground tabular-nums">{money(item.spend)}</span>
+          </button>
+        ))}
+        {trimmed !== "" && !exactMatch && !existingIds.has(trimmed) && (
+          <button
+            type="button"
+            onClick={() => onSelect(trimmed, null)}
+            className="flex w-full items-center gap-2 px-2 py-1.5 text-left text-sm text-primary hover:bg-muted"
+          >
+            <Plus className="size-3.5" />
+            <span>{t("teams.agentBudgets.addCustom", { agent: trimmed })}</span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function AgentBudgets({ teamId, userId }: { teamId?: string; userId?: string }) {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const [editing, setEditing] = useState<string>();
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [draftAgent, setDraftAgent] = useState<{ id: string; name?: string | null } | null>(null);
+
+  const isTeam = teamId !== undefined && userId === undefined;
+  const isUserOnly = teamId === undefined && userId !== undefined;
+  const queryKey = ["agent-budgets", teamId ?? null, userId ?? null] as const;
+
+  const budgets = useQuery({
+    queryKey,
+    staleTime: 15_000,
+    enabled: Boolean(teamId || userId),
+    queryFn: async ({ signal }) => {
+      if (isTeam && teamId) {
+        const { data, error } = await backgroundFetchClient.GET(teamPath, {
+          params: { path: { team_id: teamId } },
+          signal,
+        });
+        if (!data) throw error ?? new Error("Agent budgets unavailable");
+        return data;
+      }
+      if (isUserOnly && userId) {
+        const { data, error } = await backgroundFetchClient.GET(userPath, {
+          params: { path: { user_id: userId } },
+          signal,
+        });
+        if (!data) throw error ?? new Error("Agent budgets unavailable");
+        return data;
+      }
+      if (teamId && userId) {
+        const { data, error } = await backgroundFetchClient.GET(memberPath, {
+          params: { path: { team_id: teamId, user_id: userId } },
+          signal,
+        });
+        if (!data) throw error ?? new Error("Agent budgets unavailable");
+        return data;
+      }
+      return [];
+    },
+  });
+
   const update = useMutation({
-    mutationFn: (body: components["schemas"]["AgentBudgetUpdate"]) =>
-      isTeam
-        ? backgroundFetchClient.PUT(teamPath, { params: { path: { team_id: teamId } }, body })
-        : backgroundFetchClient.PUT(memberPath, {
-            params: { path: { team_id: teamId, user_id: userId } },
-            body,
-          }),
+    mutationFn: (body: components["schemas"]["AgentBudgetUpdate"]) => {
+      if (isTeam && teamId) {
+        return backgroundFetchClient.PUT(teamPath, { params: { path: { team_id: teamId } }, body });
+      }
+      if (isUserOnly && userId) {
+        return backgroundFetchClient.PUT(userPath, { params: { path: { user_id: userId } }, body });
+      }
+      return backgroundFetchClient.PUT(memberPath, {
+        params: { path: { team_id: teamId ?? "", user_id: userId ?? "" } },
+        body,
+      });
+    },
     onSuccess: ({ data }) => {
       if (data) {
         queryClient.setQueryData(queryKey, data);
         setEditing(undefined);
+        setDraftAgent(null);
         toast.success(t("teams.agentBudgets.saved"));
       } else {
         toast.error(t("teams.agentBudgets.saveError"));
@@ -206,87 +302,120 @@ export function AgentBudgets({ teamId, userId }: { teamId: string; userId?: stri
     },
   });
 
-  const byAgentId = new Map<string, AgentBudget>();
-  for (const row of budgets.data ?? []) {
-    byAgentId.set(row.agent_id, row);
-  }
-  for (const agent of registeredAgents.data ?? []) {
-    if (!byAgentId.has(agent.agent_id)) {
-      byAgentId.set(agent.agent_id, emptyAgentBudget(agent.agent_id, agent.agent_name));
-    }
-  }
-  const rows = Array.from(byAgentId.values()).sort((a, b) => b.spend - a.spend || a.agent_id.localeCompare(b.agent_id));
+  const baseRows = budgets.data ?? [];
+  const existingIds = new Set(baseRows.map((row) => row.agent_id));
+  const rows =
+    draftAgent && !existingIds.has(draftAgent.id)
+      ? [emptyAgentBudget(draftAgent.id, draftAgent.name), ...baseRows]
+      : baseRows;
 
-  if (rows.length === 0) return null;
+  const getTitle = () => {
+    if (isTeam) return t("teams.agentBudgets.teamTitle");
+    if (isUserOnly) return t("teams.agentBudgets.userTitle");
+    return t("teams.agentBudgets.memberTitle");
+  };
+  const title = getTitle();
+
+  const handleSelectAgent = (agentId: string, agentName?: string | null) => {
+    setDraftAgent({ id: agentId, name: agentName });
+    setEditing(agentId);
+    setPickerOpen(false);
+  };
 
   return (
-    <div className="space-y-2 rounded-lg border p-3">
-      <div className="flex items-center gap-2 text-sm font-medium">
-        <Bot className="size-4 text-muted-foreground" />
-        <span>{isTeam ? t("teams.agentBudgets.teamTitle") : t("teams.agentBudgets.memberTitle")}</span>
+    <div className="space-y-3 rounded-lg border p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2 text-sm font-medium">
+            <Bot className="size-4 text-muted-foreground" />
+            <span>{title}</span>
+          </div>
+          <p className="text-xs text-muted-foreground">{t("teams.agentBudgets.description")}</p>
+        </div>
+        <Button size="sm" variant="outline" type="button" onClick={() => setPickerOpen((open) => !open)}>
+          <Plus className="size-3.5" />
+          {t("teams.agentBudgets.addLimit")}
+        </Button>
       </div>
-      <div className="divide-y">
-        {rows.map((budget) => {
-          const label = budget.agent_name || budget.agent_id;
-          const isEditing = editing === budget.agent_id;
-          const atLimit = budget.max_budget != null && budget.spend >= budget.max_budget;
-          return (
-            <div key={budget.agent_id} className="py-2">
-              <div className="flex items-center justify-between gap-2 text-sm">
-                <div className="flex items-center gap-2">
-                  <span className="font-medium">{label}</span>
-                  {budget.limit_source === "team_default" && (
-                    <Badge variant="secondary">{t("teams.agentBudgets.teamDefault")}</Badge>
-                  )}
-                  {atLimit && <Badge variant="destructive">{t("teams.agentBudgets.atLimit")}</Badge>}
-                </div>
-                <div className="flex items-center gap-3 tabular-nums">
-                  <span>
-                    {money(budget.spend)} /{" "}
-                    {budget.max_budget != null ? money(budget.max_budget) : t("teams.agentBudgets.unlimited")}
-                    {budget.budget_duration ? ` (${budget.budget_duration})` : ""}
-                  </span>
-                  {isTeam && budget.default_member_max_budget != null && (
-                    <span className="text-xs text-muted-foreground">
-                      {t("teams.agentBudgets.memberDefaultSummary", {
-                        limit: money(budget.default_member_max_budget),
-                      })}
+
+      {pickerOpen && (
+        <AgentPicker
+          existingIds={existingIds}
+          onClose={() => setPickerOpen(false)}
+          onSelect={handleSelectAgent}
+        />
+      )}
+
+      {rows.length === 0 ? (
+        <p className="text-sm text-muted-foreground">{t("teams.agentBudgets.empty")}</p>
+      ) : (
+        <div className="divide-y">
+          {rows.map((budget) => {
+            const label = budget.agent_name || budget.agent_id;
+            const isEditing = editing === budget.agent_id;
+            const atLimit = budget.max_budget != null && budget.spend >= budget.max_budget;
+            return (
+              <div key={budget.agent_id} className="py-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium">{label}</span>
+                    {!budget.agent_name && <Badge variant="outline">{t("teams.agentBudgets.unregistered")}</Badge>}
+                    {budget.limit_source === "team_default" && (
+                      <Badge variant="secondary">{t("teams.agentBudgets.teamDefault")}</Badge>
+                    )}
+                    {atLimit && <Badge variant="destructive">{t("teams.agentBudgets.atLimit")}</Badge>}
+                  </div>
+                  <div className="flex items-center gap-3 tabular-nums">
+                    <span>
+                      {money(budget.spend)} /{" "}
+                      {budget.max_budget != null ? money(budget.max_budget) : t("teams.agentBudgets.unlimited")}
+                      {budget.budget_duration ? ` (${budget.budget_duration})` : ""}
                     </span>
-                  )}
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    type="button"
-                    onClick={() => setEditing(isEditing ? undefined : budget.agent_id)}
-                  >
-                    {isEditing ? t("teams.agentBudgets.close") : t("teams.agentBudgets.edit")}
-                  </Button>
+                    {isTeam && budget.default_member_max_budget != null && (
+                      <span className="text-xs text-muted-foreground">
+                        {t("teams.agentBudgets.memberDefaultSummary", {
+                          limit: money(budget.default_member_max_budget),
+                        })}
+                      </span>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      type="button"
+                      onClick={() => setEditing(isEditing ? undefined : budget.agent_id)}
+                    >
+                      {isEditing ? t("teams.agentBudgets.close") : t("teams.agentBudgets.edit")}
+                    </Button>
+                  </div>
                 </div>
+                {isEditing && (
+                  <AgentBudgetEditor
+                    budget={budget}
+                    label={label}
+                    isTeam={isTeam}
+                    saving={update.isPending}
+                    onCancel={() => {
+                      setEditing(undefined);
+                      if (draftAgent?.id === budget.agent_id) setDraftAgent(null);
+                    }}
+                    onSave={(maxBudget, defaultMemberMaxBudget, budgetDuration) => {
+                      const body: components["schemas"]["AgentBudgetUpdate"] = {
+                        agent_id: budget.agent_id,
+                        max_budget: maxBudget,
+                        ...(defaultMemberMaxBudget !== undefined
+                          ? { default_member_max_budget: defaultMemberMaxBudget }
+                          : {}),
+                        ...(budgetDuration !== undefined ? { budget_duration: budgetDuration } : {}),
+                      };
+                      update.mutate(body);
+                    }}
+                  />
+                )}
               </div>
-              {isEditing && (
-                <AgentBudgetEditor
-                  budget={budget}
-                  label={label}
-                  isTeam={isTeam}
-                  saving={update.isPending}
-                  onCancel={() => setEditing(undefined)}
-                  onSave={(maxBudget, defaultMemberMaxBudget, budgetDuration) => {
-                    const body: components["schemas"]["AgentBudgetUpdate"] = {
-                      agent_id: budget.agent_id,
-                      max_budget: maxBudget,
-                      ...(defaultMemberMaxBudget !== undefined
-                        ? { default_member_max_budget: defaultMemberMaxBudget }
-                        : {}),
-                      ...(budgetDuration !== undefined ? { budget_duration: budgetDuration } : {}),
-                    };
-                    update.mutate(body);
-                  }}
-                />
-              )}
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

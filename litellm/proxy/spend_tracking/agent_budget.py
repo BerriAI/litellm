@@ -42,6 +42,45 @@ class AgentBudgetUpdate(BaseModel):
     budget_duration: AgentBudgetDuration | None = None
 
 
+class DiscoveredAgent(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    agent_id: str
+    agent_name: str | None = None
+    registered: bool
+    spend: float = 0.0
+    max_budget: float | None = None
+    budget_duration: AgentBudgetDuration | None = None
+    user_count: int = 0
+    team_count: int = 0
+
+
+class AgentConsumerSpend(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    scope: Literal["user", "team", "team_member"]
+    user_id: str | None = None
+    team_id: str | None = None
+    spend: float
+    max_budget: float | None = None
+    default_member_max_budget: float | None = None
+    budget_duration: AgentBudgetDuration | None = None
+
+
+class AgentConsumersResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    agent_id: str
+    agent_name: str | None = None
+    registered: bool
+    spend: float
+    max_budget: float | None = None
+    budget_duration: AgentBudgetDuration | None = None
+    users: tuple[AgentConsumerSpend, ...] = ()
+    teams: tuple[AgentConsumerSpend, ...] = ()
+    team_members: tuple[AgentConsumerSpend, ...] = ()
+
+
 class AgentBudgetRow(AgentBudget):
     window_spend: float | None = None
     window_end: datetime | None = None
@@ -185,6 +224,174 @@ class AgentBudgetStore:
         if row is not None:
             return row
         return await self._db.litellm_agentstable.find_unique(where={"agent_name": agent_id})
+
+    async def search_agents(
+        self,
+        search: str | None = None,
+        include_discovered: bool = True,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[DiscoveredAgent, ...]:
+        registered_rows: Final = await self._db.litellm_agentstable.find_many(order={"agent_name": "asc"})
+        user_rows: Final = await self._db.litellm_useragentspend.find_many() if include_discovered else []
+        team_rows: Final = await self._db.litellm_teamagentspend.find_many() if include_discovered else []
+        member_rows: Final = await self._db.litellm_teammemberagentspend.find_many() if include_discovered else []
+
+        users_by_agent: Final[dict[str, set[str]]] = {}  # mutable-ok: local grouping accumulator
+        teams_by_agent: Final[dict[str, set[str]]] = {}  # mutable-ok: local grouping accumulator
+        observed_spend: Final[dict[str, float]] = {}  # mutable-ok: local spend accumulator
+
+        for urow in user_rows:
+            users_by_agent.setdefault(urow.agent_id, set()).add(urow.user_id)
+            observed_spend[urow.agent_id] = observed_spend.get(urow.agent_id, 0.0) + float(urow.spend or 0.0)
+        for trow in team_rows:
+            teams_by_agent.setdefault(trow.agent_id, set()).add(trow.team_id)
+            observed_spend[trow.agent_id] = max(observed_spend.get(trow.agent_id, 0.0), float(trow.spend or 0.0))
+        for mrow in member_rows:
+            users_by_agent.setdefault(mrow.agent_id, set()).add(mrow.user_id)
+            teams_by_agent.setdefault(mrow.agent_id, set()).add(mrow.team_id)
+            observed_spend[mrow.agent_id] = max(observed_spend.get(mrow.agent_id, 0.0), float(mrow.spend or 0.0))
+
+        registered_ids: Final = frozenset(row.agent_id for row in registered_rows)
+        registered_names: Final = frozenset(row.agent_name for row in registered_rows if row.agent_name)
+        valid_durations: Final = frozenset(("1d", "7d", "30d"))
+
+        def _parse_duration(raw: str | None) -> AgentBudgetDuration | None:
+            if raw == "1d":
+                return "1d"
+            if raw == "7d":
+                return "7d"
+            if raw == "30d":
+                return "30d"
+            return None
+
+        items: Final[list[DiscoveredAgent]] = [  # mutable-ok: local list sorted and sliced before returning tuple
+            DiscoveredAgent(
+                agent_id=row.agent_id,
+                agent_name=row.agent_name,
+                registered=True,
+                spend=max(
+                    float(row.spend or 0.0),
+                    observed_spend.get(row.agent_id, 0.0),
+                    observed_spend.get(row.agent_name or "", 0.0),
+                ),
+                max_budget=row.max_budget,
+                budget_duration=_parse_duration(row.budget_duration if row.budget_duration in valid_durations else None),
+                user_count=len(users_by_agent.get(row.agent_id, set()) | users_by_agent.get(row.agent_name or "", set())),
+                team_count=len(teams_by_agent.get(row.agent_id, set()) | teams_by_agent.get(row.agent_name or "", set())),
+            )
+            for row in registered_rows
+        ]
+        if include_discovered:
+            discovered_ids: Final = frozenset(
+                aid
+                for aid in (users_by_agent.keys() | teams_by_agent.keys() | observed_spend.keys())
+                if aid not in registered_ids and aid not in registered_names
+            )
+            items.extend(
+                DiscoveredAgent(
+                    agent_id=aid,
+                    agent_name=None,
+                    registered=False,
+                    spend=observed_spend.get(aid, 0.0),
+                    max_budget=None,
+                    budget_duration=None,
+                    user_count=len(users_by_agent.get(aid, set())),
+                    team_count=len(teams_by_agent.get(aid, set())),
+                )
+                for aid in sorted(discovered_ids)
+            )
+
+        needle: Final = search.strip().lower() if search and search.strip() else None
+        filtered: Final = (
+            [
+                item
+                for item in items
+                if needle in item.agent_id.lower() or (item.agent_name is not None and needle in item.agent_name.lower())
+            ]
+            if needle is not None
+            else items
+        )
+        ordered: Final = sorted(filtered, key=lambda item: (-item.spend, not item.registered, item.agent_id))
+        return tuple(ordered[offset : offset + limit])
+
+    async def list_consumers(self, agent_id: str) -> AgentConsumersResponse:
+        now: Final = datetime.now(timezone.utc)
+        agent_row: Final = await self._resolve_agent(agent_id)
+        match_ids: Final = (
+            sorted({agent_row.agent_id, agent_row.agent_name} - {None}) if agent_row is not None else [agent_id]
+        )
+        canonical_id: Final = agent_row.agent_id if agent_row is not None else agent_id
+        user_rows: Final = await self._db.litellm_useragentspend.find_many(
+            where={"agent_id": {"in": match_ids}}, order={"spend": "desc"}
+        )
+        team_rows: Final = await self._db.litellm_teamagentspend.find_many(
+            where={"agent_id": {"in": match_ids}}, order={"spend": "desc"}
+        )
+        member_rows: Final = await self._db.litellm_teammemberagentspend.find_many(
+            where={"agent_id": {"in": match_ids}}, order={"spend": "desc"}
+        )
+
+        users: Final = tuple(
+            AgentConsumerSpend(
+                scope="user",
+                user_id=row.user_id,
+                spend=AgentBudgetRow.model_validate(row, from_attributes=True).for_period(now).spend,
+                max_budget=row.max_budget,
+                budget_duration=AgentBudgetRow.model_validate(row, from_attributes=True).for_period(now).budget_duration,
+            )
+            for row in user_rows
+        )
+        teams: Final = tuple(
+            AgentConsumerSpend(
+                scope="team",
+                team_id=row.team_id,
+                spend=AgentBudgetRow.model_validate(row, from_attributes=True).for_period(now).spend,
+                max_budget=row.max_budget,
+                default_member_max_budget=row.default_member_max_budget,
+                budget_duration=AgentBudgetRow.model_validate(row, from_attributes=True).for_period(now).budget_duration,
+            )
+            for row in team_rows
+        )
+        team_members: Final = tuple(
+            AgentConsumerSpend(
+                scope="team_member",
+                user_id=row.user_id,
+                team_id=row.team_id,
+                spend=AgentBudgetRow.model_validate(row, from_attributes=True).for_period(now).spend,
+                max_budget=row.max_budget,
+                budget_duration=AgentBudgetRow.model_validate(row, from_attributes=True).for_period(now).budget_duration,
+            )
+            for row in member_rows
+        )
+        observed_total: Final = max(
+            sum(u.spend for u in users),
+            sum(t.spend for t in teams),
+            sum(m.spend for m in team_members),
+        )
+        total_spend: Final = (
+            max(float(agent_row.spend or 0.0), observed_total) if agent_row is not None else observed_total
+        )
+        duration: Final[AgentBudgetDuration | None] = (
+            "1d"
+            if agent_row is not None and agent_row.budget_duration == "1d"
+            else (
+                "7d"
+                if agent_row is not None and agent_row.budget_duration == "7d"
+                else ("30d" if agent_row is not None and agent_row.budget_duration == "30d" else None)
+            )
+        )
+        return AgentConsumersResponse(
+            agent_id=canonical_id,
+            agent_name=agent_row.agent_name if agent_row is not None else None,
+            registered=agent_row is not None,
+            spend=total_spend,
+            max_budget=agent_row.max_budget if agent_row is not None else None,
+            budget_duration=duration,
+            users=users,
+            teams=teams,
+            team_members=team_members,
+        )
 
     async def list_team(self, team_id: str) -> tuple[AgentBudget, ...]:
         now: Final = datetime.now(timezone.utc)

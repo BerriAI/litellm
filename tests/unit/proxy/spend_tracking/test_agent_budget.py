@@ -201,8 +201,12 @@ class _FakeTable:
             return self.rows.get((k["user_id"], k["agent_id"]))
         return None
 
-    async def find_many(self, **_kwargs: object) -> list[SimpleNamespace]:
-        return list(self.rows.values())
+    async def find_many(self, where: dict[str, object] | None = None, **_kwargs: object) -> list[SimpleNamespace]:
+        rows = list(self.rows.values())
+        if where and "agent_id" in where and isinstance(where["agent_id"], dict) and "in" in where["agent_id"]:
+            allowed = set(where["agent_id"]["in"])
+            rows = [r for r in rows if getattr(r, "agent_id", None) in allowed]
+        return rows
 
     async def create(self, data: dict[str, object]) -> SimpleNamespace:
         row: Final = SimpleNamespace(
@@ -354,3 +358,77 @@ def test_resolve_request_agent_id_precedence() -> None:
     assert resolve_request_agent_id("key-ag", None, {"x-litellm-agent-id": "hdr-ag"}) == "key-ag"
     assert resolve_request_agent_id(None, None, {"X-LiteLLM-Agent-Id": "hdr-ag"}) == "hdr-ag"
     assert resolve_request_agent_id(None, None, {}) is None
+
+
+@pytest.mark.asyncio
+async def test_search_agents_and_list_consumers_include_unregistered_shadow_agents() -> None:
+    agents: Final = _FakeTable(
+        {
+            ("ag-1",): SimpleNamespace(
+                agent_id="ag-1",
+                agent_name="code-gen-agent",
+                spend=1.25,
+                max_budget=5.0,
+                budget_duration="30d",
+            )
+        }
+    )
+    user_spend: Final = _FakeTable(
+        {
+            ("alice", "ag-1"): SimpleNamespace(
+                user_id="alice",
+                agent_id="ag-1",
+                spend=1.25,
+                max_budget=2.0,
+                budget_duration=None,
+                window_spend=0.0,
+                window_end=None,
+            ),
+            ("bob", "shadow-rag-agent"): SimpleNamespace(
+                user_id="bob",
+                agent_id="shadow-rag-agent",
+                spend=0.40,
+                max_budget=None,
+                budget_duration=None,
+                window_spend=0.0,
+                window_end=None,
+            ),
+        }
+    )
+    team_spend: Final = _FakeTable(
+        {
+            ("team-eng", "shadow-rag-agent"): SimpleNamespace(
+                team_id="team-eng",
+                agent_id="shadow-rag-agent",
+                spend=0.40,
+                max_budget=1.0,
+                default_member_max_budget=0.5,
+                budget_duration=None,
+                window_spend=0.0,
+                window_end=None,
+            )
+        }
+    )
+    store: Final = AgentBudgetStore(
+        _fake_prisma(agents=agents, user_agent=user_spend, team_agent=team_spend)  # type: ignore[arg-type]
+    )
+
+    all_agents: Final = await store.search_agents(include_discovered=True)
+    assert [a.agent_id for a in all_agents] == ["ag-1", "shadow-rag-agent"]
+    assert all_agents[0].registered is True
+    assert all_agents[1].registered is False
+    assert all_agents[1].spend == pytest.approx(0.40)
+    assert all_agents[1].user_count == 1
+    assert all_agents[1].team_count == 1
+
+    filtered: Final = await store.search_agents(search="shadow", include_discovered=True)
+    assert [a.agent_id for a in filtered] == ["shadow-rag-agent"]
+
+    registered_only: Final = await store.search_agents(include_discovered=False)
+    assert [a.agent_id for a in registered_only] == ["ag-1"]
+
+    consumers: Final = await store.list_consumers("shadow-rag-agent")
+    assert consumers.registered is False
+    assert consumers.spend == pytest.approx(0.40)
+    assert [u.user_id for u in consumers.users] == ["bob"]
+    assert [t.team_id for t in consumers.teams] == ["team-eng"]
