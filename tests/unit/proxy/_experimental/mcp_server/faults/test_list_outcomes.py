@@ -3,12 +3,14 @@ to exactly one category, wire values never carry upstream prose, and single-upst
 stay truthful to who failed."""
 
 import sys
+from collections.abc import Callable
 from typing import Final
 
 if sys.version_info < (3, 11):  # BaseExceptionGroup is a builtin only from 3.11
     from exceptiongroup import BaseExceptionGroup
 
 import httpx
+import httpx2
 import pytest
 from mcp import MCPError
 from mcp.types import ErrorData
@@ -17,6 +19,7 @@ from litellm.proxy._experimental.mcp_server.exceptions import (
     MCPServerListError,
     MCPUpstreamAuthError,
 )
+from litellm.proxy._experimental.mcp_server.outbound_credentials.types import CredError
 from litellm.proxy._experimental.mcp_server.faults.list_outcomes import (
     ServerListFault,
     ServerListOk,
@@ -326,3 +329,26 @@ def test_managed_scope_step_up_only_accepts_unambiguous_bearer_challenges(status
     wrapped = RuntimeError("transport failure")
     wrapped.__cause__ = cause
     assert upstream_insufficient_scope(wrapped) == expected
+
+
+@pytest.mark.parametrize(
+    ("error_factory", "expected_fault"),
+    (
+        (lambda: CredError.of_upstream_unavailable("token endpoint down"), "unreachable"),
+        (lambda: CredError.of_misconfigured("bad client"), "internal"),
+    ),
+)
+def test_per_user_refresh_failure_does_not_become_a_sign_in_challenge(
+    error_factory: Callable[[], CredError], expected_fault: str
+) -> None:
+    from litellm.proxy._experimental.mcp_server.faults.list_outcomes import raise_classified_list_failure
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.httpx_auth import PER_USER_OAUTH_RECOVERY_EXTENSION
+
+    request: Final = httpx2.Request("POST", "https://upstream.example.com/mcp")
+    response: Final = httpx2.Response(401, request=request)
+    response.extensions[PER_USER_OAUTH_RECOVERY_EXTENSION] = error_factory()
+    exc: Final = httpx2.HTTPStatusError("rejected", request=request, response=response)
+
+    with pytest.raises(MCPServerListError) as exc_info:
+        raise_classified_list_failure(exc, "srv")
+    assert exc_info.value.fault.tag == expected_fault
