@@ -307,8 +307,19 @@ async fn s3_team_flush_walks_listing_pages_and_removes_only_that_team() {
                     .unwrap()
                     .starts_with("AWS4-HMAC-SHA256 ")
             );
+            // `cache/<team id>/`: the team id is a 26 character ULID, query encoded after the slash
+            let prefix = received
+                .uri
+                .split("prefix=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap();
             assert!(
-                received.uri.contains("prefix=cache%2Fteam_"),
+                prefix.starts_with("cache%2F")
+                    && prefix.ends_with("%2F")
+                    && prefix.len() == "cache%2F".len() + 26 + "%2F".len(),
                 "{}",
                 received.uri
             );
