@@ -338,7 +338,8 @@ impl<S: McpJobStore, C: Clock> Job for OauthRecordCleanup<S, C> {
             event = "oauth_records_cleaned",
             grants = purged.grants,
             clients = purged.clients,
-            upstream_clients = purged.upstream_clients
+            upstream_clients = purged.upstream_clients,
+            credentials = purged.credentials
         );
         Ok(())
     }

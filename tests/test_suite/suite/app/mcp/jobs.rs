@@ -858,3 +858,116 @@ async fn oauth_cleanup_removes_expired_grants_and_unused_clients_but_keeps_activ
     })
     .await;
 }
+
+async fn credential(pool: &sqlx::PgPool, name: &str) -> Ulid {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO credentials (id, name, credential_kind, ciphertext, wrapped_dek, kek_id)
+         VALUES ($1, $2, 'oauth_client_credentials', decode('00', 'hex'), decode('00', 'hex'), 'k1')",
+        to_uuid(id),
+        name
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn upstream_client(
+    pool: &sqlx::PgPool,
+    server: McpServerId,
+    credential: Ulid,
+    expires: &str,
+) -> Ulid {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO mcp_oauth_clients (id, server_id, issuer, client_id, credential_id, expires_at)
+         VALUES ($1, $2, 'https://issuer.example.test', 'dcr-client', $3,
+                 now() + $4::text::interval)",
+        to_uuid(id),
+        to_uuid(server.ulid()),
+        to_uuid(credential),
+        expires
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn oauth_cleanup_deletes_the_sealed_credentials_of_expired_upstream_clients() {
+    bounded(async {
+        let pg = pg("mcp_jobs_dcr_cleanup").await;
+        let lock = pg.lock().await;
+        let lease = lock
+            .try_acquire(JobName("oauth_record_cleanup"))
+            .await
+            .unwrap()
+            .unwrap();
+        let repo = McpRepo::new(&pg.pools);
+        let mut servers = Vec::new();
+        for name in ["one", "two", "three", "four"] {
+            let id = McpServerId::new(Ulid::new());
+            repo.insert_server(
+                id,
+                &server(name, UpstreamTransport::Http, UpstreamAuth::None).def,
+                None,
+            )
+            .await
+            .unwrap();
+            servers.push(id);
+        }
+        // One: expired, its credential is referenced by nothing else. Two: expired, but a live
+        // server (three) still uses the credential. Four: not expired.
+        let (unshared, shared, live) = (
+            credential(&pg.pool, "unshared").await,
+            credential(&pg.pool, "shared").await,
+            credential(&pg.pool, "live").await,
+        );
+        upstream_client(&pg.pool, servers[0], unshared, "-1 hour").await;
+        upstream_client(&pg.pool, servers[1], shared, "-1 hour").await;
+        let current = upstream_client(&pg.pool, servers[3], live, "1 hour").await;
+        sqlx::query!(
+            "UPDATE mcp_servers SET credential_id = $1 WHERE id = $2",
+            to_uuid(shared),
+            to_uuid(servers[2].ulid())
+        )
+        .execute(&pg.pool)
+        .await
+        .unwrap();
+
+        let job = OauthRecordCleanup {
+            store: PgMcpJobStore::new(&pg.pools),
+            clock: SystemClock,
+        };
+        job.run_once(&lease).await.unwrap();
+
+        let clients: Vec<uuid::Uuid> =
+            sqlx::query_scalar!("SELECT id FROM mcp_oauth_clients ORDER BY id")
+                .fetch_all(&pg.pool)
+                .await
+                .unwrap();
+        assert_eq!(clients, [to_uuid(current)], "both expired clients are gone");
+        let credentials: Vec<String> =
+            sqlx::query_scalar!("SELECT name FROM credentials ORDER BY name")
+                .fetch_all(&pg.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            credentials,
+            ["live", "shared"],
+            "the unreferenced credential is deleted; the one a live server uses stays"
+        );
+        let audited: Vec<String> = sqlx::query_scalar!(
+            "SELECT target_id FROM audit_log WHERE action = 'mcp_oauth_client.expire'"
+        )
+        .fetch_all(&pg.pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, [unshared.to_string()]);
+        lock.close().await;
+        pg.close().await;
+    })
+    .await;
+}
