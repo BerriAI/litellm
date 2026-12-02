@@ -400,7 +400,16 @@ def test_spend_is_logged_when_a_payload_field_is_excluded_with_the_ledger_off(
         function_id="excluded-model-map",
     )
     logger.update_environment_variables(optional_params={}, custom_llm_provider="openai", litellm_params={})
-    response: Final = litellm.ModelResponse(id="chatcmpl-excluded-model-map", model="gpt-4o-mini")
+    response: Final = litellm.ModelResponse(
+        id="chatcmpl-excluded-model-map",
+        model="gpt-4o-mini",
+        usage=litellm.Usage(
+            prompt_tokens=2000,
+            completion_tokens=5,
+            total_tokens=2005,
+            prompt_tokens_details={"cached_tokens": 1500},
+        ),
+    )
     standard: Final = get_standard_logging_object_payload(
         kwargs=logger.model_call_details,
         init_response_obj=response,
@@ -424,6 +433,8 @@ def test_spend_is_logged_when_a_payload_field_is_excluded_with_the_ledger_off(
     assert (payload["spend"], payload["team_id"]) == (0.5, "team-1"), payload
     stored_model_map: Final = json.loads(payload["metadata"])["model_map_information"]
     assert (stored_model_map is None) is (excluded_field == "model_map_information"), stored_model_map
+    stored_usage: Final = json.loads(payload["metadata"])["usage_object"]
+    assert stored_usage["prompt_tokens_details"]["cached_tokens"] == 1500, stored_usage
 
 
 @pytest.mark.parametrize("store_prompts,redact", [(True, False), (False, False), (True, True)])
