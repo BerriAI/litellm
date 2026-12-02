@@ -30,7 +30,9 @@ class AzureAICohereConfig:
 
         return model
 
-    def _transform_request_image_embeddings(self, input: list[str], optional_params: dict) -> ImageEmbeddingRequest:
+    def _transform_request_image_embeddings(
+        self, input: list[str], optional_params: dict, model: str | None = None
+    ) -> ImageEmbeddingRequest:
         """
         Assume all str in list is base64 encoded string
         """
@@ -38,7 +40,10 @@ class AzureAICohereConfig:
         for i in input:
             embedding_input = ImageEmbeddingInput(image=i)
             image_input.append(embedding_input)
-        return ImageEmbeddingRequest(input=image_input, **optional_params)
+        request: Final[ImageEmbeddingRequest] = ImageEmbeddingRequest(input=image_input, **optional_params)
+        if model is not None:
+            request["model"] = model
+        return request
 
     def _transform_request(
         self, input: list[str], optional_params: dict, model: str
@@ -50,9 +55,9 @@ class AzureAICohereConfig:
         image_embedding_idx: Final[list[int]] = []
         for idx, i in enumerate(input):
             """
-            - is base64 -> route to image embeddings
-            - is ImageEmbeddingInput -> route to image embeddings
-            - else -> route to `/v1/embeddings`
+- is base64 -> route to image embeddings
+- is ImageEmbeddingInput -> route to image embeddings
+- else -> route to `/v1/embeddings`
             """
             if is_base64_encoded(i):
                 image_embeddings.append(i)
@@ -63,7 +68,7 @@ class AzureAICohereConfig:
 
         v1_embeddings_request: Final = EmbeddingCreateParams(input=filtered_input, model=model, **optional_params)
         image_embeddings_request: Final = self._transform_request_image_embeddings(
-            input=image_embeddings, optional_params=optional_params
+            input=image_embeddings, optional_params=optional_params, model=model
         )
 
         return image_embeddings_request, v1_embeddings_request, image_embedding_idx

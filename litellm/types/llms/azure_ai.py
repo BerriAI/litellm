@@ -13,6 +13,7 @@ EncodingFormat = Literal["base64", "binary", "float", "int8", "ubinary", "uint8"
 
 class ImageEmbeddingRequest(TypedDict, total=False):
     input: Required[list[ImageEmbeddingInput]]
+    model: str
     dimensions: int
     encoding_format: EncodingFormat
 
