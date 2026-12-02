@@ -107,7 +107,7 @@ async fn license_view(server: &ServerProcess) -> Value {
 }
 
 /// A license signed by a test key: well formed, but not by a key this binary trusts.
-fn untrusted_license() -> Vec<u8> {
+pub(crate) fn untrusted_license() -> Vec<u8> {
     let keys = TestKeys::load().unwrap();
     let key = keys.key("lic-test-a").unwrap();
     let now = Timestamp::now();
