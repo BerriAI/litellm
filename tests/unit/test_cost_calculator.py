@@ -933,26 +933,29 @@ def test_completion_cost_bills_requested_model_regional_row_when_response_names_
     assert cost == pytest.approx(_token_rates_cost(litellm.model_cost["bedrock/eu-central-1/sol-regional-test"], usage))
 
 
+@pytest.mark.parametrize("provider", ["openai", "anthropic"], ids=["python_priced", "rust_priced"])
 def test_completion_cost_keeps_served_row_rates_filled_by_a_rule_over_the_requested_alias(
-    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    monkeypatch.setitem(litellm.model_cost, "sol-fill-snapshot-test", {"litellm_provider": "openai", "mode": "chat"})
+    monkeypatch.setitem(litellm.model_cost, "sol-fill-snapshot-test", {"litellm_provider": provider, "mode": "chat"})
     monkeypatch.setitem(
         litellm.model_cost,
         "sol-fill-alias-test",
-        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 3e-6, "output_cost_per_token": 7e-6},
+        {"litellm_provider": provider, "mode": "chat", "input_cost_per_token": 3e-6, "output_cost_per_token": 7e-6},
     )
     filled_rates: Final = {"input_cost_per_token": 5e-6, "output_cost_per_token": 11e-6}
     usage: Final = Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
     response: Final = ModelResponse(model="sol-fill-snapshot-test", choices=[], usage=usage)
-    response._hidden_params.update({"litellm_model_name": "openai/sol-fill-alias-test", "custom_llm_provider": "openai"})
+    response._hidden_params.update(
+        {"litellm_model_name": f"{provider}/sol-fill-alias-test", "custom_llm_provider": provider}
+    )
     previous_rules: Final = list(get_fallback_generalization_rules())
     set_fallback_generalizations(
         [
             {
                 "name": "sol-fill-snapshot-rates",
                 "pattern": r"^sol-fill-snapshot-test$",
-                "fill_missing_for_providers": ["openai"],
+                "fill_missing_for_providers": [provider],
                 "model_info": filled_rates,
             }
         ]

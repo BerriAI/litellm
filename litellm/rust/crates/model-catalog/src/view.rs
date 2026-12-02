@@ -185,14 +185,17 @@ impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
     }
 
     fn lookup(&self, model: &str, provider: CostProvider) -> candidates::ModelInfoLookup {
-        match CatalogReads::new(self.table, &self.context.rules)
-            .model_info_of(model, Some(provider.into()))
-        {
-            ModelInfoOf::Row(found) => candidates::ModelInfoLookup::Row {
-                rates: self.rates_at(&found.key),
-                key: found.key,
+        let reads = CatalogReads::new(self.table, &self.context.rules);
+        let found = reads.model_info_of(model, Some(provider.into()));
+        let declared = reads
+            .fields_of(&found)
+            .map_or(Rates::Undeclared, |fields| rates(&fields));
+        match found {
+            ModelInfoOf::Row(row) => candidates::ModelInfoLookup::Row {
+                key: row.key,
+                rates: declared,
             },
-            ModelInfoOf::Rule(rule) => candidates::ModelInfoLookup::Rule(rates(&rule.row)),
+            ModelInfoOf::Rule(_) => candidates::ModelInfoLookup::Rule(declared),
             ModelInfoOf::Unmapped => candidates::ModelInfoLookup::Missing,
         }
     }
