@@ -618,7 +618,11 @@ async fn the_agent_a_call_and_an_agent_chat_resolved_to_is_recorded() {
             request("POST", "/a2a/ghost", Some(site.key()), Body::from(RPC)),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "a JSON-RPC refusal travels as 200");
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "an unknown agent is a JSON-RPC 404 on the invoke route"
+        );
         let seen = records(&sink, 2).await;
         assert!(seen.iter().filter(|r| r.agent_id.is_none()).count() == 1);
 

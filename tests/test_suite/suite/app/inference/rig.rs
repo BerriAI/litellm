@@ -2006,17 +2006,20 @@ impl litellm_ports::provider::ChatProvider for StubChat {
         } else {
             "stop"
         };
-        let response = serde_json::from_value(json!({
-            "id": "stub-1", "object": "chat.completion", "created": 1, "model": call.request.model,
-            "choices": [{"index": 0, "message": message,
-                         "finish_reason": finish_reason}],
-        }));
         let mut usage = self
             .reported
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .unwrap_or_else(|| self.usage.clone());
+        let prompt = usage.input_uncached.saturating_add(usage.cache_read);
+        let response = serde_json::from_value(json!({
+            "id": "stub-1", "object": "chat.completion", "created": 1, "model": call.request.model,
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": prompt, "completion_tokens": usage.output_text,
+                      "total_tokens": prompt.saturating_add(usage.output_text)},
+        }));
         if self.overflow.load(Ordering::SeqCst) {
             usage.input_uncached = u64::MAX;
             usage.cache_read = 1;

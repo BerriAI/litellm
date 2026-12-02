@@ -21,7 +21,9 @@ use litellm_ports::tenancy::Actor;
 use super::identity::{
     ManagedCaller, ManagedIdentityError, ManagedIdentityVerifier, TrustedProviders,
 };
-use crate::auth::{ApiCredentials, AuthError, Credentials, Principal, RequestContext, system_principal};
+use crate::auth::{
+    ApiCredentials, AuthError, Credentials, Principal, RequestContext, agent_system_principal,
+};
 use crate::config::SnapshotHandle;
 use crate::identity::api_auth::{ApiAuthentication, GrantedMcp, McpAuthenticated};
 
@@ -104,15 +106,12 @@ where
             tracing::info!(event = "auth_rejected", reason = "managed_global_agent");
             return Err(AuthError::Unauthenticated);
         };
-        let mut principal = system_principal(&self.snapshot.load(), Some(owner))?;
-        principal.agent = Some(caller.agent);
-        principal.scopes = std::collections::BTreeSet::from([scope]);
-        principal.subject.caller = litellm_domain::authz::Caller::External {
-            user: None,
-            method: litellm_domain::authz::AuthMethod::System,
-            scopes: principal.scopes.clone(),
-        };
-        Ok(Arc::new(principal))
+        Ok(Arc::new(agent_system_principal(
+            &self.snapshot.load(),
+            owner,
+            caller.agent,
+            scope,
+        )?))
     }
 
     /// Whether the credentials are a managed identity's: such a caller never administers.

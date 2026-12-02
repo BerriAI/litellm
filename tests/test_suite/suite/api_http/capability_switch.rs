@@ -51,6 +51,7 @@ fn every_path_form_of_a_family_maps_to_it_and_other_paths_to_none() {
         ("/v1/evals/e_1/runs", Some(Evals)),
         ("/v1/skills/s_1/archive", Some(Skills)),
         ("/.well-known/skills/index.json", Some(Skills)),
+        ("/.well-known/agent-skills/index.json", Some(Skills)),
         ("/v1beta/models/gemini:generateContent", Some(Gemini)),
         ("/v1beta/interactions/i_1", Some(Gemini)),
         ("/a2a/agent_1/message/send", Some(A2a)),
@@ -209,15 +210,20 @@ const NOT_FAMILIES: &[(&str, &str)] = &[
     ("harness", "no switch ruled (register open item)"),
     ("guardrails", "own switch: [guardrails] enabled"),
     ("sessions", "no switch ruled (register open item)"),
+    ("claude-code-gateway", "no switch ruled (register open item)"),
+    ("compliance", "no switch ruled (register open item)"),
 ];
 
-/// The routes of the `inference` tag that are not endpoint families: the model list, the utility
-/// routes and the client event log.
+/// The routes of the `inference` and `media` tags that are not endpoint families: the model list,
+/// the utility routes, the client event log and the RAG routes (no switch ruled, register open
+/// item).
 const NOT_FAMILY_PATHS: &[&str] = &[
     "/v1/models",
     "/utils/",
     "/api/event_logging/",
     "/harness/v1/models",
+    "/rag/",
+    "/v1/rag/",
 ];
 
 #[test]
@@ -237,7 +243,7 @@ fn every_route_of_the_served_table_belongs_to_a_family_or_is_listed() {
                 families.insert(family);
             }
             None if NOT_FAMILIES.iter().any(|(listed, _)| listed == tag) => {}
-            None if tag == "inference"
+            None if matches!(tag.as_str(), "inference" | "media")
                 && NOT_FAMILY_PATHS
                     .iter()
                     .any(|prefix| path.starts_with(prefix)) => {}

@@ -87,6 +87,9 @@ impl SemanticStore for MemStore {
         entry: SemanticEntry,
     ) -> BoxFuture<'a, Result<(), SemanticError>> {
         Box::pin(async move {
+            if self.unavailable.load(Ordering::SeqCst) {
+                return Err(SemanticError::Unavailable);
+            }
             let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
             entries.retain(|(entry_ns, old)| !(entry_ns == ns && old.id == entry.id));
             entries.push((*ns, entry));

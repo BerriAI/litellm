@@ -24,17 +24,25 @@ use litellm_api_http::inbound::{InboundConfig, Plane, apply};
 use litellm_api_http::inference::{
     AgentChatEntry, AuthHeaderNames, EVENT_LOGGING_MAX_BYTES, Edge, router,
 };
+use litellm_api_http::jobs::attach_runs;
 use litellm_api_http::ops::DrainState;
 use litellm_api_http::realtime::RealtimeEdge;
-use litellm_app::SystemClock;
 use litellm_app::inference::models::Models;
+use litellm_app::jobs::runs::{
+    AssistantsRunsEndpoint, AssistantsRunsService, EvalRunsEndpoint, EvalRunsService,
+    InteractionsBackground, InteractionsService,
+};
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
 use litellm_app::ops::{Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter};
+use litellm_app::pricing::versions::{PriceBook, StoredPriceBook};
+use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::ids::{DeploymentId, RequestId};
 use litellm_domain::ratelimit::LimitCheck;
-use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::router::{Timeouts, UpstreamErrorClass};
+use litellm_infra_postgres::admin_pricing::PgPricingAdminRepo;
 use litellm_infra_postgres::audit::PgAuditSink;
+use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisLimiter, RedisMode};
 use litellm_ports::limits::{AuthFailureScope, RateLimiter};
@@ -129,6 +137,58 @@ fn throttle(redis: &TestRedis, client: RedisClient, per_minute: u64) -> Arc<dyn 
     ))
 }
 
+/// `app` with the eval run, assistants run and interactions services its job routes read, built
+/// over the services of `rig` as the server builds them.
+fn with_runs(rig: &Rig, app: Router) -> Router {
+    let svc = rig.services();
+    let registry = Arc::clone(&svc.providers);
+    let budget = Duration::from_secs(60);
+    let eval_endpoint = Arc::new(EvalRunsEndpoint::new(
+        Arc::clone(&registry),
+        Timeouts::default(),
+        budget,
+    ));
+    let run_endpoint = Arc::new(AssistantsRunsEndpoint::new(
+        Arc::clone(&registry),
+        Timeouts::default(),
+        budget,
+    ));
+    let interaction_endpoint = Arc::new(InteractionsBackground::new(
+        registry,
+        Timeouts::default(),
+        budget,
+    ));
+    let book: Arc<dyn PriceBook> = Arc::new(StoredPriceBook::new(
+        PgCatalogStore::new(rig.pools(), Arc::new(UlidGen)),
+        PgPricingAdminRepo::new(rig.pools()),
+    ));
+    attach_runs(
+        app,
+        Arc::new(EvalRunsService::new(
+            Arc::clone(&svc.jobs),
+            eval_endpoint,
+            Arc::clone(&svc.resources),
+            svc.snapshot.clone(),
+            Arc::clone(&svc.clock),
+        )),
+        Arc::new(AssistantsRunsService::new(
+            Arc::clone(&svc.jobs),
+            run_endpoint,
+            Arc::clone(&svc.resources),
+            svc.snapshot.clone(),
+            book,
+            Arc::clone(&svc.clock),
+        )),
+        Arc::new(InteractionsService::new(
+            Arc::clone(&svc.jobs),
+            interaction_endpoint,
+            Arc::clone(&svc.resources),
+            svc.snapshot.clone(),
+            Arc::clone(&svc.clock),
+        )),
+    )
+}
+
 impl Site {
     pub(super) async fn open(case: &str, setup: Setup, event_log_per_minute: u64) -> Site {
         let rig = Rig::open(case, setup).await;
@@ -150,15 +210,18 @@ impl Site {
             true,
         ));
         let drain = DrainState::new();
-        let app = router(
-            rig.services(),
-            edge(
-                &rig,
-                Arc::clone(&gate),
-                Arc::clone(&shared),
-                Arc::clone(&drain),
-                None,
-                Duration::from_secs(1),
+        let app = with_runs(
+            &rig,
+            router(
+                rig.services(),
+                edge(
+                    &rig,
+                    Arc::clone(&gate),
+                    Arc::clone(&shared),
+                    Arc::clone(&drain),
+                    None,
+                    Duration::from_secs(1),
+                ),
             ),
         );
         Site {

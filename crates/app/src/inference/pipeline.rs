@@ -374,8 +374,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let started = Instant::now();
         let span = tracing::info_span!("request", request_id = %inbound.request_id);
         let mut seen = Observed::default();
-        let result = self
-            .execute(inbound, staged, started, &mut seen)
+        let result = Box::pin(self.execute(inbound, staged, started, &mut seen))
             .instrument(span)
             .await;
         self.record(&seen, &result, started);
@@ -445,8 +444,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .auth
             .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
             .await?;
-        self.execute_as(principal, inbound, staged, started, seen, None)
-            .await
+        Box::pin(self.execute_as(principal, inbound, staged, started, seen, None)).await
     }
 
     /// A call the gateway makes for a guardrail, as the caller of the request it belongs to and
@@ -463,17 +461,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let started = Instant::now();
         let span = tracing::info_span!("request", request_id = %inbound.request_id);
         let mut seen = Observed::default();
-        let result = self
-            .execute_as(
-                principal,
-                inbound,
-                Some(request),
-                started,
-                &mut seen,
-                Some(call),
-            )
-            .instrument(span)
-            .await;
+        let result = Box::pin(self.execute_as(
+            principal,
+            inbound,
+            Some(request),
+            started,
+            &mut seen,
+            Some(call),
+        ))
+        .instrument(span)
+        .await;
         if !call.later_round() {
             self.record(&seen, &result, started);
         }
@@ -499,27 +496,26 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 (Source::Json(body), provenance.domain, provenance.invalid)
             }
         };
-        let (frozen, row) = self
-            .freeze(
-                (
-                    inbound.request_id,
-                    &inbound.cancel,
-                    inbound.client_headers(),
-                    inbound.trace,
-                    internal,
-                    inbound.headers.as_slice(),
-                    Some(Arc::new(RequestEdge {
-                        ctx: inbound.ctx.clone(),
-                        headers: inbound.headers.clone(),
-                    })),
-                ),
-                started,
-                principal,
-                source,
-                controls,
-                domain,
-            )
-            .await?;
+        let (frozen, row) = Box::pin(self.freeze(
+            (
+                inbound.request_id,
+                &inbound.cancel,
+                inbound.client_headers(),
+                inbound.trace,
+                internal,
+                inbound.headers.as_slice(),
+                Some(Arc::new(RequestEdge {
+                    ctx: inbound.ctx.clone(),
+                    headers: inbound.headers.clone(),
+                })),
+            ),
+            started,
+            principal,
+            source,
+            controls,
+            domain,
+        ))
+        .await?;
         seen.labels = Some(self.labels(&row, "none"));
         seen.tenant = tenant_dims(&frozen.principal, &frozen.controls.tags);
         seen.spent = Arc::clone(&frozen.spent);
@@ -527,7 +523,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             svc.metrics
                 .routing(&self.labels(&row, "none"), RoutingEvent::ProvenanceInvalid);
         });
-        self.serve(frozen, &row, seen).await
+        Box::pin(self.serve(frozen, &row, seen)).await
     }
 
     fn parse_body(&self, inbound: &Inbound) -> Result<(Value, RequestControls), AppError> {
@@ -1317,20 +1313,22 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .as_ref()
             .is_some_and(|meta| meta.background.is_some())
         {
-            return self.serve_background(f, row, ticket, affinity).await;
+            return Box::pin(self.serve_background(f, row, ticket, affinity)).await;
         }
         if f.streaming {
             if let Some(mock) = f.controls.mock.clone() {
-                return self.serve_mock_stream(f, row, ticket, mock, seen).await;
+                return Box::pin(self.serve_mock_stream(f, row, ticket, mock, seen)).await;
             }
-            return self.serve_upstream(f, row, ticket, affinity, seen).await;
+            return Box::pin(self.serve_upstream(f, row, ticket, affinity, seen)).await;
         }
         if let Some(mock) = f.controls.mock.clone() {
-            return self.serve_mock(f, row, ticket, mock, seen).await;
+            return Box::pin(self.serve_mock(f, row, ticket, mock, seen)).await;
         }
-        match self.serve_cached(&f, row, ticket, seen).await? {
+        match Box::pin(self.serve_cached(&f, row, ticket, seen)).await? {
             Cached::Served(response) => Ok(response),
-            Cached::Miss(ticket) => self.serve_upstream(f, row, ticket, affinity, seen).await,
+            Cached::Miss(ticket) => {
+                Box::pin(self.serve_upstream(f, row, ticket, affinity, seen)).await
+            }
         }
     }
 

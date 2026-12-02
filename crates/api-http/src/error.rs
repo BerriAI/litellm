@@ -117,6 +117,8 @@ pub const RESERVED_CODES: &[&str] = &[
     "background_capacity",
     "unsupported_file_type",
     "conversation_not_supported",
+    "cache_control_forbidden",
+    "pdf_too_large_for_inline_extraction",
 ];
 
 /// The error dialect of the endpoint that was called.

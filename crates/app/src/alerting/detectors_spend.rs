@@ -393,7 +393,7 @@ impl DailyReport {
                     })).collect::<Vec<_>>(),
                     "slowest_seconds_per_output_token": slowest.iter().take(self.top).map(|(d, rate)| json!({
                         "deployment": d.deployment.to_string(),
-                        "seconds_per_output_token": rate.to_string(),
+                        "seconds_per_output_token": rate.normalize().to_string(),
                         "output_tokens": d.output_tokens,
                     })).collect::<Vec<_>>(),
                 }),

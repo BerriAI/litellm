@@ -156,7 +156,7 @@ async fn check<A: ApiAuthentication + 'static>(
 ) -> Response {
     let (parts, body) = req.into_parts();
     if let Err(response) = authenticate(api, &parts).await {
-        return *response;
+        return private(*response);
     }
     let body: CheckBody = match read_body(body).await {
         Ok(body) => body,

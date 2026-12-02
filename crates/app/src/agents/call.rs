@@ -283,6 +283,33 @@ fn input_text(request: &RpcRequest) -> String {
     request.params.to_string()
 }
 
+/// What the guardrails of an agent read of a call: the text of every text part of its message, and
+/// the JSON of every other part, so that no part escapes the check. Params that carry no parts are
+/// read whole.
+fn guarded_text(request: &RpcRequest) -> String {
+    let Some(parts) = request
+        .params
+        .get("message")
+        .and_then(|message| message.get("parts"))
+        .and_then(Value::as_array)
+    else {
+        return input_text(request);
+    };
+    parts
+        .iter()
+        .map(|part| {
+            match (
+                part.get("kind").and_then(Value::as_str),
+                part.get("text").and_then(Value::as_str),
+            ) {
+                (None | Some("") | Some("text"), Some(text)) => text.to_owned(),
+                _ => part.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// How an agent is reached: its A2A server, or the bridge of its platform.
 enum Upstream {
     A2a {
@@ -580,7 +607,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         let answer = self
             .p
             .guardrails
-            .check_input(principal, &agent.spec.guardrails, &input_text(rpc_request))
+            .check_input(principal, &agent.spec.guardrails, &guarded_text(rpc_request))
             .await;
         guardrail_refusal(answer, (agent, &rpc_request.id), "message")
     }
