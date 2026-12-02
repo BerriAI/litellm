@@ -3708,6 +3708,17 @@ pub(crate) struct RagSection {
     pub(crate) pdf_worker_path: Option<PathBuf>,
     pub(crate) pdf_worker_memory_mib: u64,
     pub(crate) pdf_worker_cpu_seconds: u64,
+    pub(crate) query_default_top_k: u32,
+    pub(crate) query_max_top_k: u32,
+    pub(crate) query_default_top_n: u32,
+    pub(crate) query_context_max_bytes: usize,
+    pub(crate) query_context_max_chunks: usize,
+    pub(crate) query_rerank_max_bytes: usize,
+    pub(crate) query_rerank_timeout_seconds: u64,
+    pub(crate) pdf_max_pages: usize,
+    pub(crate) pdf_max_chars: usize,
+    pub(crate) pdf_timeout_seconds: u64,
+    pub(crate) ocr_timeout_seconds: u64,
 }
 
 impl Default for RagSection {
@@ -3719,6 +3730,17 @@ impl Default for RagSection {
             pdf_worker_path: None,
             pdf_worker_memory_mib: 1024,
             pdf_worker_cpu_seconds: 30,
+            query_default_top_k: 10,
+            query_max_top_k: 100,
+            query_default_top_n: 5,
+            query_context_max_bytes: 32 * 1024,
+            query_context_max_chunks: 20,
+            query_rerank_max_bytes: 256 * 1024,
+            query_rerank_timeout_seconds: 30,
+            pdf_max_pages: 5000,
+            pdf_max_chars: 50_000_000,
+            pdf_timeout_seconds: 60,
+            ocr_timeout_seconds: 300,
         }
     }
 }
@@ -3755,6 +3777,72 @@ impl RagSection {
             1,
             MAX_PDF_WORKER_CPU_SECONDS,
         )?;
+        within(
+            "rag.query_max_top_k",
+            self.query_max_top_k,
+            1,
+            MAX_RAG_TOP_K,
+        )?;
+        within(
+            "rag.query_default_top_k",
+            self.query_default_top_k,
+            1,
+            self.query_max_top_k,
+        )?;
+        within(
+            "rag.query_default_top_n",
+            self.query_default_top_n,
+            1,
+            self.query_max_top_k,
+        )?;
+        within(
+            "rag.query_context_max_bytes",
+            self.query_context_max_bytes,
+            1024,
+            MAX_RAG_CONTEXT_BYTES,
+        )?;
+        within(
+            "rag.query_context_max_chunks",
+            self.query_context_max_chunks,
+            1,
+            MAX_RAG_CHUNKS,
+        )?;
+        within(
+            "rag.query_rerank_max_bytes",
+            self.query_rerank_max_bytes,
+            1024,
+            MAX_RAG_CONTEXT_BYTES,
+        )?;
+        within(
+            "rag.query_rerank_timeout_seconds",
+            self.query_rerank_timeout_seconds,
+            1,
+            MAX_RAG_RERANK_TIMEOUT_SECONDS,
+        )?;
+        within(
+            "rag.pdf_max_pages",
+            self.pdf_max_pages,
+            1,
+            MAX_RAG_PDF_PAGES,
+        )?;
+        within(
+            "rag.pdf_max_chars",
+            self.pdf_max_chars,
+            1,
+            MAX_RAG_PDF_CHARS,
+        )?;
+        within(
+            "rag.pdf_timeout_seconds",
+            self.pdf_timeout_seconds,
+            1,
+            MAX_RAG_RERANK_TIMEOUT_SECONDS,
+        )?;
+        within(
+            "rag.ocr_timeout_seconds",
+            self.ocr_timeout_seconds,
+            1,
+            MAX_RAG_RERANK_TIMEOUT_SECONDS,
+        )?;
         match &self.pdf_worker_path {
             Some(path) if !path.is_file() => Err(invalid(
                 "rag.pdf_worker_path",
@@ -3762,6 +3850,31 @@ impl RagSection {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// The bounds of a RAG query as the pipeline checks them.
+    pub(crate) fn query_limits(&self) -> litellm_app::inference::rag::RagQueryLimits {
+        litellm_app::inference::rag::RagQueryLimits {
+            default_top_k: self.query_default_top_k,
+            max_top_k: self.query_max_top_k,
+            default_top_n: self.query_default_top_n,
+            context_max_bytes: self.query_context_max_bytes,
+            context_max_chunks: self.query_context_max_chunks,
+            rerank_max_bytes: self.query_rerank_max_bytes,
+            rerank_timeout: Duration::from_secs(self.query_rerank_timeout_seconds),
+        }
+    }
+
+    /// The bounds of an ingest as the service checks them.
+    pub(crate) fn ingest_limits(&self) -> litellm_app::inference::rag::IngestLimits {
+        litellm_app::inference::rag::IngestLimits::new(
+            self.pdf_buffer_limit,
+            (self.pdf_max_pages, self.pdf_max_chars),
+            (
+                Duration::from_secs(self.pdf_timeout_seconds),
+                Duration::from_secs(self.ocr_timeout_seconds),
+            ),
+        )
     }
 
     pub(crate) fn isolation(&self) -> &'static str {
@@ -3778,6 +3891,12 @@ const MAX_PDF_CONCURRENT: usize = 64;
 const MIN_PDF_WORKER_MEMORY_MIB: u64 = 64;
 const MAX_PDF_WORKER_MEMORY_MIB: u64 = 16 * 1024;
 const MAX_PDF_WORKER_CPU_SECONDS: u64 = 600;
+const MAX_RAG_TOP_K: u32 = 1000;
+const MAX_RAG_CHUNKS: usize = 1000;
+const MAX_RAG_PDF_PAGES: usize = 100_000;
+const MAX_RAG_PDF_CHARS: usize = 1_000_000_000;
+const MAX_RAG_CONTEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RAG_RERANK_TIMEOUT_SECONDS: u64 = 300;
 
 fn within<T: PartialOrd + fmt::Display + Copy>(
     key: &str,

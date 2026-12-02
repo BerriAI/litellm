@@ -5,6 +5,7 @@
 //! before the upstream call, the others are dispatched with it, and every one of them settles in
 //! the transaction that settles the call.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
@@ -86,21 +87,22 @@ pub struct AttachedPlan {
 }
 
 /// The fixed order of the roles: the slots run through the roles in this order, and through the
-/// mounts of one role in the order they were mounted.
+/// mounts of one role in the order they were mounted. The RAG roles come first so that the
+/// retrieved context exists before a pre-call guardrail inspects the request.
 fn rank(role: AttachedRole) -> u8 {
     match role {
-        AttachedRole::GuardrailPre => 0,
-        AttachedRole::GuardrailDuring => 1,
-        AttachedRole::GuardrailPost => 2,
-        AttachedRole::GuardrailLogging => 3,
-        AttachedRole::RouterClassifier => 4,
-        AttachedRole::RouterEmbedding => 5,
-        AttachedRole::CacheEmbedding => 6,
-        AttachedRole::ToolFilterEmbedding => 7,
-        AttachedRole::Compaction => 8,
-        AttachedRole::RagEmbedding => 9,
-        AttachedRole::RagRerank => 10,
-        AttachedRole::RagVectorSearch => 11,
+        AttachedRole::RagEmbedding => 0,
+        AttachedRole::RagVectorSearch => 1,
+        AttachedRole::RagRerank => 2,
+        AttachedRole::GuardrailPre => 3,
+        AttachedRole::GuardrailDuring => 4,
+        AttachedRole::GuardrailPost => 5,
+        AttachedRole::GuardrailLogging => 6,
+        AttachedRole::RouterClassifier => 7,
+        AttachedRole::RouterEmbedding => 8,
+        AttachedRole::CacheEmbedding => 9,
+        AttachedRole::ToolFilterEmbedding => 10,
+        AttachedRole::Compaction => 11,
     }
 }
 
@@ -348,6 +350,29 @@ pub enum AttachedReject {
         cause: GuardrailUnavailable,
         retry_after: Option<Duration>,
     },
+    /// The operation failed in a way that ends the request (a retrieval that could not be
+    /// served): the error is the one the request answers.
+    Failed(AttachedFailure),
+}
+
+/// The failures an attached operation can end its request with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttachedFailure {
+    NotFound,
+    Upstream(litellm_ports::provider::UpstreamError),
+    InvalidRequest(String),
+    Internal(&'static str),
+}
+
+impl From<AppError> for AttachedFailure {
+    fn from(error: AppError) -> AttachedFailure {
+        match error {
+            AppError::NotFound => AttachedFailure::NotFound,
+            AppError::Upstream(failure) => AttachedFailure::Upstream(failure),
+            AppError::InvalidRequest { reason } => AttachedFailure::InvalidRequest(reason),
+            _ => AttachedFailure::Internal("an attached operation failed"),
+        }
+    }
 }
 
 impl From<AttachedReject> for AppError {
@@ -357,6 +382,12 @@ impl From<AttachedReject> for AppError {
             AttachedReject::Unavailable { cause, retry_after } => {
                 AppError::GuardrailUnavailable { cause, retry_after }
             }
+            AttachedReject::Failed(failure) => match failure {
+                AttachedFailure::NotFound => AppError::NotFound,
+                AttachedFailure::Upstream(failure) => AppError::Upstream(failure),
+                AttachedFailure::InvalidRequest(reason) => AppError::InvalidRequest { reason },
+                AttachedFailure::Internal(what) => AppError::Internal(what),
+            },
         }
     }
 }
@@ -758,7 +789,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// `f` with the request replaced by `body`: its estimate and bound computed again.
     async fn refreeze(&self, f: Frozen<E>, body: Value) -> Result<Frozen<E>, AppError> {
         let svc = &*self.svc;
-        let req: E::Req = serde_json::from_value(body).map_err(|_| {
+        let mut req: E::Req = serde_json::from_value(body).map_err(|_| {
             AppError::Internal("an attached operation produced a request the endpoint cannot serve")
         })?;
         if E::model(&req) != E::model(&f.req) {
@@ -767,6 +798,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             ));
         }
         E::check(&req, &svc.cfg).map_err(|reason| AppError::InvalidRequest { reason })?;
+        // What the operation put in the request (the retrieved context of a RAG query) is text the
+        // pre-call plugins and guardrails have not seen: the chain runs again on the request that
+        // will be sent, so it can mask or refuse that text like the user's own, and the view and
+        // the request log hold what is actually sent.
+        let row = crate::router::group_row(&f.snapshot, &f.principal, f.requested.group)
+            .cloned()
+            .ok_or(AppError::ModelNotFound)?;
+        let (chain, view) = self
+            .run_pre_call(&f.principal, &row, &mut req, &f.controls, &f.guardrails)
+            .await?;
         let input = self.estimate_input(&req).await;
         let value =
             serde_json::to_value(&req).map_err(|_| AppError::Internal("request encoding"))?;
@@ -796,6 +837,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             },
             bound,
             unboundable: f.unboundable,
+            chain: Arc::new(chain),
+            view: Arc::new(view),
             ..f
         })
     }

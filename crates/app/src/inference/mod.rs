@@ -29,6 +29,7 @@ pub mod moderations;
 pub mod ocr;
 mod pipeline;
 pub mod prompt;
+pub mod rag;
 pub mod rerank;
 mod responses;
 pub mod search;
@@ -79,8 +80,8 @@ use crate::resources::ResourceRefSet;
 
 pub use assistants_runs::{AssistantsRunCreate, DONE_FRAME, RunMeta, RunShown, RunStart};
 pub use attached::{
-    AttachedCall, AttachedDraft, AttachedError, AttachedItem, AttachedPlan, AttachedReject,
-    AttachedRun, AttachedRuntime, NoAttached, Phase, PricedAs, RequestEdge, expand,
+    AttachedCall, AttachedDraft, AttachedError, AttachedFailure, AttachedItem, AttachedPlan,
+    AttachedReject, AttachedRun, AttachedRuntime, NoAttached, Phase, PricedAs, RequestEdge, expand,
 };
 pub use audio::{SpeechAudio, SpeechEndpoint, TranscriptionEndpoint, TranslationEndpoint};
 pub use chat::ChatEndpoint;

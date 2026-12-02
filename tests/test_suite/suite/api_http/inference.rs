@@ -113,6 +113,7 @@ pub(super) fn edge(
         realtime: RealtimeEdge::new(Arc::new(PgAuditSink::new(rig.pools()))),
         agents: None,
         request_log: None,
+        rag_limits: litellm_app::inference::rag::RagQueryLimits::default(),
     }
 }
 
