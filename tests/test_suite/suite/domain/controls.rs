@@ -1668,3 +1668,42 @@ fn open_fields_need_no_grant() {
     assert!(used.iter().all(|u| u.rule == ControlRule::Open));
     assert_eq!(used.len(), 23);
 }
+
+#[test]
+fn cache_control_s_maxage_header_is_the_cache_max_age_control() {
+    use std::time::Duration;
+    let seconds = |pairs: &[(&str, &str)]| from_headers(pairs).map(|c| c.cache.max_age);
+    assert_eq!(
+        seconds(&[("Cache-Control", "no-transform, s-maxage=30")]),
+        Ok(Some(Duration::from_secs(30)))
+    );
+    assert_eq!(seconds(&[("cache-control", "max-age=30")]), Ok(None));
+    // the header and the body agree: one control
+    let same = parse_controls(
+        &headers(&[("cache-control", "s-maxage=5")]),
+        Some(&json!({ "cache": { "max_age": 5 } })),
+    );
+    assert_eq!(same.map(|c| c.cache.max_age), Ok(Some(Duration::from_secs(5))));
+    let different = parse_controls(
+        &headers(&[("cache-control", "s-maxage=5")]),
+        Some(&json!({ "cache": { "max_age": 6 } })),
+    );
+    assert_eq!(
+        different,
+        Err(ControlError::Conflict {
+            name: name("cache.max_age")
+        })
+    );
+    assert_eq!(
+        seconds(&[("cache-control", "s-maxage=1, s-maxage=2")]),
+        Err(ControlError::Conflict {
+            name: name("cache.max_age")
+        })
+    );
+    assert_eq!(
+        seconds(&[("cache-control", "s-maxage=soon")]),
+        Err(ControlError::Invalid {
+            name: name("cache.max_age")
+        })
+    );
+}
