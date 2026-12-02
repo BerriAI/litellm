@@ -495,6 +495,22 @@ pub fn promoted_method(
     Ok(method)
 }
 
+impl From<DraftOAuthClient> for StoredClient {
+    fn from(client: DraftOAuthClient) -> StoredClient {
+        StoredClient {
+            issuer: client.issuer,
+            client_id: client.client_id,
+            redirect_uris: client.redirect_uris,
+            expires_micros: client.expires_at.map(|at| at.as_microsecond()),
+            auth_method: client.token_endpoint_auth_method,
+            secret: client.client_secret.map(|held| StoredClientSecret {
+                secret: held.secret.expose().to_owned(),
+                token_endpoint: held.token_endpoint.to_string(),
+            }),
+        }
+    }
+}
+
 impl StoredClient {
     /// The secret of the client as the repository seals it; `None` for a public client. An
     /// unreadable stored endpoint makes the secret unusable, never absent.
@@ -683,6 +699,25 @@ pub trait ServerOpsFlows: Send + Sync + 'static {
         id: &str,
         client: Option<DraftOAuthClient>,
         token: Option<DraftOAuthToken>,
+    ) -> impl Future<Output = Result<(), ServerAdminError>> + Send;
+
+    /// The definition of the saved server `id` for an upstream registration of its OAuth client:
+    /// only for a caller who may write the server's owner scope, and only while the server has no
+    /// client yet.
+    fn oauth_client_target(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+    ) -> impl Future<Output = Result<McpServerDef, ServerAdminError>> + Send;
+
+    /// Stores the OAuth client a registration obtained for the saved server `id` the way saving a
+    /// draft stores the client of the draft: a confidential client's secret becomes a credential
+    /// row of the server's owner scope, in one transaction with the client row, audited.
+    fn register_oauth_client(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+        client: DraftOAuthClient,
     ) -> impl Future<Output = Result<(), ServerAdminError>> + Send;
 
     /// Saves a draft as a server: creates it from `def`, carries over the OAuth client and token
@@ -1206,17 +1241,7 @@ where
     ) -> Result<(), ServerAdminError> {
         let (mut record, user) = self.load_draft(actor, id).await?;
         if let Some(client) = client {
-            record.oauth_client = Some(StoredClient {
-                issuer: client.issuer,
-                client_id: client.client_id,
-                redirect_uris: client.redirect_uris,
-                expires_micros: client.expires_at.map(|at| at.as_microsecond()),
-                auth_method: client.token_endpoint_auth_method,
-                secret: client.client_secret.map(|held| StoredClientSecret {
-                    secret: held.secret.expose().to_owned(),
-                    token_endpoint: held.token_endpoint.to_string(),
-                }),
-            });
+            record.oauth_client = Some(StoredClient::from(client));
         }
         if let Some(token) = token {
             record.oauth_token = Some(StoredToken {
@@ -1228,6 +1253,42 @@ where
             });
         }
         self.store_draft(&record, id, user).await
+    }
+
+    async fn oauth_client_target(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+    ) -> Result<McpServerDef, ServerAdminError> {
+        let row = visible(&self.repo, actor, id).await?;
+        check(
+            actor,
+            Action::Write(AdminResource::McpServers),
+            row.def.owner_org,
+        )?;
+        if self.repo.has_oauth_client(id).await? {
+            return Err(ServerAdminError::OauthClientExists);
+        }
+        Ok(row.def)
+    }
+
+    async fn register_oauth_client(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+        client: DraftOAuthClient,
+    ) -> Result<(), ServerAdminError> {
+        let row = visible(&self.repo, actor, id).await?;
+        check(
+            actor,
+            Action::Write(AdminResource::McpServers),
+            row.def.owner_org,
+        )?;
+        let promoted = self
+            .promote_client(actor, id, row.def.owner_org, &StoredClient::from(client))
+            .await?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        Ok(self.repo.set_oauth_client(&audit, id, &promoted).await?)
     }
 
     async fn save_draft(

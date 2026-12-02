@@ -1390,6 +1390,8 @@ pub enum ServerRepoError {
     NotReviewable,
     #[error("the idempotency key was used with a different request")]
     IdempotencyMismatch,
+    #[error("the server already has an upstream OAuth client")]
+    OauthClientExists,
     #[error("database error: {0}")]
     Db(String),
 }

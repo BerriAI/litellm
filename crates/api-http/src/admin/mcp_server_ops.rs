@@ -782,6 +782,10 @@ where
             "/admin/v1/mcp-server-drafts/{id}/oauth/authorize",
             post(authorize_draft::<Au, S, O>),
         )
+        .route(
+            "/admin/v1/mcp-servers/{id}/oauth-client/register",
+            post(register_server_client::<Au, S, O>),
+        )
         .with_state(Group {
             auth,
             service: Arc::new(DraftRoutes { ops, oauth }),
@@ -800,6 +804,11 @@ impl From<DraftOAuthError> for AdminError {
                 "no_oauth_client",
                 "the draft has no client: register one, supply a `client_id`, or use an \
                  authorization server that registers clients",
+            ),
+            DraftOAuthError::AlreadyRegistered => AdminError::new(
+                StatusCode::CONFLICT,
+                "oauth_client_exists",
+                "the server already has an upstream OAuth client",
             ),
             DraftOAuthError::Busy => AdminError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -971,5 +980,41 @@ async fn authorize_draft<Au: AdminAuthority, S: ServerOpsFlows, O: DraftOAuthFlo
         .await?;
     Ok(ok(&shape(&McpDraftAuthorizeReply {
         authorization_url: url.as_str().to_owned(),
+    })))
+}
+
+/// Registers a client at the upstream authorization server of a saved server and stores it as the
+/// server's client. The write permission on the server's owner scope decides; a server that has a
+/// client already answers 409.
+async fn register_server_client<Au: AdminAuthority, S: ServerOpsFlows, O: DraftOAuthFlows>(
+    State(st): State<Group<Au, DraftRoutes<S, O>>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = request.into_parts();
+    let body: RegisterClientBody = json_body(&parts.headers, body).await?;
+    let server = id
+        .parse::<litellm_domain::ids::McpServerId>()
+        .map_err(|_| AdminError::not_found())?;
+    let client = st
+        .service
+        .oauth
+        .register_saved(
+            &caller.actor,
+            server,
+            ClientRequest {
+                client_name: body.client_name,
+                token_endpoint_auth_method: body.token_endpoint_auth_method,
+                application_type: body.application_type,
+            },
+        )
+        .await?;
+    Ok(created(&shape(&McpDraftClientView {
+        issuer: client.issuer,
+        client_id: client.client_id,
+        redirect_uris: client.redirect_uris,
+        token_endpoint_auth_method: client.token_endpoint_auth_method,
+        has_client_secret: client.has_secret,
     })))
 }
