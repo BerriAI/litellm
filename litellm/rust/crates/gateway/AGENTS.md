@@ -135,6 +135,7 @@
 - A setting the Rust client cannot honor warns and is dropped, and only a security check it cannot enforce fails boot, per `redis-resolve/AGENTS.md`
 - Boot never waits for a configured Redis (clients connect lazily). Only the env-only coordination fallback is pinged, for 2s, and treated as absent when unreachable, as in Python
 - `/health/readiness` never touches Redis, matching the proxy
+- `litellm_settings.service_callback: [prometheus_system]` alone, read once at boot by `services::is_prometheus_system`, registers `PrometheusServicesLogger`'s families (`litellm-callbacks-prometheus`'s `services`) in the process's metrics store and records every call of the gateway's Redis clients (`RedisCalls`, beside `TracingEvents`) and database pools (`DatabaseEvents`) there, with the `error_class` Python names each failure by. A call the open breaker refused is not recorded, as in Python. `admit` still sends every request of a config that sets `service_callback` to Python, until the auth, pre-call, router and provider call families are recorded too. The stored config poller's pool is built before the config is read and records nothing
 
 ## Database
 - `db::connect` (`src/db.rs`) builds `litellm_db::Pools`, and the `litellm_repositories::Database` the repositories run their queries on, from `resolve` in `db-resolve`, which takes `general_settings` and `resources.secrets` the way `redis-resolve`'s `resolve` does. No database configured, or a token auth toggle Rust cannot mint for yet, is `None`

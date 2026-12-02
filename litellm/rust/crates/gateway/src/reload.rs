@@ -1317,7 +1317,7 @@ mod tests {
         )
         .unwrap();
         let resources = crate::Resources::build(&config).unwrap();
-        let (pools, database) = crate::db::connect(&config, &resources.secrets)
+        let (pools, database) = crate::db::connect(&config, &resources.secrets, None)
             .await
             .unwrap()
             .pools()

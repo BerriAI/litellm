@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
+use litellm_callbacks_prometheus::services::Services;
 use litellm_circuit_breaker::Config as BreakerConfig;
 use litellm_config::{CacheSettings, Config, Environment, RedisSettings};
 use litellm_env::Lookup;
@@ -17,7 +18,7 @@ use litellm_redis_types::Resolution;
 use litellm_secrets::SecretResolver;
 use serde::Deserialize;
 
-use crate::{Error, Resources};
+use crate::{Error, Resources, services::RedisCalls};
 
 const ENVIRONMENT_PING_TIMEOUT: Duration = Duration::from_secs(2);
 /// `BaseCache`'s `default_ttl`, which `RedisCache` keeps while `litellm.default_redis_ttl` is unset.
@@ -80,11 +81,19 @@ pub(crate) async fn plan(config: &Config, secrets: &SecretResolver) -> Result<Pl
     })
 }
 
-pub(crate) async fn connect(config: &Config, resources: &Resources) -> Result<RedisClients, Error> {
+/// The Redis clients `config` names, whose calls are recorded in `services` when it is set.
+pub(crate) async fn connect(
+    config: &Config,
+    resources: &Resources,
+    services: Option<Arc<Services>>,
+) -> Result<RedisClients, Error> {
     let plan = plan(config, &resources.secrets).await?;
     let environment: &dyn Lookup = resources.environment.as_ref();
     let breaker = breaker_config(environment)?;
-    let events: Arc<dyn RedisEvents> = Arc::new(TracingEvents::new(environment));
+    let events: Arc<dyn RedisEvents> = Arc::new(RedisCalls {
+        logged: Arc::new(TracingEvents::new(environment)),
+        services,
+    });
     let http = resources
         .core
         .pool
@@ -303,7 +312,7 @@ mod tests {
         config: &Config,
         environment: &[(&str, &str)],
     ) -> Result<super::RedisClients, Error> {
-        super::connect(config, &resources(config, environment)).await
+        super::connect(config, &resources(config, environment), None).await
     }
 
     fn standalone(name: &str, port: u16, db: i64) -> litellm_redis_client::Target {
@@ -623,7 +632,7 @@ mod tests {
         ))
         .unwrap();
         let resources = resources(&config, &[]);
-        let clients = super::connect(&config, &resources).await.unwrap();
+        let clients = super::connect(&config, &resources, None).await.unwrap();
         let routing = super::routing(&clients, &Environment::default());
 
         routing
