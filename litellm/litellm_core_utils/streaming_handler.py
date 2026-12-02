@@ -2030,14 +2030,18 @@ class CustomStreamWrapper:
         self._response_cost_pending = True
 
     def _final_response_cost_needs_pricing(self, complete_streaming_response: object) -> bool:
+        from litellm.litellm_core_utils.streaming_chunk_builder_utils import reported_cost_is_priced_by_calculator
+
         if not self._response_cost_pending:
             return False
         self._response_cost_pending = False
         built_cost: Final = (get_hidden_params(complete_streaming_response) or {}).get("response_cost")
-        if built_cost is None:
-            return True
-        self._hidden_params["response_cost"] = built_cost
-        return False
+        if built_cost is not None:
+            self._hidden_params["response_cost"] = built_cost
+            return False
+        return not isinstance(complete_streaming_response, ModelResponse) or reported_cost_is_priced_by_calculator(
+            self.logging_obj
+        )
 
     def _record_final_response_cost(self, complete_streaming_response: object) -> None:
         if self._final_response_cost_needs_pricing(complete_streaming_response):

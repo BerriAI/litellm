@@ -8495,8 +8495,8 @@ class _PricingThreadRecordingLogging(Logging):
 
 
 @pytest.mark.asyncio
-async def test_async_stream_end_prices_an_unpriced_model_off_the_event_loop() -> None:
-    model: Final = "self-hosted-unpriced-stream-model"
+async def test_async_stream_end_prices_a_provider_billed_stream_off_the_event_loop() -> None:
+    model: Final = "grok-unpriced-stream-model"
     logging_obj: Final = _PricingThreadRecordingLogging(
         model=model,
         messages=[{"role": "user", "content": "Hey"}],
@@ -8507,7 +8507,7 @@ async def test_async_stream_end_prices_an_unpriced_model_off_the_event_loop() ->
         function_id="unpriced-stream-end",
     )
     logging_obj.update_environment_variables(
-        model=model, optional_params={}, litellm_params={}, custom_llm_provider="openai"
+        model=model, optional_params={}, litellm_params={}, custom_llm_provider="xai"
     )
     stream: Final = CustomStreamWrapper(
         completion_stream=ModelResponseListIterator(
@@ -8524,7 +8524,7 @@ async def test_async_stream_end_prices_an_unpriced_model_off_the_event_loop() ->
             ]
         ),
         model=model,
-        custom_llm_provider="openai",
+        custom_llm_provider="xai",
         logging_obj=logging_obj,
         stream_options={"include_usage": True},
     )
@@ -8592,8 +8592,8 @@ class _DisconnectsWhileTheStreamEndIsBuiltLogging(Logging):
 
 
 @pytest.mark.asyncio
-async def test_async_stream_end_logs_an_unpriced_stream_when_the_client_disconnects_while_it_is_built() -> None:
-    model: Final = "self-hosted-unpriced-stream-model"
+async def test_async_stream_end_logs_a_provider_billed_stream_when_the_client_disconnects_while_it_is_built() -> None:
+    model: Final = "grok-unpriced-stream-model"
     client_scope: Final = anyio.CancelScope()
     recorder: Final = _LoggedResponseRecorder()
     logging_obj: Final = _DisconnectsWhileTheStreamEndIsBuiltLogging(
@@ -8602,7 +8602,7 @@ async def test_async_stream_end_logs_an_unpriced_stream_when_the_client_disconne
         model,
     )
     logging_obj.update_environment_variables(
-        model=model, optional_params={}, litellm_params={}, custom_llm_provider="openai"
+        model=model, optional_params={}, litellm_params={}, custom_llm_provider="xai"
     )
     stream: Final = CustomStreamWrapper(
         completion_stream=ModelResponseListIterator(
@@ -8619,7 +8619,7 @@ async def test_async_stream_end_logs_an_unpriced_stream_when_the_client_disconne
             ]
         ),
         model=model,
-        custom_llm_provider="openai",
+        custom_llm_provider="xai",
         logging_obj=logging_obj,
     )
     stream.defer_response_cost_to_stream_end()
