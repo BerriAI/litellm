@@ -6067,12 +6067,13 @@ async def test_a_retrieve_never_hides_an_unmanaged_batch_from_the_cost_poller_th
         response=_batch_response(RAW_PROVIDER_BATCH_ID, status=reported_status),
     )
 
-    status_writes: Final = [
-        call.kwargs["data"]["status"]
+    row_writes: Final = [
+        call.kwargs["data"]
         for call in prisma_client.db.litellm_managedobjecttable.update_many.await_args_list
-        if "status" in call.kwargs["data"]
+        if "file_object" in call.kwargs["data"]
     ]
-    assert status_writes == stored_statuses
+    assert [write["status"] for write in row_writes if "status" in write] == stored_statuses
+    assert [json.loads(write["file_object"])["status"] for write in row_writes] == [reported_status]
 
 
 @pytest.mark.asyncio
