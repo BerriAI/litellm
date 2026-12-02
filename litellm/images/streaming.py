@@ -209,6 +209,7 @@ class ImageStream:
         self._logging_obj: Final = logging_obj
         self._map_exception: Final = map_exception
         self._settled = False
+        self._held: BaseModel | None = None
 
     @property
     def logging_obj(self) -> ImageStreamLogging:
@@ -217,7 +218,14 @@ class ImageStream:
     def __iter__(self) -> ImageStream:
         return self
 
+    def read_first_event(self) -> None:
+        self._held = next(self)
+
     def __next__(self) -> BaseModel:
+        held: Final = self._held
+        if held is not None:
+            self._held = None
+            return held
         try:
             event: Final = next(self._events)
         except StopIteration:
@@ -278,6 +286,7 @@ class AsyncImageStream:
         self._map_exception: Final = map_exception
         self._settled = False
         self._pending: asyncio.Future[BaseModel] | None = None
+        self._held: BaseModel | None = None
 
     @property
     def logging_obj(self) -> ImageStreamLogging:
@@ -286,7 +295,14 @@ class AsyncImageStream:
     def __aiter__(self) -> AsyncImageStream:
         return self
 
+    async def read_first_event(self) -> None:
+        self._held = await self.__anext__()
+
     async def __anext__(self) -> BaseModel:
+        held: Final = self._held
+        if held is not None:
+            self._held = None
+            return held
         try:
             event: Final = await self._read()
         except StopAsyncIteration:
