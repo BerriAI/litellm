@@ -290,6 +290,10 @@ pub struct InternalCall {
     /// The `part_index` of the call's operations: the round of a tool loop whose rounds share one
     /// request id. Zero for every other call.
     pub part_index: u32,
+    /// Set only for the rerun a built-in plugin asked for: the gateway plugins do not run on it,
+    /// because the plugin would meet itself. Every other internal call, a guarded round of a tool
+    /// loop included, keeps them.
+    pub skip_plugins: bool,
 }
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
@@ -645,7 +649,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 &row,
                 &mut req,
                 &controls,
-                (&guardrails, origin.4.is_some()),
+                (&guardrails, origin.4.is_some_and(|call| call.skip_plugins)),
             ))
             .await?;
         let plugin_controls = scope.take_controls();
@@ -848,12 +852,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         row: &ModelGroupRow,
         req: &mut E::Req,
         controls: &RequestControls,
-        (bound, internal): (&BoundGuardrails, bool),
+        (bound, skip_plugins): (&BoundGuardrails, bool),
     ) -> Result<(PluginChain, CallContextView), AppError> {
-        // A call the gateway makes itself (a rerun of a plugin, a guardrail call, a sub call) does
-        // not run the gateway plugins again: a plugin that asks the model again would otherwise
-        // meet itself.
-        let own: &[PluginBinding] = if internal { &[] } else { &self.svc.plugins };
+        // The rerun a plugin asked for does not run the gateway plugins again: the plugin would
+        // meet itself. The guardrails are bound apart from them (`bound`, from `svc.guardrails`), so
+        // a rerun keeps whatever guardrails its call carries.
+        let own: &[PluginBinding] = if skip_plugins { &[] } else { &self.svc.plugins };
         let bindings: Vec<PluginBinding> = own.iter().chain(&bound.bindings).cloned().collect();
         if E::stream(req)
             && bindings.iter().any(|binding| {

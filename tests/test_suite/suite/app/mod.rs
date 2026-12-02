@@ -33,6 +33,7 @@ mod p8_ports;
 pub(crate) mod passthrough;
 pub(crate) mod platform;
 mod plugin_assembly;
+mod plugin_rerun;
 mod plugins;
 mod policy;
 mod pricing;

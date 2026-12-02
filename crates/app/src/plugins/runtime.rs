@@ -174,6 +174,7 @@ impl<A: ApiAuthentication + 'static> PipelineRerun<A> {
             single_attempt: false,
             part_index: part,
             guarded: true,
+            skip_plugins: true,
         };
         let CallResponse { body, .. } = pipeline
             .run_internal(scope.principal, inbound, typed, call)
