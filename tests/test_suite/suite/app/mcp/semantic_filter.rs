@@ -82,6 +82,9 @@ fn vector_of(text: &str) -> Vec<f32> {
         vec![1.0, 0.0]
     } else if text.contains("calendar") {
         vec![0.0, 1.0]
+    } else if text.contains("unrelated") {
+        // Parallel to no tool vector, so no cosine reaches 1.0, the strictest threshold a setting may hold.
+        vec![0.6, 0.8]
     } else {
         vec![0.1, 0.1]
     }
@@ -383,7 +386,7 @@ async fn semantic_filter_sends_everything_when_no_tool_reaches_the_threshold() {
             ..settings(true)
         };
         let m = mount("sf_strict", strict, EMBED_MODEL, false).await;
-        let (_, outcome) = call(&m.rig, request(five_mcp_tools(), "weather and calendar")).await;
+        let (_, outcome) = call(&m.rig, request(five_mcp_tools(), "an unrelated question")).await;
         outcome.unwrap();
         assert_eq!(sent_tool_names(&m.rig).len(), 6, "nothing narrowed");
         m.rig.close().await;

@@ -775,11 +775,12 @@ where
             }
         });
         let target = self.target(p, scope, &req, request_id).await?;
-        self.enforce_policy(p, &target)?;
-        let hooks = self.catalog.hooks().freeze(p, target.resolved.server);
+        // Named before the policy runs, so a call the policy refuses is recorded with its tool.
         crate::request_log::RequestLogContext::with_current(|log| {
             log.set_tool(target.resolved.server, &target.resolved.tool.original_name);
         });
+        self.enforce_policy(p, &target)?;
+        let hooks = self.catalog.hooks().freeze(p, target.resolved.server);
         let ticket = self
             .admission
             .admit_tool(
