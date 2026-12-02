@@ -43,10 +43,11 @@ class _Ledger:
     spend: float = 0.0
     attempts: int = 0
     lock_timeouts: int = 0
+    retry_due: bool = False
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts"):
-            if not self.pending or self.attempts or args[1] is True:
+            if not self.pending or (self.attempts > 0) is not args[1] or (self.attempts and not self.retry_due):
                 return ()
             return ({"delivery_id": "delivery", "attempts": self.attempts, "accounting_payload": _PAYLOAD},)
         if "SET attempts = attempts + 1" in query:
@@ -262,3 +263,17 @@ async def test_a_lock_timeout_leaves_the_delivery_for_the_next_flush_instead_of_
     await flush_accounting_deliveries(writer, database, logger)
 
     assert (ledger.pending, ledger.attempts, ledger.spend) == (False, 0, 0.25)
+
+
+@pytest.mark.asyncio
+async def test_a_retried_delivery_backs_off_instead_of_parking_when_its_lock_timeout_message_is_translated() -> None:
+    ledger: Final = _Ledger(pending=True, unavailable=False, attempts=1, retry_due=True)
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger))
+    message: Final = "storniere Anfrage wegen Zeitüberschreitung einer Sperre"
+
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        raise DataError(data={"user_facing_error": {"message": message, "meta": {"code": "55P03", "message": message}}})
+
+    result: Final = await repository.apply_pending(apply, max_attempts=2, retry_only=True)
+
+    assert (result.failed, result.parked, ledger.attempts) == (1, (), 2)
