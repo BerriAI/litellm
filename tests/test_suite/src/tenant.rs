@@ -392,6 +392,23 @@ impl GuardrailFixture {
         Ok(())
     }
 
+    pub async fn set_logging_columns(
+        pool: &PgPool,
+        id: GuardrailId,
+        logging_only: bool,
+        in_spend: Option<bool>,
+    ) -> Result<(), SupportError> {
+        sqlx::query!(
+            "UPDATE guardrail_configs SET logging_only = $1, in_spend = $2 WHERE id = $3",
+            logging_only,
+            in_spend,
+            to_uuid(id.ulid())
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn set_stream_policy(
         pool: &PgPool,
         id: GuardrailId,

@@ -368,9 +368,14 @@ impl GuardrailApplier {
             };
         let in_spend = named
             .row
-            .params
-            .get("in_spend")
-            .and_then(serde_json::Value::as_bool)
+            .in_spend
+            .or_else(|| {
+                named
+                    .row
+                    .params
+                    .get("in_spend")
+                    .and_then(serde_json::Value::as_bool)
+            })
             .unwrap_or(metering.in_spend);
         let key = OperationKey {
             request_id,

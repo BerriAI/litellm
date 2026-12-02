@@ -798,8 +798,19 @@ async fn start(
             service: Arc::clone(service),
         }));
     }
+    let logged_content: Arc<dyn litellm_app::guardrails::logging::LoggedContent> =
+        Arc::new(litellm_app::guardrails::logging::StoredContent::new(
+            PayloadStore::new(
+                Arc::clone(&team_sealer),
+                PgEventPayloads::new(&pools),
+                Arc::new(litellm_app::UlidGen),
+                Arc::new(litellm_app::SystemClock),
+            ),
+            Arc::new(PgEventPayloads::new(&pools)),
+        ));
     let p8 = p8_wiring::build(
         P8Parts {
+            logged_content,
             cfg,
             pools: &pools,
             redis: &redis,

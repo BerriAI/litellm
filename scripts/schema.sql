@@ -981,7 +981,7 @@ CREATE TABLE guardrail_configs (
   default_on boolean NOT NULL DEFAULT false, enforced boolean NOT NULL DEFAULT false, priority integer NOT NULL DEFAULT 0,
   weight integer NOT NULL DEFAULT 1, run_in_parallel boolean NOT NULL DEFAULT false, scan_raw_request boolean NOT NULL DEFAULT false,
   stream_policy text, on_unreachable text, on_error text, timeout_ms integer CHECK (timeout_ms > 0),
-  num_retries integer CHECK (num_retries >= 0), price_override jsonb, in_spend boolean NOT NULL DEFAULT false,
+  num_retries integer CHECK (num_retries >= 0), price_override jsonb, in_spend boolean,   -- NULL = 驱动声明的缺省（Metering.in_spend），非空 = 实例显式取值
   logging_only boolean NOT NULL DEFAULT false,   -- P8 Task 43：true = 只在事后由 logging_only 消费者检查，永不阻断请求
   owner_org uuid REFERENCES organizations (id), submitted_by_team uuid REFERENCES teams (id),
   status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','pending_review','rejected')),
