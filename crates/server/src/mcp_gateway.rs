@@ -56,6 +56,7 @@ use litellm_app::mcp::session::{McpAdmission, McpGateway, ToolSearchPresentation
 use litellm_app::mcp::settings::SettingsService;
 use litellm_app::mcp::stdio_inputs::ServerStdioInputs;
 use litellm_app::mcp::stdio_specs::StdioSpecService;
+use litellm_app::oauth::authorize::SnapshotResources;
 use litellm_app::secrets::{CredentialService, OrgSealer};
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::ids::{InstanceId, UserId};
@@ -109,8 +110,8 @@ use crate::config::BootstrapConfig;
 use crate::identity_wiring::{Identity, PgGate, public_base_url};
 use crate::mcp_adapters::{
     CredentialByok, DirectoryIdpKinds, InstanceSink, LateDirectory, OidcAssertionRenewer,
-    OptionalRunner, PgTeams, Shared, SnapshotIdJagDirectory, SnapshotResources, StoredSpecs,
-    UpstreamConnect, UserActors, UserOAuthAdapter,
+    OptionalRunner, PgTeams, Shared, SnapshotIdJagDirectory, StoredSpecs, UpstreamConnect,
+    UserActors, UserOAuthAdapter,
 };
 use crate::mcp_wiring::redis_config;
 use crate::startup::{Exit, SCHEDULER, StartupError, Tasks, fail};
