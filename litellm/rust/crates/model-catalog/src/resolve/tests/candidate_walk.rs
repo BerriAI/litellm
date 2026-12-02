@@ -22,7 +22,9 @@ use serde_json::Value;
 
 use crate::CostMap;
 use crate::store::Store;
-use crate::test_support::{TestRow, TestRows, bundled_rows, context, names};
+use crate::test_support::{
+    TestRow, TestRows, bundled_rows, context, json_table, names, registered_table,
+};
 use crate::view::{CatalogView, CostLookup, KnownNames, PricingContext};
 use crate::wire::Fields;
 
@@ -430,32 +432,182 @@ fn a_bedrock_register_model_price_is_billed_like_main(
     assert_eq!(found.then, then);
 }
 
+fn walk(table: &Store<TestRows>, providers: &[&str], call: &CallIdentity) -> CandidateRows {
+    candidates(&CostLookup::new(table, &context(names(providers))), call)
+}
+
+fn models(rows: &[Tried]) -> Vec<&str> {
+    rows.iter().map(|tried| tried.model.as_str()).collect()
+}
+
+fn distinct_rows(rows: &[Tried]) -> Vec<(&str, RowProvenance)> {
+    rows.iter()
+        .map(|tried| (tried.row.key.as_str(), tried.row.provenance))
+        .fold(Vec::new(), |seen, row| match seen.contains(&row) {
+            true => seen,
+            false => seen.into_iter().chain([row]).collect(),
+        })
+}
+
+const PROFILE: &str = "us.anthropic.claude-test-9";
+const PROFILED: &str = "anthropic.claude-test-9";
+
+/// Python prices a requested cross-region profile over the model it served only on a Bedrock call
+#[rstest]
+#[case::bedrock("bedrock", "bedrock/us.anthropic.claude-test-9")]
+#[case::anthropic("anthropic", "anthropic/anthropic.claude-test-9")]
+fn a_requested_cross_region_profile_is_priced_first_only_on_bedrock(
+    #[case] provider: &str,
+    #[case] selected: &str,
+) {
+    let priced = json!({"litellm_provider": provider, "input_cost_per_token": 1e-6});
+    let table = json_table(&[(PROFILED, priced.clone()), (PROFILE, priced)]);
+
+    let found = walk(&table, &[provider], &call(provider, PROFILE, PROFILED));
+
+    assert_eq!(models(&found.rows).first(), Some(&selected));
+}
+
+/// A name that starts with a provider keeps its spelling, which keys the discount Python applies
+#[rstest]
+fn a_provider_prefixed_name_keeps_its_spelling() {
+    let table = json_table(&[(
+        "claude-test-9",
+        json!({"litellm_provider": "anthropic", "input_cost_per_token": 1e-6}),
+    )]);
+
+    let found = walk(
+        &table,
+        &["anthropic"],
+        &call(
+            "anthropic",
+            "anthropic/claude-test-9",
+            "anthropic/claude-test-9",
+        ),
+    );
+
+    assert_eq!(models(&found.rows), ["anthropic/claude-test-9"; 3]);
+}
+
+/// The served model is priced first only when its row declares a rate, else a requested model that does
+#[rstest]
+fn a_served_row_without_rates_yields_to_a_priced_requested_model() {
+    let table = json_table(&[
+        (
+            "claude-served-9",
+            json!({"litellm_provider": "anthropic", "mode": "chat"}),
+        ),
+        (
+            "claude-requested-9",
+            json!({"litellm_provider": "anthropic", "input_cost_per_token": 1e-6}),
+        ),
+    ]);
+
+    let found = walk(
+        &table,
+        &["anthropic"],
+        &call("anthropic", "claude-requested-9", "claude-served-9"),
+    );
+
+    assert_eq!(
+        models(&found.rows).first(),
+        Some(&"anthropic/claude-requested-9")
+    );
+}
+
+/// A `base_model` whose own row declares no rate is left to Python, which looks it up under other providers
+#[rstest]
+fn a_base_model_row_without_rates_is_deferred() {
+    let table = json_table(&[(
+        "claude-base-9",
+        json!({"litellm_provider": "anthropic", "mode": "chat"}),
+    )]);
+
+    let found = walk(
+        &table,
+        &["anthropic"],
+        &CallIdentity {
+            base_model: Some("claude-base-9".to_owned()),
+            ..call("anthropic", "prod-claude", "prod-claude")
+        },
+    );
+
+    assert_eq!(
+        found,
+        CandidateRows {
+            rows: Vec::new(),
+            then: AfterRows::Deferred(RustRefusal::BaseModelProvider),
+        }
+    );
+}
+
+const ROUTED_PROFILE: &str = "invoke/us.anthropic.claude-test-9";
+
+/// A `register_model` price bills a Bedrock call on every key `runtime_model_cost_registrations` reads
+#[rstest]
+#[case::as_given(ROUTED_PROFILE)]
+#[case::combined("bedrock/invoke/us.anthropic.claude-test-9")]
+#[case::provider_split("bedrock/us.anthropic.claude-test-9")]
+#[case::split(PROFILE)]
+#[case::stripped(PROFILED)]
+fn a_bedrock_registration_bills_on_each_key_python_reads(#[case] key: &str) {
+    let table = registered_table(&[(key, json!({"input_cost_per_token": 1e-6}))]);
+
+    let found = walk(
+        &table,
+        &["bedrock"],
+        &call("bedrock", ROUTED_PROFILE, ROUTED_PROFILE),
+    );
+
+    assert_eq!(
+        distinct_rows(&found.rows),
+        [(key, RowProvenance::Registered)]
+    );
+}
+
+/// The first key read decides, so cache rates alone on an earlier key defer a price on a later one
+#[rstest]
+#[case::cache_rates_first(
+    ROUTED_PROFILE,
+    PROFILED,
+    AfterRows::Deferred(RustRefusal::BedrockPricing)
+)]
+#[case::price_first(PROFILED, ROUTED_PROFILE, AfterRows::Exhausted)]
+fn the_first_bedrock_registration_read_decides(
+    #[case] cache_rates_on: &str,
+    #[case] price_on: &str,
+    #[case] then: AfterRows,
+) {
+    let table = registered_table(&[
+        (cache_rates_on, json!({"cache_read_input_token_cost": 1e-7})),
+        (price_on, json!({"input_cost_per_token": 1e-6})),
+    ]);
+
+    let found = walk(
+        &table,
+        &["bedrock"],
+        &call("bedrock", ROUTED_PROFILE, ROUTED_PROFILE),
+    );
+
+    assert_eq!(found.then, then);
+}
+
 #[rstest]
 fn a_custom_priced_deployment_priced_per_character_comes_first() {
-    let row = |fields: Value| {
-        let Value::Object(fields) = fields else {
-            panic!("a row is an object")
-        };
-        TestRow::new(fields, BTreeSet::new())
-    };
-    let table = Store::new(TestRows(
-        [
-            (
-                "dep-per-character".to_owned(),
-                row(json!({"litellm_provider": "anthropic", "input_cost_per_character": 1e-7})),
-            ),
-            (
-                "claude-test-9".to_owned(),
-                row(json!({"litellm_provider": "anthropic", "input_cost_per_token": 1e-6})),
-            ),
-        ]
-        .into_iter()
-        .collect(),
-    ));
-    let context = context(names(&["anthropic"]));
+    let table = json_table(&[
+        (
+            "dep-per-character",
+            json!({"litellm_provider": "anthropic", "input_cost_per_character": 1e-7}),
+        ),
+        (
+            "claude-test-9",
+            json!({"litellm_provider": "anthropic", "input_cost_per_token": 1e-6}),
+        ),
+    ]);
 
-    let found = candidates(
-        &CostLookup::new(&table, &context),
+    let found = walk(
+        &table,
+        &["anthropic"],
         &CallIdentity {
             custom_pricing: true,
             deployment_id: Some("dep-per-character".to_owned()),
@@ -464,10 +616,7 @@ fn a_custom_priced_deployment_priced_per_character_comes_first() {
     );
 
     assert_eq!(
-        found
-            .rows
-            .first()
-            .map(|tried| (tried.row.key.as_str(), tried.row.provenance)),
-        Some(("dep-per-character", RowProvenance::Registered))
+        distinct_rows(&found.rows).first(),
+        Some(&("dep-per-character", RowProvenance::Registered))
     );
 }
