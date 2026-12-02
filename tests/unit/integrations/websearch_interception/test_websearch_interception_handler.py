@@ -1459,3 +1459,23 @@ async def test_wildcard_reaches_every_interception_point(
     logger: Final = WebSearchInterceptionLogger(enabled_providers=enabled_providers)
 
     assert await intercepts(logger, "hosted_vllm") is intercepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "intercepts",
+    [
+        _deployment_hook_converts_web_search,
+        _pre_request_hook_converts_web_search,
+        _runs_anthropic_messages_loop,
+        _runs_chat_completion_loop,
+        _runs_responses_loop,
+    ],
+)
+async def test_provider_enum_from_the_sdk_is_intercepted_like_its_name(
+    intercepts: Callable[[WebSearchInterceptionLogger, str], Awaitable[bool]],
+    perplexity_search: respx.Route,
+):
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["bedrock"])
+
+    assert await intercepts(logger, LlmProviders.BEDROCK) is True

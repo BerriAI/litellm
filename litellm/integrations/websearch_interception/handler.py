@@ -834,7 +834,8 @@ class WebSearchInterceptionLogger(CustomLogger):
         """
         # Check if this request is for an enabled provider
         litellm_params: Final = _STR_KEYED_MAPPING.validate_python(kwargs.get("litellm_params") or {})
-        custom_llm_provider: Final = str(litellm_params.get("custom_llm_provider") or "")
+        raw_provider: Final = litellm_params.get("custom_llm_provider")
+        custom_llm_provider: Final = raw_provider if isinstance(raw_provider, str) else ""
 
         verbose_logger.debug(
             "WebSearchInterception: Pre-request hook called - custom_llm_provider=%s - enabled_providers=%s",
