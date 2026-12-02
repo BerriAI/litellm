@@ -256,6 +256,45 @@ describe("GuardrailTestPanel", () => {
     expect(screen.queryByText("Image must be 4 MB or smaller")).not.toBeInTheDocument();
   });
 
+  it("should clear a refused file's error as soon as a valid image is picked", async () => {
+    const user = userEvent.setup();
+    const finishReading = { resolve: (_dataUri: string) => {} };
+
+    render(
+      <GuardrailTestPanel
+        guardrailNames={mockGuardrailNames}
+        onSubmit={mockOnSubmit}
+        isLoading={false}
+        results={null}
+        errors={null}
+        onClose={mockOnClose}
+      />,
+    );
+
+    await user.upload(
+      screen.getByLabelText("Image (optional)"),
+      new File([new Uint8Array(4 * 1024 * 1024 + 1)], "big.png", { type: "image/png" }),
+    );
+    expect(screen.getByText("Image must be 4 MB or smaller")).toBeInTheDocument();
+
+    convertImageToBase64.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          finishReading.resolve = resolve;
+        }),
+    );
+    await user.upload(
+      screen.getByLabelText("Image (optional)"),
+      new File(["png-bytes"], "cat.png", { type: "image/png" }),
+    );
+
+    expect(screen.queryByText("Image must be 4 MB or smaller")).not.toBeInTheDocument();
+
+    await act(async () => finishReading.resolve("data:image/png;base64,Y2F0"));
+
+    expect(await screen.findByRole("img", { name: "cat.png" })).toBeInTheDocument();
+  });
+
   it("should refuse an image over 4 MB and keep the test button disabled", async () => {
     const user = userEvent.setup();
 

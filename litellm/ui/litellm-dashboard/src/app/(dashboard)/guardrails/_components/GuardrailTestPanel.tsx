@@ -65,6 +65,7 @@ export function GuardrailTestPanel({
       return;
     }
     setImage(null);
+    setImageError(null);
     const problem = guardrailTestImageProblem(file);
     if (problem) {
       setImageError(
@@ -77,7 +78,6 @@ export function GuardrailTestPanel({
     setIsReadingImage(true);
     try {
       setImage({ name: file.name, dataUri: await convertImageToBase64(file) });
-      setImageError(null);
     } catch {
       setImageError(t("guardrails.testPanel.errors.imageUnreadable"));
     } finally {
