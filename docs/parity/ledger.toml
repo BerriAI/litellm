@@ -366,6 +366,7 @@ fresh = "hours72"
 id = "g14-09"
 rows = [
   "A2-g14:GET /{mcp_server_name}/authorize",
+  "A2-g14:GET /callback",
 ]
 tests = [
   "http_mcp::oauth::bridged_server_authorizes_through_its_own_routes_and_answers_with_envelopes",
@@ -4052,3 +4053,539 @@ kind = "local"
 fresh = "hours72"
 license_gate = true
 note = "the SCIM routes are enterprise rows: unlicensed SCIM answers 403 and changes nothing"
+
+[[evidence]]
+id = "g13-01"
+rows = [
+  "A2-g13:DELETE /claude-code/plugins/{plugin_name}",
+  "A2-g13:PUT /claude-code/plugins/{plugin_name}",
+]
+tests = [
+  "http_identity::admin_platform_resources::enabling_disabling_and_replacing_need_if_match",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/memory-skills: resolves after the merge"
+
+[[evidence]]
+id = "g14-11"
+rows = [
+  "A2-g14:GET /get/mcp_semantic_filter_settings",
+  "A2-g14:PATCH /update/mcp_semantic_filter_settings",
+]
+tests = [
+  "http_mcp::admin_me::settings_sections_share_one_document_and_one_version",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-12"
+rows = [
+  "A2-g14:GET /get/mcp_tool_search_settings",
+  "A2-g14:PATCH /update/mcp_tool_search_settings",
+]
+tests = [
+  "http_mcp::admin_me::settings_sections_share_one_document_and_one_version",
+  "http_mcp::admin_me::legacy_me_route_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-13"
+rows = [
+  "A2-g14:GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD /mcp",
+]
+tests = [
+  "http_mcp::downstream::client_supplied_session_id_is_ignored",
+  "http_mcp::downstream::disabled_capability_is_32601_and_absent_from_initialize",
+  "http_mcp::downstream::host_and_origin_are_validated",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-14"
+rows = [
+  "A2-g14:MOUNT /mcp/",
+  "A2-g14:GET /mcp/enabled",
+]
+tests = [
+  "http_mcp::downstream::all_downstream_routes_answer",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-15"
+rows = [
+  "A2-g14:GET /v1/mcp/discover",
+  "A2-g14:GET /v1/mcp/openapi-registry",
+  "A2-g14:GET /v1/mcp/user-credentials",
+  "A2-g14:GET /v1/mcp/user-env-vars/status",
+]
+tests = [
+  "http_mcp::admin_me::legacy_me_route_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-16"
+rows = [
+  "A2-g14:GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD /mcp/proxy",
+  "A2-g14:MOUNT /mcp/{mcp_server_name}/mcp",
+  "A2-g14:GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD /{mcp_server_name}/mcp",
+]
+tests = [
+  "http_mcp::downstream::toolset_route_wins_over_server_route",
+  "http_mcp::downstream::all_downstream_routes_answer",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-17"
+rows = [
+  "A2-g14:GET /v1/mcp/server",
+  "A2-g14:DELETE /v1/mcp/server/{server_id}",
+  "A2-g14:GET /v1/mcp/server/{server_id}",
+]
+tests = [
+  "http_mcp::servers::server_crud_rbac_global_vs_org_private",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-18"
+rows = [
+  "A2-g14:POST /v1/mcp/server",
+]
+tests = [
+  "http_mcp::servers::server_crud_rbac_global_vs_org_private",
+  "http_mcp::admin_servers::a_saved_servers_client_needs_write_on_the_owner_and_is_stored_once_with_its_secret",
+  "http_mcp::servers::server_settings_are_written_by_an_update_and_the_default_group_must_be_usable_by_the_owner",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/mcp-debts, feature/mcp-features: resolves after the merge"
+
+[[evidence]]
+id = "g14-19"
+rows = [
+  "A2-g14:POST /v1/mcp/server/import",
+]
+tests = [
+  "http_mcp::admin_servers::import_is_one_transaction_with_per_item_results_and_rolls_back_on_failure",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-20"
+rows = [
+  "A2-g14:DELETE /v1/mcp/server/{server_id}/user-credential",
+  "A2-g14:POST /v1/mcp/server/{server_id}/user-credential",
+]
+tests = [
+  "http_mcp::admin_me::credential_writes_carry_their_own_audit_entry_and_no_secret",
+  "http_mcp::admin_me::credential_write_evicts_caches_and_revokes_redis_token_cache",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-21"
+rows = [
+  "A2-g14:GET /v1/mcp/server/{server_id}/user-credentials",
+]
+tests = [
+  "http_mcp::admin_me::user_credential_listing_is_metadata_only",
+  "http_mcp::admin_me::legacy_me_route_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-22"
+rows = [
+  "A2-g14:DELETE /v1/mcp/server/{server_id}/user-env-vars",
+  "A2-g14:GET /v1/mcp/server/{server_id}/user-env-vars",
+  "A2-g14:POST /v1/mcp/server/{server_id}/user-env-vars",
+]
+tests = [
+  "http_mcp::admin_me::credential_write_evicts_caches_and_revokes_redis_token_cache",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-23"
+rows = [
+  "A2-g14:GET /mcp/sse",
+]
+tests = [
+  "http_mcp::legacy::host_and_origin_are_validated_and_endpoint_url_is_same_origin",
+  "http_mcp::legacy::legacy_sessions_are_capped_per_owner",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-24"
+rows = [
+  "A2-g14:GET /v1/mcp/tools",
+]
+tests = [
+  "http_mcp::admin_catalog::toolset_legacy_route_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-25"
+rows = [
+  "A2-g14:GET /v1/mcp/toolset",
+  "A2-g14:POST /v1/mcp/toolset",
+  "A2-g14:PUT /v1/mcp/toolset",
+  "A2-g14:DELETE /v1/mcp/toolset/{toolset_id}",
+  "A2-g14:GET /v1/mcp/toolset/{toolset_id}",
+]
+tests = [
+  "http_mcp::servers::toolset_replace_needs_the_version_and_every_write_is_audited",
+  "http_mcp::admin_catalog::toolset_legacy_route_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-26"
+rows = [
+  "A2-g14:POST /register",
+]
+tests = [
+  "http_mcp::oauth::registration_is_ip_rate_limited",
+  "http_mcp::oauth::bridged_server_authorizes_through_its_own_routes_and_answers_with_envelopes",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-27"
+rows = [
+  "A2-g14:POST /{mcp_server_name}/token",
+]
+tests = [
+  "http_mcp::oauth::the_per_server_relay_routes_answer_anonymously_with_rfc6749_errors_and_register_public_clients",
+  "http_mcp::oauth::bridged_server_authorizes_through_its_own_routes_and_answers_with_envelopes",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g20-01"
+rows = [
+  "A2-g20:POST /guardrails",
+  "A2-g20:GET /guardrails/list",
+  "A2-g20:POST /guardrails/register",
+  "A2-g20:GET /guardrails/submissions",
+  "A2-g20:GET /guardrails/submissions/{guardrail_id}",
+  "A2-g20:POST /guardrails/submissions/{guardrail_id}/approve",
+  "A2-g20:POST /guardrails/submissions/{guardrail_id}/reject",
+  "A2-g20:GET /guardrails/{guardrail_id}",
+  "A2-g20:PATCH /guardrails/{guardrail_id}",
+  "A2-g20:PUT /guardrails/{guardrail_id}",
+  "A2-g20:GET /guardrails/{guardrail_id}/info",
+  "A2-g20:GET /v2/guardrails/list",
+]
+tests = [
+  "api_http::guardrails::org_admin_instance_goes_pending_and_global_approval_flips_it",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g20-02"
+rows = [
+  "A2-g20:GET /guardrails/ui/category_yaml/{category_name}",
+  "A2-g20:GET /guardrails/ui/major_airlines",
+  "A2-g20:POST /guardrails/validate_blocked_words_file",
+]
+tests = [
+  "api_http::guardrail_lists::shipped_files_are_readable_and_a_shipped_category_passes_validation",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g20-03"
+rows = [
+  "A2-g20:GET /guardrails/usage/detail/{guardrail_id}",
+]
+tests = [
+  "api_http::guardrail_lists::result_log_pages_cover_every_row_once_and_respect_organizations",
+  "api_http::guardrail_lists::recorded_verdicts_reach_the_usage_api_through_the_consumer",
+  "api_http::guardrail_lists::usage_is_scoped_to_the_organizations_the_caller_reads",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g20-04"
+rows = [
+  "A2-g20:GET /guardrails/usage/logs",
+]
+tests = [
+  "api_http::guardrail_lists::result_log_pages_cover_every_row_once_and_respect_organizations",
+  "api_http::guardrail_lists::recorded_verdicts_reach_the_usage_api_through_the_consumer",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g20-05"
+rows = [
+  "A2-g20:GET /guardrails/usage/overview",
+]
+tests = [
+  "api_http::guardrail_lists::recorded_verdicts_reach_the_usage_api_through_the_consumer",
+  "api_http::guardrail_lists::usage_is_scoped_to_the_organizations_the_caller_reads",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-01"
+rows = [
+  "A2-g21:POST /policies",
+  "A2-g21:DELETE /policies/{policy_id}",
+]
+tests = [
+  "http_identity::admin_policies::another_orgs_rows_do_not_exist_and_global_writes_need_the_platform",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-02"
+rows = [
+  "A2-g21:POST /policies/attachments",
+]
+tests = [
+  "http_identity::admin_policies::attachments_need_a_production_policy_and_are_listed_changed_and_removed",
+  "http_identity::admin_policies::resolve_preview_shows_what_a_request_would_get_and_fails_closed",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-03"
+rows = [
+  "A2-g21:POST /policies/attachments/estimate-impact",
+]
+tests = [
+  "http_identity::admin_policies::estimate_impact_counts_the_requests_an_attachment_would_apply_to",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-04"
+rows = [
+  "A2-g21:GET /policies/attachments/list",
+  "A2-g21:DELETE /policies/attachments/{attachment_id}",
+  "A2-g21:GET /policies/attachments/{attachment_id}",
+]
+tests = [
+  "http_identity::admin_policies::attachments_need_a_production_policy_and_are_listed_changed_and_removed",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-05"
+rows = [
+  "A2-g21:GET /policies/compare",
+  "A2-g21:GET /policies/usage/overview",
+  "A2-g21:GET /policies/{policy_id}/resolved-guardrails",
+]
+tests = [
+  "http_identity::admin_policies::compare_resolved_guardrails_and_overview_read_what_the_rows_say",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-06"
+rows = [
+  "A2-g21:GET /policies/list",
+  "A2-g21:GET /policy/list",
+]
+tests = [
+  "http_identity::admin_policies::another_orgs_rows_do_not_exist_and_global_writes_need_the_platform",
+  "http_identity::admin_policies::create_read_list_and_status_show_what_was_written",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-07"
+rows = [
+  "A2-g21:GET /policies/name/{policy_name}/versions",
+]
+tests = [
+  "http_identity::admin_policies::create_read_list_and_status_show_what_was_written",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-08"
+rows = [
+  "A2-g21:POST /policies/resolve",
+]
+tests = [
+  "http_identity::admin_policies::resolve_preview_shows_what_a_request_would_get_and_fails_closed",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-09"
+rows = [
+  "A2-g21:POST /policies/test-pipeline",
+  "A2-g21:POST /utils/test_policies_and_guardrails",
+]
+tests = [
+  "http_identity::admin_policies::test_pipeline_validates_the_pipeline_and_runs_it_for_the_callers_org",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-10"
+rows = [
+  "A2-g21:GET /policies/{policy_id}",
+  "A2-g21:GET /policy/info/{policy_name}",
+]
+tests = [
+  "http_identity::admin_policies::another_orgs_rows_do_not_exist_and_global_writes_need_the_platform",
+  "http_identity::admin_policies::create_read_list_and_status_show_what_was_written",
+  "http_identity::admin_policies::compare_resolved_guardrails_and_overview_read_what_the_rows_say",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-11"
+rows = [
+  "A2-g21:PUT /policies/{policy_id}",
+]
+tests = [
+  "http_identity::admin_policies::patch_and_status_need_if_match_and_each_failure_has_its_status",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g22-01"
+rows = [
+  "A2-g22:POST /prompts",
+]
+tests = [
+  "http_identity::admin_prompts::put_and_patch_need_if_match_and_a_stale_one_is_a_conflict",
+  "http_identity::admin_prompts::create_read_list_and_versions_show_what_was_written",
+  "http_identity::admin_prompts::writes_are_mapped_to_their_statuses",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g22-02"
+rows = [
+  "A2-g22:GET /prompts/list",
+  "A2-g22:GET /prompts/{prompt_id}",
+  "A2-g22:GET /prompts/{prompt_id}/info",
+]
+tests = [
+  "http_identity::admin_prompts::create_read_list_and_versions_show_what_was_written",
+  "http_identity::admin_prompts::writes_are_mapped_to_their_statuses",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g22-03"
+rows = [
+  "A2-g22:PATCH /prompts/{prompt_id}",
+  "A2-g22:PUT /prompts/{prompt_id}",
+]
+tests = [
+  "http_identity::admin_prompts::put_and_patch_need_if_match_and_a_stale_one_is_a_conflict",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g22-04"
+rows = [
+  "A2-g22:GET /prompts/{prompt_id}/versions",
+]
+tests = [
+  "http_identity::admin_prompts::create_read_list_and_versions_show_what_was_written",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g23-01"
+rows = [
+  "A2-g23:GET /v1/tool/list",
+  "A2-g23:GET /v1/tool/{tool_name:path}/logs",
+]
+tests = [
+  "http_mcp::admin_catalog::tool_logs_return_that_tools_calls_inside_the_visible_scope_and_the_window",
+  "http_mcp::admin_catalog::tool_management_legacy_route_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g23-02"
+rows = [
+  "A2-g23:POST /v1/tool/policy",
+]
+tests = [
+  "http_mcp::admin_catalog::team_override_is_confined_to_own_team",
+  "http_mcp::admin_catalog::tool_management_legacy_route_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g23-03"
+rows = [
+  "A2-g23:GET /v1/tool/policy/options",
+  "A2-g23:GET /v1/tool/{tool_name:path}",
+  "A2-g23:GET /v1/tool/{tool_name:path}/detail",
+  "A2-g23:DELETE /v1/tool/{tool_name:path}/overrides",
+]
+tests = [
+  "http_mcp::admin_catalog::tool_management_legacy_route_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g23-04"
+rows = [
+  "A2-g23:GET /v1/tool/spend",
+]
+tests = [
+  "http_identity::admin_request_logs::the_error_cache_client_tool_guardrail_and_leaky_key_reports_read_their_rollups",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/reqlog-remainders: resolves after the merge"
