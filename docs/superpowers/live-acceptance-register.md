@@ -1244,3 +1244,7 @@ Bridge flow (`/{s}/authorize`, `/callback`, `/{s}/token`) against a real upstrea
 ## 105. MCP draft OAuth relay (2026-12-01, not compiled, no network)
 
 The draft relay (`/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` and the `/callback` hand-off) is covered against `FakeOAuthServer` and in-memory fakes only. Not run against a real authorization server with dynamic registration (Keycloak, Okta, Auth0, a real MCP server's own AS): which `error` codes real servers answer a refused RFC 7591 request with, whether they accept the gateway callback as the only redirect, whether they hand out `client_secret_expires_at` and registration management fields the gateway must ignore, and RFC 9728 resource documents whose `resource` differs from the server URL by a trailing slash or path. The admin console page that drives the relay (opens `authorization_url`, returns to `return_to`) is not part of this branch.
+
+## (number at merge) request log remainders and secret backend canaries
+- `system/secret-backends:test` with a real `health_reference` against Vault, CyberArk, AWS Secrets Manager or KMS, GCP and Azure Key Vault: the suite proves the probe with a fake backend only (outcome, error class, latency, no value, no backend text). Needs a reachable backend with a canary secret per backend and credentials; record the error class of a wrong path (`not_found`) and of a refused token (`denied`).
+- An MCP tool call over a real upstream server leaves one request log record with its cost: the suite uses the fake connector of the MCP call rig.
