@@ -63,7 +63,7 @@ async fn model_of(
     (model, request_id)
 }
 
-async fn parts_in(pool: &sqlx::PgPool, request_id: RequestId) -> Vec<i64> {
+pub(crate) async fn parts_in(pool: &sqlx::PgPool, request_id: RequestId) -> Vec<i64> {
     sqlx::query_scalar!(
         r#"SELECT part_index AS "part_index!" FROM spend_events WHERE request_id = $1 ORDER BY part_index"#,
         to_uuid(request_id.ulid())
@@ -418,7 +418,7 @@ async fn hard_budget_exhaustion_mid_loop_returns_402_for_the_next_round_and_keep
 }
 
 /// A guardrail driver that blocks a request whose text holds `BLOCKME` and allows the rest.
-struct BlockMarker;
+pub(crate) struct BlockMarker;
 
 impl litellm_ports::guardrail::GuardrailDriver for BlockMarker {
     fn name(&self) -> &'static str {
@@ -469,7 +469,7 @@ impl litellm_ports::guardrail::GuardrailDriver for BlockMarker {
 }
 
 /// Mounts `BlockMarker` on the rig's key and wires the real binder over it.
-async fn guard_key(rig: &mut Rig) {
+pub(crate) async fn guard_key(rig: &mut Rig) {
     use crate::app::guardrails::binder::{publish_all, wire_with};
     use litellm_test_suite::tenant::{GuardrailFixture, InstanceSpec};
     let id = GuardrailFixture::instance(
