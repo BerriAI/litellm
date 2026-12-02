@@ -558,3 +558,39 @@ fn drops_inside_the_window_above_the_threshold_raise_the_warning_and_zero_drops_
     assert_eq!(late.observe(at(301), 5_000), 0);
     assert_eq!(late.observe(at(302), 5_001), 1);
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn default_partition_data_of_the_request_log_tables_is_visible_to_the_system_warning_input() {
+    bounded(async {
+        let rig = rig("system_default_partitions").await;
+        let root = &rig.fx.h.root;
+        assert!(
+            rig.service.warnings(root).await.unwrap().is_empty(),
+            "empty DEFAULT partitions warn of nothing"
+        );
+        // A day no partition covers lands in the DEFAULT partition of each table.
+        sqlx::query!("INSERT INTO request_rollups (day, requests) VALUES (DATE '2099-01-01', 1)")
+            .execute(&rig.fx.h.pool)
+            .await
+            .unwrap();
+        sqlx::query!("INSERT INTO tool_call_rollups (day, calls) VALUES (DATE '2099-01-01', 1)")
+            .execute(&rig.fx.h.pool)
+            .await
+            .unwrap();
+        let warnings = rig.service.warnings(root).await.unwrap();
+        let mut tables: Vec<&str> = warnings
+            .iter()
+            .filter(|w| w.kind == "default_partition_has_rows")
+            .map(|w| {
+                ["request_rollups", "tool_call_rollups"]
+                    .into_iter()
+                    .find(|table| w.message.contains(&format!("`{table}`")))
+                    .unwrap_or("unexpected")
+            })
+            .collect();
+        tables.sort_unstable();
+        assert_eq!(tables, ["request_rollups", "tool_call_rollups"]);
+    })
+    .await;
+}

@@ -73,7 +73,12 @@ impl SystemRepo for PgSystemRepo {
                       (SELECT count(*) FROM ONLY billing_operations_archive_default) AS "billing_operations_archive!",
                       (SELECT count(*) FROM ONLY event_log_default) AS "event_log!",
                       (SELECT count(*) FROM ONLY event_payloads_default) AS "event_payloads!",
-                      (SELECT count(*) FROM ONLY guardrail_results_default) AS "guardrail_results!""#
+                      (SELECT count(*) FROM ONLY guardrail_results_default) AS "guardrail_results!",
+                      (SELECT count(*) FROM ONLY request_logs_default) AS "request_logs!",
+                      (SELECT count(*) FROM ONLY request_log_bodies_default) AS "request_log_bodies!",
+                      (SELECT count(*) FROM ONLY request_rollups_default) AS "request_rollups!",
+                      (SELECT count(*) FROM ONLY tool_call_rollups_default) AS "tool_call_rollups!",
+                      (SELECT count(*) FROM ONLY deployment_health_checks_default) AS "deployment_health_checks!""#
         )
         .fetch_one(&self.pool)
         .await
@@ -88,6 +93,14 @@ impl SystemRepo for PgSystemRepo {
             rows("event_log", row.event_log),
             rows("event_payloads", row.event_payloads),
             rows("guardrail_results", row.guardrail_results),
+            rows("request_logs", row.request_logs),
+            rows("request_log_bodies", row.request_log_bodies),
+            rows("request_rollups", row.request_rollups),
+            rows("tool_call_rollups", row.tool_call_rollups),
+            rows(
+                "deployment_health_checks",
+                row.deployment_health_checks,
+            ),
         ])
     }
 
