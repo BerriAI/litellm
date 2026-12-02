@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final
 
 import pytest
+from cli_harness.rate_limiter import RateBucket
 from codex.harness import CodexHarness
 from codex.setups import Deployment, ModelSetup, with_fallbacks
 from e2e_config import unique_marker
@@ -74,11 +75,13 @@ def _replace(proxy: ProxyClient, pair: DeploymentPair, params: LiteLLMParamsBody
     _ = _register(proxy, pair.model, params, pair.first_id)
 
 
-def _await_served(proxy: ProxyClient, setup: ModelSetup, model_id: str, *, more_than: int = 0) -> int:
-    rows: Final = proxy.poll_logs_for_key(setup.api_key, predicate=lambda rows: _served(rows, model_id) > more_than)
-    served: Final = _served(rows, model_id)
-    assert served > more_than, f"deployment {model_id} answered {served} requests, expected over {more_than}: {rows}"
-    return served
+def _turn(codex: CodexHarness, pair: DeploymentPair, resources: ResourceManager, bucket: RateBucket) -> CodexHarness:
+    return replace(codex, api_key=resources.key(models=[pair.model], user_id=None), rate_bucket=bucket)
+
+
+def _await_served(proxy: ProxyClient, harness: CodexHarness, model_id: str) -> None:
+    rows: Final = proxy.poll_logs_for_key(harness.api_key, predicate=lambda rows: _served(rows, model_id) > 0)
+    assert _served(rows, model_id) > 0, f"deployment {model_id} answered none of this turn's requests: {rows}"
 
 
 def _served(rows: list[SpendLogRow], model_id: str) -> int:
@@ -90,10 +93,12 @@ class TestCodexResumeFallback:
     def test_keeps_the_thread_while_the_first_deployment_goes_down_and_comes_back(
         self,
         deployment: Deployment,
+        fallback: Deployment,
         pair: DeploymentPair,
         codex: CodexHarness,
         setup: ModelSetup,
         proxy: ProxyClient,
+        resources: ResourceManager,
     ) -> None:
         codes: Final = tuple(unique_marker() for _ in range(3))
         workspace: Final = codex.new_workspace(files={"first.txt": _puzzle(codes[0])})
@@ -109,12 +114,13 @@ class TestCodexResumeFallback:
         assert first.thread_id is not None, first
         assert codes[0] in first.answer, first
         assert first.usage is not None and first.usage.reasoning_output_tokens > 0, first
-        served_before: Final = _await_served(proxy, setup, pair.first_id)
+        _await_served(proxy, codex, pair.first_id)
 
         _replace(proxy, pair, healthy.model_copy(update={"api_base": UNREACHABLE}))
         (workspace / "first.txt").unlink()
         _ = (workspace / "second.txt").write_text(_puzzle(codes[1]))
-        second: Final = codex.resume(
+        outage: Final = _turn(codex, pair, resources, fallback.rate_bucket)
+        second: Final = outage.resume(
             first.thread_id,
             f"{_solve('second.txt')} Reply with that sum, the code first.txt held and the code second.txt holds.",
             model=setup.model,
@@ -124,12 +130,13 @@ class TestCodexResumeFallback:
         assert second.exit_code == 0, second
         assert all(code in second.answer for code in codes[:2]), second
         assert second.usage is not None and second.usage.reasoning_output_tokens > 0, second
-        _ = _await_served(proxy, setup, pair.second_id)
+        _await_served(proxy, outage, pair.second_id)
 
         _replace(proxy, pair, healthy)
         (workspace / "second.txt").unlink()
         _ = (workspace / "third.txt").write_text(_puzzle(codes[2]))
-        third: Final = codex.resume(
+        recovered: Final = _turn(codex, pair, resources, deployment.rate_bucket)
+        third: Final = recovered.resume(
             first.thread_id,
             f"{_solve('third.txt')} Reply with that sum and the codes first.txt, second.txt and third.txt held.",
             model=setup.model,
@@ -138,4 +145,4 @@ class TestCodexResumeFallback:
         )
         assert third.exit_code == 0, third
         assert all(code in third.answer for code in codes), third
-        _ = _await_served(proxy, setup, pair.first_id, more_than=served_before)
+        _await_served(proxy, recovered, pair.first_id)
