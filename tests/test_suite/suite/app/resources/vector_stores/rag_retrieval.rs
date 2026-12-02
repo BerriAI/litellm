@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_app::admission::AdmissionFailure;
@@ -956,6 +957,79 @@ async fn a_principal_at_its_rerank_group_rpm_limit_is_refused_before_any_search(
             "the second query ran no search"
         );
         assert!(ops(rig, refused).await.is_empty());
+        w.v.close().await;
+    })
+    .await;
+}
+
+/// Lets the background release of a finished ticket's permits run: the limiter gives them back on
+/// a task the settlement spawns (admission/mod.rs `finish_settled`), as it does for every call.
+async fn settled() {
+    tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_concurrency_permit_of_a_rag_query_is_released_on_success_cancel_and_drop() {
+    bounded(async {
+        let mut w = reranking_world("rag_permit_release").await;
+        let owner = w.v.w.owner().await;
+        let snapshot = w.v.w.rig.svc.snapshot.load();
+        let litellm_domain::admission::models::Resolution::Resolved(resolved) =
+            litellm_app::auth::resolve_requested_model(&snapshot, &owner, "rerank")
+        else {
+            panic!("the rerank group resolves for the owner");
+        };
+        let one_at_a_time = litellm_domain::limits::RateLimits {
+            max_concurrency: Some(1),
+            ..Default::default()
+        };
+        let limited = LimitPolicy {
+            resource_rates: BTreeMap::from([
+                (ResourceRef::ModelGroup(resolved.group), one_at_a_time),
+                (ResourceRef::ModelGroup(w.v.w.group), one_at_a_time),
+            ]),
+            ..LimitPolicy::default()
+        };
+        sqlx::query!(
+            "UPDATE api_keys SET limit_policy = $2 WHERE id = $1",
+            to_uuid(w.v.w.rig.stack.key.key.ulid()),
+            serde_json::to_value(&limited).unwrap()
+        )
+        .execute(w.v.w.rig.pg())
+        .await
+        .unwrap();
+        w.v.w.rig.publish().await;
+        let rig = &w.v.w.rig;
+        *locked(&rig.stub_media.rerank_response) = Some(json!({"results": [
+            {"index": 0, "relevance_score": 0.9}
+        ]}));
+        let body = || query(&w.store.id, rerank_ask(1));
+        // More queries than the limit, one after another: every permit was given back.
+        for round in 0..4 {
+            let (_, outcome) = call(rig, body()).await;
+            assert!(outcome.is_ok(), "query {round}: {:?}", outcome.err());
+            settled().await;
+        }
+        // A query whose client has gone before the call starts.
+        let gone = rig.inbound(body(), &[]);
+        gone.cancel.cancel();
+        let cancelled = rig.pipe.run(gone).await;
+        assert!(cancelled.is_err(), "a cancelled query does not answer");
+        settled().await;
+        // A query dropped while it is being admitted.
+        let dropped = tokio::time::timeout(Duration::ZERO, call(rig, body())).await;
+        assert!(dropped.is_err(), "the future was dropped at its first wait");
+        settled().await;
+        for round in 0..2 {
+            let (_, outcome) = call(rig, body()).await;
+            assert!(
+                outcome.is_ok(),
+                "after the cancel and the drop, query {round}: {:?}",
+                outcome.err()
+            );
+            settled().await;
+        }
         w.v.close().await;
     })
     .await;
