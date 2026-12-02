@@ -465,10 +465,31 @@ const FAMILIES: &[Family] = &[
         ],
     },
     Family {
+        tag: "claude-code-gateway",
+        prefixes: &[""],
+        operations: &[
+            ("POST", "/v1/logs"),
+            ("POST", "/claude_code_gateway/v1/traces"),
+            ("POST", "/claude_code_gateway/v1/logs"),
+            ("POST", "/claude_code_gateway/v1/metrics"),
+            ("POST", "/claude_code_gateway/v1/messages"),
+            ("POST", "/claude_code_gateway/v1/messages/count_tokens"),
+            ("GET", "/claude_code_gateway/v1/models"),
+            (
+                "GET",
+                "/claude_code_gateway/.well-known/oauth-authorization-server",
+            ),
+            ("POST", "/claude_code_gateway/oauth/device_authorization"),
+            ("POST", "/claude_code_gateway/oauth/token"),
+            ("POST", "/claude_code_gateway/oauth/revoke"),
+        ],
+    },
+    Family {
         tag: "traces",
         prefixes: &["/v1/traces"],
         operations: &[
             ("GET", ""),
+            ("POST", ""),
             ("GET", "/agents"),
             ("POST", "/query"),
             ("GET", "/query/help"),

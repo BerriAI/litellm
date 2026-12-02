@@ -44,6 +44,7 @@ mod agents_list_routes;
 mod alerting;
 mod apply_guardrail;
 mod compliance_routes;
+mod claude_code_gateway;
 mod decisions;
 mod error;
 mod files_routes;

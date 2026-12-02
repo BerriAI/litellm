@@ -32,6 +32,7 @@ pub mod alerting;
 pub mod authz;
 pub mod billing;
 pub mod cache;
+pub mod catalog;
 pub mod continuity;
 pub mod controls;
 pub mod cost;

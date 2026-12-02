@@ -21,6 +21,7 @@ image_generations = "/images/generations"
 image_edits = "/images/edits"
 rerank = "/providers/cohere/v2/rerank"
 ocr = "/providers/mistral/azure/ocr"
+decisions = "/providers/microsoft/v1/systemone"
 
 [auth]
 kind = "header"
@@ -82,3 +83,7 @@ units = "search_units"
 
 [services.ocr]
 units = "pages"
+
+# Decisions (plan P9 Task 15b, design §8.23.3) on the SystemOne wire at `{resource}/providers/microsoft/v1/systemone`, the model being the deployment name (Microsoft-Decision-1). Evidence: reference litellm/llms/azure_ai/decisions/transformation.py, no vendor documentation was read. The adapter composes the base (the resource root, without a project, `/openai`, `/models` or `/v1` route) and refuses a model outside the Microsoft decision family. Images are not taken. The cost bound is the catalog context window in and the questions out.
+[services.decisions]
+units = "tokens"

@@ -19,6 +19,7 @@ pub mod alerting;
 pub mod async_jobs;
 pub mod audit;
 pub mod auth;
+pub mod beta_headers;
 pub mod billing;
 pub mod billing_ops;
 pub mod blobs;

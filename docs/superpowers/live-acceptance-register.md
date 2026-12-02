@@ -1300,3 +1300,11 @@ Debt of P9 Task 31, 2026-12-02. The verification path (JWKS fetch, claim classif
 
 - The User-Agent for the tag regex fallback comes from the inbound request headers; routings made without a client request (the realtime session engine) carry none and never match a regex.
 - Redis cluster-mode behaviour of the queue scripts (single slot per group) is untested against a real cluster.
+
+## (number at merge) P9 gateway misc: Claude Code gateway telemetry, beta header catalog, decisions for six providers (2026-12-02, not compiled, no network)
+
+Claude Code gateway (Task 53): the aliases were tested against typed stubs and the in-process inference router only; not run against a real Claude Code client (device flow through `/claude_code_gateway/oauth/*`, whether the client follows the issuer URLs the metadata names, which are the canonical ones). The telemetry sinks answer `{}` with 200; what OTLP exporters of the client do with that body is not recorded.
+
+Beta header catalog (Task 51): the embedded document is the reference file as of a713ed6bab, not fetched. A real refresh from `raw.githubusercontent.com/.../anthropic_beta_headers_config.json`, the size of the live file against `MAX_BETA_CATALOG_BYTES` (1 MiB) and the 500 per mille shrink guard against a real edit of the file are not run. Whether Anthropic accepts the renamed betas (`advanced-tool-use-2025-11-20` as `tool-search-tool-2025-10-19` on Bedrock and Vertex) is the reference's claim; only the Anthropic adapter consumes the catalog, so no real Bedrock or Vertex call exercises the mapping.
+
+Decisions (Task 15b), live cases `live::decisions_hosted_providers::<provider>` skip without credentials: openrouter `/alpha/decisions`, perplexity `/v1/decisions`, hosted_vllm and lm_studio `/v1/systemone` with images, databricks `ai_decide` (workspace root path, answer wrapper, `probability` rename) and serving endpoint `invocations`, azure_ai `/providers/microsoft/v1/systemone`. Open points: azure_ai accepts only deployment names starting with `microsoft-decision` (the reference accepts any name); a Databricks workspace behind a path prefix other than `/serving-endpoints`; whether openrouter reports `usage.cost` for decisions (not read on purpose); hosted_vllm and lm_studio image size limits (none declared, the reference declares none).

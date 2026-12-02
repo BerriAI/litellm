@@ -41,7 +41,7 @@ const RESERVED_KEY_PREFIX: &str = "sandbox_profile/";
 const MAX_KEY_BYTES: usize = 200;
 const MAX_PROVIDER_BYTES: usize = 64;
 
-pub(super) fn field(path: &str, reason: &str) -> AdminFailure {
+pub(crate) fn field(path: &str, reason: &str) -> AdminFailure {
     AdminFailure::Validation {
         fields: vec![FieldError {
             path: path.to_owned(),
@@ -69,7 +69,7 @@ pub(super) fn pricing_failure(error: PricingAdminError) -> AdminFailure {
 
 /// The platform-wide permission to read or write prices: checked at a global target, which no
 /// organization-scoped grant reaches.
-pub(super) fn permit_global(actor: &Actor, action: Action) -> Result<(), AdminFailure> {
+pub(crate) fn permit_global(actor: &Actor, action: Action) -> Result<(), AdminFailure> {
     match authorize(&actor.subject, &action, &Target::default()) {
         Decision::Allow => Ok(()),
         Decision::Deny(_) => Err(AdminFailure::Forbidden),
@@ -591,7 +591,7 @@ where
     }
 }
 
-pub(super) fn store_failure(error: CatalogStoreError) -> AdminFailure {
+pub(crate) fn store_failure(error: CatalogStoreError) -> AdminFailure {
     tracing::error!(%error, "the catalog store failed");
     AdminFailure::Persistence
 }

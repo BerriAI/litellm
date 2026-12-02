@@ -309,6 +309,7 @@ async fn load_entities(
             deployments: g_deps,
             credentials: g_creds,
             active_catalog: fetch_active_meta(conn, DocKind::PriceCatalog).await?,
+            active_beta_headers: fetch_active_meta(conn, DocKind::BetaHeaders).await?,
             kek: fetch_kek(conn).await?,
             overrides_revision,
             price_overrides,

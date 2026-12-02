@@ -941,7 +941,7 @@ impl CatalogAdminRepo for PgCatalogAdminRepo {
         let new = NewVersion {
             kind: DocKind::PriceCatalog,
             encoded: &encoded,
-            doc,
+            content_sha256: &doc.content_sha256,
             url: Some(url),
             specs,
         };

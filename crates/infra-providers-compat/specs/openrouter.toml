@@ -12,6 +12,7 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+decisions = "/alpha/decisions"
 
 [auth]
 kind = "header"
@@ -54,3 +55,7 @@ file_input = "unbounded"
 
 [capabilities]
 tools = true
+
+# Decisions (plan P9 Task 15b, design §8.23.3) on the SystemOne wire at POST {server root}/alpha/decisions (a base ending in /v1 is read as the server root). Evidence: reference litellm/llms/openrouter/decisions/transformation.py. The reference settles on the `cost` the upstream reports in usage when there is one; here, as for chat (OD-15), that quote is never read and the amount is priced from the counts by the catalog. Images are not taken.
+[services.decisions]
+units = "tokens"
