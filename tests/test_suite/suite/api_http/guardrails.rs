@@ -701,6 +701,7 @@ async fn test_endpoint_does_not_bill_and_runs_the_draft_once() {
             )
             .await;
         assert_eq!(body["verdict"], "allow");
+        assert!(body["cel_cost"].is_null(), "only a CEL draft has a cost estimate");
         let (status, _) = site
             .post(
                 ORG_B,
@@ -920,6 +921,10 @@ async fn test_endpoint_refuses_a_cel_draft_over_the_cost_limit_and_runs_a_cheap_
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["verdict"], "block");
+        assert!(
+            body["cel_cost"].as_u64().is_some_and(|cost| cost > 0 && cost <= 1_000_000),
+            "a CEL draft reports its compile-time cost estimate: {body}"
+        );
         let heavy = r#"{"action": input.texts.all(a, input.texts.all(b, re.match("x+", a + b))) ? "block" : "allow"}"#;
         let (status, body) = site
             .post(ORG_A, "/admin/v1/guardrails/test", trial(heavy, 10_000_000))
