@@ -703,7 +703,6 @@ async def _vertex_swept(
     table: _CreatorTable,
     poll_headers: Callable[[httpx.URL], object],
     poller: BackgroundResponsePoller | None = None,
-    credential_timeout_seconds: float = 5,
 ) -> int:
     polls: Final = await sweep_vertex_interaction_polls(
         creators=_store(table),
@@ -711,7 +710,6 @@ async def _vertex_swept(
         settle=settled,
         resumable=_is_vertex_creator,
         poll_headers=poll_headers,
-        credential_timeout_seconds=credential_timeout_seconds,
     )
     try:
         await asyncio.wait_for(asyncio.gather(*polls), timeout=5)
@@ -778,25 +776,26 @@ async def test_vertex_collections_without_a_credential_do_not_take_the_poll_slot
 
 
 @pytest.mark.asyncio
-async def test_a_vertex_credential_lookup_that_never_answers_does_not_hold_back_another_collection():
+async def test_a_vertex_credential_lookup_that_timed_out_leaves_the_other_collection_resumable():
     provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
     settled: Final = _Settled()
     table: Final = _CreatorTable(
-        _row(_creator("v1_stuck", VERTEX_GLOBAL_COLLECTION)),
+        _row(_creator("v1_timed_out", VERTEX_GLOBAL_COLLECTION)),
         _row(_creator("v1_answered", VERTEX_REGIONAL_COLLECTION)),
     )
-    never_answers: Final = asyncio.Event()
+    poll_headers, asked_for = _vertex_tokens(
+        {
+            VERTEX_GLOBAL_COLLECTION: TimeoutError(),
+            VERTEX_REGIONAL_COLLECTION: {"Authorization": "Bearer regional-token"},
+        }
+    )
 
-    async def poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
-        if str(url) == VERTEX_GLOBAL_COLLECTION:
-            await never_answers.wait()
-        return {"Authorization": "Bearer regional-token"}
-
-    resumed: Final = await _vertex_swept(provider, settled, table, poll_headers, credential_timeout_seconds=0.01)
+    resumed: Final = await _vertex_swept(provider, settled, table, poll_headers)
 
     assert resumed == 1
+    assert sorted(asked_for) == sorted([VERTEX_GLOBAL_COLLECTION, VERTEX_REGIONAL_COLLECTION])
     assert [str(read.url) for read in provider.requests] == [f"{VERTEX_REGIONAL_COLLECTION}/v1_answered"]
-    assert table.rows["v1_stuck"].poll_lease_expires_at is None
+    assert table.rows["v1_timed_out"].poll_lease_expires_at is None
 
 
 @pytest.mark.asyncio
