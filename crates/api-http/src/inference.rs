@@ -1335,7 +1335,7 @@ async fn utils_model_info<A: ApiAuthentication + 'static>(
     .await
 }
 
-fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
+pub fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
     let mut headers = ratelimit_headers(&source.ratelimit);
     set(&mut headers, "x-litellm-model-group", &source.model_group);
     if let Some(deployment) = source.deployment {
@@ -1356,6 +1356,9 @@ fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
             "x-litellm-dropped-params",
             &source.dropped_params.join(","),
         );
+    }
+    if source.prioritized {
+        set(&mut headers, "x-litellm-request-prioritization-used", "true");
     }
     if let Some((applied, sources)) = policy_header_values(&source.policies) {
         set(&mut headers, "x-litellm-applied-policies", &applied);

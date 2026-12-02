@@ -878,6 +878,53 @@ impl Rig {
         prometheus: &PrometheusConfig,
         whitelist_caller: bool,
     ) -> Rig {
+        Rig::open_assembled(
+            case,
+            setup,
+            allow_fault_injection,
+            plugins,
+            stream_write_timeout,
+            tune,
+            prometheus,
+            whitelist_caller,
+            None,
+        )
+        .await
+    }
+
+    /// As [`Rig::open`], with the router attached to a priority queue of `limits` over the rig's
+    /// Redis (design §8.24.8).
+    pub(in crate::app) async fn open_queued(
+        case: &str,
+        setup: Setup,
+        limits: litellm_domain::router::priority_queue::QueueLimits,
+    ) -> Rig {
+        Rig::open_assembled(
+            case,
+            setup,
+            false,
+            Vec::new(),
+            Duration::from_secs(30),
+            |_| {},
+            &PrometheusConfig::default(),
+            false,
+            Some(limits),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // the rig's knobs, kept apart rather than boxed
+    async fn open_assembled(
+        case: &str,
+        setup: Setup,
+        allow_fault_injection: bool,
+        plugins: Vec<PluginBinding>,
+        stream_write_timeout: Duration,
+        tune: impl FnOnce(&mut InferenceConfig),
+        prometheus: &PrometheusConfig,
+        whitelist_caller: bool,
+        queue: Option<litellm_domain::router::priority_queue::QueueLimits>,
+    ) -> Rig {
         let mut stack = Stack::open(case, setup).await;
         stack.running.caught_up(&stack.fx).await;
         let responses_kek = KekId("responses-kek".to_owned());
@@ -944,14 +991,26 @@ impl Rig {
             .unwrap(),
         );
         let health = Arc::new(HealthView::new(store.clone(), clock.clone()));
-        let router = Arc::new(Router::new(
+        let mut router = Router::new(
             handle.clone(),
             Arc::clone(&providers),
             Arc::clone(&health),
             store,
             clock.clone(),
             Arc::new(Zero),
-        ));
+        );
+        if let Some(limits) = queue {
+            let queue = litellm_infra_redis::RedisPriorityQueue::new(
+                connect(&health_redis).await,
+                KeySpace::new(health_redis.prefix()),
+            );
+            router = router.with_priority_queue(litellm_app::router::queue::QueueRuntime::new(
+                Arc::new(queue),
+                limits,
+                "rig".to_owned(),
+            ));
+        }
+        let router = Arc::new(router);
         let whitelist = if whitelist_caller {
             BTreeSet::from([stack.fx.org])
         } else {

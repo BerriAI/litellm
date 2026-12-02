@@ -497,6 +497,27 @@ ws_session_limit_seconds = 3600
 background_event_batch_ms = 250
 background_event_batch_size = 64
 
+[router]
+# Request priority queue: a request that finds every deployment cooling down or at capacity waits
+# here, lower priority first, until its request budget ends (then 429 with Retry-After).
+# Waiting requests one model group queue holds, and one principal may hold in it (1 to 100000);
+# a request over either bound is refused with 429 at once.
+queue_max_len = 1000
+queue_max_per_principal = 100
+# How long a waiting entry lives if its instance crashed before removing it (1 to 86400).
+queue_member_ttl_seconds = 900
+# The poll that backs up the wake-up notifications, in milliseconds (1 to 60000).
+queue_poll_ms = 50
+# The priority (0 to 255, lower first) of a request that names none.
+queue_default_priority = 0
+# How often provider budget window counters are read from Redis, in milliseconds (1 to 600000).
+budget_window_refresh_ms = 1000
+# Tag routing: switch it on for every request, match any common tag (false: every requested tag
+# must be carried), and restrict routing to tags that start with a prefix.
+tag_routing_enabled = false
+tag_filtering_match_any = true
+# tag_routing_prefix = "route:"
+
 [realtime]
 # The limits of one realtime session, in minutes (1 to 1440 each).
 max_session_minutes = 60

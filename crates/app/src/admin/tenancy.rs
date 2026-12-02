@@ -262,7 +262,7 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
 
     pub async fn create_tag(&self, actor: &Actor, t: NewTag) -> Result<TagId, TenancyError> {
         validate_tag_name(&t.name).map_err(|e| TenancyError::Validation(e.to_string()))?;
-        validate_policy(t.policy.as_ref())?;
+        validate_tag_policy(t.policy.as_ref())?;
         self.authorized_target(actor, AdminResource::Tags, LimitTarget::Org(t.org))
             .await?;
         let id = TagId::new(self.ids.ulid());
@@ -313,7 +313,11 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
         policy: Option<LimitPolicy>,
         expected_version: u64,
     ) -> Result<u64, TenancyError> {
-        validate_policy(policy.as_ref())?;
+        if matches!(target, LimitTarget::Tag(_)) {
+            validate_tag_policy(policy.as_ref())?;
+        } else {
+            validate_policy(policy.as_ref())?;
+        }
         let resource = match target {
             LimitTarget::Org(_) => AdminResource::Organizations,
             LimitTarget::Team(_)
@@ -577,6 +581,15 @@ fn validate_object_lists(
 pub(super) fn validate_policy(policy: Option<&LimitPolicy>) -> Result<(), TenancyError> {
     policy
         .map(LimitPolicy::validate)
+        .transpose()
+        .map(|_| ())
+        .map_err(|e| TenancyError::Validation(e.to_string()))
+}
+
+/// [`validate_policy`] for the policy of a tag, the one place a routing budget may be set.
+pub(super) fn validate_tag_policy(policy: Option<&LimitPolicy>) -> Result<(), TenancyError> {
+    policy
+        .map(LimitPolicy::validate_for_tag)
         .transpose()
         .map(|_| ())
         .map_err(|e| TenancyError::Validation(e.to_string()))

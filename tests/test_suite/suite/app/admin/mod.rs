@@ -26,3 +26,4 @@ mod tenancy_orgs;
 mod tenancy_users;
 mod tenant_defaults;
 mod throttle;
+mod provider_budgets;

@@ -1295,3 +1295,8 @@ Debt of P9 Task 31, 2026-12-02. The verification path (JWKS fetch, claim classif
 | Application token of a registered Enterprise application | `azp`, `tid`, `oid` equal to the binding's service principal and `roles` carrying the required roles are accepted, on a JWK Set the real tenant publishes | An Entra tenant, an app registration with an app role, a service principal |
 | Delegated token | `scp` covers the required scopes and the person was registered as a verified subject by an interactive Microsoft login | The same tenant and a user |
 | Native agent-user token | `xms_sub_fct` containing 13 is refused | An Entra agent-user identity |
+
+## (number at merge) router controls: tag routing, provider budgets, priority queue
+
+- The User-Agent for the tag regex fallback comes from the inbound request headers; routings made without a client request (the realtime session engine) carry none and never match a regex.
+- Redis cluster-mode behaviour of the queue scripts (single slot per group) is untested against a real cluster.

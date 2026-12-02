@@ -32,3 +32,4 @@ pub(crate) mod rig;
 mod spans;
 pub(crate) mod stream;
 pub(crate) mod success;
+mod priority_queue;

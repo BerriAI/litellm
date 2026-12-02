@@ -572,6 +572,8 @@ pub struct ResponseHeaders {
     pub deployment: Option<DeploymentId>,
     pub fallback: bool,
     pub dropped_params: Vec<String>,
+    /// The call waited in the group's priority queue (`x-litellm-request-prioritization-used`).
+    pub prioritized: bool,
     /// The policies that applied to the request, in application order.
     pub policies: Vec<AppliedPolicy>,
     /// The spend of the call; absent for a stream, whose cost is only known at its end.
