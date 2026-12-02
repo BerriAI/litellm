@@ -414,6 +414,45 @@
         }
       }
     },
+    "/admin/v1/agents/identity-providers": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "operationId": "agent_identity_providers_list",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "description": "the organization whose agents trust these issuers; absent for the gateway-wide agents",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustedIssuersReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/agents/{id}": {
       "get": {
         "tags": [
@@ -666,6 +705,236 @@
           },
           "default": {
             "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/agents/{id}/identity": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "operationId": "agent_identity_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentIdentityStatusReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "agents"
+        ],
+        "operationId": "agent_identity_bind",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BindingBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The binding after the write; its revision rose",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentIdentityStatusReply"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "another agent is bound to the application",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "agents"
+        ],
+        "operationId": "agent_identity_unbind",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The binding ended and the agent is disabled"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/agents/{id}/keys": {
+      "post": {
+        "tags": [
+          "keys"
+        ],
+        "operationId": "agent_keys_create",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "1 to 255 bytes; required",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The key acting as the agent; its secret is in this response only",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedSecret"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "secret_already_issued, with the key id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "idempotency_mismatch or validation_failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -2914,6 +3183,503 @@
             }
           },
           "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/catalogs/anthropic-beta-headers/reload": {
+      "post": {
+        "tags": [
+          "catalog"
+        ],
+        "operationId": "beta_headers_reload",
+        "responses": {
+          "200": {
+            "description": "`{outcome: unchanged|activated, id}`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "no source is configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "the fetch or the document failed; the active version is kept",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/catalogs/anthropic-beta-headers/schedule": {
+      "put": {
+        "tags": [
+          "catalog"
+        ],
+        "operationId": "beta_headers_schedule_set",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "`{scheduled, interval_hours, last_run, last_error, next_run}`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "no source is configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "the interval is out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "catalog"
+        ],
+        "operationId": "beta_headers_schedule_clear",
+        "responses": {
+          "200": {
+            "description": "`{scheduled: false, ...}`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/catalogs/anthropic-beta-headers/schedule/status": {
+      "get": {
+        "tags": [
+          "catalog"
+        ],
+        "operationId": "beta_headers_schedule_status",
+        "responses": {
+          "200": {
+            "description": "`{scheduled, interval_hours, last_run, last_error, next_run}`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/claude-code-plugins": {
+      "get": {
+        "tags": [
+          "claude-code-plugins"
+        ],
+        "summary": "claude-code-plugins: list",
+        "operationId": "get_admin_v1_claude_code_plugins",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaudeCodePluginViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "claude-code-plugins"
+        ],
+        "summary": "claude-code-plugins: create",
+        "operationId": "post_admin_v1_claude_code_plugins",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaudeCodePluginBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaudeCodePluginView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/claude-code-plugins/{id}": {
+      "get": {
+        "tags": [
+          "claude-code-plugins"
+        ],
+        "summary": "claude-code-plugins: read",
+        "operationId": "get_admin_v1_claude_code_plugins_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaudeCodePluginView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "claude-code-plugins"
+        ],
+        "summary": "claude-code-plugins: replace",
+        "operationId": "put_admin_v1_claude_code_plugins_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the version last read, as the number or quoted",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaudeCodePluginReplaceBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaudeCodePluginView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "claude-code-plugins"
+        ],
+        "summary": "claude-code-plugins: remove",
+        "operationId": "delete_admin_v1_claude_code_plugins_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/claude-code-plugins/{id}/disable": {
+      "post": {
+        "tags": [
+          "claude-code-plugins"
+        ],
+        "summary": "claude-code-plugins: disable",
+        "operationId": "post_admin_v1_claude_code_plugins_id_disable",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the version last read, as the number or quoted",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaudeCodePluginView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/claude-code-plugins/{id}/enable": {
+      "post": {
+        "tags": [
+          "claude-code-plugins"
+        ],
+        "summary": "claude-code-plugins: enable",
+        "operationId": "post_admin_v1_claude_code_plugins_id_enable",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the version last read, as the number or quoted",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaudeCodePluginView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/compliance/{regulation}": {
+      "get": {
+        "tags": [
+          "compliance"
+        ],
+        "summary": "compliance: check",
+        "operationId": "get_admin_v1_compliance_regulation",
+        "parameters": [
+          {
+            "name": "regulation",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComplianceReportView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
             "content": {
               "application/json": {
                 "schema": {
@@ -7853,6 +8619,15 @@
             }
           },
           {
+            "name": "agent_id",
+            "in": "query",
+            "description": "only the keys acting as this agent",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "cursor",
             "in": "query",
             "required": false,
@@ -8910,6 +9685,47 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/VersionReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/limit-policy-templates/{id}/referrers": {
+      "get": {
+        "tags": [
+          "limit-policy-templates"
+        ],
+        "summary": "limit-policy-templates: referrers",
+        "operationId": "get_admin_v1_limit_policy_templates_id_referrers",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateReferrersView"
                 }
               }
             }
@@ -10201,6 +11017,57 @@
         }
       }
     },
+    "/admin/v1/mcp-servers/{id}/oauth-client/register": {
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: register server client",
+        "operationId": "post_admin_v1_mcp_servers_id_oauth_client_register",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpDraftClientBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpDraftClientView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/mcp-servers/{id}/pin": {
       "post": {
         "tags": [
@@ -11274,6 +12141,45 @@
         }
       }
     },
+    "/admin/v1/me/cli-keys": {
+      "post": {
+        "tags": [
+          "me"
+        ],
+        "operationId": "cli_login_key",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CliLoginKeyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "A key with scope inference (and admin:read when asked for and allowed) that expires after the configured lifetime; no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CliLoginKeyReply"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/me/invitations/accept": {
       "post": {
         "tags": [
@@ -11921,6 +12827,168 @@
                 }
               }
             }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/memories": {
+      "get": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "memories: list",
+        "operationId": "get_admin_v1_memories",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryAdminViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/memories/{id}": {
+      "get": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "memories: read",
+        "operationId": "get_admin_v1_memories_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryAdminView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "memories: update",
+        "operationId": "put_admin_v1_memories_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the version last read, as the number or quoted",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemoryAdminBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryAdminView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "memories: remove",
+        "operationId": "delete_admin_v1_memories_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
           },
           "default": {
             "description": "Error",
@@ -15437,6 +16505,48 @@
         }
       }
     },
+    "/admin/v1/policy-templates/enrich/stream": {
+      "post": {
+        "tags": [
+          "policy-templates"
+        ],
+        "summary": "policy-templates: enrich stream",
+        "operationId": "post_admin_v1_policy_templates_enrich_stream",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrichBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/policy-templates/suggest": {
       "post": {
         "tags": [
@@ -16400,6 +17510,37 @@
         }
       }
     },
+    "/admin/v1/prompts/sync-status": {
+      "get": {
+        "tags": [
+          "prompts"
+        ],
+        "summary": "prompts: sync status",
+        "operationId": "get_admin_v1_prompts_sync_status",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromptSyncStatusReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/prompts/test": {
       "post": {
         "tags": [
@@ -16657,6 +17798,207 @@
                 }
               }
             }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/provider-budgets": {
+      "get": {
+        "tags": [
+          "provider-budgets"
+        ],
+        "summary": "provider-budgets: list",
+        "operationId": "get_admin_v1_provider_budgets",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderBudgetViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "provider-budgets"
+        ],
+        "summary": "provider-budgets: create budget",
+        "operationId": "post_admin_v1_provider_budgets",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderBudgetCreateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderBudgetView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/provider-budgets/{id}": {
+      "get": {
+        "tags": [
+          "provider-budgets"
+        ],
+        "summary": "provider-budgets: read",
+        "operationId": "get_admin_v1_provider_budgets_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderBudgetView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "provider-budgets"
+        ],
+        "summary": "provider-budgets: put",
+        "operationId": "put_admin_v1_provider_budgets_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the version last read, as the number or quoted",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderBudgetPutBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderBudgetView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "provider-budgets"
+        ],
+        "summary": "provider-budgets: remove",
+        "operationId": "delete_admin_v1_provider_budgets_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
           },
           "default": {
             "description": "Error",
@@ -16999,6 +18341,322 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/router-profiles": {
+      "get": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_list",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouterProfilePage"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_create",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RouterProfileCreateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "A replay of an earlier create",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouterProfileView"
+                }
+              }
+            }
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouterProfileView"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/router-profiles/validate": {
+      "post": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_validate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RouterProfileValidateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Every rule the profile breaks; nothing is written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouterProfileValidationReply"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/router-profiles/{id}": {
+      "get": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_read",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The profile; ETag is its version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouterProfileView"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_delete",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "a model group still uses the profile, or the version changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_update",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the quoted version last read",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RouterProfilePatchBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouterProfileView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "version_conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "428": {
             "content": {
               "application/json": {
                 "schema": {
@@ -18624,6 +20282,161 @@
         }
       }
     },
+    "/admin/v1/skills": {
+      "get": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "skills: list",
+        "operationId": "get_admin_v1_skills",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillAdminViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/skills/{id}": {
+      "get": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "skills: read",
+        "operationId": "get_admin_v1_skills_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillAdminView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "skills: remove",
+        "operationId": "delete_admin_v1_skills_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/skills/{id}/visibility": {
+      "put": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "skills: visibility",
+        "operationId": "put_admin_v1_skills_id_visibility",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SkillVisibilityBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillAdminView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/spend": {
       "get": {
         "tags": [
@@ -18841,6 +20654,340 @@
           },
           "default": {
             "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/subscription-accounts": {
+      "get": {
+        "tags": [
+          "subscription-accounts"
+        ],
+        "operationId": "subscription_accounts_list",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionAccountPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "subscription-accounts"
+        ],
+        "operationId": "subscription_accounts_create",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubscriptionAccountCreateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "A replay of an earlier create",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionAccountView"
+                }
+              }
+            }
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionAccountView"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/subscription-accounts/usage": {
+      "get": {
+        "tags": [
+          "subscription-accounts"
+        ],
+        "operationId": "subscription_accounts_usage",
+        "parameters": [
+          {
+            "name": "start_date",
+            "in": "query",
+            "description": "First day of the range, YYYY-MM-DD",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "end_date",
+            "in": "query",
+            "description": "Last day of the range, YYYY-MM-DD",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The fee once per billing period that starts inside the range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionUsageReply"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/subscription-accounts/{id}": {
+      "get": {
+        "tags": [
+          "subscription-accounts"
+        ],
+        "operationId": "subscription_accounts_read",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The account; ETag is its version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionAccountView"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "subscription-accounts"
+        ],
+        "operationId": "subscription_accounts_delete",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted; past requests stay marked as covered"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "subscription-accounts"
+        ],
+        "operationId": "subscription_accounts_update",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the quoted version last read",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubscriptionAccountPatchBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionAccountView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "version_conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "428": {
             "content": {
               "application/json": {
                 "schema": {
@@ -20997,6 +23144,262 @@
         }
       }
     },
+    "/admin/v1/ui-plugins": {
+      "get": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "operationId": "ui_plugins_list",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiPluginPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "operationId": "ui_plugins_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UiPluginCreateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiPluginView"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/ui-plugins/{id}": {
+      "get": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "operationId": "ui_plugins_read",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The plugin; ETag is its version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiPluginView"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "operationId": "ui_plugins_delete",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "operationId": "ui_plugins_update",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "the quoted version last read",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UiPluginPatchBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiPluginView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "version_conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/ui-settings": {
       "get": {
         "tags": [
@@ -21861,6 +24264,1823 @@
         }
       }
     },
+    "/admin/v1/vector-stores": {
+      "get": {
+        "tags": [
+          "vector-stores"
+        ],
+        "summary": "vector-stores: list",
+        "operationId": "get_admin_v1_vector_stores",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VectorStoreViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/vector-stores/{id}": {
+      "get": {
+        "tags": [
+          "vector-stores"
+        ],
+        "summary": "vector-stores: read",
+        "operationId": "get_admin_v1_vector_stores_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VectorStoreView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "vector-stores"
+        ],
+        "summary": "vector-stores: remove",
+        "operationId": "delete_admin_v1_vector_stores_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/workflows/runs": {
+      "get": {
+        "tags": [
+          "workflows"
+        ],
+        "summary": "workflows: list runs",
+        "operationId": "get_admin_v1_workflows_runs",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowRunViewData"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/workflows/runs/{id}": {
+      "get": {
+        "tags": [
+          "workflows"
+        ],
+        "summary": "workflows: read run",
+        "operationId": "get_admin_v1_workflows_runs_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowRunDetailView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/workflows/runs/{id}/events": {
+      "get": {
+        "tags": [
+          "workflows"
+        ],
+        "summary": "workflows: list events",
+        "operationId": "get_admin_v1_workflows_runs_id_events",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowEventViewData"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/workflows/runs/{id}/messages": {
+      "get": {
+        "tags": [
+          "workflows"
+        ],
+        "summary": "workflows: list messages",
+        "operationId": "get_admin_v1_workflows_runs_id_messages",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowMessageViewData"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/plugins": {
+      "get": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "operationId": "api_plugins_list",
+        "responses": {
+          "200": {
+            "description": "The enabled plugins",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PublicPluginView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/plugins/auth-token": {
+      "get": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "operationId": "api_plugins_auth_token",
+        "parameters": [
+          {
+            "name": "plugin_name",
+            "in": "query",
+            "description": "the plugin the claim is for",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionClaimReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/plugins/verify-token": {
+      "post": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "operationId": "api_plugins_verify_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyTokenBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityClaimReply"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/claude-code/marketplace.json": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "claude_code_marketplace",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarketplaceReply"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/plugin-proxy/{plugin}": {
+      "get": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "ui-plugins: proxy",
+        "operationId": "get_plugin_proxy_plugin",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "ui-plugins: proxy",
+        "operationId": "put_plugin_proxy_plugin",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "ui-plugins: proxy",
+        "operationId": "post_plugin_proxy_plugin",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "ui-plugins: proxy",
+        "operationId": "delete_plugin_proxy_plugin",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "ui-plugins: proxy",
+        "operationId": "patch_plugin_proxy_plugin",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/plugin-proxy/{plugin}/{path}": {
+      "get": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "ui-plugins: proxy",
+        "operationId": "get_plugin_proxy_plugin_path",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "ui-plugins: proxy",
+        "operationId": "put_plugin_proxy_plugin_path",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "ui-plugins: proxy",
+        "operationId": "post_plugin_proxy_plugin_path",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "ui-plugins: proxy",
+        "operationId": "delete_plugin_proxy_plugin_path",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "ui-plugins: proxy",
+        "operationId": "patch_plugin_proxy_plugin_path",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/agent_hub": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_agent_hub",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentHubReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/agents/fields": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_agent_fields",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/autorouter_presets": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_autorouter_presets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/complexity_router/fuse_presets": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_complexity_fuse_presets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/complexity_router/scorer_defaults": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_complexity_scorer_defaults",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/endpoints": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_endpoints",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/litellm_blog_posts": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_blog_posts",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/litellm_model_cost_map": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "summary": "`?catalog_only=true` leaves the gateway's price overrides out; `false` or no value is the\ntable with them. Any other query is refused, since a parameter that is silently ignored would\nserve the caller something they did not ask for.",
+        "operationId": "public_cost_map",
+        "parameters": [
+          {
+            "name": "catalog_only",
+            "in": "query",
+            "description": "true: the catalog as loaded, without the gateway's price overrides",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/model_hub": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_model_hub",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelHubReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/model_hub/info": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_model_hub_info",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelHubInfoReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/providers": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_providers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/providers/fields": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_provider_fields",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/skill_hub": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_skill_hub",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillHubReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/v1/model_hub": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_v1_model_hub",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "default 50, at most 100",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "model_group, providers, mode or features, comma separated, `-` for descending",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[providers]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[providers][in]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[mode]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[mode][in]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[features][in]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelHubListReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/v1/model_hub/{facet}": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_v1_model_hub_facet",
+        "parameters": [
+          {
+            "name": "facet",
+            "in": "path",
+            "description": "providers, modes or features",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[providers]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[providers][in]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[mode]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[mode][in]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[features][in]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelHubFacetReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/ui/v1/config": {
       "get": {
         "tags": [
@@ -21965,10 +26185,17 @@
             "required": [
               "model_group_ids",
               "mcp_server_ids",
+              "claude_code_plugin_ids",
               "agent_ids"
             ],
             "properties": {
               "agent_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "claude_code_plugin_ids": {
                 "type": "array",
                 "items": {
                   "type": "string"
@@ -21994,6 +26221,15 @@
       "AccessGroupMembersBody": {
         "type": "object",
         "properties": {
+          "claude_code_plugin_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
           "mcp_server_ids": {
             "type": [
               "array",
@@ -22265,6 +26501,98 @@
           },
           "url": {
             "type": "string"
+          }
+        }
+      },
+      "AgentHubReply": {
+        "type": "object",
+        "description": "The public agents, each as the card its own card route serves.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "AgentIdentityBindingView": {
+        "type": "object",
+        "required": [
+          "active",
+          "issuer",
+          "tenant_id",
+          "client_id",
+          "required_roles",
+          "required_scopes",
+          "revision"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "required_roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "required_scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "service_principal_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenant_id": {
+            "type": "string"
+          }
+        }
+      },
+      "AgentIdentityStatusReply": {
+        "type": "object",
+        "required": [
+          "identity_managed",
+          "enabled",
+          "execution_mode"
+        ],
+        "properties": {
+          "binding": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentIdentityBindingView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "execution_mode": {
+            "type": "string"
+          },
+          "identity_managed": {
+            "type": "boolean"
           }
         }
       },
@@ -23406,6 +27734,50 @@
           }
         }
       },
+      "BindingBody": {
+        "type": "object",
+        "required": [
+          "provider",
+          "issuer",
+          "tenant_id",
+          "client_id"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string",
+            "description": "The identity provider kind; `entra`."
+          },
+          "required_roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "required_scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "service_principal_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Enterprise application's service principal object id; required for an autonomous agent."
+          },
+          "tenant_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "BootstrapBody": {
         "type": "object",
         "required": [
@@ -23588,14 +27960,35 @@
       },
       "CachePolicyBody": {
         "type": "object",
-        "description": "The cache settings of a model group: whether it caches and for how long.",
+        "description": "The cache settings of a model group: whether it caches and for how long, and the optional\nsemantic layer (a group without one never uses it).",
         "required": [
           "enabled",
           "ttl_s"
         ],
         "properties": {
+          "auto_cache_control": {
+            "type": "boolean",
+            "description": "Place the default breakpoints (system prompt, last message) when no points are set."
+          },
+          "cache_control_injection_points": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Where the gateway puts provider prompt-cache breakpoints on requests of this group: each\npoint is `{\"location\": \"message\", \"role\" or \"index\", \"control\"}`; absent means none."
+          },
           "enabled": {
             "type": "boolean"
+          },
+          "semantic": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SemanticPolicyBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "ttl_s": {
             "type": "integer",
@@ -23681,6 +28074,202 @@
         },
         "additionalProperties": false
       },
+      "ClaudeCodePluginBody": {
+        "type": "object",
+        "description": "The body of a registration.",
+        "required": [
+          "name",
+          "manifest"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "manifest": {
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner_org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plugin_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ClaudeCodePluginReplaceBody": {
+        "type": "object",
+        "description": "The body of a replacement: every mutable field, the owner and the name never change.",
+        "required": [
+          "manifest"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "manifest": {
+            "type": "object"
+          },
+          "plugin_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ClaudeCodePluginView": {
+        "type": "object",
+        "description": "A marketplace plugin. `plugin_version` is the plugin's own version, `version` the row's (what\n`If-Match` names).",
+        "required": [
+          "id",
+          "name",
+          "manifest",
+          "enabled",
+          "created_at",
+          "updated_at",
+          "version"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "manifest": {
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner_org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plugin_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ClaudeCodePluginViewPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClaudeCodePluginView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CliLoginKeyBody": {
+        "type": "object",
+        "required": [
+          "team_id",
+          "name"
+        ],
+        "properties": {
+          "admin_read": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string",
+            "description": "`integration:<agent>:<host>`; issuing again under the same name replaces the earlier key."
+          },
+          "team_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CliLoginKeyReply": {
+        "type": "object",
+        "required": [
+          "key_id",
+          "secret",
+          "expires_at",
+          "scopes",
+          "replaced_key_ids"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string"
+          },
+          "key_id": {
+            "type": "string"
+          },
+          "replaced_key_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "secret": {
+            "type": "string"
+          }
+        }
+      },
       "ClientIpReply": {
         "type": "object",
         "description": "The client address the gateway resolved for the request, whether it lies in the configured\ninternal ranges, and whether the peer is a trusted proxy.",
@@ -23698,6 +28287,65 @@
           },
           "trusted_peer": {
             "type": "boolean"
+          }
+        }
+      },
+      "CodeReply": {
+        "type": "object",
+        "description": "`{\"code\": \"<code>\"}`, the failure body of the public routes (the registry, the hub, the sign-in\nroutes): a short machine readable reason.",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          }
+        }
+      },
+      "ComplianceCheckView": {
+        "type": "object",
+        "description": "One check of a report.",
+        "required": [
+          "check_name",
+          "article",
+          "passed",
+          "detail"
+        ],
+        "properties": {
+          "article": {
+            "type": "string"
+          },
+          "check_name": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "passed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ComplianceReportView": {
+        "type": "object",
+        "description": "The outcome of the checks of one regulation; `compliant` is true when every check passed.",
+        "required": [
+          "compliant",
+          "regulation",
+          "checks"
+        ],
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComplianceCheckView"
+            }
+          },
+          "compliant": {
+            "type": "boolean"
+          },
+          "regulation": {
+            "type": "string"
           }
         }
       },
@@ -23982,6 +28630,16 @@
           "scopes"
         ],
         "properties": {
+          "allowed_cache_controls": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The cache controls a request through the key may set: `no-cache`, `no-store`, `ttl`,\n`s-maxage`. Absent: every cache control; an empty list: none."
+          },
           "allowed_cidrs": {
             "type": [
               "array",
@@ -24411,11 +29069,23 @@
         "description": "The state of one dependency or secret backend; a test call also fills `reachable` and\n`latency_ms`.",
         "required": [
           "name",
-          "configured"
+          "configured",
+          "basis"
         ],
         "properties": {
+          "basis": {
+            "type": "string",
+            "description": "`live`, `canary` or `configuration_only`: what the answer rests on."
+          },
           "configured": {
             "type": "boolean"
+          },
+          "error_class": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The failure class of a probe that failed; never a message of the backend."
           },
           "latency_ms": {
             "type": [
@@ -24469,6 +29139,12 @@
           },
           "group_id": {
             "type": "string"
+          },
+          "lar1_type": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "params": {
             "type": "object",
@@ -24594,6 +29270,12 @@
               "null"
             ]
           },
+          "lar1_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "params": {
             "type": [
               "object",
@@ -24633,6 +29315,13 @@
             ],
             "format": "int64",
             "minimum": 0
+          },
+          "subscription_account_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The subscription account that covers the deployment's calls; null ends the coverage."
           },
           "tags": {
             "type": [
@@ -24702,6 +29391,12 @@
           "id": {
             "type": "string"
           },
+          "lar1_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "model_group_id": {
             "type": "string"
           },
@@ -24747,6 +29442,12 @@
           },
           "state": {
             "type": "string"
+          },
+          "subscription_account_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "tags": {
             "type": "array",
@@ -25670,6 +30371,15 @@
               "null"
             ]
           },
+          "in_spend": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "logging_only": {
+            "type": "boolean"
+          },
           "modes": {
             "type": "array",
             "items": {
@@ -25919,6 +30629,18 @@
               "null"
             ]
           },
+          "in_spend": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "logging_only": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "modes": {
             "type": [
               "array",
@@ -26106,6 +30828,15 @@
           "took_ms"
         ],
         "properties": {
+          "cel_cost": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The static cost estimate of a CEL rule draft; null for other drivers.",
+            "minimum": 0
+          },
           "detection": {
             "oneOf": [
               {
@@ -26249,6 +30980,7 @@
           "weight",
           "run_in_parallel",
           "scan_raw_request",
+          "logging_only",
           "status",
           "version"
         ],
@@ -26276,6 +31008,15 @@
           },
           "id": {
             "type": "string"
+          },
+          "in_spend": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "logging_only": {
+            "type": "boolean"
           },
           "modes": {
             "type": "array",
@@ -26504,6 +31245,30 @@
           }
         }
       },
+      "HubPageMeta": {
+        "type": "object",
+        "description": "The paging block of a `/public/v1` reply.",
+        "required": [
+          "page",
+          "page_size",
+          "has_more"
+        ],
+        "properties": {
+          "has_more": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "IdReply": {
         "type": "object",
         "description": "`{\"id\"}`: the row that a create made.",
@@ -26543,6 +31308,31 @@
             "items": {
               "$ref": "#/components/schemas/IdentityCheckView"
             }
+          }
+        }
+      },
+      "IdentityClaimReply": {
+        "type": "object",
+        "description": "The identity a verified token claims.",
+        "required": [
+          "plugin",
+          "user_id",
+          "user_role",
+          "exp"
+        ],
+        "properties": {
+          "exp": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "plugin": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "string"
+          },
+          "user_role": {
+            "type": "string"
           }
         }
       },
@@ -27682,6 +32472,22 @@
           "deleted"
         ],
         "properties": {
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "allowed_agents": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The agents the key may reach; null is unrestricted."
+          },
           "allowed_models": {
             "type": "array",
             "items": {
@@ -28350,6 +33156,40 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "MarketplaceOwner": {
+        "type": "object",
+        "description": "The marketplace document: a name, its owner and the plugin entries.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "MarketplaceReply": {
+        "type": "object",
+        "required": [
+          "name",
+          "owner",
+          "plugins"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/MarketplaceOwner"
+          },
+          "plugins": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           }
         }
       },
@@ -29445,6 +34285,17 @@
               "null"
             ]
           },
+          "settings": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SettingsBody",
+                "description": "Written by an update only; a create, submission or import that carries it is refused."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "short_prefix": {
             "type": [
               "string",
@@ -29514,7 +34365,11 @@
           "visibility",
           "network_exposure",
           "approval_status",
-          "version"
+          "version",
+          "allow_sampling",
+          "allow_elicitation",
+          "retry_read_only",
+          "timeout_ms"
         ],
         "properties": {
           "alias": {
@@ -29522,6 +34377,12 @@
               "string",
               "null"
             ]
+          },
+          "allow_elicitation": {
+            "type": "boolean"
+          },
+          "allow_sampling": {
+            "type": "boolean"
           },
           "approval_status": {
             "type": "string"
@@ -29537,6 +34398,14 @@
           },
           "id": {
             "type": "string"
+          },
+          "max_concurrent_requests": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
           },
           "name": {
             "type": "string"
@@ -29565,6 +34434,23 @@
               "null"
             ]
           },
+          "retry_read_only": {
+            "type": "boolean"
+          },
+          "rpm": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "sampling_default_model_group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "short_prefix": {
             "type": [
               "string",
@@ -29582,6 +34468,11 @@
               "string",
               "null"
             ]
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           },
           "transport": {
             "type": "string"
@@ -30343,6 +35234,111 @@
           }
         }
       },
+      "MemoryAdminBody": {
+        "type": "object",
+        "description": "The body of an edit: `metadata: null` clears the metadata, absent keeps it.",
+        "properties": {
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "MemoryAdminView": {
+        "type": "object",
+        "description": "A memory of the administrator's view; `value` is absent in a listing and for a read-only role.",
+        "required": [
+          "id",
+          "org_id",
+          "key",
+          "metadata",
+          "created_at",
+          "updated_at",
+          "version"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "created_by_user_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "org_id": {
+            "type": "string"
+          },
+          "team_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "MemoryAdminViewPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryAdminView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "MergeBody": {
         "type": "object",
         "required": [
@@ -30646,6 +35642,142 @@
         },
         "additionalProperties": false
       },
+      "ModelHubFacetReply": {
+        "type": "object",
+        "description": "One page of the distinct values of a facet.",
+        "required": [
+          "data",
+          "meta"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "meta": {
+            "$ref": "#/components/schemas/HubPageMeta"
+          }
+        }
+      },
+      "ModelHubGroupView": {
+        "type": "object",
+        "description": "A model group of the public catalog.",
+        "required": [
+          "model_group",
+          "providers",
+          "modes",
+          "features"
+        ],
+        "properties": {
+          "features": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The capabilities of those models (`function_calling`, `vision`, ...), from the catalog."
+          },
+          "health": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ModelHubHealthView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model_group": {
+            "type": "string"
+          },
+          "modes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The modes of the models the group serves, from the price catalog."
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ModelHubHealthView": {
+        "type": "object",
+        "description": "The latest probe of a group.",
+        "required": [
+          "status",
+          "checked_at"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ModelHubInfoReply": {
+        "type": "object",
+        "description": "The hub's introduction and links.",
+        "required": [
+          "useful_links"
+        ],
+        "properties": {
+          "introduction": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "useful_links": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ModelHubListReply": {
+        "type": "object",
+        "description": "One page of the public model groups.",
+        "required": [
+          "data",
+          "meta"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelHubGroupView"
+            }
+          },
+          "meta": {
+            "$ref": "#/components/schemas/HubPageMeta"
+          }
+        }
+      },
+      "ModelHubReply": {
+        "type": "object",
+        "description": "The public catalog: the global model groups marked public.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelHubGroupView"
+            }
+          }
+        }
+      },
       "ModelInfoView": {
         "type": "object",
         "description": "The catalog's price and capability fields of a group's single priced model.",
@@ -30836,6 +35968,15 @@
               "type": "string"
             }
           },
+          "blocked_end_users": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
           "end_user_auto_create": {
             "type": [
               "boolean",
@@ -30897,10 +36038,17 @@
           "version",
           "allowed_models",
           "end_user_auto_create",
-          "end_user_cap"
+          "end_user_cap",
+          "blocked_end_users"
         ],
         "properties": {
           "allowed_models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "blocked_end_users": {
             "type": "array",
             "items": {
               "type": "string"
@@ -31206,6 +36354,16 @@
       "PatchBody": {
         "type": "object",
         "properties": {
+          "allowed_agents": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Absent: unchanged; null: no restriction; a list of agent ids: the agents the key may reach."
+          },
           "allowed_models": {
             "type": [
               "array",
@@ -31269,6 +36427,12 @@
             "items": {
               "type": "string"
             }
+          },
+          "disable_global_guardrails": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "name": {
             "type": [
@@ -32500,6 +37664,41 @@
           }
         }
       },
+      "ProblemReply": {
+        "type": "object",
+        "description": "An RFC 9457 problem, the error shape of `/public/v1`.",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail"
+        ],
+        "properties": {
+          "allowed": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "detail": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
+      },
       "ProjectCreateBody": {
         "type": "object",
         "required": [
@@ -32786,6 +37985,84 @@
           }
         }
       },
+      "PromptSyncSourceView": {
+        "type": "object",
+        "description": "One external-source prompt and the result of its last sync. `outcome` is `success`, `failed` or\n`not_run`; `error_summary` is a word of a fixed vocabulary, never text a source answered with.",
+        "required": [
+          "prompt_id",
+          "name",
+          "source_kind",
+          "outcome"
+        ],
+        "properties": {
+          "error_summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failed_refs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "last_run_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_success_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "owner_org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt_id": {
+            "type": "string"
+          },
+          "refs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "source_kind": {
+            "type": "string"
+          }
+        }
+      },
+      "PromptSyncStatusReply": {
+        "type": "object",
+        "required": [
+          "sources"
+        ],
+        "properties": {
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PromptSyncSourceView"
+            }
+          }
+        }
+      },
       "PromptTestBody": {
         "type": "object",
         "required": [
@@ -33049,6 +38326,119 @@
         },
         "additionalProperties": false
       },
+      "ProviderBudgetCreateBody": {
+        "type": "object",
+        "required": [
+          "provider",
+          "time_period"
+        ],
+        "properties": {
+          "budget_limit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": "string"
+          },
+          "time_period": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProviderBudgetPutBody": {
+        "type": "object",
+        "required": [
+          "time_period"
+        ],
+        "properties": {
+          "budget_limit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "time_period": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProviderBudgetView": {
+        "type": "object",
+        "description": "A provider budget: the spend limit of one provider over a calendar window.",
+        "required": [
+          "id",
+          "provider",
+          "time_period",
+          "created_at",
+          "updated_at",
+          "version"
+        ],
+        "properties": {
+          "budget_limit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "owner_org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": "string"
+          },
+          "time_period": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ProviderBudgetViewPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderBudgetView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "ProviderConnectionPoll": {
         "type": "object",
         "required": [
@@ -33231,6 +38621,26 @@
           }
         }
       },
+      "PublicPluginView": {
+        "type": "object",
+        "description": "A plugin as `GET /api/plugins` lists it: never its key.",
+        "required": [
+          "name",
+          "display_name",
+          "url"
+        ],
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
       "RedactionRuleBody": {
         "oneOf": [
           {
@@ -33288,6 +38698,28 @@
           }
         ],
         "description": "A redaction rule of a logging policy: `type` is `secrets`, `pii` (with `entities`) or `cel`\n(with `expr`)."
+      },
+      "ReferrerView": {
+        "type": "object",
+        "description": "A team, key lineage or end user that refers to a template: its id, organization and name (the\nexternal id of an end user).",
+        "required": [
+          "id",
+          "org_id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "org_id": {
+            "type": "string"
+          }
+        }
       },
       "RegistryToolView": {
         "type": "object",
@@ -33570,6 +39002,217 @@
             "items": {
               "$ref": "#/components/schemas/RoleView"
             }
+          }
+        }
+      },
+      "RouterProfileCreateBody": {
+        "type": "object",
+        "required": [
+          "name",
+          "kind",
+          "config"
+        ],
+        "properties": {
+          "config": {
+            "type": "object",
+            "description": "The document of the kind; a member the kind does not define is refused."
+          },
+          "default_target": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "description": "`semantic`, `complexity`, `adaptive` or `quality`; it never changes."
+          },
+          "name": {
+            "type": "string"
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The owning organization; absent for a gateway-wide profile."
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "RouterProfileIssueView": {
+        "type": "object",
+        "required": [
+          "path",
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "The rule that was broken."
+          },
+          "path": {
+            "type": "string",
+            "description": "Where in the profile the rule was broken."
+          }
+        }
+      },
+      "RouterProfilePage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RouterProfileView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "RouterProfilePatchBody": {
+        "type": "object",
+        "properties": {
+          "config": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The whole document of the kind, replacing the stored one."
+          },
+          "default_target": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "RouterProfileValidateBody": {
+        "type": "object",
+        "required": [
+          "kind",
+          "config"
+        ],
+        "properties": {
+          "config": {
+            "type": "object"
+          },
+          "default_target": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "RouterProfileValidationReply": {
+        "type": "object",
+        "required": [
+          "valid",
+          "issues"
+        ],
+        "properties": {
+          "issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RouterProfileIssueView"
+            }
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        }
+      },
+      "RouterProfileView": {
+        "type": "object",
+        "description": "A profile as shown.",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "config",
+          "tags",
+          "version"
+        ],
+        "properties": {
+          "config": {
+            "type": "object"
+          },
+          "default_target": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`semantic`, `complexity`, `adaptive` or `quality`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -34200,6 +39843,21 @@
           }
         }
       },
+      "ScheduleBody": {
+        "type": "object",
+        "required": [
+          "interval_hours"
+        ],
+        "properties": {
+          "interval_hours": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Hours between two fetches, 1 to 8760.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "ScimGroupLinkView": {
         "type": "object",
         "required": [
@@ -34750,6 +40408,24 @@
           }
         }
       },
+      "SemanticPolicyBody": {
+        "type": "object",
+        "description": "The semantic cache layer of a model group: the similarity a question must reach, in\nthousandths (1 to 1000), and the id of the embedding model group it is embedded with.",
+        "required": [
+          "threshold_milli",
+          "embedding_group"
+        ],
+        "properties": {
+          "embedding_group": {
+            "type": "string"
+          },
+          "threshold_milli": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "ServiceAccountCreateBody": {
         "type": "object",
         "required": [
@@ -34866,6 +40542,18 @@
           }
         }
       },
+      "SessionClaimReply": {
+        "type": "object",
+        "description": "`{\"session_claim\": \"<sealed identity claim>\"}`.",
+        "required": [
+          "session_claim"
+        ],
+        "properties": {
+          "session_claim": {
+            "type": "string"
+          }
+        }
+      },
       "SessionView": {
         "type": "object",
         "required": [
@@ -34940,6 +40628,215 @@
             "minimum": 0
           }
         }
+      },
+      "SettingsBody": {
+        "type": "object",
+        "description": "The settings of a server an update changes; an absent field keeps its value and a `null` limit\nremoves it.",
+        "properties": {
+          "allow_elicitation": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "allow_sampling": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "max_concurrent_requests": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "retry_read_only": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "rpm": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "sampling_default_model_group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timeout_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "SkillAdminView": {
+        "type": "object",
+        "description": "A hosted skill as listed and shown.",
+        "required": [
+          "id",
+          "name",
+          "visibility",
+          "created_at",
+          "version"
+        ],
+        "properties": {
+          "archive_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "archive_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "display_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner_org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_principal": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "team_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "visibility": {
+            "type": "string"
+          }
+        }
+      },
+      "SkillAdminViewPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkillAdminView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SkillHubPluginView": {
+        "type": "object",
+        "description": "A plugin of the public hub.",
+        "required": [
+          "name",
+          "source"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SkillHubReply": {
+        "type": "object",
+        "description": "The public hub: the enabled global plugins.",
+        "required": [
+          "plugins"
+        ],
+        "properties": {
+          "plugins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkillHubPluginView"
+            }
+          }
+        }
+      },
+      "SkillVisibilityBody": {
+        "type": "object",
+        "description": "The body of a visibility change: `public` or `private`.",
+        "required": [
+          "visibility"
+        ],
+        "properties": {
+          "visibility": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "SpecList": {
         "type": "object",
@@ -35676,6 +41573,243 @@
           }
         }
       },
+      "SubscriptionAccountCreateBody": {
+        "type": "object",
+        "required": [
+          "name",
+          "provider",
+          "account_id",
+          "monthly_fee",
+          "billing_period_start"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "billing_period_start": {
+            "type": "string",
+            "description": "`YYYY-MM-DD`."
+          },
+          "currency": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A three letter upper case code; default `USD`."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "monthly_fee": {
+            "type": "string",
+            "description": "A decimal string."
+          },
+          "name": {
+            "type": "string"
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The owning organization; absent for a gateway-wide account."
+          },
+          "provider": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SubscriptionAccountPage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubscriptionAccountView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SubscriptionAccountPatchBody": {
+        "type": "object",
+        "properties": {
+          "billing_period_start": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "currency": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "monthly_fee": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "SubscriptionAccountView": {
+        "type": "object",
+        "description": "An account as shown.",
+        "required": [
+          "id",
+          "name",
+          "provider",
+          "account_id",
+          "monthly_fee",
+          "currency",
+          "billing_period_start",
+          "version"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "billing_period_start": {
+            "type": "string",
+            "description": "The day the billing periods are anchored on, `YYYY-MM-DD`."
+          },
+          "currency": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "monthly_fee": {
+            "type": "string",
+            "description": "A decimal string."
+          },
+          "name": {
+            "type": "string"
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "SubscriptionBillingPeriodView": {
+        "type": "object",
+        "required": [
+          "start",
+          "end"
+        ],
+        "properties": {
+          "end": {
+            "type": "string"
+          },
+          "start": {
+            "type": "string"
+          }
+        }
+      },
+      "SubscriptionUsageAccountView": {
+        "type": "object",
+        "required": [
+          "account",
+          "deployments",
+          "billing_periods",
+          "fixed_cost"
+        ],
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/SubscriptionAccountView"
+          },
+          "billing_periods": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubscriptionBillingPeriodView"
+            }
+          },
+          "deployments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The model groups whose deployments the account covers."
+          },
+          "fixed_cost": {
+            "type": "string",
+            "description": "A decimal string in the account's own currency."
+          }
+        }
+      },
+      "SubscriptionUsageReply": {
+        "type": "object",
+        "required": [
+          "start_date",
+          "end_date",
+          "subscription_providers",
+          "accounts"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubscriptionUsageAccountView"
+            }
+          },
+          "end_date": {
+            "type": "string"
+          },
+          "start_date": {
+            "type": "string"
+          },
+          "subscription_providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "SuggestBody": {
         "type": "object",
         "properties": {
@@ -35985,9 +42119,25 @@
           "allowed_prompts",
           "allowed_plugins",
           "allowed_search_tools",
-          "allowed_harnesses"
+          "allowed_harnesses",
+          "allow_request_modification",
+          "disable_global_guardrails",
+          "opted_out_global_guardrails"
         ],
         "properties": {
+          "allow_request_modification": {
+            "type": "boolean"
+          },
+          "allowed_agents": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The agents the team's keys may reach; null is unrestricted."
+          },
           "allowed_harnesses": {
             "type": "array",
             "items": {
@@ -36036,6 +42186,9 @@
           "deleted": {
             "type": "boolean"
           },
+          "disable_global_guardrails": {
+            "type": "boolean"
+          },
           "end_user_sources": {
             "type": "array",
             "items": {
@@ -36053,6 +42206,12 @@
           },
           "name": {
             "type": "string"
+          },
+          "opted_out_global_guardrails": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "org_id": {
             "type": "string"
@@ -36126,6 +42285,22 @@
       "TeamPatchBody": {
         "type": "object",
         "properties": {
+          "allow_request_modification": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "allowed_agents": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Absent: unchanged; null: no restriction; a list of agent ids: the agents its keys may reach."
+          },
           "allowed_harnesses": {
             "type": [
               "array",
@@ -36195,6 +42370,12 @@
               "type": "string"
             }
           },
+          "disable_global_guardrails": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "end_user_sources": {
             "type": [
               "array",
@@ -36227,6 +42408,15 @@
               "string",
               "null"
             ]
+          },
+          "opted_out_global_guardrails": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
           },
           "policies": {
             "type": [
@@ -36288,6 +42478,39 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "TemplateReferrersView": {
+        "type": "object",
+        "description": "What refers to a template inside the caller's visible scope, at most 200 of each kind;\n`truncated` is true when one kind had more.",
+        "required": [
+          "teams",
+          "keys",
+          "end_users",
+          "truncated"
+        ],
+        "properties": {
+          "end_users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReferrerView"
+            }
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReferrerView"
+            }
+          },
+          "teams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReferrerView"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
           }
         }
       },
@@ -36507,6 +42730,39 @@
           }
         }
       },
+      "TrustedIssuerView": {
+        "type": "object",
+        "required": [
+          "provider_id",
+          "issuer",
+          "audience"
+        ],
+        "properties": {
+          "audience": {
+            "type": "string"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "provider_id": {
+            "type": "string"
+          }
+        }
+      },
+      "TrustedIssuersReply": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TrustedIssuerView"
+            }
+          }
+        }
+      },
       "UiConfigReply": {
         "type": "object",
         "required": [
@@ -36539,6 +42795,138 @@
           },
           "public_catalog": {
             "type": "boolean"
+          }
+        }
+      },
+      "UiPluginCreateBody": {
+        "type": "object",
+        "required": [
+          "name",
+          "url"
+        ],
+        "properties": {
+          "credential_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UiPluginPage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UiPluginView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "UiPluginPatchBody": {
+        "type": "object",
+        "properties": {
+          "credential_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "UiPluginView": {
+        "type": "object",
+        "description": "A plugin as shown: the credential holding its key is named by id, never opened.",
+        "required": [
+          "id",
+          "name",
+          "url",
+          "enabled",
+          "version"
+        ],
+        "properties": {
+          "credential_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -36935,6 +43323,116 @@
           }
         }
       },
+      "VectorStoreView": {
+        "type": "object",
+        "description": "A managed vector store as the management API shows it.",
+        "required": [
+          "id",
+          "state",
+          "org_id",
+          "team_id",
+          "placement",
+          "created_at",
+          "version"
+        ],
+        "properties": {
+          "bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "org_id": {
+            "type": "string"
+          },
+          "owner_service_account_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_user_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "placement": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "state": {
+            "type": "string"
+          },
+          "team_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "VectorStoreViewPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VectorStoreView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "VerifyTokenBody": {
+        "type": "object",
+        "required": [
+          "plugin_name",
+          "token"
+        ],
+        "properties": {
+          "plugin_name": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "VersionBody": {
         "type": "object",
         "properties": {
@@ -36977,6 +43475,212 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "WorkflowEventView": {
+        "type": "object",
+        "description": "One event of a run's log.",
+        "required": [
+          "event_id",
+          "run_id",
+          "event_type",
+          "step_name",
+          "sequence_number",
+          "data",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "data": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "event_type": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "sequence_number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "step_name": {
+            "type": "string"
+          }
+        }
+      },
+      "WorkflowEventViewData": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowEventView"
+            }
+          }
+        }
+      },
+      "WorkflowMessageView": {
+        "type": "object",
+        "description": "One message of a run's conversation.",
+        "required": [
+          "message_id",
+          "run_id",
+          "role",
+          "content",
+          "sequence_number",
+          "created_at"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "sequence_number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "WorkflowMessageViewData": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowMessageView"
+            }
+          }
+        }
+      },
+      "WorkflowRunDetailView": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/WorkflowRunView"
+          },
+          {
+            "type": "object",
+            "required": [
+              "events"
+            ],
+            "properties": {
+              "events": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/WorkflowEventView"
+                }
+              }
+            }
+          }
+        ],
+        "description": "A run with the last event of its log."
+      },
+      "WorkflowRunView": {
+        "type": "object",
+        "description": "A run as both the data plane and the management API show it.",
+        "required": [
+          "run_id",
+          "session_id",
+          "workflow_type",
+          "status",
+          "input",
+          "output",
+          "metadata",
+          "created_by",
+          "team_id",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "input": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "output": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "team_id": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "workflow_type": {
+            "type": "string"
+          }
+        }
+      },
+      "WorkflowRunViewData": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowRunView"
+            }
           }
         }
       }
@@ -37024,6 +43728,15 @@
     },
     {
       "name": "plugins"
+    },
+    {
+      "name": "ui-plugins"
+    },
+    {
+      "name": "subscription-accounts"
+    },
+    {
+      "name": "router-profiles"
     }
   ]
 }
