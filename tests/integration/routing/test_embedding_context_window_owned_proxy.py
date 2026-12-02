@@ -17,6 +17,8 @@ from pydantic import JsonValue, TypeAdapter
 
 _MODEL: Final = "text-embedding-3-small"
 _WINDOW: Final = 8192
+_SHORT_MODEL: Final = "short-window-embedding"
+_SHORT_WINDOW: Final = 16
 _TARGET: Final = "/v1/embeddings"
 # OpenAI counts text-embedding-3 input with the model's tiktoken encoding, cl100k_base, and bills it as
 # usage.prompt_tokens (https://platform.openai.com/docs/guides/embeddings, checked 2026-12-01)
@@ -77,7 +79,20 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
                         "mode": "embedding",
                         "max_input_tokens": _WINDOW,
                     },
-                }
+                },
+                {
+                    "model_name": _SHORT_MODEL,
+                    "litellm_params": {
+                        "model": f"openai/{_MODEL}",
+                        "api_base": f"{wire.url}/v1",
+                        "api_key": "synthetic-openai-key",
+                    },
+                    "model_info": {
+                        "id": f"embedding-short-window-{uuid.uuid4().hex}",
+                        "mode": "embedding",
+                        "max_input_tokens": _SHORT_WINDOW,
+                    },
+                },
             ],
             litellm_settings={"cache": False},
             router_settings={"enable_pre_call_checks": True},
@@ -96,8 +111,8 @@ def _text_with_tokens(count: int) -> str:
     return text
 
 
-def _embed(rig: _Rig, value: JsonValue) -> tuple[int, str, tuple[str, ...]]:
-    response: Final = rig.owned.gateway.request("POST", "/v1/embeddings", {"model": _MODEL, "input": value})
+def _embed(rig: _Rig, value: JsonValue, model: str = _MODEL) -> tuple[int, str, tuple[str, ...]]:
+    response: Final = rig.owned.gateway.request("POST", "/v1/embeddings", {"model": model, "input": value})
     return response.status_code, response.text, tuple(request.target for request in rig.wire.drain())
 
 
@@ -122,12 +137,6 @@ def test_an_input_one_token_over_the_window_is_rejected_before_the_provider(rig:
 
 
 @pytest.mark.timeout(_TIMEOUT)
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="BUG: the embedding pre-call check overcounts long text and rejects inputs within max_input_tokens "
-    "https://github.com/BerriAI/litellm/issues/55572",
-)
 @pytest.mark.parametrize("shape", ["list", "string"])
 def test_an_input_exactly_at_the_window_reaches_the_provider(rig: _Rig, shape: str) -> None:
     control_status, control_text, _ = _embed(rig, ["a short embedding input"])
@@ -136,3 +145,20 @@ def test_an_input_exactly_at_the_window_reaches_the_provider(rig: _Rig, shape: s
     status, text, targets = _embed(rig, _shaped(_text_with_tokens(_WINDOW), shape))
     assert status == 200, text
     assert targets == (_TARGET,)
+
+
+@pytest.mark.timeout(_TIMEOUT)
+@pytest.mark.parametrize("shape", ["list", "string"])
+def test_a_short_input_exactly_at_the_window_reaches_the_provider(rig: _Rig, shape: str) -> None:
+    status, text, targets = _embed(rig, _shaped(_text_with_tokens(_SHORT_WINDOW), shape), _SHORT_MODEL)
+    assert status == 200, text
+    assert targets == (_TARGET,)
+
+
+@pytest.mark.timeout(_TIMEOUT)
+@pytest.mark.parametrize("shape", ["list", "string"])
+def test_a_short_input_one_token_over_the_window_is_rejected_before_the_provider(rig: _Rig, shape: str) -> None:
+    status, text, targets = _embed(rig, _shaped(_text_with_tokens(_SHORT_WINDOW + 1), shape), _SHORT_MODEL)
+    assert status == 400, text
+    assert "ContextWindowExceededError" in text, text
+    assert targets == ()
