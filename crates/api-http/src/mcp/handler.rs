@@ -154,15 +154,11 @@ fn resume_of(request: &CallToolRequestParams) -> Result<Option<ToolResume>, Erro
 /// The `_meta` of a `tools/call` the pipeline acts on: the W3C trace context the client sent, and
 /// the diagnostics request, which only a caller holding `admin:read` can make. Without that scope
 /// the header is ignored, so the answer reveals nothing about it.
-fn call_meta(
-    request: &CallToolRequestParams,
-    context: &RequestContext<RoleServer>,
-    caller: &Authenticated,
-) -> Option<RequestMeta> {
-    let trace = request
+fn call_meta(context: &RequestContext<RoleServer>, caller: &Authenticated) -> Option<RequestMeta> {
+    // The transport library moves a request's `_meta` out of its params into the context.
+    let trace = context
         .meta
-        .as_ref()
-        .and_then(|meta| meta.get_traceparent())
+        .get_traceparent()
         .and_then(TraceRef::from_traceparent);
     let asked = context
         .extensions
@@ -176,10 +172,9 @@ fn call_meta(
             .principal
             .scopes
             .contains(&KeyScope::AdminRead);
-    let progress_token = request
+    let progress_token = context
         .meta
-        .as_ref()
-        .and_then(|meta| meta.get_progress_token())
+        .get_progress_token()
         .and_then(|token| serde_json::to_value(token).ok());
     (trace.is_some() || debug || progress_token.is_some()).then_some(RequestMeta {
         trace,
@@ -409,7 +404,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         self.require(Capability::Tools)?;
         let caller = self.authenticated(&context)?;
         let resume = resume_of(&request)?;
-        let meta = call_meta(&request, &context, &caller);
+        let meta = call_meta(&context, &caller);
         let _lease = self.lease_peer(&caller, &context);
         let call = ToolCallRequest {
             name: request.name.into_owned(),
