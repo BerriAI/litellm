@@ -267,7 +267,18 @@ fn app_over<A: SessionFlows>(
     sessions: A,
     exchange: Option<Arc<dyn IdentityExchange>>,
 ) -> (Router, Rig) {
-    let service = server(&rig, config(base), exchange);
+    app_built(rig, config(base), limit, trusted, sessions, exchange)
+}
+
+fn app_built<A: SessionFlows>(
+    rig: Rig,
+    cfg: Arc<OAuthConfig>,
+    limit: u32,
+    trusted: &[&str],
+    sessions: A,
+    exchange: Option<Arc<dyn IdentityExchange>>,
+) -> (Router, Rig) {
+    let service = server(&rig, cfg, exchange);
     let proxies = TrustedProxies {
         cidrs: trusted.iter().map(|c| c.parse().unwrap()).collect(),
         xff_hops: 1,
@@ -1433,5 +1444,113 @@ async fn a_relay_over_a_confidential_upstream_client_refuses_registration_and_na
     for path in ["/other_server/register", "/register"] {
         let registered = call(&app, "POST", path, PEER, &[], Some(registration_body())).await;
         assert_eq!(registered.status, StatusCode::CREATED, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_mcp_session_authorize_alias_is_the_aggregate_authorization_entry() {
+    let user = UserId::new(Ulid::new());
+    let (app, _) = app_with(BASE, 100, &[], LoggedIn(user));
+    let client = call(
+        &app,
+        "POST",
+        "/register",
+        PEER,
+        &[],
+        Some(registration_body()),
+    )
+    .await
+    .body["client_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let challenge = litellm_domain::oauth::pkce::challenge_s256(BRIDGE_VERIFIER);
+    let params = format!(
+        "?response_type=code&client_id={client}&redirect_uri=http%3A%2F%2F127.0.0.1%3A7777%2Fcallback&code_challenge={challenge}&code_challenge_method=S256"
+    );
+    let alias = format!("/authorize/mcp-session{params}");
+
+    // A signed in user gets the connection flow of the aggregate, bound to the session.
+    let signed_in = call(&app, "GET", &alias, PEER, &[SESSION], None).await;
+    assert_eq!(location(&signed_in).path(), "/authorize/flow");
+    assert!(signed_in.headers.get("set-cookie").is_some());
+
+    // Without a session the browser logs in and comes back to the alias, as `/authorize` does.
+    for path in [alias.clone(), format!("/authorize{params}")] {
+        let anonymous = call(&app, "GET", &path, PEER, &[], None).await;
+        let to = location(&anonymous);
+        assert_eq!(to.path(), "/login", "{path}");
+        assert_eq!(query(&to, "return_to").as_deref(), Some(path.as_str()));
+    }
+
+    // The same refusals: an unregistered client is an error page, never a redirect.
+    let unknown = call(
+        &app,
+        "GET",
+        &alias.replace(&client, "not-a-client"),
+        PEER,
+        &[SESSION],
+        None,
+    )
+    .await;
+    assert!(unknown.status.is_client_error(), "{}", unknown.body);
+    assert!(unknown.headers.get("location").is_none());
+}
+
+#[tokio::test]
+async fn the_connection_page_redirects_only_to_the_configured_console() {
+    let base = Url::parse(BASE).unwrap();
+    let with_console = |console: Option<&str>| {
+        Arc::new(
+            OAuthConfig::new(
+                base.clone(),
+                RedirectPolicy {
+                    gateway_origin: base.clone(),
+                    trusted_https: Vec::new(),
+                    native_callbacks: Vec::new(),
+                },
+            )
+            .with_console(console.map(|url| Url::parse(url).unwrap())),
+        )
+    };
+
+    // Configured: 302 to the console's own page, whatever the request carries.
+    let (app, _) = app_built(
+        rig(),
+        with_console(Some("https://console.example.test/ui/")),
+        100,
+        &[],
+        NoSessions,
+        None,
+    );
+    for path in [
+        "/authorize/flow",
+        "/authorize/flow?next=https%3A%2F%2Fevil.example%2F&redirect_uri=https%3A%2F%2Fevil.example%2F",
+    ] {
+        let reply = call(&app, "GET", path, PEER, &[], None).await;
+        assert_eq!(reply.status, StatusCode::FOUND, "{path}");
+        assert_eq!(
+            reply.headers.get("location").unwrap(),
+            "https://console.example.test/ui/authorize/flow",
+            "{path}"
+        );
+        assert_eq!(reply.headers.get(CACHE_CONTROL).unwrap(), "no-store");
+    }
+
+    // Not configured, or configured with something that is not a clean http(s) URL: the built-in
+    // page answers and nothing redirects.
+    let unusable = [
+        None,
+        Some("ftp://console.example.test/"),
+        Some("https://user:secret@console.example.test/"),
+        Some("https://console.example.test/?next=elsewhere"),
+        Some("https://console.example.test/#fragment"),
+    ];
+    for console in unusable {
+        let cfg = with_console(console);
+        assert!(cfg.console_flow_url().is_none(), "{console:?}");
+        let (app, _) = app_built(rig(), cfg, 100, &[], NoSessions, None);
+        let reply = call(&app, "GET", "/authorize/flow", PEER, &[], None).await;
+        assert!(reply.headers.get("location").is_none(), "{console:?}");
     }
 }

@@ -2507,7 +2507,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 | `GET /oauth/client-metadata.json` | 网关自身作为 OAuth client 的 CIMD 文档（向支持 CIMD 的上游注册时使用；要求 HTTPS 外部基址） | L3534 |
 | `GET /.well-known/litellm-cli-auth` | 原生 CLI 登录契约（§8.27.1，CLI 与 MCP 客户端共用本节授权服务器） | L2629 |
 | `POST /register`、`/{s}/register` | 下游动态注册（RFC 7591） | L3477 |
-| `GET /authorize`、`/{s}/authorize`、`/authorize/mcp-session` | 授权入口 | L2338-2366 |
+| `GET /authorize`、`/{s}/authorize`、`/authorize/mcp-session` | 授权入口。`/authorize/mcp-session` 是 `/authorize` 聚合授权的别名（旧 `authorize_mcp_session` 直接调用同一聚合授权函数，只是被某个元数据分支公告为 authorization_endpoint）：同一 handler、同样要求 S256 PKCE 与网关 UI 登录会话（未登录重定向到登录并带回本路径）、同样把连接流程绑定到会话用户，不另设契约 **[实现期回写 2026-12-02]** | L2338-2366 |
 | `GET /authorize/flow`、`POST /authorize/complete` | 连接页面（用户逐个 server 完成上游授权、选择 team）与签发授权码 | L2554、L2566 |
 | `GET /callback` | 上游授权回调 | L2678 |
 | `POST /oauth/device_authorization` | RFC 8628 device code（§8.27.1 CLI 的无浏览器登录） | 新增 |
@@ -2549,6 +2549,8 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 **ID-JAG 与 IdP token exchange 授权**（网关作为资源授权服务器）：`POST /token` 接受 jwt-bearer（ID-JAG）：要求已配置 JWT 认证（§8.21）、请求方 app 在白名单内（Basic/`client_secret` 认证或公共）、assertion 经可信 issuer 验签，必需 `iss/sub/aud/exp/iat/jti/client_id`，`aud` 为网关基址或 `{base}/mcp`，拒绝带 `cnf` 的 assertion；`jti` 单次使用（Redis，保留到 `exp`；Redis 不可用时 fail closed）。scope `litellm:mcp`、`litellm:llm` 收窄签发凭证可用的路由。RFC 8693 token exchange：subject JWT 经 §8.21 的 JWT 认证验证后换取网关凭证，IdP/JWKS 不可用返回 `temporarily_unavailable`。两者都是 §8.17 的受控特性（旧系统要求 license）。
 
 **BYOK 页面流**：`GET /v1/mcp/oauth/authorize` 渲染输入页（console 提供的静态页面），`POST` 需要网关 UI 登录会话，把 `{api_key, server_id, code_challenge, redirect_uri, client_id, user_id}` 加密存 Redis（300s，替代旧进程内字典，修复跨实例失败），`/v1/mcp/oauth/token` 校验 S256 PKCE 后把 key 写入 `mcp_user_credentials`（kind `api_key`），返回 BYOK 会话 token（同"网关会话 token"格式，`scope = mcp:byok:{server}`，1 小时）。
+
+**连接页由控制台接管（引导配置 `[console] console_url`，P7 OD-1）[实现期回写 2026-12-02]**：配置后 `GET /authorize/flow` 以 302（`Cache-Control: no-store`）重定向到 `{console_url}/authorize/flow`；目标只由配置得出，请求里的任何参数（`next`、`redirect_uri` 等）都不参与，也不拼接查询串。`console_url` 必须是带主机的绝对 http(s) URL，不得含用户信息、查询串或片段，否则启动校验失败（`console.console_url`）；运行时若拿到不合规的值同样不保留，由内置页面应答，永不重定向。未配置时由内置的最小页面应答。
 
 **多实例**：旧系统中跨实例会失败或不一致的状态（BYOK 授权码字典、无 Redis 时的单次使用标记、进程内元数据缓存、临时 DCR client 缓存、client_credentials/OBO/ID-JAG token 缓存、SSO assertion 缓存、JWKS 缓存）全部改为 Redis（加密）或 PG；不存在只在进程内成立的 OAuth 状态。所有一次性记录用 `GETDEL`/Lua 原子消费。
 
@@ -5051,7 +5053,7 @@ Redis 窗口计数键（新增，hash tag 按 deployment）：`al:{deployment}:e
 | new_virtual_key_created / virtual_key_updated / virtual_key_deleted | 事务型（管理写事务） | 管理函数调用后发送，消息包含操作者与**全部请求参数**（`P/management_helpers/utils.py:573-620`，SA:2058-2099） | key 签发、更新、删除事务写事件（与 §8.6 `KeyLifecycle` 同源） | 操作者（user、角色、key alias）、对象 id、**字段级差异，secret 与 hash 剔除**（**[设计方决定]** 旧系统把原始请求参数发给 Slack，属泄露风险） | 事件唯一 | High |
 | new_team_created / team_updated / team_deleted | 事务型 | 同上 | team 写事务 | 同上 | 同上 | High |
 | new_internal_user_created / internal_user_updated / internal_user_deleted | 事务型 | 同上 | user 写事务（含 SCIM、JIT 开户） | 同上（email 归入 identity 字段，可按渠道剔除） | 同上 | High |
-| mcp_tool_description_blocked | 事务型（目录快照事务） | tools/list 时扫描工具描述命中 guardrail，按 `(server, type)` 签名去重（`P/mcp_server/mcp_server_manager.py:5771-5824`），签名只在进程内 | MCP 目录刷新时在一个事务中写 `mcp_catalog_snapshots`（server、签名）与事件；签名持久化，跨实例与重启去重 | server、被拦截的工具名、命中类别 | `(server, type, signature)` 唯一 | Medium |
+| mcp_tool_description_blocked | 事务型（目录快照事务） | tools/list 时扫描工具描述命中 guardrail，按 `(server, type)` 签名去重（`P/mcp_server/mcp_server_manager.py:5771-5824`），签名只在进程内 | MCP 目录刷新时写一行 `kind = mcp` 的 outbox 事件，`dedup_key = {alert_type}:{server}:{signature}`；去重由 `event_outbox_dedup` 唯一索引、`event_dedup` 与 `alert_state (alert_type, dedup_key)` 持久化，跨实例与重启有效（**[设计方决定 2026-12-02]** 不另建 `mcp_catalog_snapshots`：它承载的签名与 pinned 清单已在 pin 行与 outbox 去重键里，单独建表无消费者，P7 计划 E-T1-3 与 P8 核对结论同此；实现 `app::mcp::discovery::{alert_drift, alert_blocked}`） | server、被拦截的工具名、命中类别 | `(server, type, signature)` 唯一 | Medium |
 | mcp_pinned_tools_changed | 事务型 | 固定（pinned）工具清单与上游不一致 | 同上 | server、新增/删除/描述变化的工具 | 同上 | Medium |
 
 另有非 27 种之列、但新系统必须新增的运维告警（经同一路由）：`integration_misconfigured`、`integration_stalled`（§8.19.3）、`guardrail_unavailable`（熔断打开）、`license_expiring`、`license_grace`、`license_over_limit`、`license_lapsed`、`license_clock_rollback`、`license_feature_blocked`（§8.17.12）、`scim_change_guard_tripped`（§8.21.7）、`request_log_write_failing`（§8.26.3）、`break_glass_used`（§8.1）、`job_failed`（§8.16）、`kek_rotation_blocked`（§8.13）、`uncertain_backlog`（§8.7）。它们进入 `AlertType` 枚举的 `ops_*` 组。
@@ -5097,7 +5099,7 @@ PG 不可用时无法写 outbox。实例内 `AlertSidecar` 维护有界队列（
 
 #### 8.22.6 管理 API 资源（集成、guardrail、策略、告警）
 
-集成、guardrail、策略与告警相关表（`event_outbox`、`event_log`、`event_log_watermark`、`event_payloads`、`integrations`、`integration_cursors`、`integration_dlq`、`integration_gaps`、`export_runs`、`guardrail_configs`、`guardrail_results`、`guardrail_rollups`、`content_filter_lists`、`policies`、`policy_attachments`、`alert_routes`、`alert_channels`、`alert_state`、`alert_silences`、`alert_deliveries`、`alert_detector_state`、`mcp_catalog_snapshots`、`email_event_settings`、`enqueued_token_reservations`）见 §9。
+集成、guardrail、策略与告警相关表（`event_outbox`、`event_log`、`event_log_watermark`、`event_payloads`、`integrations`、`integration_cursors`、`integration_dlq`、`integration_gaps`、`export_runs`、`guardrail_configs`、`guardrail_results`、`guardrail_rollups`、`content_filter_lists`、`policies`、`policy_attachments`、`alert_routes`、`alert_channels`、`alert_state`、`alert_silences`、`alert_deliveries`、`alert_detector_state`、`email_event_settings`、`enqueued_token_reservations`）见 §9。
 
 前缀 `/admin/v1`，约定同 §8.11（游标分页、`If-Match`、`Idempotency-Key`、RBAC）。"旧路径对应"一列只用于附录 A.2 的对等核对，新系统不提供旧路径。
 
@@ -6979,7 +6981,6 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 | `mcp_oauth_clients` | 上游 OAuth client（静态配置或 DCR 结果），加密 |
 | `mcp_user_credentials`、`mcp_user_variables`、`mcp_sso_assertions` | 按用户 BYOK key 与 OAuth token、按用户变量、token exchange 的 subject 来源，组织 DEK 加密 |
 | `oauth_clients`、`oauth_grants` | 网关授权服务器的下游 client 注册（DCR/CIMD，CLI 与 MCP 客户端共用）与授权记录（refresh token 摘要、family、client、subject、scopes、过期、撤销状态，§8.10.12、§8.27.1） |
-| `mcp_catalog_snapshots` | server 的工具清单 hash、pinned 签名、扫描签名（MCP 告警去重，§8.22.2） |
 | `sandbox.instances`、`sandbox.leases`（schema `sandbox`） | sandbox-runner 自有，独立 DB 角色，网关只有只读视图（§8.10.13） |
 
 **集成、guardrail 与告警（§8.19、§8.20、§8.22）**
@@ -8182,7 +8183,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | GET | `/authorize` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
 | POST | `/authorize/complete` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
 | GET | `/authorize/flow` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/authorize/mcp-session` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
+| GET | `/authorize/mcp-session` | `P/mcp_server/discoverable_endpoints.py` | 别名：与 `/authorize` 同一 handler（§8.10.12 授权入口行） | 实现中 |
 | GET | `/callback` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
 | GET | `/get/mcp_semantic_filter_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
 | GET | `/get/mcp_tool_search_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |

@@ -1388,19 +1388,27 @@ async fn signing_keys(
 
 /// The deployment settings of the authorization server over the external base.
 fn oauth_config(cfg: &BootstrapConfig, public: url::Url) -> Arc<litellm_app::oauth::OAuthConfig> {
-    Arc::new(litellm_app::oauth::OAuthConfig::new(
-        public.clone(),
-        litellm_domain::oauth::redirect::RedirectPolicy {
-            gateway_origin: public,
-            trusted_https: cfg
-                .oauth
-                .trusted_redirect_origins
-                .iter()
-                .filter_map(|origin| litellm_domain::oauth::redirect::OriginPattern::parse(origin))
-                .collect(),
-            native_callbacks: cfg.oauth.native_callbacks.clone(),
-        },
-    ))
+    let console = (!cfg.console.console_url.is_empty())
+        .then(|| url::Url::parse(&cfg.console.console_url).ok())
+        .flatten();
+    Arc::new(
+        litellm_app::oauth::OAuthConfig::new(
+            public.clone(),
+            litellm_domain::oauth::redirect::RedirectPolicy {
+                gateway_origin: public,
+                trusted_https: cfg
+                    .oauth
+                    .trusted_redirect_origins
+                    .iter()
+                    .filter_map(|origin| {
+                        litellm_domain::oauth::redirect::OriginPattern::parse(origin)
+                    })
+                    .collect(),
+                native_callbacks: cfg.oauth.native_callbacks.clone(),
+            },
+        )
+        .with_console(console),
+    )
 }
 
 /// Admission of the gateway's own access tokens and bridge envelopes at the MCP routes. `None`
