@@ -178,8 +178,18 @@ pub(super) async fn provider_call(
     // environment, not the call's secrets.
     let process_env = |key: &str| std::env::var(key).ok();
 
+    let request = MessagesRequest { model, ..body };
+    let (system_paths, remaining_paths) = if call_config.settings.drops_unsupported_params {
+        split_indexed_system_paths(&call_config.settings.additional_drop_params)
+    } else {
+        (
+            Vec::new(),
+            call_config.settings.additional_drop_params.clone(),
+        )
+    };
+    let request = without_additional_drop_params(request, &system_paths)?;
     let effective = apply_request_transforms(
-        MessagesRequest { model, ..body },
+        request,
         &TransformInputs {
             provider,
             call_config: &call_config,
@@ -192,8 +202,7 @@ pub(super) async fn provider_call(
         fast: effective.params.speed == Some(Recognized::Known(Speed::Fast)),
         inject_stream_cost: false,
     };
-    let trimmed =
-        without_additional_drop_params(effective, &call_config.settings.additional_drop_params)?;
+    let trimmed = without_additional_drop_params(effective, &remaining_paths)?;
 
     let auth_services = credentials.auth;
     let AuthenticatedCall {
@@ -464,6 +473,12 @@ fn top_level_paths(paths: &[String]) -> Vec<String> {
         .filter(|path| !path.contains(['.', '[']))
         .cloned()
         .collect()
+}
+
+fn split_indexed_system_paths(paths: &[String]) -> (Vec<String>, Vec<String>) {
+    paths.iter().cloned().partition(|path| {
+        litellm_core_utils::dot_notation_indexing::starts_with_indexed_field(path, "system")
+    })
 }
 
 fn without_additional_drop_params(
@@ -1506,6 +1521,64 @@ mod tests {
             wire_body(with_messages(fields), call_config).await,
             Ok(with_messages(expected_fields))
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn indexed_drop_paths_keep_their_original_system_target(call_config: MessagesCallConfig) {
+        let call_config = MessagesCallConfig {
+            settings: MessagesSettings {
+                drop_params: true,
+                drops_unsupported_params: true,
+                additional_drop_params: vec!["system[1].cache_control".to_string()],
+                ..call_config.settings
+            },
+            ..call_config
+        };
+        let body = json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "system": [
+                {"type": "text", "text": 7},
+                {"type": "text", "text": "keep", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "other", "cache_control": {"type": "ephemeral"}}
+            ]
+        });
+        let sent = wire_body(body, call_config).await.unwrap();
+
+        assert_eq!(
+            sent["system"],
+            json!([
+                {"type": "text", "text": "keep"},
+                {"type": "text", "text": "other", "cache_control": {"type": "ephemeral"}}
+            ])
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn indexed_drop_paths_do_not_hide_invalid_system_text_without_drop_unsupported_params(
+        call_config: MessagesCallConfig,
+    ) {
+        let call_config = MessagesCallConfig {
+            settings: MessagesSettings {
+                additional_drop_params: vec!["system[0]".to_string()],
+                ..call_config.settings
+            },
+            ..call_config
+        };
+        let body = json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "system": [{"type": "text", "text": 7}]
+        });
+
+        assert!(matches!(
+            wire_body(body, call_config).await,
+            Err(Error::Llm(litellm_llms::Error::InvalidRequest(_)))
+        ));
     }
 
     #[rstest]
