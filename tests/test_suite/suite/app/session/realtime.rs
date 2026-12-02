@@ -938,7 +938,7 @@ async fn a_window_on_a_covered_deployment_is_admitted_metered_only() {
         .await;
         let policy = sqlx::query_scalar!(
             r#"SELECT charge_policy FROM billing_operations
-               WHERE request_id = $1 AND part_index = 0 LIMIT 1"#,
+               WHERE request_id = $1 AND state = 'dispatched' LIMIT 1"#,
             litellm_infra_postgres::ids::to_uuid(run.request.ulid())
         )
         .fetch_one(w.rig.pg())

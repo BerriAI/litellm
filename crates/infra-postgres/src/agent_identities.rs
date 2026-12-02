@@ -87,6 +87,26 @@ impl AgentIdentityRepo for PgAgentIdentityRepo {
         }))
     }
 
+    async fn agent_of_application(
+        &self,
+        issuer: &str,
+        tenant_id: &str,
+        client_id: &str,
+    ) -> Result<Option<AgentId>, AgentIdentityError> {
+        let row = sqlx::query_scalar!(
+            "SELECT i.agent_id FROM agent_identities i JOIN agents a ON a.id = i.agent_id
+              WHERE i.issuer = $1 AND i.tenant_id = $2 AND i.client_id = $3
+                AND i.active AND a.deleted_at IS NULL",
+            issuer,
+            tenant_id,
+            client_id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(row.map(|id| AgentId::new(from_uuid(id))))
+    }
+
     async fn verified_subject(
         &self,
         issuer: &str,

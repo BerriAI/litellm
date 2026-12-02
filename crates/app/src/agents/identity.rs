@@ -70,6 +70,8 @@ impl From<AgentIdentityError> for ManagedIdentityError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManagedCaller {
     pub agent: AgentId,
+    /// The agent's owner: `None` for a gateway-wide agent.
+    pub owner: Option<OrgId>,
     pub subject: AgentSubject,
 }
 
@@ -90,6 +92,24 @@ where
             providers,
             jwks,
             repo,
+        }
+    }
+
+    /// The agent a token presents itself as: the one whose binding names the application the
+    /// token claims (`iss`, `tid`, `azp`). Nothing here trusts the token; `authenticate` verifies it.
+    pub async fn agent_named(&self, token: &SecretValue) -> Option<AgentId> {
+        let claims = litellm_util::jws::unverified_payload(token.expose())?;
+        let text = |name: &str| claims.get(name).and_then(serde_json::Value::as_str);
+        match self
+            .repo
+            .agent_of_application(text("iss")?, text("tid")?, text("azp")?)
+            .await
+        {
+            Ok(agent) => agent,
+            Err(error) => {
+                tracing::error!(%error, "the agent of an application could not be read");
+                None
+            }
         }
     }
 
@@ -150,7 +170,11 @@ where
         self.repo
             .touch_authenticated(agent, binding.revision)
             .await?;
-        Ok(ManagedCaller { agent, subject })
+        Ok(ManagedCaller {
+            agent,
+            owner: row.owner,
+            subject,
+        })
     }
 
     /// The provider of the agent's owner scope whose issuer is the binding's and which accepts the
