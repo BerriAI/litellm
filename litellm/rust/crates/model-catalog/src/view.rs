@@ -2,11 +2,13 @@
 //! host keeps beside it. Neither knows how a host stores, versions or caches its table, so the Rust host's `Catalog`
 //! and Python's live `litellm.model_cost` go through the same `CostLookup`
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use litellm_cost::adjust::CostConfig;
-use litellm_cost::candidates::{self, CandidateTable, NameForms, Registration, RowRef};
+use litellm_cost::candidates::{
+    self, CandidateTable, CostProvider, Rates, Registered, Registration, RowRef,
+};
 use litellm_cost::price::{Adjustments, Charge};
 use litellm_cost::row::RowFacts;
 use litellm_llms_types::providers::bedrock::is_bedrock_cross_region_profile_of;
@@ -33,12 +35,7 @@ pub trait CatalogView {
     }
 }
 
-/// Names only the host knows: every provider name, and the model names `get_model_info` renames before a lookup
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct KnownNames {
-    pub providers: HashSet<String>,
-    pub renamed_models: HashSet<String>,
-}
+pub use litellm_cost::candidates::KnownNames;
 
 /// What resolving and pricing a call read besides the table: the host's capability rules, the names only it knows,
 /// and the discount and margin config
@@ -79,6 +76,13 @@ fn prices_a_call(fields: &Fields) -> bool {
     charges(fields).contains(&Charge::Call)
 }
 
+fn rates(fields: &Fields) -> Rates {
+    match prices_a_call(fields) {
+        true => Rates::Declared,
+        false => Rates::Undeclared,
+    }
+}
+
 impl LoweredRow {
     pub fn lower(fields: Arc<Fields>, provider: &str) -> Self {
         let billed: Fields = fields
@@ -114,29 +118,11 @@ impl<'a, V: CatalogView + ?Sized> CostLookup<'a, V> {
             row_ref: row_ref.clone(),
         })
     }
-}
 
-/// The catalog's answers to litellm-cost's candidate walk. Row facts cross (which key a name finds, whether a row
-/// declares a rate, what `register_model` wrote) and how a name is spelled. Which rows to try, and in which order, is litellm-cost's
-impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
-    fn contains(&self, key: &str) -> bool {
-        self.table.contains(key)
-    }
-
-    fn lookup(&self, model: &str, provider: &str) -> candidates::ModelInfoLookup {
-        match lookup(self.table, &self.context.rules, model, provider) {
-            ModelInfoLookup::Row(key) => candidates::ModelInfoLookup::Row(key),
-            ModelInfoLookup::Rule(rule) => candidates::ModelInfoLookup::Rule {
-                prices_anything: prices_a_call(&rule),
-            },
-            ModelInfoLookup::Missing => candidates::ModelInfoLookup::Missing,
-        }
-    }
-
-    fn prices_anything(&self, key: &str) -> bool {
+    fn rates_at(&self, key: &str) -> Rates {
         self.table
             .fields(key)
-            .is_some_and(|row| prices_a_call(&row))
+            .map_or(Rates::Undeclared, |row| rates(&row))
     }
 
     fn registration(&self, key: &str) -> Registration {
@@ -159,54 +145,64 @@ impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
             (false, false) => Registration::Unpriced,
         }
     }
+}
 
-    fn name_forms(&self, model: &str, provider: &str) -> NameForms {
-        let candidates = Candidates::potential(model, provider);
-        NameForms {
-            combined_model_name: candidates.combined_model_name,
-            split_model: candidates.split_model,
-            stripped_model_name: candidates.stripped_model_name,
+/// The catalog's answers to litellm-cost's candidate walk. Row facts cross (which key a name finds, whether a row
+/// declares a rate, what `register_model` wrote) and how a name is spelled. Which rows to try, and in which order, is litellm-cost's
+impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
+    fn row_rates(&self, key: &str) -> Option<Rates> {
+        self.table.contains(key).then(|| self.rates_at(key))
+    }
+
+    fn lookup(&self, model: &str, provider: CostProvider) -> candidates::ModelInfoLookup {
+        match lookup(self.table, &self.context.rules, model, provider.into()) {
+            ModelInfoLookup::Row(key) => candidates::ModelInfoLookup::Row {
+                rates: self.rates_at(&key),
+                key,
+            },
+            ModelInfoLookup::Rule(rule) => candidates::ModelInfoLookup::Rule(rates(&rule)),
+            ModelInfoLookup::Missing => candidates::ModelInfoLookup::Missing,
         }
     }
 
-    fn is_provider(&self, name: &str) -> bool {
-        self.context.names.providers.contains(name)
+    fn bedrock_registrations(&self, model: &str) -> Vec<Registered> {
+        let names = Candidates::potential(model, "bedrock");
+        let split = names.split_model.as_deref().unwrap_or(model);
+        [
+            model.to_owned(),
+            names.combined_model_name.clone().unwrap_or_default(),
+            format!("bedrock/{split}"),
+            split.to_owned(),
+            names.stripped_model_name.clone().unwrap_or_default(),
+        ]
+        .into_iter()
+        .map(|key| Registered {
+            wrote: self.registration(&key),
+            key,
+        })
+        .collect()
     }
 
-    fn is_renamed_model(&self, name: &str) -> bool {
-        self.context.names.renamed_models.contains(name)
+    fn is_bedrock_cross_region_profile_of(&self, requested: &str, served: &str) -> bool {
+        is_bedrock_cross_region_profile_of(requested, served)
     }
 
-    fn is_cross_region_profile_of(&self, requested: &str, served: &str, provider: &str) -> bool {
-        provider == "bedrock" && is_bedrock_cross_region_profile_of(requested, served)
+    fn names(&self) -> &KnownNames {
+        &self.context.names
     }
 }
 
 #[cfg(test)]
 mod tests {
     use litellm_cost::call::InferenceGeo;
-    use litellm_cost::candidates::{RowProvenance, deployment_row};
+    use litellm_cost::candidates::RowProvenance;
     use litellm_cost::money::Multiplier;
     use litellm_cost::price::Uplift;
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
-    use crate::store::Store;
-    use crate::test_support::{TestRow, TestRows, context, names};
-
-    fn table(rows: &[(&str, Value)]) -> Store<TestRows> {
-        Store::new(TestRows(
-            rows.iter()
-                .map(|(key, fields)| {
-                    let Value::Object(fields) = fields.clone() else {
-                        panic!("a row is an object")
-                    };
-                    ((*key).to_owned(), TestRow::new(fields, BTreeSet::new()))
-                })
-                .collect(),
-        ))
-    }
+    use crate::test_support::{context, json_table as table, names, registered_table};
 
     #[rstest]
     fn a_row_is_lowered_with_its_geo_uplift() {
@@ -234,19 +230,31 @@ mod tests {
     }
 
     #[rstest]
-    #[case::registered("dep-1", Some(RowProvenance::Registered))]
-    #[case::not_registered("dep-2", None)]
-    fn a_deployment_row_is_its_registered_id_row(
-        #[case] id: &str,
-        #[case] expected: Option<RowProvenance>,
-    ) {
-        let table = table(&[("dep-1", json!({"input_cost_per_token": 1e-6}))]);
-        let context = context(names(&[]));
+    fn bedrock_registrations_read_pythons_keys_in_its_order() {
+        let table = registered_table(&[(
+            "bedrock/us.anthropic.claude-test-9",
+            json!({"input_cost_per_token": 1e-6}),
+        )]);
+        let context = context(names(&["bedrock"]));
 
-        let found = deployment_row(&CostLookup::new(&table, &context), id, "anthropic");
+        let read = CostLookup::new(&table, &context)
+            .bedrock_registrations("invoke/us.anthropic.claude-test-9");
 
-        assert_eq!(found.as_ref().map(|row| row.provenance), expected);
-        assert_eq!(found.map(|row| row.key), expected.map(|_| id.to_owned()));
+        assert_eq!(
+            read.iter()
+                .map(|registered| (registered.key.as_str(), registered.wrote))
+                .collect::<Vec<_>>(),
+            [
+                ("invoke/us.anthropic.claude-test-9", Registration::Unpriced),
+                (
+                    "bedrock/invoke/us.anthropic.claude-test-9",
+                    Registration::Unpriced
+                ),
+                ("bedrock/us.anthropic.claude-test-9", Registration::Priced),
+                ("us.anthropic.claude-test-9", Registration::Unpriced),
+                ("anthropic.claude-test-9", Registration::Unpriced),
+            ]
+        );
     }
 
     fn fields(row: Value) -> Fields {
@@ -299,16 +307,7 @@ mod tests {
         #[case] written: Value,
         #[case] expected: Registration,
     ) {
-        let written = fields(written);
-        let registered = written.keys().cloned().collect();
-        let table = Store::new(TestRows(
-            [(
-                "bedrock/test-model".to_owned(),
-                TestRow::new(written, registered),
-            )]
-            .into_iter()
-            .collect(),
-        ));
+        let table = registered_table(&[("bedrock/test-model", written)]);
         let context = context(names(&[]));
 
         assert_eq!(
