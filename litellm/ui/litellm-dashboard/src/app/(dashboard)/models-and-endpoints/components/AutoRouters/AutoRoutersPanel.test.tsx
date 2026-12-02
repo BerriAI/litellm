@@ -411,9 +411,7 @@ describe("AutoRoutersPanel", () => {
       await refetchFromStaleWorker();
 
       const typeOfNewRouter = () =>
-        within(screen.getByRole("button", { name: "new-heuristic-router" }).closest("tr")!).queryByText(
-          "LLM Classifier",
-        );
+        within(screen.getByRole("row", { name: /new-heuristic-router/ })).queryByText("LLM Classifier");
       await waitFor(() => expect(typeOfNewRouter()).toBeInTheDocument());
       expect(rowsNamed("new-heuristic-router")).toHaveLength(1);
     });

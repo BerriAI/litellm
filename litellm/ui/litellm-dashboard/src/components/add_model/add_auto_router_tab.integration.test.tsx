@@ -216,10 +216,13 @@ describe("AddAutoRouterTab", () => {
       litellm_params: { model: "auto_router/complexity_router" },
       model_info: { id: "created-1", db_model: true },
     };
-    const cache: { confirmCreated?: (deployment: AutoRouterDeployment) => void } = {};
     const Creator = () => {
-      cache.confirmCreated = useAutoRouterListCache().confirmCreated;
-      return null;
+      const { confirmCreated } = useAutoRouterListCache();
+      return (
+        <button type="button" onClick={() => confirmCreated(created)}>
+          Confirm created router
+        </button>
+      );
     };
     renderWithProviders(
       <>
@@ -228,7 +231,7 @@ describe("AddAutoRouterTab", () => {
       </>,
     );
     await waitFor(() => expect(testQueryClient.getQueryState(listKey)?.status).toBe("success"));
-    act(() => cache.confirmCreated?.(created));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm created router" }));
     const readsBeforeRefetch = mockFetchAllModelDeployments.mock.calls.length;
 
     await act(() => testQueryClient.refetchQueries({ queryKey: listKey }));
