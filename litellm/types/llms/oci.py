@@ -314,9 +314,6 @@ class CohereChatRequest(LiteLLMBaseModel):
     stopSequences: list[str] | None = None
     seed: int | None = None
     tools: list[CohereTool] | None = None
-    # Top-level results of the tool calls in the last assistant turn. OCI
-    # requires these here (with ``message`` empty) for a tool-result turn;
-    # trailing tool results must not stay in ``chatHistory``.
     toolResults: Sequence[CohereToolResult] | None = None
     # NOTE: OCI's Cohere chat endpoint does not accept ``toolChoice`` — see
     # ``OCIChatConfig.openai_to_oci_cohere_param_map`` which marks

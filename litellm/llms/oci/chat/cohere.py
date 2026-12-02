@@ -105,7 +105,7 @@ def _to_cohere_tool_call(tool_call: ChatCompletionAssistantToolCall) -> CohereTo
 
 
 def adapt_messages_to_cohere_standard(
-    messages: list[AllMessageValues],
+    messages: Sequence[AllMessageValues],
 ) -> list[CohereMessage]:
     """Convert an OpenAI-format message array into a Cohere ``chatHistory``.
 
@@ -192,18 +192,26 @@ def build_cohere_request_messages(
     that triggered the call stays in ``chatHistory``.
 
     Any other turn puts the last user message's text in ``message`` and every
-    preceding message in ``chatHistory``.
+    other message in ``chatHistory``.
     """
-    non_system_messages: Final = [m for m in messages if m.get("role") != "system"]
+    non_system_messages: Final = [m for m in messages if m["role"] != "system"]
     converted: Final = adapt_messages_to_cohere_standard(non_system_messages)
 
     split_index: Final = _trailing_tool_split_index(converted)
     if split_index < len(converted):
         return "", converted[:split_index], _flatten_tool_results(converted[split_index:])
 
-    user_messages: Final = [m for m in non_system_messages if m.get("role") == "user"]
-    message: Final = extract_text_content(user_messages[-1]["content"]) if user_messages else ""
-    return message, converted[:-1], []
+    last_user_index: Final = next(
+        (i for i in reversed(range(len(non_system_messages))) if non_system_messages[i]["role"] == "user"),
+        None,
+    )
+    if last_user_index is None:
+        return "", converted, []
+    return (
+        extract_text_content(non_system_messages[last_user_index].get("content")),
+        adapt_messages_to_cohere_standard([m for i, m in enumerate(non_system_messages) if i != last_user_index]),
+        [],
+    )
 
 
 def _resolved_oci_parameter_schema(raw_parameters: dict[str, JsonValue]) -> JsonValue:
