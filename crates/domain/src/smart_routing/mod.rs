@@ -2,6 +2,7 @@
 //! router classifies and the decision record.
 
 pub mod adaptive;
+pub mod baseline;
 pub mod complexity;
 pub mod decision;
 pub mod profile;
