@@ -3452,7 +3452,7 @@ async def ui_view_request_response_for_request_id(
     row_resolves_without_a_logger: Final = _row_resolves_without_a_logger(spend_log_row)
     row_start_time: Final = _row_start_time(spend_log_row)
 
-    for custom_logger in custom_loggers:
+    for custom_logger in sorted(custom_loggers, key=lambda reader: reader.reads_only_rows_without_stored_bodies):
         if custom_logger.reads_only_rows_without_stored_bodies and row_resolves_without_a_logger:
             continue
         payload = await custom_logger.get_request_response_payload(
@@ -3463,7 +3463,10 @@ async def ui_view_request_response_for_request_id(
             end_time_utc=window.end,
         )
         if payload is not None:
-            if not caller_is_admin and prisma_client is not None:
+            row_vouches_for_payload: Final = (
+                custom_logger.reads_only_rows_without_stored_bodies and _payload_records_no_owner(payload)
+            )
+            if not caller_is_admin and prisma_client is not None and not row_vouches_for_payload:
                 await _assert_user_owns_cold_storage_payload(
                     prisma_client=prisma_client,
                     user_api_key_dict=user_api_key_dict,
@@ -5303,6 +5306,10 @@ def _cold_storage_payload_owner(payload: Mapping[str, object]) -> tuple[str | No
         user if isinstance(user, str) else None,
         team_id if isinstance(team_id, str) else None,
     )
+
+
+def _payload_records_no_owner(payload: Mapping[str, object]) -> bool:
+    return _cold_storage_payload_owner(payload) == (None, None)
 
 
 async def _assert_user_owns_cold_storage_payload(

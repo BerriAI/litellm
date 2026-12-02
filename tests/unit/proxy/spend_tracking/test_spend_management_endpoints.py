@@ -8497,16 +8497,21 @@ def _spend_log_row_prisma(rows):
     return SimpleNamespace(db=db, read_db=ReadTargetOf(db))
 
 
+_ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
+
+
 def _open_drawer_as_admin(client, monkeypatch, rows, custom_logger, request_id="req-1"):
+    return _open_drawer(client, monkeypatch, rows, [custom_logger], request_id=request_id)
+
+
+def _open_drawer(client, monkeypatch, rows, custom_loggers, request_id="req-1", caller=_ADMIN):
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _spend_log_row_prisma(rows))
     monkeypatch.setattr(
         litellm.logging_callback_manager,
         "get_active_additional_logging_utils_from_custom_logger",
-        lambda: [custom_logger],
+        lambda: custom_loggers,
     )
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"
-    )
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: caller
     try:
         return client.get(
             f"/spend/logs/ui/{request_id}",
@@ -8609,6 +8614,49 @@ def test_other_readers_are_still_asked_first_with_the_page_filter_start(client, 
     response = _open_drawer_as_admin(client, monkeypatch, [row], reader)
     assert response.json() == _STORED_PAYLOAD
     assert (reader.requested_ids, reader.start_times) == (["resp-stored"], [_PAGE_FILTER_START])
+
+
+@pytest.mark.parametrize("configured_order", [(0, 1), (1, 0)])
+def test_row_scoped_reader_is_asked_after_the_other_readers(client, monkeypatch, configured_order):
+    """With two readers on, the one that is not row scoped keeps answering with its whole payload, as it did
+    before the row-scoped reader existed, whichever order the two were configured in."""
+    full_payload: Final = {**_STORED_PAYLOAD, "id": "from-the-other-reader"}
+    readers: Final = (_RowScopedLoggingUtils(_STORED_PAYLOAD), _RecordingAdditionalLoggingUtils(full_payload))
+    response = _open_drawer(client, monkeypatch, [_spend_log_row()], [readers[i] for i in configured_order])
+    assert response.json() == full_payload
+    assert readers[0].requested_ids == []
+
+
+_ROW_OWNER: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="user_a")
+
+
+@pytest.mark.parametrize(
+    ("stored_metadata", "expected_status"),
+    [
+        pytest.param(None, 200, id="file-without-metadata"),
+        pytest.param({}, 200, id="file-with-no-owner-fields"),
+        pytest.param({"user_api_key_user_id": "user_a"}, 200, id="file-owned-by-caller"),
+        pytest.param({"user_api_key_user_id": "user_b"}, 403, id="file-owned-by-someone-else"),
+    ],
+)
+def test_row_owner_opens_a_row_scoped_file_unless_it_names_another_owner(
+    client, monkeypatch, stored_metadata, expected_status
+):
+    """`standard_logging_payload_excluded_fields: ["metadata"]` writes files with no owner in them. The caller
+    was already authorized against the spend log row, so such a file opens for the row's owner."""
+    stored: Final = {key: value for key, value in _STORED_PAYLOAD.items() if key != "metadata"} | (
+        {} if stored_metadata is None else {"metadata": stored_metadata}
+    )
+    reader = _RowScopedLoggingUtils(stored)
+    response = _open_drawer(client, monkeypatch, [_spend_log_row()], [reader], caller=_ROW_OWNER)
+    assert response.status_code == expected_status, response.text
+    assert (response.json() == _STORED_BODIES) is (expected_status == 200)
+
+
+def test_reader_that_is_not_row_scoped_still_refuses_a_payload_without_an_owner(client, monkeypatch):
+    reader = _RecordingAdditionalLoggingUtils({"messages": "no owner recorded"})
+    response = _open_drawer(client, monkeypatch, [_spend_log_row()], [reader], caller=_ROW_OWNER)
+    assert response.status_code == 403
 
 
 def test_ui_view_request_response_internal_user_non_owner_forbidden(client, monkeypatch):
