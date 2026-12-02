@@ -1121,3 +1121,154 @@ async fn an_agent_key_needs_the_agent_and_its_owner_to_match_the_keys_organizati
     .unwrap();
     assert_eq!(bound, 1, "only the platform's key is bound to the agent");
 }
+
+fn complexity(org: OrgId, name: &str, extra: Value) -> Value {
+    let mut config = json!({
+        "tiers": {"SIMPLE": "fast", "MEDIUM": "mid", "COMPLEX": "strong", "REASONING": "deep"}
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        config[key] = value.clone();
+    }
+    json!({"org_id": org.to_string(), "name": name, "kind": "complexity", "config": config})
+}
+
+/// Every way to switch on a licensed capability: the key, and the members that do it.
+fn capability_paths() -> Vec<(&'static str, Value)> {
+    vec![
+        ("heuristic_v2 classifier", json!({"classifier_type": "heuristic_v2"})),
+        (
+            "heuristic_v2 threshold",
+            json!({"classifier_type": "heuristic_v2", "heuristic_v2_success_threshold": 0.5}),
+        ),
+        (
+            "capability classifier",
+            json!({
+                "classifier_type": "capability",
+                "capability_classifier_config": {
+                    "efficient_tier": "SIMPLE", "capable_tier": "COMPLEX", "base_threshold": 0.5
+                }
+            }),
+        ),
+        (
+            "llm_v2 classifier",
+            json!({"classifier_type": "llm_v2", "llm_v2_config": {}}),
+        ),
+        ("simple keywords", json!({"simple_keywords": ["hi"]})),
+        (
+            "dimension weights",
+            json!({"dimension_weights": {
+                "tokenCount": 0.15, "codePresence": 0.25, "reasoningMarkers": 0.25,
+                "technicalTerms": 0.25, "simpleIndicators": 0.05, "multiStepPatterns": 0.03,
+                "questionComplexity": 0.02
+            }}),
+        ),
+        ("token thresholds", json!({"token_thresholds": {"simple": 10, "complex": 400}})),
+    ]
+}
+
+#[tokio::test]
+async fn licensed_router_capabilities_need_auto_router_and_defaults_and_narrowing_pass() {
+    let rig = AdminRig::new("rp_license_gate").await;
+    platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    for name in ["fast", "mid", "strong", "deep"] {
+        group(&rig, Some(org), name).await;
+    }
+
+    // Unlicensed: the defaults pass; every path to a capability is refused with the feature named
+    // and nothing is stored.
+    let (status, plain) = post(
+        &rig,
+        &oa,
+        PROFILES,
+        "d0",
+        &complexity(org, "plain", json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{plain}");
+    let before = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM router_profiles"#)
+        .fetch_one(&rig.base.pool)
+        .await
+        .unwrap();
+    for (i, (path, extra)) in capability_paths().into_iter().enumerate() {
+        let (status, refused) = post(
+            &rig,
+            &oa,
+            PROFILES,
+            &format!("u{i}"),
+            &complexity(org, &format!("gated-{i}"), extra),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {refused}");
+        assert_eq!(code(&refused), "license_required", "{path}");
+        assert_eq!(
+            refused["error"]["details"]["feature_id"], "auto_router",
+            "{path}"
+        );
+    }
+    let after = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM router_profiles"#)
+        .fetch_one(&rig.base.pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after, "a refused write stores nothing");
+
+    // An existing default profile cannot gain a capability either.
+    let plain_uri = format!("{PROFILES}/{}", plain["id"].as_str().unwrap());
+    let (status, refused) = patch(
+        &rig,
+        &oa,
+        &plain_uri,
+        Some("\"1\""),
+        &json!({"config": complexity(org, "x", json!({"simple_keywords": ["hi"]}))["config"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+
+    // Licensed: every path is allowed.
+    rig.base.grant(&["auto_router"]).await;
+    let mut made = Vec::new();
+    for (i, (path, extra)) in capability_paths().into_iter().enumerate() {
+        let (status, ok) = post(
+            &rig,
+            &oa,
+            PROFILES,
+            &format!("l{i}"),
+            &complexity(org, &format!("licensed-{i}"), extra),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{path}: {ok}");
+        made.push(ok);
+    }
+
+    // The license lapses: the existing routers keep working, narrowing passes, widening is refused.
+    rig.base
+        .condition(
+            crate::support::license_kit::Condition::Lapsed,
+            &["auto_router"],
+        )
+        .await;
+    let both = &made[0];
+    let uri = format!("{PROFILES}/{}", both["id"].as_str().unwrap());
+    let defaults = complexity(org, "x", json!({}))["config"].clone();
+    let (status, narrowed) = patch(&rig, &oa, &uri, Some("\"1\""), &json!({"config": defaults})).await;
+    assert_eq!(status, StatusCode::OK, "{narrowed}");
+    let uri = format!("{PROFILES}/{}", made[1]["id"].as_str().unwrap());
+    let wider = complexity(
+        org,
+        "x",
+        json!({"classifier_type": "heuristic_v2", "heuristic_v2_success_threshold": 0.5, "simple_keywords": ["hi"]}),
+    )["config"]
+        .clone();
+    let (status, refused) = patch(&rig, &oa, &uri, Some("\"1\""), &json!({"config": wider})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, same) = patch(
+        &rig,
+        &oa,
+        &uri,
+        Some("\"1\""),
+        &json!({"tags": ["still-ok"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+}

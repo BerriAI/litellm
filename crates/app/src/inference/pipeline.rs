@@ -1855,13 +1855,21 @@ fn log_body(
     });
 }
 
-/// How a call served by `deployment` is charged: one covered by a subscription account settles as
-/// `MeteredOnly` (§8.23.20): the amount is recorded but never reaches a budget account or billed
-/// spend. A call not yet served by a deployment is billable.
-pub(super) fn charge_of(deployment: Option<&DeploymentRow>) -> ChargePolicy {
-    if deployment.is_some_and(|d| d.subscription_account.is_some()) {
+/// How calls served by any of `deployments` are charged, the one decision of §8.23.20: when every
+/// deployment a call may be served by is covered by a subscription account, the call settles as
+/// `MeteredOnly` (the amount is recorded but never reaches a budget account or billed spend). A
+/// call whose deployment is not known, or may be an uncovered one, is billable.
+pub(crate) fn charge_of_group(deployments: &[DeploymentRow]) -> ChargePolicy {
+    if !deployments.is_empty() && deployments.iter().all(|d| d.subscription_account.is_some()) {
         ChargePolicy::MeteredOnly
     } else {
         ChargePolicy::Billable
     }
+}
+
+/// How a call served by `deployment` is charged (`None` before a deployment is chosen).
+pub(crate) fn charge_of(deployment: Option<&DeploymentRow>) -> ChargePolicy {
+    deployment.map_or(ChargePolicy::Billable, |d| {
+        charge_of_group(std::slice::from_ref(d))
+    })
 }
