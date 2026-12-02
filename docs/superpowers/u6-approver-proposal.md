@@ -43,7 +43,7 @@ Counts: 79 待核实 rows (section 1), 14 不适用 rows without a marker (secti
 | `A1:scaledown` | 不适用 (waiver) | vendor documents no chat endpoint, only /compress/raw/, compression belongs to P8 |
 | `A1:soniox` | 不适用 (waiver) | REST plus websocket, outside the engine |
 | `A1:text-completion-codestral` | 不适用 (waiver) | the FIM endpoint answers a chat-shaped body for a completion and the completions protocol has no response mapper for it |
-| `A1:transcribe` | decide | ledger says P4 Task 25 passthrough usage parsing; no AWS Transcribe usage parser was found in the tree (only `polly.rs:325 transcribe`); user chooses 不适用 or implement |
+| `A1:transcribe` | pending lane (not 不适用) | the coordinator ruled on 2026-12-02 that it is built, not waived: lane `feature/transcribe-usage`, against the Python reference; no AWS Transcribe usage parser exists in the tree yet (only `polly.rs:325 transcribe`) |
 | `A1:valkey` | 不适用 (waiver) | FT.SEARCH over the Redis protocol |
 | `A1:vertex_ai/agent_engine` | 不适用 (waiver) | same: no bridge, response and stream shapes unconfirmed |
 | `A1:vertex_ai_beta` | 不适用 (waiver) | the vertex adapter has no v1beta1 route selection |
@@ -126,6 +126,6 @@ Proposed 不适用: design 8.11.2 puts limits on the grantee (key, team, user), 
 
 ## 5. Rows to re-bind rather than waive
 
-These look implemented in the merged tree; waiving them would hide working code. Re-bind them in the P12 ledger instead (section 1 marks them "re-bind"): `agentcore`, `langgraph`, `langflow`, `databricks_agent` (A2A bridges under `crates/infra-a2a/src/bridges/`), `e2b` and `opensandbox` (sandbox-runner backends). `transcribe` needs a user decision (no usage parser found). `cursor` waits for the design owner.
+These look implemented in the merged tree; waiving them would hide working code. Re-bind them in the P12 ledger instead (section 1 marks them "re-bind"; the P12 ledger rows are bound to the code by the status correction section): `agentcore`, `langgraph`, `langflow`, `databricks_agent` (A2A bridges under `crates/infra-a2a/src/bridges/`), `e2b` and `opensandbox` (sandbox-runner backends). `transcribe` is a pending lane (`feature/transcribe-usage`, coordinator ruling 2026-12-02), so it gets no waiver. `cursor` waits for the design owner.
 
 Not verified: nothing was built or run; all file:line citations come from reading the tree at `989c3bd317`.
