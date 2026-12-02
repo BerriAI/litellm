@@ -9580,7 +9580,7 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | 策略引擎（registry、matcher、resolver、validator、pipeline executor、attachments） | 未开始 |
 | decisions | 未开始 |
 | skills | 未开始 |
-| memory | 未开始 |
+| memory | 已验收（A.2 g18 的全部行已验收，用例见 docs/parity/ledger.toml 中对应条目：`api_http::memory_routes::memory_is_created_read_listed_changed_and_deleted_over_http`） |
 | harness 与 sandbox（Claude Code、Codex、OpenCode、pi、Deep Agents、Tool Loop；docker/local sandbox，另有 e2b、opensandbox provider） | 实现中（`sandbox-runner`、`infra-sandbox-client`） |
 | A2A 协议 | 实现中（`infra-a2a`） |
 | agent registry（kill switch、managed identity、Databricks OAuth） | 未开始 |
@@ -9592,7 +9592,7 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | response polling | 未开始 |
 | telemetry | 不适用（新系统不向厂商回传数据，见附录 A.4）**[设计方决定]** |
 | lens | 不适用（依赖第三方服务与外部 npm 包，没有公开契约，见附录 A.4）**[设计方决定]** |
-| workflows | 未开始 |
+| workflows | 已验收（A.2 g17 的全部行已验收，用例见 docs/parity/ledger.toml 中对应条目：`api_http::workflows_routes::default_limits_and_caps_apply_to_every_listing`、`api_http::workflows_routes::runs_events_and_messages_round_trip_over_http`） |
 | Claude Code 插件市场（ROI calculator 已于参考源退役，不适用，§8.23.15） | 未开始 |
 | 公共目录 | 未开始 |
 | fallback 管理 | 未开始 |
