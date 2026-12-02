@@ -1141,7 +1141,6 @@ model LiteLLM_DailyUserSpend {
   @@index([endpoint])
 }
 
-// One provider's bill for one UTC day, as the spend capture-rate check last read it; scope names the billing filters it was read with
 model LiteLLM_ProviderDailyBilledSpend {
   provider     String
   date         String

@@ -17,18 +17,18 @@ from litellm.constants import (
 from litellm.llms.openai.organization_costs import OPENAI_ADMIN_API_BASE_ENV_VAR, OPENAI_ADMIN_KEY_ENV_VAR
 from litellm.proxy.spend_tracking.spend_capture_rate import (
     AZURE_BILLED_LITELLM_PROVIDERS,
-    VERTEX_AI_BILLED_LITELLM_PROVIDERS,
     BEDROCK_BILLED_LITELLM_PROVIDERS,
+    VERTEX_AI_BILLED_LITELLM_PROVIDERS,
     AwsBillingTransport,
     AzureBillingScope,
+    AzureBillingTransport,
     BedrockBillingScope,
     GcpBillingScope,
-    bill_scope,
-    AzureBillingTransport,
     GcpBillingTransport,
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
     alert_message,
+    bill_scope,
     capture_rate_report,
     compute_capture_rate,
     run_scheduled_spend_capture_rate_check,
@@ -73,7 +73,7 @@ def _page(*buckets: dict[str, object], next_page: str | None = None) -> dict[str
     return {"object": "page", "data": list(buckets), "has_more": next_page is not None, "next_page": next_page}
 
 
-_UNFILTERED_OPENAI_SCOPE = bill_scope(
+_UNFILTERED_OPENAI_SCOPE: Final = bill_scope(
     "openai",
     openai_project_ids=(),
     bedrock_scope=BedrockBillingScope(),
@@ -83,7 +83,7 @@ _UNFILTERED_OPENAI_SCOPE = bill_scope(
 
 
 def _fake_prisma(rows: list[dict[str, object]]) -> MagicMock:
-    prisma = MagicMock()
+    prisma: Final = MagicMock()
     prisma.db.query_raw = AsyncMock(return_value=rows)
     return prisma
 
@@ -116,7 +116,7 @@ class _FakeSpendDb:
 
 
 def _spend_prisma(db: _FakeSpendDb) -> MagicMock:
-    prisma = MagicMock()
+    prisma: Final = MagicMock()
     prisma.db = db
     return prisma
 
@@ -223,7 +223,7 @@ async def test_check_leaves_out_the_unsettled_days_and_alerts_over_the_upper_thr
     monkeypatch.setenv(OPENAI_ADMIN_API_BASE_ENV_VAR, "https://gov.example.test/v1")
     api = _FakeCostsApi(_page(_bucket("2026-09-19", 100.0), _bucket("2026-09-20", 100.0)))
     prisma = _fake_prisma([{"date": "2026-09-19", "spend": 150.0}, {"date": "2026-09-20", "spend": 150.0}])
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
 
     (report,) = await run_spend_capture_rate_check(
         prisma,
@@ -254,7 +254,7 @@ async def test_check_alerts_over_110_percent_unless_the_upper_threshold_is_off_o
 ):
     monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
     api = _FakeCostsApi(_page(_bucket("2026-09-20", 100.0)))
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
 
     (report,) = await run_spend_capture_rate_check(
         _fake_prisma([{"date": "2026-09-20", "spend": 120.0}]),
@@ -275,7 +275,7 @@ async def test_check_reads_the_closed_window_before_today_and_publishes_the_rate
     monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
     api = _FakeCostsApi(_page(_bucket("2026-09-21", 100.0), _bucket("2026-09-22", 100.0)))
     prisma = _fake_prisma([{"date": "2026-09-21", "spend": 95.0}, {"date": "2026-09-22", "spend": 91.0}])
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
     publish = MagicMock()
 
     results = await run_spend_capture_rate_check(
@@ -306,7 +306,7 @@ async def test_check_alerts_under_the_threshold_and_still_publishes_the_rate(mon
     monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
     api = _FakeCostsApi(_page(_bucket("2026-09-22", 200.0)))
     prisma = _fake_prisma([{"date": "2026-09-22", "spend": 50.0}])
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
     publish = MagicMock()
 
     await run_spend_capture_rate_check(
@@ -328,7 +328,7 @@ async def test_check_alerts_on_a_missing_admin_key_and_publishes_nothing(monkeyp
     monkeypatch.delenv(OPENAI_ADMIN_KEY_ENV_VAR, raising=False)
     api = _FakeCostsApi()
     prisma = _fake_prisma([])
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
     publish = MagicMock()
 
     (result,) = await run_spend_capture_rate_check(
@@ -352,7 +352,7 @@ async def test_check_alerts_on_an_unreadable_bill_and_publishes_no_rate(monkeypa
     monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
     api = _FakeCostsApi(httpx.Response(401, json={"error": {"message": "Incorrect API key provided"}}))
     prisma = _fake_prisma([{"date": "2026-09-22", "spend": 5.0}])
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
     publish = MagicMock()
 
     (result,) = await run_spend_capture_rate_check(
@@ -377,7 +377,7 @@ async def test_check_publishes_no_rate_when_the_provider_billed_nothing(monkeypa
     api = _FakeCostsApi(_page())
     prisma = _fake_prisma([{"date": "2026-09-22", "spend": 5.0}])
     publish = MagicMock()
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
 
     (report,) = await run_spend_capture_rate_check(
         prisma,
@@ -407,7 +407,7 @@ async def _scheduled_run(
     lock: MagicMock, monkeypatch, *, captured: float, prisma: MagicMock | None = None
 ) -> tuple[AsyncMock, MagicMock]:
     monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
     publish = MagicMock()
     await run_scheduled_spend_capture_rate_check(
         prisma or _fake_prisma([{"date": "2026-09-22", "spend": captured}]),
@@ -439,7 +439,7 @@ async def test_a_healthy_scheduled_check_publishes_and_never_touches_the_alert_l
 @pytest.mark.asyncio
 async def test_a_scheduled_check_that_fails_never_claims_the_alert_window(monkeypatch):
     lock = _pod_lock(acquired=True)
-    prisma = MagicMock()
+    prisma: Final = MagicMock()
     prisma.db.query_raw = AsyncMock(side_effect=RuntimeError("database gone"))
 
     with pytest.raises(RuntimeError, match="database gone"):
@@ -535,9 +535,11 @@ async def test_check_leaves_out_the_latest_three_days_by_default(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_check_stores_every_day_of_the_bill_it_read_including_days_with_no_charge(monkeypatch):
+async def test_check_stores_every_day_of_the_bill_it_read_including_days_with_no_charge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
-    db = _FakeSpendDb({"2026-09-20": 90.0}, bill={("openai", "2026-09-20"): 1.0})
+    db: Final = _FakeSpendDb({"2026-09-20": 90.0}, bill={("openai", "2026-09-20"): 1.0})
 
     await run_spend_capture_rate_check(
         _spend_prisma(db),
@@ -552,9 +554,9 @@ async def test_check_stores_every_day_of_the_bill_it_read_including_days_with_no
 
 
 @pytest.mark.asyncio
-async def test_check_stores_nothing_when_the_bill_cannot_be_read(monkeypatch):
+async def test_check_stores_nothing_when_the_bill_cannot_be_read(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(OPENAI_ADMIN_KEY_ENV_VAR, raising=False)
-    db = _FakeSpendDb({"2026-09-20": 90.0})
+    db: Final = _FakeSpendDb({"2026-09-20": 90.0})
 
     await run_spend_capture_rate_check(
         _spend_prisma(db),
@@ -569,11 +571,11 @@ async def test_check_stores_nothing_when_the_bill_cannot_be_read(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_check_still_alerts_when_the_bill_cannot_be_stored(monkeypatch):
+async def test_check_still_alerts_when_the_bill_cannot_be_stored(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
-    prisma = _fake_prisma([{"date": "2026-09-20", "spend": 10.0}])
+    prisma: Final = _fake_prisma([{"date": "2026-09-20", "spend": 10.0}])
     prisma.db.execute_raw = AsyncMock(side_effect=RuntimeError("relation does not exist"))
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
 
     await run_spend_capture_rate_check(
         prisma,
@@ -588,15 +590,15 @@ async def test_check_still_alerts_when_the_bill_cannot_be_stored(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_report_reads_a_fully_stored_bill_without_asking_the_provider(monkeypatch):
+async def test_report_reads_a_fully_stored_bill_without_asking_the_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(OPENAI_ADMIN_KEY_ENV_VAR, raising=False)
-    db = _FakeSpendDb(
+    db: Final = _FakeSpendDb(
         {"2026-09-19": 45.0, "2026-09-20": 90.0},
         bill={("openai", "2026-09-19"): 50.0, ("openai", "2026-09-20"): 100.0, ("azure", "2026-09-20"): 7.0},
     )
-    costs_api = _FakeCostsApi()
+    costs_api: Final = _FakeCostsApi()
 
-    report = await capture_rate_report(
+    report: Final = await capture_rate_report(
         _spend_prisma(db),
         provider="openai",
         start_date=date(2026, 9, 19),
@@ -612,12 +614,12 @@ async def test_report_reads_a_fully_stored_bill_without_asking_the_provider(monk
 
 
 @pytest.mark.asyncio
-async def test_report_asks_the_provider_only_for_the_days_not_stored_yet(monkeypatch):
+async def test_report_asks_the_provider_only_for_the_days_not_stored_yet(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
-    db = _FakeSpendDb({}, bill={("openai", "2026-09-19"): 50.0})
-    costs_api = _FakeCostsApi(_page(_bucket("2026-09-20", 100.0), _bucket("2026-09-21", 30.0)))
+    db: Final = _FakeSpendDb({}, bill={("openai", "2026-09-19"): 50.0})
+    costs_api: Final = _FakeCostsApi(_page(_bucket("2026-09-20", 100.0), _bucket("2026-09-21", 30.0)))
 
-    report = await capture_rate_report(
+    report: Final = await capture_rate_report(
         _spend_prisma(db),
         provider="openai",
         start_date=date(2026, 9, 19),
@@ -650,7 +652,7 @@ async def test_report_reuses_a_stored_day_only_for_the_billing_filters_it_was_re
     billed: float,
 ) -> None:
     monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
-    db = _FakeSpendDb({})
+    db: Final = _FakeSpendDb({})
     await run_spend_capture_rate_check(
         _spend_prisma(db),
         SpendCaptureRateCheckSettings(lookback_days=1, settle_days=1, openai_project_ids=stored_projects),
@@ -660,7 +662,7 @@ async def test_report_reuses_a_stored_day_only_for_the_billing_filters_it_was_re
         http_get=_FakeCostsApi(_page(_bucket("2026-09-20", 50.0))),
     )
 
-    report = await capture_rate_report(
+    report: Final = await capture_rate_report(
         _spend_prisma(db),
         provider="openai",
         start_date=date(2026, 9, 20),
@@ -676,11 +678,11 @@ async def test_report_reuses_a_stored_day_only_for_the_billing_filters_it_was_re
 
 
 @pytest.mark.asyncio
-async def test_report_ignores_the_stored_bill_unless_asked_to_use_it(monkeypatch):
+async def test_report_ignores_the_stored_bill_unless_asked_to_use_it(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
-    db = _FakeSpendDb({}, bill={("openai", "2026-09-20"): 50.0})
+    db: Final = _FakeSpendDb({}, bill={("openai", "2026-09-20"): 50.0})
 
-    report = await capture_rate_report(
+    report: Final = await capture_rate_report(
         _spend_prisma(db),
         provider="openai",
         start_date=date(2026, 9, 20),
@@ -706,7 +708,7 @@ async def test_check_compares_bedrock_spend_against_the_scoped_cost_explorer_bil
         return httpx.Response(200, json={"ResultsByTime": [day]})
 
     prisma = _fake_prisma([{"date": "2026-09-20", "spend": 100.0}])
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
     publish = MagicMock()
 
     (report,) = await run_spend_capture_rate_check(
@@ -743,7 +745,7 @@ async def test_an_unreadable_bedrock_bill_alerts_instead_of_reporting_a_rate():
     async def sign(url, body, headers):
         raise RuntimeError("Unable to locate credentials")
 
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
     publish = MagicMock()
 
     (result,) = await run_spend_capture_rate_check(
@@ -773,7 +775,7 @@ async def test_check_compares_azure_spend_against_the_cost_management_bill_of_th
         return httpx.Response(200, json={"properties": {"columns": columns, "rows": [[80, 20260922, "USD"]]}})
 
     prisma = _fake_prisma([{"date": "2026-09-22", "spend": 100.0}])
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
     publish = MagicMock()
 
     (report,) = await run_spend_capture_rate_check(
@@ -804,7 +806,7 @@ async def test_check_compares_azure_spend_against_the_cost_management_bill_of_th
 
 @pytest.mark.asyncio
 async def test_azure_without_a_configured_scope_alerts_instead_of_reading_a_bill():
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
 
     (result,) = await run_spend_capture_rate_check(
         _fake_prisma([]),
@@ -831,7 +833,7 @@ async def test_check_compares_vertex_ai_spend_against_the_billing_export_table()
         return httpx.Response(200, json={"jobComplete": True, "rows": [row]})
 
     prisma = _fake_prisma([{"date": "2026-09-22", "spend": 100.0}])
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
     publish = MagicMock()
 
     (report,) = await run_spend_capture_rate_check(
@@ -861,7 +863,7 @@ async def test_check_compares_vertex_ai_spend_against_the_billing_export_table()
 
 @pytest.mark.asyncio
 async def test_vertex_ai_without_a_configured_export_table_alerts_instead_of_reading_a_bill():
-    alert = AsyncMock()
+    alert: Final = AsyncMock()
 
     (result,) = await run_spend_capture_rate_check(
         _fake_prisma([]),
