@@ -23,10 +23,11 @@ use litellm_protocol::vector_stores::SearchRequest;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::admission::AdmissionFailure;
+use crate::admission::{AdmissionFailure, AdmissionShape};
 use crate::auth::Principal;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
+use crate::inference::count_tokens::counted_in_rate;
 use crate::inference::{
     AttachedCall, AttachedDraft, AttachedItem, AttachedPlan, AttachedReject, AttachedRun,
     AttachedRuntime, Phase, PipelineServices, PricedAs,
@@ -397,7 +398,20 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
         call: &AttachedCall<'_>,
         parsed: &ParsedQuery,
     ) -> Result<AttachedDraft, AppError> {
-        let stores = (self.stores)(self.services()?);
+        let svc = self.services()?;
+        let stores = (self.stores)(Arc::clone(&svc));
+        // The store is the principal's own (a foreign one is not found), and the request counts in
+        // the rate of the store's group exactly as a standalone search does; either failing ends
+        // the plan, so the whole query is refused before any search runs.
+        let group = stores.search_group(call.principal, &parsed.store).await?;
+        counted_in_rate(
+            &*svc,
+            call.principal,
+            AdmissionShape::OWNED_READ,
+            group,
+            std::future::ready(Ok(())),
+        )
+        .await?;
         let pricing = stores
             .search_pricing(call.principal, &parsed.store, &parsed.search())
             .await?;

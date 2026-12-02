@@ -327,9 +327,16 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
         })
     }
 
-    /// The search of the store `id` without admission or settlement of its own: the caller books
-    /// it (as an attached operation of the request it belongs to).
-    pub async fn search_unmetered(
+    /// The group a request on the store `id` is counted under; the store is looked up as the
+    /// principal's own, so one it may not use is not found.
+    pub async fn search_group(&self, p: &Principal, id: &str) -> Result<ModelGroupId, AppError> {
+        self.store_group(p, id).await
+    }
+
+    /// The search of the store `id` without admission or settlement of its own: it is admitted by
+    /// the attached plan of the request it belongs to (the RAG retrieval, after the store's group
+    /// was counted in the rate and the store looked up as the principal's own) and settles there.
+    pub(crate) async fn search_unmetered(
         &self,
         p: &Principal,
         id: &str,
