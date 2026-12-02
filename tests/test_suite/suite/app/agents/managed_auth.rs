@@ -419,7 +419,7 @@ async fn an_agent_keys_principal_carries_its_agent_and_an_ordinary_keys_does_not
         .unwrap();
         sqlx::query!(
             "UPDATE api_keys SET agent_id = $2 WHERE id = $1",
-            litellm_infra_postgres::ids::to_uuid(rig.stack.fx.key),
+            litellm_infra_postgres::ids::to_uuid(rig.stack.key.key.ulid()),
             litellm_infra_postgres::ids::to_uuid(agent),
         )
         .execute(rig.pg())
