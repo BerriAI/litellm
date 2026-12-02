@@ -323,18 +323,36 @@ impl RequestLogContext {
         });
     }
 
-    pub fn set_session(&self, session_id: Option<&str>, trace_id: Option<&str>, tags: &[String]) {
+    /// The model the client asked for and the group it resolved to, as the pipeline first sees
+    /// them: a refused call (unknown model, no access) still says what it asked for. Route facts
+    /// of what served the call come from the settlement, not from here.
+    pub fn set_requested(&self, requested_model: &str, requested: Option<ModelGroupId>) {
         self.with(|f| {
-            f.session_id = session_id.map(|s| truncate_text(s, 256));
-            f.trace_id = trace_id.map(str::to_owned);
-            f.tags = tags.to_vec();
+            f.requested_model = Some(truncate_text(requested_model, MAX_REQUESTED_MODEL_BYTES));
+            f.requested_group = requested;
         });
     }
 
-    pub fn set_end_user(&self, end_user: Option<EndUserId>, agent: Option<AgentId>) {
+    /// The session and the W3C trace the client attached to the call.
+    pub fn set_session(&self, session_id: Option<&str>, trace_id: Option<&str>) {
         self.with(|f| {
-            f.end_user = end_user;
-            f.agent = agent;
+            f.session_id = session_id.map(|s| truncate_text(s, 256));
+            f.trace_id = trace_id.map(str::to_owned);
+        });
+    }
+
+    /// What admission attributed the call to: the end user the request resolved to and the
+    /// effective tags (the checked ones, never the raw request values). Calls the gateway makes
+    /// for the request (a judge, an embedding) are admitted under the same context, so what they
+    /// add is merged: nothing the request's own admission recorded is ever taken away.
+    pub fn set_attribution(&self, end_user: Option<EndUserId>, tags: Vec<String>) {
+        self.with(|f| {
+            f.end_user = end_user.or(f.end_user);
+            for tag in tags {
+                if !f.tags.contains(&tag) {
+                    f.tags.push(tag);
+                }
+            }
         });
     }
 
