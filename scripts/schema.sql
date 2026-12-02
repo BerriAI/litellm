@@ -1583,7 +1583,7 @@ $$;
 -- `settings` 的键为 (namespace, owner_org, owner_team)，全局行两者皆空；`owner_team` 非空时 `owner_org` 必非空。
 CREATE TABLE settings (
   namespace text NOT NULL CHECK (namespace IN ('pricing', 'routing-defaults', 'request-logging', 'websearch-interception',
-    'observability', 'release-check', 'ui-settings', 'hub', 'tenant-defaults.team', 'tenant-defaults.user')),
+    'observability', 'release-check', 'ui-settings', 'hub', 'claude-code-marketplace', 'tenant-defaults.team', 'tenant-defaults.user')),
   owner_org uuid REFERENCES organizations (id), owner_team uuid REFERENCES teams (id),
   value jsonb NOT NULL, version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   updated_at timestamptz NOT NULL DEFAULT now(),
