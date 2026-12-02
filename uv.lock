@@ -5084,6 +5084,7 @@ cli = [
     { name = "requests" },
     { name = "rich" },
     { name = "tomlkit" },
+    { name = "truststore" },
 ]
 extra-proxy = [
     { name = "a2a-sdk" },
@@ -5458,6 +5459,7 @@ requires-dist = [
     { name = "tokenizers", specifier = ">=0.21.0,<1.0" },
     { name = "tomlkit", marker = "extra == 'cli'", specifier = ">=0.13.3,<1.0" },
     { name = "tomlkit", marker = "extra == 'proxy'", specifier = ">=0.13.3,<1.0" },
+    { name = "truststore", marker = "extra == 'cli'", specifier = ">=0.10.4,<1.0" },
     { name = "typing-extensions", specifier = ">=4.13.0,<5.0" },
     { name = "tzdata", marker = "extra == 'proxy'", specifier = ">=2024.1" },
     { name = "uvicorn", marker = "extra == 'proxy'", specifier = ">=0.33.0,<1.0" },

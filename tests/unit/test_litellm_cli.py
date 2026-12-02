@@ -1,8 +1,10 @@
+import ssl
 import sys
 from pathlib import Path
 from typing import Final
 
 import pytest
+import truststore
 
 import litellm
 from litellm.cli.main import cli
@@ -13,6 +15,18 @@ else:
     import tomli as tomllib
 
 _PYPROJECT: Final = Path(__file__).resolve().parents[2] / "pyproject.toml"
+
+
+def test_lite_verifies_tls_against_the_system_trust_store(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(sys, "argv", ["lite", "--help"])
+
+    try:
+        with pytest.raises(SystemExit):
+            cli()
+
+        assert ssl.SSLContext is truststore.SSLContext
+    finally:
+        truststore.extract_from_ssl()
 
 
 def test_lite_keeps_an_sdk_that_was_already_imported(
