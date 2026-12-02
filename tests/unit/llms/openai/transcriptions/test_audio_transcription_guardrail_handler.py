@@ -12,6 +12,10 @@ from litellm.llms import get_guardrail_translation_mapping
 from litellm.llms.openai.transcriptions.guardrail_translation.handler import (
     OpenAIAudioTranscriptionHandler,
 )
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+    ContentFilterGuardrail,
+)
+from litellm.types.guardrails import BlockedWord, ContentFilterAction
 from litellm.types.utils import CallTypes
 from litellm.utils import TranscriptionResponse
 
@@ -351,6 +355,25 @@ class TestPIIMaskingScenario:
             {"word": word, "start": float(i), "end": float(i + 1)}
             for i, word in enumerate(masked_words)
         ]
+
+    @pytest.mark.asyncio
+    async def test_a_blocked_phrase_spanning_words_is_masked_in_the_words_too(self):
+        guardrail = ContentFilterGuardrail(
+            guardrail_name="mask_name",
+            blocked_words=[BlockedWord(keyword="Dana Smith", action=ContentFilterAction.MASK)],
+        )
+        spoken = ["Hi,", "this", "is", "Dana", "Smith", "calling"]
+        response = TranscriptionResponse(text=" ".join(spoken))
+        response["segments"] = [{"id": 0, "start": 0.0, "end": 6.0, "text": " ".join(spoken)}]
+        response["words"] = [
+            {"word": word, "start": float(i), "end": float(i + 1)}
+            for i, word in enumerate(spoken)
+        ]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(response, guardrail)
+
+        assert "Smith" not in result.model_dump_json()
+        assert [word["word"] for word in result.words] == ["Hi,", "this", "is", "[KEYWORD_REDACTED]", "", "calling"]
 
 
     @pytest.mark.asyncio
