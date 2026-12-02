@@ -334,7 +334,7 @@ struct NamedProject {
 }
 
 impl GcpTokenSource for NamedProject {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(async move {
             self.project_id
                 .clone()
@@ -344,8 +344,8 @@ impl GcpTokenSource for NamedProject {
         })
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
-        self.source.token()
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
+        self.source.fetch_token()
     }
 }
 
@@ -356,7 +356,7 @@ fn load_credentials_json(contents: &str) -> Result<Arc<dyn GcpTokenSource>, Erro
         .get("project_id")
         .and_then(Value::as_str)
         .map(str::to_string);
-    if let Some(login) = crate::google::aws_source::shared_login(&configured) {
+    if let Some(login) = crate::google::aws_source::load_shared(&configured) {
         return login
             .map(|source| Arc::new(NamedProject { source, project_id }) as Arc<dyn GcpTokenSource>)
             .map_err(auth_acquisition_error);
@@ -738,9 +738,9 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(loaded.token().await.unwrap().expose(), token);
+        assert_eq!(loaded.fetch_token().await.unwrap().expose(), token);
         assert_eq!(
-            loaded.project_id().await.ok(),
+            loaded.fetch_project_id().await.ok(),
             configured["project_id"].as_str().map(str::to_owned)
         );
         let exchanges = exchanges.lock().unwrap();

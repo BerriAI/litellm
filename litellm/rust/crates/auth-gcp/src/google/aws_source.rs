@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    builders::{exchanged, programmatic},
+    builders::{build_sts_exchange, programmatic},
     credentials::ExternalAccountInfo,
     environment::{GoogleEnvironment, SystemGoogleEnvironment, unreachable},
     failure::{GoogleLoginFailure, PythonException},
@@ -89,20 +89,20 @@ struct ImpersonatedAccount {
 impl AwsAccount {
     /// The account `json` holds when Google's Rust SDK would build it with an AWS source, in the
     /// fips build only.
-    fn of(json: &Value) -> Option<Self> {
+    fn parse(json: &Value) -> Option<Self> {
         cfg!(feature = "fips")
             .then(|| Self::deserialize(json).ok())
             .flatten()
     }
 
     /// The account in `json` when its `type` is `external_account`, which the SDK builds by.
-    fn typed(json: &Value) -> Option<Self> {
+    fn parse_typed(json: &Value) -> Option<Self> {
         (json.get("type")?.as_str()? == "external_account")
-            .then(|| Self::of(json))
+            .then(|| Self::parse(json))
             .flatten()
     }
 
-    fn info(&self) -> ExternalAccountInfo {
+    fn to_info(&self) -> ExternalAccountInfo {
         ExternalAccountInfo {
             audience: Some(self.audience.clone()),
             subject_token_type: Some(self.subject_token_type.clone()),
@@ -118,8 +118,8 @@ impl AwsAccount {
 }
 
 /// The AWS source of the external account `sdk` holds, when the fips build signs its request.
-pub(crate) fn signed_source(sdk: &SdkJson) -> Option<AwsSource> {
-    AwsAccount::of(&Value::Object(sdk.0.clone())).map(|account| account.credential_source)
+pub(crate) fn parse_signed_source(sdk: &SdkJson) -> Option<AwsSource> {
+    AwsAccount::parse(&Value::Object(sdk.0.clone())).map(|account| account.credential_source)
 }
 
 /// The external account `info` names, its AWS request signed by LiteLLM, refused as `unusable`
@@ -135,7 +135,7 @@ pub(crate) fn load(
         audience: info.audience.clone().unwrap_or_default(),
         environment: environment.clone(),
     };
-    exchanged(
+    build_sts_exchange(
         info,
         programmatic(info, subject, unusable)?,
         environment,
@@ -146,26 +146,26 @@ pub(crate) fn load(
 /// The credentials a credentials file (`configured`) names when Google's Rust SDK would sign an
 /// AWS request for them, in the fips build only: an external account with an AWS source, or an
 /// impersonated service account whose source credentials are one.
-pub(crate) fn shared_login(
+pub(crate) fn load_shared(
     configured: &Value,
 ) -> Option<Result<Arc<dyn GcpTokenSource>, GoogleLoginFailure>> {
     let environment: Arc<dyn GoogleEnvironment> = Arc::new(SystemGoogleEnvironment);
     let login = |account: AwsAccount| {
         load(
-            &account.info(),
+            &account.to_info(),
             account.credential_source,
             &environment,
             PythonException::DefaultCredentials,
         )
     };
-    if let Some(account) = AwsAccount::typed(configured) {
+    if let Some(account) = AwsAccount::parse_typed(configured) {
         return Some(login(account));
     }
     if configured.get("type")?.as_str()? != "impersonated_service_account" {
         return None;
     }
     let impersonated = ImpersonatedAccount::deserialize(configured).ok()?;
-    let account = AwsAccount::typed(&impersonated.source_credentials)?;
+    let account = AwsAccount::parse_typed(&impersonated.source_credentials)?;
     if impersonated
         .delegates
         .is_some_and(|delegates| !delegates.is_empty())
@@ -233,7 +233,7 @@ struct SignedHeader {
 
 impl SignedCallerIdentity {
     /// The metadata server's answer at `url`, with the IMDSv2 `token` when there is one.
-    async fn metadata(
+    async fn fetch_metadata(
         &self,
         url: &str,
         token: Option<&str>,
@@ -255,7 +255,7 @@ impl SignedCallerIdentity {
     }
 
     /// The IMDSv2 session token, when the source names its URL.
-    async fn imdsv2_token(&self) -> Result<Option<String>, GoogleLoginFailure> {
+    async fn fetch_imdsv2_token(&self) -> Result<Option<String>, GoogleLoginFailure> {
         let Some(url) = &self.source.imdsv2_session_token_url else {
             return Ok(None);
         };
@@ -277,7 +277,7 @@ impl SignedCallerIdentity {
     }
 
     /// `AWS_REGION`, else `AWS_DEFAULT_REGION`, else the region of the zone at `region_url`.
-    async fn region(&self, token: Option<&str>) -> Result<String, GoogleLoginFailure> {
+    async fn resolve_region(&self, token: Option<&str>) -> Result<String, GoogleLoginFailure> {
         if let Some(region) = ["AWS_REGION", "AWS_DEFAULT_REGION"]
             .into_iter()
             .find_map(|name| self.environment.os_env(name))
@@ -288,16 +288,19 @@ impl SignedCallerIdentity {
             return Err(refresh_error(NO_REGION));
         };
         let zone = self
-            .metadata(url, token, NO_REGION)
+            .fetch_metadata(url, token, NO_REGION)
             .await?
             .text()
             .await
             .map_err(refresh_error)?;
-        region_of_zone(&zone).ok_or_else(|| refresh_error(NO_REGION))
+        parse_region_from_zone(&zone).ok_or_else(|| refresh_error(NO_REGION))
     }
 
     /// `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, else the role credentials at `url`.
-    async fn credentials(&self, token: Option<&str>) -> Result<Credentials, GoogleLoginFailure> {
+    async fn resolve_credentials(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Credentials, GoogleLoginFailure> {
         let env = |name| self.environment.os_env(name);
         if let (Some(key), Some(secret)) = (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY"))
         {
@@ -313,14 +316,14 @@ impl SignedCallerIdentity {
             return Err(refresh_error(NO_ROLE_URL));
         };
         let role = self
-            .metadata(url, token, "could not resolve AWS role name")
+            .fetch_metadata(url, token, "could not resolve AWS role name")
             .await?
             .text()
             .await
             .map_err(refresh_error)?;
         let role_url = format!("{}/{}", url.trim_end_matches('/'), role.trim());
         let role = self
-            .metadata(&role_url, token, "could not resolve AWS credentials")
+            .fetch_metadata(&role_url, token, "could not resolve AWS credentials")
             .await?
             .json::<MetadataCredentials>()
             .await
@@ -337,7 +340,7 @@ impl SignedCallerIdentity {
 
 /// The region of an availability zone (`us-east-1d` is in `us-east-1`), as the SDK reads it:
 /// a name that does not end in a letter after a digit is taken as the region itself.
-fn region_of_zone(zone: &str) -> Option<String> {
+fn parse_region_from_zone(zone: &str) -> Option<String> {
     let zone = zone.trim();
     let region = zone
         .strip_suffix(|last: char| last.is_ascii_alphabetic())
@@ -347,7 +350,10 @@ fn region_of_zone(zone: &str) -> Option<String> {
 }
 
 /// The GetCallerIdentity URL the source verifies at, as the SDK resolves it.
-fn verification_url(template: Option<&str>, region: &str) -> Result<url::Url, GoogleLoginFailure> {
+fn resolve_verification_url(
+    template: Option<&str>,
+    region: &str,
+) -> Result<url::Url, GoogleLoginFailure> {
     let url = template
         .unwrap_or(DEFAULT_VERIFICATION_URL)
         .replace("{region}", region);
@@ -363,7 +369,7 @@ fn verification_url(template: Option<&str>, region: &str) -> Result<url::Url, Go
 
 /// The subject token: the POST to `url`, with the host and the target resource signed by
 /// LiteLLM's AWS signer, serialized as the SDK serializes it and form-encoded.
-fn caller_identity_subject_token(
+fn sign_caller_identity_request(
     url: &url::Url,
     region: &str,
     credentials: &Credentials,
@@ -423,14 +429,14 @@ impl SubjectTokenProvider for SignedCallerIdentity {
     type Error = GoogleLoginFailure;
 
     async fn subject_token(&self) -> Result<SubjectToken, GoogleLoginFailure> {
-        let token = self.imdsv2_token().await?;
-        let region = self.region(token.as_deref()).await?;
-        let credentials = self.credentials(token.as_deref()).await?;
-        let url = verification_url(
+        let token = self.fetch_imdsv2_token().await?;
+        let region = self.resolve_region(token.as_deref()).await?;
+        let credentials = self.resolve_credentials(token.as_deref()).await?;
+        let url = resolve_verification_url(
             self.source.regional_cred_verification_url.as_deref(),
             &region,
         )?;
-        caller_identity_subject_token(
+        sign_caller_identity_request(
             &url,
             &region,
             &credentials,
@@ -521,9 +527,9 @@ mod tests {
             None,
             "test",
         );
-        let url = verification_url(None, "us-east-1").unwrap();
+        let url = resolve_verification_url(None, "us-east-1").unwrap();
 
-        let token = caller_identity_subject_token(
+        let token = sign_caller_identity_request(
             &url,
             "us-east-1",
             &credentials,
@@ -564,7 +570,7 @@ mod tests {
     #[case::whitespace("   ", None)]
     #[case::short("a", Some("a"))]
     fn a_zone_is_read_as_the_sdk_reads_it(#[case] zone: &str, #[case] region: Option<&str>) {
-        assert_eq!(region_of_zone(zone).as_deref(), region);
+        assert_eq!(parse_region_from_zone(zone).as_deref(), region);
     }
 
     #[rstest]
@@ -581,7 +587,9 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(
-            verification_url(template, "eu-west-1").unwrap().as_str(),
+            resolve_verification_url(template, "eu-west-1")
+                .unwrap()
+                .as_str(),
             expected
         );
     }
@@ -610,14 +618,14 @@ mod tests {
         #[case] signed: bool,
     ) {
         assert_eq!(
-            shared_login(&configured).is_some(),
+            load_shared(&configured).is_some(),
             signed && cfg!(feature = "fips")
         );
     }
 
     #[rstest]
     fn delegates_are_refused_in_the_fips_build() {
-        let refused = shared_login(&impersonating(
+        let refused = load_shared(&impersonating(
             aws(),
             json!(["other@p.iam.gserviceaccount.com"]),
         ));

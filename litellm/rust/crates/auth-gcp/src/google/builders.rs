@@ -193,7 +193,7 @@ pub(crate) fn external_account(
     }
     match bounded_file_source::subject_file(info) {
         Some(path) => bounded_file_source::load(info, path, environment, unusable),
-        None => match aws_source::signed_source(&info.sdk) {
+        None => match aws_source::parse_signed_source(&info.sdk) {
             Some(source) => aws_source::load(info, source, environment, unusable),
             None => build(SdkCredentials::ExternalAccount(info.sdk.clone()), unusable),
         },
