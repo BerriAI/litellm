@@ -3698,9 +3698,8 @@ class AmazonConverseConfig(BaseConfig):
             ),
         )
 
-        if any(
-            block.get("toolUse", {}).get("name") == NOVA_GROUNDING_TOOL_NAME
-            for block in (message or {}).get("content", ())
+        if message is not None and any(
+            "toolUse" in block and block["toolUse"]["name"] == NOVA_GROUNDING_TOOL_NAME for block in message["content"]
         ):
             usage.server_tool_use = ServerToolUse(web_search_requests=1)
 
