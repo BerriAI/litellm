@@ -3,12 +3,15 @@ import Papa from "papaparse";
 import type { TeamAddMemberResponse, TeamMemberAddRequest } from "@/app/(dashboard)/hooks/teams/useBulkAddTeamMembers";
 
 export const BULK_ADD_MEMBERS_LIMIT = 500;
+export const BULK_ADD_MEMBERS_CHUNK_SIZE = 50;
 
 export type MemberRole = "user" | "admin";
 export type SkipReason = "invalid" | "duplicate" | "existing";
 export type SkippedEntry = Readonly<{ value: string; reason: SkipReason }>;
 export type ParsedMemberList = Readonly<{ emails: readonly string[]; skipped: readonly SkippedEntry[] }>;
-export type AddedOutcome = Readonly<{ email: string; status: "added" | "existing" }>;
+export type AddedOutcome = Readonly<
+  { email: string; status: "added" | "existing" } | { email: string; status: "failed"; error: string }
+>;
 
 const EMAIL_PATTERN = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
 const EMAIL_HEADERS: readonly string[] = ["email", "user_email", "e-mail", "email address"];
@@ -67,3 +70,6 @@ export const describeAddedMembers = (
   const added = new Set(updatedUsers.map((user) => user.user_email?.toLowerCase()));
   return emails.map((email) => ({ email, status: added.has(email.toLowerCase()) ? "added" : "existing" }));
 };
+
+export const chunkEmails = (emails: readonly string[], size: number): string[][] =>
+  Array.from({ length: Math.ceil(emails.length / size) }, (_, index) => emails.slice(index * size, (index + 1) * size));

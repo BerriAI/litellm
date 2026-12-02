@@ -79,11 +79,47 @@ describe("BulkAddMembersDialog", () => {
 
     expect(await screen.findByText("Team member budget exceeds the team budget")).toBeInTheDocument();
     expect(screen.getByText("1 member was not added")).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "ada@uni.edu Not added" })).toBeInTheDocument();
     expect(onMembersAdded).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: "Back to the list" }));
 
     expect(screen.getByLabelText("Email addresses")).toHaveValue("ada@uni.edu");
+  });
+
+  it("sends a long list 50 at a time and loses only the part whose request fails", async () => {
+    const roster = Array.from({ length: 120 }, (_, index) => `student${index}@uni.edu`);
+    POST.mockImplementation((_path: string, { body }: { body: { member: { user_email: string }[] } }) =>
+      body.member[0].user_email === "student50@uni.edu"
+        ? Promise.reject(new Error("Request timed out"))
+        : Promise.resolve({
+            data: {
+              team_id: "team-1",
+              updated_users: body.member.map((member) => ({
+                user_id: member.user_email,
+                user_email: member.user_email,
+              })),
+            },
+          }),
+    );
+    const user = userEvent.setup();
+    renderDialog();
+
+    pasteEmails(roster.join("\n"));
+    await user.click(screen.getByRole("button", { name: "Add 120 members" }));
+
+    expect(await screen.findByText("70 added, 0 already a member")).toBeInTheDocument();
+    expect(POST.mock.calls.map(([, { body }]) => body.member.length)).toEqual([50, 50, 20]);
+    expect(
+      POST.mock.calls.flatMap(([, { body }]) => body.member.map((member: { user_email: string }) => member.user_email)),
+    ).toEqual(roster);
+    expect(screen.getByText("50 members were not added")).toBeInTheDocument();
+    expect(screen.getByText("Request timed out")).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "student49@uni.edu Added" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "student50@uni.edu Not added" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "student99@uni.edu Not added" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "student100@uni.edu Added" })).toBeInTheDocument();
+    expect(onMembersAdded).toHaveBeenCalledTimes(1);
   });
 
   it("blocks submission for an empty list, a bad budget or more than 500 emails", () => {

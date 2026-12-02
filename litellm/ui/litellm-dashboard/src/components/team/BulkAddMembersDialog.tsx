@@ -3,7 +3,6 @@ import { useId, useState, type ChangeEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { useBulkAddTeamMembers } from "@/app/(dashboard)/hooks/teams/useBulkAddTeamMembers";
 import type { Member } from "@/components/networking";
-import { parseErrorMessage } from "@/components/shared/errorUtils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -13,9 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  buildBulkAddMembersRequest,
   BULK_ADD_MEMBERS_LIMIT,
-  describeAddedMembers,
   isValidMemberBudget,
   parseMemberList,
   type AddedOutcome,
@@ -30,7 +27,7 @@ interface BulkAddMembersProps {
 }
 
 type FormValues = Readonly<{ text: string; role: MemberRole; budget: string }>;
-type Submission = Readonly<{ outcomes: readonly AddedOutcome[] } | { emails: readonly string[]; error: string }>;
+type FailedOutcome = Extract<AddedOutcome, { status: "failed" }>;
 
 const EMPTY_FORM: FormValues = { text: "", role: "user", budget: "" };
 
@@ -43,7 +40,10 @@ const SKIP_REASON_KEYS = {
 const OUTCOME_KEYS = {
   added: "teams.bulkAddMembers.results.added",
   existing: "teams.bulkAddMembers.results.existing",
+  failed: "teams.bulkAddMembers.results.failed",
 } as const;
+
+const isFailed = (outcome: AddedOutcome): outcome is FailedOutcome => outcome.status === "failed";
 
 export function BulkAddMembersButton(props: BulkAddMembersProps) {
   const { t } = useTranslation();
@@ -67,40 +67,34 @@ export function BulkAddMembersButton(props: BulkAddMembersProps) {
 }
 
 interface SubmissionResultProps {
-  submission: Submission;
+  outcomes: readonly AddedOutcome[];
   onBack: () => void;
   onClose: () => void;
 }
 
-function SubmissionResult({ submission, onBack, onClose }: SubmissionResultProps) {
+function SubmissionResult({ outcomes, onBack, onClose }: SubmissionResultProps) {
   const { t } = useTranslation();
-  if ("error" in submission) {
-    return (
-      <>
-        <Alert variant="destructive">
-          <AlertTitle>{t("teams.bulkAddMembers.results.failedTitle", { count: submission.emails.length })}</AlertTitle>
-          <AlertDescription>
-            <p>{submission.error}</p>
-            <p>{t("teams.bulkAddMembers.results.failedDescription")}</p>
-          </AlertDescription>
-        </Alert>
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
-            {t("teams.bulkAddMembers.cancel")}
-          </Button>
-          <Button onClick={onBack}>{t("teams.bulkAddMembers.results.back")}</Button>
-        </DialogFooter>
-      </>
-    );
-  }
+  const failed = outcomes.filter(isFailed);
+  const reasons = [...new Set(failed.map((outcome) => outcome.error))];
   return (
     <>
       <p className="text-sm">
         {t("teams.bulkAddMembers.results.summary", {
-          added: submission.outcomes.filter((outcome) => outcome.status === "added").length,
-          existing: submission.outcomes.filter((outcome) => outcome.status === "existing").length,
+          added: outcomes.filter((outcome) => outcome.status === "added").length,
+          existing: outcomes.filter((outcome) => outcome.status === "existing").length,
         })}
       </p>
+      {failed.length > 0 && (
+        <Alert variant="destructive">
+          <AlertTitle>{t("teams.bulkAddMembers.results.failedTitle", { count: failed.length })}</AlertTitle>
+          <AlertDescription>
+            {reasons.map((reason) => (
+              <p key={reason}>{reason}</p>
+            ))}
+            <p>{t("teams.bulkAddMembers.results.failedDescription")}</p>
+          </AlertDescription>
+        </Alert>
+      )}
       <div className="max-h-64 overflow-auto rounded-md border">
         <Table>
           <TableHeader>
@@ -110,7 +104,7 @@ function SubmissionResult({ submission, onBack, onClose }: SubmissionResultProps
             </TableRow>
           </TableHeader>
           <TableBody>
-            {submission.outcomes.map((outcome) => (
+            {outcomes.map((outcome) => (
               <TableRow key={outcome.email}>
                 <TableCell>{outcome.email}</TableCell>
                 <TableCell>{t(OUTCOME_KEYS[outcome.status])}</TableCell>
@@ -120,6 +114,11 @@ function SubmissionResult({ submission, onBack, onClose }: SubmissionResultProps
         </Table>
       </div>
       <DialogFooter>
+        {failed.length > 0 && (
+          <Button variant="outline" onClick={onBack}>
+            {t("teams.bulkAddMembers.results.back")}
+          </Button>
+        )}
         <Button onClick={onClose}>{t("teams.bulkAddMembers.results.done")}</Button>
       </DialogFooter>
     </>
@@ -141,7 +140,8 @@ export default function BulkAddMembersDialog({
   const { t } = useTranslation();
   const fieldId = useId();
   const [values, setValues] = useState<FormValues>(EMPTY_FORM);
-  const [submission, setSubmission] = useState<Submission | null>(null);
+  const [outcomes, setOutcomes] = useState<readonly AddedOutcome[] | null>(null);
+  const [processed, setProcessed] = useState(0);
   const { mutate, isPending } = useBulkAddTeamMembers();
   const existingEmails = members.flatMap((member) => (member.user_email ? [member.user_email] : []));
   const { emails, skipped } = parseMemberList(values.text, existingEmails);
@@ -152,7 +152,7 @@ export default function BulkAddMembersDialog({
 
   const close = () => {
     setValues(EMPTY_FORM);
-    setSubmission(null);
+    setOutcomes(null);
     onClose();
   };
 
@@ -164,14 +164,16 @@ export default function BulkAddMembersDialog({
     reader.readAsText(file);
   };
 
-  const submit = () =>
-    mutate(buildBulkAddMembersRequest(teamId, emails, values.role, values.budget), {
-      onSuccess: (response) => {
-        setSubmission({ outcomes: describeAddedMembers(emails, response.updated_users) });
-        onMembersAdded();
-      },
-      onError: (error) => setSubmission({ emails, error: parseErrorMessage(error) }),
-    });
+  const showOutcomes = (result: readonly AddedOutcome[]) => {
+    setOutcomes(result);
+    if (!result.every(isFailed)) onMembersAdded();
+  };
+
+  const submit = () => {
+    setProcessed(0);
+    const input = { teamId, emails, role: values.role, budget: values.budget, onProgress: setProcessed };
+    mutate(input, { onSuccess: showOutcomes });
+  };
 
   return (
     <Dialog
@@ -184,7 +186,7 @@ export default function BulkAddMembersDialog({
         <DialogHeader>
           <DialogTitle>{t("teams.bulkAddMembers.title")}</DialogTitle>
         </DialogHeader>
-        {submission === null ? (
+        {outcomes === null ? (
           <>
             <p className="text-sm text-muted-foreground">{t("teams.bulkAddMembers.description")}</p>
             <div className="flex flex-col gap-4">
@@ -260,12 +262,14 @@ export default function BulkAddMembersDialog({
                 {t("teams.bulkAddMembers.cancel")}
               </Button>
               <Button onClick={submit} disabled={isPending || !canSubmit}>
-                {isPending ? t("teams.bulkAddMembers.adding") : t("teams.bulkAddMembers.add", { count: emails.length })}
+                {isPending
+                  ? t("teams.bulkAddMembers.adding", { processed, total: emails.length })
+                  : t("teams.bulkAddMembers.add", { count: emails.length })}
               </Button>
             </DialogFooter>
           </>
         ) : (
-          <SubmissionResult submission={submission} onBack={() => setSubmission(null)} onClose={close} />
+          <SubmissionResult outcomes={outcomes} onBack={() => setOutcomes(null)} onClose={close} />
         )}
       </DialogContent>
     </Dialog>

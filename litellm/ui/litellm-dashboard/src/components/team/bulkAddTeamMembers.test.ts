@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildBulkAddMembersRequest,
+  chunkEmails,
   describeAddedMembers,
   isValidMemberBudget,
   parseMemberList,
@@ -90,5 +91,12 @@ describe("describeAddedMembers", () => {
       { email: "a@uni.edu", status: "existing" },
       { email: "B@uni.edu", status: "added" },
     ]);
+  });
+});
+
+describe("chunkEmails", () => {
+  it("splits a list into parts of at most the given size, in order", () => {
+    expect(chunkEmails(["a", "b", "c", "d", "e"], 2)).toEqual([["a", "b"], ["c", "d"], ["e"]]);
+    expect(chunkEmails([], 2)).toEqual([]);
   });
 });
