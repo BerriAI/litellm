@@ -16,6 +16,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
+    PROVIDERS_WITH_UNRELIABLE_USAGE_COST,
     UPSTREAM_USAGE_COST,
     chunk_usage,
     finite_cost,
@@ -1552,10 +1553,15 @@ def _carry_upstream_usage_cost(response: ModelResponse, chunks: Sequence[object]
         return
 
 
+_PROVIDERS_KEEPING_THEIR_STREAMED_USAGE_COST: Final = (
+    PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS - PROVIDERS_WITH_UNRELIABLE_USAGE_COST
+)
+
+
 def _stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_obj: Optional["Logging"]) -> None:
     if logging_obj is None:
         return
-    if _logged_provider(logging_obj) in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS and (
+    if _logged_provider(logging_obj) in _PROVIDERS_KEEPING_THEIR_STREAMED_USAGE_COST and (
         finite_cost(getattr(usage, "cost", None)) is not None
     ):
         return
