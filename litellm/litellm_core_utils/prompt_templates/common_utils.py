@@ -1829,6 +1829,14 @@ def _is_tool_reference_part(part: object) -> bool:
     return isinstance(part, dict) and part.get("type") == "tool_reference"
 
 
+def tool_reference_text(part: object) -> str | None:
+    match part:
+        case {"type": "tool_reference", "tool_name": str(tool_name)} if tool_name:
+            return f"Loaded tool {tool_name}."
+        case _:
+            return None
+
+
 def _tool_message_carries_tool_reference(message: AllMessageValues) -> bool:
     if message.get("role") != "tool":
         return False

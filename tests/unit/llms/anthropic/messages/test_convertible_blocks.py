@@ -155,7 +155,6 @@ _DROPPED_INSIDE_TOOL_RESULT: Final[tuple[tuple[Mapping[str, object], str, str], 
         "text-notes",
         "document with a text source inside a tool_result",
     ),
-    ({"type": "tool_reference", "tool_name": "find_docs"}, "find_docs", "tool_reference inside a tool_result"),
 )
 
 
@@ -175,6 +174,15 @@ def test_tool_result_content_both_counters_drop_is_named(inner: Mapping[str, obj
     assert marker not in gemini
     assert marker not in openai
     assert unconvertible_anthropic_blocks(_tool_turn(inner)) == (label,)
+
+
+def test_tool_reference_is_named_since_the_gemini_counter_still_drops_what_the_responses_counter_keeps() -> None:
+    inner: Final = {"type": "tool_reference", "tool_name": "find_docs"}
+    gemini, openai = _sent_by_each_counter(inner)
+
+    assert "find_docs" not in gemini
+    assert "Loaded tool find_docs." in openai
+    assert unconvertible_anthropic_blocks(_tool_turn(inner)) == ("tool_reference inside a tool_result",)
 
 
 def _replayed_web_search(encrypted_content: str) -> tuple[Mapping[str, object], ...]:
