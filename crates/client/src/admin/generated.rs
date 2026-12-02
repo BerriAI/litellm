@@ -71,6 +71,56 @@ pub struct AckBody {
     pub action: ::std::string::String,
     pub until: ::std::string::String,
 }
+#[doc = "One cell of the bandit: only the deltas to the prior are stored."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct AdaptiveCellView {
+    pub alpha_delta: f64,
+    pub beta_delta: f64,
+    pub model: ::std::string::String,
+    pub request_type: ::std::string::String,
+    pub total_samples: i64,
+}
+#[doc = "What the instance that answers has done with its own unflushed updates."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct AdaptiveInstanceView {
+    pub dropped_over_cap: i64,
+    pub dropped_pending_full: i64,
+    pub failed_flushes: i64,
+    pub flushed_updates: i64,
+    pub pending_updates: i64,
+    pub unknown_model: i64,
+}
+#[doc = "The counters of one model's sessions, summed; no message content."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct AdaptiveSessionView {
+    pub disengagement: i64,
+    pub exhaustion: i64,
+    pub failure: i64,
+    pub loops: i64,
+    pub misalignment: i64,
+    pub model: ::std::string::String,
+    pub satisfaction: i64,
+    pub sessions: i64,
+    pub stagnation: i64,
+}
+#[doc = "`AdaptiveStatePage`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct AdaptiveStatePage {
+    pub items: ::std::vec::Vec<AdaptiveStateView>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub next_cursor: ::std::option::Option<::std::string::String>,
+}
+#[doc = "`AdaptiveStateView`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct AdaptiveStateView {
+    pub cells: ::std::vec::Vec<AdaptiveCellView>,
+    pub instance: AdaptiveInstanceView,
+    pub name: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub org_id: ::std::option::Option<::std::string::String>,
+    pub profile_id: ::std::string::String,
+    pub sessions: ::std::vec::Vec<AdaptiveSessionView>,
+}
 #[doc = "`AdjustBody`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct AdjustBody {
@@ -1348,6 +1398,8 @@ pub struct EstimateBody {
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub org_id: ::std::option::Option<::std::string::String>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub predict_cache: ::std::option::Option<PredictCacheBody>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub price_version: ::std::option::Option<RequestedVersionBody>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub provider: ::std::option::Option<::std::string::String>,
@@ -1775,14 +1827,6 @@ pub struct IdentityCheckView {
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct IdentityChecksReply {
     pub checks: ::std::vec::Vec<IdentityCheckView>,
-}
-#[doc = "The identity a verified token claims."]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-pub struct IdentityClaimReply {
-    pub exp: i64,
-    pub plugin: ::std::string::String,
-    pub user_id: ::std::string::String,
-    pub user_role: ::std::string::String,
 }
 #[doc = "An identity provider as listed and shown; its credentials are ids, never secrets."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -3850,6 +3894,15 @@ pub struct PolicyViewPage {
 pub struct PollBody {
     pub flow_handle: ::std::string::String,
 }
+#[doc = "`PredictCacheBody`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct PredictCacheBody {
+    pub deployment_id: ::std::string::String,
+    #[doc = "The native Anthropic messages request the next call would send."]
+    pub request: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+    #[doc = "The team whose observations are read; the caller must be able to read its prices."]
+    pub team_id: ::std::string::String,
+}
 #[doc = "The result of a connection check; no credential is sent."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct ProbeSummaryView {
@@ -4172,13 +4225,6 @@ pub struct ProviderView {
 pub struct ProvidersReply {
     pub providers: ::std::vec::Vec<ProviderView>,
 }
-#[doc = "A plugin as `GET /api/plugins` lists it: never its key."]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-pub struct PublicPluginView {
-    pub display_name: ::std::string::String,
-    pub name: ::std::string::String,
-    pub url: ::std::string::String,
-}
 #[doc = "A redaction rule of a logging policy: `type` is `secrets`, `pii` (with `entities`) or `cel`\n(with `expr`)."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 #[serde(tag = "type")]
@@ -4221,6 +4267,15 @@ pub struct RegistryToolViewPage {
     pub items: ::std::vec::Vec<RegistryToolView>,
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub next_cursor: ::std::option::Option<::std::string::String>,
+}
+#[doc = "`reload`: whether the fetched document replaced the active one."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ReloadReply {
+    #[doc = "The new catalog version, `null` when unchanged."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub id: ::std::option::Option<::std::string::String>,
+    #[doc = "`unchanged` or `activated`."]
+    pub outcome: ::std::string::String,
 }
 #[doc = "`RequestedVersionBody`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
@@ -4297,6 +4352,49 @@ pub struct RoleView {
 pub struct RolesReply {
     pub roles: ::std::vec::Vec<RoleView>,
 }
+#[doc = "`RouterAllowanceView`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct RouterAllowanceView {
+    pub available: bool,
+    #[doc = "`heuristic_v2`, `capability`, `llm_v2` or `customization`."]
+    pub key: ::std::string::String,
+    #[doc = "Routers that may use the capability; null is unlimited."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub limit: ::std::option::Option<i64>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub remaining: ::std::option::Option<i64>,
+    pub used_by_this_router: bool,
+}
+#[doc = "`RouterAvailabilityBody`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
+pub struct RouterAvailabilityBody {
+    #[doc = "A complexity configuration about to be saved."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub config:
+        ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    #[doc = "The owning organization of a configuration not saved yet; absent for a gateway-wide one."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub org_id: ::std::option::Option<::std::string::String>,
+    #[doc = "A saved profile: its capabilities count as held by this router."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub profile_id: ::std::option::Option<::std::string::String>,
+}
+#[doc = "`RouterAvailabilityReply`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct RouterAvailabilityReply {
+    pub allowances: ::std::vec::Vec<RouterAllowanceView>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub error: ::std::option::Option<::std::string::String>,
+}
+#[doc = "The figures of the router groups of one profile over a window of UTC days."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct RouterBenchmarksView {
+    pub end_date: ::std::string::String,
+    pub profile_id: ::std::string::String,
+    #[doc = "One entry per router group of the profile; a group with no traffic reads as zeros."]
+    pub routers: ::std::vec::Vec<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    pub start_date: ::std::string::String,
+}
 #[doc = "`RouterProfileCreateBody`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct RouterProfileCreateBody {
@@ -4372,6 +4470,28 @@ pub struct RouterProfileView {
     pub org_id: ::std::option::Option<::std::string::String>,
     pub tags: ::std::vec::Vec<::std::string::String>,
     pub version: i64,
+}
+#[doc = "One auto-routed session of the caller."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct RouterSessionView {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub baseline_model: ::std::option::Option<::std::string::String>,
+    pub baseline_models: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub baseline_spend: ::std::option::Option<::std::string::String>,
+    pub last_model: ::std::string::String,
+    pub router: ::std::string::String,
+    pub router_type: ::std::string::String,
+    #[doc = "Unknown (null) when routed turns have neither a recorded saving nor an estimate."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub saved_spend: ::std::option::Option<::std::string::String>,
+    pub savings_estimated_actual_spend: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub savings_estimated_baseline_spend: ::std::option::Option<::std::string::String>,
+    pub savings_estimated_turns: i64,
+    pub session_id: ::std::string::String,
+    pub spend: ::std::string::String,
+    pub turns: i64,
 }
 #[doc = "The shape of the routing settings, taken from the domain types."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -4575,6 +4695,19 @@ pub struct SandboxToolViewPage {
 pub struct ScheduleBody {
     #[doc = "Hours between two fetches, 1 to 8760."]
     pub interval_hours: i32,
+}
+#[doc = "The refresh schedule and how its last run went."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ScheduleStatusReply {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub interval_hours: ::std::option::Option<i32>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub last_error: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub last_run: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub next_run: ::std::option::Option<::std::string::String>,
+    pub scheduled: bool,
 }
 #[doc = "`ScimGroupLinkView`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -4811,11 +4944,6 @@ pub struct ServiceAccountViewPage {
     pub items: ::std::vec::Vec<ServiceAccountView>,
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub next_cursor: ::std::option::Option<::std::string::String>,
-}
-#[doc = "`{\"session_claim\": \"<sealed identity claim>\"}`."]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-pub struct SessionClaimReply {
-    pub session_claim: ::std::string::String,
 }
 #[doc = "`SessionView`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -5720,12 +5848,6 @@ pub struct VectorStoreViewPage {
     pub items: ::std::vec::Vec<VectorStoreView>,
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub next_cursor: ::std::option::Option<::std::string::String>,
-}
-#[doc = "`VerifyTokenBody`"]
-#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
-pub struct VerifyTokenBody {
-    pub plugin_name: ::std::string::String,
-    pub token: ::std::string::String,
 }
 #[doc = "`VersionBody`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]

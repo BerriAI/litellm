@@ -4974,6 +4974,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/v1/router-profiles/adaptive-state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["router_profiles_adaptive_states"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/router-profiles/availability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["router_profiles_availability"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/router-profiles/session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["router_profiles_session"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/router-profiles/validate": {
         parameters: {
             query?: never;
@@ -5004,6 +5052,38 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["router_profiles_update"];
+        trace?: never;
+    };
+    "/admin/v1/router-profiles/{id}/adaptive-state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["router_profiles_adaptive_state"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/v1/router-profiles/{id}/benchmarks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["router_profiles_benchmarks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/admin/v1/routing-defaults": {
@@ -6529,70 +6609,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/plugins": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["api_plugins_list"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/plugins/auth-token": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["api_plugins_auth_token"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/plugins/verify-token": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["api_plugins_verify_token"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/claude-code/marketplace.json": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["claude_code_marketplace"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/plugin-proxy/{plugin}": {
         parameters: {
             query?: never;
@@ -6633,251 +6649,6 @@ export interface paths {
         head?: never;
         /** ui-plugins: proxy */
         patch: operations["patch_plugin_proxy_plugin_path"];
-        trace?: never;
-    };
-    "/public/agent_hub": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_agent_hub"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/agents/fields": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_agent_fields"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/autorouter_presets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_autorouter_presets"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/complexity_router/fuse_presets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_complexity_fuse_presets"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/complexity_router/scorer_defaults": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_complexity_scorer_defaults"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/endpoints": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_endpoints"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/litellm_blog_posts": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_blog_posts"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/litellm_model_cost_map": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * `?catalog_only=true` leaves the gateway's price overrides out; `false` or no value is the
-         *     table with them. Any other query is refused, since a parameter that is silently ignored would
-         *     serve the caller something they did not ask for.
-         */
-        get: operations["public_cost_map"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/model_hub": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_model_hub"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/model_hub/info": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_model_hub_info"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/providers": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_providers"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/providers/fields": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_provider_fields"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/skill_hub": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_skill_hub"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/v1/model_hub": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_v1_model_hub"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/public/v1/model_hub/{facet}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["public_v1_model_hub_facet"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/ui/v1/config": {
@@ -6970,6 +6741,64 @@ export interface components {
             action: string;
             /** Format: date-time */
             until: string;
+        };
+        /** @description One cell of the bandit: only the deltas to the prior are stored. */
+        AdaptiveCellView: {
+            /** Format: double */
+            alpha_delta: number;
+            /** Format: double */
+            beta_delta: number;
+            model: string;
+            request_type: string;
+            /** Format: int64 */
+            total_samples: number;
+        };
+        /** @description What the instance that answers has done with its own unflushed updates. */
+        AdaptiveInstanceView: {
+            /** Format: int64 */
+            dropped_over_cap: number;
+            /** Format: int64 */
+            dropped_pending_full: number;
+            /** Format: int64 */
+            failed_flushes: number;
+            /** Format: int64 */
+            flushed_updates: number;
+            /** Format: int64 */
+            pending_updates: number;
+            /** Format: int64 */
+            unknown_model: number;
+        };
+        /** @description The counters of one model's sessions, summed; no message content. */
+        AdaptiveSessionView: {
+            /** Format: int64 */
+            disengagement: number;
+            /** Format: int64 */
+            exhaustion: number;
+            /** Format: int64 */
+            failure: number;
+            /** Format: int64 */
+            loops: number;
+            /** Format: int64 */
+            misalignment: number;
+            model: string;
+            /** Format: int64 */
+            satisfaction: number;
+            /** Format: int64 */
+            sessions: number;
+            /** Format: int64 */
+            stagnation: number;
+        };
+        AdaptiveStatePage: {
+            items: components["schemas"]["AdaptiveStateView"][];
+            next_cursor?: string | null;
+        };
+        AdaptiveStateView: {
+            cells: components["schemas"]["AdaptiveCellView"][];
+            instance: components["schemas"]["AdaptiveInstanceView"];
+            name: string;
+            org_id?: string | null;
+            profile_id: string;
+            sessions: components["schemas"]["AdaptiveSessionView"][];
         };
         AdjustBody: {
             /** @description A decimal string, so no float ever carries money. */
@@ -7905,6 +7734,7 @@ export interface components {
             model_group_id?: string | null;
             /** @description Prices a private deployment of this organization under its own price overrides. */
             org_id?: string | null;
+            predict_cache?: components["schemas"]["PredictCacheBody"] | null;
             price_version?: components["schemas"]["RequestedVersionBody"] | null;
             provider?: string | null;
             /** @description Metered usage, as the gateway records it (token counts including cache reads and writes). */
@@ -8215,14 +8045,6 @@ export interface components {
         };
         IdentityChecksReply: {
             checks: components["schemas"]["IdentityCheckView"][];
-        };
-        /** @description The identity a verified token claims. */
-        IdentityClaimReply: {
-            /** Format: int64 */
-            exp: number;
-            plugin: string;
-            user_id: string;
-            user_role: string;
         };
         /** @description An identity provider as listed and shown; its credentials are ids, never secrets. */
         IdentityProviderView: {
@@ -9780,6 +9602,13 @@ export interface components {
         PollBody: {
             flow_handle: string;
         };
+        PredictCacheBody: {
+            deployment_id: string;
+            /** @description The native Anthropic messages request the next call would send. */
+            request: Record<string, never>;
+            /** @description The team whose observations are read; the caller must be able to read its prices. */
+            team_id: string;
+        };
         /** @description The result of a connection check; no credential is sent. */
         ProbeSummaryView: {
             /** Format: int64 */
@@ -10003,12 +9832,6 @@ export interface components {
         ProvidersReply: {
             providers: components["schemas"]["ProviderView"][];
         };
-        /** @description A plugin as `GET /api/plugins` lists it: never its key. */
-        PublicPluginView: {
-            display_name: string;
-            name: string;
-            url: string;
-        };
         /**
          * @description A redaction rule of a logging policy: `type` is `secrets`, `pii` (with `entities`) or `cel`
          *     (with `expr`).
@@ -10050,6 +9873,13 @@ export interface components {
         RegistryToolViewPage: {
             items: components["schemas"]["RegistryToolView"][];
             next_cursor: string | null;
+        };
+        /** @description `reload`: whether the fetched document replaced the active one. */
+        ReloadReply: {
+            /** @description The new catalog version, `null` when unchanged. */
+            id?: string | null;
+            /** @description `unchanged` or `activated`. */
+            outcome: string;
         };
         RequestedVersionBody: {
             catalog_version_id?: string | null;
@@ -10104,6 +9934,39 @@ export interface components {
         RolesReply: {
             roles: components["schemas"]["RoleView"][];
         };
+        RouterAllowanceView: {
+            available: boolean;
+            /** @description `heuristic_v2`, `capability`, `llm_v2` or `customization`. */
+            key: string;
+            /**
+             * Format: int64
+             * @description Routers that may use the capability; null is unlimited.
+             */
+            limit?: number | null;
+            /** Format: int64 */
+            remaining?: number | null;
+            used_by_this_router: boolean;
+        };
+        RouterAvailabilityBody: {
+            /** @description A complexity configuration about to be saved. */
+            config?: Record<string, never> | null;
+            /** @description The owning organization of a configuration not saved yet; absent for a gateway-wide one. */
+            org_id?: string | null;
+            /** @description A saved profile: its capabilities count as held by this router. */
+            profile_id?: string | null;
+        };
+        RouterAvailabilityReply: {
+            allowances: components["schemas"]["RouterAllowanceView"][];
+            error?: string | null;
+        };
+        /** @description The figures of the router groups of one profile over a window of UTC days. */
+        RouterBenchmarksView: {
+            end_date: string;
+            profile_id: string;
+            /** @description One entry per router group of the profile; a group with no traffic reads as zeros. */
+            routers: Record<string, never>[];
+            start_date: string;
+        };
         RouterProfileCreateBody: {
             /** @description The document of the kind; a member the kind does not define is refused. */
             config: Record<string, never>;
@@ -10154,6 +10017,25 @@ export interface components {
             tags: string[];
             /** Format: int64 */
             version: number;
+        };
+        /** @description One auto-routed session of the caller. */
+        RouterSessionView: {
+            baseline_model?: string | null;
+            baseline_models: Record<string, never>;
+            baseline_spend?: string | null;
+            last_model: string;
+            router: string;
+            router_type: string;
+            /** @description Unknown (null) when routed turns have neither a recorded saving nor an estimate. */
+            saved_spend?: string | null;
+            savings_estimated_actual_spend: string;
+            savings_estimated_baseline_spend?: string | null;
+            /** Format: int64 */
+            savings_estimated_turns: number;
+            session_id: string;
+            spend: string;
+            /** Format: int64 */
+            turns: number;
         };
         /** @description The shape of the routing settings, taken from the domain types. */
         RoutingFieldsReply: {
@@ -10314,6 +10196,15 @@ export interface components {
              * @description Hours between two fetches, 1 to 8760.
              */
             interval_hours: number;
+        };
+        /** @description The refresh schedule and how its last run went. */
+        ScheduleStatusReply: {
+            /** Format: int32 */
+            interval_hours?: number | null;
+            last_error?: string | null;
+            last_run?: string | null;
+            next_run?: string | null;
+            scheduled: boolean;
         };
         ScimGroupLinkView: {
             created_at: string;
@@ -10500,10 +10391,6 @@ export interface components {
         ServiceAccountViewPage: {
             items: components["schemas"]["ServiceAccountView"][];
             next_cursor: string | null;
-        };
-        /** @description `{"session_claim": "<sealed identity claim>"}`. */
-        SessionClaimReply: {
-            session_claim: string;
         };
         SessionView: {
             absolute_expires_at: string;
@@ -11216,10 +11103,6 @@ export interface components {
         VectorStoreViewPage: {
             items: components["schemas"]["VectorStoreView"][];
             next_cursor: string | null;
-        };
-        VerifyTokenBody: {
-            plugin_name: string;
-            token: string;
         };
         VersionBody: {
             dotprompt?: string | null;
@@ -13692,13 +13575,12 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description `{outcome: unchanged|activated, id}` */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ReloadReply"];
                 };
             };
             /** @description no source is configured */
@@ -13742,13 +13624,12 @@ export interface operations {
             };
         };
         responses: {
-            /** @description `{scheduled, interval_hours, last_run, last_error, next_run}` */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ScheduleStatusReply"];
                 };
             };
             /** @description no source is configured */
@@ -13780,13 +13661,12 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description `{scheduled: false, ...}` */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ScheduleStatusReply"];
                 };
             };
             403: {
@@ -13808,13 +13688,12 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description `{scheduled, interval_hours, last_run, last_error, next_run}` */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["ScheduleStatusReply"];
                 };
             };
             403: {
@@ -25315,6 +25194,99 @@ export interface operations {
             };
         };
     };
+    router_profiles_adaptive_states: {
+        parameters: {
+            query?: {
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The state of every adaptive profile the caller may read */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdaptiveStatePage"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    router_profiles_availability: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RouterAvailabilityBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RouterAvailabilityReply"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    router_profiles_session: {
+        parameters: {
+            query: {
+                session_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's own auto-routed session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RouterSessionView"];
+                };
+            };
+            /** @description No flushed turn of the session under the caller's identity */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     router_profiles_validate: {
         parameters: {
             query?: never;
@@ -25452,6 +25424,78 @@ export interface operations {
                 };
             };
             428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    router_profiles_adaptive_state: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdaptiveStateView"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    router_profiles_benchmarks: {
+        parameters: {
+            query?: {
+                start_date?: string;
+                end_date?: string;
+                api_key_id?: string;
+                user_id?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Turns, spend, savings, session shape and caching of each router group of the profile */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RouterBenchmarksView"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -29863,146 +29907,6 @@ export interface operations {
             };
         };
     };
-    api_plugins_list: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The enabled plugins */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PublicPluginView"][];
-                };
-            };
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    api_plugins_auth_token: {
-        parameters: {
-            query: {
-                /** @description the plugin the claim is for */
-                plugin_name: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SessionClaimReply"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    api_plugins_verify_token: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["VerifyTokenBody"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["IdentityClaimReply"];
-                };
-            };
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    claude_code_marketplace: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["MarketplaceReply"];
-                };
-            };
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
     get_plugin_proxy_plugin: {
         parameters: {
             query?: never;
@@ -30338,702 +30242,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    public_agent_hub: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AgentHubReply"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
-    public_agent_fields: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, never>[];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
-    public_autorouter_presets: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, never>;
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
-    public_complexity_fuse_presets: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, never>;
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
-    public_complexity_scorer_defaults: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, never>;
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
-    public_endpoints: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, never>;
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
-    public_blog_posts: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, never>;
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
-    public_cost_map: {
-        parameters: {
-            query?: {
-                /** @description true: the catalog as loaded, without the gateway's price overrides */
-                catalog_only?: boolean;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, never>;
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
-    public_model_hub: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ModelHubReply"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
-    public_model_hub_info: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ModelHubInfoReply"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
-    public_providers: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": string[];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
-    public_provider_fields: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, never>[];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
-    public_skill_hub: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SkillHubReply"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-        };
-    };
-    public_v1_model_hub: {
-        parameters: {
-            query?: {
-                page?: number;
-                /** @description default 50, at most 100 */
-                page_size?: number;
-                /** @description model_group, providers, mode or features, comma separated, `-` for descending */
-                sort?: string;
-                search?: string;
-                "filter[providers]"?: string;
-                "filter[providers][in]"?: string;
-                "filter[mode]"?: string;
-                "filter[mode][in]"?: string;
-                "filter[features][in]"?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ModelHubListReply"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProblemReply"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProblemReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProblemReply"];
-                };
-            };
-        };
-    };
-    public_v1_model_hub_facet: {
-        parameters: {
-            query?: {
-                page?: number;
-                page_size?: number;
-                search?: string;
-                "filter[providers]"?: string;
-                "filter[providers][in]"?: string;
-                "filter[mode]"?: string;
-                "filter[mode][in]"?: string;
-                "filter[features][in]"?: string;
-            };
-            header?: never;
-            path: {
-                /** @description providers, modes or features */
-                facet: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ModelHubFacetReply"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProblemReply"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProblemReply"];
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeReply"];
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProblemReply"];
                 };
             };
         };
