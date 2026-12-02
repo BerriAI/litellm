@@ -104,3 +104,61 @@ fn legacy_access_group_route_parity() {
 fn legacy_budget_tag_route_parity() {
     assert_parity("g34-budgets-tags.toml", 13);
 }
+
+/// The groups mapped for the P12 ledger: each fixture row is a row of appendix A.2 and each
+/// `route` row names an operation of the management or the data-plane document. The Claude Code
+/// marketplace fixture (`g13-claude-code-plugins.toml`) is not listed: its targets exist on
+/// `feature/memory-skills` only and join this list when that branch merges.
+#[test]
+fn legacy_route_mappings_of_the_ledger_groups_name_served_operations() {
+    use litellm_api_http::data_plane_openapi::data_plane_document;
+
+    let design = std::fs::read_to_string(
+        workspace_root().join("docs/superpowers/specs/2026-10-31-rust-rewrite-design.md"),
+    )
+    .unwrap();
+    let mut served = operations();
+    let doc: Value = serde_json::from_str(&data_plane_document().unwrap()).unwrap();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for method in item.as_object().unwrap().keys() {
+            served.insert((method.to_uppercase(), path.clone()));
+        }
+    }
+    for fixture in [
+        "g14-mcp.toml",
+        "g20-guardrails.toml",
+        "g21-policies.toml",
+        "g22-prompts.toml",
+        "g23-tools.toml",
+        "g36-finops-exports.toml",
+        "g39-callbacks.toml",
+    ] {
+        let rows = rows(fixture);
+        assert!(!rows.is_empty(), "{fixture} has no rows");
+        let mut seen = BTreeSet::new();
+        for row in &rows {
+            assert!(
+                seen.insert((row.method.as_str(), row.legacy.as_str())),
+                "{fixture}: `{} {}` is listed twice",
+                row.method,
+                row.legacy
+            );
+            assert!(
+                design.contains(&format!("| {} | `{}` |", row.method, row.legacy)),
+                "{fixture}: `{} {}` is not a row of appendix A.2",
+                row.method,
+                row.legacy
+            );
+            assert_eq!(row.disposition, "route", "{fixture}: {}", row.legacy);
+            let mut words = row.detail.split_whitespace();
+            let (Some(method), Some(path)) = (words.next(), words.next()) else {
+                panic!("{fixture}: `{}` names no route: {}", row.legacy, row.detail);
+            };
+            assert!(
+                served.contains(&(method.to_owned(), path.to_owned())),
+                "{fixture}: `{}` points at `{method} {path}`, which no document lists",
+                row.legacy
+            );
+        }
+    }
+}
