@@ -1244,3 +1244,15 @@ Bridge flow (`/{s}/authorize`, `/callback`, `/{s}/token`) against a real upstrea
 ## 105. MCP draft OAuth relay (2026-12-01, not compiled, no network)
 
 The draft relay (`/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` and the `/callback` hand-off) is covered against `FakeOAuthServer` and in-memory fakes only. Not run against a real authorization server with dynamic registration (Keycloak, Okta, Auth0, a real MCP server's own AS): which `error` codes real servers answer a refused RFC 7591 request with, whether they accept the gateway callback as the only redirect, whether they hand out `client_secret_expires_at` and registration management fields the gateway must ignore, and RFC 9728 resource documents whose `resource` differs from the server URL by a trailing slash or path. The admin console page that drives the relay (opens `authorization_url`, returns to `return_to`) is not part of this branch.
+
+## (number at merge) Semantic tool filter (2026-12-02, not compiled)
+
+The filter is covered only against a scripted embedding model, an in-memory index and a scripted tool source; the Redis index has its own test. Not run: a real embedding model group (context-overflow wording of each provider, which error maps to `EmbedFailure::ContextOverflow`), the Redis index under a real tool catalog, and the production tool source and embedder, which do not exist yet (see the P7 ledger).
+
+## (number at merge) Semantic tool filter production path (2026-12-02, not compiled)
+
+`SubCallRunner::embed_unbooked` and the `CatalogToolSource` classification run only against fakes: not run against a real embedding adapter (which upstream error class an over-long embedding input maps to, usage reporting of each adapter) nor against the real catalog and authorizer with a caller whose access differs from the platform's. The response headers `x-litellm-semantic-filter(-tools)` are covered by the typed pipeline only, not through a real proxy in front.
+
+## (number at merge) Semantic tool filter overflow alert (2026-12-02), accepted design gap
+
+The embedding-context-overflow alert of the semantic tool filter goes to `LogAlerts` (a structured `mcp_semantic_filter_context_overflow` warning), not to the alert router: the design defines no `AlertType` for it, so there is nothing to route. Accepted by the coordinator; an `AlertType` and its detector settings need a design decision first (design §8.10.11 asks for "退回不过滤并告警" without naming the alert).

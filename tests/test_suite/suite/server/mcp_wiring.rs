@@ -16,7 +16,7 @@ fn mcp_config(fx: &Fixture, key: &str, value: toml::Value) -> String {
 #[serial(pg_heavy)]
 async fn mcp_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
     let fx = Fixture::new("server_mcp_check");
-    let cases: [(&str, toml::Value); 19] = [
+    let cases: [(&str, toml::Value); 25] = [
         ("mcp.replay_window_secs", 0.into()),
         ("mcp.replay_window_secs", 86_401.into()),
         ("mcp.per_owner_session_cap", 0.into()),
@@ -27,6 +27,12 @@ async fn mcp_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only()
         ("mcp.page_cap", 10_001.into()),
         ("mcp.bridge_max_rounds", 0.into()),
         ("mcp.bridge_max_rounds", 101.into()),
+        ("mcp.semantic_filter_fetch_limit", 0.into()),
+        ("mcp.semantic_filter_fetch_limit", 100_001.into()),
+        ("mcp.semantic_filter_tools_header_max", 0.into()),
+        ("mcp.semantic_filter_tools_header_max", 8193.into()),
+        ("mcp.semantic_filter_index_ttl", "0s".into()),
+        ("mcp.semantic_filter_index_ttl", "never".into()),
         ("mcp.session_idle_timeout", "never".into()),
         ("mcp.allowed_hosts", vec!["ok.example", " "].into()),
         ("mcp.allowed_origins", vec![""].into()),
@@ -80,6 +86,9 @@ async fn mcp_defaults_and_boundary_values_are_accepted() {
         ("mcp.max_message_bytes", 1024.into()),
         ("mcp.page_cap", 10_000.into()),
         ("mcp.bridge_max_rounds", 100.into()),
+        ("mcp.semantic_filter_fetch_limit", 100_000.into()),
+        ("mcp.semantic_filter_tools_header_max", 8192.into()),
+        ("mcp.semantic_filter_index_ttl", "3600s".into()),
         ("mcp.session_idle_timeout", "90s".into()),
         (
             "mcp.allowed_hosts",

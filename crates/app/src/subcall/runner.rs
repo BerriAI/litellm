@@ -3,17 +3,22 @@
 //! cancellation), and the failure told apart so the caller can decide what a refused subcall
 //! means to it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use litellm_domain::admission::models::ResolvedModel;
 use litellm_domain::billing::{Slot, UsageOrigin};
-use litellm_domain::ids::{OrgId, RequestId};
+use litellm_domain::controls::RequestControls;
+use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId, RequestId};
+use litellm_domain::router::timeouts::RequestBudget;
 use litellm_ports::billing::OperationKey;
-use litellm_ports::provider::UpstreamError;
+use litellm_ports::provider::{
+    Call, ClientHeaders, DeploymentView, Protocol, ProviderId, UpstreamError, upstream_model_of,
+};
 use litellm_protocol::{chat, embeddings, ocr, rerank};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
@@ -23,10 +28,13 @@ use crate::auth::{Principal, RequestContext, system_principal};
 use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
+use crate::inference::controls::call_policy;
 use crate::inference::{
     CallPipeline, CallResponse, ChatEndpoint, EmbeddingsEndpoint, Inbound, InternalCall,
-    OcrEndpoint, PipelineServices, RerankEndpoint, ResponseBody,
+    OcrEndpoint, PipelineServices, RerankEndpoint, ResponseBody, deployment_url,
 };
+use crate::resources::ResourceRefSet;
+use crate::router::{DeploymentNeeds, RouteRequest, RoutingControls, group_row};
 
 /// The request a subcall belongs to: whose principal it runs as, which request it is a child of,
 /// what its usage is booked as, and when the parent gives up.
@@ -282,22 +290,7 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         let ResponseBody::Complete(response) = body else {
             return Err(SubCallError::Internal("not_complete"));
         };
-        let mut data = response.data;
-        data.sort_by_key(|embedding| embedding.index);
-        let vectors = data
-            .into_iter()
-            .map(|embedding| match embedding.embedding {
-                embeddings::Vector::Floats(floats) => {
-                    Some(floats.into_iter().map(|f| f as f32).collect())
-                }
-                embeddings::Vector::Base64(_) => None,
-            })
-            .collect::<Option<Vec<Vec<f32>>>>()
-            .ok_or(SubCallError::Internal("unreadable_reply"))?;
-        Ok(EmbedReply {
-            vectors,
-            tokens_in: response.usage.prompt_tokens.unwrap_or_default(),
-        })
+        reply_of_embeddings(response)
     }
 
     /// The text of `request.document` read by OCR, as a child of `parent` (or as another part of
@@ -361,4 +354,162 @@ fn reply_of(response: &Value) -> Option<SubCallReply> {
         tokens_in: count("/usage/prompt_tokens"),
         tokens_out: count("/usage/completion_tokens"),
     })
+}
+
+/// The float vectors of an embeddings response in input order, and the prompt tokens it reports.
+fn reply_of_embeddings(response: embeddings::Response) -> Result<EmbedReply, SubCallError> {
+    let mut data = response.data;
+    data.sort_by_key(|embedding| embedding.index);
+    let vectors = data
+        .into_iter()
+        .map(|embedding| match embedding.embedding {
+            embeddings::Vector::Floats(floats) => {
+                Some(floats.into_iter().map(|f| f as f32).collect())
+            }
+            embeddings::Vector::Base64(_) => None,
+        })
+        .collect::<Option<Vec<Vec<f32>>>>()
+        .ok_or(SubCallError::Internal("unreadable_reply"))?;
+    Ok(EmbedReply {
+        vectors,
+        tokens_in: response.usage.prompt_tokens.unwrap_or_default(),
+    })
+}
+
+/// What [`SubCallRunner::embed_unbooked`] needs of the request it embeds for.
+pub struct UnbookedEmbed<'a> {
+    pub principal: &'a Principal,
+    pub group: ModelGroupId,
+    pub texts: Vec<String>,
+    pub deadline: Instant,
+    pub cancel: CancellationToken,
+}
+
+/// An embedding made without booking an operation, and the deployment that served it, so the
+/// operation that pays for it can price it as served.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnbookedReply {
+    pub reply: EmbedReply,
+    pub deployment: DeploymentId,
+    pub provider: String,
+    pub model: String,
+}
+
+impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
+    /// The embeddings of `call.texts` from the model group `call.group`, run on the provider
+    /// adapter of the deployment the router picks, with nothing booked: no admission, no
+    /// operation, no usage event. The caller owns the money side: an attached operation of the
+    /// request (§8.18.8) that was admitted with it and settles what this reports. Use
+    /// [`SubCallRunner::embed`] for a call that must be booked as its own operation. One attempt,
+    /// no fallback, bounded by the deadline and cancellation of the request.
+    pub async fn embed_unbooked(
+        &self,
+        call: UnbookedEmbed<'_>,
+    ) -> Result<UnbookedReply, SubCallError> {
+        let svc = &*self.services;
+        let snapshot = svc.snapshot.load();
+        let row = group_row(&snapshot, call.principal, call.group)
+            .ok_or(SubCallError::Internal("model_unavailable"))?;
+        let settings = row
+            .settings
+            .as_ref()
+            .ok_or(SubCallError::Internal("model_unavailable"))?;
+        let policy = call_policy(settings, &RequestControls::default());
+        let left = call.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(SubCallError::Timeout);
+        }
+        let now_ms = u64::try_from(svc.clock.now().as_millisecond()).unwrap_or(0);
+        let routing = RoutingControls {
+            deployment_id: None,
+            needs: DeploymentNeeds::default(),
+        };
+        let (excluded, resources) = (BTreeSet::new(), ResourceRefSet::default());
+        let chars: usize = call.texts.iter().map(String::len).sum();
+        let decision = svc
+            .router
+            .route_with_affinity(
+                &RouteRequest {
+                    principal: call.principal,
+                    group: ResolvedModel {
+                        group: call.group,
+                        captured: None,
+                    },
+                    protocol: Protocol::Embeddings,
+                    controls: &routing,
+                    continuity: None,
+                    affinity: None,
+                    estimated_tokens: u64::try_from(chars).unwrap_or(u64::MAX),
+                    budget: RequestBudget {
+                        deadline_ms: now_ms
+                            .saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX)),
+                    },
+                    tags: Vec::new(),
+                    region: None,
+                    excluded: &excluded,
+                    resources: &resources,
+                },
+                None,
+            )
+            .await
+            .map_err(|_| SubCallError::Internal("model_unavailable"))?;
+        if decision.bridge.is_some() {
+            return Err(SubCallError::Internal("model_unavailable"));
+        }
+        let deployment = &decision.deployment;
+        let base = deployment_url(deployment).ok_or(SubCallError::Internal("model_unavailable"))?;
+        let credentials = svc.credentials.resolve(deployment, None).await?;
+        let ports = svc
+            .providers
+            .get(&ProviderId(deployment.provider.clone()))
+            .ok_or(SubCallError::Internal("model_unavailable"))?;
+        let port = ports
+            .embeddings
+            .as_ref()
+            .ok_or(SubCallError::Internal("model_unavailable"))?;
+        let request: embeddings::Request = serde_json::from_value(
+            json!({ "model": upstream_model_of(deployment, None), "input": call.texts }),
+        )
+        .map_err(|_| SubCallError::Internal("rejected"))?;
+        let view = DeploymentView {
+            row: deployment,
+            captured_model: None,
+            base_url: &base,
+            provider_params: &deployment.params.provider,
+            flags: None,
+        };
+        let span = tracing::info_span!(
+            "provider.call",
+            "gen_ai.operation.name" = "embeddings",
+            "gen_ai.provider.name" = %deployment.provider,
+        );
+        let embedded = port.embed(Call {
+            request,
+            deployment: &view,
+            credentials: &credentials,
+            timeouts: policy.timeouts,
+            request_budget: call.deadline,
+            cancel: call.cancel.clone(),
+            span: &span,
+            attempt_index: 0,
+            session_id: None,
+            client_headers: ClientHeaders::default(),
+        });
+        let (response, usage) = tokio::select! {
+            biased;
+            () = call.cancel.cancelled() => return Err(SubCallError::Cancelled),
+            () = tokio::time::sleep(left) => return Err(SubCallError::Timeout),
+            result = embedded => result.map_err(SubCallError::Upstream)?,
+        };
+        let mut reply = reply_of_embeddings(response)?;
+        reply.tokens_in = reply
+            .tokens_in
+            .max(usage.input_uncached.saturating_add(usage.cache_read));
+        Ok(UnbookedReply {
+            reply,
+            deployment: deployment.id,
+            provider: deployment.provider.clone(),
+            model: upstream_model_of(deployment, None).into_owned(),
+        })
+    }
 }
