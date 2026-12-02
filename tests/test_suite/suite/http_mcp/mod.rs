@@ -56,6 +56,7 @@ pub(super) struct Seen {
     pub headers: Mutex<Vec<HeaderMap>>,
     pub calls: AtomicUsize,
     pub sources: Mutex<Vec<String>>,
+    pub metas: Mutex<Vec<Option<litellm_app::mcp::call::RequestMeta>>>,
 }
 
 /// The use-case seam with fixed answers: tokens `good-<name>` authenticate as an owner of their
@@ -65,6 +66,9 @@ pub(super) struct StubFlows {
     pub seen: Seen,
     /// Releases the calls of the tool `slow`.
     pub release: tokio::sync::Notify,
+    /// Calls of the tool `hold` that are running, and how many of them ended by cancellation.
+    pub held: AtomicUsize,
+    pub cancelled: AtomicUsize,
     /// The permission generation every principal this stub authenticates carries.
     pub generation: std::sync::atomic::AtomicU64,
 }
@@ -74,6 +78,8 @@ impl StubFlows {
         Arc::new(StubFlows {
             seen: Seen::default(),
             release: tokio::sync::Notify::new(),
+            held: AtomicUsize::new(0),
+            cancelled: AtomicUsize::new(0),
             generation: std::sync::atomic::AtomicU64::new(1),
         })
     }
@@ -90,6 +96,11 @@ impl StubFlows {
         principal.org = OrgId::new(id);
         principal.team = TeamId::new(id);
         principal.snapshot_generation = self.generation.load(Ordering::SeqCst);
+        if token.starts_with("good-admin") {
+            principal
+                .scopes
+                .insert(litellm_domain::authz::KeyScope::AdminRead);
+        }
         McpPrincipal {
             principal: Arc::new(principal),
             ..base
@@ -209,9 +220,14 @@ impl McpFlows for StubFlows {
         _principal: &'a McpPrincipal,
         scope: &'a RouteScope,
         request: ToolCallRequest,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<ToolReply, McpFlowError>> {
         Box::pin(async move {
+            self.seen
+                .metas
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.meta);
             if let Some(resume) = &request.resume
                 && resume.request_state.as_deref() != Some("sealed-by-this-gateway")
             {
@@ -245,6 +261,13 @@ impl McpFlows for StubFlows {
                     ToolReply::Result(
                         json!({"content": [{"type": "text", "text": "released"}], "isError": false}),
                     )
+                }
+                "hold" => {
+                    self.held.fetch_add(1, Ordering::SeqCst);
+                    cancel.cancelled().await;
+                    self.cancelled.fetch_add(1, Ordering::SeqCst);
+                    self.held.fetch_sub(1, Ordering::SeqCst);
+                    ToolReply::Failed(McpCallError::Cancelled)
                 }
                 "fail-unknown" => ToolReply::UnknownTool,
                 _ => ToolReply::UnknownTool,
@@ -516,4 +539,11 @@ pub(super) async fn open_session(rig: &Rig, path: &str, token: &str) -> String {
     .await;
     assert_eq!(initialized.status, StatusCode::ACCEPTED);
     sid
+}
+
+/// What `tools/call` handed the use case of the request meta, and the reply body.
+pub(super) struct StubFlowsMeta {
+    pub debug: bool,
+    pub traced: bool,
+    pub body: Vec<Value>,
 }

@@ -588,3 +588,147 @@ async fn resume_with_an_invalid_continuation_is_32602_and_never_reaches_the_pipe
         good.messages
     );
 }
+
+#[tokio::test]
+async fn cancel_propagates_and_releases_permit() {
+    let rig = rig();
+    let sid = open_session(&rig, "/mcp", "good-a").await;
+    let headers = [
+        ("mcp-session-id", sid.as_str()),
+        ("mcp-protocol-version", "2025-06-18"),
+    ];
+    let hold = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &headers,
+            Some(&rpc_body(9, "tools/call", json!({"name": "hold"}))),
+        ),
+    );
+    let cancel = async {
+        let started = std::time::Instant::now();
+        while rig.flows.held.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "the call never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let notice = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 9, "reason": "user"},
+        });
+        let reply = send(
+            &rig,
+            request("POST", "/mcp", Some("good-a"), &headers, Some(&notice)),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED);
+        let started = std::time::Instant::now();
+        while rig
+            .flows
+            .cancelled
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "the cancel never reached the call"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let (_answered, ()) = tokio::join!(
+        async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), hold)
+                .await
+                .ok()
+        },
+        cancel
+    );
+    // The call ended by cancellation and the slot it held is free again.
+    assert_eq!(
+        rig.flows
+            .cancelled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(rig.flows.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+async fn call_with_debug_header(token: &str, debug: Option<&str>) -> super::StubFlowsMeta {
+    let rig = rig();
+    let sid = open_session(&rig, "/mcp", token).await;
+    let mut headers = vec![
+        ("mcp-session-id", sid.as_str()),
+        ("mcp-protocol-version", "2025-06-18"),
+    ];
+    if let Some(value) = debug {
+        headers.push(("x-litellm-mcp-debug", value));
+    }
+    let reply = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some(token),
+            &headers,
+            Some(&rpc_body(
+                3,
+                "tools/call",
+                json!({
+                    "name": "echo",
+                    "arguments": {"text": "hi"},
+                    "_meta": {"traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"},
+                }),
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.result()["content"][0]["text"], "hi");
+    let meta = rig
+        .flows
+        .seen
+        .metas
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .last()
+        .copied()
+        .flatten();
+    super::StubFlowsMeta {
+        debug: meta.is_some_and(|m| m.debug),
+        traced: meta.is_some_and(|m| m.trace.is_some()),
+        body: reply.messages,
+    }
+}
+
+#[tokio::test]
+async fn debug_header_is_honoured_only_with_admin_read() {
+    let admin = call_with_debug_header("good-admin-1", Some("true")).await;
+    assert!(admin.debug);
+    // The client's trace context reaches the pipeline either way.
+    assert!(admin.traced);
+    let plain = call_with_debug_header("good-a", Some("true")).await;
+    assert!(!plain.debug);
+    assert!(plain.traced);
+    let unasked = call_with_debug_header("good-admin-2", None).await;
+    assert!(!unasked.debug);
+    let off = call_with_debug_header("good-admin-3", Some("false")).await;
+    assert!(!off.debug);
+}
+
+#[tokio::test]
+async fn debug_header_without_permission_is_ignored_not_an_error_leak() {
+    let without = call_with_debug_header("good-a", Some("true")).await;
+    let without_header = call_with_debug_header("good-b", None).await;
+    // Same answer with and without the header: nothing says the header was seen.
+    assert_eq!(
+        without.body.iter().find_map(|m| m.get("result")),
+        without_header.body.iter().find_map(|m| m.get("result"))
+    );
+    assert!(!without.debug && !without_header.debug);
+}

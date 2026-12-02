@@ -17,12 +17,12 @@ use litellm_domain::billing::UsageOrigin;
 use litellm_domain::ids::{McpServerId, ModelGroupId, RequestId};
 use litellm_domain::mcp::permission::TriState;
 use litellm_domain::mcp::pin::ToolDef;
-use litellm_domain::mcp::session::RouteScope;
+use litellm_domain::mcp::session::{RouteScope, SessionId};
 use litellm_ports::config::ServerFeatures;
 use litellm_ports::secrets::SubkeyPurpose;
 use litellm_ports::secrets::SubkeySource;
-use serde_json::{Map, Value, json};
 use rust_decimal::prelude::ToPrimitive;
+use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -681,11 +681,8 @@ pub trait DownstreamPeer: Send + Sync {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, PeerError>>;
 
-    fn notify<'a>(
-        &'a self,
-        method: &'a str,
-        params: Value,
-    ) -> BoxFuture<'a, Result<(), PeerError>>;
+    fn notify<'a>(&'a self, method: &'a str, params: Value)
+    -> BoxFuture<'a, Result<(), PeerError>>;
 }
 
 pub const SAMPLING_METHOD: &str = "sampling/createMessage";
@@ -728,9 +725,9 @@ impl SamplingError {
             SamplingError::MethodNotFound => RPC_METHOD_NOT_FOUND,
             SamplingError::NoAuthenticatedCaller => RPC_UNAUTHENTICATED,
             SamplingError::InvalidParams(_) => RPC_INVALID_PARAMS,
-            SamplingError::NoModel
-            | SamplingError::Refused(_)
-            | SamplingError::Timeout => RPC_REFUSED,
+            SamplingError::NoModel | SamplingError::Refused(_) | SamplingError::Timeout => {
+                RPC_REFUSED
+            }
             SamplingError::Model | SamplingError::UnreadableReply => RPC_INTERNAL,
             SamplingError::Cancelled => RPC_CANCELLED,
             SamplingError::Client { code, .. } => *code,
@@ -1044,7 +1041,8 @@ fn user_messages(content: &Value) -> Result<Vec<Value>, SamplingError> {
                     block.get("data").and_then(Value::as_str),
                     block.get("mimeType").and_then(Value::as_str),
                 );
-                let (Some(data), Some(format)) = (data, mime.and_then(|m| m.strip_prefix("audio/")))
+                let (Some(data), Some(format)) =
+                    (data, mime.and_then(|m| m.strip_prefix("audio/")))
                 else {
                     return Err(SamplingError::InvalidParams("audio"));
                 };
@@ -1114,7 +1112,11 @@ fn assistant_message(content: &Value) -> Result<Value, SamplingError> {
     message.insert("role".to_owned(), json!("assistant"));
     message.insert(
         "content".to_owned(),
-        if text.is_empty() { Value::Null } else { json!(text) },
+        if text.is_empty() {
+            Value::Null
+        } else {
+            json!(text)
+        },
     );
     if !calls.is_empty() {
         message.insert("tool_calls".to_owned(), Value::Array(calls));
@@ -1128,7 +1130,7 @@ fn chat_tools(tools: &Value) -> Result<Value, SamplingError> {
         .ok_or(SamplingError::InvalidParams("tools"))?;
     tools
         .iter()
-        .map(|tool| {
+        .map(|tool| -> Result<Value, SamplingError> {
             let name = tool
                 .get("name")
                 .and_then(Value::as_str)
@@ -1241,8 +1243,12 @@ pub fn chat_to_sampling(response: &Value) -> Result<Value, SamplingError> {
         let (Some(id), Some(name), Some(arguments)) = (id, name, arguments) else {
             return Err(SamplingError::UnreadableReply);
         };
-        let input: Value = serde_json::from_str(if arguments.is_empty() { "{}" } else { arguments })
-            .map_err(|_| SamplingError::UnreadableReply)?;
+        let input: Value = serde_json::from_str(if arguments.is_empty() {
+            "{}"
+        } else {
+            arguments
+        })
+        .map_err(|_| SamplingError::UnreadableReply)?;
         if !input.is_object() {
             return Err(SamplingError::UnreadableReply);
         }
@@ -1291,7 +1297,11 @@ impl<M: SamplingModels, C: SamplingChat> SamplingService<M, C> {
     /// `sampling/createMessage` from an upstream server. A server that may not sample is relayed
     /// to the downstream client when the client declared the capability, and refused with
     /// `-32601` otherwise; the gateway never spends the caller's budget for it.
-    pub async fn handle(&self, call: SamplingCall<'_>, params: Value) -> Result<Value, SamplingError> {
+    pub async fn handle(
+        &self,
+        call: SamplingCall<'_>,
+        params: Value,
+    ) -> Result<Value, SamplingError> {
         if !call.features.allow_sampling {
             let peer = call
                 .peer
@@ -1302,9 +1312,7 @@ impl<M: SamplingModels, C: SamplingChat> SamplingService<M, C> {
                 .await
                 .map_err(peer_failure);
         }
-        let principal = call
-            .principal
-            .ok_or(SamplingError::NoAuthenticatedCaller)?;
+        let principal = call.principal.ok_or(SamplingError::NoAuthenticatedCaller)?;
         let candidates = self.models.candidates(principal).await?;
         let default = match call.features.sampling_default_model_group {
             Some(group) => self.models.group_name(principal, group).await,
@@ -1470,6 +1478,459 @@ impl ProgressMap {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(token);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Subscriptions, `list_changed` and logging (design §8.10.10). One downstream session is a
+// `SessionSubscriber`; what it may see is always asked again (`current`) before anything is sent,
+// so a client never learns of a server it can no longer reach.
+// ---------------------------------------------------------------------------------------------
+
+pub const RESOURCE_UPDATED: &str = "notifications/resources/updated";
+pub const MESSAGE_NOTIFICATION: &str = "notifications/message";
+pub const LOG_LEVELS: [&str; 8] = [
+    "debug",
+    "info",
+    "notice",
+    "warning",
+    "error",
+    "critical",
+    "alert",
+    "emergency",
+];
+
+/// One downstream session as the subscription manager sees it.
+pub trait SessionSubscriber: Send + Sync {
+    /// The caller of the session as authorization resolves it now, `None` when the session or its
+    /// authorization is gone.
+    fn current<'a>(&'a self) -> BoxFuture<'a, Option<McpPrincipal>>;
+
+    fn notify<'a>(&'a self, method: &'a str, params: Value)
+    -> BoxFuture<'a, Result<(), PeerError>>;
+}
+
+/// The subscription set, kept on the session record so that it outlives the instance that holds
+/// the stream.
+pub trait SubscriptionStore: Send + Sync {
+    fn add<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        server: McpServerId,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<(), FeatureError>>;
+
+    fn remove<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        server: McpServerId,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<(), FeatureError>>;
+
+    fn list<'a>(
+        &'a self,
+        sid: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<(McpServerId, String)>, FeatureError>>;
+}
+
+/// What a held upstream listen occupies on the server: one concurrency permit, released when the
+/// value is dropped.
+pub type ListenPermit = Box<dyn std::any::Any + Send + Sync>;
+
+/// Admission of an upstream listen: one request against the server's `rpm` and one of its
+/// concurrency permits.
+pub trait ListenAdmission: Send + Sync {
+    fn admit<'a>(
+        &'a self,
+        principal: &'a McpPrincipal,
+        server: McpServerId,
+    ) -> BoxFuture<'a, Result<ListenPermit, AdmissionFailure>>;
+}
+
+/// The upstream side of a listen.
+pub trait UpstreamListen: Send + Sync {
+    fn listen<'a>(
+        &'a self,
+        principal: &'a McpPrincipal,
+        server: McpServerId,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<(), FeatureError>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SubscribeError {
+    /// The caller cannot reach the server, or the session is gone. Both read the same.
+    #[error("the server is not available to the caller")]
+    NotVisible,
+    #[error("the listen was refused")]
+    Refused(AdmissionFailure),
+    #[error("the subscription could not be set up")]
+    Unavailable,
+}
+
+struct Listener {
+    session: Arc<dyn SessionSubscriber>,
+    _permit: ListenPermit,
+}
+
+type ListenerKey = (SessionId, McpServerId);
+
+/// The subscriptions this instance holds the streams of. A session holds one permit per server
+/// however many resources it subscribed to; the set of resources lives in the store.
+pub struct SubscriptionManager<S, A, U> {
+    store: Arc<S>,
+    admission: Arc<A>,
+    upstream: Arc<U>,
+    listeners: std::sync::Mutex<std::collections::HashMap<ListenerKey, Listener>>,
+}
+
+fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn closed_notice() -> Value {
+    json!({ "level": "warning", "logger": "litellm", "data": "a subscription was closed because access changed" })
+}
+
+impl<S: SubscriptionStore, A: ListenAdmission, U: UpstreamListen> SubscriptionManager<S, A, U> {
+    pub fn new(store: Arc<S>, admission: Arc<A>, upstream: Arc<U>) -> SubscriptionManager<S, A, U> {
+        SubscriptionManager {
+            store,
+            admission,
+            upstream,
+            listeners: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn holds(&self, key: &ListenerKey) -> bool {
+        locked(&self.listeners).contains_key(key)
+    }
+
+    /// Takes the permit of a first subscription of `sid` to `server`. A session that already
+    /// holds one takes none.
+    async fn hold(
+        &self,
+        sid: &SessionId,
+        session: &Arc<dyn SessionSubscriber>,
+        principal: &McpPrincipal,
+        server: McpServerId,
+    ) -> Result<(), SubscribeError> {
+        let key = (sid.clone(), server);
+        if self.holds(&key) {
+            return Ok(());
+        }
+        let permit = self
+            .admission
+            .admit(principal, server)
+            .await
+            .map_err(SubscribeError::Refused)?;
+        locked(&self.listeners).insert(
+            key,
+            Listener {
+                session: Arc::clone(session),
+                _permit: permit,
+            },
+        );
+        Ok(())
+    }
+
+    /// `resources/subscribe`.
+    pub async fn subscribe(
+        &self,
+        sid: &SessionId,
+        session: Arc<dyn SessionSubscriber>,
+        server: McpServerId,
+        uri: &str,
+    ) -> Result<(), SubscribeError> {
+        let principal = session
+            .current()
+            .await
+            .filter(|p| p.access.servers.contains(&server))
+            .ok_or(SubscribeError::NotVisible)?;
+        self.hold(sid, &session, &principal, server).await?;
+        let listened = self.upstream.listen(&principal, server, uri).await;
+        let stored = match listened {
+            Ok(()) => self.store.add(sid, server, uri).await,
+            Err(error) => Err(error),
+        };
+        if stored.is_err() {
+            self.release_if_empty(sid, server).await;
+            return Err(SubscribeError::Unavailable);
+        }
+        Ok(())
+    }
+
+    /// `resources/unsubscribe`; the permit goes back with the last resource of the server.
+    pub async fn unsubscribe(
+        &self,
+        sid: &SessionId,
+        server: McpServerId,
+        uri: &str,
+    ) -> Result<(), FeatureError> {
+        self.store.remove(sid, server, uri).await?;
+        self.release_if_empty(sid, server).await;
+        Ok(())
+    }
+
+    async fn release_if_empty(&self, sid: &SessionId, server: McpServerId) {
+        let remaining = self.store.list(sid).await.unwrap_or_default();
+        if !remaining.iter().any(|(held, _)| *held == server) {
+            locked(&self.listeners).remove(&(sid.clone(), server));
+        }
+    }
+
+    /// The upstream announced that `uri` changed. Every session on this instance that subscribed
+    /// is asked who it is now: a caller that lost the server gets its subscription closed and a
+    /// `notifications/message`, never the update.
+    pub async fn resource_updated(&self, server: McpServerId, uri: &str) {
+        let targets: Vec<(SessionId, Arc<dyn SessionSubscriber>)> = locked(&self.listeners)
+            .iter()
+            .filter(|((_, held), _)| *held == server)
+            .map(|((sid, _), listener)| (sid.clone(), Arc::clone(&listener.session)))
+            .collect();
+        for (sid, session) in targets {
+            let subscribed = self
+                .store
+                .list(&sid)
+                .await
+                .is_ok_and(|set| set.iter().any(|(s, u)| *s == server && u == uri));
+            if !subscribed {
+                continue;
+            }
+            let visible = session
+                .current()
+                .await
+                .is_some_and(|p| p.access.servers.contains(&server));
+            if visible {
+                if session
+                    .notify(RESOURCE_UPDATED, json!({ "uri": uri }))
+                    .await
+                    .is_err()
+                {
+                    tracing::debug!(%server, "mcp_subscription_push_failed");
+                }
+            } else {
+                self.close(&sid, server, &session).await;
+            }
+        }
+    }
+
+    async fn close(
+        &self,
+        sid: &SessionId,
+        server: McpServerId,
+        session: &Arc<dyn SessionSubscriber>,
+    ) {
+        for (held, uri) in self.store.list(sid).await.unwrap_or_default() {
+            if held == server && self.store.remove(sid, held, &uri).await.is_err() {
+                tracing::warn!(%server, "mcp_subscription_not_removed");
+            }
+        }
+        locked(&self.listeners).remove(&(sid.clone(), server));
+        if session
+            .notify(MESSAGE_NOTIFICATION, closed_notice())
+            .await
+            .is_err()
+        {
+            tracing::debug!(%server, "mcp_subscription_close_notice_failed");
+        }
+    }
+
+    /// Access was revoked for the session: every subscription of it closes.
+    pub async fn revoke(&self, sid: &SessionId) {
+        let held: Vec<(McpServerId, Arc<dyn SessionSubscriber>)> = locked(&self.listeners)
+            .iter()
+            .filter(|((held_sid, _), _)| held_sid == sid)
+            .map(|((_, server), listener)| (*server, Arc::clone(&listener.session)))
+            .collect();
+        for (server, session) in held {
+            self.close(sid, server, &session).await;
+        }
+    }
+
+    /// The stream of `sid` moved to another instance: this one gives up its permits and listens.
+    /// The subscription set stays in the store for the new holder.
+    pub fn stream_moved(&self, sid: &SessionId) {
+        locked(&self.listeners).retain(|(held, _), _| held != sid);
+    }
+
+    /// This instance now holds the stream of `sid`: it listens upstream again for every stored
+    /// subscription the caller can still reach and takes one permit per server.
+    pub async fn adopt(&self, sid: &SessionId, session: Arc<dyn SessionSubscriber>) {
+        let stored = self.store.list(sid).await.unwrap_or_default();
+        let Some(principal) = session.current().await else {
+            return;
+        };
+        let mut closed = BTreeSet::new();
+        for (server, uri) in stored {
+            if closed.contains(&server) {
+                continue;
+            }
+            if !principal.access.servers.contains(&server) {
+                self.close(sid, server, &session).await;
+                closed.insert(server);
+                continue;
+            }
+            if self.hold(sid, &session, &principal, server).await.is_err() {
+                tracing::warn!(%server, "mcp_subscription_not_readmitted");
+                continue;
+            }
+            if self
+                .upstream
+                .listen(&principal, server, &uri)
+                .await
+                .is_err()
+            {
+                tracing::warn!(%server, "mcp_subscription_not_relistened");
+            }
+        }
+    }
+
+    /// Permits this instance holds, for diagnostics and tests.
+    pub fn held_permits(&self) -> usize {
+        locked(&self.listeners).len()
+    }
+}
+
+/// What a catalog does when an upstream announces `list_changed`.
+pub trait ListChangedSink: Send + Sync {
+    fn list_changed(&self, server: McpServerId);
+}
+
+impl<K, C, H, R> ListChangedSink for super::catalog::CatalogService<K, C, H, R>
+where
+    K: SubkeySource + 'static,
+    C: super::catalog::CatalogCredentials + 'static,
+    H: super::McpCallHooks + 'static,
+    R: litellm_ports::mcp::McpCatalogRepo + 'static,
+{
+    fn list_changed(&self, server: McpServerId) {
+        super::catalog::CatalogService::list_changed(self, server);
+    }
+}
+
+/// Forwards `list_changed` of an upstream to the sessions of this instance that may still see the
+/// server, after the catalog dropped what it cached of it.
+pub struct ListChangedRouter<K> {
+    catalog: Arc<K>,
+    sessions: std::sync::Mutex<std::collections::HashMap<SessionId, Arc<dyn SessionSubscriber>>>,
+}
+
+impl<K: ListChangedSink> ListChangedRouter<K> {
+    pub fn new(catalog: Arc<K>) -> ListChangedRouter<K> {
+        ListChangedRouter {
+            catalog,
+            sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub fn register(&self, sid: SessionId, session: Arc<dyn SessionSubscriber>) {
+        locked(&self.sessions).insert(sid, session);
+    }
+
+    pub fn unregister(&self, sid: &SessionId) {
+        locked(&self.sessions).remove(sid);
+    }
+
+    /// `method` is `notifications/tools/list_changed` (or its prompts and resources peers). A
+    /// session whose caller can no longer reach `server` is told nothing, so the notice cannot
+    /// reveal that a server it may not see exists.
+    pub async fn list_changed(&self, server: McpServerId, method: &str) {
+        self.catalog.list_changed(server);
+        let sessions: Vec<Arc<dyn SessionSubscriber>> =
+            locked(&self.sessions).values().cloned().collect();
+        for session in sessions {
+            let visible = session
+                .current()
+                .await
+                .is_some_and(|p| p.access.servers.contains(&server));
+            if visible && session.notify(method, json!({})).await.is_err() {
+                tracing::debug!(%server, "mcp_list_changed_not_delivered");
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoggingError {
+    #[error("the log level is not one of the RFC 5424 levels")]
+    InvalidLevel,
+}
+
+/// The upstream side of `logging/setLevel`.
+pub trait UpstreamLogging: Send + Sync {
+    fn set_level<'a>(
+        &'a self,
+        principal: &'a McpPrincipal,
+        server: McpServerId,
+        level: &'a str,
+    ) -> BoxFuture<'a, Result<(), FeatureError>>;
+}
+
+/// `logging/setLevel` of an aggregate session goes to every upstream the caller can reach, and
+/// log notifications of an upstream go to the sessions that may see it. What an upstream logged
+/// is data for the client: the gateway's own log carries the server and the level, never the text.
+pub struct LoggingRelay<L> {
+    upstream: Arc<L>,
+}
+
+impl<L: UpstreamLogging> LoggingRelay<L> {
+    pub fn new(upstream: Arc<L>) -> LoggingRelay<L> {
+        LoggingRelay { upstream }
+    }
+
+    /// Sets `level` at each of `servers` the caller can reach, and returns the servers that took
+    /// it. A server that fails does not stop the others.
+    pub async fn set_level(
+        &self,
+        principal: &McpPrincipal,
+        servers: &[McpServerId],
+        level: &str,
+    ) -> Result<Vec<McpServerId>, LoggingError> {
+        if !LOG_LEVELS.contains(&level) {
+            return Err(LoggingError::InvalidLevel);
+        }
+        let mut set = Vec::new();
+        for server in servers
+            .iter()
+            .filter(|server| principal.access.servers.contains(server))
+        {
+            match self.upstream.set_level(principal, *server, level).await {
+                Ok(()) => set.push(*server),
+                Err(_) => tracing::warn!(%server, level, "mcp_upstream_log_level_not_set"),
+            }
+        }
+        Ok(set)
+    }
+
+    /// A `notifications/message` of an upstream, for the sessions that may see `server`.
+    pub async fn forward(
+        &self,
+        server: McpServerId,
+        params: &Value,
+        sessions: &[Arc<dyn SessionSubscriber>],
+    ) {
+        let level = params
+            .get("level")
+            .and_then(Value::as_str)
+            .unwrap_or("info");
+        tracing::debug!(%server, level, "mcp_upstream_log_forwarded");
+        for session in sessions {
+            let visible = session
+                .current()
+                .await
+                .is_some_and(|p| p.access.servers.contains(&server));
+            if visible
+                && session
+                    .notify(MESSAGE_NOTIFICATION, params.clone())
+                    .await
+                    .is_err()
+            {
+                tracing::debug!(%server, "mcp_upstream_log_not_delivered");
+            }
         }
     }
 }

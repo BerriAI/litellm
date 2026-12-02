@@ -2484,6 +2484,8 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 | list_changed | 上游通知触发目录缓存驱逐并转发给下游（经过授权过滤后仍可见的才转发） |
 | 日志（`logging/setLevel`） | 网关接受并对聚合会话转发给全部上游；上游日志通知中的内容不进入网关日志正文 |
 
+**实现期回写（mcp-features，E-MF-1 至 4）**：sampling、elicitation、roots、progress 的应用层在 `app::mcp::features`（`SamplingService`、`ElicitationRelay`、`RootsRelay`、`ProgressMap`，下游客户端经 `DownstreamPeer`，推理经 `SamplingChat`，由 `SubCallRunner::chat_completion` 实现并以触发的工具调用为父请求）。sampling 的模型解析不回退到“第一个可用模型”，未定价的模型不会被权重选中（它会在准入处被拒）。`allow_sampling`、`allow_elicitation`、`sampling_default_model_group_id`、`retry_read_only` 经快照行 `ServerFeatures` 读取。上游到网关的请求入口（rmcp `ClientHandler`）尚未接线：池化连接被不同调用方的调用共用，无法归属上游主动发起的请求，需要对开启这两项的 server 使用按调用的连接。订阅、`list_changed`、日志中继在同一文件，订阅集合的存储、监听准入与上游监听为端口，生产实现与 `GatewayHandler` 方法接线待办。`FrozenMcpHooks::cost_override` 新增（默认无），结算时钳制到预占额度并以 WARN 记录差额。
+
 #### 8.10.11 工具发现辅助：语义过滤、工具搜索、proxy 模式
 
 - **语义工具过滤**（推理请求 `pre_call` 插件，旧 `P/hooks/mcp_semantic_filter/`）：请求 `tools` 中的 MCP 工具数超过阈值时，以最后一条用户消息为查询，按 embedding 余弦相似度保留 top-K（默认 10，阈值 0.3）。embedding 模型组由设置指定，embedding 调用是推理请求的附属 operation（§8.18.8，`role = Attached(ToolFilterEmbedding)`）。工具向量按 `(tool 描述 hash, embedding 模型)` 存于 `EmbeddingIndex`（infra 实现：Redis 向量或进程内，配置选择），目录变化时增量更新。设置为全局 + 组织覆盖：`enabled`、`embedding_model_group`、`top_k`、`similarity_threshold`、`min_tools`；组织覆盖只能收窄（`enabled` 只能由真变假，`top_k` 更小，`similarity_threshold` 与 `min_tools` 更大，`embedding_model_group` 不可覆盖），读取时按当前平台设置夹紧，存储内容读不懂时失败关闭；请求头 `x-litellm-semantic-filter: off` 可在允许时关闭。embedding 上下文超限时退回不过滤并告警（旧 `SemanticToolFilterContextWindowError`）。

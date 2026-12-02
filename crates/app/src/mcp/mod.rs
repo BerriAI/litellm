@@ -147,6 +147,17 @@ pub trait FrozenMcpHooks: Send + Sync {
         call: &'a HookCall<'a>,
         result: &'a serde_json::Value,
     ) -> BoxFuture<'a, PostVerdict>;
+
+    /// A cost the guardrail (a plugin) puts on a call that ran, in place of the tool's price.
+    /// It only counts up to what was reserved: the pipeline settles any excess at the reservation
+    /// and records the difference, so a plugin never pushes a hard budget over its limit.
+    fn cost_override<'a>(
+        &'a self,
+        _call: &'a HookCall<'a>,
+        _result: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Option<litellm_domain::money::Money>> {
+        Box::pin(async { None })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

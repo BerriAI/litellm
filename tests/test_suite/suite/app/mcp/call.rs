@@ -40,6 +40,7 @@ use litellm_ports::mcp::{
     ToolPage, ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
 };
 use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
+use litellm_ports::telemetry::McpMetrics;
 use litellm_test_suite::spans::SpanCapture;
 use litellm_util::secret::SecretValue;
 use rand::RngCore;
@@ -96,6 +97,7 @@ struct Upstream {
     connects: AtomicUsize,
     calls: Mutex<Vec<(String, Option<Value>)>>,
     connect_error: Mutex<Option<ConnectError>>,
+    connect_failures: Mutex<u32>,
     reply: Mutex<Reply>,
     delay: Mutex<Duration>,
     connect_delay: Mutex<Duration>,
@@ -109,6 +111,7 @@ impl Upstream {
             connects: AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
             connect_error: Mutex::new(None),
+            connect_failures: Mutex::new(0),
             reply: Mutex::new(Reply::Result(
                 json!({"content": [{"type": "text", "text": "pong"}]}),
             )),
@@ -159,6 +162,13 @@ impl UpstreamConnector for FakeConnector {
             );
             let connect_delay = *self.0.connect_delay.lock().unwrap();
             tokio::time::sleep(connect_delay).await;
+            {
+                let mut left = self.0.connect_failures.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    return Err(ConnectError::Unavailable);
+                }
+            }
             if let Some(error) = self.0.connect_error.lock().unwrap().clone() {
                 return Err(error);
             }
@@ -332,6 +342,7 @@ struct HookState {
     during: Mutex<Option<(Duration, HookRefusal)>>,
     post: Mutex<Option<PostVerdict>>,
     freezes: AtomicUsize,
+    cost_override: Mutex<Option<litellm_domain::money::Money>>,
 }
 
 #[derive(Clone, Default)]
@@ -397,6 +408,14 @@ impl FrozenMcpHooks for Frozen {
                 .unwrap_or(PostVerdict::Pass)
         })
     }
+
+    fn cost_override<'a>(
+        &'a self,
+        _call: &'a HookCall<'a>,
+        _result: &'a Value,
+    ) -> BoxFuture<'a, Option<litellm_domain::money::Money>> {
+        Box::pin(async { *self.0.cost_override.lock().unwrap() })
+    }
 }
 
 impl McpCallHooks for Hooks {
@@ -438,6 +457,7 @@ struct ServerSetup {
     echo_price: Option<&'static str>,
     timeout_ms: i32,
     forward_headers: &'static [&'static str],
+    retry_read_only: bool,
 }
 
 impl Default for ServerSetup {
@@ -448,6 +468,7 @@ impl Default for ServerSetup {
             echo_price: None,
             timeout_ms: 30_000,
             forward_headers: &[],
+            retry_read_only: false,
         }
     }
 }
@@ -466,6 +487,7 @@ struct Rig {
     creds: FakeCreds,
     catalog: Arc<CatalogService<Keys, FakeCreds, Hooks, McpRepo>>,
     pipeline: Pipeline,
+    metrics: Arc<RecordingMetrics>,
     principal: McpPrincipal,
 }
 
@@ -486,7 +508,8 @@ impl Rig {
         let mut stack = e2e::Stack::open(case, setup).await;
         sqlx::query!(
             "UPDATE mcp_servers SET auth = $2::text::jsonb, allowed_params = $3::text::jsonb,
-                    timeout_ms = $4, forward_headers = $5::text[], version = version + 1
+                    timeout_ms = $4, forward_headers = $5::text[], retry_read_only = $6,
+                    version = version + 1
               WHERE id = $1",
             to_uuid(stack.server.ulid()),
             server.auth,
@@ -496,7 +519,8 @@ impl Rig {
                 .forward_headers
                 .iter()
                 .map(|name| (*name).to_owned())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            server.retry_read_only
         )
         .execute(&stack.fx.h.pool)
         .await
@@ -551,7 +575,9 @@ impl Rig {
             headers: HeaderMap::new(),
         };
         let admission = Arc::new(stack.service_with(stack.cfg));
-        let pipeline = Self::pipeline(&stack, &up, &catalog, admission);
+        let metrics = Arc::new(RecordingMetrics::default());
+        let pipeline = Self::pipeline(&stack, &up, &catalog, admission)
+            .with_metrics(Arc::clone(&metrics) as Arc<dyn McpMetrics>);
         Rig {
             stack,
             up,
@@ -559,6 +585,7 @@ impl Rig {
             creds,
             catalog,
             pipeline,
+            metrics,
             principal,
         }
     }
@@ -1322,6 +1349,314 @@ async fn every_tool_call_runs_inside_an_mcp_request_span() {
         rig.close().await;
     })
     .await;
+}
+
+#[derive(Default)]
+struct RecordingMetrics {
+    calls: Mutex<Vec<(String, String)>>,
+    latencies: Mutex<Vec<String>>,
+}
+
+impl McpMetrics for RecordingMetrics {
+    fn tool_call(&self, server: &str, outcome: &'static str) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((server.to_owned(), outcome.to_owned()));
+    }
+
+    fn upstream_latency(&self, server: &str, _took: Duration) {
+        self.latencies.lock().unwrap().push(server.to_owned());
+    }
+
+    fn session_opened(&self) {}
+
+    fn session_closed(&self) {}
+
+    fn stream_handoff(&self) {}
+
+    fn replay_gap(&self) {}
+
+    fn oauth_refresh(&self, _result: &'static str) {}
+
+    fn sandbox_instances(&self, _state: &'static str, _count: u64) {}
+}
+
+fn trace_of(traceparent: &str) -> litellm_domain::usage::event::TraceRef {
+    litellm_domain::usage::event::TraceRef::from_traceparent(traceparent).unwrap()
+}
+
+const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+/// Connects made by one call of `tool` after the listing warmed the catalog, with `failures`
+/// connect attempts failing first.
+async fn connects_of_call(
+    case: &str,
+    retry_read_only: bool,
+    tool: &str,
+    failures: u32,
+) -> (usize, ToolCallOutcome, usize) {
+    let server = ServerSetup {
+        retry_read_only,
+        ..ServerSetup::default()
+    };
+    let rig = Rig::open(case, e2e::Setup::default(), server).await;
+    rig.catalog
+        .list_tools(&rig.principal, &RouteScope::Aggregate, None)
+        .await
+        .unwrap();
+    let warm = rig.up.connects();
+    *rig.up.connect_failures.lock().unwrap() = failures;
+    let outcome = rig.call_tool(tool, json!({"text": "a"})).await.unwrap();
+    let connects = rig.up.connects() - warm;
+    let calls = rig.up.calls().len();
+    rig.close().await;
+    (connects, outcome, calls)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn read_only_tool_retries_once_on_connect_failure_only_when_enabled() {
+    bounded(async {
+        // Enabled, declared read only, one failed connect: a second connect serves the call.
+        let (connects, outcome, calls) = connects_of_call("mcp_retry_on", true, "peek", 1).await;
+        assert_eq!((connects, outcome.is_error, calls), (2, false, 1));
+        // The same call without the setting is not retried.
+        let (connects, outcome, calls) = connects_of_call("mcp_retry_off", false, "peek", 1).await;
+        assert_eq!((connects, outcome.is_error, calls), (1, true, 0));
+        // A tool the upstream did not declare read only is never retried.
+        let (connects, outcome, calls) = connects_of_call("mcp_retry_echo", true, "echo", 1).await;
+        assert_eq!((connects, outcome.is_error, calls), (1, true, 0));
+        // One retry, not a loop.
+        let (connects, outcome, calls) = connects_of_call("mcp_retry_twice", true, "peek", 2).await;
+        assert_eq!((connects, outcome.is_error, calls), (2, true, 0));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn read_only_retry_never_repeats_a_call_that_reached_the_upstream() {
+    bounded(async {
+        let server = ServerSetup {
+            retry_read_only: true,
+            ..ServerSetup::default()
+        };
+        let rig = Rig::open("mcp_retry_after_send", e2e::Setup::default(), server).await;
+        rig.catalog
+            .list_tools(&rig.principal, &RouteScope::Aggregate, None)
+            .await
+            .unwrap();
+        let warm = rig.up.connects();
+        rig.up.reply(Reply::Fail(UpstreamError::Unavailable));
+        let outcome = rig.call_tool("peek", json!({"text": "a"})).await.unwrap();
+        assert!(outcome.is_error);
+        assert_eq!((rig.up.connects() - warm, rig.up.calls().len()), (1, 1));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn meta_trace_context_becomes_parent_span() {
+    bounded(async {
+        let rig = Rig::open("mcp_call_meta_trace", e2e::Setup::default(), priced()).await;
+        let spans = SpanCapture::install();
+        let mut request = Rig::request("echo", json!({"text": "a"}));
+        request.meta = Some(litellm_app::mcp::call::RequestMeta {
+            trace: Some(trace_of(TRACEPARENT)),
+            debug: false,
+        });
+        rig.pipeline
+            .call(
+                &rig.principal,
+                &RouteScope::Aggregate,
+                request,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        rig.call(json!({"text": "b"})).await.unwrap();
+        let requests = spans.closed("mcp.request");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].get("traceparent").map(String::as_str),
+            Some(TRACEPARENT)
+        );
+        assert_eq!(requests[1].get("traceparent"), None);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn spans_carry_server_id_tool_name_transport_outcome_and_no_arguments() {
+    bounded(async {
+        let rig = Rig::open("mcp_call_span_fields", e2e::Setup::default(), priced()).await;
+        let spans = SpanCapture::install();
+        rig.call(json!({"text": ARGS_NEEDLE})).await.unwrap();
+        let calls = spans.closed("mcp.server_call");
+        assert_eq!(calls.len(), 1);
+        let fields = &calls[0];
+        assert_eq!(
+            fields.get("server").map(String::as_str),
+            Some(rig.stack.server.to_string().as_str())
+        );
+        assert_eq!(fields.get("tool").map(String::as_str), Some("echo"));
+        assert!(fields.contains_key("transport"));
+        assert_eq!(fields.get("outcome").map(String::as_str), Some("ok"));
+        assert!(!format!("{fields:?}").contains(ARGS_NEEDLE));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn tool_calls_and_upstream_latency_are_counted_by_server_and_outcome() {
+    bounded(async {
+        let rig = Rig::open("mcp_call_metrics", e2e::Setup::default(), priced()).await;
+        rig.call(json!({"text": "a"})).await.unwrap();
+        rig.hooks.pre(PreVerdict::Reject(HookRefusal {
+            reason: "no".to_owned(),
+        }));
+        rig.call(json!({"text": "a"})).await.unwrap();
+        let name = "e2e_tools".to_owned();
+        let calls = rig.metrics.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                (name.clone(), "ok".to_owned()),
+                (name.clone(), "refused".to_owned())
+            ]
+        );
+        assert_eq!(rig.metrics.latencies.lock().unwrap().len(), 2);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[test]
+fn metric_labels_collapse_org_private_servers() {
+    use litellm_domain::ids::OrgId;
+    use litellm_domain::mcp::auth::UpstreamAuth;
+    use litellm_domain::mcp::server::{
+        ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, UpstreamTransport, Visibility,
+    };
+    let def = |owner_org| McpServerDef {
+        owner_org,
+        name: "tenant_secret_name".to_owned(),
+        alias: None,
+        short_prefix: None,
+        transport: UpstreamTransport::Http,
+        url: Some(url::Url::parse("https://mcp.example.test/mcp").unwrap()),
+        protocol: ProtocolPin::Auto,
+        stdio_spec: None,
+        openapi_spec: None,
+        auth: UpstreamAuth::None,
+        static_headers: BTreeMap::new(),
+        forward_headers: Vec::new(),
+        visibility: Visibility::Granted,
+        network_exposure: NetworkExposure::Public,
+        approval_status: ApprovalStatus::Active,
+    };
+    let private = def(Some(OrgId::new(ulid::Ulid::new())));
+    assert_eq!(
+        litellm_app::mcp::call::metric_server_label(&private),
+        "org_private"
+    );
+    let global = def(None);
+    assert_eq!(
+        litellm_app::mcp::call::metric_server_label(&global),
+        "tenant_secret_name"
+    );
+    // However many private servers exist, they add one label value, so the series count is bounded
+    // by the configured global servers plus one.
+    let labels: std::collections::BTreeSet<String> = (0..50)
+        .map(|n| McpServerDef {
+            name: format!("private_{n}"),
+            ..def(Some(OrgId::new(ulid::Ulid::new())))
+        })
+        .map(|server| litellm_app::mcp::call::metric_server_label(&server).to_owned())
+        .collect();
+    assert_eq!(labels.len(), 1);
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn cost_override_above_reservation_settles_at_reservation_and_alerts_difference() {
+    bounded(async {
+        let rig = Rig::open("mcp_call_cost_override", e2e::Setup::default(), priced()).await;
+        let (logs, guard) = capture_logs();
+        *rig.hooks.0.cost_override.lock().unwrap() = Some(money("9"));
+        let outcome = rig.call(json!({"text": "a"})).await.unwrap();
+        let logged = logs.text();
+        drop(guard);
+        assert_eq!(outcome.usage.cost, money("0.25"));
+        assert_eq!(rig.spend().await, vec![basis("authoritative", "0.25")]);
+        assert!(logged.contains("mcp_cost_override_clamped_to_reservation"));
+        assert!(logged.contains("8.75"));
+        // Within the reservation the override counts; below zero it does not.
+        *rig.hooks.0.cost_override.lock().unwrap() = Some(money("0.10"));
+        let outcome = rig.call(json!({"text": "a"})).await.unwrap();
+        assert_eq!(outcome.usage.cost, money("0.10"));
+        *rig.hooks.0.cost_override.lock().unwrap() = Some(money("-5"));
+        let outcome = rig.call(json!({"text": "a"})).await.unwrap();
+        assert_eq!(outcome.usage.cost, money("0"));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn debug_diagnostics_are_redacted_and_only_present_when_asked() {
+    bounded(async {
+        let rig = Rig::open("mcp_call_debug", e2e::Setup::default(), priced()).await;
+        rig.up.reply(Reply::Fail(UpstreamError::Rpc {
+            code: -32000,
+            message: format!("boom {SECRET_NEEDLE} https://user:hunter2@host.test/x"),
+            data: None,
+        }));
+        let mut request = Rig::request("echo", json!({"text": "a"}));
+        request.meta = Some(litellm_app::mcp::call::RequestMeta {
+            trace: None,
+            debug: true,
+        });
+        let outcome = rig
+            .pipeline
+            .call(
+                &rig.principal,
+                &RouteScope::Aggregate,
+                request,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let diagnostics = outcome.diagnostics.expect("diagnostics were asked for");
+        let text = diagnostics.to_string();
+        assert!(text.contains("upstream_error"));
+        assert!(text.contains("\"credential_source\":\"none\""));
+        assert!(!text.contains(SECRET_NEEDLE), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        let plain = rig.call(json!({"text": "a"})).await.unwrap();
+        assert_eq!(plain.diagnostics, None);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[test]
+fn diagnostic_redaction_removes_known_secrets_and_url_userinfo() {
+    let secrets = vec!["tok-123".to_owned(), String::new()];
+    let text = "bad tok-123 at https://u:p@h.test/a and http://x@y.test";
+    let redacted = litellm_app::mcp::call::redact_diagnostic(text, &secrets);
+    assert!(!redacted.contains("tok-123"));
+    assert!(!redacted.contains("u:p@"));
+    assert!(!redacted.contains("x@y"));
+    assert!(redacted.contains("https://h.test/a"));
 }
 
 mod tool_policy {
