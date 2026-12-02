@@ -191,12 +191,18 @@ impl Site {
         )
     }
 
-    /// A router over the same services with `realtime` as the realtime edge.
-    pub(super) fn app_with_realtime(&self, realtime: RealtimeEdge) -> Router {
+    /// A router over the same services with `realtime` as the realtime edge, writing the request
+    /// log through `request_log` when there is one.
+    pub(super) fn app_with_realtime(
+        &self,
+        realtime: RealtimeEdge,
+        request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
+    ) -> Router {
         router(
             self.rig.services(),
             Edge {
                 realtime,
+                request_log,
                 ..edge(
                     &self.rig,
                     Arc::clone(&self.gate),
@@ -216,6 +222,29 @@ impl Site {
             Edge {
                 agents: Some(agents),
                 request_log: None,
+                ..edge(
+                    &self.rig,
+                    Arc::clone(&self.gate),
+                    Arc::clone(&self.shared),
+                    DrainState::new(),
+                    None,
+                    Duration::from_secs(1),
+                )
+            },
+        )
+    }
+
+    /// [`Site::app_with_agents`] with `hook` as the request log.
+    pub(super) fn app_with_agents_logged(
+        &self,
+        agents: Arc<dyn AgentChatEntry>,
+        hook: Arc<litellm_app::request_log::RequestLogHook>,
+    ) -> Router {
+        router(
+            self.rig.services(),
+            Edge {
+                agents: Some(agents),
+                request_log: Some(hook),
                 ..edge(
                     &self.rig,
                     Arc::clone(&self.gate),

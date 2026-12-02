@@ -78,6 +78,17 @@ async fn world_with_setup(
     deployment: DeploymentParams,
     tune: impl FnOnce(&mut RealtimeEdge),
 ) -> World {
+    world_logged(case, setup, deployment, tune, None).await
+}
+
+/// A world whose edge writes the request log through `log`, when there is one.
+async fn world_logged(
+    case: &str,
+    setup: Setup,
+    deployment: DeploymentParams,
+    tune: impl FnOnce(&mut RealtimeEdge),
+    log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
+) -> World {
     let mut site = Site::open(case, setup, 100).await;
     let realtime = site
         .rig
@@ -96,7 +107,7 @@ async fn world_with_setup(
     site.rig.publish().await;
     let mut edge = RealtimeEdge::new(Arc::new(PgAuditSink::new(site.rig.pools())));
     tune(&mut edge);
-    let app = site.app_with_realtime(edge);
+    let app = site.app_with_realtime(edge, log);
     let addr = serve(app).await;
     World { site, addr }
 }
@@ -1034,13 +1045,69 @@ async fn websocket_never_echoes_a_presented_key_in_a_response_a_span_or_a_log_li
             }
         }
         let text = traces.text();
-        assert!(!text.is_empty(), "the capture saw nothing, so the check below proves nothing");
+        assert!(
+            !text.is_empty(),
+            "the capture saw nothing, so the check below proves nothing"
+        );
         for secret in [bad, key.as_str()] {
             assert!(
                 !text.contains(secret),
                 "a presented key reached a span field or a log line"
             );
         }
+        w.site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn websocket_session_logs_one_record_on_close() {
+    use super::request_log_mw::{Recorder, hook, records};
+    use litellm_domain::request_log::{Outcome, Surface};
+    bounded(async {
+        let sink = Arc::new(Recorder::default());
+        let w = world_logged(
+            "rt_log_close",
+            Setup::default(),
+            params(false),
+            |_| {},
+            Some(hook(sink.clone(), 20)),
+        )
+        .await;
+        let mut socket = connect(w.addr, "/v1/realtime?model=realtime", Some(w.site.key()))
+            .await
+            .unwrap();
+        socket
+            .send(tungstenite::Message::Text(
+                json!({"type": "input_audio_buffer.commit"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            sink.0.lock().unwrap().is_empty(),
+            "nothing is recorded while the socket is open"
+        );
+        socket
+            .send(tungstenite::Message::Close(None))
+            .await
+            .unwrap();
+        until_close(&mut socket).await;
+        let seen = records(&sink, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            sink.0.lock().unwrap().len(),
+            1,
+            "one record for the session"
+        );
+        let record = &seen[0];
+        assert_eq!(record.surface, Surface::Realtime);
+        assert_eq!(record.outcome, Outcome::Success);
+        assert!(record.key_id.is_some() && record.org_id.is_some() && record.team_id.is_some());
+        assert!(record.ended_at >= record.started_at);
         w.site.close().await;
     })
     .await;

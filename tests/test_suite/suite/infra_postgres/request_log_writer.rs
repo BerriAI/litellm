@@ -585,3 +585,47 @@ async fn a_batch_in_flight_is_written_at_once_when_shutdown_begins() {
     );
     assert_eq!(r.metrics.shutdown.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn a_list_that_runs_past_the_statement_timeout_is_a_timeout_error_and_a_free_table_answers() {
+    use litellm_domain::admin::VisibleScope;
+    use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+    use litellm_infra_postgres::request_log::PgRequestLogQuery;
+    use litellm_ports::request_log::{LogFilter, RequestLogError, RequestLogQuery};
+    use litellm_test_suite::pg::test_pool_sizes;
+    use litellm_util::secret::SecretValue;
+    use sqlx::Executor;
+    let db = TestDb::fresh("rl_query_timeout").unwrap();
+    let pools = PgPools::connect(&PoolsConfig {
+        url: SecretValue::new(db.url()),
+        read_replica_url: None,
+        sizes: test_pool_sizes(),
+        acquire_timeout: Duration::from_secs(5),
+        analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
+        application_name: "litellm-test-query-timeout".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    })
+    .await
+    .unwrap();
+    let query = PgRequestLogQuery::new(&pools, Duration::from_millis(300));
+    let now = jiff::Timestamp::now();
+    let from = now
+        .checked_sub(jiff::SignedDuration::from_hours(1))
+        .unwrap();
+    let (scope, filter) = (VisibleScope::Platform, LogFilter::default());
+    let list = || query.list(&scope, from, now, &filter, None, 10);
+    assert!(
+        list().await.unwrap().is_empty(),
+        "an unlocked table answers within the timeout"
+    );
+    // Another session holds the table: the read waits for the lock and is cut at the timeout.
+    let pool = db.pool().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    tx.execute("LOCK TABLE request_logs IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    assert_eq!(list().await.unwrap_err(), RequestLogError::Timeout);
+    tx.rollback().await.unwrap();
+    pools.close().await.unwrap();
+}

@@ -16,7 +16,7 @@ use litellm_util::redaction::SecretRedactor;
 use serde_json::json;
 use tower::ServiceExt;
 
-use super::inference::{Site, post_json, request};
+use super::inference::{Site, post_json, request, with_headers};
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::rig::chat;
 use crate::support::bounded;
@@ -753,4 +753,126 @@ async fn wait_one(sink: &Bodies) -> (RequestLogRecord, Option<BodyPayload>) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("no record arrived");
+}
+
+const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn session_trace_and_requested_model_are_recorded_for_a_served_call_and_a_refused_one() {
+    bounded(async {
+        let mut site = Site::open("rl_mw_ids", Setup::default(), 100).await;
+        let group = site.stub_group("alpha").await;
+        let sink = Arc::new(Recorder::default());
+        let app = site.app_with_request_log(hook(sink.clone(), 20));
+        let req = with_headers(
+            post_json(CHAT, Some(site.key()), &chat("alpha")),
+            &[
+                ("x-litellm-session-id", "sess-77"),
+                ("traceparent", TRACEPARENT),
+            ],
+        );
+        let resp = app.oneshot(req).await.unwrap();
+        let served = the_only_record(&sink, StatusCode::OK, resp).await;
+        assert_eq!(served.session_id.as_deref(), Some("sess-77"));
+        assert_eq!(
+            served.trace_id.as_deref(),
+            Some("0af7651916cd43dd8448eb211c80319c")
+        );
+        assert_eq!(served.requested_model.as_deref(), Some("alpha"));
+        assert_eq!(served.requested_group_id, Some(group));
+
+        // A call refused for its model still says what it asked for, and no group.
+        let sink = Arc::new(Recorder::default());
+        let app = site.app_with_request_log(hook(sink.clone(), 20));
+        let resp = app
+            .oneshot(post_json(CHAT, Some(site.key()), &chat("no-such-model")))
+            .await
+            .unwrap();
+        let refused = the_only_record(&sink, StatusCode::NOT_FOUND, resp).await;
+        assert_eq!(refused.outcome, Outcome::RejectedInvalid);
+        assert_eq!(refused.requested_model.as_deref(), Some("no-such-model"));
+        assert!(refused.requested_group_id.is_none());
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_malformed_body_a_rate_limited_call_and_a_stream_that_fails_midway_each_leave_one_record()
+{
+    use crate::app::admission::e2e::{policy, rates};
+    bounded(async {
+        // 400: the body is not JSON.
+        let mut site = Site::open("rl_mw_class_400", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        let sink = Arc::new(Recorder::default());
+        let app = site.app_with_request_log(hook(sink.clone(), 20));
+        let mut bad = request("POST", CHAT, Some(site.key()), Body::from("{not json"));
+        bad.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        let resp = app.oneshot(bad).await.unwrap();
+        let record = the_only_record(&sink, StatusCode::BAD_REQUEST, resp).await;
+        assert_eq!(record.outcome, Outcome::RejectedInvalid);
+        assert!(record.org_id.is_some() && record.key_id.is_some());
+        site.close().await;
+
+        // 429: the second call of a team limited to one request per minute.
+        let setup = Setup {
+            team_policy: Some(policy(None, Some(rates(Some(1), None, None)))),
+            ..Setup::default()
+        };
+        let mut site = Site::open("rl_mw_class_429", setup, 100).await;
+        site.stub_group("alpha").await;
+        let sink = Arc::new(Recorder::default());
+        let app = site.app_with_request_log(hook(sink.clone(), 20));
+        let first = app
+            .clone()
+            .oneshot(post_json(CHAT, Some(site.key()), &chat("alpha")))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        to_bytes(first.into_body(), usize::MAX).await.unwrap();
+        let second = app
+            .oneshot(post_json(CHAT, Some(site.key()), &chat("alpha")))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        to_bytes(second.into_body(), usize::MAX).await.unwrap();
+        let seen = records(&sink, 2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(sink.0.lock().unwrap().len(), 2, "one record per request");
+        assert_eq!(
+            seen.iter()
+                .filter(|r| r.outcome == Outcome::RejectedRateLimit)
+                .count(),
+            1
+        );
+        site.close().await;
+
+        // A stream the upstream breaks after its first chunks: status 200, an error code, an
+        // upstream error outcome.
+        let mut site = Site::open("rl_mw_class_stream_fail", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        site.rig.fail_next_stream_midway();
+        let sink = Arc::new(Recorder::default());
+        let app = site.app_with_request_log(hook(sink.clone(), 20));
+        let resp = app
+            .oneshot(post_json(CHAT, Some(site.key()), &streamed("alpha")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let seen = records(&sink, 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(sink.0.lock().unwrap().len(), 1, "one record for the stream");
+        let record = &seen[0];
+        assert_eq!(record.outcome, Outcome::UpstreamError);
+        assert!(record.stream && record.error_code.is_some());
+        site.close().await;
+    })
+    .await;
 }

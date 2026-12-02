@@ -884,10 +884,17 @@ async fn chat_agent<A: ApiAuthentication + 'static>(
         cancel: inbound.cancel,
     };
     let agents = Arc::clone(agents);
-    detached(&http.svc.tasks, async move {
+    let answered = detached(&http.svc.tasks, async move {
         agents.chat(&principal, request).await
     })
-    .await?
+    .await??;
+    if let Some(log) = parts
+        .extensions
+        .get::<Arc<litellm_app::request_log::RequestLogContext>>()
+    {
+        log.set_agent(answered.agent);
+    }
+    Ok(answered)
 }
 
 async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(

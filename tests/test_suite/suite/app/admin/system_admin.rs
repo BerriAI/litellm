@@ -204,6 +204,8 @@ impl SystemProbe for Probe {
                 configured: true,
                 reachable: test.then_some(true),
                 latency_ms: None,
+                error_class: None,
+                basis: "configuration_only",
             }]
         })
     }
@@ -218,6 +220,8 @@ impl SystemProbe for Probe {
                 configured: true,
                 reachable: test.then_some(true),
                 latency_ms: None,
+                error_class: None,
+                basis: "configuration_only",
             }]
         })
     }
@@ -557,4 +561,170 @@ fn drops_inside_the_window_above_the_threshold_raise_the_warning_and_zero_drops_
     let mut late = DropWindow::new(Duration::from_secs(60), 0, at(300), 5_000);
     assert_eq!(late.observe(at(301), 5_000), 0);
     assert_eq!(late.observe(at(302), 5_001), 1);
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn default_partition_data_of_the_request_log_tables_is_visible_to_the_system_warning_input() {
+    bounded(async {
+        let rig = rig("system_default_partitions").await;
+        let root = &rig.fx.h.root;
+        assert!(
+            rig.service.warnings(root).await.unwrap().is_empty(),
+            "empty DEFAULT partitions warn of nothing"
+        );
+        // A day no partition covers lands in the DEFAULT partition of each table.
+        sqlx::query!("INSERT INTO request_rollups (day, requests) VALUES (DATE '2099-01-01', 1)")
+            .execute(&rig.fx.h.pool)
+            .await
+            .unwrap();
+        sqlx::query!("INSERT INTO tool_call_rollups (day, calls) VALUES (DATE '2099-01-01', 1)")
+            .execute(&rig.fx.h.pool)
+            .await
+            .unwrap();
+        let warnings = rig.service.warnings(root).await.unwrap();
+        let mut tables: Vec<&str> = warnings
+            .iter()
+            .filter(|w| w.kind == "default_partition_has_rows")
+            .map(|w| {
+                ["request_rollups", "tool_call_rollups"]
+                    .into_iter()
+                    .find(|table| w.message.contains(&format!("`{table}`")))
+                    .unwrap_or("unexpected")
+            })
+            .collect();
+        tables.sort_unstable();
+        assert_eq!(tables, ["request_rollups", "tool_call_rollups"]);
+    })
+    .await;
+}
+
+mod secret_backend_probe {
+    use std::collections::BTreeMap;
+    use std::str::FromStr;
+    use std::sync::Mutex;
+
+    use litellm_app::admin::system::{SecretBackendTarget, probe_secret_backends};
+    use litellm_domain::secret_ref::SecretRef;
+    use litellm_ports::secrets::{SecretError, SecretProbe};
+
+    /// A backend that answers per reference and records what it was asked.
+    #[derive(Default)]
+    struct FakeBackends {
+        answers: BTreeMap<String, Result<(), SecretError>>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl SecretProbe for FakeBackends {
+        async fn probe(&self, r: &SecretRef) -> Result<(), SecretError> {
+            self.asked.lock().unwrap().push(r.to_string());
+            self.answers
+                .get(&r.to_string())
+                .cloned()
+                .unwrap_or(Err(SecretError::NotFound))
+        }
+    }
+
+    const WORKING: &str = "secret://vault/kv/health#ok";
+    const DENIED: &str = "secret://cyberark/acct/safe/health";
+    const LEAKING: &str = "secret://aws-sm/health-canary";
+
+    fn target(name: &'static str, canary: Option<&str>) -> SecretBackendTarget {
+        SecretBackendTarget {
+            name,
+            canary: canary.map(|c| SecretRef::from_str(c).unwrap()),
+        }
+    }
+
+    fn fake() -> FakeBackends {
+        FakeBackends {
+            answers: BTreeMap::from([
+                (WORKING.to_owned(), Ok(())),
+                (DENIED.to_owned(), Err(SecretError::Denied)),
+                (
+                    LEAKING.to_owned(),
+                    Err(SecretError::Transport("RESOLVED-VALUE-424242".to_owned())),
+                ),
+            ]),
+            asked: Mutex::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backend_without_a_canary_reports_its_configuration_only_even_when_tested() {
+        let backends = fake();
+        let statuses = probe_secret_backends(&backends, &[target("gcp", None)], true).await;
+        assert_eq!(statuses.len(), 1);
+        let s = &statuses[0];
+        assert_eq!(
+            (
+                s.name,
+                s.configured,
+                s.reachable,
+                s.latency_ms,
+                s.error_class,
+                s.basis
+            ),
+            ("gcp", true, None, None, None, "configuration_only")
+        );
+        assert!(
+            backends.asked.lock().unwrap().is_empty(),
+            "nothing was asked of the backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_working_canary_is_reachable_and_a_failing_one_names_only_its_class() {
+        let backends = fake();
+        let targets = [
+            target("vault", Some(WORKING)),
+            target("cyberark", Some(DENIED)),
+            target("aws", Some(LEAKING)),
+        ];
+        let statuses = probe_secret_backends(&backends, &targets, true).await;
+        let by_name = |name: &str| statuses.iter().find(|s| s.name == name).unwrap();
+        let vault = by_name("vault");
+        assert_eq!(
+            (vault.reachable, vault.error_class, vault.basis),
+            (Some(true), None, "canary")
+        );
+        assert!(vault.latency_ms.is_some());
+        let cyberark = by_name("cyberark");
+        assert_eq!(
+            (cyberark.reachable, cyberark.error_class, cyberark.basis),
+            (Some(false), Some("denied"), "canary")
+        );
+        let aws = by_name("aws");
+        assert_eq!(
+            (aws.reachable, aws.error_class),
+            (Some(false), Some("transport"))
+        );
+        assert!(
+            !format!("{statuses:?}").contains("RESOLVED-VALUE-424242"),
+            "no backend text is part of the answer"
+        );
+        assert_eq!(
+            backends.asked.lock().unwrap().len(),
+            3,
+            "each canary was asked once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_status_read_asks_no_backend_and_names_the_basis() {
+        let backends = fake();
+        let targets = [target("vault", Some(WORKING)), target("gcp", None)];
+        let statuses = probe_secret_backends(&backends, &targets, false).await;
+        assert!(backends.asked.lock().unwrap().is_empty());
+        assert_eq!(
+            statuses
+                .iter()
+                .map(|s| (s.name, s.reachable, s.basis))
+                .collect::<Vec<_>>(),
+            [
+                ("vault", None, "canary"),
+                ("gcp", None, "configuration_only")
+            ]
+        );
+    }
 }

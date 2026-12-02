@@ -308,6 +308,8 @@ pub(crate) struct GatewayParts<'a> {
     pub(crate) admission: Arc<PgAdmission>,
     pub(crate) guardrails: GuardrailMcpHooks,
     pub(crate) auth_headers: Arc<dyn AuthHeaderNames>,
+    /// Writes one request log record per tool call; `None` while the request log is off.
+    pub(crate) request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
 }
 
 /// The MCP routes and what shutdown needs of them.
@@ -564,6 +566,7 @@ pub(crate) async fn gateway(
         admission,
         guardrails,
         auth_headers,
+        request_log,
     } = parts;
     let mcp = &cfg.mcp;
     let Tasks { stop, set } = tasks;
@@ -614,7 +617,7 @@ pub(crate) async fn gateway(
             cursor_ttl: CURSOR_TTL,
         },
     ));
-    let pipeline = Arc::new(ToolCallPipeline::new(
+    let pipeline = ToolCallPipeline::new(
         Arc::clone(&catalog),
         admission,
         connector,
@@ -622,7 +625,11 @@ pub(crate) async fn gateway(
         snapshot.clone(),
         Arc::clone(&clock),
         Arc::clone(&ids),
-    ));
+    );
+    let pipeline = Arc::new(match request_log {
+        Some(hook) => pipeline.with_request_log(hook),
+        None => pipeline,
+    });
     let proxy_ids = ProxyIds::from_source(subkeys.as_ref())
         .ok_or_else(|| startup_failure("mcp_proxy_key_unavailable")(String::new()))?;
     let search = Arc::new(ToolSearch::new(

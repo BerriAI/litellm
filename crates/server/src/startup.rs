@@ -965,6 +965,7 @@ async fn start(
                         snapshot.clone(),
                     ),
                     auth_headers: identity.auth_headers(),
+                    request_log: request_log.clone(),
                 },
                 life.tasks(),
             )
@@ -1046,6 +1047,8 @@ async fn start(
         metrics: Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
         cache_layers,
         cache_l2,
+
+        secrets: Arc::clone(&secrets.resolver),
     })?;
     let model_routes = models_wiring::routes(models_wiring::ModelsParts {
         cfg,

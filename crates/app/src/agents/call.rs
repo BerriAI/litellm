@@ -160,6 +160,8 @@ pub enum AgentBody {
 }
 
 pub struct AgentResponse {
+    /// The agent the call resolved to, for the request log.
+    pub agent: AgentId,
     pub ratelimit: Option<RateLimitHeaders>,
     pub body: AgentBody,
 }
@@ -481,6 +483,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
     ) -> Result<AgentResponse, AppError> {
         let agent = self.reachable(principal, agent).await?;
         let plain = |body| AgentResponse {
+            agent: agent.id,
             ratelimit: None,
             body,
         };
@@ -780,6 +783,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                     .count_request(principal, AGENT_FORWARD_SHAPE)
                     .await?;
                 return Ok(AgentResponse {
+                    agent: agent.id,
                     ratelimit: None,
                     body: AgentBody::Json {
                         status: 200,
@@ -806,6 +810,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 .await
         };
         Ok(AgentResponse {
+            agent: agent.id,
             ratelimit: None,
             body,
         })
@@ -1311,6 +1316,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             self.sent(ledger, &upstream, &call, request).await
         };
         Ok(AgentResponse {
+            agent: agent.id,
             ratelimit: Some(headers),
             body,
         })
@@ -1690,6 +1696,8 @@ pub enum AgentChatBody {
 }
 
 pub struct AgentChatResponse {
+    /// The agent the model name resolved to, for the request log.
+    pub agent: AgentId,
     pub ratelimit: Option<RateLimitHeaders>,
     pub body: AgentChatBody,
 }
@@ -1833,6 +1841,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             }))
         };
         Ok(AgentChatResponse {
+            agent: answered.agent,
             ratelimit: answered.ratelimit,
             body,
         })

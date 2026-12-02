@@ -1087,6 +1087,17 @@ fn with_tags(
     Ok((facts, tags))
 }
 
+/// Tells the request log whom the call is attributed to: the resolved end user and the effective
+/// tags `with_tags` accepted. Both are checked values; the request's raw ones never reach the log.
+fn note_attribution(end_user: Option<EndUserId>, tags: &[(TagId, String)]) {
+    crate::request_log::RequestLogContext::with_current(|log| {
+        log.set_attribution(
+            end_user,
+            tags.iter().map(|(_, name)| name.clone()).collect(),
+        );
+    });
+}
+
 /// Orchestrates admission, dispatch, settlement and cleanup of calls (module docs).
 pub struct AdmissionService<
     B: BillingRepo,
@@ -1221,6 +1232,7 @@ where
         let end_user = self
             .bind_end_user(p, org, team, &plan.end_user, &mut facts)
             .await?;
+        note_attribution(end_user, &tags);
         let scopes = [
             principal_scopes(&facts).map_err(rejected)?,
             server_limits(server).into_iter().collect(),
@@ -1286,6 +1298,7 @@ where
         let end_user = self
             .bind_end_user(p, org, team, &plan.end_user, &mut facts)
             .await?;
+        note_attribution(end_user, &tags);
         let scopes = [
             scopes_of(shape, &facts, plan.served_group).map_err(rejected)?,
             session

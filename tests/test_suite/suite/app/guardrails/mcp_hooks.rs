@@ -271,6 +271,7 @@ async fn world(case: &str, members: &[Mounted]) -> World {
         upstream_credential: None,
         consumed: HashSet::new(),
         headers: HeaderMap::new(),
+        client_ip: None,
     };
     World {
         rig,
