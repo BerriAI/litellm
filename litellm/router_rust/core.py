@@ -267,7 +267,7 @@ from litellm.router_rust.surface.settings import (
     request_timeout,
     settings_view,
 )
-from litellm.router_rust.tokens_used import BilledResponse, reply_tokens
+from litellm.router_rust.tokens_used import BilledResponse, TokensUsed, reply_tokens
 from litellm.router_strategy.least_busy import (
     CALL_IDENTITY,
     call_id_of,
@@ -2036,6 +2036,15 @@ class RustCore(
             return
         self._resolved = dataclasses.replace(self._resolved, routing_plugins=tuple(live))  # pyright: ignore[reportArgumentType]  # the plugins as listed
         self._rebuild()
+
+    async def settle_io(self, reservation: object, used: TokensUsed | None, *, failed: bool = False) -> None:
+        """Router-core settles the io token reservation a stream carried once it ended: on the split of
+        what it ``used``, kept when that has none, all handed back when it ``failed`` having used none."""
+        _ = await self._drive_cache_steps(self._handle.settle_io(as_str_mapping(reservation) or {}, used, failed))
+
+    def settle_io_sync(self, reservation: object, used: TokensUsed | None, *, failed: bool = False) -> None:
+        """``settle_io`` for a sync stream."""
+        _ = self._drive_sync_steps(self._handle.settle_io(as_str_mapping(reservation) or {}, used, failed))
 
     def _set_model_rate_limits(self, enforced: bool) -> None:
         """``enforce_model_rate_limits`` turned on or off: a new Rust core that runs it, or not."""
@@ -5481,7 +5490,12 @@ class _Driver:
         return self._raises_stream_origin
 
     def _stream_attempt(
-        self, step: Mapping[str, object], kwargs: Mapping[str, object], slot: "contextlib.ExitStack | None" = None
+        self,
+        step: Mapping[str, object],
+        kwargs: Mapping[str, object],
+        slot: "contextlib.ExitStack | None" = None,
+        *,
+        io_reservation: object,
     ) -> StreamAttempt:
         def number(key: str) -> int:
             value: Final = step.get(key)
@@ -5505,6 +5519,7 @@ class _Driver:
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
             slot=slot,
+            io_reservation=io_reservation,
             explain_failure=self._hop_failure_explainer(step),
             caller_key_origin=self._caller_key_origin,
         )
@@ -6006,7 +6021,12 @@ class _Driver:
                     logs_failure = False  # rebind-ok: see above
                     in_call = False  # rebind-ok: see above
                     self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage, reportUnknownArgumentType]  # see above
-                    stream: Final = self._stream_attempt(step, call.kwargs, slot)
+                    stream: Final = self._stream_attempt(
+                        step,
+                        call.kwargs,
+                        slot,
+                        io_reservation=None if sending is None else sending.get("io_reservation"),
+                    )
                     logs_failure = first_to_log  # rebind-ok: the stream's own failure logging, for its first chunk
                     in_call = True  # rebind-ok: see above
                     reading_stream = stream  # rebind-ok: None until the attempt opens a stream
@@ -6104,7 +6124,7 @@ class _Driver:
             if inspect.isawaitable(answered):
                 raise _NotSynchronous(f"the host's {call.host_op} endpoint is not synchronous")
             self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage]  # see above
-            stream: Final = self._stream_attempt(step, call.kwargs)
+            stream: Final = self._stream_attempt(step, call.kwargs, io_reservation=step.get("io_reservation"))
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
             self._reading_first_chunk = True

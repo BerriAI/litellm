@@ -1,4 +1,5 @@
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import Final
@@ -13,10 +14,22 @@ from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     partial_responses_incomplete_event_on_disconnect,
 )
-from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper
-from litellm.types.llms.openai import ResponseIncompleteEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
+from litellm.router_rust.invoke.streaming import (
+    _RECORDINGS,
+    FallbackResponsesStreamWrapper,
+    StreamAttempt,
+    wrap_responses_stream,
+)
+from litellm.router_rust.tokens_used import TokensUsed, tokens_used
+from litellm.types.llms.openai import (
+    ResponseFailedEvent,
+    ResponseIncompleteEvent,
+    ResponsesAPIResponse,
+    ResponsesAPIStreamEvents,
+)
+from litellm.types.utils import Usage
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rate_limit, rust_core
-from tests.unit.test_router.core.streaming_helpers import Event, ScriptedResponsesStream
+from tests.unit.test_router.core.streaming_helpers import Event, ScriptedResponsesStream, responses_stream
 
 
 def _incomplete_event(
@@ -89,6 +102,79 @@ def _logging_obj(call_id: str) -> LiteLLMLoggingObj:
         litellm_call_id=call_id,
         function_id=call_id,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        pytest.param(
+            {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8},
+            tokens_used(Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8)),
+            id="billed-usage",
+        ),
+        pytest.param(None, None, id="no-usage-refund"),
+    ],
+)
+async def test_failed_response_settles_or_refunds_io_reservation(
+    usage: Mapping[str, int] | None, expected: TokensUsed | None
+) -> None:
+    response: Final = ResponsesAPIResponse.model_validate(
+        {
+            **{
+                "id": "failed-response",
+                "object": "response",
+                "created_at": 1,
+                "status": "failed",
+                "model": "gpt-4.1-mini",
+                "output": [],
+            },
+            **({"usage": dict(usage)} if usage is not None else {}),
+        }
+    )
+    failed_event: Final = ResponseFailedEvent(type=ResponsesAPIStreamEvents.RESPONSE_FAILED, response=response)
+    source: Final = responses_stream(
+        failed_event,
+        error=RuntimeError("response.failed"),
+        model="gpt-4.1-mini",
+        custom_llm_provider="openai",
+        completed_response=failed_event,
+    )()
+    settlements: Final = asyncio.Queue[tuple[object, TokensUsed | None, bool]]()
+
+    class Core:
+        async def settle_io(self, reservation: object, used: TokensUsed | None, *, failed: bool = False) -> None:
+            await settlements.put((reservation, used, failed))
+
+        async def report_stream_failure(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        def outcome_callbacks(self, kwargs: Mapping[str, object], *, sync: bool) -> Mapping[str, bool]:
+            return {}
+
+    attempt: Final = StreamAttempt(
+        core=Core(),
+        op="aresponses",
+        request={},
+        kwargs={},
+        group="responses",
+        order=0,
+        depth=0,
+        level=0,
+        deployment_id="failed-response",
+        attempted_retries=0,
+        io_reservation="reservation",
+    )
+    wrapped: Final = wrap_responses_stream(attempt, source)
+
+    with pytest.raises(RuntimeError, match=r"response\.failed"):
+        async for _ in wrapped:
+            pass
+    await asyncio.gather(*tuple(_RECORDINGS))
+
+    settlements_after_drain: Final = tuple(settlements.get_nowait() for _ in range(settlements.qsize()))
+    assert settlements_after_drain == (("reservation", expected, True),)
+    assert settlements.empty()
 
 
 @pytest.mark.parametrize("deployments_share_one_logging_object", [True, False])

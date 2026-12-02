@@ -239,7 +239,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
 from litellm.responses.mcp.parked_stream_dispatch import in_flight_round_biller, parked_success
 from litellm.responses.streaming_iterator import (
     OutlivesItsConsumer,
-    partial_responses_incomplete_event_on_disconnect,
+    responses_disconnect_bill,
     settle_responses_stream_after_consumer_left,
     spawn_logging_task,
 )
@@ -644,13 +644,16 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
         # A natural end-of-stream success event already fired and released the
         # slot; do not bill again, and let the caller skip the slot release.
         return True
-    partial_responses_event: Final = await asyncio.to_thread(partial_responses_incomplete_event_on_disconnect, response)
-    if partial_responses_event is not None:
+    bill: Final = await asyncio.to_thread(responses_disconnect_bill, response)
+    if bill.event is not None:
         verbose_proxy_logger.debug(
             "Billing partial streamed Responses API spend after client disconnect, litellm_call_id=%s",
             sanitize_for_log(logging_obj.litellm_call_id),
         )
-        return await _dispatch_disconnect_billing_event(logging_obj, partial_responses_event)
+        dispatched: Final = await _dispatch_disconnect_billing_event(logging_obj, bill.event)
+        if dispatched and bill.settle is not None:
+            bill.settle()
+        return dispatched
     if isinstance(response, BaseGoogleGenAIGenerateContentStreamingIterator):
         return await _log_google_genai_stream_on_disconnect(logging_obj, response)
     chunks: Final[object] = getattr(response, "chunks", None)

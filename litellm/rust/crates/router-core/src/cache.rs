@@ -59,6 +59,7 @@ pub struct Outcomes {
     PartialEq,
     Eq,
     Hash,
+    serde::Deserialize,
     serde::Serialize,
     strum::IntoStaticStr,
     strum::VariantArray,
@@ -91,7 +92,7 @@ impl LimitKind {
 
 /// A deployment's counter the model rate limit check reads (`UsageCounter.for_deployment`):
 /// `window` is `HH-MM` in UTC for a per-minute kind, the day for a per-day one.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct LimitCounter {
     pub deployment_id: String,
     pub model: String,

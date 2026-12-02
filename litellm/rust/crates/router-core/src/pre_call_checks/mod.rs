@@ -37,6 +37,14 @@ pub(crate) struct Admitted {
 }
 
 impl Admitted {
+    /// What admitting an attempt took when it held `reservation` alone, as a deferred stream's
+    /// host hands it back once the stream's usage is known.
+    pub(crate) fn reserved(reservation: IoReservation) -> Self {
+        Self {
+            rate_limited: enforce_model_rate_limits::Admitted::reserved(reservation),
+        }
+    }
+
     /// The `itpm`/`otpm` reservation the attempt holds, which a host whose attempt is cancelled
     /// hands back itself.
     pub(crate) fn io_reservation(&self) -> Option<&IoReservation> {
@@ -59,6 +67,12 @@ pub(crate) enum Settled<'a> {
     Unsent(&'a Admitted),
     /// An attempt the provider failed and billed nothing for: the tokens it reserved go back.
     Unbilled(&'a Admitted),
+    /// A deferred stream's end, from the host that held its reservation until then: the
+    /// reservation settles on the tokens the stream `used`, which are logged apart from it.
+    StreamEnded {
+        admitted: &'a Admitted,
+        used: TokensUsed,
+    },
 }
 
 /// Whether the core has stages for `check`. A host runs the ones it does not.

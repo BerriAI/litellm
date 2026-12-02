@@ -101,6 +101,11 @@ impl EnforceModelRateLimits {
                     io_token_limits::hand_back(cache, reservation).await;
                 }
             }
+            Settled::StreamEnded { admitted, used } => {
+                if let Some(reservation) = admitted.io_reservation() {
+                    io_token_limits::settle(cache, reservation, used.split.as_ref(), now).await;
+                }
+            }
         }
     }
 }
@@ -284,6 +289,15 @@ type Charged = Vec<(LimitCounter, Duration)>;
 pub(crate) struct Admitted {
     charged: Charged,
     pub(crate) io: Option<IoReservation>,
+}
+
+impl Admitted {
+    pub(crate) fn reserved(reservation: IoReservation) -> Self {
+        Self {
+            charged: Charged::new(),
+            io: Some(reservation),
+        }
+    }
 }
 
 /// The deployment's token windows must have room, then its request windows count this request in
