@@ -6658,7 +6658,10 @@ class Logging(LiteLLMLoggingBaseClass):
         streamed_message_id: Final = self.streamed_anthropic_message_id
         if streamed_message_id is None:
             return logged
-        return logged.model_copy(update={"id": streamed_message_id})
+        keyed: Final = logged.model_copy(update={"id": streamed_message_id})
+        if logged.id != streamed_message_id:
+            set_hidden_params(keyed, {**(get_hidden_params(logged) or {}), "provider_response_id": logged.id})
+        return keyed
 
     def _handle_anthropic_messages_response_logging(self, result: object) -> ModelResponse:
         """

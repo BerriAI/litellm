@@ -4606,6 +4606,7 @@
         "deprecation_date": "2028-03-11",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement#azure-openai",
         "cache_creation_input_token_cost": 1.25e-07,
+        "cache_creation_input_token_cost_above_12hr": 2.5e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 2.5e-07,
         "cache_read_input_token_cost": 1e-08,
         "cache_read_input_token_cost_above_272k_tokens": 2e-08,
@@ -4762,6 +4763,7 @@
         "deprecation_date": "2027-10-26",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement#azure-openai",
         "cache_creation_input_token_cost": 1.25e-06,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 5e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 2.5e-06,
         "cache_read_input_token_cost": 5e-08,
         "cache_read_input_token_cost_above_272k_tokens": 1e-07,
@@ -9839,6 +9841,7 @@
     },
     "azure/gpt-6-luna": {
         "cache_creation_input_token_cost": 1.25e-07,
+        "cache_creation_input_token_cost_above_12hr": 2.5e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 2.5e-07,
         "cache_creation_input_token_cost_above_272k_tokens_flex": 1.25e-07,
         "cache_creation_input_token_cost_flex": 6.25e-08,
@@ -9895,6 +9898,7 @@
     },
     "azure/gpt-6-luna-2026-09-22": {
         "cache_creation_input_token_cost": 1.25e-07,
+        "cache_creation_input_token_cost_above_12hr": 2.5e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 2.5e-07,
         "cache_read_input_token_cost": 1e-08,
         "cache_read_input_token_cost_above_272k_tokens": 2e-08,
@@ -10073,6 +10077,7 @@
         "deprecation_date": "2027-10-26",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
         "cache_creation_input_token_cost": 1.25e-06,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 5e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 2.5e-06,
         "cache_read_input_token_cost": 5e-08,
         "cache_read_input_token_cost_above_272k_tokens": 1e-07,
@@ -16796,7 +16801,7 @@
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2.65e-06,
         "litellm_provider": "bedrock",
-        "max_input_tokens": 8000,
+        "max_input_tokens": 8192,
         "max_output_tokens": 8192,
         "mode": "chat",
         "output_cost_per_token": 3.5e-06,
@@ -16809,7 +16814,7 @@
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 3e-07,
         "litellm_provider": "bedrock",
-        "max_input_tokens": 8000,
+        "max_input_tokens": 8192,
         "max_output_tokens": 8192,
         "mode": "chat",
         "output_cost_per_token": 6e-07,
@@ -24045,23 +24050,21 @@
         "supports_vision": true
     },
     "databricks/databricks-gpt-5-6-sol": {
-        "cache_creation_input_token_cost": 5.00003e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 9.99999e-06,
-        "cache_read_input_token_cost": 3.9998e-07,
-        "cache_read_input_token_cost_above_272k_tokens": 8.0003e-07,
-        "input_cost_per_token": 4.00001e-06,
-        "input_cost_per_token_above_272k_tokens": 8.00002e-06,
-        "input_dbu_cost_per_token": 5.7143e-05,
+        "cache_creation_input_token_cost": 6.25002e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.249997e-05,
+        "cache_read_input_token_cost": 5.0001e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 1.00002e-06,
+        "input_cost_per_token": 5.00003e-06,
+        "input_cost_per_token_above_272k_tokens": 9.99999e-06,
+        "input_dbu_cost_per_token": 7.1429e-05,
         "litellm_provider": "databricks",
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
-        "metadata": {
-            "notes": "Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. Rates reflect OpenAI's promotional pricing in effect through November 21, 2026; afterwards input, cache and Batch rates are 25% higher and output rates 50% higher."
-        },
+        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."},
         "mode": "chat",
-        "output_cost_per_token": 1.999998e-05,
-        "output_cost_per_token_above_272k_tokens": 3e-05,
-        "output_dbu_cost_per_token": 0.000285714,
+        "output_cost_per_token": 2.999997e-05,
+        "output_cost_per_token_above_272k_tokens": 4.499999e-05,
+        "output_dbu_cost_per_token": 0.000428571,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text",
@@ -24075,14 +24078,14 @@
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "input_cost_per_token_priority": 8.00002e-06,
-        "output_cost_per_token_priority": 4.000003e-05,
-        "cache_read_input_token_cost_priority": 8.0003e-07,
-        "cache_creation_input_token_cost_priority": 9.99999e-06,
-        "input_cost_per_token_above_272k_tokens_priority": 1.599997e-05,
-        "output_cost_per_token_above_272k_tokens_priority": 6.000001e-05,
-        "cache_read_input_token_cost_above_272k_tokens_priority": 1.59999e-06,
-        "cache_creation_input_token_cost_above_272k_tokens_priority": 1.999998e-05
+        "input_cost_per_token_priority": 9.99999e-06,
+        "output_cost_per_token_priority": 6.000001e-05,
+        "cache_read_input_token_cost_priority": 1.00002e-06,
+        "cache_creation_input_token_cost_priority": 1.249997e-05,
+        "input_cost_per_token_above_272k_tokens_priority": 1.999998e-05,
+        "output_cost_per_token_above_272k_tokens_priority": 8.99997e-05,
+        "cache_read_input_token_cost_above_272k_tokens_priority": 1.99997e-06,
+        "cache_creation_input_token_cost_above_272k_tokens_priority": 2.500001e-05
     },
     "databricks/databricks-gpt-5-6-terra": {
         "cache_creation_input_token_cost": 2.49998e-06,
@@ -26634,6 +26637,30 @@
         "supported_endpoints": [
             "/v1/audio/transcriptions",
             "/v1/realtime"
+        ]
+    },
+    "gnani/timbre-v2.5": {
+        "litellm_provider": "gnani",
+        "mode": "audio_speech",
+        "provider_specific_entry": {
+            "gnani_max_speed": 1.15,
+            "gnani_min_speed": 0.85
+        },
+        "source": "https://docs.gnani.ai/api/TTS/tts-inference",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "gnani/timbre-v3.0": {
+        "litellm_provider": "gnani",
+        "mode": "audio_speech",
+        "provider_specific_entry": {
+            "gnani_max_speed": 1.2,
+            "gnani_min_speed": 0.8
+        },
+        "source": "https://docs.gnani.ai/api/TTS/tts-inference",
+        "supported_endpoints": [
+            "/v1/audio/speech"
         ]
     },
     "elevenlabs/scribe_v1": {
@@ -41350,6 +41377,8 @@
         "cache_read_input_audio_token_cost": 4e-07,
         "cache_read_input_image_token_cost": 5e-07,
         "cache_read_input_token_cost": 4e-07,
+        "deprecation_date": "2027-06-01",
+        "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
         "input_cost_per_audio_token": 3.2e-05,
         "input_cost_per_image_token": 5e-06,
         "input_cost_per_token": 4e-06,
@@ -41363,6 +41392,7 @@
         "output_cost_per_audio_token": 6.4e-05,
         "output_cost_per_token": 2.4e-05,
         "source": "https://developers.openai.com/api/docs/pricing",
+        "successor_model": "gpt-realtime-2.1",
         "supported_endpoints": [
             "/v1/realtime"
         ],
@@ -42398,6 +42428,14 @@
         "mode": "chat",
         "output_cost_per_token": 4e-07,
         "supports_tool_choice": true
+    },
+    "jina-reranker-v3": {
+        "input_cost_per_token": 5e-08,
+        "litellm_provider": "jina_ai",
+        "max_input_tokens": 131072,
+        "mode": "rerank",
+        "output_cost_per_token": 0.0,
+        "source": "https://jina.ai/reranker/"
     },
     "jina-reranker-v3.5": {
         "input_cost_per_token": 5e-08,
@@ -45490,7 +45528,7 @@
         "max_input_tokens": 32768,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "output_cost_per_token": 4e-07,
+        "output_cost_per_token": 3e-07,
         "source": "https://docs.mistral.ai/models/voxtral-small-25-07",
         "supports_audio_input": true,
         "supports_function_calling": true,
@@ -45504,7 +45542,7 @@
         "max_input_tokens": 32768,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "output_cost_per_token": 4e-07,
+        "output_cost_per_token": 3e-07,
         "source": "https://docs.mistral.ai/models/voxtral-small-25-07",
         "supports_audio_input": true,
         "supports_function_calling": true,
@@ -45640,6 +45678,19 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
+    },
+    "mistral/glm-5-latest": {
+        "cache_read_input_token_cost": 1.4e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://docs.mistral.ai/models/zai-glm-5-3",
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_response_schema": true
     },
     "mistral/glm-5-2": {
         "successor_model": "mistral/zai-glm-5-3",
@@ -50962,12 +51013,18 @@
     },
     "nvidia_nim/minimaxai/minimax-m3.1-flash": {
         "litellm_provider": "nvidia_nim",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
         "mode": "chat",
         "source": "https://build.nvidia.com/minimaxai/minimax-m3.1-flash.md",
         "supported_endpoints": [
             "/v1/chat/completions"
         ],
-        "supports_function_calling": true
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_video_input": true,
+        "supports_vision": true
     },
     "nvidia_nim/mistralai/codestral-22b-instruct-v0.1": {
         "litellm_provider": "nvidia_nim",
@@ -52810,7 +52867,7 @@
     },
     "together_ai/MiniMaxAI/MiniMax-M3": {
         "cache_read_input_token_cost": 6e-08,
-        "deprecation_date": "2026-11-06",
+        "deprecation_date": "2026-11-07",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "input_cost_per_token": 3e-07,
         "litellm_provider": "together_ai",
@@ -52948,11 +53005,11 @@
         "cache_read_input_token_cost": 6e-09,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "together_ai",
-        "max_input_tokens": 1048576,
+        "max_input_tokens": 1000000,
         "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
-        "source": "https://api.together.ai/v1/models",
+        "source": "https://docs.together.ai/docs/serverless/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
@@ -64920,6 +64977,216 @@
             "/v1/responses"
         ]
     },
+    "bedrock_mantle/openai.gpt-daybreak-blue-6-sol": {
+        "input_cost_per_token": 2.2e-06,
+        "input_cost_per_token_above_272k_tokens": 4.4e-06,
+        "cache_creation_input_token_cost": 2.75e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 5.5e-06,
+        "cache_read_input_token_cost": 2.2e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 4.4e-07,
+        "output_cost_per_token": 1.1e-05,
+        "output_cost_per_token_above_272k_tokens": 1.65e-05,
+        "litellm_provider": "bedrock_mantle",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "responses",
+        "use_openai_responses_path": true,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_xhigh_reasoning_effort": true,
+        "supports_vision": true,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-sol.html"
+    },
+    "us.openai.gpt-daybreak-blue-6-sol": {
+        "supports_bedrock_runtime_chat_completions_response_format": true,
+        "input_cost_per_token": 2.2e-06,
+        "input_cost_per_token_above_272k_tokens": 4.4e-06,
+        "cache_creation_input_token_cost": 2.75e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 5.5e-06,
+        "cache_read_input_token_cost": 2.2e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 4.4e-07,
+        "output_cost_per_token": 1.1e-05,
+        "output_cost_per_token_above_272k_tokens": 1.65e-05,
+        "litellm_provider": "bedrock_converse",
+        "supports_bedrock_converse_tool_result_images": false,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-sol.html",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_tool_choice": true,
+        "supports_reasoning": true,
+        "supports_xhigh_reasoning_effort": true,
+        "supports_vision": true,
+        "supports_sampling_params": false,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ]
+    },
+    "global.openai.gpt-daybreak-blue-6-sol": {
+        "supports_bedrock_runtime_chat_completions_response_format": true,
+        "input_cost_per_token": 2e-06,
+        "input_cost_per_token_above_272k_tokens": 4e-06,
+        "cache_creation_input_token_cost": 2.5e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
+        "cache_read_input_token_cost": 2e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 4e-07,
+        "output_cost_per_token": 1e-05,
+        "output_cost_per_token_above_272k_tokens": 1.5e-05,
+        "litellm_provider": "bedrock_converse",
+        "supports_bedrock_converse_tool_result_images": false,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-sol.html",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_tool_choice": true,
+        "supports_reasoning": true,
+        "supports_xhigh_reasoning_effort": true,
+        "supports_vision": true,
+        "supports_sampling_params": false,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ]
+    },
+    "bedrock_mantle/openai.gpt-daybreak-blue-6-luna": {
+        "input_cost_per_token": 1.1e-07,
+        "input_cost_per_token_above_272k_tokens": 2.2e-07,
+        "cache_creation_input_token_cost": 1.375e-07,
+        "cache_creation_input_token_cost_above_272k_tokens": 2.75e-07,
+        "cache_read_input_token_cost": 1.1e-08,
+        "cache_read_input_token_cost_above_272k_tokens": 2.2e-08,
+        "output_cost_per_token": 5.5e-07,
+        "output_cost_per_token_above_272k_tokens": 8.25e-07,
+        "litellm_provider": "bedrock_mantle",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "responses",
+        "use_openai_responses_path": true,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_xhigh_reasoning_effort": true,
+        "supports_vision": true,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-luna.html"
+    },
+    "us.openai.gpt-daybreak-blue-6-luna": {
+        "supports_bedrock_runtime_chat_completions_response_format": true,
+        "input_cost_per_token": 1.1e-07,
+        "input_cost_per_token_above_272k_tokens": 2.2e-07,
+        "cache_creation_input_token_cost": 1.375e-07,
+        "cache_creation_input_token_cost_above_272k_tokens": 2.75e-07,
+        "cache_read_input_token_cost": 1.1e-08,
+        "cache_read_input_token_cost_above_272k_tokens": 2.2e-08,
+        "output_cost_per_token": 5.5e-07,
+        "output_cost_per_token_above_272k_tokens": 8.25e-07,
+        "litellm_provider": "bedrock_converse",
+        "supports_bedrock_converse_tool_result_images": false,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-luna.html",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_tool_choice": true,
+        "supports_reasoning": true,
+        "supports_xhigh_reasoning_effort": true,
+        "supports_vision": true,
+        "supports_sampling_params": false,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ]
+    },
+    "global.openai.gpt-daybreak-blue-6-luna": {
+        "supports_bedrock_runtime_chat_completions_response_format": true,
+        "input_cost_per_token": 1e-07,
+        "input_cost_per_token_above_272k_tokens": 2e-07,
+        "cache_creation_input_token_cost": 1.25e-07,
+        "cache_creation_input_token_cost_above_272k_tokens": 2.5e-07,
+        "cache_read_input_token_cost": 1e-08,
+        "cache_read_input_token_cost_above_272k_tokens": 2e-08,
+        "output_cost_per_token": 5e-07,
+        "output_cost_per_token_above_272k_tokens": 7.5e-07,
+        "litellm_provider": "bedrock_converse",
+        "supports_bedrock_converse_tool_result_images": false,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-luna.html",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_tool_choice": true,
+        "supports_reasoning": true,
+        "supports_xhigh_reasoning_effort": true,
+        "supports_vision": true,
+        "supports_sampling_params": false,
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ]
+    },
     "us.openai.gpt-5.6-cyber": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1.375e-05,
@@ -68711,10 +68978,13 @@
         "supports_native_streaming": true
     },
     "gpt-live-1": {
+        "deprecation_date": "2027-06-01",
+        "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
         "input_cost_per_second": 0.000833333333333,
         "litellm_provider": "openai",
         "mode": "realtime",
         "source": "https://developers.openai.com/api/docs/pricing",
+        "successor_model": "gpt-live-1.1",
         "supported_endpoints": [
             "/v1/live/sessions"
         ],
@@ -76503,6 +76773,8 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-5.6-sol": {
+        "cache_creation_input_token_cost": 5e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1e-05,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_web_search": true,
@@ -76516,6 +76788,8 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-5.6-terra": {
+        "cache_creation_input_token_cost": 2.5e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_web_search": true,
@@ -76529,6 +76803,8 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-5.6-luna": {
+        "cache_creation_input_token_cost": 2.5e-07,
+        "cache_creation_input_token_cost_above_272k_tokens": 5e-07,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_web_search": true,
@@ -82223,6 +82499,7 @@
         "supports_tool_schema_defs": true
     },
     "perplexity/anthropic/claude-sonnet-5-5": {
+        "cache_creation_input_token_cost": 2.5e-06,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_adaptive_thinking": true,
@@ -82234,6 +82511,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/anthropic/claude-fable-5-2": {
+        "cache_creation_input_token_cost": 1e-05,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82252,6 +82530,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/anthropic/claude-opus-5-5": {
+        "cache_creation_input_token_cost": 5e-06,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82303,6 +82582,8 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6.1-sol": {
+        "cache_creation_input_token_cost": 2.5e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82315,6 +82596,8 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6-sol": {
+        "cache_creation_input_token_cost": 2.5e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82327,6 +82610,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6-astra": {
+        "cache_creation_input_token_cost_above_272k_tokens": 2.5e-05,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82340,6 +82624,8 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6-luna": {
+        "cache_creation_input_token_cost": 1.25e-07,
+        "cache_creation_input_token_cost_above_272k_tokens": 2.5e-07,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -83460,6 +83746,36 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+    "perplexity_orchestrator/google/gemini-4-neon": {
+        "cache_read_input_token_cost": 1.5e-07,
+        "input_cost_per_token": 3e-06,
+        "litellm_provider": "perplexity_orchestrator",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 1.5e-05,
+        "source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ]
+    },
+    "perplexity_orchestrator/google/gemini-4-hydrogen": {
+        "cache_read_input_token_cost": 7.5e-08,
+        "input_cost_per_token": 1.5e-06,
+        "litellm_provider": "perplexity_orchestrator",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 7.5e-06,
+        "source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ]
     },
     "perplexity_orchestrator/google/gemini-3.8-flash": {
         "cache_read_input_token_cost": 7.5e-08,
@@ -85263,6 +85579,8 @@
         "supports_tool_schema_defs": true
     },
     "perplexity/anthropic/claude-haiku-5-5": {
+        "cache_creation_input_token_cost": 1.25e-07,
+        "cache_creation_input_token_cost_above_100k_tokens": 6.25e-07,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_adaptive_thinking": true,
@@ -86382,11 +86700,11 @@
         "cache_read_input_token_cost": 6e-09,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "together_ai",
-        "max_input_tokens": 1048576,
+        "max_input_tokens": 1000000,
         "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
-        "source": "https://api.together.ai/v1/models",
+        "source": "https://docs.together.ai/docs/serverless/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -89944,19 +90262,17 @@
         "supports_vision": true
     },
     "databricks/databricks-gemini-4-argon": {
-        "cache_creation_input_token_cost": 2.49998e-06,
-        "cache_read_input_token_cost": 1.2502e-07,
-        "input_cost_per_token": 2.49998e-06,
-        "input_dbu_cost_per_token": 3.5714e-05,
+        "cache_creation_input_token_cost": 5.00003e-06,
+        "cache_read_input_token_cost": 2.4997e-07,
+        "input_cost_per_token": 5.00003e-06,
+        "input_dbu_cost_per_token": 7.1429e-05,
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
-        "metadata": {
-            "notes": "Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."
-        },
+        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The page lists no cache write rate, so cache writes bill at the input rate."},
         "mode": "chat",
-        "output_cost_per_token": 1.249997e-05,
-        "output_dbu_cost_per_token": 0.00017857,
+        "output_cost_per_token": 2.500001e-05,
+        "output_dbu_cost_per_token": 0.000357143,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text",
@@ -89974,10 +90290,10 @@
         "supports_tool_choice": true,
         "supports_video_input": true,
         "supports_vision": true,
-        "input_cost_per_token_priority": 4.50002e-06,
-        "output_cost_per_token_priority": 2.250003e-05,
-        "cache_read_input_token_cost_priority": 2.2498e-07,
-        "cache_creation_input_token_cost_priority": 4.50002e-06
+        "input_cost_per_token_priority": 8.99997e-06,
+        "output_cost_per_token_priority": 4.499999e-05,
+        "cache_read_input_token_cost_priority": 4.5003e-07,
+        "cache_creation_input_token_cost_priority": 8.99997e-06
     },
     "databricks/databricks-gpt-5-4-pro": {
         "cache_creation_input_token_cost": 2.999997e-05,
@@ -93962,6 +94278,15 @@
         "max_input_tokens": 1000000,
         "mode": "chat",
         "output_cost_per_token": 1.2505e-06,
+        "source": "https://ie-api.gmicloud.ai/v1/artifact/get_public_artifacts"
+    },
+    "gmi/tencent/hy4-flash": {
+        "cache_read_input_token_cost": 3e-09,
+        "input_cost_per_token": 7e-08,
+        "litellm_provider": "gmi",
+        "max_input_tokens": 1000000,
+        "mode": "chat",
+        "output_cost_per_token": 2.81e-07,
         "source": "https://ie-api.gmicloud.ai/v1/artifact/get_public_artifacts"
     },
     "gmi/tencent/hy4-preview": {
@@ -107743,21 +108068,21 @@
         "supports_vision": true
     },
     "databricks/databricks-gemini-4-carbon": {
-        "cache_creation_input_token_cost": 2.49998e-06,
-        "cache_creation_input_token_cost_priority": 4.50002e-06,
-        "cache_read_input_token_cost": 1.2502e-07,
-        "cache_read_input_token_cost_priority": 2.2498e-07,
-        "input_cost_per_token": 2.49998e-06,
-        "input_cost_per_token_priority": 4.50002e-06,
-        "input_dbu_cost_per_token": 3.5714e-05,
+        "cache_creation_input_token_cost": 5.00003e-06,
+        "cache_creation_input_token_cost_priority": 8.99997e-06,
+        "cache_read_input_token_cost": 2.4997e-07,
+        "cache_read_input_token_cost_priority": 4.5003e-07,
+        "input_cost_per_token": 5.00003e-06,
+        "input_cost_per_token_priority": 8.99997e-06,
+        "input_dbu_cost_per_token": 7.1429e-05,
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
-        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The Databricks pricing page says these rates reflect a 50% promotion in effect through November 30, 2026, after which the standard rates are twice those shown. The page lists no cache write rate, so cache writes bill at the input rate. Gemini 4 Carbon is available only through Unity Gateway with the model service name system.ai.gemini-4-carbon."},
+        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The page lists no cache write rate, so cache writes bill at the input rate. Gemini 4 Carbon is available only through Unity Gateway with the model service name system.ai.gemini-4-carbon."},
         "mode": "chat",
-        "output_cost_per_token": 1.249997e-05,
-        "output_cost_per_token_priority": 2.250003e-05,
-        "output_dbu_cost_per_token": 0.000178571,
+        "output_cost_per_token": 2.500001e-05,
+        "output_cost_per_token_priority": 4.499999e-05,
+        "output_dbu_cost_per_token": 0.000357143,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text",
@@ -107777,21 +108102,21 @@
         "supports_vision": true
     },
     "databricks/system.ai.gemini-4-carbon": {
-        "cache_creation_input_token_cost": 2.49998e-06,
-        "cache_creation_input_token_cost_priority": 4.50002e-06,
-        "cache_read_input_token_cost": 1.2502e-07,
-        "cache_read_input_token_cost_priority": 2.2498e-07,
-        "input_cost_per_token": 2.49998e-06,
-        "input_cost_per_token_priority": 4.50002e-06,
-        "input_dbu_cost_per_token": 3.5714e-05,
+        "cache_creation_input_token_cost": 5.00003e-06,
+        "cache_creation_input_token_cost_priority": 8.99997e-06,
+        "cache_read_input_token_cost": 2.4997e-07,
+        "cache_read_input_token_cost_priority": 4.5003e-07,
+        "input_cost_per_token": 5.00003e-06,
+        "input_cost_per_token_priority": 8.99997e-06,
+        "input_dbu_cost_per_token": 7.1429e-05,
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
-        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The Databricks pricing page says these rates reflect a 50% promotion in effect through November 30, 2026, after which the standard rates are twice those shown. The page lists no cache write rate, so cache writes bill at the input rate. Gemini 4 Carbon is available only through Unity Gateway with the model service name system.ai.gemini-4-carbon."},
+        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The page lists no cache write rate, so cache writes bill at the input rate. Gemini 4 Carbon is available only through Unity Gateway with the model service name system.ai.gemini-4-carbon."},
         "mode": "chat",
-        "output_cost_per_token": 1.249997e-05,
-        "output_cost_per_token_priority": 2.250003e-05,
-        "output_dbu_cost_per_token": 0.000178571,
+        "output_cost_per_token": 2.500001e-05,
+        "output_cost_per_token_priority": 4.499999e-05,
+        "output_dbu_cost_per_token": 0.000357143,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text",
@@ -110151,7 +110476,7 @@
         "cache_read_input_token_cost": 4e-07,
         "cache_read_input_token_cost_above_272k_tokens": 8e-07,
         "successor_model": "azure/gpt-6-astra",
-        "deprecation_date": "2027-02-17",
+        "deprecation_date": "2027-11-17",
         "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "input_cost_per_token": 8e-06,
         "input_cost_per_token_above_272k_tokens": 1.6e-05,
@@ -110199,7 +110524,7 @@
         "cache_read_input_token_cost": 4.4e-07,
         "cache_read_input_token_cost_above_272k_tokens": 8.8e-07,
         "successor_model": "azure/us/gpt-6-astra",
-        "deprecation_date": "2027-02-17",
+        "deprecation_date": "2027-11-17",
         "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "input_cost_per_token": 8.8e-06,
         "input_cost_per_token_above_272k_tokens": 1.76e-05,
@@ -110247,7 +110572,7 @@
         "cache_read_input_token_cost": 4.8e-07,
         "cache_read_input_token_cost_above_272k_tokens": 9.6e-07,
         "successor_model": "azure/eu/gpt-6-astra",
-        "deprecation_date": "2027-02-17",
+        "deprecation_date": "2027-11-17",
         "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "input_cost_per_token": 9.6e-06,
         "input_cost_per_token_above_272k_tokens": 1.92e-05,
@@ -110295,7 +110620,7 @@
         "cache_read_input_token_cost": 4.8e-07,
         "cache_read_input_token_cost_above_272k_tokens": 9.6e-07,
         "successor_model": "azure/gpt-6-astra",
-        "deprecation_date": "2027-02-17",
+        "deprecation_date": "2027-11-17",
         "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
         "input_cost_per_token": 9.6e-06,
         "input_cost_per_token_above_272k_tokens": 1.92e-05,
@@ -126838,6 +127163,23 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
+    "jina-embeddings-v3": {
+        "input_cost_per_token": 5e-08,
+        "litellm_provider": "jina_ai",
+        "max_input_tokens": 8192,
+        "mode": "embedding",
+        "output_cost_per_token": 0.0,
+        "source": "https://api.jina.ai/v1/models"
+    },
+    "jina-clip-v2": {
+        "input_cost_per_token": 5e-08,
+        "litellm_provider": "jina_ai",
+        "max_input_tokens": 8192,
+        "mode": "embedding",
+        "output_cost_per_token": 0.0,
+        "source": "https://api.jina.ai/v1/models",
+        "supports_embedding_image_input": true
+    },
     "jina-embeddings-v5-text-small": {
         "input_cost_per_token": 5e-08,
         "litellm_provider": "jina_ai",
@@ -126860,6 +127202,7 @@
         "max_input_tokens": 32768,
         "mode": "embedding",
         "output_cost_per_token": 0.0,
+        "output_vector_size": 1024,
         "source": "https://api.jina.ai/v1/models",
         "supports_embedding_image_input": true
     },
@@ -126869,6 +127212,7 @@
         "max_input_tokens": 8192,
         "mode": "embedding",
         "output_cost_per_token": 0.0,
+        "output_vector_size": 768,
         "source": "https://api.jina.ai/v1/models",
         "supports_embedding_image_input": true
     },
@@ -127105,11 +127449,11 @@
         "cache_read_input_token_cost": 1.2e-08,
         "input_cost_per_token": 6e-07,
         "litellm_provider": "together_ai",
-        "max_input_tokens": 1048576,
+        "max_input_tokens": 1000000,
         "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 2.4e-06,
-        "source": "https://api.together.ai/v1/models",
+        "source": "https://docs.together.ai/docs/serverless/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -127466,6 +127810,7 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "supports_response_schema": true,
         "supports_vision": true
     },
     "huawei_maas/deepseek-v4.1-flash": {
@@ -127736,16 +128081,22 @@
         "supports_vision": true
     },
     "databricks/system.ai.gemini-4-neon": {
-        "cache_creation_input_token_cost": 3e-06,
-        "cache_read_input_token_cost": 1.5e-07,
-        "input_cost_per_token": 3e-06,
+        "cache_creation_input_token_cost": 3.74997e-06,
+        "cache_creation_input_token_cost_priority": 6.75003e-06,
+        "cache_read_input_token_cost": 1.8753e-07,
+        "cache_read_input_token_cost_priority": 3.3747e-07,
+        "input_cost_per_token": 3.74997e-06,
+        "input_cost_per_token_priority": 6.75003e-06,
+        "input_dbu_cost_per_token": 5.3571e-05,
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
-        "metadata": {"notes":"Databricks publishes no DBU rate for Gemini 4 Neon yet, so costs per token are the Google Vertex AI Global rates. Gemini 4 Neon on Databricks is available only through Unity Gateway with the model service name system.ai.gemini-4-neon."},
+        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The Databricks pricing page says cache write pricing for Gemini 4 Neon (66.964 DBU per 1M tokens, 120.536 Priority) is effective as of January 12, 2027, so until then cache writes bill at the input rate. Gemini 4 Neon on Databricks is available only through Unity Gateway with the model service name system.ai.gemini-4-neon."},
         "mode": "chat",
-        "output_cost_per_token": 1.5e-05,
-        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "output_cost_per_token": 1.874999e-05,
+        "output_cost_per_token_priority": 3.375001e-05,
+        "output_dbu_cost_per_token": 0.000267857,
+        "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text",
             "image",
@@ -127796,7 +128147,7 @@
         "input_cost_per_token": 1.5e-07,
         "input_cost_per_token_priority": 1.875e-07,
         "litellm_provider": "fireworks_ai",
-        "max_input_tokens": 1040000,
+        "max_input_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 5e-07,
         "output_cost_per_token_priority": 6.25e-07,
@@ -127831,5 +128182,166 @@
         "mode": "video_generation",
         "output_cost_per_second": 0.025,
         "source": "https://replicate.com/prunaai/p-video-2-pro-lipsync"
+    },
+    "fal_ai/bria/upscale/image/exact": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"fal bills this endpoint per request by output size, $0.08 up to 24 MP, $0.16 above 24 MP and up to 48 MP and $0.24 above 48 MP and up to 72 MP, and reports the charge in the x-fal-billable-units response header as 1, 2 or 3 units, priced at output_cost_per_billable_unit dollars per unit. A 16.8 MP output was 1 unit and a 39.2 MP output was 2 units, measured 2026-11-30. The per-image price covers the default output of about 16.8 MP and is used when the header is absent"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.08,
+        "output_cost_per_image": 0.08,
+        "source": "https://fal.ai/models/bria/upscale/image/exact",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
+        "supports_vision": true
+    },
+    "global.amazon.ergo-1.0": {
+        "cache_creation_input_token_cost": 1.25e-06,
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 1e-06,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 868928,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 3e-06,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html",
+        "supports_audio_input": false,
+        "supports_function_calling": true,
+        "supports_native_structured_output": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "us.amazon.ergo-1.0": {
+        "cache_creation_input_token_cost": 1.375e-06,
+        "cache_read_input_token_cost": 3.3e-08,
+        "input_cost_per_token": 1.1e-06,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 868928,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 3.3e-06,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html",
+        "supports_audio_input": false,
+        "supports_function_calling": true,
+        "supports_native_structured_output": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "us.openai.gpt-6-cyber": {
+        "cache_creation_input_token_cost": 2.75e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 5.5e-05,
+        "cache_read_input_token_cost": 2.2e-06,
+        "cache_read_input_token_cost_above_272k_tokens": 4.4e-06,
+        "input_cost_per_token": 2.2e-05,
+        "input_cost_per_token_above_272k_tokens": 4.4e-05,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 0.00011,
+        "output_cost_per_token_above_272k_tokens": 0.000165,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-cyber.html",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_bedrock_converse_tool_result_images": false,
+        "supports_bedrock_runtime_chat_completions_response_format": true,
+        "supports_function_calling": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_openai_prompt_cache_breakpoint": true,
+        "supports_reasoning": true,
+        "supports_sampling_params": false,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_xhigh_reasoning_effort": true
+    },
+    "global.openai.gpt-6-cyber": {
+        "cache_creation_input_token_cost": 2.5e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 5e-05,
+        "cache_read_input_token_cost": 2e-06,
+        "cache_read_input_token_cost_above_272k_tokens": 4e-06,
+        "input_cost_per_token": 2e-05,
+        "input_cost_per_token_above_272k_tokens": 4e-05,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 0.0001,
+        "output_cost_per_token_above_272k_tokens": 0.00015,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-cyber.html",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_bedrock_converse_tool_result_images": false,
+        "supports_bedrock_runtime_chat_completions_response_format": true,
+        "supports_function_calling": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_openai_prompt_cache_breakpoint": true,
+        "supports_reasoning": true,
+        "supports_sampling_params": false,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_xhigh_reasoning_effort": true
+    },
+    "bedrock_mantle/openai.gpt-6-cyber": {
+        "cache_creation_input_token_cost": 2.75e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 5.5e-05,
+        "cache_read_input_token_cost": 2.2e-06,
+        "cache_read_input_token_cost_above_272k_tokens": 4.4e-06,
+        "input_cost_per_token": 2.2e-05,
+        "input_cost_per_token_above_272k_tokens": 4.4e-05,
+        "litellm_provider": "bedrock_mantle",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "responses",
+        "output_cost_per_token": 0.00011,
+        "output_cost_per_token_above_272k_tokens": 0.000165,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-cyber.html",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_prompt_cache_breakpoint": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_xhigh_reasoning_effort": true,
+        "use_openai_responses_path": true
     }
 }
