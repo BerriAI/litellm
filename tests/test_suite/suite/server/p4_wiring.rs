@@ -656,3 +656,117 @@ fn refusals(live: &Live, reason: &str) -> usize {
         })
         .count()
 }
+
+fn call_request(method: &str, path: &str, key: Option<&str>, body: &str) -> String {
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(key) = key {
+        head.push_str(&format!("Authorization: Bearer {key}\r\n"));
+    }
+    format!("{head}\r\n{body}")
+}
+
+/// The job routes over the real server (design §8.18.3 D, §8.17.2): batches, fine-tuning and
+/// videos authenticate first, list what the caller owns, refuse a body that does not decode, and
+/// answer an id the caller does not own with one body whatever the id. Fine-tuning is core: a
+/// server without a license serves it (the legacy premium gate is not carried over).
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike() {
+    let live = Live::open("server_job_routes", Setup::default()).await;
+    let port = live.server.port();
+    let key = live.gateway.key().to_owned();
+    let families = [
+        ("/v1/batches", "batch"),
+        ("/batches", "batch"),
+        ("/v1/fine_tuning/jobs", "ftjob"),
+        ("/fine_tuning/jobs", "ftjob"),
+        ("/v1/videos", "video"),
+        ("/videos", "video"),
+    ];
+    for (base, prefix) in families {
+        let anonymous = send(port, &call_request("GET", base, None, "")).await;
+        assert_eq!(anonymous.status, 401, "GET {base}");
+        let listed = send(port, &call_request("GET", base, Some(&key), "")).await;
+        assert_eq!(listed.status, 200, "GET {base}: {}", listed.body);
+        let page: serde_json::Value = serde_json::from_str(&listed.body).unwrap();
+        assert!(page["data"].is_array(), "GET {base}: {page}");
+
+        let anonymous = send(port, &call_request("POST", base, None, "{}")).await;
+        assert_eq!(anonymous.status, 401, "POST {base}");
+        let malformed = send(port, &call_request("POST", base, Some(&key), "not json")).await;
+        assert_eq!(malformed.status, 400, "POST {base}: {}", malformed.body);
+
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let id = litellm_domain::managed::ManagedId::generate(prefix, ulid::Ulid::new())
+                .unwrap()
+                .to_string();
+            let anonymous = send(
+                port,
+                &call_request("GET", &format!("{base}/{id}"), None, ""),
+            )
+            .await;
+            assert_eq!(anonymous.status, 401, "GET {base}/{id}");
+            let unknown = send(
+                port,
+                &call_request("GET", &format!("{base}/{id}"), Some(&key), ""),
+            )
+            .await;
+            assert_eq!(unknown.status, 404, "GET {base}/{id}: {}", unknown.body);
+            let text = unknown.body.replace(&id, "<id>");
+            answers.push(text);
+        }
+        assert_eq!(
+            answers[0], answers[1],
+            "{base}: an unknown id is told apart by its value"
+        );
+    }
+
+    for base in [
+        "/v1/batches",
+        "/batches",
+        "/v1/fine_tuning/jobs",
+        "/fine_tuning/jobs",
+    ] {
+        let prefix = if base.contains("batches") {
+            "batch"
+        } else {
+            "ftjob"
+        };
+        let id = litellm_domain::managed::ManagedId::generate(prefix, ulid::Ulid::new())
+            .unwrap()
+            .to_string();
+        let path = format!("{base}/{id}/cancel");
+        let anonymous = send(port, &call_request("POST", &path, None, "")).await;
+        assert_eq!(anonymous.status, 401, "POST {path}");
+        let unknown = send(port, &call_request("POST", &path, Some(&key), "")).await;
+        assert_eq!(unknown.status, 404, "POST {path}: {}", unknown.body);
+    }
+
+    for base in ["/v1/videos", "/videos"] {
+        let id = litellm_domain::managed::ManagedId::generate("video", ulid::Ulid::new())
+            .unwrap()
+            .to_string();
+        for (method, tail, body) in [
+            ("GET", format!("/{id}/content"), ""),
+            ("DELETE", format!("/{id}"), ""),
+            ("POST", format!("/{id}/remix"), r#"{"prompt":"again"}"#),
+        ] {
+            let path = format!("{base}{tail}");
+            let anonymous = send(port, &call_request(method, &path, None, body)).await;
+            assert_eq!(anonymous.status, 401, "{method} {path}");
+            let unknown = send(port, &call_request(method, &path, Some(&key), body)).await;
+            assert_eq!(unknown.status, 404, "{method} {path}: {}", unknown.body);
+        }
+        for tail in ["/edits", "/extensions"] {
+            let path = format!("{base}{tail}");
+            let anonymous = send(port, &call_request("POST", &path, None, "{}")).await;
+            assert_eq!(anonymous.status, 401, "POST {path}");
+            let malformed = send(port, &call_request("POST", &path, Some(&key), "not json")).await;
+            assert_eq!(malformed.status, 400, "POST {path}: {}", malformed.body);
+        }
+    }
+}
