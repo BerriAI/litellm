@@ -5243,23 +5243,37 @@ def _long_text_and_its_token_count() -> tuple[str, int]:
 
 
 @pytest.mark.asyncio
-async def test_aembedding_accepts_a_long_text_of_exactly_the_context_window():
+@pytest.mark.parametrize("as_list", [True, False])
+async def test_aembedding_accepts_a_long_text_of_exactly_the_context_window(as_list: bool):
     text, token_count = _long_text_and_its_token_count()
     assert len(text) > 10 * litellm.constants.TIKTOKEN_ENCODE_CHUNK_SIZE_CHARS
     router: Final = _embedding_router(max_input_tokens=token_count)
 
-    response: Final = await router.aembedding(model="embed", input=[text])
+    response: Final = await router.aembedding(model="embed", input=[text] if as_list else text)
 
     assert response.data
 
 
 @pytest.mark.asyncio
-async def test_aembedding_rejects_a_long_text_one_token_over_the_context_window_with_its_exact_count():
+@pytest.mark.parametrize("as_list", [True, False])
+async def test_aembedding_rejects_a_long_text_one_token_over_the_context_window_with_its_exact_count(as_list: bool):
     text, token_count = _long_text_and_its_token_count()
     router: Final = _embedding_router(max_input_tokens=token_count - 1)
 
     with pytest.raises(litellm.ContextWindowExceededError, match=f"Got={token_count}\\b"):
-        await router.aembedding(model="embed", input=[text])
+        await router.aembedding(model="embed", input=[text] if as_list else text)
+
+
+@pytest.mark.parametrize("as_list", [True, False])
+def test_embedding_counts_a_short_text_at_the_context_window_as_its_text_alone(as_list: bool):
+    text: Final = "the board approved a plan"
+    token_count: Final = len(tiktoken.get_encoding("cl100k_base").encode_ordinary(text))
+
+    assert (
+        _embedding_router(max_input_tokens=token_count).embedding(model="embed", input=[text] if as_list else text).data
+    )
+    with pytest.raises(litellm.ContextWindowExceededError, match=f"Got={token_count}\\b"):
+        _embedding_router(max_input_tokens=token_count - 1).embedding(model="embed", input=[text] if as_list else text)
 
 
 @pytest.mark.asyncio
