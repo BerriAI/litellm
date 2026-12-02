@@ -2,6 +2,7 @@ from collections.abc import Mapping, Sequence
 from typing import ClassVar, Final, cast
 
 import litellm
+from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.model_retirement import is_past_deprecation_date
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -113,7 +114,7 @@ class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
 
     def _forwards_penalty(
         self, param: str, *, nonzero: bool, model: str, drop_params: bool, allowed_openai_params: Sequence[str]
-    ) -> bool:
+    ) -> bool | UnsupportedParamsError:
         successor: Final = self.gemini_3_successor_serving(model)
         if successor is None or not nonzero or param in allowed_openai_params:
             return super()._forwards_penalty(
@@ -125,12 +126,11 @@ class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
             )
         if drops_unsupported_params(drop_params):
             return False
-        raise litellm.UnsupportedParamsError(
+        return UnsupportedParamsError(
             status_code=400,
             message=(
-                f"gemini does not support parameters: ['{param}'], for model={model}, which Google now serves with "
-                f"{successor}. To drop it, set `litellm.drop_params=True`, or send allowed_openai_params=['{param}'] "
-                "to pass it through."
+                f"gemini does not support parameters: ['{param}'], for model={model}, since Google replaced it with "
+                f"{successor}. To drop it, set `litellm.drop_params=True`."
             ),
         )
 

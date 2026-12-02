@@ -2361,7 +2361,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
 
     def _forwards_penalty(
         self, param: str, *, nonzero: bool, model: str, drop_params: bool, allowed_openai_params: Sequence[str]
-    ) -> bool:
+    ) -> bool | UnsupportedParamsError:
         return self._supports_penalty_parameters(model)
 
     def _served_thinking_config(
@@ -2533,14 +2533,19 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     pin_consts=pins_fit,
                 )
             elif param in ("frequency_penalty", "presence_penalty"):
-                if self._forwards_penalty(
+                match self._forwards_penalty(
                     param,
                     nonzero=value not in (None, 0),
                     model=model,
                     drop_params=drop_params,
                     allowed_openai_params=allowed_openai_params,
                 ):
-                    optional_params[param] = value
+                    case UnsupportedParamsError() as unsupported:
+                        raise unsupported
+                    case True:
+                        optional_params[param] = value
+                    case False:
+                        pass
             elif param == "logprobs":
                 optional_params["responseLogprobs"] = value
             elif param == "top_logprobs":

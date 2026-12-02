@@ -11090,7 +11090,8 @@ def _function_call_signatures(model: str, custom_llm_provider: str) -> list[obje
         model=model,
         custom_llm_provider=custom_llm_provider,
     )
-    return [part.get("thoughtSignature") for content in contents for part in content["parts"] if "function_call" in part]
+    parts: Final = chain.from_iterable(content["parts"] for content in contents)
+    return [part.get("thoughtSignature") for part in parts if "function_call" in part]
 
 
 def test_ai_studio_sends_the_placeholder_signature_once_a_gemini_3_successor_serves_a_retired_model(
