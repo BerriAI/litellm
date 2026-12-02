@@ -1173,6 +1173,66 @@ class TestOllamaToolCallTransformation:
         assert exc_info.value.status_code == 400
 
     @pytest.mark.parametrize(
+        ("arguments", "expected"),
+        [('{"path": "a.rs"}{"path": "a.rs"}', {"path": "a.rs"}), ("{}{}", {})],
+        ids=["repeated_object", "repeated_empty_object"],
+    )
+    def test_replayed_tool_call_without_an_id_holding_one_distinct_object_stays_one_call(
+        self, arguments: str, expected: object
+    ):
+        messages: Final = cast(
+            list[AllMessageValues],
+            [
+                {"role": "user", "content": "Read a.rs"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"type": "function", "function": {"name": "read_file", "arguments": arguments}}],
+                },
+            ],
+        )
+
+        result: Final = OllamaChatConfig().transform_request(
+            model="qwen3:8b", messages=messages, optional_params={}, litellm_params={}, headers={}
+        )
+
+        assert [tool_call["function"] for tool_call in result["messages"][1]["tool_calls"]] == [
+            {"name": "read_file", "arguments": expected}
+        ]
+
+    def test_replayed_tool_result_is_copied_only_within_its_own_assistant_turn(self):
+        def assistant_turn(arguments: str) -> dict[str, object]:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_abc123", "type": "function", "function": {"name": "exec", "arguments": arguments}}
+                ],
+            }
+
+        messages: Final = cast(
+            list[AllMessageValues],
+            [
+                {"role": "user", "content": "List the files"},
+                assistant_turn('{"cmd": "ls"}'),
+                {"role": "tool", "tool_call_id": "call_abc123", "content": "a.rs"},
+                {"role": "user", "content": "Run ls and pwd"},
+                assistant_turn('{"cmd": "ls"}{"cmd": "pwd"}'),
+                {"role": "tool", "tool_call_id": "call_abc123", "content": "b.rs"},
+            ],
+        )
+
+        result: Final = OllamaChatConfig().transform_request(
+            model="qwen3:8b", messages=messages, optional_params={}, litellm_params={}, headers={}
+        )
+
+        split_call_ids: Final = [tool_call["id"] for tool_call in result["messages"][4]["tool_calls"]]
+        assert len(set(split_call_ids)) == 2
+        assert [
+            (message["tool_call_id"], message["content"]) for message in result["messages"] if message["role"] == "tool"
+        ] == [("call_abc123", "a.rs"), *((call_id, "b.rs") for call_id in split_call_ids)]
+
+    @pytest.mark.parametrize(
         "arguments",
         [
             '{"path": "a.rs"}{"path": "b.rs"} trailing',
