@@ -10,6 +10,7 @@ import respx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
+from starlette.types import Message
 
 import litellm
 from litellm import Router
@@ -216,7 +217,7 @@ async def test_gemini_pass_through_endpoint_forwards_key_and_body(
         "state": {},
     }
 
-    async def receive() -> dict:
+    async def receive() -> Message:
         return {"type": "http.request", "body": body, "more_body": False}
 
     response: Final = await gemini_proxy_route(
@@ -272,7 +273,7 @@ async def _call_gemini_pass_through(
         "state": {},
     }
 
-    async def receive() -> dict:
+    async def receive() -> Message:
         default_body: Final = b"{}" if method == "POST" else b""
         return {"type": "http.request", "body": default_body if body is None else body, "more_body": False}
 
@@ -1302,7 +1303,7 @@ async def test_gemini_pass_through_endpoint_keeps_provider_key_out_of_url(
         "state": {},
     }
 
-    async def receive() -> dict:
+    async def receive() -> Message:
         return {"type": "http.request", "body": b"", "more_body": False}
 
     response: Final = await gemini_proxy_route(
@@ -1321,27 +1322,59 @@ async def test_gemini_pass_through_endpoint_keeps_provider_key_out_of_url(
 
 
 @pytest.mark.asyncio
-async def test_gemini_pass_through_relays_a_redirect_instead_of_sending_the_key_to_its_location(
+@pytest.mark.parametrize(
+    ("api_base", "location", "key_follows"),
+    [
+        ("https://generativelanguage.googleapis.com", "https://redirect-target.test/landing", False),
+        ("https://generativelanguage.googleapis.com", "https://generativelanguage.googleapis.com/landing", True),
+        ("https://generativelanguage.googleapis.com", "https://generativelanguage.googleapis.com:8443/landing", False),
+        ("http://gateway.test", "https://gateway.test/landing", True),
+        ("https://gateway.test", "http://gateway.test/landing", False),
+    ],
+)
+async def test_gemini_pass_through_follows_a_redirect_sending_the_key_only_to_its_origin(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    api_base: str,
+    location: str,
+    key_follows: bool,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.setenv("GEMINI_API_BASE", api_base)
+    endpoint: Final = "v1beta/models/gemini-2.5-flash"
+    respx_mock.get(f"{api_base}/{endpoint}").mock(return_value=httpx.Response(302, headers={"location": location}))
+    redirect_target: Final = respx_mock.get(location).mock(return_value=httpx.Response(200, json={"ok": True}))
+
+    response: Final = await _call_gemini_pass_through("GET", endpoint)
+
+    assert response.status_code == 200
+    assert redirect_target.call_count == 1
+    assert redirect_target.calls[0].request.headers.get("x-goog-api-key") == (
+        "gemini-test-key" if key_follows else None
+    )
+
+
+@pytest.mark.asyncio
+async def test_gemini_pass_through_stops_following_a_redirect_loop(
     respx_mock: "respx.MockRouter",
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """httpx keeps x-goog-api-key on a cross-origin redirect, so the Gemini route does not follow redirects."""
     import httpx
 
     monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
     endpoint: Final = "v1beta/models/gemini-2.5-flash"
-    respx_mock.get(f"https://generativelanguage.googleapis.com/{endpoint}").mock(
-        return_value=httpx.Response(302, headers={"location": "https://redirect-target.test/landing"})
-    )
-    redirect_target: Final = respx_mock.get("https://redirect-target.test/landing").mock(
-        return_value=httpx.Response(200, json={"ok": True})
+    loop: Final = respx_mock.get(f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(302, headers={"location": f"/{endpoint}"})
     )
 
     response: Final = await _call_gemini_pass_through("GET", endpoint)
 
-    assert (response.status_code, response.headers["location"]) == (302, "https://redirect-target.test/landing")
-    assert redirect_target.call_count == 0
+    assert response.status_code == 302
+    assert loop.call_count == httpx.AsyncClient().max_redirects + 1
 
 
 @pytest.mark.asyncio
@@ -1350,7 +1383,7 @@ async def test_pass_through_route_keeps_following_redirects_after_the_gemini_rou
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only the Gemini route stops following redirects; routes on the default client still follow them."""
+    """Routes on the default client follow redirects themselves after the Gemini route used its own client."""
     import httpx
     from unittest.mock import MagicMock
 
@@ -1365,6 +1398,7 @@ async def test_pass_through_route_keeps_following_redirects_after_the_gemini_rou
     respx_mock.get(f"https://generativelanguage.googleapis.com/{endpoint}").mock(
         return_value=httpx.Response(302, headers={"location": "https://redirect-target.test/landing"})
     )
+    respx_mock.get("https://redirect-target.test/landing").mock(return_value=httpx.Response(200, json={"ok": True}))
     respx_mock.get("https://upstream.test/redirect/1").mock(
         return_value=httpx.Response(302, headers={"location": "/get"})
     )

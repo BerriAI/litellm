@@ -1441,10 +1441,54 @@ def _forwarded_query_params(
 
 
 def _upstream_client_params(
-    timeout: float, follow_redirects: bool
+    timeout: float, origin_bound_headers: Collection[str]
 ) -> dict[str, object]:  # mutable-ok: get_async_httpx_client takes a plain dict
-    # follow_redirects joins the client cache key only when it is off, so the other routes keep their shared client
-    return {"timeout": timeout} if follow_redirects else {"timeout": timeout, "follow_redirects": False}
+    return {"timeout": timeout, "follow_redirects": False} if origin_bound_headers else {"timeout": timeout}
+
+
+def _effective_port(url: httpx.URL) -> int | None:
+    return url.port or {"http": 80, "https": 443}.get(url.scheme)
+
+
+def _keeps_origin_bound_headers(url: httpx.URL, location: httpx.URL) -> bool:
+    source: Final = (url.scheme, _effective_port(url))
+    target: Final = (location.scheme, _effective_port(location))
+    return url.host == location.host and (source == target or (source, target) == (("http", 80), ("https", 443)))
+
+
+def _without_headers(request: httpx.Request, names: Collection[str]) -> httpx.Request:
+    dropped: Final = frozenset(name.lower() for name in names)
+    return httpx.Request(
+        request.method,
+        request.url,
+        headers=[(key, value) for key, value in request.headers.multi_items() if key.lower() not in dropped],
+        stream=request.stream,
+        extensions=request.extensions,
+    )
+
+
+async def _follow_redirects_keeping_headers_on_origin(
+    async_client: httpx.AsyncClient,
+    origin_bound_headers: Collection[str],
+    response: httpx.Response,
+    redirects_left: int | None = None,
+) -> httpx.Response:
+    remaining: Final = async_client.max_redirects if redirects_left is None else redirects_left
+    redirect: Final = response.next_request
+    if not origin_bound_headers or redirect is None or remaining == 0:
+        return response
+    await response.aclose()
+    hop: Final = (
+        redirect
+        if _keeps_origin_bound_headers(response.request.url, redirect.url)
+        else _without_headers(redirect, origin_bound_headers)
+    )
+    return await _follow_redirects_keeping_headers_on_origin(
+        async_client,
+        origin_bound_headers,
+        await async_client.send(hop, stream=True, follow_redirects=False),
+        remaining - 1,
+    )
 
 
 def _json_object(value: object) -> Mapping[str, object]:
@@ -1652,7 +1696,7 @@ async def pass_through_request(
     query_params: dict[str, object] | None = None,
     default_query_params: dict | None = None,
     excluded_query_params: Collection[str] = (),
-    follow_redirects: bool = True,
+    origin_bound_headers: Collection[str] = (),
     stream: bool | None = None,
     cost_per_request: float | None = None,
     custom_llm_provider: str | None = None,
@@ -1681,7 +1725,7 @@ async def pass_through_request(
         query_params: The query params
         default_query_params: The default query params to be applied if not overridden by client
         excluded_query_params: Query param names dropped before the request is sent upstream
-        follow_redirects: Whether the upstream client follows redirects; when False, a redirect is relayed to the caller
+        origin_bound_headers: Header names dropped from a followed redirect that leaves the target's origin
         stream: Whether to stream the response
         cost_per_request: Optional field - cost per request to the target endpoint
         custom_llm_provider: Optional field - custom LLM provider for the endpoint
@@ -1863,7 +1907,7 @@ async def pass_through_request(
         resolved_timeout: Final = resolve_pass_through_request_timeout(timeout)
         async_client_obj: Final = get_async_httpx_client(
             llm_provider=httpxSpecialProvider.PassThroughEndpoint,
-            params=_upstream_client_params(resolved_timeout, follow_redirects),
+            params=_upstream_client_params(resolved_timeout, origin_bound_headers),
         )
         async_client: Final = async_client_obj.client
         passthrough_logging_payload: Final = PassthroughStandardLoggingPayload(
@@ -2075,13 +2119,17 @@ async def pass_through_request(
             logging_obj.model_call_details["stream"] = True
 
             if is_multipart:
-                response = await HttpPassThroughEndpointHelpers.make_multipart_http_request(
-                    request=request,
-                    async_client=async_client,
-                    url=url,
-                    headers=outbound_headers,
-                    requested_query_params=requested_query_params,
-                    stream=True,
+                response = await _follow_redirects_keeping_headers_on_origin(
+                    async_client,
+                    origin_bound_headers,
+                    await HttpPassThroughEndpointHelpers.make_multipart_http_request(
+                        request=request,
+                        async_client=async_client,
+                        url=url,
+                        headers=outbound_headers,
+                        requested_query_params=requested_query_params,
+                        stream=True,
+                    ),
                 )
             else:
                 # SigV4-signed callers (Bedrock) supply the exact pre-signed bytes;
@@ -2104,7 +2152,9 @@ async def pass_through_request(
                     )
                 )
 
-                response = await async_client.send(req, stream=stream)
+                response = await _follow_redirects_keeping_headers_on_origin(
+                    async_client, origin_bound_headers, await async_client.send(req, stream=stream)
+                )
 
             upstream_usage = apply_upstream_reported_usage(
                 logging_obj=logging_obj,
@@ -2181,16 +2231,20 @@ async def pass_through_request(
                 status_code=relay_response.status_code,
             )
 
-        response = await HttpPassThroughEndpointHelpers.non_streaming_http_request_handler(
-            request=request,
-            async_client=async_client,
-            url=url,
-            headers=outbound_headers,
-            requested_query_params=requested_query_params,
-            _parsed_body=forwarded_json_body,
-            forward_multipart=is_multipart,
-            raw_body=state_raw_body,
-            raw_response=raw_response,
+        response = await _follow_redirects_keeping_headers_on_origin(
+            async_client,
+            origin_bound_headers,
+            await HttpPassThroughEndpointHelpers.non_streaming_http_request_handler(
+                request=request,
+                async_client=async_client,
+                url=url,
+                headers=outbound_headers,
+                requested_query_params=requested_query_params,
+                _parsed_body=forwarded_json_body,
+                forward_multipart=is_multipart,
+                raw_body=state_raw_body,
+                raw_response=raw_response,
+            ),
         )
         fallback_plan: Final[object] = getattr(getattr(request, "state", None), PASSTHROUGH_FALLBACK_STATE, None)
         if isinstance(fallback_plan, VectorStorePassthroughPlan):
@@ -2757,7 +2811,7 @@ def create_pass_through_route(
     query_params: dict | None = None,
     default_query_params: dict[str, object] | None = None,
     excluded_query_params: Collection[str] = (),
-    follow_redirects: bool = True,
+    origin_bound_headers: Collection[str] = (),
     guardrails: dict[str, object] | None = None,
     config_file_path: str | None = None,
     timeout: float | None = None,
@@ -2910,7 +2964,7 @@ def create_pass_through_route(
                         query_params=final_query_params,
                         default_query_params=cast(dict | None, param_default_query_params),
                         excluded_query_params=excluded_query_params,
-                        follow_redirects=follow_redirects,
+                        origin_bound_headers=origin_bound_headers,
                         stream=is_stream,
                         custom_body=final_custom_body,
                         cost_per_request=cast(float | None, param_cost_per_request),
