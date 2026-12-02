@@ -116,7 +116,7 @@ Use this when one new capability (a provider family, an endpoint family, smart r
 
 1. Change the capability's switch in the bootstrap configuration and validate the file with `litellm-server check-config <file>`. Expected result is exit code 0.
 2. Roll the change out as the configuration documents (confirm the reload route or the restart rule).
-3. Verify. Requests for that capability are refused with the documented error and other capabilities are unaffected. The change appears in `audit_log`.
+3. Verify. Requests for that capability are refused with the documented error and other capabilities are unaffected. The change appears in `audit_log`. Switching guardrails off while a policy requires a guardrail refuses that policy's requests with 503 `policy_unresolvable`; detach the policy first if its traffic has to flow without the guardrail.
 
 ## Reverting a configuration or routing change
 
