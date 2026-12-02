@@ -99,8 +99,7 @@ pub(crate) fn counter(window: &UsageWindow, kind: Kind) -> Counter {
     }
 }
 
-/// The counter Python's `ModelRateLimitingCheck` keeps the same count in
-/// (`UsageCounter.for_deployment`).
+/// The counter Python keeps the same count in (`UsageCounter.for_deployment`).
 fn limit_counter(counter: &LimitCounter) -> Counter {
     Counter {
         scope: Scope::Deployment,

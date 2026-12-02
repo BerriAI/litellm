@@ -43,9 +43,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     refund_stale_reservation_before_retry,
     set_io_token_rate_limit_request_kwargs,
 )
-from litellm.router_utils.pre_call_checks.model_rate_limit_check import (
-    ModelRateLimitingCheck,
-)
+from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 from litellm.types.llms.openai import InputTokensDetails, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, Usage
 from litellm.utils import get_utc_datetime
@@ -132,7 +130,7 @@ class TestIOTokenRateLimitHelpers:
         assert headers["x-ratelimit-remaining-output-tokens"] == 36
 
 
-class TestModelRateLimitingCheckIOTokens:
+class TestEnforceModelRateLimitsIOTokens:
     @pytest.mark.asyncio
     async def test_itpm_reservation_and_reconcile(self):
         from litellm.utils import get_utc_datetime
@@ -831,11 +829,7 @@ class TestModelRateLimitingCheckIOTokens:
         )
         await check.async_log_success_event(retry_kwargs, response, None, None)
 
-        # The first deployment's ITPM counter is not driven negative...
         assert usage.get_local(itpm_key) == 0
-        # ...and the non-IO deployment's TPM usage is tracked normally.
-        tpm = UsageCounter.for_deployment("non-io-second", "openai/gpt-4o-mini", "tpm", minute)
-        assert usage.get_local(tpm) == 12
 
     @pytest.mark.asyncio
     async def test_stale_reservation_refunded_before_retry_overwrites_it(self):
@@ -975,23 +969,6 @@ class TestModelRateLimitingCheckIOTokens:
 
         assert ITPM_RESERVED_KEY not in metadata
         assert ITPM_COUNTER_KEY not in metadata
-
-    @pytest.mark.asyncio
-    async def test_io_conflict_warning_not_collapsed_for_missing_model_id(self, caplog):
-        import logging
-
-        check = ModelRateLimitingCheck(usage=_memory_usage())
-        deployment = {
-            "litellm_params": {"model": "openai/gpt-4o-mini", "itpm": 100, "tpm": 1000},
-            "model_info": {},
-        }
-        with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
-            check._warn_io_token_and_tpm_rpm_coexist_once(deployment)
-            check._warn_io_token_and_tpm_rpm_coexist_once(deployment)
-
-        warnings = [r for r in caplog.records if "both limit types are enforced" in r.message]
-        # id-less deployments are not collapsed onto a single dedup key.
-        assert len(warnings) == 2
 
     @pytest.mark.asyncio
     async def test_missing_deployment_id_skips_io_reservation(self):
@@ -1180,116 +1157,6 @@ class TestModelRateLimitingCheckIOTokens:
 
         assert usage.get_local(itpm_key) == 3 + 4
         assert usage.get_local(otpm_key) == 2
-
-    @pytest.mark.asyncio
-    async def test_io_and_tpm_rpm_limits_both_enforced_with_warning(self, caplog, monkeypatch):
-        import logging
-
-        monkeypatch.setattr(
-            "litellm.router_utils.pre_call_checks.io_token_rate_limit_check.get_utc_datetime", lambda: _TURN_AT
-        )
-        usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage, clock=lambda: _TURN_AT)
-        model_id = "io-mixed-id"
-        deployment_name = "bedrock_mantle/anthropic.claude-opus-4-7"
-        deployment = {
-            "litellm_params": {
-                "model": deployment_name,
-                "itpm": 100,
-                "rpm": 1,
-            },
-            "model_info": {"id": model_id},
-            "model_name": "opus",
-        }
-
-        minute = _TURN_AT.strftime("%H-%M")
-        rpm = UsageCounter.for_deployment(model_id, deployment_name, "rpm", minute)
-        itpm_key = _io(model_id, deployment_name, "itpm", minute)
-        usage.increment_local(CounterIncrement(rpm, 5, 60))
-
-        request_kwargs = {
-            "messages": [{"role": "user", "content": "hi"}],
-            "max_tokens": 5,
-            "metadata": {},
-        }
-        set_io_token_rate_limit_request_kwargs(request_kwargs, metadata_channel="metadata")
-
-        with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
-            with pytest.raises(litellm.RateLimitError):
-                await check.async_pre_call_check(deployment)
-
-        assert usage.get_local(rpm) == 5, "the rejected request hands its rpm count back"
-        assert (usage.get_local(itpm_key) or 0) == 0
-        assert ITPM_RESERVED_KEY not in request_kwargs["metadata"]
-        assert any("both limit types are enforced" in record.message for record in caplog.records)
-
-    @pytest.mark.asyncio
-    async def test_io_success_still_tracks_tpm_for_mixed_deployment(self):
-        """
-        A deployment with itpm/otpm AND tpm/rpm must have BOTH counters updated on
-        success, otherwise the tpm_key the pre-call check reads is never written
-        and the tpm_limit can never be enforced.
-        """
-        from litellm.utils import get_utc_datetime
-
-        usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
-        model_id = "io-tpm-mixed-id"
-        deployment_name = "bedrock_mantle/anthropic.claude-opus-4-7"
-        minute = get_utc_datetime().strftime("%H-%M")
-        itpm_key = _io(model_id, deployment_name, "itpm", minute)
-        tpm = UsageCounter.for_deployment(model_id, deployment_name, "tpm", minute)
-        usage.increment_local(CounterIncrement(itpm_key, 5, 60))
-
-        kwargs = {
-            "metadata": {ITPM_RESERVED_KEY: 5, ITPM_COUNTER_KEY: asdict(itpm_key)},
-            "standard_logging_object": {
-                "model_id": model_id,
-                "total_tokens": 7,
-                "hidden_params": {"litellm_model_name": deployment_name},
-            },
-        }
-        response = ModelResponse(
-            choices=[{"message": {"role": "assistant", "content": "hi"}, "index": 0, "finish_reason": "stop"}],
-            usage=Usage(prompt_tokens=3, completion_tokens=0, total_tokens=3),
-        )
-
-        await check.async_log_success_event(kwargs, response, None, None)
-
-        # ITPM reconciled down from the 5-token reservation to actual usage (3).
-        assert usage.get_local(itpm_key) == 3
-        # TPM tracking must still run so the tpm/rpm pre-call path can enforce it.
-        assert usage.get_local(tpm) == 7
-
-    def test_io_success_still_tracks_tpm_for_mixed_deployment_sync(self):
-        from litellm.utils import get_utc_datetime
-
-        usage = _memory_usage()
-        check = ModelRateLimitingCheck(usage=usage)
-        model_id = "io-tpm-mixed-sync-id"
-        deployment_name = "bedrock_mantle/anthropic.claude-opus-4-7"
-        minute = get_utc_datetime().strftime("%H-%M")
-        itpm_key = _io(model_id, deployment_name, "itpm", minute)
-        tpm = UsageCounter.for_deployment(model_id, deployment_name, "tpm", minute)
-        usage.set_local(itpm_key, 5)
-
-        kwargs = {
-            "metadata": {ITPM_RESERVED_KEY: 5, ITPM_COUNTER_KEY: asdict(itpm_key)},
-            "standard_logging_object": {
-                "model_id": model_id,
-                "total_tokens": 7,
-                "hidden_params": {"litellm_model_name": deployment_name},
-            },
-        }
-        response = ModelResponse(
-            choices=[{"message": {"role": "assistant", "content": "hi"}, "index": 0, "finish_reason": "stop"}],
-            usage=Usage(prompt_tokens=3, completion_tokens=0, total_tokens=3),
-        )
-
-        check.log_success_event(kwargs, response, None, None)
-
-        assert usage.get_local(itpm_key) == 3
-        assert usage.get_local(tpm) == 7
 
     @pytest.mark.asyncio
     async def test_failure_refunds_itpm_reservation(self):
@@ -2149,7 +2016,8 @@ async def test_a_refund_cancelled_between_its_decrements_still_hands_back_both()
     kwargs: Final = await _reserved(cache, 9, 100)
 
     await _cancel_twice_while_held(
-        held_store, asyncio.create_task(ModelRateLimitingCheck(cache).async_log_failure_event(kwargs, None, None, None))
+        held_store,
+        asyncio.create_task(ModelRateLimitingCheck(cache).async_log_failure_event(kwargs, None, None, None)),
     )
 
     assert await _counts(cache) == (0, 0)

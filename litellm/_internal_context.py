@@ -8,11 +8,11 @@ asyncio task and cannot be injected via HTTP request bodies.
 
 import inspect
 from collections.abc import Awaitable, Callable, Generator
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
 from functools import wraps
-from typing import TYPE_CHECKING, Final, ParamSpec, TypeVar, cast
+from typing import TYPE_CHECKING, Final, ParamSpec, TypeAlias, TypeVar, cast
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -32,6 +32,11 @@ internal_parent_request_id: Final[ContextVar[str | None]] = ContextVar("internal
 # separate code paths. Each reads the clock for off-peak pricing, so without a pinned
 # moment they can land on either side of a window boundary and disagree with each other.
 _billing_time: Final[ContextVar[datetime | None]] = ContextVar("billing_time", default=None)
+
+SettleManagedTurn: TypeAlias = Callable[[int], Awaitable[None]]
+ManagedTurnAccounting: TypeAlias = Callable[[], AbstractContextManager[SettleManagedTurn | None]]
+
+managed_turn_tpm_owner: Final[ContextVar[str | None]] = ContextVar("managed_turn_tpm_owner", default=None)
 
 _post_response: Final[ContextVar[bool]] = ContextVar("post_response", default=False)
 

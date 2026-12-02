@@ -442,6 +442,42 @@ async def _websocket_turn_hooks(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("router_minute_pinned")
+async def test_finished_websocket_turn_settles_deployment_tpm_before_the_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_name = "ws-deployment-tpm"
+    deployment_id = "ws-deployment-tpm-id"
+    model = "openai/gpt-5-mini"
+    router = _with_success_callbacks_of(
+        monkeypatch,
+        lambda: Router(
+            model_list=[
+                {
+                    "model_name": model_name,
+                    "litellm_params": {"model": model, "api_key": "sk-fake", "tpm": 70},
+                    "model_info": {"id": deployment_id},
+                }
+            ],
+            optional_pre_call_checks=["enforce_model_rate_limits"],
+        ),
+    )
+    routed, admit_turn, record_turn = await _websocket_turn_hooks(monkeypatch, router, model_name)
+
+    try:
+        await admit_turn({})
+        await record_turn(_open_websocket_turn(routed, "first").litellm_params, 35)
+        assert _deployment_tpm_total(router, deployment_id, model) == 35
+        await admit_turn({})
+        await record_turn(_open_websocket_turn(routed, "second").litellm_params, 35)
+        assert _deployment_tpm_total(router, deployment_id, model) == 70
+        with pytest.raises(litellm.RateLimitError):
+            await admit_turn({})
+    finally:
+        router.discard()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_minute_pinned")
 async def test_usage_based_routing_refuses_the_next_websocket_turn_before_the_finished_turn_s_logging_runs(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -634,6 +670,16 @@ def _io_limited_router(kind: str, **litellm_params: object) -> Router:
 def _minutes_count(router: Router, kind: str, minute: datetime, model: str = "openai/ws-io-unpriced") -> object:
     usage: Final = router._core._usage  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # the store the router counts io tokens in
     return usage.get_local(UsageCounter("global_router", "ws-io-dep", model, minute.strftime("%H-%M"), kind))
+
+
+def _deployment_tpm_total(router: Router, deployment_id: str, model: str) -> float:
+    usage: Final = router._core._usage  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # deployment limit counters
+    counters: Final = tuple(
+        UsageCounter("deployment", deployment_id, model, f"{hour:02d}-{minute:02d}", "tpm")
+        for hour in range(24)
+        for minute in range(60)
+    )
+    return sum(count or 0 for count in usage.get_local_many(counters))
 
 
 _PROVIDER_RESPONSE: Final = {

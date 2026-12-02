@@ -22,6 +22,12 @@ pub struct PreCallChecks {
     listed: Arc<[PreCallCheck]>,
 }
 
+/// What admitting an attempt took, which its `settle` stage settles.
+#[derive(Debug, Default)]
+pub(crate) struct Admitted {
+    rate_limited: enforce_model_rate_limits::Charged,
+}
+
 /// What an attempt's `settle` stage settles.
 pub(crate) enum Settled<'a> {
     /// The tokens a success used, or the ones the provider billed for an answer the attempt
@@ -30,6 +36,8 @@ pub(crate) enum Settled<'a> {
         deployment: &'a Deployment,
         used: TokensUsed,
     },
+    /// An attempt that never reached the provider: everything admitting it took goes back.
+    Unsent(&'a Admitted),
 }
 
 /// Whether the core has stages for `check`. A host runs the ones it does not.
@@ -46,9 +54,7 @@ impl PreCallCheck {
     fn of(check: &OptionalPreCallCheck) -> Option<Self> {
         use OptionalPreCallCheck::*;
         match check {
-            EnforceModelRateLimits => Some(Self::EnforceModelRateLimits(
-                enforce_model_rate_limits::EnforceModelRateLimits,
-            )),
+            EnforceModelRateLimits => Some(Self::EnforceModelRateLimits(Default::default())),
             PromptCaching
             | RouterBudgetLimiting
             | ResponsesApiDeploymentCheck
@@ -80,15 +86,16 @@ impl PreCallChecks {
         cache: &impl RouterCache,
         deployment: &Deployment,
         now: SystemTime,
-    ) -> Result<(), Error> {
+    ) -> Result<Admitted, Error> {
+        let mut admitted = Admitted::default();
         for check in self.listed.iter() {
             match check {
                 PreCallCheck::EnforceModelRateLimits(check) => {
-                    check.admit(cache, deployment, now).await?;
+                    admitted.rate_limited = check.admit(cache, deployment, now).await?;
                 }
             }
         }
-        Ok(())
+        Ok(admitted)
     }
 
     /// Each check's `settle` stage, which Python runs as `async_log_success_event` and
