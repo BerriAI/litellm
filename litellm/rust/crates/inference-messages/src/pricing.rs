@@ -9,10 +9,8 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, stream::BoxStream};
 use litellm_cost::adjust::Margin;
-use litellm_cost::candidates::{
-    AdjustFacts, CallIdentity, Named, PricingTable, TokenCall, price_token_call,
-};
-use litellm_cost::query::TokenUsage;
+use litellm_cost::candidates::{AdjustFacts, Call, CallIdentity, Named, PricingTable, price_call};
+use litellm_cost::query::{CallKind, TokenUsage};
 use litellm_cost::receipt::Receipt;
 use litellm_framer::sse::{SseCodec, SseEvent};
 use litellm_host::interceptors::{Cost, PricedCost, StreamMeter};
@@ -74,9 +72,9 @@ impl PricedCall {
     /// The facts `completion_cost` reads off a native `/v1/messages` result in Python: the route's provider and model,
     /// the model the response names and the deployment facts the proxy sent, discount and margin applied, no row of its
     /// own
-    pub fn token_call(&self, at: jiff::Timestamp) -> TokenCall {
+    pub fn call(&self, at: jiff::Timestamp) -> Call {
         let identity = &self.identity;
-        TokenCall {
+        Call {
             named: Named::Call(CallIdentity {
                 provider: self.provider.clone(),
                 request_model: Some(self.request_model.clone()),
@@ -86,8 +84,10 @@ impl PricedCall {
                 region: identity.region.clone(),
                 ..CallIdentity::default()
             }),
-            usage: self.usage.clone(),
-            requested_model: Some(self.request_model.as_str().into()),
+            kind: CallKind::Tokens {
+                requested_model: Some(self.request_model.as_str().into()),
+                usage: self.usage.clone(),
+            },
             service_tier: self.service_tier.clone(),
             data_residency: identity.data_residency.clone(),
             vertex_location: identity.vertex_location.as_deref().map(Into::into),
@@ -101,14 +101,14 @@ impl PricedCall {
     }
 }
 
-/// Prices a finished Messages call over any catalog through litellm-cost's token-call entry point, the path a host
+/// Prices a finished Messages call over any catalog through litellm-cost's `price_call`, the path a host
 /// with no Python takes as well as the Python bridge
-pub fn price_call<T: PricingTable + ?Sized>(
+pub fn price_messages_call<T: PricingTable + ?Sized>(
     table: &T,
     call: &PricedCall,
     at: jiff::Timestamp,
 ) -> Option<Receipt> {
-    price_token_call(table, call.token_call(at), None::<fn(&str) -> T::Row>)
+    price_call(table, call.call(at), None::<fn(&str) -> T::Row>).into_receipt()
 }
 
 /// The quantities a call is priced on. A `free` call costs nothing at all, the operator's fixed margin included
@@ -1085,7 +1085,7 @@ mod tests {
         fn price(&self, call: &PricedCall) -> Option<Receipt> {
             let context = litellm_model_catalog::PricingContext::default();
             let lookup = litellm_model_catalog::CostLookup::new(self.0.catalog(), &context);
-            price_call(&lookup, call, jiff::Timestamp::now())
+            price_messages_call(&lookup, call, jiff::Timestamp::now())
         }
     }
 

@@ -1,8 +1,8 @@
-//! The typed query documents `price` answers. A caller builds a `PriceQuery` directly (the native Messages route) or
-//! the bridge deserializes one from the facts Python read off its objects. Every kind shares one `Header`: the
-//! candidates to price, where the prices come from, the call facts that pick a rate, and whether discount and margin
-//! apply. Python-shaped interpretation (candidate order, the served tier, reported-cost precedence) happens before a
-//! query is built, never here
+//! The typed query `price` answers. Hosts never build one: `candidates::price_call` walks the candidates for a `Call`
+//! and builds it. Every kind shares one `Header` (the candidates to price, where the prices come from, the call facts
+//! that pick a rate, and whether discount and margin apply), and `CallKind` names the pricing rule and holds what the
+//! host reported for it. Python-shaped interpretation (candidate order, the served tier, reported-cost precedence) happens
+//! before a query is built, never here
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -13,62 +13,31 @@ use crate::price::{CacheReadMode, CacheTtl, Residency, SearchContextSize, Servic
 use crate::row::RowRef;
 use crate::usage::{Characters, DurationMeter, Images, Search, Tokens, Usage, WebSearch};
 
-/// One call to price, tagged by `kind`
+/// One call to price: what every kind shares, and the call's kind with what its pricing rule reads
 #[derive(Clone, Debug, PartialEq)]
+pub struct PriceQuery {
+    pub header: Header,
+    pub kind: CallKind,
+}
+
+/// The kind of call, which names the pricing rule, with what the host reported and only the facts that rule reads. It
+/// is tagged by the call, not by what the call measured, since one call can bill several meters. `Kind` is derived
+/// from it rather than listed beside it, so a kind exists only once something prices it
+#[derive(Clone, Debug, PartialEq, strum::EnumDiscriminants)]
+#[strum_discriminants(name(Kind), derive(Hash))]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Deserialize),
     serde(tag = "kind", rename_all = "snake_case")
 )]
-pub enum PriceQuery {
-    Tokens(Box<TokensQuery>),
-    Image(Header),
-    Speech(Header),
-    Transcription(Header),
-    Ocr(Header),
-    Rerank(Header),
-    Search(Header),
-    VectorStoreSearch(Header),
-    Video(Header),
-    /// Realtime, Live and Responses websocket sessions
-    Session(Header),
-    BatchLine(Header),
-    Guardrail(Header),
-    A2a(Header),
-    Mcp(Header),
-}
-
-/// The kind of a query, named in `Unpriced::NotPorted`
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::VariantArray, strum::IntoStaticStr)]
-pub enum Kind {
-    #[strum(serialize = "tokens")]
-    Tokens,
-    #[strum(serialize = "image")]
-    Image,
-    #[strum(serialize = "speech")]
-    Speech,
-    #[strum(serialize = "transcription")]
-    Transcription,
-    #[strum(serialize = "ocr")]
-    Ocr,
-    #[strum(serialize = "rerank")]
-    Rerank,
-    #[strum(serialize = "search")]
-    Search,
-    #[strum(serialize = "vector_store_search")]
-    VectorStoreSearch,
-    #[strum(serialize = "video")]
-    Video,
-    #[strum(serialize = "session")]
-    Session,
-    #[strum(serialize = "batch_line")]
-    BatchLine,
-    #[strum(serialize = "guardrail")]
-    Guardrail,
-    #[strum(serialize = "a2a")]
-    A2a,
-    #[strum(serialize = "mcp")]
-    Mcp,
+pub enum CallKind {
+    /// A chat, Messages or Responses call billed by its tokens
+    Tokens {
+        /// The model the client asked for, which decides the Azure AI Model Router fee
+        #[cfg_attr(feature = "serde", serde(default))]
+        requested_model: Option<Box<str>>,
+        usage: TokenUsage,
+    },
 }
 
 /// What every kind carries
@@ -202,17 +171,6 @@ pub struct ReportedCost {
     pub usd: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-pub struct TokensQuery {
-    #[cfg_attr(feature = "serde", serde(flatten))]
-    pub header: Header,
-    pub usage: TokenUsage,
-    /// The model the client asked for, which decides the Azure AI Model Router fee
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub requested_model: Option<Box<str>>,
-}
-
 /// Billed quantities of a token call, with the overlap between cached and per-modality counts already removed
 #[derive(Clone, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(default))]
@@ -272,27 +230,6 @@ pub struct WebSearchUse {
     /// `web_search_options.search_context_size` of the request, read only by providers that price per call
     #[cfg_attr(feature = "serde", serde(default))]
     pub context: Option<SearchContextSize>,
-}
-
-impl PriceQuery {
-    pub fn kind(&self) -> Kind {
-        match self {
-            Self::Tokens(_) => Kind::Tokens,
-            Self::Image(_) => Kind::Image,
-            Self::Speech(_) => Kind::Speech,
-            Self::Transcription(_) => Kind::Transcription,
-            Self::Ocr(_) => Kind::Ocr,
-            Self::Rerank(_) => Kind::Rerank,
-            Self::Search(_) => Kind::Search,
-            Self::VectorStoreSearch(_) => Kind::VectorStoreSearch,
-            Self::Video(_) => Kind::Video,
-            Self::Session(_) => Kind::Session,
-            Self::BatchLine(_) => Kind::BatchLine,
-            Self::Guardrail(_) => Kind::Guardrail,
-            Self::A2a(_) => Kind::A2a,
-            Self::Mcp(_) => Kind::Mcp,
-        }
-    }
 }
 
 impl Basis {
@@ -491,30 +428,5 @@ mod tests {
             BTreeMap::from([((TokenKind::Text, CacheTtl::OneHour), 30)])
         );
         assert!(billed.durations.is_empty());
-    }
-
-    #[cfg(feature = "serde")]
-    #[rstest]
-    #[case::tokens(serde_json::json!({"kind": "tokens", "usage": {"prompt_tokens": 3}}), Kind::Tokens)]
-    #[case::session(serde_json::json!({"kind": "session"}), Kind::Session)]
-    #[case::vector_store(serde_json::json!({"kind": "vector_store_search"}), Kind::VectorStoreSearch)]
-    fn a_query_deserializes_by_kind(#[case] body: serde_json::Value, #[case] expected: Kind) {
-        let header = serde_json::json!({
-            "candidates": [{"model": "claude-opus-4-8", "provider": "anthropic"}],
-            "source": {"from": "catalog"},
-            "basis": {"service_tier": "priority", "at": "2026-08-26T07:00:00Z"},
-            "adjustments": {"policy": "apply", "provider": "anthropic"},
-        });
-        let merged: serde_json::Map<String, serde_json::Value> = header
-            .as_object()
-            .unwrap()
-            .clone()
-            .into_iter()
-            .chain(body.as_object().unwrap().clone())
-            .collect();
-        let query: PriceQuery = serde_json::from_value(serde_json::Value::Object(merged)).unwrap();
-
-        assert_eq!(query.kind(), expected);
-        assert_eq!(<&'static str>::from(query.kind()), body["kind"]);
     }
 }

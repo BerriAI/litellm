@@ -38,7 +38,7 @@ pub use host_services::{
 pub use interrupted::OutputCount;
 pub use litellm_inference::Error;
 pub use pre_request::PreRequestHooks;
-pub use pricing::{PricedCall, Pricing, PricingIdentity, billable_tier, price_call};
+pub use pricing::{PricedCall, Pricing, PricingIdentity, billable_tier, price_messages_call};
 pub use safeguards::Safeguards;
 pub use transport::{
     Delivered, Transport, TransportRequest, TransportResponse, UnencodableHeader, UnsendableUrl,

@@ -8,8 +8,8 @@ use crate::price::{
     Price, Prices, ServiceTier, TokenKind, When,
 };
 use crate::query::{
-    AdjustmentPolicy, Basis, Candidate, Header, Modalities, PriceSource, Provider, TokenUsage,
-    TokensQuery,
+    AdjustmentPolicy, Basis, CallKind, Candidate, Header, Modalities, PriceQuery, PriceSource,
+    Provider, TokenUsage,
 };
 use crate::row::{LoweredRow, Provenance, RowFacts, RowPrices, RowRef, RowSource};
 use crate::schedule::{Schedule, Window};
@@ -360,8 +360,8 @@ fn fixture_price(key: &str) -> Option<(Meter, ServiceTier, Band)> {
 }
 
 /// A catalog-priced token query for one candidate, with discount and margin keyed on its provider
-pub(crate) fn tokens_query(provider: Provider, model: &str, usage: TokenUsage) -> TokensQuery {
-    TokensQuery {
+pub(crate) fn tokens_query(provider: Provider, model: &str, usage: TokenUsage) -> PriceQuery {
+    PriceQuery {
         header: Header {
             adjustments: AdjustmentPolicy::Apply {
                 provider: Some(provider.to_string().into()),
@@ -373,7 +373,9 @@ pub(crate) fn tokens_query(provider: Provider, model: &str, usage: TokenUsage) -
             basis: basis(),
             reported: None,
         },
-        usage,
-        requested_model: None,
+        kind: CallKind::Tokens {
+            requested_model: None,
+            usage,
+        },
     }
 }

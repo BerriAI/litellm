@@ -148,12 +148,12 @@ fn is_positive_cost(value: &Value) -> bool {
 mod tests {
     use litellm_cost::adjust::{Discounts, MarginRule, Margins};
     use litellm_cost::candidates::{
-        AdjustFacts, CallIdentity, Named, PricingRows, TokenCall, Tried, candidates,
-        price_token_call, pricing_rows,
+        AdjustFacts, Call, CallIdentity, Named, PricingRows, Tried, candidates, price_call,
+        pricing_rows,
     };
     use litellm_cost::query::{
-        AdjustmentPolicy, Basis, Candidate, Header, Modalities, PriceQuery, PriceSource, Provider,
-        TokenUsage, TokensQuery,
+        AdjustmentPolicy, Basis, CallKind, Candidate, Header, Modalities, PriceQuery, PriceSource,
+        Provider, TokenUsage,
     };
     use litellm_cost::receipt::{PriceOutcome, Unpriced};
     use litellm_cost::row::RowSource;
@@ -179,7 +179,7 @@ mod tests {
     }
 
     fn query(source: PriceSource) -> PriceQuery {
-        PriceQuery::Tokens(Box::new(TokensQuery {
+        PriceQuery {
             header: Header {
                 candidates: vec![Candidate {
                     model: MODEL.into(),
@@ -199,9 +199,11 @@ mod tests {
                 },
                 reported: None,
             },
-            usage: usage(),
-            requested_model: None,
-        }))
+            kind: CallKind::Tokens {
+                requested_model: None,
+                usage: usage(),
+            },
+        }
     }
 
     fn usage() -> TokenUsage {
@@ -317,7 +319,7 @@ mod tests {
     }
 
     /// The Rust host prices a `/v1/messages` Claude call from the document it parsed, with no Python, through
-    /// `litellm_cost::candidates::priced`, the entry point the Python host prices through. It bills the row the walk
+    /// `litellm_cost::candidates::price_call`, the entry point the Python host prices through. It bills the row the walk
     /// picks at the rates that row declares
     #[rstest]
     #[case::anthropic("anthropic", "claude-opus-5-5", "claude-opus-5-5")]
@@ -347,12 +349,14 @@ mod tests {
         let rate = |key: &str| row[key].as_f64().unwrap();
         let listed = 1000.0 * rate("input_cost_per_token") + 100.0 * rate("output_cost_per_token");
 
-        let receipt = price_token_call(
+        let receipt = price_call(
             &lookup,
-            TokenCall {
+            Call {
                 named: Named::Call(call),
-                usage: usage(),
-                requested_model: Some(request_model.into()),
+                kind: CallKind::Tokens {
+                    requested_model: Some(request_model.into()),
+                    usage: usage(),
+                },
                 service_tier: None,
                 data_residency: None,
                 vertex_location: None,
@@ -364,6 +368,7 @@ mod tests {
             },
             None::<fn(&str) -> LoweredRow>,
         )
+        .into_receipt()
         .expect("the call prices");
 
         assert!(listed > 0.0);

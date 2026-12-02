@@ -5,15 +5,15 @@
 use crate::money::{UnitPrice, Usd};
 use crate::price::{CacheTtl, Meter, TokenKind};
 use crate::priced::{Line, Quantity, Side};
-use crate::query::{FlatRates, Kind, TokensQuery};
+use crate::query::{FlatRates, Kind};
 use crate::receipt::{BilledRates, PriceOutcome, Receipt, Unpriced};
 use crate::row::RowSource;
 
-use super::{apply_adjustments, breakdown};
+use super::{TokensQuery, apply_adjustments, breakdown};
 
 pub(super) fn price<S: RowSource>(
     source: &S,
-    query: &TokensQuery,
+    query: &TokensQuery<'_>,
     rates: &FlatRates,
 ) -> PriceOutcome {
     let Some(candidate) = query.header.candidates.first() else {
@@ -22,7 +22,7 @@ pub(super) fn price<S: RowSource>(
     if query.usage.web_search.is_some() {
         return Unpriced::NotPorted(Kind::Tokens).into();
     }
-    let usage = &query.usage;
+    let usage = query.usage;
     let cache_read = rates.cache_read.unwrap_or(rates.input);
     let cache_write = rates.cache_write.unwrap_or(rates.input);
     let cached = usage.cache_read_total();
@@ -99,7 +99,7 @@ pub(super) fn price<S: RowSource>(
         basis: query.header.basis.clone(),
         total: 0.0,
     };
-    apply_adjustments(source, query, candidate, receipt).into()
+    apply_adjustments(source, query.header, candidate, receipt).into()
 }
 
 #[cfg(test)]
@@ -107,7 +107,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::query::{CacheReads, CacheWrites, PriceSource, Provider, TokenUsage};
+    use crate::query::{CacheReads, CacheWrites, CallKind, PriceSource, Provider, TokenUsage};
     use crate::testing::{TestSource, tokens_query, usage};
 
     fn flat(cache_read: Option<f64>, cache_write: Option<f64>) -> FlatRates {
@@ -140,14 +140,20 @@ mod tests {
     #[case::cache_rates_default_to_input(flat(None, None), (100.0, 45.0))]
     fn custom_pricing_bills_flat_rates(#[case] rates: FlatRates, #[case] expected: (f64, f64)) {
         let query = tokens_query(Provider::Anthropic, "custom", cached());
-        let query = TokensQuery {
+        let query = crate::query::PriceQuery {
             header: crate::query::Header {
                 source: PriceSource::FlatPerToken(rates),
                 ..query.header
             },
             ..query
         };
-        let PriceOutcome::Priced(receipt) = price(&TestSource::default(), &query, &rates) else {
+        let CallKind::Tokens { usage, .. } = &query.kind;
+        let tokens = TokensQuery {
+            header: &query.header,
+            usage,
+            requested_model: None,
+        };
+        let PriceOutcome::Priced(receipt) = price(&TestSource::default(), &tokens, &rates) else {
             panic!("custom pricing always prices");
         };
         assert_eq!((receipt.prompt.get(), receipt.completion.get()), expected);
