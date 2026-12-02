@@ -305,3 +305,168 @@ mod sql_checks {
         assert_eq!((counts.uncertain, counts.old_non_terminal), (0, 0));
     }
 }
+
+mod seeder {
+    use std::collections::{BTreeMap, HashMap};
+
+    use ::xtask::XtaskError;
+    use litellm_domain::keys::parse_key;
+    use litellm_test_suite::SupportError;
+    use litellm_test_suite::bench_dataset::{
+        BACKGROUND_KEYS_FILE, HOT_KEYS_FILE, KEYS_PER_TEAM, ORGS, SeedArgs, TEAMS_PER_ORG, build,
+        run_seed,
+    };
+    use litellm_test_suite::dist_dir;
+    use litellm_test_suite::pg::TestDb;
+    use litellm_test_suite::tenant::TenantFixture;
+    use ulid::Ulid;
+
+    fn args(url: &str, keys_out: &std::path::Path, extra: &[&str]) -> SeedArgs {
+        let mut flags: Vec<String> = vec![
+            "--db-url".to_owned(),
+            url.to_owned(),
+            "--keys-out".to_owned(),
+            keys_out.display().to_string(),
+            "--policy".to_owned(),
+            "owned-test-case".to_owned(),
+        ];
+        flags.extend(extra.iter().map(|s| (*s).to_owned()));
+        SeedArgs::parse(&flags).unwrap()
+    }
+
+    #[tokio::test]
+    async fn seeder_refuses_a_database_that_already_has_organizations() {
+        let db = TestDb::fresh("bench_seed_occupied").unwrap();
+        let pool = db.pool().await.unwrap();
+        TenantFixture::insert_org_team_key(&pool).await.unwrap();
+        pool.close().await;
+        let out = dist_dir("bench_seed_occupied").unwrap().join("keys");
+        let err = run_seed(&args(&db.url(), &out, &[])).await.unwrap_err();
+        assert!(matches!(err, SupportError::Fixture(_)), "{err}");
+        assert!(!out.join(HOT_KEYS_FILE).exists());
+        let pool = db.pool().await.unwrap();
+        let orgs = litellm_test_suite::bench_dataset::organization_count(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        assert_eq!(orgs, 1, "the refused run must not have written anything");
+    }
+
+    #[tokio::test]
+    async fn seeder_refuses_non_bench_database_names() {
+        let out = dist_dir("bench_seed_names").unwrap().join("keys");
+        let bench_policy = |url: &str| {
+            SeedArgs::parse(&[
+                "--db-url".to_owned(),
+                url.to_owned(),
+                "--keys-out".to_owned(),
+                out.display().to_string(),
+            ])
+            .unwrap()
+        };
+        for name in [
+            "litellm_rust_test",
+            "litellm_rust_bench_t_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "litellm_production",
+            "postgres",
+        ] {
+            // The unreachable host proves the refusal comes before any connection.
+            let url = format!("postgres://unused.invalid/{name}");
+            let err = run_seed(&bench_policy(&url)).await.unwrap_err();
+            assert!(
+                matches!(err, SupportError::Xtask(XtaskError::ForeignDatabase(_))),
+                "{name}: {err}"
+            );
+        }
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn background_key_list_is_zipf_weighted_with_s_1() {
+        let data = build(7);
+        let list = data.background_key_ids(100_000);
+        assert_eq!(list.len(), 100_000);
+        let org_of: HashMap<Ulid, usize> = data
+            .orgs
+            .iter()
+            .enumerate()
+            .flat_map(|(i, org)| {
+                org.teams
+                    .iter()
+                    .flat_map(|team| team.keys.iter().map(move |key| (key.id, i)))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut per_org: BTreeMap<usize, usize> = BTreeMap::new();
+        for key in &list {
+            *per_org.entry(org_of[key]).or_default() += 1;
+        }
+        assert!(
+            !per_org.contains_key(&0),
+            "the hot organization is not background"
+        );
+        let first = per_org[&1] as f64;
+        for rank in [2usize, 5, 10, 50] {
+            let ratio = first / per_org[&rank] as f64;
+            assert!(
+                (ratio - rank as f64).abs() < 0.05 * rank as f64,
+                "rank {rank}: ratio {ratio}"
+            );
+        }
+        assert_eq!(per_org.len(), ORGS - 1);
+    }
+
+    #[test]
+    fn short_background_list_truncates_the_tail_and_keeps_its_length() {
+        let data = build(7);
+        let list = data.background_key_ids(2_000);
+        assert_eq!(list.len(), 2_000);
+        let distinct: std::collections::HashSet<_> = list.iter().collect();
+        assert!(distinct.len() < ORGS * TEAMS_PER_ORG * KEYS_PER_TEAM);
+    }
+
+    #[test]
+    fn the_same_seed_builds_the_same_ids() {
+        let (a, b, c) = (build(3), build(3), build(4));
+        assert_eq!(a.orgs[0].id, b.orgs[0].id);
+        assert_ne!(a.orgs[0].id, c.orgs[0].id);
+        assert_eq!(a.orgs.len(), ORGS);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn seeding_writes_authenticating_secrets_and_a_report_without_the_url() {
+        let db = TestDb::fresh("bench_seed_full").unwrap();
+        let out = dist_dir("bench_seed_full").unwrap().join("keys");
+        let report = run_seed(&args(&db.url(), &out, &["--background-list-len", "500"]))
+            .await
+            .unwrap();
+        assert_eq!(report.organizations, ORGS);
+        assert_eq!(report.keys, ORGS * TEAMS_PER_ORG * KEYS_PER_TEAM);
+        assert_eq!(report.hot_keys, TEAMS_PER_ORG * KEYS_PER_TEAM);
+        assert_eq!(report.background_entries, 500);
+        let text = report.to_toml();
+        assert!(!text.contains("postgres://"), "{text}");
+        assert!(!text.contains(db.name()), "{text}");
+
+        let hot = std::fs::read_to_string(out.join(HOT_KEYS_FILE)).unwrap();
+        let secrets: Vec<&str> = hot.split(',').collect();
+        assert_eq!(secrets.len(), report.hot_keys);
+        let background = std::fs::read_to_string(out.join(BACKGROUND_KEYS_FILE)).unwrap();
+        assert_eq!(background.split(',').count(), 500);
+        assert!(secrets.iter().all(|s| !background.contains(s)));
+
+        let parsed = parse_key(secrets[0]).unwrap();
+        let pool = db.pool().await.unwrap();
+        let matching = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!" FROM api_keys WHERE key_hash = $1 AND key_prefix = $2"#,
+            parsed.hash.0.as_slice(),
+            parsed.prefix.to_string()
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        assert_eq!(matching, 1);
+    }
+}
