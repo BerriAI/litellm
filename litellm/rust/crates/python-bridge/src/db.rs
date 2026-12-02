@@ -70,7 +70,7 @@ impl Observer for PythonEvents {
     }
 }
 
-/// The native pool's endpoint for the url Prisma connects with.
+/// The Rust pool's endpoint for the url Prisma connects with.
 #[pyclass(frozen, name = "DatabaseEndpoint")]
 pub(crate) struct DatabaseEndpoint(Endpoint);
 
@@ -117,7 +117,7 @@ impl DatabaseEndpoint {
 }
 
 #[pyclass(frozen)]
-pub(crate) struct NativeDatabase {
+pub(crate) struct RustDatabase {
     writer_endpoint: Endpoint,
     reader_endpoint: Option<Endpoint>,
     pools: Pools,
@@ -125,15 +125,15 @@ pub(crate) struct NativeDatabase {
 }
 
 pyo3::create_exception!(
-    _native,
-    NativeDatabaseFailure,
+    _rust,
+    RustDatabaseFailure,
     pyo3::exceptions::PyException,
     "A native database operation failed. The kind attribute is litellm-db's ErrorKind, and unavailable and requeue_safe are the error's is_unavailable and is_requeue_safe."
 );
 
 pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
     let kind: &'static str = error.kind().into();
-    let failure = NativeDatabaseFailure::new_err(litellm_error::Report::new(&error).to_string());
+    let failure = RustDatabaseFailure::new_err(litellm_error::Report::new(&error).to_string());
     let decided = Python::attach(|py| {
         let value = failure.value(py);
         value.setattr("kind", kind)?;
@@ -146,7 +146,7 @@ pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
     }
 }
 
-impl NativeDatabase {
+impl RustDatabase {
     /// What a Rust repository needs to run its queries on these pools. Statements are named only when both
     /// sides name them, since a read can land on either.
     pub(crate) fn repository_database(&self) -> PyResult<litellm_repositories::Database> {
@@ -165,7 +165,7 @@ impl NativeDatabase {
 }
 
 #[pymethods]
-impl NativeDatabase {
+impl RustDatabase {
     #[staticmethod]
     #[pyo3(signature = (events, writer, reader=None))]
     fn connect<'py>(
@@ -178,7 +178,7 @@ impl NativeDatabase {
         let reader = reader.map(|reader| reader.0.clone());
         crate::execution::run_async_value(py, async move {
             let pools = Pools::new(&writer, reader.as_ref()).map_err(map_error)?;
-            Ok(NativeDatabase {
+            Ok(RustDatabase {
                 writer_endpoint: writer,
                 reader_endpoint: reader,
                 pools,

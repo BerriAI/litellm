@@ -1808,14 +1808,15 @@ class Logging(LiteLLMLoggingBaseClass):
             **additional_params,
         )
 
-    def update_messages(self, messages: list[AllMessageValues]):
+    def update_messages(self, messages: str | Sequence[object]):
         """
         Update the logged value of the messages in the model_call_details
 
         Allows pre-call hooks to update the messages before the call is made
         """
-        self.messages = messages
-        self.model_call_details["messages"] = messages
+        logged: Final = [{"role": "user", "content": messages}] if isinstance(messages, str) else messages
+        self.messages = logged
+        self.model_call_details["messages"] = logged
 
     def should_run_prompt_management_hooks(
         self,
@@ -6659,7 +6660,10 @@ class Logging(LiteLLMLoggingBaseClass):
         streamed_message_id: Final = self.streamed_anthropic_message_id
         if streamed_message_id is None:
             return logged
-        return logged.model_copy(update={"id": streamed_message_id})
+        keyed: Final = logged.model_copy(update={"id": streamed_message_id})
+        if logged.id != streamed_message_id:
+            set_hidden_params(keyed, {**(get_hidden_params(logged) or {}), "provider_response_id": logged.id})
+        return keyed
 
     def record_native_messages_logging_override(self, response: Response, config: "AnthropicConfig | None") -> None:
         self._native_messages_logging_override = None if config is None else (response, config)

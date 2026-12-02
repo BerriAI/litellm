@@ -88,7 +88,7 @@ pub struct Registration {
 
 impl Registration {
     /// How often `config` names this callback under a spelling served here.
-    pub(crate) fn named(&self, config: &Config) -> usize {
+    pub(crate) fn count_served_spellings(&self, config: &Config) -> usize {
         self.spellings
             .iter()
             .filter(|spelling| spelling.serving == Serving::Rust)
@@ -186,7 +186,7 @@ fn spelling(list: List, written: &Value) -> Option<&'static Spelling> {
 
 /// What `config` names that the gateway does not serve, each as the config spells it: a spelling
 /// the table leaves to Python by its own name, and anything the table does not hold by its list.
-pub(crate) fn unserved(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
+pub(crate) fn unserved_callbacks(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     List::VARIANTS.iter().flat_map(move |list| {
         list.of(config)
             .filter_map(move |written| match spelling(*list, written) {
@@ -199,9 +199,9 @@ pub(crate) fn unserved(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
 
 /// Whether a callback `config` names, and the gateway serves, reads `fact`.
 pub(crate) fn reads(config: &Config, fact: HostFact) -> bool {
-    TABLE
-        .iter()
-        .any(|registration| registration.reads.contains(&fact) && registration.named(config) > 0)
+    TABLE.iter().any(|registration| {
+        registration.reads.contains(&fact) && registration.count_served_spellings(config) > 0
+    })
 }
 
 #[cfg(test)]
@@ -230,7 +230,7 @@ mod tests {
         #[case] litellm_settings: &str,
         #[case] refused: &[&str],
     ) {
-        let unserved: Vec<Box<str>> = unserved(&config(litellm_settings)).collect();
+        let unserved: Vec<Box<str>> = unserved_callbacks(&config(litellm_settings)).collect();
         assert_eq!(
             unserved.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
             refused
@@ -258,7 +258,10 @@ mod tests {
         #[case] litellm_settings: &str,
         #[case] expected: usize,
     ) {
-        assert_eq!(PROMETHEUS.named(&config(litellm_settings)), expected);
+        assert_eq!(
+            PROMETHEUS.count_served_spellings(&config(litellm_settings)),
+            expected
+        );
     }
 
     #[rstest]

@@ -3,7 +3,7 @@ use std::{num::NonZeroUsize, time::Duration};
 use litellm_python_compat::{
     lenient::{IsTrue, LaxBool, StrBool, Truthy},
     number::seconds,
-    pydantic::{lax_float, lax_int},
+    pydantic::{validate_float, validate_int},
 };
 use litellm_secret_value::SecretValue;
 use serde::{Deserialize, Deserializer, de::Error as _};
@@ -35,7 +35,7 @@ fn cost_discounts<'de, D: Deserializer<'de>>(
         .filter_map(|(key, fraction)| match key {
             Python::Str(key) => Some((
                 key,
-                lax_float(&fraction).filter(|fraction| fraction.is_finite())?,
+                validate_float(&fraction).filter(|fraction| fraction.is_finite())?,
             )),
             _ => None,
         })
@@ -66,7 +66,7 @@ fn user_api_key_cache_ttl<'de, D: Deserializer<'de>>(
 ) -> Result<Option<Duration>, D::Error> {
     Option::<litellm_python_compat::Value>::deserialize(deserializer)?
         .map(|value| {
-            lax_float(&value)
+            validate_float(&value)
                 .and_then(|value| seconds(value).ok())
                 .ok_or_else(|| D::Error::custom("expected a finite number of seconds"))
         })
@@ -80,7 +80,7 @@ fn user_api_key_cache_max_size<'de, D: Deserializer<'de>>(
 ) -> Result<Option<NonZeroUsize>, D::Error> {
     Option::<litellm_python_compat::Value>::deserialize(deserializer)?
         .map(|value| {
-            lax_int(&value)
+            validate_int(&value)
                 .and_then(|number| usize::try_from(number).ok())
                 .and_then(NonZeroUsize::new)
                 .ok_or_else(|| D::Error::custom("expected an integer greater than zero"))
@@ -332,6 +332,8 @@ pub struct LiteLlmSettings {
     pub route_all_chat_openai_to_responses: Option<bool>,
     #[serde_as(as = "LaxBool")]
     pub gemini_live_defer_setup: Option<bool>,
+    #[serde_as(as = "LaxBool")]
+    pub return_response_headers: Option<bool>,
     pub anthropic_prompt_caching_ttl: Option<String>,
     pub model_cost_map_url: Option<SecretValue>,
     pub blog_posts_url: Option<SecretValue>,
