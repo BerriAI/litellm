@@ -44,7 +44,7 @@ mod legacy;
 mod oauth;
 mod rest;
 mod servers;
-mod sessions;
+pub(crate) mod sessions;
 
 pub(super) const HOST: &str = "gateway.test";
 pub(super) const ALLOWED_ORIGIN: &str = "https://app.example.com";

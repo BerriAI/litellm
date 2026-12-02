@@ -299,6 +299,18 @@ impl ServerProcess {
         }
     }
 
+    /// Sends `SIGKILL` to this child only and reaps it: the process dies without running any
+    /// shutdown step, as in a crash or an OOM kill.
+    pub fn sigkill(&mut self) -> Result<ExitStatus, SupportError> {
+        self.child.kill()?;
+        Ok(self.child.wait()?)
+    }
+
+    /// The process id of this child.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Waits up to `timeout` for the child to exit.
     pub async fn wait_exit(&mut self, timeout: Duration) -> Result<ExitStatus, SupportError> {
         let deadline = Instant::now() + timeout;
@@ -410,4 +422,100 @@ pub fn replace_file(path: &Path, text: &str) -> Result<(), SupportError> {
     file.sync_all()?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Several `litellm-server` children that share one configuration, environment, database and
+/// Redis namespace, each started in a directory of its own (`<case>_<n>`). A member is only ever
+/// signalled through its own [`ServerProcess`], so a test kills nothing but the children it
+/// started. Declare the group after the `TestDb` it uses.
+#[derive(Debug)]
+pub struct ServerGroup {
+    case: String,
+    config_toml: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    members: Vec<ServerProcess>,
+}
+
+impl ServerGroup {
+    /// Starts `count` members with the same `config_toml`, `args` and exactly `env`.
+    pub fn start(
+        case: &str,
+        count: usize,
+        config_toml: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<ServerGroup, SupportError> {
+        let mut group = ServerGroup {
+            case: case.to_owned(),
+            config_toml: config_toml.to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            env: env
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+            members: Vec::with_capacity(count),
+        };
+        for _ in 0..count {
+            group.add_member()?;
+        }
+        Ok(group)
+    }
+
+    /// Starts one more member (for example the replacement of a restarted one) and returns its
+    /// index.
+    pub fn add_member(&mut self) -> Result<usize, SupportError> {
+        let index = self.members.len();
+        let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        let env: Vec<(&str, &str)> = self
+            .env
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        let member = ServerProcess::spawn(
+            &format!("{}_{index}", self.case),
+            &self.config_toml,
+            &args,
+            &env,
+        )?;
+        self.members.push(member);
+        Ok(index)
+    }
+
+    /// The number of members started so far, killed ones included.
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    /// Whether no member was started.
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    /// The member at `index`.
+    pub fn member(&self, index: usize) -> Result<&ServerProcess, SupportError> {
+        self.members
+            .get(index)
+            .ok_or_else(|| SupportError::Fixture(format!("no server member {index}")))
+    }
+
+    /// The member at `index`, for the calls that need `&mut` (`sigkill`, `wait_exit`).
+    pub fn member_mut(&mut self, index: usize) -> Result<&mut ServerProcess, SupportError> {
+        self.members
+            .get_mut(index)
+            .ok_or_else(|| SupportError::Fixture(format!("no server member {index}")))
+    }
+
+    /// Waits until the member at `index` answers `/health/ready`.
+    pub async fn wait_ready(&self, index: usize, timeout: Duration) -> Result<(), SupportError> {
+        self.member(index)?.wait_ready(timeout).await
+    }
+
+    /// Waits until every member answers `/health/ready`.
+    pub async fn wait_all_ready(&self, timeout: Duration) -> Result<(), SupportError> {
+        for member in &self.members {
+            member.wait_ready(timeout).await?;
+        }
+        Ok(())
+    }
 }

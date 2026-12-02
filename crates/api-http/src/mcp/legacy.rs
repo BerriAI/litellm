@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::Authenticated;
 use super::handler::GatewayHandler;
+use super::policy::{DownstreamTransport, ProtocolPolicy};
 use super::routes::{McpHttp, admit, refusal};
 use crate::session::{form_pairs, only};
 
@@ -40,7 +41,6 @@ const ENDPOINT_PATH: &str = "/mcp/sse/messages";
 const STREAM_BUFFER: usize = 64;
 const SESSION_BUFFER: usize = 64;
 const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
-const REMOVED_VERSION: &str = "2026-07-28";
 const KEEP_ALIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct LegacySession {
@@ -228,12 +228,14 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn removed_version(parts: &http::request::Parts) -> bool {
+/// Whether the request names a version that is not valid on HTTP+SSE (the table of
+/// `ProtocolPolicy::transport_allows`; today `2026-07-28`).
+fn removed_version(protocol: &ProtocolPolicy, parts: &http::request::Parts) -> bool {
     parts
         .headers
         .get(PROTOCOL_VERSION_HEADER)
         .and_then(|value| value.to_str().ok())
-        == Some(REMOVED_VERSION)
+        .is_some_and(|version| !protocol.transport_allows(version, DownstreamTransport::LegacySse))
 }
 
 fn frame(event: &str, data: &str) -> Bytes {
@@ -242,7 +244,7 @@ fn frame(event: &str, data: &str) -> Bytes {
 
 async fn open<F: McpFlows>(State(st): State<Arc<McpHttp<F>>>, request: Request<Body>) -> Response {
     let (mut parts, _) = request.into_parts();
-    if removed_version(&parts) {
+    if removed_version(&st.config.protocol, &parts) {
         return refusal(StatusCode::BAD_REQUEST, "unsupported_protocol_version");
     }
     let (authenticated, client_ip) = match admit(&st, &mut parts, &RouteScope::Aggregate).await {
@@ -349,7 +351,7 @@ async fn message<F: McpFlows>(
     request: Request<Body>,
 ) -> Response {
     let (mut parts, body) = request.into_parts();
-    if removed_version(&parts) {
+    if removed_version(&st.config.protocol, &parts) {
         return refusal(StatusCode::BAD_REQUEST, "unsupported_protocol_version");
     }
     let (authenticated, client_ip) = match admit(&st, &mut parts, &RouteScope::Aggregate).await {
