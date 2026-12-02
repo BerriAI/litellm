@@ -446,38 +446,43 @@ impl BootstrapConfig {
         Ok(())
     }
 
-    /// `http.egress.allow_private_cidrs` may not overlap [`FORBIDDEN_EGRESS`]. A range of that list
-    /// that does not parse fails every configuration, so a mistyped literal cannot silently drop
-    /// its protection.
+    /// The `allow_private_cidrs` lists (`http.egress`, the price catalog's refresh and the beta
+    /// header catalog's refresh) may not overlap [`FORBIDDEN_EGRESS`]. A range of that list that
+    /// does not parse fails every configuration, so a mistyped literal cannot silently drop its
+    /// protection.
     fn check_egress(&self) -> Result<(), ConfigError> {
+        let egress: Vec<IpNet> = self
+            .http
+            .egress
+            .allow_private_cidrs
+            .iter()
+            .map(|cidr| cidr.0)
+            .collect();
+        let price_refresh: &[IpNet] = self
+            .catalog
+            .refresh
+            .as_ref()
+            .map_or(&[][..], |refresh| refresh.allow_private_cidrs.as_slice());
+        let lists: [(&'static str, &[IpNet]); 3] = [
+            ("http.egress.allow_private_cidrs", &egress),
+            ("catalog.allow_private_cidrs", price_refresh),
+            (
+                "catalog.beta_headers.allow_private_cidrs",
+                &self.catalog.beta_headers.allow_private_cidrs,
+            ),
+        ];
         for range in FORBIDDEN_EGRESS {
             let blocked = IpNet::from_str(range)
                 .map_err(|_| ConfigError::ForbiddenEgressRangeInvalid { range })?;
             let overlaps =
                 |net: &IpNet| net.contains(&blocked.network()) || blocked.contains(&net.network());
-            if self
-                .http
-                .egress
-                .allow_private_cidrs
-                .iter()
-                .any(|cidr| overlaps(&cidr.0))
-            {
-                return Err(invalid(
-                    "http.egress.allow_private_cidrs",
-                    "overlaps link-local, metadata, multicast or unspecified addresses",
-                ));
-            }
-            if self
-                .catalog
-                .beta_headers
-                .allow_private_cidrs
-                .iter()
-                .any(overlaps)
-            {
-                return Err(invalid(
-                    "catalog.beta_headers.allow_private_cidrs",
-                    "overlaps link-local, metadata, multicast or unspecified addresses",
-                ));
+            for (key, list) in lists {
+                if list.iter().any(overlaps) {
+                    return Err(invalid(
+                        key,
+                        "overlaps link-local, metadata, multicast or unspecified addresses",
+                    ));
+                }
             }
         }
         Ok(())
