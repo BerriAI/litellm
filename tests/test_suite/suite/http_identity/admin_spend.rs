@@ -125,13 +125,13 @@ pub(super) async fn foreign_team(rig: &AdminRig) -> (litellm_domain::ids::OrgId,
     (org, team)
 }
 
-fn uri(scope_type: &str, scope_id: &str, extra: &str) -> String {
+pub(super) fn uri(scope_type: &str, scope_id: &str, extra: &str) -> String {
     format!(
         "/admin/v1/spend?scope_type={scope_type}&scope_id={scope_id}&from=2026-03-01&to=2026-04-01{extra}"
     )
 }
 
-async fn read(rig: &AdminRig, who: &Browser, uri: &str) -> (StatusCode, Value) {
+pub(super) async fn read(rig: &AdminRig, who: &Browser, uri: &str) -> (StatusCode, Value) {
     let resp = who.get(uri).send(&rig.app).await;
     let status = resp.status();
     (status, body_json(resp).await)

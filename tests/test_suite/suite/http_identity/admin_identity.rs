@@ -617,6 +617,11 @@ impl AdminRig {
             super::admin_ops::routes(&base, snapshot, admin_auth.clone(), public_edge.clone());
         let models_routes =
             super::admin_models::routes(&base, admin_auth.clone(), public_edge.clone());
+        let health_routes = super::admin_models::legacy_routes::health_routes(
+            &base,
+            admin_auth.clone(),
+            public_edge.clone(),
+        );
         let pricing_routes =
             super::admin_pricing::routes(&base, admin_auth.clone(), public_edge.clone());
         let passthrough_routes =
@@ -651,6 +656,8 @@ impl AdminRig {
             admin_auth.clone(),
             public_edge.clone(),
         );
+        let beta_header_routes = super::admin_branch_dependent_routes::beta_header_routes(&base, admin_auth.clone(), public_edge.clone());
+        let provider_budget_routes = super::admin_provider_budget_routes::routes(&base, admin_auth.clone(), public_edge.clone());
         let app = admin_router(state)
             .merge(workflow_routes)
             .merge(compliance_routes)
@@ -676,10 +683,13 @@ impl AdminRig {
             .merge(audit_routes)
             .merge(ui_config_routes)
             .merge(models_routes)
+            .merge(health_routes)
             .merge(pricing_routes)
             .merge(passthrough_routes)
             .merge(plugin_routes)
             .merge(routing_subscription_routes)
+            .merge(beta_header_routes)
+            .merge(provider_budget_routes)
             .merge(public);
         AdminRig {
             base,

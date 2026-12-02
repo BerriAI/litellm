@@ -41,6 +41,8 @@ use zeroize::Zeroizing;
 use super::admin_identity::{AdminRig, Browser, code};
 use super::{Base, body_bytes};
 
+pub(super) mod legacy_routes;
+
 const KEK: &str = "kek-http-models";
 const CANARY: &str = "sk-test-canary-0123456789";
 
@@ -118,16 +120,19 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
         )
         .with_info(Arc::new(
             |_owner: Option<litellm_domain::ids::OrgId>, provider: &str, model: &str| {
-                (provider == "openai" && model == "gpt-test").then(|| {
-                    litellm_app::admin::models::ModelInfo {
-                        mode: Some("chat".to_owned()),
-                        input_cost_per_token: Some("0.000002".to_owned()),
-                        output_cost_per_token: Some("0.000006".to_owned()),
-                        max_input_tokens: Some(128_000),
-                        max_output_tokens: Some(4096),
-                        supports: vec!["function_calling".to_owned()],
-                        deprecation_date: None,
-                    }
+                let deprecation_date = match (provider, model) {
+                    ("openai", "gpt-test") => None,
+                    ("openai", "gpt-old") => Some("2026-06-30".to_owned()),
+                    _ => return None,
+                };
+                Some(litellm_app::admin::models::ModelInfo {
+                    mode: Some("chat".to_owned()),
+                    input_cost_per_token: Some("0.000002".to_owned()),
+                    output_cost_per_token: Some("0.000006".to_owned()),
+                    max_input_tokens: Some(128_000),
+                    max_output_tokens: Some(4096),
+                    supports: vec!["function_calling".to_owned()],
+                    deprecation_date,
                 })
             },
         )),
