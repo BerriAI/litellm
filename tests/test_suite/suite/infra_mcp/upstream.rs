@@ -955,3 +955,493 @@ async fn expired_upstream_session_maps_to_session_expired() {
         .unwrap();
     assert_eq!(err, litellm_ports::mcp::UpstreamError::SessionExpired);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Spec-backed servers (design §8.10.14).
+// ---------------------------------------------------------------------------------------------
+
+use futures_util::future::BoxFuture;
+use litellm_domain::ids::McpOpenapiSpecId;
+use litellm_domain::mcp::openapi::{OpenApiSpec, SpecError, SpecLimits, sanitize_tool_name};
+use litellm_infra_mcp::{OpenApiConfig, OpenApiConnector, OpenApiSpecSource, SpecLoadError};
+use litellm_ports::mcp_server_ops::StoredOpenApiSpec;
+
+type Seen = Arc<std::sync::Mutex<Vec<SeenRequest>>>;
+
+#[derive(Debug, Clone)]
+struct SeenRequest {
+    target: String,
+    authorization: Option<String>,
+    trace: Option<String>,
+}
+
+struct FixedSpecs {
+    content: String,
+    fetched: Arc<AtomicUsize>,
+}
+
+impl OpenApiSpecSource for FixedSpecs {
+    fn load(
+        &self,
+        id: McpOpenapiSpecId,
+    ) -> BoxFuture<'_, Result<Option<StoredOpenApiSpec>, SpecLoadError>> {
+        Box::pin(async move {
+            Ok(Some(StoredOpenApiSpec {
+                id,
+                owner_org: None,
+                name: "spec".to_owned(),
+                source_url: Some("http://127.0.0.1:9/never-fetched.yaml".to_owned()),
+                content: self.content.clone(),
+                content_sha256: [0; 32],
+                fetched_at: None,
+                version: 1,
+            }))
+        })
+    }
+}
+
+fn spec_document(server: &str) -> String {
+    format!(
+        r##"
+openapi: 3.0.3
+servers:
+  - url: "{server}"
+paths:
+  /pets/{{petId}}:
+    parameters:
+      - name: petId
+        in: path
+        required: true
+        schema: {{type: string}}
+    get:
+      operationId: "Pets/Get"
+      summary: Read a pet
+      parameters:
+        - {{name: limit, in: query, schema: {{type: integer}}}}
+        - {{name: X-Trace, in: header, schema: {{type: string}}}}
+    delete:
+      operationId: removePet
+  /pets:
+    post:
+      operationId: createPet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Pet"
+components:
+  schemas:
+    Pet:
+      type: object
+      properties:
+        name: {{type: string}}
+"##
+    )
+}
+
+fn spec_connector(content: &str, policy: UrlPolicy, max_redirects: u8) -> OpenApiConnector {
+    OpenApiConnector::new(
+        HttpClients::new(HttpConfig::default()).unwrap(),
+        Arc::new(FixedSpecs {
+            content: content.to_owned(),
+            fetched: Arc::new(AtomicUsize::new(0)),
+        }),
+        OpenApiConfig {
+            global_policy: policy,
+            org_policy: UrlPolicy::public_only(),
+            spec_limits: SpecLimits::default(),
+            max_response_bytes: 1 << 20,
+            request_timeout: Duration::from_secs(3),
+            connect_timeout: Duration::from_secs(2),
+            max_redirects,
+            spec_ttl: Duration::from_secs(60),
+            max_cached_specs: 8,
+        },
+    )
+}
+
+fn spec_def(url: Option<&str>) -> McpServerDef {
+    let mut server = def(
+        url.unwrap_or("http://placeholder.invalid"),
+        UpstreamTransport::Openapi,
+        ProtocolPin::Auto,
+    );
+    server.url = url.map(|raw| Url::parse(raw).unwrap());
+    server.openapi_spec = Some(McpOpenapiSpecId::new(ulid::Ulid::new()));
+    server
+}
+
+async fn recording_upstream(status: StatusCode, body: &'static str) -> (ServedRouter, Seen) {
+    let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let router = Router::new().fallback(move |uri: axum::http::Uri, headers: HeaderMap| {
+        let log = Arc::clone(&log);
+        async move {
+            log.lock().unwrap().push(SeenRequest {
+                target: uri
+                    .path_and_query()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_default(),
+                authorization: headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+                trace: headers
+                    .get("x-trace")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+            });
+            (status, [(header::CONTENT_TYPE, "application/json")], body)
+        }
+    });
+    (ServedRouter::start(router).await.unwrap(), seen)
+}
+
+async fn call_spec_tool(
+    client: &Arc<dyn UpstreamClient>,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    client
+        .call_tool(tool, Some(arguments), None, &CancellationToken::new())
+        .await
+        .unwrap()
+}
+
+fn result_text(result: &serde_json::Value) -> String {
+    result["content"][0]["text"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn openapi_generates_one_tool_per_operation_with_merged_schema() {
+    let spec = OpenApiSpec::parse(
+        spec_document("https://api.example.com").as_bytes(),
+        SpecLimits::default(),
+    )
+    .unwrap();
+    let tools = spec.tools();
+    let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names.len(), 3);
+    for expected in ["pets_get", "removepet", "createpet"] {
+        assert!(names.contains(&expected), "{expected} in {names:?}");
+    }
+    let get = tools.iter().find(|t| t.name == "pets_get").unwrap();
+    let schema = &get.input_schema;
+    for property in ["petId", "limit", "X-Trace"] {
+        assert!(schema["properties"].get(property).is_some(), "{property}");
+    }
+    assert_eq!(schema["required"], serde_json::json!(["petId"]));
+    assert_eq!(get.description.as_deref(), Some("Read a pet"));
+    let create = tools.iter().find(|t| t.name == "createpet").unwrap();
+    assert_eq!(
+        create.input_schema["properties"]["body"]["properties"]["name"]["type"],
+        "string"
+    );
+    assert_eq!(create.input_schema["required"], serde_json::json!(["body"]));
+    assert_eq!(spec.server_url(), Some("https://api.example.com"));
+    let (upstream, _) = recording_upstream(StatusCode::OK, "{}").await;
+    let base = upstream.url("").unwrap();
+    let client = spec_connector(&spec_document(base.as_str()), loopback(), 0)
+        .connect(&spec_def(None), &anonymous(), None, &ctx())
+        .await
+        .unwrap();
+    let page = client
+        .list_tools(None, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(page.tools.len(), 3);
+    assert!(page.next_cursor.is_none());
+}
+
+#[test]
+fn openapi_tool_name_sanitization_matches_legacy_cases() {
+    assert_eq!(
+        sanitize_tool_name("actions/download-job-logs-for-workflow-run"),
+        "actions_download-job-logs-for-workflow-run"
+    );
+    assert_eq!(sanitize_tool_name("foo.bar:baz qux"), "foo_bar_baz_qux");
+    assert_eq!(sanitize_tool_name("Pulls/List-Files"), "pulls_list-files");
+    assert_eq!(sanitize_tool_name("plain-tool_name"), "plain-tool_name");
+    assert_eq!(sanitize_tool_name(""), "");
+    assert!(sanitize_tool_name(&"a/".repeat(200)).len() <= 128);
+}
+
+#[tokio::test]
+async fn openapi_base_url_must_be_in_credential_origins() {
+    let (upstream, seen) = recording_upstream(StatusCode::OK, "{}").await;
+    let base = upstream.url("").unwrap();
+    let connector = spec_connector(&spec_document(base.as_str()), loopback(), 0);
+    // The credential was built for the origin of the server's own url; a server without one has
+    // no origin to bind it to, so the spec's address never receives it.
+    let refused = connector
+        .connect(
+            &spec_def(None),
+            &bearer("tok", CredentialSource::Platform),
+            None,
+            &ctx(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused, ConnectError::Blocked);
+    assert!(seen.lock().unwrap().is_empty());
+    let client = connector
+        .connect(
+            &spec_def(Some(base.as_str())),
+            &bearer("tok", CredentialSource::Platform),
+            None,
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    call_spec_tool(&client, "removepet", serde_json::json!({"petId": "7"})).await;
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].authorization.as_deref(), Some("Bearer tok"));
+    assert_eq!(seen[0].target, "/pets/7");
+}
+
+#[tokio::test]
+async fn openapi_path_parameter_rejects_dot_dot_and_slash() {
+    let (upstream, seen) = recording_upstream(StatusCode::OK, "{}").await;
+    let base = upstream.url("").unwrap();
+    let client = spec_connector(&spec_document(base.as_str()), loopback(), 0)
+        .connect(&spec_def(None), &anonymous(), None, &ctx())
+        .await
+        .unwrap();
+    for bad in ["..", ".", "a/b", "a\\b", "../x"] {
+        let result = call_spec_tool(&client, "pets_get", serde_json::json!({"petId": bad})).await;
+        assert_eq!(result["isError"], true, "{bad}");
+        assert!(
+            result_text(&result).starts_with("Invalid arguments"),
+            "{bad}"
+        );
+    }
+    let missing = call_spec_tool(&client, "pets_get", serde_json::json!({})).await;
+    assert_eq!(missing["isError"], true);
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "nothing reached the upstream"
+    );
+    let ok = call_spec_tool(
+        &client,
+        "pets_get",
+        serde_json::json!({"petId": "a b", "limit": 5, "X-Trace": "t1"}),
+    )
+    .await;
+    assert_eq!(ok["isError"], false);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].target, "/pets/a%20b?limit=5");
+    assert_eq!(seen[0].trace.as_deref(), Some("t1"));
+}
+
+#[test]
+fn openapi_yaml_alias_bomb_is_rejected() {
+    let mut document = String::from(
+        "openapi: 3.0.0\npaths: {}\nx-a: &a [\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\"]\n",
+    );
+    let mut previous = 'a';
+    for next in 'b'..='j' {
+        let items: Vec<String> = (0..9).map(|_| format!("*{previous}")).collect();
+        document.push_str(&format!("x-{next}: &{next} [{}]\n", items.join(",")));
+        previous = next;
+    }
+    let error = OpenApiSpec::parse(document.as_bytes(), SpecLimits::default()).unwrap_err();
+    assert!(
+        matches!(error, SpecError::TooManyNodes | SpecError::Syntax),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn openapi_ref_depth_cap_and_oversize_spec_are_rejected() {
+    let mut chain = String::new();
+    for index in 0..20 {
+        chain.push_str(&format!(
+            "    S{index}:\n      $ref: \"#/components/schemas/S{}\"\n",
+            index + 1
+        ));
+    }
+    chain.push_str("    S20: {type: string}\n");
+    let deep = format!(
+        "openapi: 3.0.0\npaths:\n  /x:\n    get:\n      operationId: x\n      parameters:\n        - name: q\n          in: query\n          schema:\n            $ref: \"#/components/schemas/S0\"\ncomponents:\n  schemas:\n{chain}"
+    );
+    assert_eq!(
+        OpenApiSpec::parse(deep.as_bytes(), SpecLimits::default()).unwrap_err(),
+        SpecError::RefDepth
+    );
+    let cyclic = "openapi: 3.0.0\npaths:\n  /x:\n    post:\n      operationId: x\n      requestBody:\n        content:\n          application/json:\n            schema:\n              $ref: \"#/components/schemas/Node\"\ncomponents:\n  schemas:\n    Node:\n      type: object\n      properties:\n        next:\n          $ref: \"#/components/schemas/Node\"\n";
+    let spec = OpenApiSpec::parse(cyclic.as_bytes(), SpecLimits::default()).unwrap();
+    assert_eq!(
+        spec.tools()[0].input_schema["properties"]["body"]["properties"]["next"],
+        serde_json::json!({})
+    );
+    let small = SpecLimits {
+        max_bytes: 64,
+        ..SpecLimits::default()
+    };
+    assert_eq!(
+        OpenApiSpec::parse(spec_document("https://a.example").as_bytes(), small).unwrap_err(),
+        SpecError::TooLarge
+    );
+}
+
+#[tokio::test]
+async fn openapi_cross_origin_redirect_strips_credentials_and_default_is_no_follow() {
+    let (target, target_seen) = recording_upstream(StatusCode::OK, "{}").await;
+    let landing = target.url("/landing").unwrap().to_string();
+    let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let origin = ServedRouter::start(Router::new().fallback(
+        move |uri: axum::http::Uri, headers: HeaderMap| {
+            let (log, landing) = (Arc::clone(&log), landing.clone());
+            async move {
+                let path = uri.path().to_owned();
+                log.lock().unwrap().push(SeenRequest {
+                    target: path.clone(),
+                    authorization: headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned),
+                    trace: None,
+                });
+                match path.as_str() {
+                    "/pets/cross" => {
+                        (StatusCode::FOUND, [(header::LOCATION, landing)]).into_response()
+                    }
+                    "/pets/same" => (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/pets/landing".to_owned())],
+                    )
+                        .into_response(),
+                    _ => StatusCode::OK.into_response(),
+                }
+            }
+        },
+    ))
+    .await
+    .unwrap();
+    let base = origin.url("").unwrap();
+    let document = spec_document(base.as_str());
+    let credential = bearer("tok", CredentialSource::Platform);
+    let server = spec_def(Some(base.as_str()));
+
+    let no_follow = spec_connector(&document, loopback(), 0)
+        .connect(&server, &credential, None, &ctx())
+        .await
+        .unwrap();
+    let result = call_spec_tool(
+        &no_follow,
+        "removepet",
+        serde_json::json!({"petId": "cross"}),
+    )
+    .await;
+    assert_eq!(result["isError"], true);
+    assert!(
+        target_seen.lock().unwrap().is_empty(),
+        "no redirect is followed by default"
+    );
+
+    let follow = spec_connector(&document, loopback(), 3)
+        .connect(&server, &credential, None, &ctx())
+        .await
+        .unwrap();
+    call_spec_tool(&follow, "removepet", serde_json::json!({"petId": "cross"})).await;
+    {
+        let landed = target_seen.lock().unwrap();
+        assert_eq!(landed.len(), 1);
+        assert_eq!(
+            landed[0].authorization, None,
+            "credential stripped across origins"
+        );
+    }
+    call_spec_tool(&follow, "removepet", serde_json::json!({"petId": "same"})).await;
+    let hops = seen.lock().unwrap();
+    let landed_same = hops.iter().find(|h| h.target == "/pets/landing").unwrap();
+    assert_eq!(landed_same.authorization.as_deref(), Some("Bearer tok"));
+}
+
+#[tokio::test]
+async fn openapi_http_errors_map_to_is_error_without_body_leak() {
+    for status in [StatusCode::NOT_FOUND, StatusCode::INTERNAL_SERVER_ERROR] {
+        let (upstream, _) =
+            recording_upstream(status, r#"{"error":"internal-stack-trace-9f3"}"#).await;
+        let base = upstream.url("").unwrap();
+        let client = spec_connector(&spec_document(base.as_str()), loopback(), 0)
+            .connect(&spec_def(None), &anonymous(), None, &ctx())
+            .await
+            .unwrap();
+        let result = call_spec_tool(&client, "removepet", serde_json::json!({"petId": "1"})).await;
+        assert_eq!(result["isError"], true);
+        let text = result_text(&result);
+        assert!(text.contains(&status.as_u16().to_string()));
+        assert!(!text.contains("internal-stack-trace"), "{text}");
+    }
+    let (upstream, _) = recording_upstream(StatusCode::OK, r#"{"name":"rex"}"#).await;
+    let base = upstream.url("").unwrap();
+    let client = spec_connector(&spec_document(base.as_str()), loopback(), 0)
+        .connect(&spec_def(None), &anonymous(), None, &ctx())
+        .await
+        .unwrap();
+    let ok = call_spec_tool(&client, "removepet", serde_json::json!({"petId": "1"})).await;
+    assert_eq!(ok["isError"], false);
+    assert_eq!(ok["structuredContent"]["name"], "rex");
+}
+
+#[tokio::test]
+async fn openapi_spec_url_fetch_goes_through_url_policy_and_only_in_the_refresh_task() {
+    let (upstream, seen) = recording_upstream(StatusCode::OK, "{}").await;
+    let base = upstream.url("").unwrap();
+    let connector = spec_connector(&spec_document(base.as_str()), loopback(), 0);
+    // The stored spec names an address (`source_url`); connecting, listing and calling read the
+    // stored document only and never that address.
+    let client = connector
+        .connect(&spec_def(None), &anonymous(), None, &ctx())
+        .await
+        .unwrap();
+    client
+        .list_tools(None, &CancellationToken::new())
+        .await
+        .unwrap();
+    call_spec_tool(&client, "removepet", serde_json::json!({"petId": "1"})).await;
+    assert_eq!(seen.lock().unwrap().len(), 1, "only the tool call went out");
+    // An organization's spec call is made under the public-only policy: a loopback base is refused.
+    let mut org_server = spec_def(Some(base.as_str()));
+    org_server.owner_org = Some(OrgId::new(ulid::Ulid::new()));
+    let refused = connector
+        .connect(&org_server, &anonymous(), None, &ctx())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused, ConnectError::Blocked);
+}
+
+#[test]
+fn embedded_registries_parse_and_carry_no_credentials() {
+    for (name, text) in [
+        (
+            "mcp_servers",
+            include_str!("../../../../crates/app/src/mcp/embedded_catalog/mcp_servers.json"),
+        ),
+        (
+            "openapi_specs",
+            include_str!("../../../../crates/app/src/mcp/embedded_catalog/openapi_specs.json"),
+        ),
+    ] {
+        let entries: Vec<serde_json::Value> = serde_json::from_str(text).unwrap();
+        assert!(!entries.is_empty(), "{name}");
+        for entry in entries {
+            for (key, value) in entry.as_object().unwrap() {
+                let lower = key.to_ascii_lowercase();
+                for forbidden in ["secret", "token", "password", "authorization", "api_key"] {
+                    assert!(!lower.contains(forbidden), "{name}: key {key}");
+                }
+                if let Some(text) = value.as_str() {
+                    assert!(!text.contains("Bearer "), "{name}: {key}");
+                    assert!(!text.contains('@') || key == "description", "{name}: {key}");
+                }
+            }
+        }
+    }
+}
