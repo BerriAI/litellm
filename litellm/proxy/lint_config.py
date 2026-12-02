@@ -728,6 +728,13 @@ def lint_file(
     config_path: Path, environ: Mapping[str, str], *, require_explicit_prices: bool = False
 ) -> tuple[Finding, ...]:
     try:
+        return _lint_file(config_path, environ, require_explicit_prices=require_explicit_prices)
+    except RecursionError:
+        return (Finding("error", (), "config nests too deeply to check, through YAML aliases or indentation"),)
+
+
+def _lint_file(config_path: Path, environ: Mapping[str, str], *, require_explicit_prices: bool) -> tuple[Finding, ...]:
+    try:
         text: Final = config_path.read_text(encoding="utf-8")
         root_node: Final = _compose(text)
         loaded: Final = _yaml_value(text)
