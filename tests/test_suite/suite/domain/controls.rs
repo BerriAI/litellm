@@ -1707,3 +1707,32 @@ fn cache_control_s_maxage_header_is_the_cache_max_age_control() {
         })
     );
 }
+
+#[test]
+fn root_body_fields_name_their_successor_and_wire_parameters_pass() {
+    use litellm_domain::controls::check_root_fields;
+    let root = |v: Value| check_root_fields(v.as_object().unwrap());
+    assert_eq!(
+        root(json!({"num_retries": 1})),
+        Err(ControlError::Unknown {
+            name: name("num_retries"),
+            replacement: Some("litellm.num_retries"),
+        })
+    );
+    assert_eq!(
+        root(json!({"max_retries": 1})),
+        Err(ControlError::Rejected {
+            name: name("max_retries"),
+        })
+    );
+    assert_eq!(
+        root(json!({"aws_region_name": "x"})),
+        Err(ControlError::Rejected {
+            name: name("aws_region_name"),
+        })
+    );
+    assert_eq!(
+        root(json!({"model": "m", "messages": [], "user": "u", "metadata": {}, "stream": true})),
+        Ok(())
+    );
+}
