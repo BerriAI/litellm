@@ -148,9 +148,25 @@ impl JwksCache {
             .get(p, jwks_uri, None)
             .instrument(tracing::info_span!("jwks.fetch", provider = %p.id))
             .await?;
-        KeySet::parse(&body).map(Arc::new).ok_or_else(|| {
-            tracing::warn!(provider = %p.id, "a JWK Set was refused: not a usable key set or too many keys");
-            BridgeError::Failed
-        })
+        match KeySet::parse_reporting(&body) {
+            Ok((keys, refused)) => {
+                if !refused.is_empty() {
+                    tracing::warn!(
+                        provider = %p.id,
+                        refused = ?refused.iter().map(|r| r.reason()).collect::<Vec<_>>(),
+                        "keys of a JWK Set were refused and will not verify tokens"
+                    );
+                }
+                Ok(Arc::new(keys))
+            }
+            Err(refused) => {
+                tracing::warn!(
+                    provider = %p.id,
+                    refused = ?refused.iter().map(|r| r.reason()).collect::<Vec<_>>(),
+                    "a JWK Set was refused: no usable key, not a key set, or too many keys"
+                );
+                Err(BridgeError::Failed)
+            }
+        }
     }
 }
