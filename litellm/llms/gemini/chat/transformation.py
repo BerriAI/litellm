@@ -128,8 +128,8 @@ class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
         return UnsupportedParamsError(
             status_code=400,
             message=(
-                f"gemini does not support parameters: ['{param}'], for model={model}, since Google replaced it with "
-                f"{successor}. To drop it, set `litellm.drop_params=True`."
+                f"gemini does not support parameters: ['{param}'], for model={model}, since its successor {successor} "
+                "does not take it. To drop it, set `litellm.drop_params=True`."
             ),
         )
 
