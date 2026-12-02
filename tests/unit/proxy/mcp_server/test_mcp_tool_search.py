@@ -20,7 +20,9 @@ from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 from mcp.types import ListToolsResult, Tool
 from pydantic import JsonValue
 
@@ -1104,26 +1106,47 @@ class TestCallToolRestApiVirtualTools:
         assert "mcp_tool_search.embedding_model" in result.content[0].text
 
     @staticmethod
-    def _rerank_router() -> MagicMock:
-        router = MagicMock()
-        router.arerank = AsyncMock(
-            side_effect=lambda model, query, documents, top_n, metadata, **_: RerankResponse(
-                results=[
-                    {"index": index, "relevance_score": _rerank_score(text)} for index, text in enumerate(documents)
-                ]
+    def _rerank_router(
+        monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> tuple[litellm.Router, respx.Route]:
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+        def score_each_document(request: httpx.Request) -> httpx.Response:
+            documents: Final = json.loads(request.content)["documents"]
+            return httpx.Response(
+                200,
+                json={
+                    "id": "rerank-1",
+                    "results": [
+                        {"index": index, "relevance_score": _rerank_score(text)} for index, text in enumerate(documents)
+                    ],
+                },
             )
+
+        provider: Final = respx_mock.post(host="rerank.test").mock(side_effect=score_each_document)
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "rr",
+                    "litellm_params": {
+                        "model": "cohere/rerank-v3.5",
+                        "api_key": "test-key",
+                        "api_base": "https://rerank.test",
+                    },
+                }
+            ]
         )
-        return router
+        return router, provider
 
     @pytest.mark.asyncio
     async def test_mcp_tool_search_reranks_with_the_configured_rerank_model(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
     ) -> None:
         monkeypatch.setattr(litellm, "mcp_tool_search", {"rerank_model": "rr"})
         user_api_key_dict = UserAPIKeyAuth(
             api_key="k", team_id="team-1", object_permission=_make_perm(mcp_tool_search_enabled=True)
         )
-        router = self._rerank_router()
+        router, provider = self._rerank_router(monkeypatch, respx_mock)
         key_limits = MagicMock()
         key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
         with (
@@ -1146,8 +1169,8 @@ class TestCallToolRestApiVirtualTools:
         assert result.is_error is False
         assert json.loads(result.content[0].text) == [_scored(WEATHER_TOOL, 0.9), _scored(FX_TOOL, 0.2)]
         assert key_limits.pre_call_hook.await_args.kwargs["call_type"] == "arerank"
-        assert router.arerank.await_args.kwargs["model"] == "rr"
-        assert router.arerank.await_args.kwargs["metadata"]["user_api_key_team_id"] == "team-1"
+        assert key_limits.pre_call_hook.await_args.kwargs["data"]["metadata"]["user_api_key_team_id"] == "team-1"
+        assert json.loads(provider.calls.last.request.content)["query"] == "get"
 
     @pytest.mark.asyncio
     async def test_rerank_model_without_a_router_is_a_tool_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1165,7 +1188,7 @@ class TestCallToolRestApiVirtualTools:
 
     @pytest.mark.asyncio
     async def test_proxy_search_tools_reranks_with_the_configured_rerank_model(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
     ) -> None:
         monkeypatch.setattr(litellm, "mcp_tool_search", {"rerank_model": "rr"})
         listed = tuple(with_mcp_proxy_identity(tool, "srv") for tool in CATALOG)
@@ -1173,7 +1196,7 @@ class TestCallToolRestApiVirtualTools:
         key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
         with (
             patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
-                "litellm.proxy.proxy_server.llm_router", self._rerank_router()
+                "litellm.proxy.proxy_server.llm_router", self._rerank_router(monkeypatch, respx_mock)[0]
             ),
             patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the rerank call runs them like /rerank does
                 "litellm.proxy.proxy_server.proxy_logging_obj", key_limits

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Awaitable, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -39,6 +39,10 @@ class Reranker(Protocol):
     def __call__(self, query: str, documents: Sequence[str]) -> Awaitable[Sequence[RerankScore]]: ...
 
 
+class RerankRoute(Protocol):
+    def __call__(self, request: Mapping[str, object]) -> Awaitable[object]: ...
+
+
 class _RerankResult(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore", from_attributes=True)
 
@@ -63,10 +67,31 @@ class _RerankRequest(LiteLLMBaseModel):
     metadata: dict[str, object]  # mutable-ok: the router mutates the metadata dict it is handed
 
 
+def proxy_rerank_route(router: Router, user_api_key_dict: UserAPIKeyAuth) -> RerankRoute:
+    """Routes like /rerank does, so team model aliases and blocked models apply to the sub-call too."""
+
+    async def route(request: Mapping[str, object]) -> object:
+        from litellm.proxy.route_llm_request import ProxyModelNotFoundError, route_request
+
+        try:
+            call: Final = await route_request(
+                data=dict(request),
+                llm_router=router,
+                user_model=None,
+                route_type="arerank",
+                user_api_key_dict=user_api_key_dict,
+            )
+        except ProxyModelNotFoundError as exc:
+            raise ValueError(exc.spend_log_error_message) from exc
+        return await call
+
+    return route
+
+
 def router_reranker(
-    router: Router, rerank_model: str, user_api_key_dict: UserAPIKeyAuth, proxy_logging_obj: ProxyLogging
+    route: RerankRoute, rerank_model: str, user_api_key_dict: UserAPIKeyAuth, proxy_logging_obj: ProxyLogging
 ) -> Reranker:
-    """Reranks through the router after the same key rate-limit, budget and guardrail pre-call hooks /rerank runs."""
+    """Reranks after the same key rate-limit, budget and guardrail pre-call hooks /rerank runs."""
 
     async def rerank(query: str, documents: Sequence[str]) -> Sequence[RerankScore]:
         from litellm.proxy.litellm_pre_call_utils import (
@@ -88,13 +113,15 @@ def router_reranker(
             )
         )
         region: Final = user_api_key_dict.allowed_model_region
-        response: Final = await router.arerank(
-            model=processed.model,
-            query=processed.query,
-            documents=list(processed.documents),
-            top_n=len(processed.documents),
-            metadata=processed.metadata,
-            **({} if region is None else {"allowed_model_region": region}),
+        response: Final = await route(
+            {
+                "model": processed.model,
+                "query": processed.query,
+                "documents": list(processed.documents),
+                "top_n": len(processed.documents),
+                "metadata": processed.metadata,
+                **({} if region is None else {"allowed_model_region": region}),
+            }
         )
         return tuple(
             RerankScore(index=result.index, score=result.relevance_score)

@@ -26,6 +26,7 @@ from litellm.proxy.common_utils.rerank_shortlist import (
     RERANK_SHORTLIST_SIZE,
     Reranker,
     RerankFailed,
+    proxy_rerank_route,
     rerank_order,
     router_reranker,
 )
@@ -390,7 +391,9 @@ def _reranker_for(
 ) -> Reranker | None:
     if settings.rerank_model is None or llm_router is None:
         return None
-    return router_reranker(llm_router, settings.rerank_model, user_api_key_dict, proxy_logging_obj)
+    return router_reranker(
+        proxy_rerank_route(llm_router, user_api_key_dict), settings.rerank_model, user_api_key_dict, proxy_logging_obj
+    )
 
 
 class _ToolParamSchema(TypedDict, total=False):

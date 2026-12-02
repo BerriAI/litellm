@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping, Sequence
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import respx
 from fastapi import HTTPException
 
 import litellm
@@ -15,6 +17,7 @@ from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitErro
 from litellm.proxy.common_utils.rerank_shortlist import (
     RerankFailed,
     RerankScore,
+    proxy_rerank_route,
     rerank_order,
     router_reranker,
 )
@@ -44,15 +47,13 @@ def _pass_through_key_limits() -> MagicMock:
     return limits
 
 
-def _rerank_router(scores: Sequence[float] = (0.1, 0.9, 0.4)) -> MagicMock:
-    router = MagicMock()
-    router.arerank = AsyncMock(
-        side_effect=lambda model, query, documents, top_n, metadata, **_: RerankResponse(
+def _rerank_route(scores: Sequence[float] = (0.1, 0.9, 0.4)) -> AsyncMock:
+    return AsyncMock(
+        side_effect=lambda request: RerankResponse(
             id="rerank-1",
             results=[{"index": index, "relevance_score": score} for index, score in enumerate(scores)],
         )
     )
-    return router
 
 
 @pytest.mark.asyncio
@@ -149,13 +150,13 @@ async def test_admission_refusals_reach_the_caller(error: HTTPException) -> None
 
 @pytest.mark.asyncio
 async def test_router_reranker_asks_for_every_document_and_attributes_spend_to_the_caller() -> None:
-    router = _rerank_router()
+    route = _rerank_route()
     key_limits = _pass_through_key_limits()
 
-    outcome: Final = await rerank_order(QUERY, DOCUMENTS, router_reranker(router, "rerank-2.5", CALLER, key_limits))
+    outcome: Final = await rerank_order(QUERY, DOCUMENTS, router_reranker(route, "rerank-2.5", CALLER, key_limits))
 
     assert outcome == (RerankScore(1, 0.9), RerankScore(2, 0.4), RerankScore(0, 0.1))
-    sent: Final = router.arerank.await_args.kwargs
+    sent: Final = route.await_args.args[0]
     assert sent["model"] == "rerank-2.5"
     assert sent["query"] == QUERY
     assert sent["documents"] == list(DOCUMENTS)
@@ -180,18 +181,18 @@ async def test_router_reranker_asks_for_every_document_and_attributes_spend_to_t
 async def test_the_callers_model_region_reaches_the_router_like_on_rerank(
     region: Literal["eu"] | None, forwarded: Mapping[str, str]
 ) -> None:
-    router = _rerank_router()
+    route = _rerank_route()
     caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key", allowed_model_region=region)
 
-    await rerank_order(QUERY, DOCUMENTS, router_reranker(router, "rerank-2.5", caller, _pass_through_key_limits()))
+    await rerank_order(QUERY, DOCUMENTS, router_reranker(route, "rerank-2.5", caller, _pass_through_key_limits()))
 
-    sent: Final = router.arerank.await_args.kwargs
+    sent: Final = route.await_args.args[0]
     assert {key: sent[key] for key in sent if key == "allowed_model_region"} == forwarded
 
 
 @pytest.mark.asyncio
 async def test_the_rerank_model_sees_the_query_as_the_guardrails_rewrote_it() -> None:
-    router = _rerank_router()
+    route = _rerank_route()
     key_limits = MagicMock()
     key_limits.pre_call_hook = AsyncMock(
         side_effect=lambda user_api_key_dict, data, call_type: {
@@ -201,9 +202,9 @@ async def test_the_rerank_model_sees_the_query_as_the_guardrails_rewrote_it() ->
         }
     )
 
-    await rerank_order(QUERY, DOCUMENTS, router_reranker(router, "rerank-2.5", CALLER, key_limits))
+    await rerank_order(QUERY, DOCUMENTS, router_reranker(route, "rerank-2.5", CALLER, key_limits))
 
-    sent: Final = router.arerank.await_args.kwargs
+    sent: Final = route.await_args.args[0]
     assert sent["query"] == "[MASKED]"
     assert sent["metadata"]["guardrail"] == "masked"
 
@@ -220,7 +221,7 @@ def _pii_guardrail(
 @pytest.mark.asyncio
 async def test_a_guardrail_assigned_to_the_calling_key_runs_on_the_rerank_call() -> None:
     caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key", metadata={"guardrails": ["pii-mask"]})
-    router = _rerank_router()
+    route = _rerank_route()
     key_limits = MagicMock()
     key_limits.pre_call_hook = AsyncMock(side_effect=_pii_guardrail)
 
@@ -230,33 +231,90 @@ async def test_a_guardrail_assigned_to_the_calling_key_runs_on_the_rerank_call()
         ),
         pytest.raises(HTTPException) as raised,
     ):
-        await rerank_order(QUERY, DOCUMENTS, router_reranker(router, "rerank-2.5", caller, key_limits))
+        await rerank_order(QUERY, DOCUMENTS, router_reranker(route, "rerank-2.5", caller, key_limits))
 
     assert raised.value.detail == "blocked by pii-mask"
-    router.arerank.assert_not_awaited()
+    route.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_a_key_over_its_limit_never_reaches_the_rerank_model() -> None:
-    router = _rerank_router()
+    route = _rerank_route()
     key_limits = MagicMock()
     key_limits.pre_call_hook = AsyncMock(side_effect=ProxyRateLimitError(detail="rpm exceeded"))
 
     with pytest.raises(ProxyRateLimitError) as raised:
-        await rerank_order(QUERY, DOCUMENTS, router_reranker(router, "rerank-2.5", CALLER, key_limits))
+        await rerank_order(QUERY, DOCUMENTS, router_reranker(route, "rerank-2.5", CALLER, key_limits))
 
     assert raised.value.status_code == 429
-    router.arerank.assert_not_awaited()
+    route.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_a_response_without_results_is_a_failure() -> None:
-    router = MagicMock()
-    router.arerank = AsyncMock(return_value=RerankResponse(id="rerank-1", results=None))
+    route = AsyncMock(return_value=RerankResponse(id="rerank-1", results=None))
 
     outcome: Final = await rerank_order(
-        QUERY, DOCUMENTS, router_reranker(router, "rerank-2.5", CALLER, _pass_through_key_limits())
+        QUERY, DOCUMENTS, router_reranker(route, "rerank-2.5", CALLER, _pass_through_key_limits())
     )
 
     assert isinstance(outcome, RerankFailed)
     assert outcome.reason.startswith("rerank call failed: 1 validation error for _RerankData")
+
+
+def _cohere_rerank_router(monkeypatch: pytest.MonkeyPatch) -> litellm.Router:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "team-rerank",
+                "litellm_params": {
+                    "model": "cohere/rerank-v3.5",
+                    "api_key": "test-key",
+                    "api_base": "https://rerank.test",
+                },
+            }
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_proxy_route_sends_the_rerank_call_to_the_configured_deployment(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    provider: Final = respx_mock.post(host="rerank.test").respond(
+        json={
+            "id": "rerank-1",
+            "results": [
+                {"index": 0, "relevance_score": 0.2},
+                {"index": 1, "relevance_score": 0.8},
+                {"index": 2, "relevance_score": 0.5},
+            ],
+            "meta": {"billed_units": {"search_units": 1}},
+        }
+    )
+    reranker: Final = router_reranker(
+        proxy_rerank_route(_cohere_rerank_router(monkeypatch), CALLER), "team-rerank", CALLER, _pass_through_key_limits()
+    )
+
+    outcome: Final = await rerank_order(QUERY, DOCUMENTS, reranker)
+
+    assert outcome == (RerankScore(1, 0.8), RerankScore(2, 0.5), RerankScore(0, 0.2))
+    sent: Final = json.loads(provider.calls.last.request.content)
+    assert sent["query"] == QUERY
+    assert sent["documents"] == list(DOCUMENTS)
+
+
+@pytest.mark.asyncio
+async def test_a_rerank_model_missing_from_model_list_keeps_the_base_order(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    reranker: Final = router_reranker(
+        proxy_rerank_route(_cohere_rerank_router(monkeypatch), CALLER), "not-in-model-list", CALLER, _pass_through_key_limits()
+    )
+
+    outcome: Final = await rerank_order(QUERY, DOCUMENTS, reranker)
+
+    assert isinstance(outcome, RerankFailed)
+    assert "Invalid model name" in outcome.reason
+    assert not respx_mock.calls
