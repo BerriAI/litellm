@@ -31,6 +31,7 @@ import dataclasses
 import itertools
 import json
 import time
+import traceback
 import weakref
 from collections.abc import (
     AsyncGenerator,
@@ -318,7 +319,7 @@ def provider_error(error: BaseException) -> BaseException:
     return error
 
 
-def _record_in_background(recording: Coroutine[object, object, object]) -> "asyncio.Task[None]":
+def _record_in_background(recording: Coroutine[object, None, object]) -> "asyncio.Task[None]":
     """Run a recording through the core's async cache driver without holding up the stream, as litellm
     schedules its stream logging."""
 
@@ -1610,7 +1611,7 @@ def wrap_anthropic_stream(
     from litellm.llms.anthropic.messages.native.streaming_iterator import (
         aclose_if_supported,
         aclose_superseded_attempt,
-        anthropic_content_delta_detector,
+        anthropic_first_output_detector,
         parse_anthropic_error_event,
         parse_anthropic_refusal_stop_details,
     )
@@ -1643,7 +1644,7 @@ def wrap_anthropic_stream(
         content_seen = False  # rebind-ok: set at the first chunk past message_start and pings
         try:
             items: Final = (
-                _until_first_output(reads, deadline, anthropic_content_delta_detector(), expired)
+                _until_first_output(reads, deadline, anthropic_first_output_detector(), expired)
                 if deadline is not None and expired is not None
                 else reads
             )
@@ -2623,7 +2624,21 @@ def _first_output_expired(attempt: StreamAttempt, seconds: float | None) -> MidS
     )
     timeout.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # router-owned expiry marker
     timeout.stream_ttft_client_side = attempt.kwargs.get("client_side_stream_ttft_timeout") is True  # pyright: ignore[reportAttributeAccessIssue]  # who chose the deadline that fired
+    _log_first_output_miss(attempt, timeout)
     return _stream_pre_content_error(timeout, model, provider)
+
+
+def _log_first_output_miss(attempt: StreamAttempt, timeout: Exception) -> None:
+    """Run the failure callbacks for a missed deadline: the router abandons the provider call or stream
+    before it fails, so nothing else logs this attempt's failure."""
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+    logging_obj: Final = attempt.kwargs.get("litellm_logging_obj")
+    if not isinstance(logging_obj, LiteLLMLogging):
+        return
+    _ = _record_in_background(
+        logging_obj.dispatch_attempt_failure_handlers(timeout, "".join(traceback.format_exception_only(timeout)))
+    )
 
 
 def first_output_expiry(attempt: StreamAttempt, missed: FirstOutputMissed) -> Exception:

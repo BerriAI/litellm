@@ -980,19 +980,19 @@ def _ttft_answer(endpoint: str, text: str) -> bytes:
     return _ttft_chat_chunk({"content": text}, "stop") + b"data: [DONE]\n\n"
 
 
-async def _ttft_answer_text(router: Router, endpoint: str) -> str:
+async def _ttft_answer_text(router: Router, endpoint: str, **request: object) -> str:
     if endpoint == "messages":
         messages_stream: Final = await router.aanthropic_messages(
-            model="primary", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True
+            model="primary", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True, **request
         )
         frames: Final = b"".join([frame async for frame in messages_stream]).decode().split("\n")
         events: Final = tuple(json.loads(line.removeprefix("data: ")) for line in frames if line.startswith("data: "))
         return "".join(event["delta"]["text"] for event in events if event["type"] == "content_block_delta")
     if endpoint == "responses":
-        responses_stream: Final = await router.aresponses(model="primary", input="hi", stream=True)
+        responses_stream: Final = await router.aresponses(model="primary", input="hi", stream=True, **request)
         return "".join([event.delta async for event in responses_stream if event.type == "response.output_text.delta"])
     chat_stream: Final = await router.acompletion(
-        model="primary", messages=[{"role": "user", "content": "hi"}], stream=True
+        model="primary", messages=[{"role": "user", "content": "hi"}], stream=True, **request
     )
     return "".join([chunk.choices[0].delta.content or "" async for chunk in chat_stream])
 
@@ -1021,6 +1021,47 @@ async def test_stream_ttft_counts_a_provider_holding_its_response_headers(
     assert primary_requested.is_set()
     assert stream_clock() - started < 0.2
     assert router.health().failures_this_minute("ttft-primary") == 1
+
+
+class _TTFTFailureLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[tuple[object, str], ...] = ()
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
+        self.failures = (*self.failures, (payload.get("model_id"), type(kwargs.get("exception")).__name__))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ("chat/completions", "messages", "responses"))
+@pytest.mark.parametrize("phase", ("held-headers", "silent-stream"))
+async def test_stream_ttft_miss_runs_the_failure_callbacks(
+    phase: str,
+    endpoint: str,
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failure_log: Final = _TTFTFailureLog()
+    monkeypatch.setattr(litellm, "_async_failure_callback", [failure_log])
+
+    async def silent(_request: httpx.Request) -> httpx.Response:
+        if phase == "held-headers":
+            await stream_clock.elapse(0.3)
+            return httpx.Response(200, content=_ttft_answer(endpoint, "primary"))
+        return httpx.Response(200, stream=_TTFTByteStream(stream_clock, ((0.3, _ttft_answer(endpoint, "primary")),)))
+
+    _ = respx_mock.post(f"https://ttft.invalid/v1/{endpoint}").mock(
+        side_effect=[silent, httpx.Response(200, content=_ttft_answer(endpoint, "fallback"))]
+    )
+    router: Final = _ttft_router(messages=endpoint == "messages")
+    assert await _ttft_answer_text(router, endpoint, litellm_logging_obj=request_logging("primary")) == "fallback"
+    await stream_clock.elapse(1.0)
+    assert failure_log.failures == (("ttft-primary", "Timeout"),)
 
 
 class _TTFTChatStream:
@@ -1574,6 +1615,39 @@ async def test_stream_ttft_responses_counts_a_tool_call_announcement_as_output(
         "response.output_item.done",
         "response.completed",
     )
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_stream_ttft_messages_counts_a_tool_use_start_as_output(
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    start: Final = _ttft_anthropic_frame("message_start", message={"id": "msg-ttft"})
+    tool_use: Final = _ttft_anthropic_frame(
+        "content_block_start",
+        index=0,
+        content_block={"type": "tool_use", "id": "toolu-ttft", "name": "lookup", "input": {}},
+    )
+    arguments: Final = _ttft_anthropic_frame(
+        "content_block_delta", index=0, delta={"type": "input_json_delta", "partial_json": "{}"}
+    )
+    stop: Final = _ttft_anthropic_frame("message_stop")
+    route: Final = respx_mock.post("https://ttft.invalid/v1/messages").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                stream=_TTFTByteStream(stream_clock, ((0.0, start), (0.01, tool_use), (0.3, arguments), (0.0, stop))),
+            ),
+            httpx.Response(200, content=_ttft_answer("messages", "fallback")),
+        ]
+    )
+    router: Final = _ttft_router(messages=True)
+    response: Final = await router.aanthropic_messages(
+        model="primary", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True
+    )
+    assert b"".join([chunk async for chunk in response]) == start + tool_use + arguments + stop
     assert route.call_count == 1
 
 

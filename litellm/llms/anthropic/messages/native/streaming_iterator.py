@@ -19,7 +19,7 @@ from litellm.constants import (
     ANTHROPIC_MESSAGES_STREAM_CLIENT_STALL_TIMEOUT_SECONDS,
     ANTHROPIC_MESSAGES_STREAM_RELAY_QUEUE_MAXSIZE,
 )
-from litellm.litellm_core_utils.core_helpers import loads_json_object, process_response_headers
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object, process_response_headers
 from litellm.litellm_core_utils.exception_mapping_utils import with_deployment_debug_info
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -124,7 +124,7 @@ def is_anthropic_ping_chunk(chunk: object) -> bool:
     )
 
 
-_CONTENT_DELTA_EVENT_LINE: Final = b"event: content_block_delta"
+_MAX_CARRIED_LINE_BYTES: Final = 64 * 1024
 _NOT_A_LINE_START: Final = b"\xff"
 
 
@@ -143,25 +143,43 @@ def is_anthropic_content_delta_chunk(chunk: object) -> bool:
     return False
 
 
-def anthropic_content_delta_detector() -> Callable[[object], bool]:
-    """Detect content_block_delta event lines across transport chunk boundaries."""
+def _starts_tool_use_block(event: object) -> bool:
+    payload: Final = as_str_mapping(event)
+    if payload is None or payload.get("type") != "content_block_start":
+        return False
+    block: Final = as_str_mapping(payload.get("content_block"))
+    return block is not None and block.get("type") == "tool_use"
+
+
+def is_anthropic_first_output_chunk(chunk: object) -> bool:
+    """Whether a chunk carries the model's first output: a ``content_block_delta``, or a
+    ``content_block_start`` that already names the tool the model calls."""
+    if is_anthropic_content_delta_chunk(chunk):
+        return True
+    if isinstance(chunk, (bytes, bytearray)):
+        return any(_starts_tool_use_block(_decoded_sse_data_line(line)) for line in bytes(chunk).splitlines())
+    return _starts_tool_use_block(chunk)
+
+
+def anthropic_first_output_detector() -> Callable[[object], bool]:
+    """Detect the first output frame across transport chunk boundaries."""
     pending = b""  # rebind-ok: the unterminated last line carried into the next chunk
 
-    def has_content_delta(chunk: object) -> bool:
+    def is_first_output(chunk: object) -> bool:
         nonlocal pending
         if not isinstance(chunk, (bytes, bytearray)):
             pending = b""  # rebind-ok: a non-byte chunk ends any split line
-            return is_anthropic_content_delta_chunk(chunk)
+            return is_anthropic_first_output_chunk(chunk)
         window: Final = pending + bytes(chunk)
-        if is_anthropic_content_delta_chunk(window):
+        if is_anthropic_first_output_chunk(window):
             return True
         last_line: Final = window.rpartition(b"\n")[2]
         pending = (  # rebind-ok: carry this chunk's unterminated line
-            last_line if len(last_line) <= len(_CONTENT_DELTA_EVENT_LINE) + 1 else _NOT_A_LINE_START
+            last_line if len(last_line) <= _MAX_CARRIED_LINE_BYTES else _NOT_A_LINE_START
         )
         return False
 
-    return has_content_delta
+    return is_first_output
 
 
 def _decoded_sse_data_line(line: bytes) -> object | None:
