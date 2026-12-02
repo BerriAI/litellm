@@ -119,8 +119,9 @@ async fn ingesting(case: &str, limits: impl FnOnce(&mut IngestLimits)) -> Ingest
     let store_files_endpoint = Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&upstream)));
     let resources = Arc::new(super::super::service_of(
         &v.w.rig,
+        // The `file` kind is served by the real files endpoint alone; the world's stub endpoint has
+        // the same kind and would answer first.
         Deleters::default()
-            .with(Arc::clone(&v.w.kind))
             .with(Arc::clone(&files_endpoint))
             .with(Arc::clone(&stores_endpoint))
             .with(Arc::clone(&store_files_endpoint)),
