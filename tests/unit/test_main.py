@@ -5005,6 +5005,15 @@ def test_anthropic_oauth_credential_does_not_persist_into_next_provider_hop():
     assert "anthropic-version" not in shared_headers
 
 
+_LYCEUM_EMBEDDINGS_URL: Final = "https://api.lyceum.technology/openai/v1/embeddings"
+_LYCEUM_EMBEDDING_BODY: Final = {
+    "object": "list",
+    "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
+    "model": "qwen/qwen3-embedding-8b",
+    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+}
+
+
 def test_embedding_keeps_one_calls_extra_headers_off_a_router_deployments_later_calls(
     respx_mock: respx.MockRouter,
 ):
@@ -5020,22 +5029,63 @@ def test_embedding_keeps_one_calls_extra_headers_off_a_router_deployments_later_
             }
         ]
     )
-    route: Final = respx_mock.post("https://api.lyceum.technology/openai/v1/embeddings").respond(
-        json={
-            "object": "list",
-            "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
-            "model": "qwen/qwen3-embedding-8b",
-            "usage": {"prompt_tokens": 1, "total_tokens": 1},
-        }
-    )
+    route: Final = respx_mock.post(_LYCEUM_EMBEDDINGS_URL).respond(json=_LYCEUM_EMBEDDING_BODY)
 
-    router.embedding(model="lyceum-embedding", input=["first"], extra_headers={"X-Req": "a"})
+    router.embedding(model="lyceum-embedding", input=["first"], extra_headers={"X-Req": "a", "X-Org-Id": "org-2"})
     router.embedding(model="lyceum-embedding", input=["second"])
 
     first, second = (call.request.headers for call in route.calls)
     assert first.get_list("x-req") == ["a"]
+    assert first.get_list("x-org-id") == ["org-2"]
     assert second.get_list("x-org-id") == ["org-1"]
     assert "x-req" not in second
+
+
+@pytest.mark.parametrize("param", ["headers", "extra_headers"])
+def test_embedding_sends_headers_given_as_name_value_pairs(respx_mock: respx.MockRouter, param: str):
+    route: Final = respx_mock.post(_LYCEUM_EMBEDDINGS_URL).respond(json=_LYCEUM_EMBEDDING_BODY)
+
+    litellm.embedding(
+        model="lyceum/qwen/qwen3-embedding-8b",
+        input=["Say hello"],
+        api_key="lyceum-test-key",
+        **{param: [["X-Trace-Id", "trace-1"]]},
+    )
+
+    assert route.calls.last.request.headers.get_list("x-trace-id") == ["trace-1"]
+
+
+@pytest.mark.parametrize("param", ["headers", "extra_headers"])
+def test_embedding_refuses_headers_that_are_not_an_object(respx_mock: respx.MockRouter, param: str):
+    route: Final = respx_mock.post(_LYCEUM_EMBEDDINGS_URL).respond(json=_LYCEUM_EMBEDDING_BODY)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=rf"\b{param} must be a JSON object") as refused:
+        litellm.embedding(
+            model="lyceum/qwen/qwen3-embedding-8b",
+            input=["Say hello"],
+            api_key="lyceum-test-key",
+            **{param: "X-Trace-Id: trace-1"},
+        )
+
+    assert refused.value.status_code == 400
+    assert route.call_count == 0
+
+
+@pytest.mark.parametrize("param", ["headers", "extra_headers"])
+def test_embedding_drops_headers_that_are_not_an_object_under_drop_params(respx_mock: respx.MockRouter, param: str):
+    route: Final = respx_mock.post(_LYCEUM_EMBEDDINGS_URL).respond(json=_LYCEUM_EMBEDDING_BODY)
+
+    litellm.embedding(
+        model="lyceum/qwen/qwen3-embedding-8b",
+        input=["Say hello"],
+        api_key="lyceum-test-key",
+        drop_params=True,
+        **{param: "X-Trace-Id: trace-1"},
+    )
+
+    request: Final = route.calls.last.request
+    assert "x-trace-id" not in request.headers
+    assert request.headers.get_list("authorization") == ["Bearer lyceum-test-key"]
 
 
 STREAM_COST_MODEL = "gpt-4o"
