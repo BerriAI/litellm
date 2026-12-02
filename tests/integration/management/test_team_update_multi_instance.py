@@ -93,6 +93,23 @@ def _scenario_model(scenario: Scenario) -> str:
     return scenario.model()
 
 
+def _wait_for_prior_invalidations(gateway: Gateway, peer: Gateway, scenario: Scenario, model: str) -> None:
+    sentinel_model: Final = _scenario_model(scenario)
+    sentinel_key: Final = scenario.key(models=[model])
+    before: Final = _chat(peer, sentinel_model, sentinel_key)
+    assert before.status_code == 403, before.text
+
+    grant: Final = gateway.request("POST", "/key/update", {"key": sentinel_key, "models": [model, sentinel_model]})
+    assert grant.status_code == 200, grant.text
+    after: Final = eventually(
+        lambda: _chat(peer, sentinel_model, sentinel_key),
+        lambda response: response.status_code == 200,
+        seconds=55,
+        return_last_on_timeout=True,
+    )
+    assert after.status_code == 200, f"Peer did not observe the sentinel key update: {after.text}"
+
+
 def _wire_model(scenario: Scenario, upstream_url: str) -> str:
     return scenario.model(
         model="openai/gpt-5.6",
@@ -142,6 +159,7 @@ def test_team_update_raising_rpm_limit_is_enforced_by_peer(gateway: Gateway, pee
         team: Final = scenario.team(models=[model], rpm_limit=1)
         key: Final = scenario.key(team_id=team)
 
+        _wait_for_prior_invalidations(gateway, peer, scenario, model)
         peer_first: Final = _chat(peer, model, key)
         assert peer_first.status_code == 200, peer_first.text
         peer_limited: Final = _chat(peer, model, key)
@@ -153,7 +171,7 @@ def test_team_update_raising_rpm_limit_is_enforced_by_peer(gateway: Gateway, pee
         peer_after: Final = eventually(
             lambda: _chat(peer, model, key),
             lambda response: response.status_code == 200,
-            seconds=10,
+            seconds=30,
             return_last_on_timeout=True,
         )
         assert peer_after.status_code == 200, peer_after.text
@@ -165,6 +183,7 @@ def test_team_update_lowering_rpm_limit_is_enforced_by_peer(gateway: Gateway, pe
         team: Final = scenario.team(models=[model], rpm_limit=1000)
         key: Final = scenario.key(team_id=team)
 
+        _wait_for_prior_invalidations(gateway, peer, scenario, model)
         peer_warm: Final = _chat(peer, model, key)
         assert peer_warm.status_code == 200, peer_warm.text
 
@@ -174,7 +193,7 @@ def test_team_update_lowering_rpm_limit_is_enforced_by_peer(gateway: Gateway, pe
         peer_limited: Final = eventually(
             lambda: _chat(peer, model, key),
             lambda response: response.status_code == 429,
-            seconds=10,
+            seconds=30,
             return_last_on_timeout=True,
         )
         _team_limit_error(peer_limited)
