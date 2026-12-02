@@ -5,7 +5,7 @@ use litellm_domain::ids::{EventId, OrgId, TeamId, WorkflowRunId};
 use litellm_ports::platform::{
     NewWorkflowEvent, NewWorkflowMessage, NewWorkflowRun, StoredWorkflowEvent,
     StoredWorkflowMessage, StoredWorkflowRun, WorkflowReach, WorkflowRepo, WorkflowRepoError,
-    WorkflowRunChange, WorkflowRunQuery,
+    WorkflowRunChange, WorkflowRunQuery, WorkflowVisible,
 };
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::json;
@@ -135,6 +135,30 @@ impl Reach {
                 owner: Some(owner.clone()),
                 teams: teams.iter().map(|team| to_uuid(team.ulid())).collect(),
             },
+        }
+    }
+}
+
+/// The predicate parameters of a management read: every run, the runs of these organizations and
+/// teams, and the runs of this owner.
+struct Cover {
+    platform: bool,
+    orgs: Vec<Uuid>,
+    teams: Vec<Uuid>,
+    owner: Option<String>,
+}
+
+impl Cover {
+    fn of(visible: &WorkflowVisible) -> Cover {
+        Cover {
+            platform: visible.platform,
+            orgs: visible.orgs.iter().map(|org| to_uuid(org.ulid())).collect(),
+            teams: visible
+                .teams
+                .iter()
+                .map(|team| to_uuid(team.ulid()))
+                .collect(),
+            owner: visible.owner.clone(),
         }
     }
 }
@@ -276,6 +300,70 @@ impl WorkflowRepo for PgWorkflowRepo {
             &reach.teams,
             query.workflow_type,
             &query.statuses,
+            limit
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter().map(RunDbRow::into_run).collect()
+    }
+
+    async fn find_visible_run(
+        &self,
+        id: WorkflowRunId,
+        visible: &WorkflowVisible,
+    ) -> Result<Option<StoredWorkflowRun>, WorkflowRepoError> {
+        let cover = Cover::of(visible);
+        let row = sqlx::query_as!(
+            RunDbRow,
+            r#"SELECT id, org_id, team_id, owner_principal, session_id, workflow_type, status,
+                      input, output, metadata,
+                      (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
+                      (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!"
+                 FROM workflow_runs
+                WHERE id = $1
+                  AND ($2::bool OR org_id = ANY($3::uuid[]) OR team_id = ANY($4::uuid[])
+                       OR owner_principal = $5)"#,
+            to_uuid(id.ulid()),
+            cover.platform,
+            &cover.orgs,
+            &cover.teams,
+            cover.owner
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.map(RunDbRow::into_run).transpose()
+    }
+
+    async fn list_visible_runs(
+        &self,
+        visible: &WorkflowVisible,
+        workflow_type: Option<&str>,
+        statuses: &[String],
+        limit: u64,
+    ) -> Result<Vec<StoredWorkflowRun>, WorkflowRepoError> {
+        let cover = Cover::of(visible);
+        let limit = i64::try_from(limit).map_err(db)?;
+        let rows = sqlx::query_as!(
+            RunDbRow,
+            r#"SELECT id, org_id, team_id, owner_principal, session_id, workflow_type, status,
+                      input, output, metadata,
+                      (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
+                      (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!"
+                 FROM workflow_runs
+                WHERE ($1::bool OR org_id = ANY($2::uuid[]) OR team_id = ANY($3::uuid[])
+                       OR owner_principal = $4)
+                  AND ($5::text IS NULL OR workflow_type = $5)
+                  AND (cardinality($6::text[]) = 0 OR status = ANY($6::text[]))
+                ORDER BY created_at DESC, id DESC
+                LIMIT $7"#,
+            cover.platform,
+            &cover.orgs,
+            &cover.teams,
+            cover.owner,
+            workflow_type,
+            statuses,
             limit
         )
         .fetch_all(&self.pool)

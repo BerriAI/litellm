@@ -35,6 +35,7 @@ mod admin_teams;
 mod admin_tenancy;
 mod admin_tenancy_objects;
 mod admin_throttle;
+mod admin_workflows_compliance;
 mod auth_v1;
 mod extract;
 mod onboarding;

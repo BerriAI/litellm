@@ -6,13 +6,14 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use litellm_app::UlidGen;
+use litellm_app::admin::Actor;
 use litellm_app::auth::Principal;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::platform::workflows::{
-    NewEventRequest, NewMessageRequest, NewRunRequest, RunListQuery, RunPatch, WorkflowError,
-    WorkflowFlows, WorkflowService,
+    NewEventRequest, NewMessageRequest, NewRunRequest, RunListQuery, RunPatch, WorkflowAdminFlows,
+    WorkflowError, WorkflowFlows, WorkflowService,
 };
-use litellm_domain::authz::{KeyScope, Role, RoleGrant, RoleScope};
+use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{ApiKeyId, OrgId, ServiceAccountId, TeamId, UserId, WorkflowRunId};
 use litellm_domain::platform::workflow::RunStatus;
 use litellm_infra_postgres::ids::to_uuid;
@@ -966,6 +967,284 @@ async fn names_and_payload_sizes_are_bounded_and_nothing_is_stored_when_refused(
         assert_eq!(
             (reply.sequence, reply.session_id, reply.role),
             (2, Some("s-1".to_owned()), "assistant".to_owned())
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+fn actor(caller: Caller, grants: Vec<RoleGrant>) -> Actor {
+    Actor {
+        subject: Subject { caller, grants },
+        audit_id: "workflows-test".to_owned(),
+    }
+}
+
+fn session(user: UserId, grants: Vec<RoleGrant>) -> Actor {
+    actor(Caller::Session { user }, grants)
+}
+
+async fn admin_visible(
+    env: &Env,
+    reader: &Actor,
+) -> Result<BTreeSet<WorkflowRunId>, WorkflowError> {
+    let runs = env.svc.read_runs(reader, runs_query()).await?;
+    Ok(runs.into_iter().map(|run| run.id).collect())
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn management_reads_cover_exactly_the_visible_scope_of_the_workflows_resource() {
+    bounded(async {
+        let env = env("workflow_admin_scope").await;
+        let org_a = env.owner.org;
+        let team_a = env.owner.team;
+        let team_b = add_team(&env, org_a, "workflow-team-b").await;
+        let org_c = add_org(&env, "workflow-org-c").await;
+        let team_c = add_team(&env, org_c, "workflow-team-c").await;
+
+        let writer = org_admin(&env);
+        let writer_user = writer.user.unwrap();
+        let run_a1 = new_run(&env, &writer, "triage").await;
+        let run_a2 = new_run(&env, &writer, "other").await;
+        let account = service_account(&env, team_b);
+        let run_b = new_run(&env, &account, "triage").await;
+        let foreign = in_org(&account, org_c, team_c);
+        let run_c = new_run(&env, &foreign, "triage").await;
+        env.svc
+            .append_event(&writer, run_a1, event("step.started"))
+            .await
+            .unwrap();
+        env.svc
+            .append_message(&writer, run_a1, message("user", "hello"))
+            .await
+            .unwrap();
+
+        let everyone = BTreeSet::from([run_a1, run_a2, run_b, run_c]);
+        for (role, scope) in [
+            (Role::PlatformViewer, RoleScope::Platform),
+            (Role::PlatformAdmin, RoleScope::Platform),
+        ] {
+            let reader = session(UserId::new(Ulid::new()), vec![grant(role, scope)]);
+            assert_eq!(
+                admin_visible(&env, &reader).await,
+                Ok(everyone.clone()),
+                "{role:?}"
+            );
+        }
+
+        let org_reader = session(
+            UserId::new(Ulid::new()),
+            vec![grant(Role::OrgAdmin, RoleScope::Org(org_a))],
+        );
+        assert_eq!(
+            admin_visible(&env, &org_reader).await,
+            Ok(BTreeSet::from([run_a1, run_a2, run_b]))
+        );
+
+        let team_reader = session(
+            UserId::new(Ulid::new()),
+            vec![grant(Role::TeamAdmin, RoleScope::Team(team_b))],
+        );
+        assert_eq!(
+            admin_visible(&env, &team_reader).await,
+            Ok(BTreeSet::from([run_b]))
+        );
+        let team_and_own = session(
+            writer_user,
+            vec![grant(Role::TeamAdmin, RoleScope::Team(team_b))],
+        );
+        assert_eq!(
+            admin_visible(&env, &team_and_own).await,
+            Ok(BTreeSet::from([run_a1, run_a2, run_b])),
+            "a team administrator reads its team's runs and the runs it owns"
+        );
+
+        let owner_member = session(
+            writer_user,
+            vec![grant(Role::Member, RoleScope::Team(team_a))],
+        );
+        assert_eq!(
+            admin_visible(&env, &owner_member).await,
+            Ok(BTreeSet::from([run_a1, run_a2]))
+        );
+        let other_member = session(
+            UserId::new(Ulid::new()),
+            vec![grant(Role::Member, RoleScope::Team(team_a))],
+        );
+        assert_eq!(
+            admin_visible(&env, &other_member).await,
+            Ok(BTreeSet::new())
+        );
+
+        for (role, scope) in [
+            (Role::Viewer, RoleScope::Team(team_a)),
+            (Role::BillingAdmin, RoleScope::Platform),
+        ] {
+            let reader = session(UserId::new(Ulid::new()), vec![grant(role, scope)]);
+            assert_eq!(
+                admin_visible(&env, &reader).await,
+                Err(WorkflowError::Forbidden),
+                "{role:?}"
+            );
+            assert_eq!(
+                env.svc.read_run(&reader, run_a1).await.map(|d| d.run.id),
+                Err(WorkflowError::Forbidden),
+                "{role:?} gets 403, not a 404 that tells it nothing"
+            );
+        }
+        let roleless = session(UserId::new(Ulid::new()), Vec::new());
+        assert_eq!(
+            admin_visible(&env, &roleless).await,
+            Err(WorkflowError::Forbidden)
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn management_reads_of_an_invisible_run_are_not_found_and_keys_need_the_read_scope() {
+    bounded(async {
+        let env = env("workflow_admin_hidden").await;
+        let org_a = env.owner.org;
+        let org_c = add_org(&env, "workflow-org-hidden").await;
+        let team_c = add_team(&env, org_c, "workflow-team-hidden").await;
+        let writer = org_admin(&env);
+        let run_a = new_run(&env, &writer, "triage").await;
+        let foreign_account = in_org(&service_account(&env, env.owner.team), org_c, team_c);
+        let run_c = new_run(&env, &foreign_account, "triage").await;
+        env.svc
+            .append_event(&foreign_account, run_c, event("step.started"))
+            .await
+            .unwrap();
+
+        let org_reader = session(
+            UserId::new(Ulid::new()),
+            vec![grant(Role::OrgAdmin, RoleScope::Org(org_a))],
+        );
+        assert_eq!(
+            env.svc.read_run(&org_reader, run_c).await.map(|d| d.run.id),
+            Err(WorkflowError::NotFound)
+        );
+        assert_eq!(
+            env.svc
+                .read_events(&org_reader, run_c, 10)
+                .await
+                .map(|e| e.len()),
+            Err(WorkflowError::NotFound)
+        );
+        assert_eq!(
+            env.svc
+                .read_messages(&org_reader, run_c, 10)
+                .await
+                .map(|m| m.len()),
+            Err(WorkflowError::NotFound)
+        );
+        let detail = env.svc.read_run(&org_reader, run_a).await.unwrap();
+        assert_eq!(detail.run.id, run_a);
+
+        let grants = vec![grant(Role::PlatformAdmin, RoleScope::Platform)];
+        let key = |scopes: &[KeyScope]| {
+            actor(
+                Caller::Key {
+                    key: ApiKeyId::new(Ulid::new()),
+                    scopes: scopes.iter().copied().collect(),
+                    owner_user: None,
+                },
+                grants.clone(),
+            )
+        };
+        assert_eq!(
+            admin_visible(&env, &key(&[KeyScope::Inference, KeyScope::WorkflowsWrite])).await,
+            Err(WorkflowError::Forbidden),
+            "a key without admin:read reads nothing, whatever roles it carries"
+        );
+        assert_eq!(
+            admin_visible(&env, &key(&[KeyScope::AdminRead])).await,
+            Ok(BTreeSet::from([run_a, run_c]))
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn management_reads_filter_by_type_and_status_and_bound_every_limit() {
+    bounded(async {
+        let env = env("workflow_admin_filters").await;
+        let writer = org_admin(&env);
+        let triage = new_run(&env, &writer, "triage").await;
+        let other = new_run(&env, &writer, "other").await;
+        env.svc
+            .append_event(&writer, other, event("step.failed"))
+            .await
+            .unwrap();
+        let reader = session(
+            UserId::new(Ulid::new()),
+            vec![grant(Role::PlatformViewer, RoleScope::Platform)],
+        );
+        let ask = |workflow_type: Option<&str>, statuses: &[&str], limit: u64| RunListQuery {
+            workflow_type: workflow_type.map(str::to_owned),
+            statuses: statuses.iter().map(|status| (*status).to_owned()).collect(),
+            limit,
+        };
+        let ids = |runs: Vec<litellm_app::platform::workflows::WorkflowRun>| {
+            runs.into_iter().map(|run| run.id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(env
+                .svc
+                .read_runs(&reader, ask(Some("triage"), &[], 50))
+                .await
+                .unwrap()),
+            [triage]
+        );
+        assert_eq!(
+            ids(env
+                .svc
+                .read_runs(&reader, ask(None, &["failed", "nonsense"], 50))
+                .await
+                .unwrap()),
+            [other]
+        );
+        assert_eq!(
+            ids(env.svc.read_runs(&reader, ask(None, &[], 1)).await.unwrap()),
+            [other],
+            "newest first"
+        );
+        for limit in [0, 251] {
+            assert_eq!(
+                env.svc
+                    .read_runs(&reader, ask(None, &[], limit))
+                    .await
+                    .map(|r| r.len()),
+                Err(WorkflowError::InvalidLimit)
+            );
+        }
+        assert_eq!(
+            env.svc
+                .read_events(&reader, triage, 501)
+                .await
+                .map(|e| e.len()),
+            Err(WorkflowError::InvalidLimit)
+        );
+        assert_eq!(
+            env.svc
+                .read_messages(&reader, triage, 0)
+                .await
+                .map(|m| m.len()),
+            Err(WorkflowError::InvalidLimit)
+        );
+        assert_eq!(
+            env.svc
+                .read_events(&reader, other, 500)
+                .await
+                .unwrap()
+                .len(),
+            1
         );
         env.rig.close().await;
     })

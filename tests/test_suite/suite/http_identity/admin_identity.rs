@@ -603,7 +603,28 @@ impl AdminRig {
             super::admin_pricing::routes(&base, admin_auth.clone(), public_edge.clone());
         let passthrough_routes =
             super::admin_passthrough::routes(&base, admin_auth.clone(), public_edge.clone());
+        let workflow_routes = litellm_api_http::admin::workflows::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::platform::workflows::WorkflowService::new(
+                litellm_infra_postgres::workflows::PgWorkflowRepo::new(&base.pools),
+                UlidGen,
+            )),
+            public_edge.clone(),
+        );
+        let compliance_routes = litellm_api_http::admin::compliance::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::platform::compliance::ComplianceAdmin::new(
+                litellm_app::admin::spend::SpendAdmin::new(
+                    litellm_infra_postgres::spend_admin::PgSpendReadRepo::new(&base.pools),
+                    PgTenancyRepo::new(&base.pools),
+                ),
+                litellm_infra_postgres::compliance::PgComplianceRepo::new(&base.pools),
+            )),
+            public_edge.clone(),
+        );
         let app = admin_router(state)
+            .merge(workflow_routes)
+            .merge(compliance_routes)
             .merge(me_routes)
             .merge(ops_routes)
             .merge(playground_router(

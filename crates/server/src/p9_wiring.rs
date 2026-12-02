@@ -6,12 +6,18 @@ use std::sync::Arc;
 
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
-use litellm_api_http::admin::{agents, mcp_settings, policies, prompts, sandbox, search_tools};
+use litellm_api_http::admin::{
+    agents, compliance as admin_compliance, mcp_settings, policies, prompts, sandbox, search_tools,
+    workflows as admin_workflows,
+};
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
+use litellm_api_http::inference::compliance::{self, ComplianceApi};
 use litellm_api_http::inference::harness::{self, HarnessApi};
 use litellm_api_http::inference::traces::{self, TracesApi};
 use litellm_api_http::search::{self, SearchApi};
+use litellm_api_http::workflows::{self, WorkflowsApi};
+use litellm_app::admin::spend::SpendAdmin;
 use litellm_app::agents::{
     AgentCallParts, AgentCaller, AgentDeps, AgentService, AgentTimeouts, SnapshotAgentCredentials,
     SystemTeamSealer,
@@ -24,7 +30,9 @@ use litellm_app::inference::search::{
     SearchToolService,
 };
 use litellm_app::inference::{CredentialResolver, PipelineServices};
+use litellm_app::platform::compliance::ComplianceAdmin;
 use litellm_app::platform::traces::TraceService;
+use litellm_app::platform::workflows::WorkflowService;
 use litellm_app::router::smart::Embedder;
 use litellm_app::sandbox::{
     HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
@@ -36,9 +44,13 @@ use litellm_infra_a2a::HttpA2aClient;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
 use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::compliance::PgComplianceRepo;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
+use litellm_infra_postgres::spend_admin::PgSpendReadRepo;
+use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_postgres::traces::PgTraceRepo;
+use litellm_infra_postgres::workflows::PgWorkflowRepo;
 use litellm_infra_sandbox_client::client::{ClientConfig, SandboxClient, SpecResolver};
 use litellm_ports::blob::ChunkSealer;
 use litellm_ports::passthrough::PassthroughCredentials;
@@ -173,6 +185,38 @@ where
             SystemClock,
             cfg,
         )),
+        trusted_proxies: edge.trusted_proxies.clone(),
+        identity_header_names: edge.auth_headers.identity(),
+        webhook_header_names: edge.auth_headers.webhook(),
+    })
+}
+
+/// The `/v1/workflows/runs*` routes (design §8.23.14): inference-key authentication like every
+/// data-plane route, the read and write rules decided per caller by the use case.
+pub(crate) fn workflow_routes<A>(
+    pools: &PgPools,
+    services: &PipelineServices<A>,
+    edge: &Edge,
+) -> Router
+where
+    A: ApiAuthentication + Clone + 'static,
+{
+    workflows::router(WorkflowsApi {
+        auth: Arc::new(services.auth.clone()),
+        service: Arc::new(WorkflowService::new(PgWorkflowRepo::new(pools), UlidGen)),
+        trusted_proxies: edge.trusted_proxies.clone(),
+        identity_header_names: edge.auth_headers.identity(),
+        webhook_header_names: edge.auth_headers.webhook(),
+    })
+}
+
+/// The stateless `POST /compliance/eu-ai-act` and `/compliance/gdpr` checks (design §8.23.22).
+pub(crate) fn compliance_routes<A>(services: &PipelineServices<A>, edge: &Edge) -> Router
+where
+    A: ApiAuthentication + Clone + 'static,
+{
+    compliance::router(ComplianceApi {
+        auth: Arc::new(services.auth.clone()),
         trusted_proxies: edge.trusted_proxies.clone(),
         identity_header_names: edge.auth_headers.identity(),
         webhook_header_names: edge.auth_headers.webhook(),
@@ -333,6 +377,19 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         Arc::new(SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)),
         identity.edge(),
     );
+    let workflow_routes = admin_workflows::router(
+        identity.admin_auth(),
+        Arc::new(WorkflowService::new(PgWorkflowRepo::new(pools), UlidGen)),
+        identity.edge(),
+    );
+    let compliance_routes = admin_compliance::router(
+        identity.admin_auth(),
+        Arc::new(ComplianceAdmin::new(
+            SpendAdmin::new(PgSpendReadRepo::new(pools), PgTenancyRepo::new(pools)),
+            PgComplianceRepo::new(pools),
+        )),
+        identity.edge(),
+    );
     search
         .merge(probe_routes)
         .merge(allowance_routes)
@@ -340,6 +397,8 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(sandbox_routes)
         .merge(policy_routes)
         .merge(mcp_settings_routes)
+        .merge(workflow_routes)
+        .merge(compliance_routes)
 }
 
 /// The harness session service over PostgreSQL, the sandbox runner and the sandbox billing.

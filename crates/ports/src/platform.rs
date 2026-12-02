@@ -6,8 +6,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_domain::ids::{
-    AgentId, CredentialId, EventId, GrantId, MemoryId, OrgId, ProjectId, SandboxProfileId,
-    SandboxToolId, SearchToolId, TeamId, UserId, WorkflowRunId,
+    AgentId, CredentialId, EventId, GrantId, MemoryId, OrgId, ProjectId, RequestId,
+    SandboxProfileId, SandboxToolId, SearchToolId, TeamId, UserId, WorkflowRunId,
 };
 use litellm_domain::platform::agent::record::{Agent, AgentSpec};
 use litellm_domain::platform::traces::{
@@ -1090,6 +1090,17 @@ pub enum WorkflowReach {
     Own { owner: String, teams: Vec<TeamId> },
 }
 
+/// The runs a management caller may read, from its visible scope: every run, the runs of these
+/// organizations or teams, and the runs this owner (`user:<id>`) holds. A row is visible when any
+/// part covers it; a value with no part covers nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkflowVisible {
+    pub platform: bool,
+    pub orgs: Vec<OrgId>,
+    pub teams: Vec<TeamId>,
+    pub owner: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredWorkflowRun {
     pub id: WorkflowRunId,
@@ -1207,6 +1218,22 @@ pub trait WorkflowRepo: Send + Sync {
         &self,
         org: OrgId,
         query: &WorkflowRunQuery,
+    ) -> impl Future<Output = Result<Vec<StoredWorkflowRun>, WorkflowRepoError>> + Send;
+
+    /// The run, in any organization, only when `visible` covers it.
+    fn find_visible_run(
+        &self,
+        id: WorkflowRunId,
+        visible: &WorkflowVisible,
+    ) -> impl Future<Output = Result<Option<StoredWorkflowRun>, WorkflowRepoError>> + Send;
+
+    /// The newest runs `visible` covers first; `statuses` empty matches every status.
+    fn list_visible_runs(
+        &self,
+        visible: &WorkflowVisible,
+        workflow_type: Option<&str>,
+        statuses: &[String],
+        limit: u64,
     ) -> impl Future<Output = Result<Vec<StoredWorkflowRun>, WorkflowRepoError>> + Send;
 
     fn update_run(
@@ -1853,4 +1880,36 @@ pub trait TraceReadRepo: Send + Sync {
         trace_id: &'a str,
         span_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<SpanSummary>, TraceReadError>>;
+}
+
+/// One guardrail run of a request as the gateway's log stores it: the mode it ran in and the
+/// status word of `guardrail_results`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredGuardrailRun {
+    pub mode: String,
+    pub status: String,
+}
+
+/// What the stored records of one request add to its spend events for a compliance check
+/// (design §8.23.22): the model group the caller asked for and every guardrail run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestEvidence {
+    pub model: Option<String>,
+    pub guardrails: Vec<StoredGuardrailRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ComplianceRepoError {
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Reads the evidence of a request of `org`. The caller has already decided that the request is
+/// visible to it; the organization only keeps one request's records from another's.
+pub trait ComplianceRepo: Send + Sync {
+    fn evidence(
+        &self,
+        org: OrgId,
+        request: RequestId,
+    ) -> impl Future<Output = Result<RequestEvidence, ComplianceRepoError>> + Send;
 }

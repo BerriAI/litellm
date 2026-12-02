@@ -18,6 +18,7 @@ pub mod bootstrap;
 pub mod budgets;
 pub mod cache;
 pub mod catalog;
+pub mod compliance;
 pub mod credentials;
 pub mod deployments;
 pub mod diagnostics;
@@ -65,6 +66,7 @@ pub mod teams;
 pub mod tenant_objects;
 pub mod tools;
 pub mod users;
+pub mod workflows;
 
 use std::str::FromStr;
 use std::sync::Arc;
