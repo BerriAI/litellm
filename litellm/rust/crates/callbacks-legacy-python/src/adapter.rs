@@ -95,7 +95,7 @@ fn record_route_cost(
     priced: Option<&PricedCost>,
 ) -> PyResult<()> {
     let receipt = priced
-        .map(|priced| crate::NativeReceipt::new(py, &priced.receipt))
+        .map(|priced| crate::RustReceipt::new(py, &priced.receipt))
         .transpose()?;
     Logging::RecordRouteCost.call(
         py,
@@ -300,8 +300,8 @@ impl LegacyLogging {
                 let order: Vec<String> = Logging::MessagesInputOrder
                     .call(py, (body, self.call.kwargs().bind(py)))?
                     .extract()?;
-                let content = messages_input::serialized(&order, sent, as_called)?;
-                return messages_input::logged(py, &content);
+                let content = messages_input::serialize_input(&order, sent, as_called)?;
+                return messages_input::to_logged_messages(py, &content);
             }
             LoggingOperation::Ocr => "OCR document processing",
         };
@@ -497,7 +497,11 @@ impl LegacyLogging {
         }
         let logger = self.logger()?;
         let billing = self.stream_billing().ok_or(HostError::MissingState)?;
-        if let Some(priced) = self.stream_meter.as_ref().and_then(StreamMeter::settled) {
+        if let Some(priced) = self
+            .stream_meter
+            .as_ref()
+            .and_then(StreamMeter::settled_cost)
+        {
             record_route_cost(py, logger.object(py), Some(priced))?;
         }
         let billed = Streaming::Success.call(
@@ -923,7 +927,7 @@ impl LegacyLogging {
         result.map(|_| HookStep::Ready(()))
     }
 
-    pub(crate) fn succeeded(
+    pub(crate) fn success_handler(
         &mut self,
         py: Python<'_>,
         timing: Timing,
@@ -940,7 +944,7 @@ impl LegacyLogging {
         Ok(HookStep::Ready(()))
     }
 
-    pub(crate) fn failed(
+    pub(crate) fn failure_handler(
         &mut self,
         py: Python<'_>,
         timing: Timing,

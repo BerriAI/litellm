@@ -27,7 +27,7 @@ fn int_text(text: &str) -> Option<i64> {
     trimmed.replace('_', "").parse().ok()
 }
 
-fn truncated(negative: bool, digits: &str, exponent: i64) -> i64 {
+fn truncate_decimal(negative: bool, digits: &str, exponent: i64) -> i64 {
     let whole = if exponent >= 0 {
         let padding = usize::try_from(exponent).unwrap_or(usize::MAX);
         if digits.trim_start_matches('0').len().saturating_add(padding) > 19 {
@@ -63,7 +63,7 @@ fn decimal_int(text: &str) -> Result<i64, (&'static str, String)> {
     };
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let shift = i64::try_from(fraction.len()).unwrap_or(i64::MAX);
-    Ok(truncated(
+    Ok(truncate_decimal(
         negative,
         &format!("{whole}{fraction}"),
         exponent.saturating_sub(shift),
@@ -93,7 +93,7 @@ fn int_value<E: serde::de::Error>(value: Value) -> Result<i64, E> {
         Value::String(text) => {
             int_text(&text).ok_or_else(|| E::custom(format!("{INVALID_INT_LITERAL}'{text}'")))
         }
-        Value::Object(_) if let Some(found) = crate::python::stringified(&value) => {
+        Value::Object(_) if let Some(found) = crate::python::as_stringified(&value) => {
             stringified_int(found.type_name.unwrap_or("object"), found.text)
         }
         other => Err(E::custom(format!(
@@ -130,7 +130,7 @@ fn truthy_int<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>,
 pub(crate) fn python_text(value: &Value) -> Option<String> {
     match value {
         Value::Array(_) => None,
-        Value::Object(_) if crate::python::stringified(value).is_none() => None,
+        Value::Object(_) if crate::python::as_stringified(value).is_none() => None,
         _ => Some(crate::python::python_str(value)),
     }
 }

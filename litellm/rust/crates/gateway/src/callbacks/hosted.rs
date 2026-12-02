@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
     CallbackError, ErasedCallback, HookInput, HookOutput, HostReply, HostRequest, RequestState,
-    hosted,
+    hosted_coroutine,
 };
 use litellm_coroutine::CoroutineState;
 use serde_json::Value;
@@ -24,10 +24,9 @@ pub(crate) async fn turn(
     state: Option<RequestState>,
     handler: &dyn HostCallHandler,
 ) -> HookOutput {
-    let mut body =
-        hosted(
-            move |host| async move { callback.handle_hosted(&input, state.as_ref(), host).await },
-        );
+    let mut body = hosted_coroutine(move |host| async move {
+        callback.handle_hosted(&input, state.as_ref(), host).await
+    });
     loop {
         match body.resume().await {
             Ok(CoroutineState::Yielded(HostRequest {
@@ -64,9 +63,9 @@ mod tests {
     }
 
     /// Asks its host for a key's spend twice and publishes the sum as response headers.
-    struct Asking(Manifest);
+    struct SpendSumming(Manifest);
 
-    impl Callback for Asking {
+    impl Callback for SpendSumming {
         type State = ();
 
         fn manifest(&self) -> &Manifest {
@@ -132,9 +131,9 @@ mod tests {
         }
     }
 
-    fn asking() -> Arc<dyn ErasedCallback> {
-        Arc::new(Asking(Manifest {
-            selection: Selection::named("asking"),
+    fn spend_summing() -> Arc<dyn ErasedCallback> {
+        Arc::new(SpendSumming(Manifest {
+            selection: Selection::with_name("spend_summing"),
             subscriptions: vec![Subscription::on(Hook::AttemptEnded)],
             has_request_state: false,
         }))
@@ -143,7 +142,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn each_host_call_is_answered_before_the_callback_goes_on() {
-        let verdict = turn(asking(), input(), None, &ByKey).await.unwrap();
+        let verdict = turn(spend_summing(), input(), None, &ByKey).await.unwrap();
         assert_eq!(
             verdict,
             Some(Verdict::Patch(
@@ -155,7 +154,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn a_host_call_the_gateway_does_not_answer_fails_the_callback() {
-        let failed = turn(asking(), input(), None, &Refusing).await;
+        let failed = turn(spend_summing(), input(), None, &Refusing).await;
         assert!(matches!(failed, Err(CallbackError::Host(_))), "{failed:?}");
     }
 }

@@ -132,7 +132,7 @@ from litellm.llms.custom_httpx.llm_http_handler import (
     _merge_messages_header_sources as _merged_headers,  # pyright: ignore[reportPrivateUsage]  # the handler's own header merge
 )
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
-from litellm.rust_bridge import _native, detectors, execution, failures
+from litellm.rust_bridge import _rust, detectors, execution, failures
 from litellm.rust_bridge.execution import AsyncStream
 from litellm.rust_bridge.host import cache, callbacks_legacy_python, http_transport
 from litellm.rust_bridge.messages.entrypoints import MessagesStreamHead
@@ -151,7 +151,7 @@ from litellm.utils import clamp_max_tokens, get_base_model_from_metadata
 
 _RaisedT = TypeVar("_RaisedT", bound=Exception)
 _METADATA: Final = TypeAdapter(dict[str, object])
-_BODY_FIELDS: Final = frozenset(_native.messages_optional_params())
+_BODY_FIELDS: Final = frozenset(_rust.messages_optional_params())
 
 WORKLOAD_IDENTITY_FIELDS: Final = anthropic_wif_litellm_params
 ANTHROPIC_AUTH_FIELDS: Final = (*WORKLOAD_IDENTITY_FIELDS, *provider_oauth_litellm_params)
@@ -957,7 +957,7 @@ def _sts_failure(failure: object) -> Exception | None:
 
     from litellm.llms.bedrock.base_aws_llm import AwsAuthError
 
-    if not isinstance(failure, _native.StsFailure):
+    if not isinstance(failure, _rust.StsFailure):
         return None
     if failure.kind == "invalid_web_identity_token":
         return AwsAuthError(status_code=401, message=f"AWS STS rejected the web identity token: {failure.message}")
@@ -1832,11 +1832,11 @@ def _gateway(
 
 
 def inject_stream_cost(frames: bytes, model: str, request: Mapping[str, object]) -> object:
-    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.litellm_core_utils.stream_cost_injection import process_chunk_with_cost_injection
 
     logger: Final = request.get("litellm_logging_obj")
     logging_obj: Final = logger if isinstance(logger, LiteLLMLoggingObj) else None
-    return ProxyBaseLLMRequestProcessing.process_chunk_with_cost_injection(
+    return process_chunk_with_cost_injection(
         frames,
         model,
         logging_obj,

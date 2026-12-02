@@ -4,7 +4,7 @@
 //! The rules are the Python router core's (`_set_model_group_info`, `get_model_listing_info`,
 //! `get_configured_token_limits`, `get_configured_mode`, `get_configured_display_name`,
 //! `get_configured_service_tiers`). The host picks the deployments (the registry lookups) and
-//! answers what needs its objects as [`RegistryHost::model_info`] lookups asked while the query runs: a
+//! answers what needs its objects as [`RegistryHost::find_model_info`] lookups asked while the query runs: a
 //! deployment's validated params, its merged model info and provider, its capabilities, and the
 //! group's first entry as its model validates it. The core decides which deployments count and
 //! how their values combine.
@@ -15,7 +15,9 @@ use serde_json::{Map, Number, Value};
 use crate::{
     error::Error,
     host::{ModelInfoLookup, RegistryHost},
-    model_info::{discovered, is_opaque, lookup, malformed, raised},
+    model_info::{
+        find_discovered_info, is_opaque, lookup, malformed_lookup_error, model_info_error,
+    },
 };
 
 /// One `_set_model_group_info` query.
@@ -65,7 +67,7 @@ fn arithmetic(value: &Value) -> Option<Number> {
 fn add(total: Option<Value>, value: &Value) -> Result<Value, Error> {
     let total = total.unwrap_or_else(|| Value::Number(Number::from(0)));
     let (Some(left), Some(right)) = (arithmetic(&total), arithmetic(value)) else {
-        return Err(raised(
+        return Err(model_info_error(
             "TypeError",
             format!(
                 "unsupported operand type(s) for +=: '{}' and '{}'",
@@ -91,7 +93,7 @@ fn greater(left: &Value, right: &Value) -> Result<bool, Error> {
     if let (Value::String(left), Value::String(right)) = (left, right) {
         return Ok(left > right);
     }
-    Err(raised(
+    Err(model_info_error(
         "TypeError",
         format!(
             "'>' not supported between instances of '{}' and '{}'",
@@ -121,7 +123,7 @@ fn float(value: Option<f64>) -> Value {
 fn get<'a>(value: &'a Value, key: &str) -> Result<Option<&'a Value>, Error> {
     match value {
         Value::Object(map) if !is_opaque(value) => Ok(map.get(key)),
-        other => Err(raised(
+        other => Err(model_info_error(
             "AttributeError",
             format!("'{}' object has no attribute 'get'", type_name(other)),
         )),
@@ -147,7 +149,7 @@ fn first_set(
 fn object(looked_up: Value, kind: &str) -> Result<Map<String, Value>, Error> {
     match looked_up {
         Value::Object(map) => Ok(map),
-        _ => Err(malformed(kind)),
+        _ => Err(malformed_lookup_error(kind)),
     }
 }
 
@@ -300,7 +302,7 @@ pub async fn model_group_info(
                 info.insert("supports_system_messages".to_owned(), Value::Null);
                 info
             }
-            Some(_) => return Err(malformed("group_deployment")),
+            Some(_) => return Err(malformed_lookup_error("group_deployment")),
         };
 
         match merged.as_mut() {
@@ -479,7 +481,7 @@ async fn effective_model_info(
     id: Value,
     configured: &Map<String, Value>,
 ) -> Result<Map<String, Value>, Error> {
-    let mut info = discovered(host, id).await?;
+    let mut info = find_discovered_info(host, id).await?;
     info.extend(
         configured
             .iter()

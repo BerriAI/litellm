@@ -109,7 +109,7 @@ impl Error {
             Self::BudgetExceeded(exceeded) | Self::EndUserBudgetExceeded(exceeded) => {
                 PublicDenial::BudgetExceeded(exceeded.clone())
             }
-            Self::HostFailed | Self::HostDeclined => return None,
+            Self::HostFailed | Self::NeedsPython => return None,
         })
     }
 }

@@ -27,7 +27,7 @@ use litellm_redis_store::{
 
 /// The spend a counter's row holds, `None` when it has no row or the read failed.
 pub trait RowSpend: Send + Sync {
-    fn stored<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>>;
+    fn find_spend<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>>;
 }
 
 /// Reads a counter's current spend from the store the spend log charges, seeding and repairing it
@@ -62,7 +62,7 @@ impl SpendReader {
         fallback_spend: f64,
         max_budget: Option<f64>,
     ) -> f64 {
-        let current = match self.cached(counter).await {
+        let current = match self.read_cached_spend(counter).await {
             Some(current) => current,
             None => match self.seed(counter).await {
                 Seed::Warm(current) => current,
@@ -83,7 +83,7 @@ impl SpendReader {
         }
     }
 
-    async fn cached(&self, counter: &SpendCounter) -> Option<f64> {
+    async fn read_cached_spend(&self, counter: &SpendCounter) -> Option<f64> {
         let read = self.store.read(counter).await.ok()?;
         read.value().map(Number::as_f64)
     }
@@ -92,14 +92,14 @@ impl SpendReader {
     /// lock, so concurrent seeds in this process read the row once.
     async fn seed(&self, counter: &SpendCounter) -> Seed {
         let locks = self.store.lock_seeds(std::slice::from_ref(counter)).await;
-        if locks.waited()
-            && let Some(current) = self.cached(counter).await
+        if locks.has_waited()
+            && let Some(current) = self.read_cached_spend(counter).await
         {
             return Seed::Warm(current);
         }
         let stored = match counter {
             SpendCounter::EndUser(_) => None,
-            _ => self.rows.stored(counter).await,
+            _ => self.rows.find_spend(counter).await,
         };
         match stored {
             Some(spend) => Seed::FromRow {
@@ -127,7 +127,7 @@ impl SpendReader {
             }
             None => {}
         }
-        let spend = self.rows.stored(counter).await?;
+        let spend = self.rows.find_spend(counter).await?;
         if let Some(floor) = kept() {
             return Some(floor);
         }
@@ -200,7 +200,7 @@ mod tests {
     }
 
     impl RowSpend for Rows {
-        fn stored<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
+        fn find_spend<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
             Box::pin(async move {
                 self.reads.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(20)).await;

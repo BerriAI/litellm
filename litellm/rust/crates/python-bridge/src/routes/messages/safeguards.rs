@@ -103,7 +103,11 @@ impl SafeguardsHost {
         Ok(())
     }
 
-    pub(super) fn published(&self, py: Python<'_>, public: Py<PyAny>) -> PyResult<Py<PyAny>> {
+    pub(super) fn stamp_safeguard_results(
+        &self,
+        py: Python<'_>,
+        public: Py<PyAny>,
+    ) -> PyResult<Py<PyAny>> {
         match &self.classifier {
             Some(classifier) => classifier
                 .bind(py)

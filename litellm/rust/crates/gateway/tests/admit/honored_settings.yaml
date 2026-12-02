@@ -1,4 +1,4 @@
-# Settings the native app reads as Python does, so a plain request stays native.
+# Settings the Rust app reads as Python does, so a plain request stays in Rust.
 config:
   model_list:
     - model_name: claude
