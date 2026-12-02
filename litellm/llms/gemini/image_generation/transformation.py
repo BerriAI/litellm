@@ -1,5 +1,5 @@
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -57,6 +57,9 @@ class GoogleImageGenConfig(BaseImageGenerationConfig):
         if is_gemini_image_model(model):
             supported_params.extend(["imageConfig", "tools", "web_search_options"])
         return supported_params
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json"]:
+        return "b64_json"
 
     def map_openai_params(
         self,

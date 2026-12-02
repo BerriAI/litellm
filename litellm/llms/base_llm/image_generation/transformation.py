@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
@@ -134,6 +134,12 @@ class BaseImageGenerationConfig(ABC):
         Override for providers that return one image per call, so a caller's `n` still yields `n` images.
         """
         return 1
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json", "url"] | None:
+        """
+        The only `response_format` this provider ever returns, so a caller asking for it is already satisfied.
+        """
+        return None
 
     def use_multipart_form_data(self) -> bool:
         """
