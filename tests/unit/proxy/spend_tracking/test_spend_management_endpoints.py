@@ -8593,11 +8593,32 @@ def test_row_scoped_reader_is_not_asked_for_a_row_that_names_a_cold_storage_obje
     assert reader.requested_ids == []
 
 
-def test_row_scoped_reader_falls_back_to_the_page_filter_start_when_the_row_is_gone(client, monkeypatch):
+def test_row_scoped_reader_is_not_asked_when_no_row_resolves(client, monkeypatch):
     reader = _RowScopedLoggingUtils(_STORED_PAYLOAD)
     response = _open_drawer_as_admin(client, monkeypatch, [], reader, request_id="resp-stored")
-    assert response.json() == _STORED_BODIES
-    assert (reader.requested_ids, reader.start_times) == (["resp-stored"], [_PAGE_FILTER_START])
+    assert (response.json(), reader.requested_ids) == (None, [])
+
+
+def test_row_scoped_file_is_not_served_to_a_caller_whose_row_did_not_resolve(client, monkeypatch):
+    """The owner check passes on a row that is gone by the time the row itself is fetched, as when it is deleted
+    mid-request or a worker holds a stale team list. A file with no owner in it then has no row to authorize it."""
+
+    class _RowGoneAfterOwnerCheck:
+        async def query_raw(self, sql, *_args):
+            return [{"user": "user_a", "team_id": None}] if "SELECT DISTINCT" in sql else []
+
+    db = _RowGoneAfterOwnerCheck()
+    reader = _RowScopedLoggingUtils({"messages": "another tenant's prompt"})
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=db, read_db=ReadTargetOf(db)))
+    monkeypatch.setattr(
+        litellm.logging_callback_manager, "get_active_additional_logging_utils_from_custom_logger", lambda: [reader]
+    )
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: _ROW_OWNER
+    try:
+        response = client.get("/spend/logs/ui/resp-of-another-tenant", headers={"Authorization": "Bearer sk-test"})
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+    assert (response.status_code, response.json(), reader.requested_ids) == (200, None, [])
 
 
 def test_row_scoped_reader_without_a_file_leaves_the_postgres_placeholders(client, monkeypatch):
