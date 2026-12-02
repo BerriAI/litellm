@@ -30,12 +30,16 @@ pub const CALL_TOOL: &str = "mcp_tool_call";
 pub const PROXY_SEARCH_TOOL: &str = "search_tools";
 pub const PROXY_SCHEMA_TOOL: &str = "get_tool_schema";
 pub const PROXY_CALL_TOOL: &str = "call_tool";
+pub const AGENT_SEARCH_TOOL: &str = "mcp_agent_search";
+pub const SKILL_SEARCH_TOOL: &str = "mcp_skill_search";
 
 const MAX_ARGUMENT_DEPTH: usize = 16;
 const MAX_ARGUMENT_NODES: usize = 10_000;
 const MAX_QUERY_LEN: usize = 512;
 const DEFAULT_LIMIT: usize = 10;
 const MAX_LIMIT: usize = 50;
+const MAX_REGISTRY_TOP_K: usize = 100;
+const DEFAULT_REGISTRY_TOP_K: usize = 5;
 const MAX_CATALOG_PAGES: usize = 64;
 const MAX_CATALOG_TOOLS: usize = 5_000;
 const PROXY_ID_BYTES: usize = 12;
@@ -103,6 +107,8 @@ fn is_virtual_name(name: &str) -> bool {
         PROXY_SEARCH_TOOL,
         PROXY_SCHEMA_TOOL,
         PROXY_CALL_TOOL,
+        AGENT_SEARCH_TOOL,
+        SKILL_SEARCH_TOOL,
     ]
     .contains(&name)
 }
@@ -314,6 +320,48 @@ pub trait ToolInvoker: Send + Sync {
     ) -> BoxFuture<'a, Result<ToolCallOutcome, McpCallError>>;
 }
 
+/// One registry entry as a search result: metadata only, never a skill body or an agent credential.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegistryHit {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub score: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RegistrySearchError {
+    #[error("semantic search needs an embedding model for the organization")]
+    NotConfigured,
+    #[error("the query could not be embedded within the caller's limits")]
+    Budget,
+    #[error("search is unavailable")]
+    Unavailable,
+}
+
+/// A registry the search tools rank: it returns the entries the principal may use and nothing
+/// else, by the same rule as the data plane listing of that registry.
+pub trait RegistrySearch: Send + Sync {
+    fn search<'a>(
+        &'a self,
+        principal: &'a McpPrincipal,
+        query: &'a str,
+        top_k: usize,
+    ) -> BoxFuture<'a, Result<Vec<RegistryHit>, RegistrySearchError>>;
+}
+
+fn registry_search_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "query": { "type": "string", "minLength": 1, "maxLength": MAX_QUERY_LEN },
+            "top_k": { "type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_TOP_K },
+        },
+        "required": ["query"],
+        "additionalProperties": false,
+    })
+}
+
 fn no_identities() -> RequestIdentities {
     RequestIdentities {
         header: None,
@@ -354,6 +402,8 @@ pub struct ToolSearch<C, I> {
     catalog: Arc<C>,
     invoker: Arc<I>,
     ids: Arc<ProxyIds>,
+    agents: Option<Arc<dyn RegistrySearch>>,
+    skills: Option<Arc<dyn RegistrySearch>>,
 }
 
 impl<C: ToolCatalog, I: ToolInvoker> ToolSearch<C, I> {
@@ -362,7 +412,21 @@ impl<C: ToolCatalog, I: ToolInvoker> ToolSearch<C, I> {
             catalog,
             invoker,
             ids,
+            agents: None,
+            skills: None,
         }
+    }
+
+    /// Adds the agent search and skill search virtual tools over the registries; a registry that
+    /// is `None` has no tool.
+    pub fn with_registries(
+        mut self,
+        agents: Option<Arc<dyn RegistrySearch>>,
+        skills: Option<Arc<dyn RegistrySearch>>,
+    ) -> ToolSearch<C, I> {
+        self.agents = agents;
+        self.skills = skills;
+        self
     }
 
     /// The `tools/list` result under tool search: the core tools plus the two virtual tools, or
@@ -389,10 +453,76 @@ impl<C: ToolCatalog, I: ToolInvoker> ToolSearch<C, I> {
                 })
             })
             .collect();
+        let registry_tools = [
+            (
+                self.agents.is_some(),
+                AGENT_SEARCH_TOOL,
+                "Search the agents you may use by meaning.",
+            ),
+            (
+                self.skills.is_some(),
+                SKILL_SEARCH_TOOL,
+                "Search the skills you may use by meaning.",
+            ),
+        ];
+        listed.extend(
+            registry_tools
+                .into_iter()
+                .filter(|(present, _, _)| *present)
+                .map(|(_, name, description)| {
+                    json!({ "name": name, "description": description, "inputSchema": registry_search_schema() })
+                }),
+        );
         listed.extend(virtual_tools().into_iter().map(|def| {
             json!({ "name": def.name, "description": def.description, "inputSchema": def.input_schema })
         }));
         Ok(Some(listed))
+    }
+
+    /// `mcp_agent_search` and `mcp_skill_search`. `None` for any other name, for a registry that is
+    /// not configured and for a principal without tool search, so the tool does not exist for them.
+    /// The arguments are checked against the tool's schema, depth and node limits first.
+    pub async fn registry_search(
+        &self,
+        principal: &McpPrincipal,
+        default_on: bool,
+        name: &str,
+        arguments: &Map<String, Value>,
+    ) -> Option<Value> {
+        let registry = match name {
+            AGENT_SEARCH_TOOL => self.agents.as_ref(),
+            SKILL_SEARCH_TOOL => self.skills.as_ref(),
+            _ => None,
+        }?;
+        if !tool_search_enabled(principal.access.tool_search, default_on) {
+            return None;
+        }
+        if validate_arguments(&registry_search_schema(), arguments).is_err() {
+            return Some(text_result("the arguments are not valid".to_owned(), true));
+        }
+        let query = arguments.get("query").and_then(Value::as_str)?;
+        let top_k = arguments
+            .get("top_k")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .map_or(DEFAULT_REGISTRY_TOP_K, |n| n.clamp(1, MAX_REGISTRY_TOP_K));
+        Some(match registry.search(principal, query, top_k).await {
+            Ok(hits) => {
+                let found: Vec<Value> = hits
+                    .into_iter()
+                    .map(|hit| {
+                        json!({
+                            "id": hit.id,
+                            "name": hit.name,
+                            "description": hit.description,
+                            "score": hit.score,
+                        })
+                    })
+                    .collect();
+                text_result(Value::Array(found).to_string(), false)
+            }
+            Err(error) => text_result(error.to_string(), true),
+        })
     }
 
     pub async fn search(
