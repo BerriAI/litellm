@@ -317,6 +317,7 @@ def _chat(
     metadata: Mapping[str, object] | None = None,
     headers: Mapping[str, str] | None = None,
     guardrails: Sequence[str] = (),
+    stream: bool = False,
 ) -> str:
     response: Final = rig.proxy.request(
         "POST",
@@ -324,6 +325,7 @@ def _chat(
         {
             "model": rig.openai_model,
             "messages": [{"role": "user", "content": content}],
+            **({"stream": True} if stream else {}),
             **({"metadata": dict(metadata)} if metadata is not None else {}),
             **({"guardrails": list(guardrails)} if guardrails else {}),
         },
@@ -554,6 +556,18 @@ def test_otel_v2_inbound_traceparent_leaves_the_trace_name_to_the_caller(v2: Rig
         seconds=70,
     )
     assert not set(_trace_fields(spans)), spans
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_otel_v2_message_redaction_header_keeps_the_prompt_and_reply_off_the_root_observation(
+    v2: Rig, stream: bool
+) -> None:
+    marker: Final = "v2-redacted-" + uuid.uuid4().hex
+    _chat(v2, marker, headers={"x-litellm-enable-message-redaction": "true"}, stream=stream)
+    generation: Final = v2.sink.one(marker)
+    assert marker not in str(generation.attributes.get("langfuse.observation.input")), generation.attributes
+    root: Final = v2.sink.root_of(generation)
+    assert not {"langfuse.observation.input", "langfuse.observation.output"} & set(root.attributes), root.attributes
 
 
 @pytest.mark.parametrize(

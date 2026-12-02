@@ -27,7 +27,7 @@ from litellm.integrations.otel.model.spans import LITELLM_PROXY_REQUEST_SPAN_NAM
 from litellm.integrations.otel.plumbing import context as otel_context  # noqa: E402
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.context import set_request_root_span  # noqa: E402
-from litellm.litellm_core_utils.litellm_logging import _maybe_construct_otel_v2  # noqa: E402
+from litellm.litellm_core_utils.litellm_logging import Logging, _maybe_construct_otel_v2  # noqa: E402
 from litellm.proxy._types import UserAPIKeyAuth  # noqa: E402
 from litellm.proxy.utils import ProxyLogging  # noqa: E402
 from litellm.types.llms.openai import (  # noqa: E402
@@ -339,6 +339,69 @@ def test_unrenderable_output_never_raises_into_the_request():
 
     attrs = _root_attrs(exporter)
     assert INPUT_ATTR not in attrs and OUTPUT_ATTR not in attrs
+
+
+def _chat_data_with_redaction_headers(headers: Mapping[str, str]) -> dict[str, object]:
+    logging_obj: Final = Logging(
+        model="gpt-5.4-mini",
+        messages=CHAT_DATA["messages"],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="redaction-headers",
+        function_id="fn",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"metadata": {"headers": dict(headers)}}, optional_params={}, model="gpt-5.4-mini"
+    )
+    return {**CHAT_DATA, "litellm_logging_obj": logging_obj}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_turn_off_message_logging_keeps_the_prompt_and_reply_off_the_root_observation(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logger, exporter = _logger()
+    chunks: Final = (_chat_chunk("po"), _chat_chunk("ng"), _chat_chunk(None, finish_reason="stop"))
+
+    if stream:
+        relayed = _run_stream(logger, CHAT_DATA, chunks)
+        assert [id(chunk) for chunk in relayed] == [id(chunk) for chunk in chunks]
+    else:
+        _run_request(
+            logger,
+            CHAT_DATA,
+            "acompletion",
+            ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))]),
+        )
+
+    attrs = _root_attrs(exporter)
+    assert INPUT_ATTR not in attrs and OUTPUT_ATTR not in attrs
+
+
+@pytest.mark.parametrize(
+    ("global_redaction", "headers", "stamped"),
+    [
+        (False, {"x-litellm-enable-message-redaction": "true"}, False),
+        (True, {"litellm-disable-message-redaction": "true"}, True),
+    ],
+)
+def test_the_request_redaction_headers_decide_the_root_observation_content(
+    monkeypatch: pytest.MonkeyPatch, global_redaction: bool, headers: Mapping[str, str], stamped: bool
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", global_redaction)
+    logger, exporter = _logger()
+
+    _run_request(
+        logger,
+        _chat_data_with_redaction_headers(headers),
+        "acompletion",
+        ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))]),
+    )
+
+    attrs = _root_attrs(exporter)
+    assert (INPUT_ATTR in attrs, OUTPUT_ATTR in attrs) == (stamped, stamped)
 
 
 def _inbound_traceparent() -> Context:

@@ -19,6 +19,10 @@ from litellm.integrations.otel.model.request_io import request_input, response_o
 from litellm.integrations.otel.model.trace_controls import caller_trace_controls
 from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.context import request_root_span
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.redact_messages import (
+    should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
+)
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -93,7 +97,7 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
         response: "AsyncIterator[ModelResponseStream]",
         request_data: Mapping[str, object],
     ) -> "AsyncGenerator[ModelResponseStream, None]":
-        if not self._capture_span_content():
+        if not self._stamps_root_io(request_data):
             async for chunk in response:
                 yield chunk
             return
@@ -103,8 +107,11 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
             yield chunk
         self._stamp_root_io(request_data, lambda: stream_output(tuple(relayed), request_data))
 
+    def _stamps_root_io(self, data: Mapping[str, object]) -> bool:
+        return self._capture_span_content() and not _redacts_messages(data)
+
     def _stamp_root_io(self, data: Mapping[str, object], render_output: Callable[[], str | None]) -> None:
-        if not self._capture_span_content():
+        if not self._stamps_root_io(data):
             return
         root: Final = request_root_span()
         if root is None or not root.is_recording():
@@ -122,3 +129,8 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
             return
         if rendered_input is not None:
             root.set_attribute(LANGFUSE_OBSERVATION_INPUT, rendered_input)
+
+
+def _redacts_messages(data: Mapping[str, object]) -> bool:
+    logging_obj: Final = data.get("litellm_logging_obj")
+    return should_redact_message_logging(logging_obj.model_call_details if isinstance(logging_obj, Logging) else {})
