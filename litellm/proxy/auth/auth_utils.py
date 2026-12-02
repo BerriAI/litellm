@@ -985,6 +985,10 @@ def router_fallback_model_names(
     return reached - {model}
 
 
+def model_name_holds_a_newline(name: object) -> bool:
+    return isinstance(name, str) and "\n" in name
+
+
 def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(
         dict.fromkeys(

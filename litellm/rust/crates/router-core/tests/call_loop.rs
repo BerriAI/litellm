@@ -1040,6 +1040,30 @@ impl RouterHost for SteppedHost {
     vec![("primary", server_error())],
     &["primary", "backup"],
 )]
+#[case::a_second_hop_uses_its_own_group(
+    json!({}),
+    json!({"fallbacks": [{"primary": ["context"]}, {"context": ["backup"]}]}),
+    vec![("primary", server_error()), ("context", server_error())],
+    &["primary", "context", "backup"],
+)]
+#[case::a_second_hop_uses_its_resolved_group(
+    json!({}),
+    json!({
+        "model_group_alias": {"spare": "context"},
+        "fallbacks": [{"primary": ["spare"]}, {"context": ["backup"]}],
+    }),
+    vec![("primary", server_error()), ("context", server_error())],
+    &["primary", "context", "backup"],
+)]
+#[case::a_second_hop_prefers_the_alias_key(
+    json!({}),
+    json!({
+        "model_group_alias": {"spare": "context"},
+        "fallbacks": [{"primary": ["spare"]}, {"context": ["unused"]}, {"spare": ["backup"]}],
+    }),
+    vec![("primary", server_error()), ("context", server_error())],
+    &["primary", "context", "backup"],
+)]
 #[case::no_fallback(json!({}), json!({}), vec![("primary", server_error())], &["primary"])]
 #[tokio::test]
 async fn a_call_stays_inside_what_reach_reports_for_its_name(

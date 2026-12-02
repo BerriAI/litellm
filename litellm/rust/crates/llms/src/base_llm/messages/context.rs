@@ -52,6 +52,8 @@ pub struct MessagesModelCapabilities {
     #[serde(default)]
     pub supports_mid_conversation_system: bool,
     #[serde(default)]
+    pub supports_per_turn_effort: bool,
+    #[serde(default)]
     pub effort_tiers: SupportedEffortTiers,
     #[serde(default)]
     pub bedrock: BedrockCapabilities,
@@ -75,6 +77,8 @@ pub struct BedrockCapabilities {
     pub supports_tool_search: bool,
     #[serde(default)]
     pub supports_per_turn_control: bool,
+    #[serde(default)]
+    pub supports_per_turn_effort: bool,
     #[serde(default)]
     pub supports_server_side_fallback: bool,
     #[serde(default)]
@@ -119,6 +123,7 @@ impl Default for MessagesModelCapabilities {
             supports_sampling_params: true,
             supports_speed: false,
             supports_mid_conversation_system: false,
+            supports_per_turn_effort: false,
             effort_tiers: SupportedEffortTiers::default(),
             bedrock: BedrockCapabilities::default(),
         }

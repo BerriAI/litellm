@@ -3562,6 +3562,7 @@ mod tests {
                 supports_sampling_params: true,
                 supports_speed: false,
                 supports_mid_conversation_system: false,
+                supports_per_turn_effort: false,
                 effort_tiers: tiers(false, false, false, false, false, false),
                 bedrock: Default::default(),
             }

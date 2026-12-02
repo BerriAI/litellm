@@ -319,7 +319,6 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             max_parallel_requests,
             global_max_parallel_requests,
             max_response_size_mb,
-            proxy_batch_write_at,
             disable_error_logs,
             plugins,
             coordination_redis,
@@ -343,7 +342,10 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
         ],
-        by: [store_prompts_in_spend_logs => stores_prompts]
+        by: [
+            proxy_batch_write_at => unschedulable,
+            store_prompts_in_spend_logs => stores_prompts,
+        ]
     )
     .chain(other(
         "general_settings.",
@@ -358,6 +360,12 @@ fn unenforced(config: &Config, companion: Companion) -> impl Iterator<Item = Box
     PythonEnforced::set_in(config)
         .filter(move |_| companion == Companion::Alone)
         .map(|setting| <&str>::from(setting).into())
+}
+
+/// A `proxy_batch_write_at` Python cannot schedule: `null`, which fails its startup, or a negative
+/// or non-finite number of seconds.
+fn unschedulable(set: &Option<Option<f64>>) -> bool {
+    set.is_some_and(|seconds| seconds.and_then(crate::periodic::schedulable).is_none())
 }
 
 /// Python stores prompts only for a `general_settings` value of `True` or `"true"` in any case, which
@@ -632,12 +640,16 @@ mod tests {
         "general_settings:\n  required_customer_headers: [X-Tenant-ID]\n",
         "general_settings.required_customer_headers"
     )]
-    #[case::proxy_batch_write_at_is_zero(
-        "general_settings:\n  proxy_batch_write_at: 0\n",
+    #[case::proxy_batch_write_at_is_null(
+        "general_settings:\n  proxy_batch_write_at: null\n",
         "general_settings.proxy_batch_write_at"
     )]
-    #[case::proxy_batch_write_at_is_fractional(
-        "general_settings:\n  proxy_batch_write_at: 60.5\n",
+    #[case::proxy_batch_write_at_is_negative(
+        "general_settings:\n  proxy_batch_write_at: -1\n",
+        "general_settings.proxy_batch_write_at"
+    )]
+    #[case::proxy_batch_write_at_is_infinite(
+        "general_settings:\n  proxy_batch_write_at: .inf\n",
         "general_settings.proxy_batch_write_at"
     )]
     #[case::disable_error_logs_is_false(
@@ -783,6 +795,19 @@ mod tests {
     )]
     fn a_messages_setting_the_rust_call_reads_as_python_does_is_not_named(#[case] yaml: &str) {
         assert_eq!(written(yaml), Vec::<String>::new());
+    }
+
+    #[rstest]
+    #[case::whole_seconds("60")]
+    #[case::fractional_seconds("0.5")]
+    #[case::zero("0")]
+    fn a_batch_write_interval_python_schedules_is_not_named(#[case] seconds: &str) {
+        assert_eq!(
+            written(&format!(
+                "general_settings:\n  proxy_batch_write_at: {seconds}\n"
+            )),
+            Vec::<String>::new()
+        );
     }
 
     #[rstest]

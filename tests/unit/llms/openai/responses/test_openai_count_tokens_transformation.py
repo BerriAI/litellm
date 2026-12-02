@@ -657,6 +657,31 @@ def test_a_set_created_by_is_counted_without_it_under_drop_params() -> None:
     assert body["input"] == [tool_output]
 
 
+def test_a_gemini_function_call_is_counted_without_its_thought_signature() -> None:
+    signed_call_id: Final = "call_7__thought__CsEBAXLI2nw"
+    call_fields: Final = {"type": "function_call", "name": "get_weather", "arguments": "{}"}
+    request: Final = {
+        "model": "gpt-5.6",
+        "input": [
+            {
+                **call_fields,
+                "id": f"fc_{signed_call_id}",
+                "call_id": signed_call_id,
+                "provider_specific_fields": {"thought_signature": "CsEBAXLI2nw"},
+            },
+            {"type": "function_call_output", "call_id": signed_call_id, "output": "18C"},
+        ],
+    }
+    policy: Final = DropPolicy(drop_params=False, additional_drop_params=frozenset())
+
+    body: Final = native_count_request(request, "gpt-5.6", policy)
+
+    assert body["input"] == [
+        {**call_fields, "id": "fc_call_7", "call_id": "call_7"},
+        {"type": "function_call_output", "call_id": "call_7", "output": "18C"},
+    ]
+
+
 def test_a_text_input_is_counted_as_sent() -> None:
     policy: Final = DropPolicy(drop_params=False, additional_drop_params=frozenset())
 

@@ -1005,3 +1005,73 @@ def test_azure_drop_params_strips_part_breakpoints_from_a_known_non_reader(
         {"type": "text", "text": "Stable prefix"},
         {"type": "text", "text": "Implicit"},
     ]
+
+
+_REPLAYED_REASONING: Final = "The user asks a simple sum."
+_AZURE_CHAT_CONFIGS: Final = pytest.mark.parametrize(
+    "config", [AzureOpenAIConfig(), AzureOpenAIGPT5Config()], ids=("gpt", "gpt5-series")
+)
+
+
+def _azure_assistant_message_sent_for(config: AzureOpenAIConfig, assistant_message: dict[str, object]) -> object:
+    request: Final = config.transform_request(
+        model="unit-deployment",
+        messages=[
+            {"role": "user", "content": "What is 2+2?"},
+            assistant_message,
+            {"role": "user", "content": "Answer in one word."},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+    return request["messages"][1]
+
+
+@_AZURE_CHAT_CONFIGS
+@pytest.mark.parametrize(
+    "assistant_message",
+    [
+        pytest.param(
+            {"role": "assistant", "content": None, "reasoning_content": _REPLAYED_REASONING}, id="null-content"
+        ),
+        pytest.param({"role": "assistant", "reasoning_content": _REPLAYED_REASONING}, id="no-content"),
+        pytest.param(
+            {
+                "role": "assistant",
+                "content": None,
+                "thinking_blocks": [{"type": "thinking", "thinking": _REPLAYED_REASONING, "signature": "sig-one"}],
+            },
+            id="thinking-blocks",
+        ),
+    ],
+)
+def test_azure_sends_empty_content_for_a_reasoning_only_assistant_turn(
+    config: AzureOpenAIConfig, assistant_message: dict[str, object]
+) -> None:
+    assert _azure_assistant_message_sent_for(config, assistant_message) == {**assistant_message, "content": ""}
+
+
+@_AZURE_CHAT_CONFIGS
+@pytest.mark.parametrize(
+    "assistant_message",
+    [
+        pytest.param(
+            {
+                "role": "assistant",
+                "reasoning_content": _REPLAYED_REASONING,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "add", "arguments": '{"a": 2, "b": 2}'}}
+                ],
+            },
+            id="tool-call",
+        ),
+        pytest.param({"role": "assistant", "content": "4", "reasoning_content": _REPLAYED_REASONING}, id="answer-text"),
+        pytest.param({"role": "assistant", "content": None}, id="null-content-and-no-reasoning"),
+        pytest.param({"role": "assistant"}, id="no-content-and-no-reasoning"),
+    ],
+)
+def test_azure_sends_an_assistant_turn_with_an_answer_or_tool_call_as_written(
+    config: AzureOpenAIConfig, assistant_message: dict[str, object]
+) -> None:
+    assert _azure_assistant_message_sent_for(config, assistant_message) == assistant_message
