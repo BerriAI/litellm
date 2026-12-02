@@ -92,6 +92,7 @@ from litellm.types.decisions import (
 )
 from litellm.types.extraction import ExtractionResponse, ExtractionUsage
 from litellm.types.interactions import InteractionsAPIResponse
+from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.llms.base import CachedTokensDetails, LiteLLMBaseModel
 from litellm.types.llms.openai import (
     HttpxBinaryResponseContent,
@@ -592,11 +593,15 @@ def cost_per_token(
         )
         if per_second is not None:
             return per_second
-        if custom_llm_provider == "anthropic":
+        if custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
             from litellm.llms.anthropic.cost_calculation import cost_per_token as anthropic_cost_per_token
 
             return anthropic_cost_per_token(
-                model=model, usage=usage_block, service_tier=service_tier, model_info=requested_model_info_override
+                model=model,
+                usage=usage_block,
+                service_tier=service_tier,
+                model_info=requested_model_info_override,
+                custom_llm_provider=custom_llm_provider,
             )
         return generic_cost_per_token(
             model=model,
@@ -841,10 +846,12 @@ def cost_per_token(
                 service_tier=service_tier,
                 vertex_location=vertex_location,
             )
-    elif custom_llm_provider == "anthropic":
+    elif custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
         from litellm.llms.anthropic.cost_calculation import cost_per_token as anthropic_cost_per_token
 
-        return anthropic_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
+        return anthropic_cost_per_token(
+            model=model, usage=usage_block, service_tier=service_tier, custom_llm_provider=custom_llm_provider
+        )
     elif custom_llm_provider == "bedrock":
         resolved_bedrock_info: Final = bedrock_model_info or _bedrock_pricing_info(model, None, "bedrock", False)
         if resolved_bedrock_info is not None:
