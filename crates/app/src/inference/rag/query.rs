@@ -19,8 +19,8 @@ use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::count_tokens::{counted_in_rate, counted_under, plan as count_plan};
 use crate::inference::rerank::settled_usage;
 use crate::inference::{
-    AttachedCall, AttachedDraft, AttachedItem, AttachedPlan, AttachedReject, AttachedRun,
-    AttachedRuntime, Phase, PipelineServices, PricedAs,
+    AttachedCall, AttachedCarry, AttachedDraft, AttachedItem, AttachedPlan, AttachedReject,
+    AttachedRun, AttachedRuntime, Phase, PipelineServices, PricedAs,
 };
 use crate::plugins::SettlementLog;
 use crate::resources::vector_store_api::VectorStoreResources;
@@ -41,7 +41,7 @@ use litellm_ports::provider::upstream_model_of;
 use litellm_protocol::Extra;
 use litellm_protocol::rerank;
 use litellm_protocol::vector_stores::SearchRequest;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 /// The prefix of the context message, as the reference system writes it.
 const CONTEXT_PREFIX: &str = "Context:\n\n";
@@ -87,7 +87,7 @@ impl Default for RagQueryLimits {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RerankAsk {
     pub model: String,
     pub top_n: u32,
@@ -350,9 +350,20 @@ pub fn with_context(mut chat: Map<String, Value>, context: Option<&str>) -> Valu
     Value::Object(chat)
 }
 
-/// The private key a retrieval leaves in the request between its search and its rerank: the
-/// chunks found and the `top_k` asked. A client that sends it is refused.
+/// The name the retrieval state used to travel under in the request body. The state is request
+/// scoped now ([`RerankState`], handed over as an [`AttachedCarry`]); a client that sends this
+/// key is refused, so it can neither forge a retrieval nor ride upstream.
 const STATE_KEY: &str = "litellm_rag_state";
+
+/// What a search leaves for the rerank of the same request: the chunks found, the `top_k` asked
+/// and the rerank asked. Held by the pipeline for the pre-call phase of this request only, never
+/// in the body.
+#[derive(Debug)]
+struct RerankState {
+    ask: RerankAsk,
+    chunks: Vec<String>,
+    top_k: usize,
+}
 
 /// The leading chunks of `chunks` that together fit `max` bytes, at most `most` of them.
 pub fn leading_within(chunks: &[String], max: usize, most: usize) -> Vec<String> {
@@ -428,29 +439,26 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
 
     /// The query a request asks for; `None` for a request that names no retrieval.
     fn asked(&self, request: &Value) -> Result<Option<ParsedQuery>, AppError> {
-        if request.get("retrieval_config").is_none() {
-            return Ok(None);
-        }
         if request.get(STATE_KEY).is_some() {
             return Err(invalid(format!("`{STATE_KEY}` is not accepted")));
+        }
+        if request.get("retrieval_config").is_none() {
+            return Ok(None);
         }
         parse_value(request.clone(), &self.limits).map(Some)
     }
 
-    /// The request a search left for its rerank, if it did.
-    fn pending(&self, request: &Value) -> Option<Pending> {
-        let Value::Object(mut chat) = request.clone() else {
+    /// The request a search left for its rerank: the state the search carried and the request as
+    /// the earlier operations left it. `None` when no search carried state in this request.
+    fn pending(&self, call: &AttachedCall<'_>) -> Option<Pending> {
+        let state = call
+            .carried
+            .iter()
+            .rev()
+            .find_map(|carried| carried.get::<RerankState>())?;
+        let Value::Object(chat) = call.request.clone() else {
             return None;
         };
-        let state = chat.remove(STATE_KEY)?;
-        let ask = rerank_of(chat.remove("rerank"), &self.limits).ok()??;
-        let chunks = state
-            .get("chunks")?
-            .as_array()?
-            .iter()
-            .map(|chunk| chunk.as_str().map(str::to_owned))
-            .collect::<Option<Vec<_>>>()?;
-        let top_k = usize::try_from(state.get("top_k")?.as_u64()?).ok()?;
         let query = match chat.get("messages") {
             Some(Value::Array(messages)) => last_user_text(messages).ok()?,
             _ => return None,
@@ -458,9 +466,9 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
         Some(Pending {
             chat,
             query,
-            ask,
-            chunks,
-            top_k,
+            ask: state.ask.clone(),
+            chunks: state.chunks.clone(),
+            top_k: state.top_k,
         })
     }
 
@@ -613,20 +621,16 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
                 refused_run(resource, sent)(error)
             })?;
         let chunks = chunk_texts(&found);
-        let rewrite = match &parsed.rerank {
+        let (rewrite, carry) = match &parsed.rerank {
             Some(ask) if !chunks.is_empty() => {
-                let mut chat = parsed.chat;
-                chat.insert(
-                    "rerank".to_owned(),
-                    json!({"enabled": true, "model": ask.model, "top_n": ask.top_n}),
-                );
-                chat.insert(
-                    STATE_KEY.to_owned(),
-                    json!({"chunks": chunks, "top_k": parsed.top_k}),
-                );
-                Value::Object(chat)
+                let state = RerankState {
+                    ask: ask.clone(),
+                    chunks,
+                    top_k: usize::try_from(parsed.top_k).unwrap_or(usize::MAX),
+                };
+                (Value::Object(parsed.chat), Some(AttachedCarry::new(state)))
             }
-            _ => self.with_context_logged(parsed.chat, &chunks),
+            _ => (self.with_context_logged(parsed.chat, &chunks), None),
         };
         let deployment = pricing.deployment;
         Ok(AttachedRun {
@@ -646,6 +650,7 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
             rewrite: Some(rewrite),
             reject: None,
             response_headers: Vec::new(),
+            carry,
         })
     }
 
@@ -666,12 +671,8 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
     /// The rerank of the chunks the search left. A rerank that fails, times out or ranks nothing
     /// leaves the unranked top chunks: the query is not failed by it.
     async fn rerank(&self, call: &AttachedCall<'_>, item: &AttachedItem) -> AttachedRun {
-        let Some(pending) = self.pending(call.request) else {
-            // Nothing to rank, or state that cannot be read: either way it must not travel on.
-            return AttachedRun {
-                rewrite: without_state(call.request),
-                ..AttachedRun::not_invoked(item.resource)
-            };
+        let Some(pending) = self.pending(call) else {
+            return AttachedRun::not_invoked(item.resource);
         };
         let top_n = usize::try_from(pending.ask.top_n).unwrap_or(usize::MAX);
         let degraded = |end: CallEnd, chat: Map<String, Value>, chunks: Vec<String>| AttachedRun {
@@ -765,6 +766,7 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
             rewrite: Some(self.with_context_logged(pending.chat, &chunks)),
             reject: None,
             response_headers: Vec::new(),
+            carry: None,
         }
     }
 }
@@ -787,16 +789,8 @@ fn refused_run(resource: ResourceRef, sent: bool) -> impl Fn(AppError) -> Attach
         rewrite: None,
         reject: Some(AttachedReject::Failed(error.into())),
         response_headers: Vec::new(),
+        carry: None,
     }
-}
-
-/// `request` without the private retrieval state and the rerank section that rode with it, when it
-/// holds the state; `None` when there is nothing to remove.
-fn without_state(request: &Value) -> Option<Value> {
-    let mut chat = request.as_object()?.clone();
-    chat.remove(STATE_KEY)?;
-    chat.remove("rerank");
-    Some(Value::Object(chat))
 }
 
 fn first(mut chunks: Vec<String>, n: usize) -> Vec<String> {
