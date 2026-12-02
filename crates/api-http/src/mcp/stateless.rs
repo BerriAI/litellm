@@ -95,3 +95,22 @@ pub fn select(headers: &HeaderMap, body: BodyKind) -> SessionMode {
     }
     SessionMode::Stateless
 }
+
+/// The `protocolVersion` every `initialize` in `body` announces (one message or a batch).
+pub fn initialize_versions(body: &[u8]) -> Vec<String> {
+    let versions = |value: &Value| {
+        is_initialize(value)
+            .then(|| {
+                value
+                    .pointer("/params/protocolVersion")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten()
+    };
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Array(items)) => items.iter().filter_map(versions).collect(),
+        Ok(value) => versions(&value).into_iter().collect(),
+        Err(_) => Vec::new(),
+    }
+}

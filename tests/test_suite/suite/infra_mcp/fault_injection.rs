@@ -4,25 +4,28 @@
 //! or drained (SIGTERM). The in-process halves (S1 to S8 on one process, concurrent restore) are
 //! in `infra_mcp::sessions` and `http_mcp::sessions`.
 //!
-//! What the processes expose is what the data plane exposes: with no MCP server registered the
-//! gateway has no tool that runs long, so the in-flight POST stream and the priced-call
-//! settlement of the plan text are not driven here (debt in the P7 ledger); the held stream, its
-//! event ids, the ownership hand-over, the restore and the loud failures are.
+//! One case registers a real upstream (`HoldingMcpUpstream`, tool `slow`) with a price, so that a
+//! priced tool call is in flight when its owner dies and its settlement can be read from the
+//! ledger (`billing_operations`).
 
 use std::collections::BTreeSet;
 use std::os::unix::process::ExitStatusExt;
 use std::time::{Duration, Instant};
 
+use litellm_infra_postgres::ids::to_uuid;
 use litellm_test_suite::live::require;
 use litellm_test_suite::mcp_client::{
     McpSession, McpStream, McpTestClient, Opened, PROTOCOL_VERSION_HEADER, SESSION_HEADER,
     SseEvent, Transport, rpc_body,
 };
+use litellm_test_suite::mcp_fixture::HoldingMcpUpstream;
 use litellm_test_suite::redis::{TestRedis, unlink_case_keys};
 use litellm_test_suite::server::ServerGroup;
 use litellm_test_suite::tenant::TenantFixture;
 use serde_json::json;
 use serial_test::serial;
+use sqlx::PgPool;
+use ulid::Ulid;
 
 use crate::server::p3_wiring::test_key;
 use crate::server::{Fixture, STARTUP, set};
@@ -31,31 +34,100 @@ const VERSION: &str = "2025-11-25";
 /// The owner lease of a stream is 60 s (`LEASE_TTL` of the gateway assembly); a killed owner
 /// never releases it, so a resume elsewhere waits at most this long plus one poll.
 const LEASE_WAIT: Duration = Duration::from_secs(90);
+/// How long the ledger recovery may take to settle the operation of a killed owner.
+const SETTLEMENT_WAIT: Duration = Duration::from_secs(240);
 const CASE_PREFIX: &str = "mcp_fault";
+/// The unit price of the tool `slow` of the registered upstream.
+const TOOL_PRICE: &str = "0.25";
 
 /// The gateways of one case: members first, so they are killed before the database is dropped.
 struct Gateways {
     group: ServerGroup,
     key: String,
+    key_id: Ulid,
     second_key: String,
     redis: TestRedis,
+    pool: PgPool,
     _fx: Fixture,
+}
+
+/// Registers `upstream` as a platform server named `held_tools` visible to every key, with a
+/// catalog row and a unit price for its tool `slow`, and gives the key the `mcp` scope.
+async fn register_upstream(pool: &PgPool, key: Ulid, upstream: &HoldingMcpUpstream) {
+    let (server, tool) = (Ulid::new(), Ulid::new());
+    sqlx::query!(
+        "INSERT INTO mcp_servers (id, name, transport, url, auth, visibility)
+         VALUES ($1, $2, 'http', $3, '{\"kind\":\"none\"}'::jsonb, 'all_keys')",
+        to_uuid(server),
+        "held_tools",
+        upstream.url()
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO mcp_tools (id, server_id, tool_name) VALUES ($1, $2, $3)",
+        to_uuid(tool),
+        to_uuid(server),
+        "slow"
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO mcp_tool_prices (server_id, tool_name, unit_price)
+         VALUES ($1, $2, $3::text::numeric)",
+        to_uuid(server),
+        "slow",
+        TOOL_PRICE
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "UPDATE api_keys SET scopes = ARRAY['inference', 'mcp']::text[] WHERE id = $1",
+        to_uuid(key)
+    )
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 impl Gateways {
     async fn start(case: &str, members: usize, cluster: Option<Vec<String>>) -> Gateways {
+        Gateways::start_with(case, members, cluster, None).await
+    }
+
+    async fn start_with(
+        case: &str,
+        members: usize,
+        cluster: Option<Vec<String>>,
+        upstream: Option<&HoldingMcpUpstream>,
+    ) -> Gateways {
         let fx = Fixture::new(case);
         let pool = fx.db.pool().await.unwrap();
         let (key, second_key) = (test_key(), test_key());
-        for secret in [&key, &second_key] {
-            TenantFixture::insert_org_team_key_with_secret(&pool, secret)
-                .await
-                .unwrap();
+        let key_id = TenantFixture::insert_org_team_key_with_secret(&pool, &key)
+            .await
+            .unwrap()
+            .key;
+        TenantFixture::insert_org_team_key_with_secret(&pool, &second_key)
+            .await
+            .unwrap();
+        if let Some(upstream) = upstream {
+            register_upstream(&pool, key_id, upstream).await;
         }
         let redis = TestRedis::new(case).unwrap();
         let mut config = fx.config();
         set(&mut config, "mcp.allowed_hosts", vec!["127.0.0.1"].into());
         set(&mut config, "redis.key_prefix", redis.prefix().into());
+        if upstream.is_some() {
+            set(
+                &mut config,
+                "http.egress.allow_private_cidrs",
+                vec!["127.0.0.0/8"].into(),
+            );
+        }
         if let Some(urls) = cluster {
             let section = config
                 .get_mut("redis")
@@ -77,10 +149,17 @@ impl Gateways {
         Gateways {
             group,
             key,
+            key_id,
             second_key,
             redis,
+            pool,
             _fx: fx,
         }
+    }
+
+    /// Kills member `index` with SIGKILL and reaps it.
+    fn kill(&mut self, index: usize) -> std::process::ExitStatus {
+        self.group.member_mut(index).unwrap().sigkill().unwrap()
     }
 
     fn client_with(&self, index: usize, token: &str) -> McpTestClient {
@@ -528,4 +607,137 @@ async fn adr008_s1_to_s8_on_redis_cluster() {
         .collect();
     let g = Gateways::start(&format!("{CASE_PREFIX}_cluster"), 2, Some(urls)).await;
     adr_008_flow(&g).await;
+}
+
+/// One ledger row of a tool call.
+#[derive(Debug)]
+struct LedgerRow {
+    state: String,
+    basis: Option<String>,
+    settled: Option<String>,
+}
+
+async fn tool_operations(pool: &PgPool, key: Ulid) -> Vec<LedgerRow> {
+    sqlx::query!(
+        "SELECT state, settlement_basis, settled_amount::text AS settled
+           FROM billing_operations
+          WHERE key_id = $1 AND resource_kind = 'mcp_tool'
+          ORDER BY created_at",
+        to_uuid(key)
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| LedgerRow {
+        state: row.state,
+        basis: row.settlement_basis,
+        settled: row.settled,
+    })
+    .collect()
+}
+
+/// A priced tool call is in flight on the owner when the owner is killed. Its operation is not
+/// lost (exactly one row), not charged twice, and the recovery on the surviving instance ends it
+/// either settled on the authoritative contract price or, when the fate of the upstream call
+/// cannot be known, `uncertain` with nothing charged: never open, never settled at another
+/// amount.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn sigkill_with_a_priced_call_in_flight_settles_once() {
+    let upstream = HoldingMcpUpstream::start().await.unwrap();
+    let mut g =
+        Gateways::start_with(&format!("{CASE_PREFIX}_inflight"), 2, None, Some(&upstream)).await;
+    let mut session = g.open_session(0).await;
+    let sid = session.session_id().unwrap().to_owned();
+    let listed = session.rpc("tools/list", json!({})).await.unwrap();
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .and_then(|tools| {
+            tools
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .find(|name| name.ends_with("slow"))
+        })
+        .unwrap_or_else(|| panic!("the registered tool is not listed: {listed}"))
+        .to_owned();
+
+    let call = {
+        let client = g.client(0);
+        let headers_sid = sid.clone();
+        let body = rpc_body(90, "tools/call", json!({"name": tool, "arguments": {}}));
+        tokio::spawn(async move {
+            client
+                .send("POST", "/mcp", &session_headers(&headers_sid), Some(&body))
+                .await
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while upstream.started() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the call never reached the upstream"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let status = g.kill(0);
+    assert_eq!(status.signal(), Some(9), "{status:?}");
+    let outcome = call.await.unwrap();
+    let answered = matches!(
+        &outcome,
+        Ok(reply) if reply.response(90).is_some_and(|m| m.get("result").is_some())
+    );
+    assert!(!answered, "the killed owner answered the call: {outcome:?}");
+    upstream.release();
+
+    let deadline = Instant::now() + SETTLEMENT_WAIT;
+    let rows = loop {
+        let rows = tool_operations(&g.pool, g.key_id).await;
+        if rows.len() == 1 && matches!(rows[0].state.as_str(), "settled" | "uncertain") {
+            break rows;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the operation of the killed owner was never settled: {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    };
+    assert_eq!(
+        rows.len(),
+        1,
+        "the call left {} operations: {rows:?}",
+        rows.len()
+    );
+    let row = &rows[0];
+    match row.state.as_str() {
+        "settled" => {
+            assert_eq!(row.basis.as_deref(), Some("authoritative"), "{row:?}");
+            let charged: f64 = row
+                .settled
+                .as_deref()
+                .and_then(|amount| amount.parse().ok())
+                .unwrap_or(-1.0);
+            assert!(
+                (charged - TOOL_PRICE.parse::<f64>().unwrap()).abs() < 1e-9,
+                "charged {charged}, not one unit of {TOOL_PRICE}: {row:?}"
+            );
+        }
+        _ => assert!(
+            row.settled.is_none(),
+            "an uncertain operation was charged: {row:?}"
+        ),
+    }
+
+    // The surviving instance serves the session, and a repeat of the ledger read shows the
+    // operation is final: no second row, no second charge.
+    list_tools_on(&g.client(1), &sid, "the session after the kill").await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let again = tool_operations(&g.pool, g.key_id).await;
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(
+        again[0].settled, row.settled,
+        "the charge changed: {again:?}"
+    );
+    g.assert_outputs_are_quiet(&[sid.as_str()]);
 }

@@ -34,7 +34,7 @@ use tower::{Layer, Service};
 
 use crate::client_ip::TrustedProxies;
 pub use handler::GatewayHandler;
-pub use policy::{Capability, HostOriginPolicy, McpLimits, ProtocolPolicy};
+pub use policy::{Capability, DownstreamTransport, HostOriginPolicy, McpLimits, ProtocolPolicy};
 use routes::McpHttp;
 use stateless::{Backend, ResponseBody, ServiceBackend};
 
