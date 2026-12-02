@@ -814,3 +814,49 @@ def test_lyria_generate_content_on_the_gemini_api_host_keeps_token_pricing(lyria
     )
 
     assert cost == pytest.approx(533 * _LYRIA_TOKEN_RATE)
+
+
+_LYRIA_USAGE: Final = {
+    "total_tokens": 542,
+    "total_input_tokens": 9,
+    "input_tokens_by_modality": [{"modality": "text", "tokens": 9}],
+    "total_output_tokens": 533,
+    "output_tokens_by_modality": [{"modality": "audio", "tokens": 533}],
+}
+
+
+def test_vertex_lyria_interaction_with_usage_keeps_the_usage_and_bills_per_clip(lyria_rate_card: None) -> None:
+    cost, result, _ = _lyria_logged(_INTERACTIONS_ROUTE, {**_lyria_interaction_reply(2), "usage": _LYRIA_USAGE})
+
+    response: Final = result["result"]
+    assert isinstance(response, ModelResponse), response
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (9, 533)
+    assert cost == pytest.approx(2 * _LYRIA_CLIP_PRICE)
+    assert result["kwargs"]["custom_llm_provider"] == "vertex_ai"
+
+
+def test_lyria_interaction_on_the_gemini_api_keeps_token_pricing(lyria_rate_card: None) -> None:
+    logging_obj: Final = Logging(
+        model="unknown",
+        messages=[{"role": "user", "content": "a short guitar piece"}],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    logging_obj.update_environment_variables(litellm_params={}, optional_params={})
+
+    result: Final = VertexPassthroughLoggingHandler.interactions_passthrough_handler(
+        httpx_response=httpx.Response(200, json={**_lyria_interaction_reply(1), "usage": _LYRIA_USAGE}),
+        request_body={"model": _LYRIA_MODEL, "input": "a short guitar piece"},
+        logging_obj=logging_obj,
+        kwargs={},
+        start_time=datetime(2026, 1, 1),
+        end_time=datetime(2026, 1, 1),
+        custom_llm_provider="gemini",
+        vertex_location=None,
+    )
+
+    assert result["kwargs"]["response_cost"] == pytest.approx((9 + 533) * _LYRIA_TOKEN_RATE)
+    assert result["kwargs"]["custom_llm_provider"] == "gemini"

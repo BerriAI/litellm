@@ -195,17 +195,6 @@ class VertexPassthroughLoggingHandler:
         vertex_location: str | None,
     ) -> PassThroughEndpointLoggingTypedDict:
         response_body: Final = _INTERACTIONS_RESPONSE_BODY.validate_python(httpx_response.json())
-        model: Final = _interactions_model(response_body, request_body)
-        if custom_llm_provider == "vertex_ai" and model is not None and _is_lyria(model):
-            return {
-                "result": None,
-                "kwargs": VertexPassthroughLoggingHandler._lyria_clip_cost_kwargs(
-                    logging_obj=logging_obj,
-                    model=model,
-                    kwargs=kwargs,
-                    clip_count=_interactions_audio_clip_count(response_body),
-                ),
-            }
         result, logging_kwargs = VertexPassthroughLoggingHandler._interactions_logging_result(
             response_body=response_body,
             request_body=request_body,
@@ -216,7 +205,18 @@ class VertexPassthroughLoggingHandler:
             custom_llm_provider=custom_llm_provider,
             vertex_location=vertex_location,
         )
-        return {"result": result, "kwargs": logging_kwargs}
+        model: Final = _interactions_model(response_body, request_body)
+        if custom_llm_provider != "vertex_ai" or model is None or not _is_lyria(model):
+            return {"result": result, "kwargs": logging_kwargs}
+        return {
+            "result": result,
+            "kwargs": VertexPassthroughLoggingHandler._lyria_clip_cost_kwargs(
+                logging_obj=logging_obj,
+                model=model,
+                kwargs=logging_kwargs,
+                clip_count=_interactions_audio_clip_count(response_body),
+            ),
+        }
 
     @staticmethod
     def interactions_stream_passthrough_handler(
