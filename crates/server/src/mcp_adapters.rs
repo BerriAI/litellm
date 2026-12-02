@@ -496,6 +496,31 @@ where
         })
     }
 
+    /// Whether the client the platform server `name` is registered as is confidential. Only
+    /// platform servers are asked about: the route is anonymous, so an organization's server is
+    /// never told apart from an unused name.
+    pub(crate) async fn confidential_client(&self, name: &str) -> Result<bool, UserOAuthError> {
+        let id = {
+            let snapshot = self.snapshot.load();
+            snapshot
+                .global
+                .mcp
+                .servers
+                .iter()
+                .find(|row| row.def.name == name)
+                .map(|row| row.id)
+        };
+        let Some(id) = id else {
+            return Ok(false);
+        };
+        let registered = self
+            .clients
+            .for_server(id)
+            .await
+            .map_err(|_| UserOAuthError::Unavailable)?;
+        Ok(registered.is_some_and(|client| client.auth_method != ClientAuthMethod::None))
+    }
+
     /// The upstream authorization URL `user` is sent to for `server`; the callback is `redirect`.
     pub(crate) async fn start(
         &self,
@@ -912,6 +937,13 @@ where
         let user = self.user(user).await?;
         self.upstream.renew(&user, server, refresh).await
     }
+
+    async fn confidential_client(&self, name: &str) -> Result<bool, UpstreamAuthError> {
+        self.upstream
+            .confidential_client(name)
+            .await
+            .map_err(upstream_failure)
+    }
 }
 
 impl<T: litellm_app::oauth::authorize::UpstreamAuthorizer>
@@ -976,6 +1008,13 @@ impl<T: litellm_app::oauth::authorize::UpstreamAuthorizer>
         refresh: &SecretValue,
     ) -> impl Future<Output = Result<BridgedGrant, UpstreamAuthError>> + Send {
         self.0.renew(user, server, refresh)
+    }
+
+    fn confidential_client(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<bool, UpstreamAuthError>> + Send {
+        self.0.confidential_client(name)
     }
 }
 

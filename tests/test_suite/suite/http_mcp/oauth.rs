@@ -1403,3 +1403,35 @@ async fn the_per_server_relay_routes_answer_anonymously_with_rfc6749_errors_and_
         assert_eq!(reply.headers.get(CACHE_CONTROL).unwrap(), "no-store");
     }
 }
+
+#[tokio::test]
+async fn a_relay_over_a_confidential_upstream_client_refuses_registration_and_names_no_secret() {
+    let (app, rig) = app_for(BASE, 100, &[]);
+    rig.upstream
+        .confidential
+        .lock()
+        .unwrap()
+        .push("shared_secret_server".to_owned());
+    let refused = call(
+        &app,
+        "POST",
+        "/shared_secret_server/register",
+        PEER,
+        &[],
+        Some(registration_body()),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.body["error"], "invalid_client_metadata");
+    assert_eq!(
+        refused.body["error_description"],
+        "the gateway does not share confidential upstream clients"
+    );
+    assert!(refused.body.get("client_id").is_none() && refused.body.get("client_secret").is_none());
+    assert_eq!(refused.headers.get(CACHE_CONTROL).unwrap(), "no-store");
+    // Another server's relay, and the aggregate, still register public clients.
+    for path in ["/other_server/register", "/register"] {
+        let registered = call(&app, "POST", path, PEER, &[], Some(registration_body())).await;
+        assert_eq!(registered.status, StatusCode::CREATED, "{path}");
+    }
+}

@@ -318,6 +318,8 @@ pub struct Upstream {
     pub renewed: Arc<Mutex<Vec<String>>>,
     /// When set, redeeming and renewing fail with this.
     pub refuse: Arc<Mutex<Option<UpstreamAuthError>>>,
+    /// The names of the servers whose shared upstream client is confidential.
+    pub confidential: Arc<Mutex<Vec<String>>>,
 }
 
 fn bridged_grant(access: &str, refresh: &str) -> BridgedGrant {
@@ -417,6 +419,10 @@ impl UpstreamAuthorizer for Upstream {
             Some(error) => Err(error),
             None => Ok(bridged_grant("upstream-access-2", "upstream-refresh-2")),
         }
+    }
+
+    async fn confidential_client(&self, name: &str) -> Result<bool, UpstreamAuthError> {
+        Ok(self.confidential.lock().unwrap().iter().any(|n| n == name))
     }
 }
 

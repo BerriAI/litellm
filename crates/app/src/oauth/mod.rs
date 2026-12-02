@@ -238,6 +238,14 @@ pub trait OAuthFlows: Send + Sync + 'static {
         req: RegistrationRequest,
     ) -> impl Future<Output = Result<RegisteredClient, OAuthError>> + Send;
 
+    /// Whether a downstream client may register at the relay of `scope`. Refused (an
+    /// `invalid_client_metadata` error) where the server's shared upstream client is confidential:
+    /// the gateway does not share confidential upstream clients, and never returns their secret.
+    fn registration_allowed(
+        &self,
+        scope: &RouteScope,
+    ) -> impl Future<Output = Result<(), OAuthError>> + Send;
+
     fn authorize_start(
         &self,
         req: AuthorizeRequest,
@@ -565,6 +573,16 @@ where
         req: RegistrationRequest,
     ) -> impl Future<Output = Result<RegisteredClient, OAuthError>> + Send {
         self.registration.register(req)
+    }
+
+    async fn registration_allowed(&self, scope: &RouteScope) -> Result<(), OAuthError> {
+        if self.bridge.shares_confidential_client(scope).await? {
+            return Err(OAuthError::new(
+                OAuthErrorKind::InvalidClientMetadata,
+                "the gateway does not share confidential upstream clients",
+            ));
+        }
+        Ok(())
     }
 
     async fn authorize_start(
