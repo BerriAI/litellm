@@ -11,7 +11,7 @@ use std::time::Duration;
 use litellm_app::inference::{MessagesEndpoint, ResponseBody};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::cache::prefix::prompt_prefix;
-use litellm_domain::ids::{DeploymentId, OrgId, TeamId};
+use litellm_domain::ids::{DeploymentId, TeamId};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_infra_redis::KeySpace;
 use litellm_infra_redis::prompt_cache::RedisPromptCache;
@@ -87,8 +87,8 @@ async fn observed(rig: &Rig, scope: &ObservationScope, sent: &Value) -> Option<u
 
 fn scope_of(rig: &Rig, deployment: DeploymentId) -> ObservationScope {
     ObservationScope {
-        org: OrgId::new(rig.stack.fx.org),
-        team: TeamId::new(rig.stack.fx.team),
+        org: rig.stack.fx.org,
+        team: rig.stack.fx.team,
         deployment,
     }
 }

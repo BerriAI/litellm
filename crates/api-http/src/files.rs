@@ -31,6 +31,11 @@ const BARE: [&str; 2] = ["/v1/files", "/files"];
 const ALIAS: &str = "/{provider}/v1/files";
 const DEFAULT_LIST_LIMIT: u32 = 10_000;
 
+/// Whether `matched` is the pattern of a `/{provider}/v1/files` alias route.
+pub(crate) fn is_alias(matched: &str) -> bool {
+    matched.starts_with(ALIAS)
+}
+
 /// Makes `files` available to the files routes of `router`.
 pub fn attach(router: Router, files: Arc<FilesService>) -> Router {
     router.layer(Extension(files))

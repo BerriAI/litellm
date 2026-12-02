@@ -91,10 +91,6 @@ pub(crate) fn bad_request() -> Fault {
     ))
 }
 
-pub(crate) fn not_found() -> Fault {
-    Fault::new(admin_error(&GuardrailAdminError::NotFound))
-}
-
 pub(crate) fn admin_error(error: &GuardrailAdminError) -> Response {
     match error {
         GuardrailAdminError::NotFound => error_body(
