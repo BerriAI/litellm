@@ -212,8 +212,7 @@ pub struct KeyAdmission {
     /// The key lineage's own logging policy (§8.19.8).
     pub logging_policy: Option<LoggingPolicy>,
     /// The cache controls a request through the key may set (`cache_control_check`); `None`: no
-    /// list, every cache control is allowed. A stored empty list is no list (legacy: an empty list is
-    /// nullable).
+    /// list, every cache control is allowed. An empty set allows none.
     pub cache_controls: Option<BTreeSet<String>>,
 }
 
@@ -1114,7 +1113,6 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
             cache_controls: key
                 .allowed_cache_controls
                 .as_ref()
-                .filter(|names| !names.is_empty())
                 .map(|names| names.iter().cloned().collect()),
         },
         network: key_network(key),

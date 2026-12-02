@@ -1371,7 +1371,7 @@ async fn deny_by_default_needs_every_layer_to_list_the_search_tool() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn key_cache_control_list_reaches_the_principal_and_an_empty_list_is_no_list() {
+async fn key_cache_control_list_reaches_the_principal_and_an_empty_list_allows_none() {
     bounded(async {
         let fx = fixture("auth_cache_controls").await;
         let unlisted = fx.issue("k-none").await;
@@ -1413,8 +1413,8 @@ async fn key_cache_control_list_reaches_the_principal_and_an_empty_list_is_no_li
                 .unwrap()
                 .key_admission
                 .cache_controls,
-            None,
-            "a stored empty list is no list"
+            Some(std::collections::BTreeSet::new()),
+            "a stored empty list allows no cache control"
         );
         run.stop().await;
     })

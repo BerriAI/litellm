@@ -1787,6 +1787,24 @@ async fn cache_control_list_is_stored_with_the_key_and_kept_by_its_successor() {
             expected
         );
         assert_eq!(stored_cache_controls(&fx.h.pool, plain.key).await, None);
+        let none_allowed = fx
+            .keys
+            .create(
+                &fx.member,
+                KeyRequest {
+                    allowed_cache_controls: Some(Vec::new()),
+                    ..fx.user_key(fx.owner)
+                },
+                "cc-3",
+                &body("cc3"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_cache_controls(&fx.h.pool, none_allowed.key).await,
+            Some(Vec::new()),
+            "an empty list is kept as an empty list, not as no list"
+        );
 
         let next = fx
             .keys

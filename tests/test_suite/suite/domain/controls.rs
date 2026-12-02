@@ -7,8 +7,8 @@ use litellm_domain::controls::rules::{Capability, ControlField, ControlRule, Gro
 use litellm_domain::controls::{
     CacheControls, ControlContext, ControlError, DisabledIntegrations, FaultInjection, FaultKind,
     HeaderControls, LoggingControls, MockControls, PriorityInputs, RequestControls,
-    RequestCredentials, ResponseControls, TraceControls, UsedControl, check_controls,
-    is_cache_control_name, is_never_forwarded, parse_controls,
+    RequestCredentials, ResponseControls, TraceControls, UsedControl, apply_caching_flag,
+    check_controls, is_cache_control_name, is_never_forwarded, parse_controls,
 };
 use litellm_domain::ids::DeploymentId;
 use litellm_domain::router::Timeouts;
@@ -1684,12 +1684,27 @@ fn forbidden(control: &str) -> Result<Vec<UsedControl>, ControlError> {
 }
 
 #[test]
-fn key_without_a_cache_control_list_may_set_every_cache_control() {
+fn key_without_a_cache_control_list_may_set_every_cache_control_and_an_empty_list_none() {
     let all = json!({ "cache": { "no_cache": true, "no_store": true, "ttl": 60, "max_age": 30 } });
     assert!(check(all.clone(), &ctx()).is_ok());
+    for request in [
+        json!({ "cache": { "no_cache": true } }),
+        json!({ "cache": { "no_store": true } }),
+        json!({ "cache": { "ttl": 60 } }),
+        json!({ "cache": { "max_age": 30 } }),
+        all,
+    ] {
+        assert!(
+            matches!(
+                check(request, &listed(&[])),
+                Err(ControlError::CacheControlForbidden { .. })
+            ),
+            "an empty list allows no cache control"
+        );
+    }
     assert!(
-        check(all, &listed(&[])).is_err(),
-        "an explicit empty set allows none"
+        check(json!({ "num_retries": 1 }), &listed(&[])).is_ok(),
+        "a request without cache controls passes an empty list"
     );
 }
 
@@ -1753,4 +1768,56 @@ fn key_list_names_are_the_four_legacy_cache_controls() {
     for refused in ["namespace", "no_cache", "max_age", "caching", "", "TTL"] {
         assert!(!is_cache_control_name(refused), "{refused}");
     }
+}
+
+/// Depends on feature/tests-a3-rest commit 005c56efb2 (the `Cache-Control: s-maxage` request
+/// header parsed as `cache.max_age`): it fails on this branch until that commit is merged.
+#[test]
+fn s_maxage_header_is_refused_for_a_key_without_s_maxage_in_its_list() {
+    let parsed = from_headers(&[("cache-control", "s-maxage=60")]).unwrap();
+    assert_eq!(
+        check_controls(&parsed, &listed(&["no-cache", "no-store", "ttl"])),
+        forbidden("cache.max_age")
+    );
+    assert!(check_controls(&parsed, &listed(&["s-maxage"])).is_ok());
+}
+
+#[test]
+fn caching_false_is_no_cache_plus_no_store_and_caching_true_is_refused() {
+    let mut off = body(json!({})).unwrap();
+    apply_caching_flag(&mut off, Some(&json!(false))).unwrap();
+    assert_eq!(off.cache.no_cache, Some(true));
+    assert_eq!(off.cache.no_store, Some(true));
+    assert_eq!(
+        check_controls(&off, &listed(&["no-cache"])),
+        forbidden("cache.no_store"),
+        "caching:false is judged as the two controls it stands for"
+    );
+    assert!(check_controls(&off, &listed(&["no-cache", "no-store"])).is_ok());
+
+    let mut absent = body(json!({})).unwrap();
+    apply_caching_flag(&mut absent, None).unwrap();
+    assert_eq!(absent, body(json!({})).unwrap());
+
+    let mut on = body(json!({})).unwrap();
+    assert_eq!(
+        apply_caching_flag(&mut on, Some(&json!(true))),
+        Err(ControlError::Rejected {
+            name: name("caching")
+        })
+    );
+    assert_eq!(
+        apply_caching_flag(&mut on, Some(&json!("false"))),
+        Err(ControlError::Invalid {
+            name: name("caching")
+        })
+    );
+
+    let mut clash = body(json!({ "cache": { "no_cache": false } })).unwrap();
+    assert_eq!(
+        apply_caching_flag(&mut clash, Some(&json!(false))),
+        Err(ControlError::Conflict {
+            name: name("cache.no_cache")
+        })
+    );
 }
